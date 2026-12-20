@@ -139,6 +139,22 @@ pub trait Renderer: Send {
     fn end_frame(&mut self) -> Result<(), String>;
 }
 
+/// A boxed backend is itself a renderer, so hosts can own trait-object contexts while
+/// using the same generic `GameLoop` as statically typed test renderers.
+impl<T: Renderer + ?Sized> Renderer for Box<T> {
+    fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
+        (**self).begin_frame(viewport)
+    }
+
+    fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String> {
+        (**self).submit(commands)
+    }
+
+    fn end_frame(&mut self) -> Result<(), String> {
+        (**self).end_frame()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Renderable {
     pub mesh: ResourceHandle,

@@ -10,8 +10,13 @@
     clippy::unreadable_literal
 )]
 
+use crate::audio::AudioSpec;
+use crate::audio_nodes::AudioProcessor;
 use crate::input::{ButtonState, InputEvent};
-use crate::platform::{GraphicsContext, Platform, PlatformError, Window};
+use crate::platform::{
+    AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
+};
+use crate::platform_wasapi::WasapiOutput;
 use crate::render::{DrawCommand, Renderer};
 
 use std::ffi::{c_int, c_uint, c_void};
@@ -394,6 +399,25 @@ impl Platform for Win32Platform {
         height: u32,
     ) -> Result<Box<dyn Window>, PlatformError> {
         Ok(Box::new(Win32Window::create(title, width, height)?))
+    }
+
+    fn create_render_target(
+        &self,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderTarget, PlatformError> {
+        let window = Win32Window::create(title, width, height)?;
+        let context = WglContext::create(&window)?;
+        Ok((Box::new(window), Box::new(context)))
+    }
+
+    fn create_audio_output(
+        &self,
+        spec: AudioSpec,
+        processor: Box<dyn AudioProcessor>,
+    ) -> Result<Box<dyn AudioOutput>, PlatformError> {
+        Ok(Box::new(WasapiOutput::new(spec, processor)?))
     }
 }
 

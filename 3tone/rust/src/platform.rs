@@ -8,6 +8,7 @@
 //! All `unsafe` is confined to these thin adapters and is documented at each site.
 
 use crate::audio::AudioSpec;
+use crate::audio_nodes::AudioProcessor;
 use crate::input::InputEvent;
 use crate::render::Renderer;
 use std::fmt;
@@ -56,7 +57,12 @@ pub trait AudioOutput: Send {
     fn stop(&mut self) -> Result<(), PlatformError>;
 }
 
+/// A native window and the graphics context bound to its device at creation time.
+pub type RenderTarget = (Box<dyn Window>, Box<dyn GraphicsContext>);
+
 /// Factory a [`crate::game::GameHost`] can use without knowing the concrete platform.
+/// Window and graphics context are created together because most native APIs bind a
+/// context to the window's device at creation time.
 pub trait Platform: Send + Sync {
     fn name(&self) -> &'static str;
     fn create_window(
@@ -65,6 +71,19 @@ pub trait Platform: Send + Sync {
         width: u32,
         height: u32,
     ) -> Result<Box<dyn Window>, PlatformError>;
+    fn create_render_target(
+        &self,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderTarget, PlatformError>;
+    fn create_audio_output(
+        &self,
+        _spec: AudioSpec,
+        _processor: Box<dyn AudioProcessor>,
+    ) -> Result<Box<dyn AudioOutput>, PlatformError> {
+        Err(PlatformError::Unsupported(self.name()))
+    }
 }
 
 /// Selects the platform backend compiled for this target. A generic stub is provided so
@@ -96,6 +115,15 @@ impl Platform for StubPlatform {
     ) -> Result<Box<dyn Window>, PlatformError> {
         Err(PlatformError::Unsupported("this target"))
     }
+
+    fn create_render_target(
+        &self,
+        _title: &str,
+        _width: u32,
+        _height: u32,
+    ) -> Result<RenderTarget, PlatformError> {
+        Err(PlatformError::Unsupported("this target"))
+    }
 }
 
 #[cfg(test)]
@@ -118,5 +146,6 @@ mod tests {
         let platform = platform();
         assert_eq!(platform.name(), "stub");
         assert!(platform.create_window("test", 640, 480).is_err());
+        assert!(platform.create_render_target("test", 640, 480).is_err());
     }
 }

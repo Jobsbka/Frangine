@@ -33,6 +33,7 @@ pub mod headless;
 pub mod input;
 pub mod json;
 pub mod math;
+pub mod native;
 pub mod nodes;
 pub mod platform;
 #[cfg(target_os = "windows")]
