@@ -1,0 +1,332 @@
+//! Safe foundations for the 3tone engine's Rust migration.
+//!
+//! The graph is deliberately independent of rendering and audio backends so it can
+//! be tested without a window, device, or platform-specific dependencies.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub mod assets;
+pub mod audio;
+pub mod audio_asset;
+pub mod audio_nodes;
+pub mod dsp;
+pub mod game;
+pub mod input;
+pub mod render;
+pub mod runtime;
+pub mod nodes;
+pub mod types;
+pub mod ui;
+pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
+
+/// Stable identifier assigned to a node for the lifetime of a graph.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct NodeId(u64);
+
+impl NodeId {
+    #[must_use]
+    pub const fn get(self) -> u64 { self.0 }
+}
+
+/// A directed connection between a source output and destination input.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Connection {
+    pub source: NodeId,
+    pub source_port: u32,
+    pub destination: NodeId,
+    pub destination_port: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GraphError {
+    UnknownNode(NodeId),
+    InvalidPort { node: NodeId, port: u32 },
+    PortTypeMismatch { source: String, destination: String },
+    InputAlreadyConnected { node: NodeId, port: u32 },
+    Cycle,
+    IdExhausted,
+    UnsupportedSchema(u32),
+    Serialization(String),
+}
+
+impl fmt::Display for GraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownNode(id) => write!(f, "unknown node {}", id.get()),
+            Self::InvalidPort { node, port } => write!(f, "invalid port {port} on node {}", node.get()),
+            Self::PortTypeMismatch { source, destination } => write!(f, "cannot connect {source} to {destination}"),
+            Self::InputAlreadyConnected { node, port } => write!(f, "input {port} on node {} is already connected", node.get()),
+            Self::Cycle => f.write_str("connection would create a cycle"),
+            Self::IdExhausted => f.write_str("node identifier space exhausted"),
+            Self::UnsupportedSchema(version) => write!(f, "unsupported graph schema version {version}"),
+            Self::Serialization(message) => write!(f, "graph serialization error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for GraphError {}
+
+/// A compute node with declared port types. Payload and execution remain backend-owned.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Node {
+    name: String,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    #[serde(default)]
+    parameters: BTreeMap<String, Value>,
+}
+
+impl Node {
+    #[must_use]
+    pub fn new(name: impl Into<String>, inputs: Vec<String>, outputs: Vec<String>) -> Self {
+        Self { name: name.into(), inputs, outputs, parameters: BTreeMap::new() }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str { &self.name }
+
+    #[must_use]
+    pub fn input_types(&self) -> &[String] { &self.inputs }
+
+    #[must_use]
+    pub fn output_types(&self) -> &[String] { &self.outputs }
+
+    #[must_use]
+    pub fn parameter(&self, name: &str) -> Option<&Value> { self.parameters.get(name) }
+
+    pub fn set_parameter(&mut self, name: impl Into<String>, value: Value) -> Option<Value> {
+        self.parameters.insert(name.into(), value)
+    }
+}
+
+/// Directed acyclic node graph. Mutations preserve graph invariants atomically.
+#[derive(Clone, Debug, Default)]
+pub struct Graph {
+    nodes: BTreeMap<NodeId, Node>,
+    connections: BTreeSet<Connection>,
+    next_id: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SerializedNode { id: NodeId, node: Node }
+
+#[derive(Deserialize, Serialize)]
+struct GraphDocument {
+    schema_version: u32,
+    next_id: u64,
+    nodes: Vec<SerializedNode>,
+    connections: Vec<Connection>,
+}
+
+impl Graph {
+    #[must_use]
+    pub fn new() -> Self { Self { next_id: 1, ..Self::default() } }
+
+    /// Serialize using a versioned, stable JSON schema.
+    pub fn to_json(&self) -> Result<String, GraphError> {
+        let document = GraphDocument {
+            schema_version: 1,
+            next_id: self.next_id,
+            nodes: self.nodes.iter().map(|(id, node)| SerializedNode { id: *id, node: node.clone() }).collect(),
+            connections: self.connections.iter().copied().collect(),
+        };
+        serde_json::to_string_pretty(&document).map_err(|error| GraphError::Serialization(error.to_string()))
+    }
+
+    /// Load a graph transactionally. Invalid schemas, duplicate IDs, dangling edges,
+    /// type mismatches, and cycles are rejected without exposing a partial graph.
+    pub fn from_json(json: &str) -> Result<Self, GraphError> {
+        let document: GraphDocument = serde_json::from_str(json)
+            .map_err(|error| GraphError::Serialization(error.to_string()))?;
+        if document.schema_version != 1 { return Err(GraphError::UnsupportedSchema(document.schema_version)); }
+        let mut graph = Self::new();
+        let mut maximum_id = 0;
+        for record in document.nodes {
+            if record.id.0 == 0 || graph.nodes.insert(record.id, record.node).is_some() {
+                return Err(GraphError::Serialization("node IDs must be unique and nonzero".into()));
+            }
+            maximum_id = maximum_id.max(record.id.0);
+        }
+        if document.next_id == 0 || document.next_id <= maximum_id {
+            return Err(GraphError::Serialization("next_id must exceed every persisted node ID".into()));
+        }
+        graph.next_id = document.next_id;
+        for connection in document.connections { graph.connect(connection)?; }
+        Ok(graph)
+    }
+
+    pub fn add_node(&mut self, node: Node) -> Result<NodeId, GraphError> {
+        let id = NodeId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).ok_or(GraphError::IdExhausted)?;
+        self.nodes.insert(id, node);
+        Ok(id)
+    }
+
+    pub fn remove_node(&mut self, id: NodeId) -> Result<Node, GraphError> {
+        let node = self.nodes.remove(&id).ok_or(GraphError::UnknownNode(id))?;
+        self.connections.retain(|c| c.source != id && c.destination != id);
+        Ok(node)
+    }
+
+    #[must_use]
+    pub fn node(&self, id: NodeId) -> Option<&Node> { self.nodes.get(&id) }
+
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> { self.nodes.get_mut(&id) }
+
+    #[must_use]
+    pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> { self.nodes.iter().map(|(id, node)| (*id, node)) }
+
+    #[must_use]
+    pub fn connections(&self) -> impl Iterator<Item = &Connection> { self.connections.iter() }
+
+    pub fn connect(&mut self, connection: Connection) -> Result<(), GraphError> {
+        let source = self.nodes.get(&connection.source).ok_or(GraphError::UnknownNode(connection.source))?;
+        let destination = self.nodes.get(&connection.destination).ok_or(GraphError::UnknownNode(connection.destination))?;
+        let source_type = source.outputs.get(connection.source_port as usize)
+            .ok_or(GraphError::InvalidPort { node: connection.source, port: connection.source_port })?;
+        let destination_type = destination.inputs.get(connection.destination_port as usize)
+            .ok_or(GraphError::InvalidPort { node: connection.destination, port: connection.destination_port })?;
+        if source_type != destination_type {
+            return Err(GraphError::PortTypeMismatch { source: source_type.clone(), destination: destination_type.clone() });
+        }
+        if self.connections.contains(&connection) { return Ok(()); }
+        if self.connections.iter().any(|c| c.destination == connection.destination && c.destination_port == connection.destination_port) {
+            return Err(GraphError::InputAlreadyConnected { node: connection.destination, port: connection.destination_port });
+        }
+
+        // Check cycle before commit so a failed mutation never leaves partial state.
+        if connection.source == connection.destination || self.reachable(connection.destination, connection.source) {
+            return Err(GraphError::Cycle);
+        }
+        self.connections.insert(connection);
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, connection: Connection) -> bool { self.connections.remove(&connection) }
+
+    /// Return a deterministic topological order, or `Cycle` if invariants were violated.
+    pub fn topological_order(&self) -> Result<Vec<NodeId>, GraphError> {
+        let mut indegree: BTreeMap<NodeId, usize> = self.nodes.keys().map(|id| (*id, 0)).collect();
+        let mut outgoing: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for edge in &self.connections {
+            *indegree.get_mut(&edge.destination).ok_or(GraphError::UnknownNode(edge.destination))? += 1;
+            outgoing.entry(edge.source).or_default().push(edge.destination);
+        }
+        let mut ready: VecDeque<NodeId> = indegree.iter().filter_map(|(id, degree)| (*degree == 0).then_some(*id)).collect();
+        let mut result = Vec::with_capacity(self.nodes.len());
+        while let Some(id) = ready.pop_front() {
+            result.push(id);
+            if let Some(neighbors) = outgoing.get(&id) {
+                for neighbor in neighbors {
+                    let degree = indegree.get_mut(neighbor).ok_or(GraphError::UnknownNode(*neighbor))?;
+                    *degree -= 1;
+                    if *degree == 0 { ready.push_back(*neighbor); }
+                }
+            }
+        }
+        if result.len() == self.nodes.len() { Ok(result) } else { Err(GraphError::Cycle) }
+    }
+
+    /// Return all downstream nodes, including the root, in breadth-first order.
+    #[must_use]
+    pub fn downstream(&self, root: NodeId) -> Vec<NodeId> {
+        if !self.nodes.contains_key(&root) { return Vec::new(); }
+        let mut visited = BTreeSet::from([root]);
+        let mut queue = VecDeque::from([root]);
+        let mut result = Vec::new();
+        while let Some(id) = queue.pop_front() {
+            result.push(id);
+            for edge in self.connections.iter().filter(|edge| edge.source == id) {
+                if visited.insert(edge.destination) { queue.push_back(edge.destination); }
+            }
+        }
+        result
+    }
+
+    fn reachable(&self, from: NodeId, target: NodeId) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::from([from]);
+        while let Some(id) = queue.pop_front() {
+            if id == target { return true; }
+            if !visited.insert(id) { continue; }
+            queue.extend(self.connections.iter().filter(|edge| edge.source == id).map(|edge| edge.destination));
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn number_node(name: &str) -> Node { Node::new(name, vec!["number".into()], vec!["number".into()]) }
+    fn edge(source: NodeId, destination: NodeId) -> Connection {
+        Connection { source, source_port: 0, destination, destination_port: 0 }
+    }
+
+    #[test]
+    fn connects_and_sorts_deterministically() {
+        let mut graph = Graph::new();
+        let a = graph.add_node(number_node("a")).unwrap();
+        let b = graph.add_node(number_node("b")).unwrap();
+        let c = graph.add_node(number_node("c")).unwrap();
+        graph.connect(edge(a, c)).unwrap();
+        graph.connect(edge(a, b)).unwrap();
+        assert_eq!(graph.topological_order().unwrap(), vec![a, b, c]);
+    }
+
+    #[test]
+    fn rejects_cycles_without_mutating_graph() {
+        let mut graph = Graph::new();
+        let a = graph.add_node(number_node("a")).unwrap();
+        let b = graph.add_node(number_node("b")).unwrap();
+        graph.connect(edge(a, b)).unwrap();
+        assert_eq!(graph.connect(edge(b, a)), Err(GraphError::Cycle));
+        assert_eq!(graph.connections().count(), 1);
+    }
+
+    #[test]
+    fn validates_types_ports_and_single_input() {
+        let mut graph = Graph::new();
+        let source = graph.add_node(Node::new("source", vec![], vec!["text".into()])).unwrap();
+        let sink = graph.add_node(Node::new("sink", vec!["number".into()], vec![])).unwrap();
+        assert!(matches!(graph.connect(edge(source, sink)), Err(GraphError::PortTypeMismatch { .. })));
+        let missing = Connection { source, source_port: 2, destination: sink, destination_port: 0 };
+        assert!(matches!(graph.connect(missing), Err(GraphError::InvalidPort { .. })));
+    }
+
+    #[test]
+    fn versioned_json_round_trip_preserves_graph() {
+        let mut graph = Graph::new();
+        let source = graph.add_node(Node::new("source", vec![], vec!["number".into()])).unwrap();
+        let sink = graph.add_node(Node::new("sink", vec!["number".into()], vec![])).unwrap();
+        graph.connect(Connection { source, source_port: 0, destination: sink, destination_port: 0 }).unwrap();
+        let restored = Graph::from_json(&graph.to_json().unwrap()).unwrap();
+        assert_eq!(restored.nodes().map(|(id, node)| (id, node.name().to_owned())).collect::<Vec<_>>(),
+                   graph.nodes().map(|(id, node)| (id, node.name().to_owned())).collect::<Vec<_>>());
+        assert_eq!(restored.connections().count(), 1);
+    }
+
+    #[test]
+    fn rejects_unknown_schema_version() {
+        let json = r#"{"schema_version":99,"next_id":1,"nodes":[],"connections":[]}"#;
+        assert_eq!(Graph::from_json(json).unwrap_err(), GraphError::UnsupportedSchema(99));
+    }
+
+    #[test]
+    fn removes_incident_edges_and_traverses_dependents() {
+        let mut graph = Graph::new();
+        let a = graph.add_node(number_node("a")).unwrap();
+        let b = graph.add_node(number_node("b")).unwrap();
+        let c = graph.add_node(number_node("c")).unwrap();
+        graph.connect(edge(a, b)).unwrap();
+        graph.connect(edge(b, c)).unwrap();
+        assert_eq!(graph.downstream(a), vec![a, b, c]);
+        graph.remove_node(b).unwrap();
+        assert!(graph.connections().next().is_none());
+    }
+}
