@@ -3,13 +3,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
+use crate::json::{self, JsonError};
 use crate::{Graph, GraphError, Node, NodeId};
 
 /// Runtime value types supported by the portable core. Backend resources are handles,
 /// not raw pointers, and can be added without weakening the core's safety guarantees.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Bool(bool),
     Integer(i64),
@@ -35,6 +34,123 @@ impl Value {
             Self::Matrix4(_) => "matrix4",
             Self::Text(_) => "text",
             Self::Bytes(_) => "bytes",
+        }
+    }
+
+    /// Convert to a portable JSON value using an explicit tagged representation so
+    /// integer, float, vector, and byte values round-trip without coercion.
+    pub fn to_json_value(&self) -> Result<json::Value, JsonError> {
+        use json::Value as Json;
+        let mut object = Json::object();
+        object.insert("type", Json::string(self.type_name()))?;
+        let payload = match self {
+            Self::Bool(value) => Json::Bool(*value),
+            Self::Integer(value) => Json::number(*value as f64)?,
+            Self::Number(value) => Json::number(*value)?,
+            Self::Vector2(v) => Json::Array(
+                v.iter()
+                    .map(|value| Json::number(f64::from(*value)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Vector3(v) => Json::Array(
+                v.iter()
+                    .map(|value| Json::number(f64::from(*value)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Quaternion(v) => Json::Array(
+                v.iter()
+                    .map(|value| Json::number(f64::from(*value)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Matrix4(v) => Json::Array(
+                v.iter()
+                    .map(|value| Json::number(f64::from(*value)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Text(value) => Json::string(value),
+            Self::Bytes(value) => Json::Array(
+                value
+                    .iter()
+                    .map(|byte| Json::number(f64::from(*byte)))
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        object.insert("value", payload)?;
+        Ok(object)
+    }
+
+    pub fn from_json_value(value: &json::Value) -> Result<Self, JsonError> {
+        use json::Value as Json;
+        let kind = value
+            .get("type")
+            .and_then(Json::as_str)
+            .ok_or(JsonError::MissingField("type".into()))?;
+        let payload = value
+            .get("value")
+            .ok_or_else(|| JsonError::MissingField("value".into()))?;
+        let float_array = |length: usize| -> Result<Vec<f32>, JsonError> {
+            let array = payload.as_array().ok_or(JsonError::Type)?;
+            if array.len() != length {
+                return Err(JsonError::Type);
+            }
+            array
+                .iter()
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .map(|number| number as f32)
+                        .or(match value {
+                            Json::Number(number) => Some(*number as f32),
+                            _ => None,
+                        })
+                        .ok_or(JsonError::Type)
+                })
+                .collect()
+        };
+        match kind {
+            "bool" => match payload {
+                Json::Bool(value) => Ok(Self::Bool(*value)),
+                _ => Err(JsonError::Type),
+            },
+            "integer" => payload
+                .as_u64()
+                .map(|value| Self::Integer(value as i64))
+                .ok_or(JsonError::Type),
+            "number" => match payload {
+                Json::Number(value) => Ok(Self::Number(*value)),
+                _ => Err(JsonError::Type),
+            },
+            "vec2" => {
+                let v = float_array(2)?;
+                Ok(Self::Vector2([v[0], v[1]]))
+            }
+            "vec3" => {
+                let v = float_array(3)?;
+                Ok(Self::Vector3([v[0], v[1], v[2]]))
+            }
+            "quaternion" => {
+                let v = float_array(4)?;
+                Ok(Self::Quaternion([v[0], v[1], v[2], v[3]]))
+            }
+            "matrix4" => {
+                let v = float_array(16)?;
+                let mut matrix = [0.0; 16];
+                matrix.copy_from_slice(&v);
+                Ok(Self::Matrix4(matrix))
+            }
+            "text" => Ok(Self::Text(payload.as_str().ok_or(JsonError::Type)?.into())),
+            "bytes" => {
+                let array = payload.as_array().ok_or(JsonError::Type)?;
+                array
+                    .iter()
+                    .map(|value| {
+                        u8::try_from(value.as_u64().ok_or(JsonError::Type)?)
+                            .map_err(|_| JsonError::Type)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Self::Bytes)
+            }
+            _ => Err(JsonError::Type),
         }
     }
 }

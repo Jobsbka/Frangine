@@ -14,13 +14,12 @@
     clippy::unnecessary_wraps,
     clippy::many_single_char_names,
     clippy::similar_names,
-    clippy::needless_range_loop
+    clippy::needless_range_loop,
+    clippy::needless_pass_by_value
 )]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-
-use serde::{Deserialize, Serialize};
 
 pub mod assets;
 pub mod audio;
@@ -32,6 +31,7 @@ pub mod factory;
 pub mod game;
 pub mod headless;
 pub mod input;
+pub mod json;
 pub mod math;
 pub mod nodes;
 pub mod render;
@@ -42,8 +42,7 @@ pub mod ui;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
 
 /// Stable identifier assigned to a node for the lifetime of a graph.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NodeId(u64);
 
 impl NodeId {
@@ -54,7 +53,7 @@ impl NodeId {
 }
 
 /// A directed connection between a source output and destination input.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Connection {
     pub source: NodeId,
     pub source_port: u32,
@@ -103,12 +102,11 @@ impl fmt::Display for GraphError {
 impl std::error::Error for GraphError {}
 
 /// A compute node with declared port types. Payload and execution remain backend-owned.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     name: String,
     inputs: Vec<String>,
     outputs: Vec<String>,
-    #[serde(default)]
     parameters: BTreeMap<String, Value>,
 }
 
@@ -156,20 +154,6 @@ pub struct Graph {
     next_id: u64,
 }
 
-#[derive(Deserialize, Serialize)]
-struct SerializedNode {
-    id: NodeId,
-    node: Node,
-}
-
-#[derive(Deserialize, Serialize)]
-struct GraphDocument {
-    schema_version: u32,
-    next_id: u64,
-    nodes: Vec<SerializedNode>,
-    connections: Vec<Connection>,
-}
-
 impl Default for Graph {
     fn default() -> Self {
         Self {
@@ -186,51 +170,124 @@ impl Graph {
         Self::default()
     }
 
-    /// Serialize using a versioned, stable JSON schema.
+    /// Serialize using a versioned, stable JSON schema with the engine's own writer.
     pub fn to_json(&self) -> Result<String, GraphError> {
-        let document = GraphDocument {
-            schema_version: 1,
-            next_id: self.next_id,
-            nodes: self
-                .nodes
-                .iter()
-                .map(|(id, node)| SerializedNode {
-                    id: *id,
-                    node: node.clone(),
-                })
-                .collect(),
-            connections: self.connections.iter().copied().collect(),
-        };
-        serde_json::to_string_pretty(&document)
-            .map_err(|error| GraphError::Serialization(error.to_string()))
+        use json::Value as Json;
+        let mut document = Json::object();
+        document
+            .insert("schema_version", Json::number(1.0).map_err(json_error)?)
+            .map_err(json_error)?;
+        document
+            .insert(
+                "next_id",
+                Json::number(self.next_id as f64).map_err(json_error)?,
+            )
+            .map_err(json_error)?;
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        for (id, node) in &self.nodes {
+            let mut record = Json::object();
+            record
+                .insert("id", Json::number(id.get() as f64).map_err(json_error)?)
+                .map_err(json_error)?;
+            record
+                .insert("node", node_to_json(node)?)
+                .map_err(json_error)?;
+            nodes.push(record);
+        }
+        document
+            .insert("nodes", Json::Array(nodes))
+            .map_err(json_error)?;
+        let connections = self
+            .connections
+            .iter()
+            .map(|connection| {
+                let mut value = Json::object();
+                value
+                    .insert(
+                        "source",
+                        Json::number(connection.source.get() as f64).map_err(json_error)?,
+                    )
+                    .map_err(json_error)?;
+                value
+                    .insert(
+                        "source_port",
+                        Json::number(f64::from(connection.source_port)).map_err(json_error)?,
+                    )
+                    .map_err(json_error)?;
+                value
+                    .insert(
+                        "destination",
+                        Json::number(connection.destination.get() as f64).map_err(json_error)?,
+                    )
+                    .map_err(json_error)?;
+                value
+                    .insert(
+                        "destination_port",
+                        Json::number(f64::from(connection.destination_port)).map_err(json_error)?,
+                    )
+                    .map_err(json_error)?;
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>, GraphError>>()?;
+        document
+            .insert("connections", Json::Array(connections))
+            .map_err(json_error)?;
+        json::to_string_pretty(&document).map_err(json_error)
     }
 
     /// Load a graph transactionally. Invalid schemas, duplicate IDs, dangling edges,
     /// type mismatches, and cycles are rejected without exposing a partial graph.
-    pub fn from_json(json: &str) -> Result<Self, GraphError> {
-        let document: GraphDocument = serde_json::from_str(json)
-            .map_err(|error| GraphError::Serialization(error.to_string()))?;
-        if document.schema_version != 1 {
-            return Err(GraphError::UnsupportedSchema(document.schema_version));
+    pub fn from_json(text: &str) -> Result<Self, GraphError> {
+        use json::Value as Json;
+        let document = json::parse(text).map_err(json_error)?;
+        let version = document
+            .get("schema_version")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| GraphError::Serialization("missing schema_version".into()))?;
+        if version != 1 {
+            return Err(GraphError::UnsupportedSchema(version as u32));
         }
+        let next_id = document
+            .get("next_id")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| GraphError::Serialization("missing next_id".into()))?;
+        let records = document
+            .get("nodes")
+            .and_then(Json::as_array)
+            .ok_or_else(|| GraphError::Serialization("missing nodes".into()))?;
+        let edges = document
+            .get("connections")
+            .and_then(Json::as_array)
+            .ok_or_else(|| GraphError::Serialization("missing connections".into()))?;
         let mut graph = Self::new();
         let mut maximum_id = 0;
-        for record in document.nodes {
-            if record.id.0 == 0 || graph.nodes.insert(record.id, record.node).is_some() {
+        for record in records {
+            let id = NodeId(
+                record
+                    .get("id")
+                    .and_then(Json::as_u64)
+                    .ok_or_else(|| GraphError::Serialization("invalid node id".into()))?,
+            );
+            let node = node_from_json(
+                record
+                    .get("node")
+                    .ok_or_else(|| GraphError::Serialization("missing node payload".into()))?,
+            )?;
+            if id.get() == 0 || graph.nodes.insert(id, node).is_some() {
                 return Err(GraphError::Serialization(
                     "node IDs must be unique and nonzero".into(),
                 ));
             }
-            maximum_id = maximum_id.max(record.id.0);
+            maximum_id = maximum_id.max(id.get());
         }
-        if document.next_id == 0 || document.next_id <= maximum_id {
+        if next_id == 0 || next_id <= maximum_id {
             return Err(GraphError::Serialization(
                 "next_id must exceed every persisted node ID".into(),
             ));
         }
-        graph.next_id = document.next_id;
-        for connection in document.connections {
-            graph.connect(connection)?;
+        graph.next_id = next_id;
+        for edge in edges {
+            graph.connect(connection_from_json(edge)?)?;
         }
         Ok(graph)
     }
@@ -505,6 +562,86 @@ impl Graph {
         }
         false
     }
+}
+
+fn json_error(error: json::JsonError) -> GraphError {
+    GraphError::Serialization(error.to_string())
+}
+
+fn node_to_json(node: &Node) -> Result<json::Value, GraphError> {
+    use json::Value as Json;
+    let mut value = Json::object();
+    value
+        .insert("name", Json::string(&node.name))
+        .map_err(json_error)?;
+    value
+        .insert(
+            "inputs",
+            Json::Array(node.inputs.iter().cloned().map(Json::string).collect()),
+        )
+        .map_err(json_error)?;
+    value
+        .insert(
+            "outputs",
+            Json::Array(node.outputs.iter().cloned().map(Json::string).collect()),
+        )
+        .map_err(json_error)?;
+    let mut parameters = Vec::with_capacity(node.parameters.len());
+    for (key, parameter) in &node.parameters {
+        parameters.push((key.clone(), parameter.to_json_value().map_err(json_error)?));
+    }
+    value
+        .insert("parameters", Json::Object(parameters))
+        .map_err(json_error)?;
+    Ok(value)
+}
+
+fn node_from_json(value: &json::Value) -> Result<Node, GraphError> {
+    use json::Value as Json;
+    let name = value
+        .get("name")
+        .and_then(Json::as_str)
+        .ok_or_else(|| GraphError::Serialization("missing node name".into()))?;
+    let string_list = |field: &str| -> Result<Vec<String>, GraphError> {
+        let array = value
+            .get(field)
+            .and_then(Json::as_array)
+            .ok_or_else(|| GraphError::Serialization(format!("missing node {field}")))?;
+        array
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| GraphError::Serialization(format!("invalid node {field}")))
+            })
+            .collect()
+    };
+    let mut node = Node::new(name, string_list("inputs")?, string_list("outputs")?);
+    if let Some(entries) = value.get("parameters").and_then(Json::as_object) {
+        for (key, parameter) in entries {
+            node.set_parameter(key, Value::from_json_value(parameter).map_err(json_error)?);
+        }
+    }
+    Ok(node)
+}
+
+fn connection_from_json(value: &json::Value) -> Result<Connection, GraphError> {
+    use json::Value as Json;
+    let field = |name: &str| -> Result<u64, GraphError> {
+        value
+            .get(name)
+            .and_then(Json::as_u64)
+            .ok_or_else(|| GraphError::Serialization(format!("invalid connection {name}")))
+    };
+    Ok(Connection {
+        source: NodeId(field("source")?),
+        source_port: u32::try_from(field("source_port")?)
+            .map_err(|_| GraphError::Serialization("connection source_port out of range".into()))?,
+        destination: NodeId(field("destination")?),
+        destination_port: u32::try_from(field("destination_port")?).map_err(|_| {
+            GraphError::Serialization("connection destination_port out of range".into())
+        })?,
+    })
 }
 
 #[cfg(test)]

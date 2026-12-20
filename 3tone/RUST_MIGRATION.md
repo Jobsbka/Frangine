@@ -1,6 +1,8 @@
 # Rust migration and release hardening
 
-The existing engine is a C++17 application with rendering, audio, game, UI, and a node graph. A complete rewrite is a sequence of independently testable migrations, not a safe one-shot replacement. This first slice adds a dependency-free Rust crate and moves the graph's foundational data model and invariants to Rust. The C++ application remains intact during the transition.
+3Tone is an independent, cross-platform engine (PC, consoles, mobile). The Rust crate is the future of the engine: all engine systems are hand-written with no third-party dependencies; only system render/audio/window APIs are integrated at the platform boundary, through hand-written adapters. The legacy C++ tree remains in the repository but is not the migration target and is not linked into the Rust build.
+
+A complete rewrite is a sequence of independently testable migrations, not a safe one-shot replacement. This slice moves the graph's foundational data model, persistence, and invariants to Rust. Persistence uses the engine's own strict RFC 8259 JSON reader/writer (`json.rs`), so the core builds with only the Rust standard library.
 
 ## Current Rust slice
 
@@ -16,7 +18,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Persistable node parameters, a validated node-definition factory, and reusable built-in kernels for scalar constants/arithmetic, gain, 3D vector operations, and quaternion interpolation.
 - A dependency-free column-major 3D math layer with vector normalization, quaternions, slerp, and matrix transforms.
 - A Rust biquad DSP implementation covering all seven existing filter modes, parameter validation, reset, and allocation-free block processing.
-- Versioned JSON graph persistence with transactional loading, ID validation, and rejection of unsupported schema versions.
+- Versioned JSON graph persistence with transactional loading, ID validation, and rejection of unsupported schema versions, backed by a hand-written strict JSON parser/writer (no `serde`/`serde_json`; depth, length, duplicate-key, and malformed-number validation).
 - Platform-neutral scene/object state and input event snapshots, ready for native window/input adapters without embedding GLFW types in engine logic.
 - Checked camera projection/view math, render scenes, an owned command buffer with lifecycle validation, renderer backend contracts, and generational resource handles that reject stale GPU/audio references.
 - Validated interleaved PCM buffers and audio device/backend contracts; audio callbacks explicitly carry real-time safety requirements.
@@ -34,7 +36,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 3. **Audio** — preserve real-time constraints; no allocation, locks, or panics on the audio callback. Compare DSP output against reference fixtures.
 4. **Rendering** — separate renderer API from backend; port resource lifetimes before GPU implementation. Require headless tests and backend smoke tests.
 5. **Game and UI** — entity/scene lifecycle, input routing, and examples.
-6. **Cutover and release** — remove old C++ only after feature parity, documented migration of user data, clean builds on supported platforms, CI, tests, and a reproducible release artifact.
+6. **Cutover and release** — retire the C++ tree only after feature parity, documented migration of user data, clean builds on supported platforms/consoles/mobile, CI, tests, and a reproducible release artifact. Platform adapters (system window/render/audio APIs) are added per target while the core stays dependency-free.
 
 ## Release gates (not yet met)
 
