@@ -55,7 +55,7 @@ impl AudioAsset {
         let mut offset=12;
         let mut format=None;
         let mut data=None;
-        while offset.checked_add(8).is_some_and(|chunk_header_end| chunk_header_end<=end) {
+        while offset <= end && end - offset >= 8 {
             let chunk_id=&bytes[offset..offset+4];
             let length=u32::from_le_bytes(bytes[offset+4..offset+8].try_into().map_err(|_|AudioAssetError::InvalidFormat)?) as usize;
             let start=offset+8;

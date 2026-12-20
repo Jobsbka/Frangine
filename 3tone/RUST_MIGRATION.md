@@ -4,23 +4,27 @@ The existing engine is a C++17 application with rendering, audio, game, UI, and 
 
 ## Current Rust slice
 
+The Rust CLI supports `threetone --version`, `threetone validate-graph <file.json>`, and `threetone run-graph <file.json>` for portable core graphs.
+
 - Safe, deterministic graph storage with stable IDs.
 - Port bounds/type checking and one connection per input.
 - Cycle rejection that leaves the graph unchanged on failure.
 - Topological ordering, downstream invalidation traversal, node removal.
 - Unit tests for core graph invariants.
-- A deterministic graph executor with typed runtime values, per-node or reusable kind-level kernels, and checked input/output contracts.
-- An explicit extensible type-conversion registry with checked integer/number conversions and custom conversion validation.
-- Persistable node parameters and reusable built-in kernels for integer/float constants, checked integer addition, numeric addition, and gain.
+- A deterministic graph executor with typed runtime values, per-node or reusable kind-level kernels, checked input/output contracts, targeted root/subgraph evaluation, and a bounded-worker parallel DAG mode for independent topological layers.
+- An explicit extensible type-conversion registry with checked integer/number conversions, validated custom conversions, and atomic insertion of serializable converter nodes into graphs.
+- Persistable node parameters, a validated node-definition factory, and reusable built-in kernels for scalar constants/arithmetic, gain, 3D vector operations, and quaternion interpolation.
+- A dependency-free column-major 3D math layer with vector normalization, quaternions, slerp, and matrix transforms.
 - A Rust biquad DSP implementation covering all seven existing filter modes, parameter validation, reset, and allocation-free block processing.
 - Versioned JSON graph persistence with transactional loading, ID validation, and rejection of unsupported schema versions.
 - Platform-neutral scene/object state and input event snapshots, ready for native window/input adapters without embedding GLFW types in engine logic.
-- Checked camera projection/view math, render scenes, an owned command buffer with lifecycle validation, and renderer backend contracts that keep OpenGL/Vulkan integration outside the portable core.
+- Checked camera projection/view math, render scenes, an owned command buffer with lifecycle validation, renderer backend contracts, and generational resource handles that reject stale GPU/audio references.
 - Validated interleaved PCM buffers and audio device/backend contracts; audio callbacks explicitly carry real-time safety requirements.
 - Audio node processors for sine/noise generation, gain, multichannel mixing, constant-power panning, and per-channel biquad filtering; processing uses caller-owned buffers without callback-time allocation.
 - WAV asset import (PCM16 and IEEE float32) and float32 WAV export with chunk-boundary, alignment, size, and loop-metadata validation.
 - CPU-side texture/mesh assets with bounded, versioned little-endian formats, mesh validation, typed concurrent caches, and filesystem persistence.
 - A host-driven game loop with clamped frame deltas and guaranteed shutdown on returned errors, plus UI button/slider interaction and linear layout primitives.
+- A deterministic, headless Doodle Jump gameplay simulation with seeded platform generation, collision/jump handling, scrolling, score, and frame-time validation.
 
 ## Migration order
 
