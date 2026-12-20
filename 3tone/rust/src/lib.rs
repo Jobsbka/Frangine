@@ -27,16 +27,16 @@ pub mod audio;
 pub mod audio_asset;
 pub mod audio_nodes;
 pub mod dsp;
+pub mod examples;
 pub mod factory;
 pub mod game;
 pub mod headless;
-pub mod examples;
 pub mod input;
 pub mod math;
+pub mod nodes;
 pub mod render;
 pub mod resource;
 pub mod runtime;
-pub mod nodes;
 pub mod types;
 pub mod ui;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
@@ -48,7 +48,9 @@ pub struct NodeId(u64);
 
 impl NodeId {
     #[must_use]
-    pub const fn get(self) -> u64 { self.0 }
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// A directed connection between a source output and destination input.
@@ -76,12 +78,23 @@ impl fmt::Display for GraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownNode(id) => write!(f, "unknown node {}", id.get()),
-            Self::InvalidPort { node, port } => write!(f, "invalid port {port} on node {}", node.get()),
-            Self::PortTypeMismatch { source, destination } => write!(f, "cannot connect {source} to {destination}"),
-            Self::InputAlreadyConnected { node, port } => write!(f, "input {port} on node {} is already connected", node.get()),
+            Self::InvalidPort { node, port } => {
+                write!(f, "invalid port {port} on node {}", node.get())
+            }
+            Self::PortTypeMismatch {
+                source,
+                destination,
+            } => write!(f, "cannot connect {source} to {destination}"),
+            Self::InputAlreadyConnected { node, port } => write!(
+                f,
+                "input {port} on node {} is already connected",
+                node.get()
+            ),
             Self::Cycle => f.write_str("connection would create a cycle"),
             Self::IdExhausted => f.write_str("node identifier space exhausted"),
-            Self::UnsupportedSchema(version) => write!(f, "unsupported graph schema version {version}"),
+            Self::UnsupportedSchema(version) => {
+                write!(f, "unsupported graph schema version {version}")
+            }
             Self::Serialization(message) => write!(f, "graph serialization error: {message}"),
         }
     }
@@ -102,20 +115,33 @@ pub struct Node {
 impl Node {
     #[must_use]
     pub fn new(name: impl Into<String>, inputs: Vec<String>, outputs: Vec<String>) -> Self {
-        Self { name: name.into(), inputs, outputs, parameters: BTreeMap::new() }
+        Self {
+            name: name.into(),
+            inputs,
+            outputs,
+            parameters: BTreeMap::new(),
+        }
     }
 
     #[must_use]
-    pub fn name(&self) -> &str { &self.name }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 
     #[must_use]
-    pub fn input_types(&self) -> &[String] { &self.inputs }
+    pub fn input_types(&self) -> &[String] {
+        &self.inputs
+    }
 
     #[must_use]
-    pub fn output_types(&self) -> &[String] { &self.outputs }
+    pub fn output_types(&self) -> &[String] {
+        &self.outputs
+    }
 
     #[must_use]
-    pub fn parameter(&self, name: &str) -> Option<&Value> { self.parameters.get(name) }
+    pub fn parameter(&self, name: &str) -> Option<&Value> {
+        self.parameters.get(name)
+    }
 
     pub fn set_parameter(&mut self, name: impl Into<String>, value: Value) -> Option<Value> {
         self.parameters.insert(name.into(), value)
@@ -131,7 +157,10 @@ pub struct Graph {
 }
 
 #[derive(Deserialize, Serialize)]
-struct SerializedNode { id: NodeId, node: Node }
+struct SerializedNode {
+    id: NodeId,
+    node: Node,
+}
 
 #[derive(Deserialize, Serialize)]
 struct GraphDocument {
@@ -142,22 +171,38 @@ struct GraphDocument {
 }
 
 impl Default for Graph {
-    fn default() -> Self { Self { nodes: BTreeMap::new(), connections: BTreeSet::new(), next_id: 1 } }
+    fn default() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            connections: BTreeSet::new(),
+            next_id: 1,
+        }
+    }
 }
 
 impl Graph {
     #[must_use]
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Serialize using a versioned, stable JSON schema.
     pub fn to_json(&self) -> Result<String, GraphError> {
         let document = GraphDocument {
             schema_version: 1,
             next_id: self.next_id,
-            nodes: self.nodes.iter().map(|(id, node)| SerializedNode { id: *id, node: node.clone() }).collect(),
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(id, node)| SerializedNode {
+                    id: *id,
+                    node: node.clone(),
+                })
+                .collect(),
             connections: self.connections.iter().copied().collect(),
         };
-        serde_json::to_string_pretty(&document).map_err(|error| GraphError::Serialization(error.to_string()))
+        serde_json::to_string_pretty(&document)
+            .map_err(|error| GraphError::Serialization(error.to_string()))
     }
 
     /// Load a graph transactionally. Invalid schemas, duplicate IDs, dangling edges,
@@ -165,20 +210,28 @@ impl Graph {
     pub fn from_json(json: &str) -> Result<Self, GraphError> {
         let document: GraphDocument = serde_json::from_str(json)
             .map_err(|error| GraphError::Serialization(error.to_string()))?;
-        if document.schema_version != 1 { return Err(GraphError::UnsupportedSchema(document.schema_version)); }
+        if document.schema_version != 1 {
+            return Err(GraphError::UnsupportedSchema(document.schema_version));
+        }
         let mut graph = Self::new();
         let mut maximum_id = 0;
         for record in document.nodes {
             if record.id.0 == 0 || graph.nodes.insert(record.id, record.node).is_some() {
-                return Err(GraphError::Serialization("node IDs must be unique and nonzero".into()));
+                return Err(GraphError::Serialization(
+                    "node IDs must be unique and nonzero".into(),
+                ));
             }
             maximum_id = maximum_id.max(record.id.0);
         }
         if document.next_id == 0 || document.next_id <= maximum_id {
-            return Err(GraphError::Serialization("next_id must exceed every persisted node ID".into()));
+            return Err(GraphError::Serialization(
+                "next_id must exceed every persisted node ID".into(),
+            ));
         }
         graph.next_id = document.next_id;
-        for connection in document.connections { graph.connect(connection)?; }
+        for connection in document.connections {
+            graph.connect(connection)?;
+        }
         Ok(graph)
     }
 
@@ -191,37 +244,87 @@ impl Graph {
 
     pub fn remove_node(&mut self, id: NodeId) -> Result<Node, GraphError> {
         let node = self.nodes.remove(&id).ok_or(GraphError::UnknownNode(id))?;
-        self.connections.retain(|c| c.source != id && c.destination != id);
+        self.connections
+            .retain(|c| c.source != id && c.destination != id);
         Ok(node)
     }
 
     #[must_use]
-    pub fn node(&self, id: NodeId) -> Option<&Node> { self.nodes.get(&id) }
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(&id)
+    }
 
-    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> { self.nodes.get_mut(&id) }
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        self.nodes.get_mut(&id)
+    }
 
-    #[must_use] pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> { self.nodes.iter().map(|(id, node)| (*id, node)) }
+    pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> {
+        self.nodes.iter().map(|(id, node)| (*id, node))
+    }
 
-    #[must_use] pub fn connections(&self) -> impl Iterator<Item = &Connection> { self.connections.iter() }
+    pub fn connections(&self) -> impl Iterator<Item = &Connection> {
+        self.connections.iter()
+    }
 
     /// Connect mismatched port types through a registered converter node. The mutation
     /// is rolled back (including the intermediate node) if either edge is invalid.
-    pub fn connect_converting(&mut self, connection: Connection, converters: &types::TypeRegistry) -> Result<(), GraphError> {
-        let source = self.nodes.get(&connection.source).ok_or(GraphError::UnknownNode(connection.source))?;
-        let destination = self.nodes.get(&connection.destination).ok_or(GraphError::UnknownNode(connection.destination))?;
-        let source_type = source.outputs.get(connection.source_port as usize)
-            .ok_or(GraphError::InvalidPort { node: connection.source, port: connection.source_port })?.clone();
-        let destination_type = destination.inputs.get(connection.destination_port as usize)
-            .ok_or(GraphError::InvalidPort { node: connection.destination, port: connection.destination_port })?.clone();
-        if source_type == destination_type { return self.connect(connection); }
-        if !converters.can_convert(&source_type, &destination_type) {
-            return Err(GraphError::PortTypeMismatch { source: source_type, destination: destination_type });
+    pub fn connect_converting(
+        &mut self,
+        connection: Connection,
+        converters: &types::TypeRegistry,
+    ) -> Result<(), GraphError> {
+        let source = self
+            .nodes
+            .get(&connection.source)
+            .ok_or(GraphError::UnknownNode(connection.source))?;
+        let destination = self
+            .nodes
+            .get(&connection.destination)
+            .ok_or(GraphError::UnknownNode(connection.destination))?;
+        let source_type = source
+            .outputs
+            .get(connection.source_port as usize)
+            .ok_or(GraphError::InvalidPort {
+                node: connection.source,
+                port: connection.source_port,
+            })?
+            .clone();
+        let destination_type = destination
+            .inputs
+            .get(connection.destination_port as usize)
+            .ok_or(GraphError::InvalidPort {
+                node: connection.destination,
+                port: connection.destination_port,
+            })?
+            .clone();
+        if source_type == destination_type {
+            return self.connect(connection);
         }
-        let mut converter = Node::new("Convert", vec![source_type.clone()], vec![destination_type.clone()]);
+        if !converters.can_convert(&source_type, &destination_type) {
+            return Err(GraphError::PortTypeMismatch {
+                source: source_type,
+                destination: destination_type,
+            });
+        }
+        let mut converter = Node::new(
+            "Convert",
+            vec![source_type.clone()],
+            vec![destination_type.clone()],
+        );
         converter.set_parameter("target", Value::Text(destination_type));
         let converter_id = self.add_node(converter)?;
-        let first = Connection { source: connection.source, source_port: connection.source_port, destination: converter_id, destination_port: 0 };
-        let second = Connection { source: converter_id, source_port: 0, destination: connection.destination, destination_port: connection.destination_port };
+        let first = Connection {
+            source: connection.source,
+            source_port: connection.source_port,
+            destination: converter_id,
+            destination_port: 0,
+        };
+        let second = Connection {
+            source: converter_id,
+            source_port: 0,
+            destination: connection.destination,
+            destination_port: connection.destination_port,
+        };
         if let Err(error) = self.connect(first).and_then(|()| self.connect(second)) {
             let _ = self.remove_node(converter_id);
             return Err(error);
@@ -230,69 +333,134 @@ impl Graph {
     }
 
     pub fn connect(&mut self, connection: Connection) -> Result<(), GraphError> {
-        let source = self.nodes.get(&connection.source).ok_or(GraphError::UnknownNode(connection.source))?;
-        let destination = self.nodes.get(&connection.destination).ok_or(GraphError::UnknownNode(connection.destination))?;
-        let source_type = source.outputs.get(connection.source_port as usize)
-            .ok_or(GraphError::InvalidPort { node: connection.source, port: connection.source_port })?;
-        let destination_type = destination.inputs.get(connection.destination_port as usize)
-            .ok_or(GraphError::InvalidPort { node: connection.destination, port: connection.destination_port })?;
+        let source = self
+            .nodes
+            .get(&connection.source)
+            .ok_or(GraphError::UnknownNode(connection.source))?;
+        let destination = self
+            .nodes
+            .get(&connection.destination)
+            .ok_or(GraphError::UnknownNode(connection.destination))?;
+        let source_type =
+            source
+                .outputs
+                .get(connection.source_port as usize)
+                .ok_or(GraphError::InvalidPort {
+                    node: connection.source,
+                    port: connection.source_port,
+                })?;
+        let destination_type = destination
+            .inputs
+            .get(connection.destination_port as usize)
+            .ok_or(GraphError::InvalidPort {
+                node: connection.destination,
+                port: connection.destination_port,
+            })?;
         if source_type != destination_type {
-            return Err(GraphError::PortTypeMismatch { source: source_type.clone(), destination: destination_type.clone() });
+            return Err(GraphError::PortTypeMismatch {
+                source: source_type.clone(),
+                destination: destination_type.clone(),
+            });
         }
-        if self.connections.contains(&connection) { return Ok(()); }
-        if self.connections.iter().any(|c| c.destination == connection.destination && c.destination_port == connection.destination_port) {
-            return Err(GraphError::InputAlreadyConnected { node: connection.destination, port: connection.destination_port });
+        if self.connections.contains(&connection) {
+            return Ok(());
+        }
+        if self.connections.iter().any(|c| {
+            c.destination == connection.destination
+                && c.destination_port == connection.destination_port
+        }) {
+            return Err(GraphError::InputAlreadyConnected {
+                node: connection.destination,
+                port: connection.destination_port,
+            });
         }
 
         // Check cycle before commit so a failed mutation never leaves partial state.
-        if connection.source == connection.destination || self.reachable(connection.destination, connection.source) {
+        if connection.source == connection.destination
+            || self.reachable(connection.destination, connection.source)
+        {
             return Err(GraphError::Cycle);
         }
         self.connections.insert(connection);
         Ok(())
     }
 
-    pub fn disconnect(&mut self, connection: Connection) -> bool { self.connections.remove(&connection) }
+    pub fn disconnect(&mut self, connection: Connection) -> bool {
+        self.connections.remove(&connection)
+    }
 
     /// Return a deterministic topological order, or `Cycle` if invariants were violated.
     pub fn topological_order(&self) -> Result<Vec<NodeId>, GraphError> {
         let mut indegree: BTreeMap<NodeId, usize> = self.nodes.keys().map(|id| (*id, 0)).collect();
         let mut outgoing: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
         for edge in &self.connections {
-            *indegree.get_mut(&edge.destination).ok_or(GraphError::UnknownNode(edge.destination))? += 1;
-            outgoing.entry(edge.source).or_default().push(edge.destination);
+            *indegree
+                .get_mut(&edge.destination)
+                .ok_or(GraphError::UnknownNode(edge.destination))? += 1;
+            outgoing
+                .entry(edge.source)
+                .or_default()
+                .push(edge.destination);
         }
-        let mut ready: VecDeque<NodeId> = indegree.iter().filter_map(|(id, degree)| (*degree == 0).then_some(*id)).collect();
+        let mut ready: VecDeque<NodeId> = indegree
+            .iter()
+            .filter_map(|(id, degree)| (*degree == 0).then_some(*id))
+            .collect();
         let mut result = Vec::with_capacity(self.nodes.len());
         while let Some(id) = ready.pop_front() {
             result.push(id);
             if let Some(neighbors) = outgoing.get(&id) {
                 for neighbor in neighbors {
-                    let degree = indegree.get_mut(neighbor).ok_or(GraphError::UnknownNode(*neighbor))?;
+                    let degree = indegree
+                        .get_mut(neighbor)
+                        .ok_or(GraphError::UnknownNode(*neighbor))?;
                     *degree -= 1;
-                    if *degree == 0 { ready.push_back(*neighbor); }
+                    if *degree == 0 {
+                        ready.push_back(*neighbor);
+                    }
                 }
             }
         }
-        if result.len() == self.nodes.len() { Ok(result) } else { Err(GraphError::Cycle) }
+        if result.len() == self.nodes.len() {
+            Ok(result)
+        } else {
+            Err(GraphError::Cycle)
+        }
     }
 
-    #[must_use] pub fn dependencies(&self, id: NodeId) -> Result<Vec<NodeId>, GraphError> {
-        if !self.nodes.contains_key(&id) { return Err(GraphError::UnknownNode(id)); }
-        Ok(self.connections.iter().filter(|edge| edge.destination==id).map(|edge|edge.source).collect())
+    pub fn dependencies(&self, id: NodeId) -> Result<Vec<NodeId>, GraphError> {
+        if !self.nodes.contains_key(&id) {
+            return Err(GraphError::UnknownNode(id));
+        }
+        Ok(self
+            .connections
+            .iter()
+            .filter(|edge| edge.destination == id)
+            .map(|edge| edge.source)
+            .collect())
     }
 
     /// Return roots and their transitive dependencies for targeted execution.
     pub fn upstream(&self, roots: &[NodeId]) -> Result<BTreeSet<NodeId>, GraphError> {
-        let mut visited=BTreeSet::new();
-        let mut queue=VecDeque::new();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
         for &root in roots {
-            if !self.nodes.contains_key(&root) { return Err(GraphError::UnknownNode(root)); }
-            if visited.insert(root) { queue.push_back(root); }
+            if !self.nodes.contains_key(&root) {
+                return Err(GraphError::UnknownNode(root));
+            }
+            if visited.insert(root) {
+                queue.push_back(root);
+            }
         }
-        while let Some(id)=queue.pop_front() {
-            for edge in self.connections.iter().filter(|edge|edge.destination==id) {
-                if visited.insert(edge.source) { queue.push_back(edge.source); }
+        while let Some(id) = queue.pop_front() {
+            for edge in self
+                .connections
+                .iter()
+                .filter(|edge| edge.destination == id)
+            {
+                if visited.insert(edge.source) {
+                    queue.push_back(edge.source);
+                }
             }
         }
         Ok(visited)
@@ -301,14 +469,18 @@ impl Graph {
     /// Return all downstream nodes, including the root, in breadth-first order.
     #[must_use]
     pub fn downstream(&self, root: NodeId) -> Vec<NodeId> {
-        if !self.nodes.contains_key(&root) { return Vec::new(); }
+        if !self.nodes.contains_key(&root) {
+            return Vec::new();
+        }
         let mut visited = BTreeSet::from([root]);
         let mut queue = VecDeque::from([root]);
         let mut result = Vec::new();
         while let Some(id) = queue.pop_front() {
             result.push(id);
             for edge in self.connections.iter().filter(|edge| edge.source == id) {
-                if visited.insert(edge.destination) { queue.push_back(edge.destination); }
+                if visited.insert(edge.destination) {
+                    queue.push_back(edge.destination);
+                }
             }
         }
         result
@@ -318,9 +490,18 @@ impl Graph {
         let mut visited = BTreeSet::new();
         let mut queue = VecDeque::from([from]);
         while let Some(id) = queue.pop_front() {
-            if id == target { return true; }
-            if !visited.insert(id) { continue; }
-            queue.extend(self.connections.iter().filter(|edge| edge.source == id).map(|edge| edge.destination));
+            if id == target {
+                return true;
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            queue.extend(
+                self.connections
+                    .iter()
+                    .filter(|edge| edge.source == id)
+                    .map(|edge| edge.destination),
+            );
         }
         false
     }
@@ -330,9 +511,16 @@ impl Graph {
 mod tests {
     use super::*;
 
-    fn number_node(name: &str) -> Node { Node::new(name, vec!["number".into()], vec!["number".into()]) }
+    fn number_node(name: &str) -> Node {
+        Node::new(name, vec!["number".into()], vec!["number".into()])
+    }
     fn edge(source: NodeId, destination: NodeId) -> Connection {
-        Connection { source, source_port: 0, destination, destination_port: 0 }
+        Connection {
+            source,
+            source_port: 0,
+            destination,
+            destination_port: 0,
+        }
     }
 
     #[test]
@@ -359,31 +547,74 @@ mod tests {
     #[test]
     fn validates_types_ports_and_single_input() {
         let mut graph = Graph::new();
-        let source = graph.add_node(Node::new("source", vec![], vec!["text".into()])).unwrap();
-        let sink = graph.add_node(Node::new("sink", vec!["number".into()], vec![])).unwrap();
-        assert!(matches!(graph.connect(edge(source, sink)), Err(GraphError::PortTypeMismatch { .. })));
-        let missing = Connection { source, source_port: 2, destination: sink, destination_port: 0 };
-        assert!(matches!(graph.connect(missing), Err(GraphError::InvalidPort { .. })));
+        let source = graph
+            .add_node(Node::new("source", vec![], vec!["text".into()]))
+            .unwrap();
+        let sink = graph
+            .add_node(Node::new("sink", vec!["number".into()], vec![]))
+            .unwrap();
+        assert!(matches!(
+            graph.connect(edge(source, sink)),
+            Err(GraphError::PortTypeMismatch { .. })
+        ));
+        let missing = Connection {
+            source,
+            source_port: 2,
+            destination: sink,
+            destination_port: 0,
+        };
+        assert!(matches!(
+            graph.connect(missing),
+            Err(GraphError::InvalidPort { .. })
+        ));
     }
 
     #[test]
     fn versioned_json_round_trip_preserves_graph() {
         let mut graph = Graph::new();
-        let source = graph.add_node(Node::new("source", vec![], vec!["number".into()])).unwrap();
-        let sink = graph.add_node(Node::new("sink", vec!["number".into()], vec![])).unwrap();
-        graph.node_mut(source).unwrap().set_parameter("value", Value::Number(3.5));
-        graph.connect(Connection { source, source_port: 0, destination: sink, destination_port: 0 }).unwrap();
+        let source = graph
+            .add_node(Node::new("source", vec![], vec!["number".into()]))
+            .unwrap();
+        let sink = graph
+            .add_node(Node::new("sink", vec!["number".into()], vec![]))
+            .unwrap();
+        graph
+            .node_mut(source)
+            .unwrap()
+            .set_parameter("value", Value::Number(3.5));
+        graph
+            .connect(Connection {
+                source,
+                source_port: 0,
+                destination: sink,
+                destination_port: 0,
+            })
+            .unwrap();
         let restored = Graph::from_json(&graph.to_json().unwrap()).unwrap();
-        assert_eq!(restored.nodes().map(|(id, node)| (id, node.name().to_owned())).collect::<Vec<_>>(),
-                   graph.nodes().map(|(id, node)| (id, node.name().to_owned())).collect::<Vec<_>>());
+        assert_eq!(
+            restored
+                .nodes()
+                .map(|(id, node)| (id, node.name().to_owned()))
+                .collect::<Vec<_>>(),
+            graph
+                .nodes()
+                .map(|(id, node)| (id, node.name().to_owned()))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(restored.connections().count(), 1);
-        assert_eq!(restored.node(source).unwrap().parameter("value"), Some(&Value::Number(3.5)));
+        assert_eq!(
+            restored.node(source).unwrap().parameter("value"),
+            Some(&Value::Number(3.5))
+        );
     }
 
     #[test]
     fn rejects_unknown_schema_version() {
         let json = r#"{"schema_version":99,"next_id":1,"nodes":[],"connections":[]}"#;
-        assert_eq!(Graph::from_json(json).unwrap_err(), GraphError::UnsupportedSchema(99));
+        assert_eq!(
+            Graph::from_json(json).unwrap_err(),
+            GraphError::UnsupportedSchema(99)
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - CPU-side texture/mesh assets with bounded, versioned little-endian formats, mesh validation, typed concurrent caches, and filesystem persistence.
 - A host-driven game loop with clamped frame deltas and guaranteed shutdown on returned errors, plus UI button/slider interaction and linear layout primitives.
 - A deterministic, headless Doodle Jump gameplay simulation with seeded platform generation, collision/jump handling, scrolling, score, and frame-time validation.
+- Headless platform adapters: a recording software renderer, a scripted virtual game host with bounded frames and input playback, an offline audio device with sample-exact capture, and validated key bindings for GLFW-compatible key codes.
 
 ## Migration order
 
@@ -43,4 +44,4 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Audio callback and render loop profiled; shutdown/device-loss paths tested.
 - User-facing build/run instructions, license/dependency inventory, changelog, and release packaging.
 
-The repository environment used to create this slice did not have `rustc` or `cargo`; tests could not be executed locally. Install the stable Rust toolchain and run the release gates before treating this as production-ready.
+The local environment now has a stable Rust toolchain (1.95). `cargo test --all-targets` (49 tests), `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check` all pass from `3tone/`. The crate keeps `rust-version = 1.70`, so MSRV compatibility must be rechecked when adding new standard-library APIs. The remaining gates (platform matrix, clean-checkout builds, profiling, packaging, docs/license inventory) are still open.
