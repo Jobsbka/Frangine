@@ -1,4 +1,4 @@
-//! Typed value conversion registry corresponding to the legacy engine's TypeSystem.
+//! Typed value conversion registry corresponding to the legacy engine's `TypeSystem`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -57,13 +57,18 @@ impl TypeRegistry {
 
     #[must_use]
     pub fn can_convert(&self, source: &str, destination: &str) -> bool {
-        source == destination || self.converters.contains_key(&(source.to_owned(), destination.to_owned()))
+        source == destination
+            || self
+                .converters
+                .contains_key(&(source.to_owned(), destination.to_owned()))
     }
 
     pub fn convert(&self, value: &Value, destination: &str) -> Result<Value, TypeError> {
         let source = value.type_name();
         if source == destination { return Ok(value.clone()); }
-        let converter = self.converters.get(&(source.to_owned(), destination.to_owned()))
+        let converter = self
+            .converters
+            .get(&(source.to_owned(), destination.to_owned()))
             .ok_or_else(|| TypeError::UnknownConversion { source: source.into(), destination: destination.into() })?;
         let converted = converter(value).map_err(TypeError::ConversionFailed)?;
         if converted.type_name() != destination {

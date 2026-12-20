@@ -72,8 +72,7 @@ pub struct VirtualHost {
 }
 
 impl VirtualHost {
-    #[must_use]
-    pub fn new(frame_duration: f64, max_frames: usize) -> Result<Self, String> {
+    #[must_use] pub fn new(frame_duration: f64, max_frames: usize) -> Result<Self, String> {
         if !frame_duration.is_finite() || frame_duration <= 0.0 { return Err("frame duration must be positive and finite".into()); }
         if max_frames == 0 { return Err("a virtual host must allow at least one frame".into()); }
         Ok(Self { time: 0.0, frame_duration, max_frames, frames: 0, event_queue: VecDeque::new() })
@@ -124,8 +123,7 @@ pub struct NullAudioDevice {
 }
 
 impl NullAudioDevice {
-    #[must_use]
-    pub fn new(spec: AudioSpec, total_frames: Option<u64>) -> Result<Self, String> {
+    #[must_use] pub fn new(spec: AudioSpec, total_frames: Option<u64>) -> Result<Self, String> {
         let spec = spec.validate().map_err(|error| error.to_string())?;
         Ok(Self { spec, callback: None, running: false, captured: Vec::new(), remaining_frames: total_frames })
     }
@@ -138,7 +136,7 @@ impl NullAudioDevice {
         let callback = self.callback.as_mut().ok_or("no audio callback attached")?;
         let block = usize::from(self.spec.block_size);
         let mut done = 0_u64;
-        while done < frames && self.remaining_frames.map_or(true, |left| left > 0) {
+        while done < frames && self.remaining_frames.is_none_or(|left| left > 0) {
             let budget = self.remaining_frames.unwrap_or(u64::MAX).min(frames - done) as usize;
             let frames_to_render = block.min(budget);
             let mut buffer = AudioBuffer::new(self.spec, frames_to_render).map_err(|error| error.to_string())?;
@@ -216,13 +214,11 @@ impl KeyBindings {
         self.bindings.entry(action).or_default().push(code);
         Ok(())
     }
-    #[must_use]
-    pub fn is_active(&self, action: &str, snapshot: &crate::input::InputSnapshot) -> Result<bool, BindingError> {
+    #[must_use] pub fn is_active(&self, action: &str, snapshot: &crate::input::InputSnapshot) -> Result<bool, BindingError> {
         let codes = self.bindings.get(action).ok_or(BindingError::UnknownAction)?;
         Ok(codes.iter().any(|code| snapshot.keys_down.contains(code)))
     }
-    #[must_use]
-    pub fn was_pressed(&self, action: &str, snapshot: &crate::input::InputSnapshot) -> Result<bool, BindingError> {
+    #[must_use] pub fn was_pressed(&self, action: &str, snapshot: &crate::input::InputSnapshot) -> Result<bool, BindingError> {
         let codes = self.bindings.get(action).ok_or(BindingError::UnknownAction)?;
         Ok(codes.iter().any(|code| snapshot.keys_pressed.contains(code)))
     }

@@ -50,7 +50,7 @@ pub struct MeshAsset { pub vertices: Vec<Vertex3>, pub indices: Vec<u32> }
 impl MeshAsset {
     pub fn new(vertices: Vec<Vertex3>, indices: Vec<u32>) -> Result<Self, AssetError> {
         if vertices.iter().flat_map(|v| v.position).any(|v| !v.is_finite()) { return Err(AssetError::InvalidMesh); }
-        if indices.iter().any(|&index| usize::try_from(index).map_or(true, |i| i >= vertices.len())) { return Err(AssetError::InvalidMesh); }
+        if indices.iter().any(|&index| !matches!(usize::try_from(index), Ok(i) if i < vertices.len())) { return Err(AssetError::InvalidMesh); }
         Ok(Self { vertices, indices })
     }
 

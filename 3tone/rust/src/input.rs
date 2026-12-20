@@ -119,7 +119,7 @@ mod tests {
         assert_eq!(first.cursor, (20.0, 10.0));
         let second = input.update([InputEvent::Focused(false)]);
         assert_eq!(second.keys_released, vec![65]);
-        assert!(second.keys_down.is_empty());
+        assert_eq!(second.keys_down, Vec::<i32>::new());
         assert!(!input.is_key_down(65));
     }
     #[test]

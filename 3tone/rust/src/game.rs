@@ -69,8 +69,8 @@ impl Scene {
     pub fn despawn(&mut self, id: EntityId) -> Option<GameObject> { self.objects.remove(&id) }
     #[must_use] pub fn get(&self, id: EntityId) -> Option<&GameObject> { self.objects.get(&id) }
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut GameObject> { self.objects.get_mut(&id) }
-    #[must_use] pub fn objects(&self) -> impl Iterator<Item = &GameObject> { self.objects.values() }
-    #[must_use] pub fn active_objects(&self) -> impl Iterator<Item = &GameObject> { self.objects.values().filter(|object| object.active) }
+    pub fn objects(&self) -> impl Iterator<Item = &GameObject> { self.objects.values() }
+    pub fn active_objects(&self) -> impl Iterator<Item = &GameObject> { self.objects.values().filter(|object| object.active) }
     #[must_use] pub fn len(&self) -> usize { self.objects.len() }
     #[must_use] pub fn is_empty(&self) -> bool { self.objects.is_empty() }
 

@@ -80,8 +80,8 @@ impl AudioBuffer {
     }
 }
 
-/// Backend contract: implementations may wrap miniaudio, CoreAudio, WASAPI, or another API.
-/// `render` must not allocate, block on locks, or panic on the audio callback thread.
+/// Backend contract: implementations may wrap `miniaudio`, `CoreAudio`, `WASAPI`, or another API.
+/// The [`AudioCallback::render`] method must not allocate, block on locks, or panic on the audio callback thread.
 pub trait AudioCallback: Send + 'static {
     fn render(&mut self, output: &mut AudioBuffer);
 }

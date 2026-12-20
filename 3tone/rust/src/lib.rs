@@ -2,6 +2,20 @@
 //!
 //! The graph is deliberately independent of rendering and audio backends so it can
 //! be tested without a window, device, or platform-specific dependencies.
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::must_use_candidate,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::module_name_repetitions,
+    clippy::unnecessary_wraps,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::needless_range_loop
+)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -186,11 +200,9 @@ impl Graph {
 
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> { self.nodes.get_mut(&id) }
 
-    #[must_use]
-    pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> { self.nodes.iter().map(|(id, node)| (*id, node)) }
+    #[must_use] pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> { self.nodes.iter().map(|(id, node)| (*id, node)) }
 
-    #[must_use]
-    pub fn connections(&self) -> impl Iterator<Item = &Connection> { self.connections.iter() }
+    #[must_use] pub fn connections(&self) -> impl Iterator<Item = &Connection> { self.connections.iter() }
 
     /// Connect mismatched port types through a registered converter node. The mutation
     /// is rolled back (including the intermediate node) if either edge is invalid.
@@ -265,8 +277,7 @@ impl Graph {
         if result.len() == self.nodes.len() { Ok(result) } else { Err(GraphError::Cycle) }
     }
 
-    #[must_use]
-    pub fn dependencies(&self, id: NodeId) -> Result<Vec<NodeId>, GraphError> {
+    #[must_use] pub fn dependencies(&self, id: NodeId) -> Result<Vec<NodeId>, GraphError> {
         if !self.nodes.contains_key(&id) { return Err(GraphError::UnknownNode(id)); }
         Ok(self.connections.iter().filter(|edge| edge.destination==id).map(|edge|edge.source).collect())
     }
