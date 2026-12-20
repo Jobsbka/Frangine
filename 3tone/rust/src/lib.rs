@@ -15,6 +15,7 @@ pub mod audio_nodes;
 pub mod dsp;
 pub mod factory;
 pub mod game;
+pub mod headless;
 pub mod examples;
 pub mod input;
 pub mod math;

@@ -246,7 +246,7 @@ mod tests {
         graph.remove_node(unknown).unwrap();
         graph.connect(Connection { source,source_port:0,destination:sink,destination_port:0 }).unwrap();
         let mut executor=Executor::new(&graph);
-        executor.register(source,|_|Ok(vec![Value::Integer(10)])).unwrap();
+        executor.register(source,|_: &[Value]|Ok(vec![Value::Integer(10)])).unwrap();
         executor.register(sink,|inputs:&[Value]|Ok(vec![inputs[0].clone()])).unwrap();
         let selected=executor.run_to(&[sink]).unwrap();
         assert_eq!(selected.len(),2);

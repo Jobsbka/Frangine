@@ -95,6 +95,10 @@ pub enum DrawCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandBufferError { AlreadyRecording, NotRecording, InvalidViewport }
+impl fmt::Display for CommandBufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "command buffer error: {self:?}") }
+}
+impl std::error::Error for CommandBufferError {}
 
 /// Owned draw command list. Commands carry resource handles rather than borrowed C++
 /// pointers, so recording is independent of GPU object lifetimes and API thread rules.
