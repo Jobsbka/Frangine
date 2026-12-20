@@ -30,6 +30,7 @@
 *.idb
 *.pdb
 3tone/build/
+3tone/target/
 
 ### Windows
 # Windows thumbnail cache files

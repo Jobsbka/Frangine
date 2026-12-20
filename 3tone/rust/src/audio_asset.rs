@@ -1,0 +1,140 @@
+//! Checked WAV audio asset loading and writing (PCM16 input, IEEE float32 output).
+
+use crate::audio::{AudioBuffer, AudioError, AudioSpec};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+const MAX_WAV_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum AudioAssetError { Io(std::io::Error), InvalidFormat, UnsupportedEncoding, InvalidLoopRange, InvalidTempo, SizeLimit, Audio(AudioError) }
+impl fmt::Display for AudioAssetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self { Self::Io(e) => write!(f, "audio asset I/O error: {e}"), other => write!(f, "audio asset error: {other:?}") }
+    }
+}
+impl std::error::Error for AudioAssetError {}
+impl From<std::io::Error> for AudioAssetError { fn from(value: std::io::Error) -> Self { Self::Io(value) } }
+impl From<AudioError> for AudioAssetError { fn from(value: AudioError) -> Self { Self::Audio(value) } }
+
+#[derive(Clone, Debug)]
+pub struct AudioAsset { buffer: AudioBuffer, loop_start: usize, loop_end: usize, tempo_bpm: f64 }
+impl AudioAsset {
+    pub fn new(buffer: AudioBuffer) -> Self {
+        let loop_end=buffer.frames();
+        Self { buffer, loop_start: 0, loop_end, tempo_bpm: 120.0 }
+    }
+    #[must_use] pub fn buffer(&self) -> &AudioBuffer { &self.buffer }
+    #[must_use] pub fn buffer_mut(&mut self) -> &mut AudioBuffer { &mut self.buffer }
+    #[must_use] pub fn loop_points(&self) -> (usize, usize) { (self.loop_start,self.loop_end) }
+    pub fn set_loop_points(&mut self, start: usize, end: usize) -> Result<(), AudioAssetError> {
+        if start > end || end > self.buffer.frames() { return Err(AudioAssetError::InvalidLoopRange); }
+        self.loop_start=start; self.loop_end=end; Ok(())
+    }
+    #[must_use] pub fn tempo_bpm(&self) -> f64 { self.tempo_bpm }
+    pub fn set_tempo_bpm(&mut self, bpm: f64) -> Result<(), AudioAssetError> {
+        if !bpm.is_finite() || bpm <= 0.0 { return Err(AudioAssetError::InvalidTempo); }
+        self.tempo_bpm=bpm; Ok(())
+    }
+
+    pub fn load_wav(path: impl AsRef<Path>) -> Result<Self, AudioAssetError> {
+        let metadata=fs::metadata(path.as_ref())?;
+        if metadata.len()>MAX_WAV_BYTES as u64 { return Err(AudioAssetError::SizeLimit); }
+        let bytes=fs::read(path)?;
+        Self::decode_wav(&bytes)
+    }
+
+    pub fn decode_wav(bytes: &[u8]) -> Result<Self, AudioAssetError> {
+        if bytes.len()<12 || bytes.len()>MAX_WAV_BYTES || &bytes[0..4]!=b"RIFF" || &bytes[8..12]!=b"WAVE" {
+            return Err(AudioAssetError::InvalidFormat);
+        }
+        let declared=u32::from_le_bytes(bytes[4..8].try_into().map_err(|_|AudioAssetError::InvalidFormat)?) as usize;
+        if declared.checked_add(8).ok_or(AudioAssetError::InvalidFormat)? > bytes.len() { return Err(AudioAssetError::InvalidFormat); }
+        let end=declared+8;
+        let mut offset=12;
+        let mut format=None;
+        let mut data=None;
+        while offset.checked_add(8).is_some_and(|chunk_header_end| chunk_header_end<=end) {
+            let chunk_id=&bytes[offset..offset+4];
+            let length=u32::from_le_bytes(bytes[offset+4..offset+8].try_into().map_err(|_|AudioAssetError::InvalidFormat)?) as usize;
+            let start=offset+8;
+            let chunk_end=start.checked_add(length).ok_or(AudioAssetError::InvalidFormat)?;
+            if chunk_end>end { return Err(AudioAssetError::InvalidFormat); }
+            if chunk_id==b"fmt " { format=Some(&bytes[start..chunk_end]); }
+            else if chunk_id==b"data" { data=Some(&bytes[start..chunk_end]); }
+            offset=chunk_end.checked_add(length&1).ok_or(AudioAssetError::InvalidFormat)?;
+        }
+        let fmt=format.ok_or(AudioAssetError::InvalidFormat)?;
+        let samples=data.ok_or(AudioAssetError::InvalidFormat)?;
+        if fmt.len()<16 { return Err(AudioAssetError::InvalidFormat); }
+        let encoding=u16::from_le_bytes(fmt[0..2].try_into().map_err(|_|AudioAssetError::InvalidFormat)?);
+        let channels=u16::from_le_bytes(fmt[2..4].try_into().map_err(|_|AudioAssetError::InvalidFormat)?);
+        let sample_rate=u32::from_le_bytes(fmt[4..8].try_into().map_err(|_|AudioAssetError::InvalidFormat)?);
+        let block_align=u16::from_le_bytes(fmt[12..14].try_into().map_err(|_|AudioAssetError::InvalidFormat)?);
+        let bits=u16::from_le_bytes(fmt[14..16].try_into().map_err(|_|AudioAssetError::InvalidFormat)?);
+        let bytes_per_sample=match (encoding,bits) { (1,16)=>2_usize, (3,32)=>4_usize, _=>return Err(AudioAssetError::UnsupportedEncoding) };
+        let expected_align=usize::from(channels).checked_mul(bytes_per_sample).ok_or(AudioAssetError::InvalidFormat)?;
+        if channels==0 || block_align as usize!=expected_align || sample_rate==0 || samples.len()%expected_align!=0 {
+            return Err(AudioAssetError::InvalidFormat);
+        }
+        let frames=samples.len()/expected_align;
+        let spec=AudioSpec { sample_rate, channels, block_size:512 }.validate()?;
+        let mut buffer=AudioBuffer::new(spec,frames)?;
+        if encoding==1 {
+            for (out, sample) in buffer.samples_mut().iter_mut().zip(samples.chunks_exact(2)) {
+                *out=i16::from_le_bytes([sample[0],sample[1]]) as f32/32768.0;
+            }
+        } else {
+            for (out,sample) in buffer.samples_mut().iter_mut().zip(samples.chunks_exact(4)) {
+                *out=f32::from_le_bytes(sample.try_into().map_err(|_|AudioAssetError::InvalidFormat)?);
+            }
+        }
+        Ok(Self::new(buffer))
+    }
+
+    pub fn save_wav(&self, path: impl AsRef<Path>) -> Result<(), AudioAssetError> {
+        let bytes=self.encode_wav()?;
+        fs::write(path,bytes)?;
+        Ok(())
+    }
+
+    pub fn encode_wav(&self) -> Result<Vec<u8>, AudioAssetError> {
+        let spec=self.buffer.spec();
+        spec.validate()?;
+        let data_len=self.buffer.samples().len().checked_mul(4).ok_or(AudioAssetError::SizeLimit)?;
+        if data_len.checked_add(44).ok_or(AudioAssetError::SizeLimit)? > MAX_WAV_BYTES { return Err(AudioAssetError::SizeLimit); }
+        let data_len_u32=u32::try_from(data_len).map_err(|_|AudioAssetError::SizeLimit)?;
+        let riff_len=data_len_u32.checked_add(36).ok_or(AudioAssetError::SizeLimit)?;
+        let byte_rate=spec.sample_rate.checked_mul(u32::from(spec.channels)).and_then(|n|n.checked_mul(4)).ok_or(AudioAssetError::SizeLimit)?;
+        let block_align=spec.channels.checked_mul(4).ok_or(AudioAssetError::SizeLimit)?;
+        let mut bytes=Vec::with_capacity(data_len+44);
+        bytes.extend_from_slice(b"RIFF"); bytes.extend_from_slice(&riff_len.to_le_bytes()); bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt "); bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u16.to_le_bytes()); bytes.extend_from_slice(&spec.channels.to_le_bytes());
+        bytes.extend_from_slice(&spec.sample_rate.to_le_bytes()); bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes()); bytes.extend_from_slice(&32_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data"); bytes.extend_from_slice(&data_len_u32.to_le_bytes());
+        for sample in self.buffer.samples() { bytes.extend_from_slice(&sample.to_le_bytes()); }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn float_wav_round_trip_and_metadata() {
+        let spec=AudioSpec { sample_rate: 48_000, channels: 2, block_size: 64 };
+        let mut buffer=AudioBuffer::new(spec,2).unwrap();
+        buffer.samples_mut().copy_from_slice(&[0.0,-0.5,0.25,1.0]);
+        let asset=AudioAsset::new(buffer);
+        let decoded=AudioAsset::decode_wav(&asset.encode_wav().unwrap()).unwrap();
+        assert_eq!(decoded.buffer().samples(),asset.buffer().samples());
+        assert_eq!(decoded.loop_points(),(0,2));
+    }
+    #[test]
+    fn rejects_truncated_and_unsupported_wav_files() {
+        assert!(AudioAsset::decode_wav(b"RIFF\0\0\0\0WAVE").is_err());
+    }
+}

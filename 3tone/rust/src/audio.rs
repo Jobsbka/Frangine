@@ -1,0 +1,121 @@
+//! Real-time-oriented audio data types, independent from any device backend.
+
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioSpec { pub sample_rate: u32, pub channels: u16, pub block_size: u16 }
+
+impl Default for AudioSpec {
+    fn default() -> Self { Self { sample_rate: 44_100, channels: 2, block_size: 512 } }
+}
+
+impl AudioSpec {
+    pub fn validate(self) -> Result<Self, AudioError> {
+        if self.sample_rate == 0 { return Err(AudioError::InvalidSampleRate); }
+        if self.channels == 0 { return Err(AudioError::InvalidChannelCount); }
+        if self.block_size == 0 { return Err(AudioError::InvalidBlockSize); }
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioError { InvalidSampleRate, InvalidChannelCount, InvalidBlockSize, InvalidChannel, InvalidFrame, SizeOverflow }
+impl fmt::Display for AudioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "audio error: {self:?}") }
+}
+impl std::error::Error for AudioError {}
+
+/// Interleaved floating-point PCM buffer. Use `channel_sample` for safe strided access.
+#[derive(Clone, Debug)]
+pub struct AudioBuffer { spec: AudioSpec, frames: usize, samples: Vec<f32> }
+
+impl AudioBuffer {
+    pub fn new(spec: AudioSpec, frames: usize) -> Result<Self, AudioError> {
+        let spec = spec.validate()?;
+        let count = frames.checked_mul(usize::from(spec.channels)).ok_or(AudioError::SizeOverflow)?;
+        Ok(Self { spec, frames, samples: vec![0.0; count] })
+    }
+
+    #[must_use] pub const fn spec(&self) -> AudioSpec { self.spec }
+    #[must_use] pub const fn frames(&self) -> usize { self.frames }
+    #[must_use] pub fn samples(&self) -> &[f32] { &self.samples }
+    pub fn samples_mut(&mut self) -> &mut [f32] { &mut self.samples }
+    pub fn clear(&mut self) { self.samples.fill(0.0); }
+
+    pub fn channel_sample(&self, channel: u16, frame: usize) -> Result<f32, AudioError> {
+        let index = self.index(channel, frame)?;
+        Ok(self.samples[index])
+    }
+
+    pub fn set_channel_sample(&mut self, channel: u16, frame: usize, value: f32) -> Result<(), AudioError> {
+        let index = self.index(channel, frame)?;
+        self.samples[index] = value;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, frames: usize, preserve: bool) -> Result<(), AudioError> {
+        let len = frames.checked_mul(usize::from(self.spec.channels)).ok_or(AudioError::SizeOverflow)?;
+        if preserve { self.samples.resize(len, 0.0); }
+        else { self.samples = vec![0.0; len]; }
+        self.frames = frames;
+        Ok(())
+    }
+
+    pub fn set_spec(&mut self, spec: AudioSpec) -> Result<(), AudioError> {
+        let spec = spec.validate()?;
+        if spec != self.spec {
+            self.spec = spec;
+            self.frames = 0;
+            self.samples.clear();
+        }
+        Ok(())
+    }
+
+    fn index(&self, channel: u16, frame: usize) -> Result<usize, AudioError> {
+        if channel >= self.spec.channels { return Err(AudioError::InvalidChannel); }
+        if frame >= self.frames { return Err(AudioError::InvalidFrame); }
+        frame.checked_mul(usize::from(self.spec.channels))
+            .and_then(|base| base.checked_add(usize::from(channel)))
+            .ok_or(AudioError::SizeOverflow)
+    }
+}
+
+/// Backend contract: implementations may wrap miniaudio, CoreAudio, WASAPI, or another API.
+/// `render` must not allocate, block on locks, or panic on the audio callback thread.
+pub trait AudioCallback: Send + 'static {
+    fn render(&mut self, output: &mut AudioBuffer);
+}
+
+pub trait AudioDevice: Send {
+    fn spec(&self) -> AudioSpec;
+    fn start(&mut self) -> Result<(), String>;
+    fn stop(&mut self) -> Result<(), String>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AudioDeviceInfo { pub id: String, pub name: String, pub is_default: bool }
+
+/// Host integration point for device APIs. Device enumeration is kept off the callback
+/// path; platform implementations own native handles and translate native errors.
+pub trait AudioBackend: Send + Sync {
+    fn enumerate_output_devices(&self) -> Result<Vec<AudioDeviceInfo>, String>;
+    fn open_output(&self, preferred: Option<&str>, requested: AudioSpec) -> Result<Box<dyn AudioDevice>, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn buffer_is_interleaved_and_preserves_frames_on_resize() {
+        let mut buffer = AudioBuffer::new(AudioSpec::default(), 2).unwrap();
+        buffer.set_channel_sample(1, 0, 0.75).unwrap();
+        buffer.resize(3, true).unwrap();
+        assert_eq!(buffer.samples(), &[0.0, 0.75, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(buffer.channel_sample(1, 0).unwrap(), 0.75);
+    }
+    #[test]
+    fn rejects_invalid_audio_specs() {
+        assert_eq!(AudioSpec { sample_rate: 0, channels: 2, block_size: 512 }.validate(), Err(AudioError::InvalidSampleRate));
+        assert!(AudioBuffer::new(AudioSpec::default(), usize::MAX).is_err());
+    }
+}
