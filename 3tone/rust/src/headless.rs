@@ -5,9 +5,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use crate::audio::{AudioBuffer, AudioCallback, AudioDevice, AudioSpec};
+use crate::audio_nodes::AudioProcessor;
 use crate::game::{GameApplication, GameHost, GameLoop};
 use crate::input::{InputBackend, InputEvent};
+use crate::platform::{
+    AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
+};
 use crate::render::{CommandBuffer, DrawCommand, RenderScene, Renderer};
 
 /// Records every renderer call in submission order so tests can assert on frame structure.
@@ -16,9 +23,17 @@ pub struct HeadlessRenderer {
     viewport: Option<[u32; 2]>,
     frames: usize,
     commands: Vec<DrawCommand>,
+    swaps: Arc<AtomicUsize>,
 }
 
 impl HeadlessRenderer {
+    pub fn with_swap_counter(swaps: Arc<AtomicUsize>) -> Self {
+        Self {
+            swaps,
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn frames(&self) -> usize {
         self.frames
@@ -35,6 +50,11 @@ impl HeadlessRenderer {
         self.frames = 0;
         self.commands.clear();
         self.viewport = None;
+    }
+
+    #[must_use]
+    pub fn swaps(&self) -> usize {
+        self.swaps.load(Ordering::Acquire)
     }
 }
 
@@ -62,6 +82,13 @@ impl Renderer for HeadlessRenderer {
         }
         self.viewport = None;
         self.frames += 1;
+        Ok(())
+    }
+}
+
+impl GraphicsContext for HeadlessRenderer {
+    fn swap_buffers(&mut self) -> Result<(), PlatformError> {
+        self.swaps.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 }
@@ -250,6 +277,163 @@ impl AudioDevice for NullAudioDevice {
     }
 }
 
+/// `AudioOutput` adapter backed by an `AudioProcessor`, for CI runs of the native host.
+/// `pump` drives one block synchronously; the real-time device does the same on a thread.
+pub struct NullAudioOutput {
+    spec: AudioSpec,
+    processor: Option<Box<dyn AudioProcessor>>,
+    running: bool,
+}
+
+impl NullAudioOutput {
+    pub fn new(spec: AudioSpec, processor: Box<dyn AudioProcessor>) -> Result<Self, PlatformError> {
+        let spec = spec
+            .validate()
+            .map_err(|error| PlatformError::Backend(error.to_string()))?;
+        Ok(Self {
+            spec,
+            processor: Some(processor),
+            running: false,
+        })
+    }
+
+    pub fn pump(&mut self) -> Result<(), PlatformError> {
+        if !self.running {
+            return Err(PlatformError::Backend("audio device is not started".into()));
+        }
+        let processor = self
+            .processor
+            .as_mut()
+            .ok_or_else(|| PlatformError::Backend("no processor attached".into()))?;
+        let mut buffer = AudioBuffer::new(self.spec, usize::from(self.spec.block_size))
+            .map_err(|error| PlatformError::Backend(error.to_string()))?;
+        processor
+            .process(&mut buffer)
+            .map_err(|error| PlatformError::Backend(error.to_string()))
+    }
+}
+
+impl AudioOutput for NullAudioOutput {
+    fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    fn start(&mut self) -> Result<(), PlatformError> {
+        if self.running {
+            return Err(PlatformError::Backend("device already started".into()));
+        }
+        let processor = self
+            .processor
+            .as_mut()
+            .ok_or_else(|| PlatformError::Backend("no processor attached".into()))?;
+        processor
+            .prepare(self.spec)
+            .map_err(|error| PlatformError::Backend(error.to_string()))?;
+        self.running = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), PlatformError> {
+        if !self.running {
+            return Err(PlatformError::Backend("device already stopped".into()));
+        }
+        self.running = false;
+        Ok(())
+    }
+}
+
+/// Window with a scripted lifetime: each poll is one frame and `is_open` follows the
+/// configured frame budget, so native-host integration tests terminate deterministically.
+struct HeadlessWindow {
+    size: [u32; 2],
+    frames: usize,
+    max_frames: usize,
+}
+
+impl Window for HeadlessWindow {
+    fn title(&self) -> &'static str {
+        "headless"
+    }
+
+    fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    fn is_open(&self) -> bool {
+        self.frames < self.max_frames
+    }
+
+    fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
+        self.frames += 1;
+        Ok(Vec::new())
+    }
+}
+
+/// A `Platform` with no OS dependencies. It exercises the same `NativeHost` and
+/// `GameLoop` path as Win32/WGL/WASAPI, making the integration testable on CI.
+pub struct HeadlessPlatform {
+    frames: usize,
+    swaps: Arc<AtomicUsize>,
+}
+
+impl HeadlessPlatform {
+    pub fn new(frames: usize) -> Result<Self, String> {
+        if frames == 0 {
+            return Err("a headless platform must allow at least one frame".into());
+        }
+        Ok(Self {
+            frames,
+            swaps: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    #[must_use]
+    pub fn swaps(&self) -> usize {
+        self.swaps.load(Ordering::Acquire)
+    }
+}
+
+impl Platform for HeadlessPlatform {
+    fn name(&self) -> &'static str {
+        "headless"
+    }
+
+    fn create_window(
+        &self,
+        _title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Box<dyn Window>, PlatformError> {
+        if width == 0 || height == 0 {
+            return Err(PlatformError::InvalidConfig);
+        }
+        Ok(Box::new(HeadlessWindow {
+            size: [width, height],
+            frames: 0,
+            max_frames: self.frames,
+        }))
+    }
+
+    fn create_render_target(
+        &self,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderTarget, PlatformError> {
+        let window = self.create_window(title, width, height)?;
+        let renderer = HeadlessRenderer::with_swap_counter(Arc::clone(&self.swaps));
+        Ok((window, Box::new(renderer)))
+    }
+
+    fn create_audio_output(
+        &self,
+        spec: AudioSpec,
+        processor: Box<dyn AudioProcessor>,
+    ) -> Result<Box<dyn AudioOutput>, PlatformError> {
+        Ok(Box::new(NullAudioOutput::new(spec, processor)?))
+    }
+}
+
 /// Small key-code table matching the GLFW numeric values used by existing scenes, so
 /// migrated gameplay code can reference named keys instead of magic integers.
 pub mod keys {
@@ -333,10 +517,58 @@ impl KeyBindings {
 mod tests {
     use super::*;
     use crate::audio::AudioCallback;
+    use crate::audio_nodes::SineOscillator;
     use crate::examples::{Controls, DoodleJump, GameState};
     use crate::input::InputSnapshot;
+    use crate::native::{ClearApp, NativeHost};
     use crate::nodes::register_core_kernels;
     use crate::{Connection, Executor, Graph, Node, Value};
+
+    #[test]
+    fn headless_platform_runs_native_host_end_to_end() {
+        let platform = HeadlessPlatform::new(4).unwrap();
+        let (window, graphics) = platform.create_render_target("test", 640, 480).unwrap();
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            block_size: 256,
+        };
+        let oscillator = SineOscillator::new(440.0, 0.1).unwrap();
+        let mut audio = platform
+            .create_audio_output(spec, Box::new(oscillator))
+            .unwrap();
+        audio.start().unwrap();
+
+        let mut host = NativeHost::new(window, graphics).unwrap();
+        let mut app = ClearApp::default();
+        host.run(&mut app).unwrap();
+        audio.stop().unwrap();
+
+        assert_eq!(host.frames(), 4);
+        assert_eq!(platform.swaps(), 4);
+    }
+
+    #[test]
+    fn headless_platform_rejects_invalid_configuration() {
+        assert!(HeadlessPlatform::new(0).is_err());
+        let platform = HeadlessPlatform::new(1).unwrap();
+        assert!(platform.create_render_target("test", 0, 480).is_err());
+    }
+
+    #[test]
+    fn null_audio_output_processes_blocks_only_while_started() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            block_size: 256,
+        };
+        let oscillator = SineOscillator::new(440.0, 0.1).unwrap();
+        let mut output = NullAudioOutput::new(spec, Box::new(oscillator)).unwrap();
+        assert!(output.pump().is_err());
+        output.start().unwrap();
+        output.pump().unwrap();
+        output.stop().unwrap();
+    }
 
     struct JumpApp {
         game: DoodleJump,
