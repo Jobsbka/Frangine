@@ -45,7 +45,7 @@ impl NodeFactory {
     }
 
     #[must_use] pub fn definition(&self, name: &str) -> Option<&NodeDefinition> { self.definitions.get(name) }
-    #[must_use] pub fn definitions(&self) -> impl Iterator<Item=&NodeDefinition> { self.definitions.values() }
+    pub fn definitions(&self) -> impl Iterator<Item=&NodeDefinition> { self.definitions.values() }
 
     pub fn create(&self, name: &str) -> Result<Node, FactoryError> {
         let definition=self.definitions.get(name).ok_or_else(||FactoryError::UnknownNode(name.into()))?;

@@ -45,10 +45,10 @@ impl Camera {
         let side = normalize(cross(forward, up)).ok_or(CameraError::DegenerateView)?;
         let corrected_up = cross(side, forward);
         let mut view = identity();
-        view[0]=side[0]; view[1]=corrected_up[0]; view[2]=-forward[0];
-        view[4]=side[1]; view[5]=corrected_up[1]; view[6]=-forward[1];
-        view[8]=side[2]; view[9]=corrected_up[2]; view[10]=-forward[2];
-        view[12]=-dot(side, eye); view[13]=-dot(corrected_up, eye); view[14]=dot(forward, eye);
+        view[0]=side[0]; view[1]=corrected_up[0]; view[2]= -forward[0];
+        view[4]=side[1]; view[5]=corrected_up[1]; view[6]= -forward[1];
+        view[8]=side[2]; view[9]=corrected_up[2]; view[10]= -forward[2];
+        view[12]= -dot(side, eye); view[13]= -dot(corrected_up, eye); view[14]=dot(forward, eye);
         self.view = view;
         Ok(())
     }
@@ -95,6 +95,10 @@ pub enum DrawCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandBufferError { AlreadyRecording, NotRecording, InvalidViewport }
+impl fmt::Display for CommandBufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "command buffer error: {self:?}") }
+}
+impl std::error::Error for CommandBufferError {}
 
 /// Owned draw command list. Commands carry resource handles rather than borrowed C++
 /// pointers, so recording is independent of GPU object lifetimes and API thread rules.

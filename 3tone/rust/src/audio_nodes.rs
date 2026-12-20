@@ -27,7 +27,7 @@ impl SineOscillator {
         Ok(Self { frequency, amplitude, phase: 0.0, prepared: None })
     }
     pub fn set_frequency(&mut self, frequency: f32) -> Result<(), AudioNodeError> {
-        if !frequency.is_finite() || frequency < 0.0 || self.prepared.map_or(false, |spec| frequency >= spec.sample_rate as f32 / 2.0) { return Err(AudioNodeError::InvalidParameter); }
+        if !frequency.is_finite() || frequency < 0.0 || self.prepared.is_some_and(|spec| frequency >= spec.sample_rate as f32 / 2.0) { return Err(AudioNodeError::InvalidParameter); }
         self.frequency=frequency;
         Ok(())
     }

@@ -46,7 +46,7 @@ impl Quaternion {
         if !t.is_finite() { return Err(MathError::NonFinite); }
         let a=self.normalized()?; let mut b=other.normalized()?;
         let mut cosine=a.dot(b);
-        if cosine<0.0 { b=Self{x:-b.x,y:-b.y,z:-b.z,w:-b.w}; cosine=-cosine; }
+        if cosine<0.0 { b=Self{x:-b.x,y:-b.y,z:-b.z,w:-b.w}; cosine = -cosine; }
         if cosine>0.9995 {
             return Self{x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,z:a.z+(b.z-a.z)*t,w:a.w+(b.w-a.w)*t}.normalized();
         }

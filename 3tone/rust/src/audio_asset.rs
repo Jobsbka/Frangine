@@ -83,7 +83,7 @@ impl AudioAsset {
         let mut buffer=AudioBuffer::new(spec,frames)?;
         if encoding==1 {
             for (out, sample) in buffer.samples_mut().iter_mut().zip(samples.chunks_exact(2)) {
-                *out=i16::from_le_bytes([sample[0],sample[1]]) as f32/32768.0;
+                *out = f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0;
             }
         } else {
             for (out,sample) in buffer.samples_mut().iter_mut().zip(samples.chunks_exact(4)) {

@@ -139,7 +139,7 @@ impl<'a> Executor<'a> {
     pub fn run_parallel_to(&self, roots: &[NodeId], worker_count: usize) -> Result<BTreeMap<NodeId, Vec<Value>>, ExecutionError> {
         if worker_count == 0 { return Err(ExecutionError::InvalidWorkerCount); }
         let selected=if roots.is_empty() { None } else { Some(self.graph.upstream(roots)?) };
-        let order = self.graph.topological_order()?.into_iter().filter(|id|selected.as_ref().map_or(true,|set|set.contains(id))).collect::<Vec<_>>();
+        let order = self.graph.topological_order()?.into_iter().filter(|id|selected.as_ref().is_none_or(|set|set.contains(id))).collect::<Vec<_>>();
         let mut levels = BTreeMap::<usize, Vec<NodeId>>::new();
         let mut node_levels = BTreeMap::<NodeId, usize>::new();
         for id in order {
@@ -246,7 +246,7 @@ mod tests {
         graph.remove_node(unknown).unwrap();
         graph.connect(Connection { source,source_port:0,destination:sink,destination_port:0 }).unwrap();
         let mut executor=Executor::new(&graph);
-        executor.register(source,|_|Ok(vec![Value::Integer(10)])).unwrap();
+        executor.register(source,|_: &[Value]|Ok(vec![Value::Integer(10)])).unwrap();
         executor.register(sink,|inputs:&[Value]|Ok(vec![inputs[0].clone()])).unwrap();
         let selected=executor.run_to(&[sink]).unwrap();
         assert_eq!(selected.len(),2);

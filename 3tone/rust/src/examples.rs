@@ -118,7 +118,7 @@ impl DoodleJump {
     fn random_kind(&mut self)->PlatformKind {
         match self.random_range(10) {0..=6=>PlatformKind::Normal,7=>PlatformKind::OneTime,_=>PlatformKind::HighJump}
     }
-    fn random_range(&mut self,upper:u32)->u32 { (self.next_random()%(upper as u64)) as u32 }
+    fn random_range(&mut self,upper:u32)->u32 { (self.next_random()%u64::from(upper)) as u32 }
     fn random_unit(&mut self)->f32 { (self.next_random()>>40) as f32/((1_u32<<24)-1) as f32 }
     fn next_random(&mut self)->u64 {
         self.rng=self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);

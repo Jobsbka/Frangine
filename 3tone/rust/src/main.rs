@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use threetone::{nodes::register_core_kernels, Executor, Graph};
 
 fn main() -> ExitCode {
-    match run(env::args().skip(1).collect()) {
+    match run(&env::args().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("threetone: {message}");
@@ -14,8 +14,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<String>) -> Result<(), String> {
-    match args.as_slice() {
+fn run(args: &[String]) -> Result<(), String> {
+    match args {
         [flag] if flag == "--version" => {
             println!("threetone {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -48,6 +48,6 @@ mod tests {
     use super::*;
     #[test]
     fn unknown_cli_command_returns_usage_error() {
-        assert!(run(vec!["nonsense".into()]).unwrap_err().contains("usage:"));
+        assert!(run(&["nonsense".to_string()]).unwrap_err().contains("usage:"));
     }
 }
