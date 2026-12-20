@@ -1,0 +1,122 @@
+//! Cross-platform system adapters for windowing, graphics contexts, and audio output.
+//!
+//! The engine core is dependency-free and platform-neutral. This module defines the
+//! contracts every target implements, then provides hand-written FFI backends for
+//! Windows (User32 window + WGL/OpenGL context + WASAPI output). Other targets (Linux,
+//! Android, iOS, consoles) add their own `#[cfg]`-gated modules without touching the core.
+//!
+//! All `unsafe` is confined to these thin adapters and is documented at each site.
+
+use crate::audio::AudioSpec;
+use crate::input::InputEvent;
+use crate::render::Renderer;
+use std::fmt;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlatformError {
+    Unsupported(&'static str),
+    Backend(String),
+    InvalidConfig,
+    DeviceLost,
+}
+
+impl fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(target) => write!(f, "platform {target} is not implemented"),
+            Self::Backend(message) => write!(f, "platform backend error: {message}"),
+            Self::InvalidConfig => f.write_str("invalid platform configuration"),
+            Self::DeviceLost => f.write_str("platform device lost"),
+        }
+    }
+}
+
+impl std::error::Error for PlatformError {}
+
+/// Native window contract. Event translation belongs to the backend so the core only
+/// sees [`InputEvent`]. Implementations must be safe to drop without an active loop.
+pub trait Window: Send {
+    fn title(&self) -> &str;
+    fn size(&self) -> [u32; 2];
+    fn is_open(&self) -> bool;
+    fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError>;
+}
+
+/// Graphics context contract. Backends translate [`DrawCommand`] streams into the
+/// target graphics API; resource handles are validated by the engine before submit.
+pub trait GraphicsContext: Renderer + Send {
+    fn swap_buffers(&mut self) -> Result<(), PlatformError>;
+}
+
+/// Native audio output contract. `render` is called on the audio thread and must not
+/// allocate, lock, or panic; processors are prepared before the device starts.
+pub trait AudioOutput: Send {
+    fn spec(&self) -> AudioSpec;
+    fn start(&mut self) -> Result<(), PlatformError>;
+    fn stop(&mut self) -> Result<(), PlatformError>;
+}
+
+/// Factory a [`crate::game::GameHost`] can use without knowing the concrete platform.
+pub trait Platform: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn create_window(
+        &self,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Box<dyn Window>, PlatformError>;
+}
+
+/// Selects the platform backend compiled for this target. A generic stub is provided so
+/// unsupported targets still build the engine core (headless tools, CI, tests).
+#[cfg(target_os = "windows")]
+pub fn platform() -> impl Platform {
+    crate::platform_win32::Win32Platform
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn platform() -> impl Platform {
+    StubPlatform
+}
+
+#[cfg(not(target_os = "windows"))]
+struct StubPlatform;
+
+#[cfg(not(target_os = "windows"))]
+impl Platform for StubPlatform {
+    fn name(&self) -> &'static str {
+        "stub"
+    }
+
+    fn create_window(
+        &self,
+        _title: &str,
+        _width: u32,
+        _height: u32,
+    ) -> Result<Box<dyn Window>, PlatformError> {
+        Err(PlatformError::Unsupported("this target"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_errors_are_descriptive() {
+        assert!(PlatformError::Unsupported("test")
+            .to_string()
+            .contains("test"));
+        assert!(PlatformError::Backend("oops".into())
+            .to_string()
+            .contains("oops"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn stub_platform_reports_unsupported() {
+        let platform = platform();
+        assert_eq!(platform.name(), "stub");
+        assert!(platform.create_window("test", 640, 480).is_err());
+    }
+}

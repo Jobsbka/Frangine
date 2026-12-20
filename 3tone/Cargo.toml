@@ -24,8 +24,10 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# FFI to system window/render/audio APIs is unavoidable for native backends. Unsafe is
+# confined to cfg-gated platform adapters; the engine core remains safe Rust.
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "warn"
 
 [lints.clippy]
 all = "warn"

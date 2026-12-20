@@ -28,6 +28,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - A host-driven game loop with clamped frame deltas and guaranteed shutdown on returned errors, plus UI button/slider interaction and linear layout primitives.
 - A deterministic, headless Doodle Jump gameplay simulation with seeded platform generation, collision/jump handling, scrolling, score, and frame-time validation.
 - Headless platform adapters: a recording software renderer, a scripted virtual game host with bounded frames and input playback, an offline audio device with sample-exact capture, and validated key bindings for GLFW-compatible key codes.
+- A cross-platform `platform` layer with `Window`, `GraphicsContext`, and `AudioOutput` contracts. The first hand-written backend is Win32 (`user32` window/message loop + `opengl32`/WGL clear-and-swap context); other targets use a buildable stub until their adapters are added. FFI is isolated in `platform_win32.rs`; the core remains safe, dependency-free Rust.
 
 ## Migration order
 
@@ -40,7 +41,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 
 ## Release gates (not yet met)
 
-- Rust toolchain installed and CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+- Rust toolchain installed and CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. These pass locally on Windows (53 lib + 1 CLI test); the native Win32/WGL backend compiles and links but has not yet been exercised in a visible window.
 - Supported OS/compiler/backend matrix documented and built from clean checkouts.
 - No known data loss in graph serialization; schema versioning and compatibility tests.
 - Audio callback and render loop profiled; shutdown/device-loss paths tested.

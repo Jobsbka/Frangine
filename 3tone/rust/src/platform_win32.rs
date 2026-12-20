@@ -1,0 +1,421 @@
+//! Hand-written Win32 + WGL backend. No external crates: every symbol is declared
+//! here and resolved from `user32.dll` / `opengl32.dll` at link time.
+//!
+//! Unsafe is confined to this module. Each call site documents its invariant.
+
+#![allow(
+    unsafe_code,
+    clippy::missing_safety_doc,
+    clippy::upper_case_acronyms,
+    clippy::unreadable_literal
+)]
+
+use crate::audio::AudioSpec;
+use crate::input::{ButtonState, InputEvent};
+use crate::platform::{AudioOutput, GraphicsContext, Platform, PlatformError, Window};
+use crate::render::{DrawCommand, Renderer};
+
+use std::ffi::{c_int, c_uint, c_void};
+use std::ptr;
+
+/// Win32 object handles are opaque pointers. Moving the handle value between threads is
+/// safe; the object lifetime is owned by the wrapper and all API calls are synchronized
+/// by the caller's event loop. This is the standard FFI handle pattern.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeHandle(*mut c_void);
+
+// SAFETY: `NativeHandle` owns neither the referenced object nor its destruction; it is a
+// plain value like an integer. Actual lifetime is managed by `Win32Window`/`WglContext`.
+unsafe impl Send for NativeHandle {}
+unsafe impl Sync for NativeHandle {}
+
+type HWND = NativeHandle;
+type HINSTANCE = *mut c_void;
+type HDC = NativeHandle;
+type HGLRC = NativeHandle;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+
+const WM_DESTROY: c_uint = 0x0002;
+const WM_CLOSE: c_uint = 0x0010;
+const WM_KEYDOWN: c_uint = 0x0100;
+const WM_KEYUP: c_uint = 0x0101;
+const WM_LBUTTONDOWN: c_uint = 0x0201;
+const WM_LBUTTONUP: c_uint = 0x0202;
+const WM_MOUSEMOVE: c_uint = 0x0200;
+const GWL_WNDPROC: c_int = -4;
+const CS_OWNDC: c_uint = 0x0020;
+const WS_OVERLAPPEDWINDOW: c_uint = 0x00CF0000;
+const WS_VISIBLE: c_uint = 0x10000000;
+const CW_USEDEFAULT: c_int = i32::MIN;
+const PM_REMOVE: c_uint = 0x0001;
+const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+
+#[repr(C)]
+struct WndClassExW {
+    size: c_uint,
+    style: c_uint,
+    window_proc: Option<unsafe extern "system" fn(HWND, c_uint, WPARAM, LPARAM) -> LRESULT>,
+    cls_extra: c_int,
+    wnd_extra: c_int,
+    instance: HINSTANCE,
+    icon: *mut c_void,
+    cursor: *mut c_void,
+    background: *mut c_void,
+    menu_name: *const u16,
+    class_name: *const u16,
+    small_icon: *mut c_void,
+}
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: HWND,
+    message: c_uint,
+    w_param: WPARAM,
+    l_param: LPARAM,
+    time: c_uint,
+    pt: Point,
+    l_private: c_uint,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(class: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        style_ex: c_uint,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: c_uint,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        parent: HWND,
+        menu: *mut c_void,
+        instance: HINSTANCE,
+        param: *mut c_void,
+    ) -> HWND;
+    fn DestroyWindow(window: HWND) -> c_int;
+    fn ShowWindow(window: HWND, command: c_int) -> c_int;
+    fn PeekMessageW(
+        message: *mut Msg,
+        window: HWND,
+        min: c_uint,
+        max: c_uint,
+        remove: c_uint,
+    ) -> c_int;
+    fn TranslateMessage(message: *const Msg) -> c_int;
+    fn DispatchMessageW(message: *const Msg) -> LRESULT;
+    fn PostQuitMessage(code: c_int);
+    fn GetDC(window: HWND) -> HDC;
+    fn ReleaseDC(window: HWND, device: HDC) -> c_int;
+    fn GetWindowLongPtrW(window: HWND, index: c_int) -> isize;
+    fn CallWindowProcW(
+        previous: Option<unsafe extern "system" fn(HWND, c_uint, WPARAM, LPARAM) -> LRESULT>,
+        window: HWND,
+        message: c_uint,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT;
+}
+
+#[link(name = "opengl32")]
+extern "system" {
+    fn wglCreateContext(device: HDC) -> HGLRC;
+    fn wglDeleteContext(context: HGLRC) -> c_int;
+    fn wglMakeCurrent(device: HDC, context: HGLRC) -> c_int;
+    fn wglSwapBuffers(device: HDC) -> c_int;
+    fn glClear(mask: u32);
+    fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: c_uint,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    let previous = GetWindowLongPtrW(window, GWL_WNDPROC) as usize;
+    let previous_proc: Option<unsafe extern "system" fn(HWND, c_uint, WPARAM, LPARAM) -> LRESULT> =
+        std::mem::transmute(previous);
+    if message == WM_DESTROY {
+        PostQuitMessage(0);
+        return 0;
+    }
+    CallWindowProcW(previous_proc, window, message, w_param, l_param)
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub struct Win32Window {
+    hwnd: HWND,
+    title: String,
+    size: [u32; 2],
+    open: bool,
+}
+
+impl Win32Window {
+    pub fn create(title: &str, width: u32, height: u32) -> Result<Self, PlatformError> {
+        if width == 0 || height == 0 {
+            return Err(PlatformError::InvalidConfig);
+        }
+        // SAFETY: `class_name` points to a live, NUL-terminated wide string for the
+        // duration of the call; the window proc is a plain function conforming to WNDPROC.
+        unsafe {
+            let class_name = wide("3ToneWindow");
+            let class = WndClassExW {
+                size: std::mem::size_of::<WndClassExW>() as c_uint,
+                style: CS_OWNDC,
+                window_proc: Some(window_proc),
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: ptr::null_mut(),
+                icon: ptr::null_mut(),
+                cursor: ptr::null_mut(),
+                background: ptr::null_mut(),
+                menu_name: ptr::null(),
+                class_name: class_name.as_ptr(),
+                small_icon: ptr::null_mut(),
+            };
+            if RegisterClassExW(&class) == 0 {
+                return Err(PlatformError::Backend("RegisterClassExW failed".into()));
+            }
+            let window_name = wide(title);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                window_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                width as c_int,
+                height as c_int,
+                NativeHandle(ptr::null_mut()),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if hwnd.0.is_null() {
+                return Err(PlatformError::Backend("CreateWindowExW failed".into()));
+            }
+            ShowWindow(hwnd, 5);
+            Ok(Self {
+                hwnd,
+                title: title.into(),
+                size: [width, height],
+                open: true,
+            })
+        }
+    }
+}
+
+impl Window for Win32Window {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
+        let mut events = Vec::new();
+        loop {
+            let mut message = Msg {
+                hwnd: NativeHandle(ptr::null_mut()),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+                l_private: 0,
+            };
+            // SAFETY: `message` is a valid, zeroed MSG; `PeekMessageW` writes only to it.
+            let result = unsafe { PeekMessageW(&mut message, self.hwnd, 0, 0, PM_REMOVE) };
+            if result == 0 {
+                break;
+            }
+            match message.message {
+                WM_CLOSE | WM_DESTROY => self.open = false,
+                WM_KEYDOWN => events.push(InputEvent::Key {
+                    code: message.w_param as i32,
+                    state: ButtonState::Pressed,
+                }),
+                WM_KEYUP => events.push(InputEvent::Key {
+                    code: message.w_param as i32,
+                    state: ButtonState::Released,
+                }),
+                WM_LBUTTONDOWN => events.push(InputEvent::MouseButton {
+                    code: 0,
+                    state: ButtonState::Pressed,
+                }),
+                WM_LBUTTONUP => events.push(InputEvent::MouseButton {
+                    code: 0,
+                    state: ButtonState::Released,
+                }),
+                WM_MOUSEMOVE => {
+                    let x = (message.l_param as i32) & 0xFFFF;
+                    let y = ((message.l_param >> 16) as i32) & 0xFFFF;
+                    events.push(InputEvent::Cursor {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                    });
+                }
+                _ => {}
+            }
+            // SAFETY: `message` is a valid MSG filled by `PeekMessageW`.
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        Ok(events)
+    }
+}
+
+impl Drop for Win32Window {
+    fn drop(&mut self) {
+        // SAFETY: `self.hwnd` was created by `CreateWindowExW` and is still valid because
+        // this is the sole owner; `DestroyWindow` invalidates it before `self` is dropped.
+        unsafe {
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+pub struct WglContext {
+    window: HWND,
+    device: HDC,
+    context: HGLRC,
+    viewport: [u32; 2],
+}
+
+impl WglContext {
+    fn create(window: &Win32Window) -> Result<Self, PlatformError> {
+        // SAFETY: the window handle is owned by `window`, which outlives this context.
+        // WGL requires an OWNDC class style, which `Win32Window::create` sets.
+        unsafe {
+            let device = GetDC(window.hwnd);
+            if device.0.is_null() {
+                return Err(PlatformError::Backend("GetDC failed".into()));
+            }
+            let context = wglCreateContext(device);
+            if context.0.is_null() {
+                return Err(PlatformError::Backend("wglCreateContext failed".into()));
+            }
+            if wglMakeCurrent(device, context) == 0 {
+                wglDeleteContext(context);
+                return Err(PlatformError::Backend("wglMakeCurrent failed".into()));
+            }
+            let viewport = window.size;
+            glClearColor(0.02, 0.02, 0.03, 1.0);
+            Ok(Self {
+                window: window.hwnd,
+                device,
+                context,
+                viewport,
+            })
+        }
+    }
+}
+
+impl Renderer for WglContext {
+    fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
+        self.viewport = viewport;
+        Ok(())
+    }
+
+    fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String> {
+        for command in commands {
+            if let DrawCommand::Clear { color, .. } = command {
+                // SAFETY: the WGL context is current and `glClearColor`/`glClear` are
+                // valid on the calling thread while this context is alive.
+                unsafe {
+                    glClearColor(color[0], color[1], color[2], color[3]);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn end_frame(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl GraphicsContext for WglContext {
+    fn swap_buffers(&mut self) -> Result<(), PlatformError> {
+        // SAFETY: `self.device` is the device associated with the current WGL context.
+        let result = unsafe { wglSwapBuffers(self.device) };
+        if result == 0 {
+            Err(PlatformError::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for WglContext {
+    fn drop(&mut self) {
+        // SAFETY: this is the sole owner of the WGL context and device created above.
+        unsafe {
+            wglMakeCurrent(NativeHandle(ptr::null_mut()), NativeHandle(ptr::null_mut()));
+            wglDeleteContext(self.context);
+            ReleaseDC(self.window, self.device);
+        }
+    }
+}
+
+pub struct Win32Platform;
+
+impl Platform for Win32Platform {
+    fn name(&self) -> &'static str {
+        "win32"
+    }
+
+    fn create_window(
+        &self,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Box<dyn Window>, PlatformError> {
+        Ok(Box::new(Win32Window::create(title, width, height)?))
+    }
+}
+
+pub fn create_graphics_context(window: &Win32Window) -> Result<WglContext, PlatformError> {
+    WglContext::create(window)
+}
+
+/// WASAPI output is added in the next platform slice; the contract is present now so
+/// hosts can be written against it without targeting a concrete device API.
+pub struct WasapiOutput;
+
+impl AudioOutput for WasapiOutput {
+    fn spec(&self) -> AudioSpec {
+        AudioSpec::default()
+    }
+
+    fn start(&mut self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("WASAPI"))
+    }
+
+    fn stop(&mut self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("WASAPI"))
+    }
+}
