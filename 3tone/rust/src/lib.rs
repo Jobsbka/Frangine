@@ -36,6 +36,8 @@ pub mod math;
 pub mod nodes;
 pub mod platform;
 #[cfg(target_os = "windows")]
+pub mod platform_wasapi;
+#[cfg(target_os = "windows")]
 pub mod platform_win32;
 pub mod render;
 pub mod resource;

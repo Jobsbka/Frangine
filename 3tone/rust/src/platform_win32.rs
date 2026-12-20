@@ -10,9 +10,8 @@
     clippy::unreadable_literal
 )]
 
-use crate::audio::AudioSpec;
 use crate::input::{ButtonState, InputEvent};
-use crate::platform::{AudioOutput, GraphicsContext, Platform, PlatformError, Window};
+use crate::platform::{GraphicsContext, Platform, PlatformError, Window};
 use crate::render::{DrawCommand, Renderer};
 
 use std::ffi::{c_int, c_uint, c_void};
@@ -400,22 +399,4 @@ impl Platform for Win32Platform {
 
 pub fn create_graphics_context(window: &Win32Window) -> Result<WglContext, PlatformError> {
     WglContext::create(window)
-}
-
-/// WASAPI output is added in the next platform slice; the contract is present now so
-/// hosts can be written against it without targeting a concrete device API.
-pub struct WasapiOutput;
-
-impl AudioOutput for WasapiOutput {
-    fn spec(&self) -> AudioSpec {
-        AudioSpec::default()
-    }
-
-    fn start(&mut self) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported("WASAPI"))
-    }
-
-    fn stop(&mut self) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported("WASAPI"))
-    }
 }
