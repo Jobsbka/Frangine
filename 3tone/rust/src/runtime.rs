@@ -14,6 +14,10 @@ pub enum Value {
     Bool(bool),
     Integer(i64),
     Number(f64),
+    Vector2([f32; 2]),
+    Vector3([f32; 3]),
+    Quaternion([f32; 4]),
+    Matrix4([f32; 16]),
     Text(String),
     Bytes(Vec<u8>),
 }
@@ -25,6 +29,10 @@ impl Value {
             Self::Bool(_) => "bool",
             Self::Integer(_) => "integer",
             Self::Number(_) => "number",
+            Self::Vector2(_) => "vec2",
+            Self::Vector3(_) => "vec3",
+            Self::Quaternion(_) => "quaternion",
+            Self::Matrix4(_) => "matrix4",
             Self::Text(_) => "text",
             Self::Bytes(_) => "bytes",
         }
@@ -40,6 +48,8 @@ pub enum ExecutionError {
     OutputCount { node: NodeId, expected: usize, actual: usize },
     OutputType { node: NodeId, port: u32, expected: String, actual: String },
     Kernel { node: NodeId, message: String },
+    InvalidWorkerCount,
+    WorkerPanicked,
 }
 
 impl From<GraphError> for ExecutionError {
@@ -56,6 +66,8 @@ impl fmt::Display for ExecutionError {
             Self::OutputCount { node, expected, actual } => write!(f, "node {} returned {actual} outputs; expected {expected}", node.get()),
             Self::OutputType { node, port, expected, actual } => write!(f, "node {} output {port}: expected {expected}, got {actual}", node.get()),
             Self::Kernel { node, message } => write!(f, "node {} evaluator failed: {message}", node.get()),
+            Self::InvalidWorkerCount => f.write_str("parallel executor requires at least one worker"),
+            Self::WorkerPanicked => f.write_str("parallel node worker panicked"),
         }
     }
 }
@@ -79,8 +91,8 @@ where
     fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> { self(inputs) }
 }
 
-/// Executes a graph in topological order. Kernels are registered by stable node ID;
-/// returned values are indexed by node ID and output-port index.
+/// Executes graphs in sequential or parallel topological order. Kernels can be registered
+/// by node ID or reusable node kind; outputs are indexed by node ID and output port.
 pub struct Executor<'a> {
     graph: &'a Graph,
     kernels: BTreeMap<NodeId, Box<dyn NodeKernel>>,
@@ -103,41 +115,101 @@ impl<'a> Executor<'a> {
         Ok(())
     }
 
-    pub fn run(&self) -> Result<BTreeMap<NodeId, Vec<Value>>, ExecutionError> {
-        let order = self.graph.topological_order()?;
-        let mut results: BTreeMap<NodeId, Vec<Value>> = BTreeMap::new();
-        for id in order {
-            let node = self.graph.node(id).ok_or(GraphError::UnknownNode(id))?;
-            let mut inputs: Vec<Option<Value>> = vec![None; node.input_types().len()];
-            for edge in self.graph.connections().filter(|edge| edge.destination == id) {
-                let value = results.get(&edge.source)
-                    .and_then(|outputs| outputs.get(edge.source_port as usize))
-                    .cloned()
-                    .ok_or(ExecutionError::MissingInput { node: id, port: edge.destination_port })?;
-                inputs[edge.destination_port as usize] = Some(value);
-            }
-            let inputs: Vec<Value> = inputs.into_iter().enumerate().map(|(port, value)| {
-                value.ok_or(ExecutionError::MissingInput { node: id, port: port as u32 })
-            }).collect::<Result<_, _>>()?;
-            for (port, (value, expected)) in inputs.iter().zip(node.input_types()).enumerate() {
-                if value.type_name() != expected {
-                    return Err(ExecutionError::InputType { node: id, port: port as u32, expected: expected.clone(), actual: value.type_name().into() });
-                }
-            }
-            let kernel = self.kernels.get(&id).or_else(|| self.node_kernels.get(node.name()))
-                .ok_or(ExecutionError::MissingKernel(id))?;
-            let outputs = kernel.evaluate_node(node, &inputs).map_err(|message| ExecutionError::Kernel { node: id, message })?;
-            if outputs.len() != node.output_types().len() {
-                return Err(ExecutionError::OutputCount { node: id, expected: node.output_types().len(), actual: outputs.len() });
-            }
-            for (port, (value, expected)) in outputs.iter().zip(node.output_types()).enumerate() {
-                if value.type_name() != expected {
-                    return Err(ExecutionError::OutputType { node: id, port: port as u32, expected: expected.clone(), actual: value.type_name().into() });
-                }
-            }
-            results.insert(id, outputs);
+    pub fn run(&self) -> Result<BTreeMap<NodeId, Vec<Value>>, ExecutionError> { self.run_to(&[]) }
+
+    /// Execute only the selected roots and the nodes needed to produce their inputs.
+    /// An empty root list evaluates the complete graph.
+    pub fn run_to(&self, roots: &[NodeId]) -> Result<BTreeMap<NodeId, Vec<Value>>, ExecutionError> {
+        let selected=if roots.is_empty() { None } else { Some(self.graph.upstream(roots)?) };
+        let mut results = BTreeMap::new();
+        for id in self.graph.topological_order()? {
+            if selected.as_ref().is_some_and(|set|!set.contains(&id)) { continue; }
+            let inputs = self.collect_inputs(id, &results)?;
+            results.insert(id, self.evaluate_node(id, &inputs)?);
         }
         Ok(results)
+    }
+
+    /// Evaluate independent nodes concurrently in topological layers. Each layer only
+    /// sees outputs from completed predecessor layers, preserving deterministic results.
+    pub fn run_parallel(&self, worker_count: usize) -> Result<BTreeMap<NodeId, Vec<Value>>, ExecutionError> {
+        self.run_parallel_to(&[],worker_count)
+    }
+
+    pub fn run_parallel_to(&self, roots: &[NodeId], worker_count: usize) -> Result<BTreeMap<NodeId, Vec<Value>>, ExecutionError> {
+        if worker_count == 0 { return Err(ExecutionError::InvalidWorkerCount); }
+        let selected=if roots.is_empty() { None } else { Some(self.graph.upstream(roots)?) };
+        let order = self.graph.topological_order()?.into_iter().filter(|id|selected.as_ref().map_or(true,|set|set.contains(id))).collect::<Vec<_>>();
+        let mut levels = BTreeMap::<usize, Vec<NodeId>>::new();
+        let mut node_levels = BTreeMap::<NodeId, usize>::new();
+        for id in order {
+            let level = self.graph.connections().filter(|edge| edge.destination == id)
+                .filter_map(|edge| node_levels.get(&edge.source).copied())
+                .max().map_or(0, |parent| parent + 1);
+            node_levels.insert(id, level);
+            levels.entry(level).or_default().push(id);
+        }
+
+        let mut results = BTreeMap::new();
+        for ids in levels.values() {
+            let mut jobs = Vec::with_capacity(ids.len());
+            for &id in ids { jobs.push((id, self.collect_inputs(id, &results)?)); }
+            let batch_size = jobs.len().saturating_add(worker_count - 1) / worker_count;
+            let mut evaluated = Vec::with_capacity(jobs.len());
+            let mut panicked = false;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in jobs.chunks(batch_size) {
+                    handles.push(scope.spawn(move || chunk.iter().map(|(id, inputs)| (*id, self.evaluate_node(*id, inputs))).collect::<Vec<_>>()));
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(mut batch) => evaluated.append(&mut batch),
+                        Err(_) => panicked = true,
+                    }
+                }
+            });
+            if panicked { return Err(ExecutionError::WorkerPanicked); }
+            evaluated.sort_by_key(|(id, _)| *id);
+            for (id, output) in evaluated { results.insert(id, output?); }
+        }
+        Ok(results)
+    }
+
+    fn collect_inputs(&self, id: NodeId, results: &BTreeMap<NodeId, Vec<Value>>) -> Result<Vec<Value>, ExecutionError> {
+        let node = self.graph.node(id).ok_or(GraphError::UnknownNode(id))?;
+        let mut inputs: Vec<Option<Value>> = vec![None; node.input_types().len()];
+        for edge in self.graph.connections().filter(|edge| edge.destination == id) {
+            let value = results.get(&edge.source).and_then(|outputs| outputs.get(edge.source_port as usize))
+                .cloned().ok_or(ExecutionError::MissingInput { node: id, port: edge.destination_port })?;
+            let slot = inputs.get_mut(edge.destination_port as usize)
+                .ok_or(ExecutionError::MissingInput { node: id, port: edge.destination_port })?;
+            *slot = Some(value);
+        }
+        inputs.into_iter().enumerate().map(|(port, value)|
+            value.ok_or(ExecutionError::MissingInput { node: id, port: port as u32 })
+        ).collect()
+    }
+
+    fn evaluate_node(&self, id: NodeId, inputs: &[Value]) -> Result<Vec<Value>, ExecutionError> {
+        let node = self.graph.node(id).ok_or(GraphError::UnknownNode(id))?;
+        for (port, (value, expected)) in inputs.iter().zip(node.input_types()).enumerate() {
+            if value.type_name() != expected {
+                return Err(ExecutionError::InputType { node: id, port: port as u32, expected: expected.clone(), actual: value.type_name().into() });
+            }
+        }
+        let kernel = self.kernels.get(&id).or_else(|| self.node_kernels.get(node.name()))
+            .ok_or(ExecutionError::MissingKernel(id))?;
+        let outputs = kernel.evaluate_node(node, inputs).map_err(|message| ExecutionError::Kernel { node: id, message })?;
+        if outputs.len() != node.output_types().len() {
+            return Err(ExecutionError::OutputCount { node: id, expected: node.output_types().len(), actual: outputs.len() });
+        }
+        for (port, (value, expected)) in outputs.iter().zip(node.output_types()).enumerate() {
+            if value.type_name() != expected {
+                return Err(ExecutionError::OutputType { node: id, port: port as u32, expected: expected.clone(), actual: value.type_name().into() });
+            }
+        }
+        Ok(outputs)
     }
 }
 
@@ -160,6 +232,27 @@ mod tests {
         }).unwrap();
         let output = executor.run().unwrap();
         assert_eq!(output[&twice], vec![Value::Integer(42)]);
+        assert_eq!(executor.run_parallel(2).unwrap(), output);
+        assert_eq!(executor.run_parallel(0), Err(ExecutionError::InvalidWorkerCount));
+    }
+
+    #[test]
+    fn targeted_execution_skips_unrelated_nodes_and_keeps_dependencies() {
+        let mut graph=Graph::new();
+        let source=graph.add_node(Node::new("source",vec![],vec!["integer".into()])).unwrap();
+        let sink=graph.add_node(Node::new("sink",vec!["integer".into()],vec!["integer".into()])).unwrap();
+        let unused=graph.add_node(Node::new("unused",vec![],vec!["integer".into()])).unwrap();
+        let unknown=graph.add_node(Node::new("removed",vec![],vec![])).unwrap();
+        graph.remove_node(unknown).unwrap();
+        graph.connect(Connection { source,source_port:0,destination:sink,destination_port:0 }).unwrap();
+        let mut executor=Executor::new(&graph);
+        executor.register(source,|_|Ok(vec![Value::Integer(10)])).unwrap();
+        executor.register(sink,|inputs:&[Value]|Ok(vec![inputs[0].clone()])).unwrap();
+        let selected=executor.run_to(&[sink]).unwrap();
+        assert_eq!(selected.len(),2);
+        assert!(!selected.contains_key(&unused));
+        assert_eq!(executor.run_parallel_to(&[sink],2).unwrap(),selected);
+        assert!(matches!(executor.run_to(&[unknown]),Err(ExecutionError::Graph(GraphError::UnknownNode(_)))));
     }
 
     #[test]

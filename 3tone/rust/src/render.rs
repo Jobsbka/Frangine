@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::resource::ResourceHandle;
+
 pub type Mat4 = [f32; 16];
 pub type Vec3 = [f32; 3];
 
@@ -70,8 +72,8 @@ pub trait Renderer: Send {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Renderable {
-    pub mesh: u64,
-    pub material: u64,
+    pub mesh: ResourceHandle,
+    pub material: ResourceHandle,
     pub transform: Mat4,
 }
 
@@ -85,10 +87,10 @@ impl RenderScene {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawCommand {
-    SetRenderTarget(Option<u64>),
+    SetRenderTarget(Option<ResourceHandle>),
     SetViewport { x: i32, y: i32, width: u32, height: u32 },
     Clear { color: [f32; 4], depth: f32 },
-    DrawIndexed { mesh: u64, material: u64, model: Mat4, index_count: u32 },
+    DrawIndexed { mesh: ResourceHandle, material: ResourceHandle, model: Mat4, index_count: u32 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

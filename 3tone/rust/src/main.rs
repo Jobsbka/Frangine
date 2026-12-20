@@ -1,12 +1,53 @@
-use threetone::{Graph, Node};
+use std::env;
+use std::fs;
+use std::process::ExitCode;
 
-fn main() {
-    let mut graph = Graph::new();
-    match graph.add_node(Node::new("engine", Vec::new(), Vec::new())) {
-        Ok(id) => println!("3tone Rust engine foundation ready (node {})", id.get()),
-        Err(error) => {
-            eprintln!("failed to initialize engine: {error}");
-            std::process::exit(1);
+use threetone::{nodes::register_core_kernels, Executor, Graph};
+
+fn main() -> ExitCode {
+    match run(env::args().skip(1).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("threetone: {message}");
+            ExitCode::FAILURE
         }
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), String> {
+    match args.as_slice() {
+        [flag] if flag == "--version" => {
+            println!("threetone {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        [command, path] if command == "validate-graph" => {
+            let graph=load_graph(path)?;
+            println!("valid graph: {} nodes, {} connections",graph.nodes().count(),graph.connections().count());
+            Ok(())
+        }
+        [command, path] if command == "run-graph" => {
+            let graph=load_graph(path)?;
+            let mut executor=Executor::new(&graph);
+            register_core_kernels(&mut executor);
+            for (id,outputs) in executor.run().map_err(|error|error.to_string())? {
+                println!("node {}: {outputs:?}",id.get());
+            }
+            Ok(())
+        }
+        _ => Err("usage: threetone --version | validate-graph <file.json> | run-graph <file.json>".into()),
+    }
+}
+
+fn load_graph(path: &str) -> Result<Graph, String> {
+    let contents=fs::read_to_string(path).map_err(|error|format!("cannot read {path}: {error}"))?;
+    Graph::from_json(&contents).map_err(|error|format!("invalid graph {path}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unknown_cli_command_returns_usage_error() {
+        assert!(run(vec!["nonsense".into()]).unwrap_err().contains("usage:"));
     }
 }
