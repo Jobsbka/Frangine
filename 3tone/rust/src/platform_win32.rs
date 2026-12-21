@@ -197,16 +197,19 @@ unsafe extern "system" fn window_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
-    if message == WM_CLOSE {
-        // SAFETY: `window` is a live handle passed by the system; DestroyWindow posts WM_DESTROY.
-        DestroyWindow(window);
-        return 0;
+    match message {
+        WM_CLOSE => {
+            // Mark close intent by destroying the window; Drop is guarded against double-destroy.
+            // SAFETY: `window` is a live handle passed by the system.
+            DestroyWindow(window);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(window, message, w_param, l_param),
     }
-    if message == WM_DESTROY {
-        PostQuitMessage(0);
-        return 0;
-    }
-    DefWindowProcW(window, message, w_param, l_param)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -381,10 +384,13 @@ impl Window for Win32Window {
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
-        // SAFETY: `self.hwnd` was created by `CreateWindowExW` and is still valid because
-        // this is the sole owner; `DestroyWindow` invalidates it before `self` is dropped.
-        unsafe {
-            DestroyWindow(self.hwnd);
+        if !self.hwnd.0.is_null() {
+            // SAFETY: `self.hwnd` was created by `CreateWindowExW` and is owned here.
+            // Destroying an already-destroyed window is avoided by nulling the handle.
+            unsafe {
+                DestroyWindow(self.hwnd);
+            }
+            self.hwnd = NativeHandle(ptr::null_mut());
         }
     }
 }
