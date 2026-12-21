@@ -269,9 +269,7 @@ impl AudioOutput for WasapiOutput {
     }
 
     fn stop(&mut self) -> Result<(), PlatformError> {
-        if !self.running.swap(false, Ordering::AcqRel) {
-            return Err(PlatformError::Backend("device already stopped".into()));
-        }
+        let was_running = self.running.swap(false, Ordering::AcqRel);
         if let Some(worker) = self.worker.take() {
             match worker.join() {
                 Ok((processor, Ok(()))) => self.processor = Some(processor),
@@ -287,6 +285,12 @@ impl AudioOutput for WasapiOutput {
                     }
                 }
             }
+        }
+        if !was_running && self.last_error().is_none() {
+            return Err(PlatformError::Backend("device already stopped".into()));
+        }
+        if let Some(message) = self.last_error() {
+            return Err(PlatformError::Backend(message));
         }
         Ok(())
     }
