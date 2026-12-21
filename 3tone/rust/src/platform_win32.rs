@@ -44,17 +44,29 @@ type LRESULT = isize;
 
 const WM_DESTROY: c_uint = 0x0002;
 const WM_CLOSE: c_uint = 0x0010;
+const WM_SIZE: c_uint = 0x0005;
 const WM_KEYDOWN: c_uint = 0x0100;
 const WM_KEYUP: c_uint = 0x0101;
 const WM_LBUTTONDOWN: c_uint = 0x0201;
 const WM_LBUTTONUP: c_uint = 0x0202;
+const WM_RBUTTONDOWN: c_uint = 0x0204;
+const WM_RBUTTONUP: c_uint = 0x0205;
+const WM_MBUTTONDOWN: c_uint = 0x0207;
+const WM_MBUTTONUP: c_uint = 0x0208;
 const WM_MOUSEMOVE: c_uint = 0x0200;
+const WM_MOUSEWHEEL: c_uint = 0x020A;
 const CS_OWNDC: c_uint = 0x0020;
 const WS_OVERLAPPEDWINDOW: c_uint = 0x00CF0000;
 const WS_VISIBLE: c_uint = 0x10000000;
 const CW_USEDEFAULT: c_int = i32::MIN;
 const PM_REMOVE: c_uint = 0x0001;
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
+const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
+const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
+const PFD_TYPE_RGBA: u8 = 0;
+const PFD_MAIN_PLANE: u8 = 0;
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
 #[repr(C)]
 struct WndClassExW {
@@ -89,6 +101,36 @@ struct Msg {
     l_private: c_uint,
 }
 
+#[repr(C)]
+struct PixelFormatDescriptor {
+    size: u16,
+    version: u16,
+    flags: u32,
+    pixel_type: u8,
+    color_bits: u8,
+    red_bits: u8,
+    red_shift: u8,
+    green_bits: u8,
+    green_shift: u8,
+    blue_bits: u8,
+    blue_shift: u8,
+    alpha_bits: u8,
+    alpha_shift: u8,
+    accum_bits: u8,
+    accum_red_bits: u8,
+    accum_green_bits: u8,
+    accum_blue_bits: u8,
+    accum_alpha_bits: u8,
+    depth_bits: u8,
+    stencil_bits: u8,
+    aux_buffers: u8,
+    layer_type: u8,
+    reserved: u8,
+    layer_mask: u32,
+    visible_mask: u32,
+    damage_mask: u32,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(class: *const WndClassExW) -> u16;
@@ -121,6 +163,21 @@ extern "system" {
     fn PostQuitMessage(code: c_int);
     fn GetDC(window: HWND) -> HDC;
     fn ReleaseDC(window: HWND, device: HDC) -> c_int;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLastError() -> u32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn ChoosePixelFormat(device: HDC, descriptor: *const PixelFormatDescriptor) -> c_int;
+    fn SetPixelFormat(
+        device: HDC,
+        format: c_int,
+        descriptor: *const PixelFormatDescriptor,
+    ) -> c_int;
 }
 
 #[link(name = "opengl32")]
@@ -187,7 +244,13 @@ impl Win32Window {
                 small_icon: ptr::null_mut(),
             };
             if RegisterClassExW(&class) == 0 {
-                return Err(PlatformError::Backend("RegisterClassExW failed".into()));
+                // SAFETY: `GetLastError` reads thread-local error state; no pointers involved.
+                let error = GetLastError();
+                if error != ERROR_CLASS_ALREADY_EXISTS {
+                    return Err(PlatformError::Backend(format!(
+                        "RegisterClassExW failed: {error}"
+                    )));
+                }
             }
             let window_name = wide(title);
             let hwnd = CreateWindowExW(
@@ -250,6 +313,13 @@ impl Window for Win32Window {
             }
             match message.message {
                 WM_CLOSE | WM_DESTROY => self.open = false,
+                WM_SIZE => {
+                    let width = (message.l_param as u32) & 0xFFFF;
+                    let height = ((message.l_param as u32) >> 16) & 0xFFFF;
+                    if width > 0 && height > 0 {
+                        self.size = [width, height];
+                    }
+                }
                 WM_KEYDOWN => events.push(InputEvent::Key {
                     code: message.w_param as i32,
                     state: ButtonState::Pressed,
@@ -266,12 +336,35 @@ impl Window for Win32Window {
                     code: 0,
                     state: ButtonState::Released,
                 }),
+                WM_RBUTTONDOWN => events.push(InputEvent::MouseButton {
+                    code: 1,
+                    state: ButtonState::Pressed,
+                }),
+                WM_RBUTTONUP => events.push(InputEvent::MouseButton {
+                    code: 1,
+                    state: ButtonState::Released,
+                }),
+                WM_MBUTTONDOWN => events.push(InputEvent::MouseButton {
+                    code: 2,
+                    state: ButtonState::Pressed,
+                }),
+                WM_MBUTTONUP => events.push(InputEvent::MouseButton {
+                    code: 2,
+                    state: ButtonState::Released,
+                }),
                 WM_MOUSEMOVE => {
                     let x = (message.l_param as i32) & 0xFFFF;
                     let y = ((message.l_param >> 16) as i32) & 0xFFFF;
                     events.push(InputEvent::Cursor {
                         x: f64::from(x),
                         y: f64::from(y),
+                    });
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = f32::from((message.w_param >> 16) as i16) / 120.0;
+                    events.push(InputEvent::Scroll {
+                        x: 0.0,
+                        y: f64::from(delta),
                     });
                 }
                 _ => {}
@@ -312,8 +405,42 @@ impl WglContext {
             if device.0.is_null() {
                 return Err(PlatformError::Backend("GetDC failed".into()));
             }
+            let descriptor = PixelFormatDescriptor {
+                size: std::mem::size_of::<PixelFormatDescriptor>() as u16,
+                version: 1,
+                flags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+                pixel_type: PFD_TYPE_RGBA,
+                color_bits: 32,
+                red_bits: 0,
+                red_shift: 0,
+                green_bits: 0,
+                green_shift: 0,
+                blue_bits: 0,
+                blue_shift: 0,
+                alpha_bits: 8,
+                alpha_shift: 0,
+                accum_bits: 0,
+                accum_red_bits: 0,
+                accum_green_bits: 0,
+                accum_blue_bits: 0,
+                accum_alpha_bits: 0,
+                depth_bits: 24,
+                stencil_bits: 8,
+                aux_buffers: 0,
+                layer_type: PFD_MAIN_PLANE,
+                reserved: 0,
+                layer_mask: 0,
+                visible_mask: 0,
+                damage_mask: 0,
+            };
+            let format = ChoosePixelFormat(device, &descriptor);
+            if format == 0 || SetPixelFormat(device, format, &descriptor) == 0 {
+                ReleaseDC(window.hwnd, device);
+                return Err(PlatformError::Backend("SetPixelFormat failed".into()));
+            }
             let context = wglCreateContext(device);
             if context.0.is_null() {
+                ReleaseDC(window.hwnd, device);
                 return Err(PlatformError::Backend("wglCreateContext failed".into()));
             }
             if wglMakeCurrent(device, context) == 0 {
