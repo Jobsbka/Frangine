@@ -2,10 +2,27 @@
 
 use std::fmt;
 
+use crate::assets::MeshAsset;
 use crate::resource::ResourceHandle;
 
 pub type Mat4 = [f32; 16];
 pub type Vec3 = [f32; 3];
+
+/// CPU-side material description uploaded to a renderer backend by handle. Backends own
+/// the corresponding device objects and must reject stale handles on draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    pub albedo: [f32; 4],
+}
+
+impl Material {
+    pub fn new(albedo: [f32; 4]) -> Result<Self, String> {
+        if !albedo.iter().all(|component| component.is_finite()) {
+            return Err("material albedo must be finite".into());
+        }
+        Ok(Self { albedo })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CameraError {
@@ -105,7 +122,8 @@ impl Camera {
     }
 }
 
-const fn identity() -> Mat4 {
+#[must_use]
+pub const fn identity() -> Mat4 {
     [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]
@@ -133,10 +151,36 @@ fn normalize(v: Vec3) -> Option<Vec3> {
 }
 
 /// Backend boundary for API integrations such as OpenGL, Vulkan, or a headless test renderer.
+///
+/// Resource uploads are explicit so a backend can create device objects on its owning
+/// thread and validate stale generational handles before every draw. Backends that only
+/// need to replay command streams can keep the default error responses.
 pub trait Renderer: Send {
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String>;
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String>;
     fn end_frame(&mut self) -> Result<(), String>;
+
+    fn upload_mesh(&mut self, _handle: ResourceHandle, _mesh: &MeshAsset) -> Result<(), String> {
+        Err("renderer does not support mesh uploads".into())
+    }
+
+    fn upload_material(
+        &mut self,
+        _handle: ResourceHandle,
+        _material: &Material,
+    ) -> Result<(), String> {
+        Err("renderer does not support material uploads".into())
+    }
+
+    fn release_resource(&mut self, _handle: ResourceHandle) -> Result<(), String> {
+        Err("renderer does not support resource release".into())
+    }
+
+    /// Release all backend-owned resources on the renderer's owning thread. The native
+    /// host calls this after the game loop, including after a loop error.
+    fn release_all(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A boxed backend is itself a renderer, so hosts can own trait-object contexts while
@@ -182,6 +226,10 @@ impl RenderScene {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawCommand {
     SetRenderTarget(Option<ResourceHandle>),
+    SetCamera {
+        view: Mat4,
+        projection: Mat4,
+    },
     SetViewport {
         x: i32,
         y: i32,

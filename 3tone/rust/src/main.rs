@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use threetone::audio::AudioSpec;
 use threetone::audio_nodes::SineOscillator;
 use threetone::headless::HeadlessPlatform;
-use threetone::native::{ClearApp, NativeHost};
+use threetone::native::{NativeHost, SceneApp};
 use threetone::platform::{platform, Platform};
 use threetone::{nodes::register_core_kernels, Executor, Graph};
 
@@ -111,7 +111,7 @@ fn run_smoke<P: Platform>(
     let mut host = NativeHost::new(window, graphics).map_err(|error| error.to_string())?;
     host.set_max_frames(frames)
         .map_err(|error| error.to_string())?;
-    let mut app = ClearApp::default();
+    let mut app = SceneApp::new()?;
     let result = host.run(&mut app);
 
     let mut audio_error = None;

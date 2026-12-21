@@ -4,10 +4,12 @@
 
 use std::time::Instant;
 
+use crate::assets::{MeshAsset, Vertex3};
 use crate::game::{GameApplication, GameHost, GameLoop, GameLoopError};
 use crate::input::{InputBackend, InputEvent, InputSnapshot};
 use crate::platform::{GraphicsContext, PlatformError, Window};
-use crate::render::{DrawCommand, Renderer};
+use crate::render::{identity, Camera, CommandBuffer, DrawCommand, Material, Renderer};
+use crate::resource::{ResourceArena, ResourceHandle};
 
 /// Owns a native render target and runs portable applications against it.
 pub struct NativeHost {
@@ -67,7 +69,13 @@ impl NativeHost {
         let mut renderer = PresentingRenderer {
             inner: &mut **graphics,
         };
-        GameLoop::default().run(&mut host, app, &mut renderer)
+        let result = GameLoop::default().run(&mut host, app, &mut renderer);
+        if let Err(cleanup_error) = renderer.release_all() {
+            if result.is_ok() {
+                return Err(GameLoopError::Host(cleanup_error));
+            }
+        }
+        result
     }
 }
 
@@ -126,6 +134,26 @@ impl Renderer for PresentingRenderer<'_> {
         self.inner.end_frame()?;
         self.inner.swap_buffers().map_err(|error| error.to_string())
     }
+
+    fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
+        self.inner.upload_mesh(handle, mesh)
+    }
+
+    fn upload_material(
+        &mut self,
+        handle: ResourceHandle,
+        material: &Material,
+    ) -> Result<(), String> {
+        self.inner.upload_material(handle, material)
+    }
+
+    fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
+        self.inner.release_resource(handle)
+    }
+
+    fn release_all(&mut self) -> Result<(), String> {
+        self.inner.release_all()
+    }
 }
 
 /// Minimal portable application used by native smoke runs: clears to a slowly shifting
@@ -151,6 +179,127 @@ impl GameApplication for ClearApp {
             color: [0.02 + pulse * 0.10, 0.02, 0.05 + pulse * 0.18, 1.0],
             depth: 1.0,
         }])
+    }
+
+    fn on_shutdown(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A portable demo that exercises the full resource path: uploads a mesh and material,
+/// records an owned command buffer, and draws one indexed triangle through the camera.
+/// This replaces the clear-only smoke path once renderer backends support resources.
+pub struct SceneApp {
+    resources: ResourceArena<()>,
+    mesh_data: MeshAsset,
+    material_data: Material,
+    mesh: Option<ResourceHandle>,
+    material: Option<ResourceHandle>,
+    camera: Camera,
+    commands: CommandBuffer,
+    uploaded: bool,
+    frame: usize,
+}
+
+impl SceneApp {
+    pub fn new() -> Result<Self, String> {
+        let mesh_data = MeshAsset::new(
+            vec![
+                Vertex3 {
+                    position: [-0.6, -0.4, 0.0],
+                },
+                Vertex3 {
+                    position: [0.6, -0.4, 0.0],
+                },
+                Vertex3 {
+                    position: [0.0, 0.6, 0.0],
+                },
+            ],
+            vec![0, 1, 2],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            resources: ResourceArena::new(),
+            mesh_data,
+            material_data: Material::new([0.16, 0.72, 0.38, 1.0])?,
+            mesh: None,
+            material: None,
+            camera: Camera::default(),
+            commands: CommandBuffer::default(),
+            uploaded: false,
+            frame: 0,
+        })
+    }
+
+    #[must_use]
+    pub fn frame(&self) -> usize {
+        self.frame
+    }
+}
+
+impl GameApplication for SceneApp {
+    fn on_init(&mut self) -> Result<(), String> {
+        // A new host may own a different renderer, so cached GPU handles are invalid.
+        self.uploaded = false;
+        self.commands = CommandBuffer::default();
+        let mesh = self
+            .resources
+            .insert(())
+            .map_err(|error| error.to_string())?;
+        let material = self
+            .resources
+            .insert(())
+            .map_err(|error| error.to_string())?;
+
+        self.camera
+            .set_perspective(1.0, 4.0 / 3.0, 0.1, 100.0)
+            .map_err(|error| error.to_string())?;
+        self.camera
+            .look_at([0.0, 0.0, 2.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .map_err(|error| error.to_string())?;
+
+        self.mesh = Some(mesh);
+        self.material = Some(material);
+        Ok(())
+    }
+
+    fn on_update(&mut self, _delta_seconds: f32, _input: &InputSnapshot) -> Result<(), String> {
+        self.frame += 1;
+        Ok(())
+    }
+
+    fn on_render(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
+        if !self.uploaded {
+            let mesh = self.mesh.ok_or("scene mesh was not initialized")?;
+            let material = self.material.ok_or("scene material was not initialized")?;
+            renderer.upload_mesh(mesh, &self.mesh_data)?;
+            renderer.upload_material(material, &self.material_data)?;
+            self.uploaded = true;
+        }
+
+        self.commands.begin().map_err(|error| error.to_string())?;
+        self.commands
+            .push(DrawCommand::SetCamera {
+                view: *self.camera.view(),
+                projection: *self.camera.projection(),
+            })
+            .map_err(|error| error.to_string())?;
+        self.commands
+            .push(DrawCommand::Clear {
+                color: [0.02, 0.02, 0.05, 1.0],
+                depth: 1.0,
+            })
+            .map_err(|error| error.to_string())?;
+        self.commands
+            .push(DrawCommand::DrawIndexed {
+                mesh: self.mesh.ok_or("scene mesh was not initialized")?,
+                material: self.material.ok_or("scene material was not initialized")?,
+                model: identity(),
+                index_count: 3,
+            })
+            .map_err(|error| error.to_string())?;
+        self.commands.end().map_err(|error| error.to_string())?;
+        renderer.submit(self.commands.commands())
     }
 
     fn on_shutdown(&mut self) -> Result<(), String> {

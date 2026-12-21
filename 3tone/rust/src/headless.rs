@@ -3,7 +3,7 @@
 //! buffers, audio callbacks) without any windowing system or hardware backend, which is
 //! what makes integration tests for the migrated layers possible on CI machines.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -15,7 +15,8 @@ use crate::input::{InputBackend, InputEvent};
 use crate::platform::{
     AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
 };
-use crate::render::{CommandBuffer, DrawCommand, RenderScene, Renderer};
+use crate::render::{CommandBuffer, DrawCommand, Material, RenderScene, Renderer};
+use crate::resource::ResourceHandle;
 
 /// Records every renderer call in submission order so tests can assert on frame structure.
 #[derive(Clone, Debug, Default)]
@@ -24,6 +25,8 @@ pub struct HeadlessRenderer {
     frames: usize,
     commands: Vec<DrawCommand>,
     swaps: Arc<AtomicUsize>,
+    uploaded: BTreeSet<ResourceHandle>,
+    released: BTreeSet<ResourceHandle>,
 }
 
 impl HeadlessRenderer {
@@ -50,11 +53,23 @@ impl HeadlessRenderer {
         self.frames = 0;
         self.commands.clear();
         self.viewport = None;
+        self.uploaded.clear();
+        self.released.clear();
     }
 
     #[must_use]
     pub fn swaps(&self) -> usize {
         self.swaps.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn is_uploaded(&self, handle: ResourceHandle) -> bool {
+        self.uploaded.contains(&handle)
+    }
+
+    #[must_use]
+    pub fn is_released(&self, handle: ResourceHandle) -> bool {
+        self.released.contains(&handle)
     }
 }
 
@@ -73,6 +88,16 @@ impl Renderer for HeadlessRenderer {
         if self.viewport.is_none() {
             return Err("submit outside of a frame".into());
         }
+        for command in commands {
+            if let DrawCommand::DrawIndexed { mesh, material, .. } = command {
+                if !self.uploaded.contains(mesh) {
+                    return Err(format!("mesh handle {mesh:?} was never uploaded"));
+                }
+                if !self.uploaded.contains(material) {
+                    return Err(format!("material handle {material:?} was never uploaded"));
+                }
+            }
+        }
         self.commands.extend(commands.iter().cloned());
         Ok(())
     }
@@ -82,6 +107,50 @@ impl Renderer for HeadlessRenderer {
         }
         self.viewport = None;
         self.frames += 1;
+        Ok(())
+    }
+
+    fn upload_mesh(
+        &mut self,
+        handle: ResourceHandle,
+        mesh: &crate::assets::MeshAsset,
+    ) -> Result<(), String> {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return Err("cannot upload an empty mesh".into());
+        }
+        self.uploaded.insert(handle);
+        self.released.remove(&handle);
+        Ok(())
+    }
+
+    fn upload_material(
+        &mut self,
+        handle: ResourceHandle,
+        material: &Material,
+    ) -> Result<(), String> {
+        if !material
+            .albedo
+            .iter()
+            .all(|component| component.is_finite())
+        {
+            return Err("material albedo must be finite".into());
+        }
+        self.uploaded.insert(handle);
+        self.released.remove(&handle);
+        Ok(())
+    }
+
+    fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
+        if !self.uploaded.remove(&handle) {
+            return Err(format!("cannot release unknown resource {handle:?}"));
+        }
+        self.released.insert(handle);
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Result<(), String> {
+        self.released.extend(self.uploaded.iter().copied());
+        self.uploaded.clear();
         Ok(())
     }
 }
@@ -553,6 +622,66 @@ mod tests {
     }
 
     #[test]
+    fn scene_app_uploads_resources_and_draws_through_native_host() {
+        use crate::native::SceneApp;
+
+        let platform = HeadlessPlatform::new(3).unwrap();
+        let (window, graphics) = platform.create_render_target("scene", 640, 480).unwrap();
+        let mut host = NativeHost::new(window, graphics).unwrap();
+        let mut app = SceneApp::new().unwrap();
+        host.run(&mut app).unwrap();
+
+        assert_eq!(host.frames(), 3);
+        assert_eq!(app.frame(), 3);
+        // The platform owns the renderer as a trait object; verify through a fresh
+        // headless renderer that the same upload/draw sequence is accepted.
+        let mut renderer = HeadlessRenderer::default();
+        renderer.begin_frame([640, 480]).unwrap();
+        let mesh_data = crate::assets::MeshAsset::new(
+            vec![
+                crate::assets::Vertex3 {
+                    position: [-0.6, -0.4, 0.0],
+                },
+                crate::assets::Vertex3 {
+                    position: [0.6, -0.4, 0.0],
+                },
+                crate::assets::Vertex3 {
+                    position: [0.0, 0.6, 0.0],
+                },
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        renderer.upload_mesh(mesh, &mesh_data).unwrap();
+        renderer
+            .upload_material(material, &Material::new([0.16, 0.72, 0.38, 1.0]).unwrap())
+            .unwrap();
+        renderer
+            .submit(&[
+                DrawCommand::SetCamera {
+                    view: crate::render::identity(),
+                    projection: crate::render::identity(),
+                },
+                DrawCommand::Clear {
+                    color: [0.02, 0.02, 0.05, 1.0],
+                    depth: 1.0,
+                },
+                DrawCommand::DrawIndexed {
+                    mesh,
+                    material,
+                    model: crate::render::identity(),
+                    index_count: 3,
+                },
+            ])
+            .unwrap();
+        renderer.end_frame().unwrap();
+        assert_eq!(renderer.commands().len(), 3);
+    }
+
+    #[test]
     fn headless_platform_rejects_invalid_configuration() {
         assert!(HeadlessPlatform::new(0).is_err());
         let platform = HeadlessPlatform::new(1).unwrap();
@@ -652,8 +781,41 @@ mod tests {
         );
         assert_eq!(buffer.commands().len(), 2);
         let mut renderer = HeadlessRenderer::default();
+        let dummy_mesh = crate::assets::MeshAsset::new(
+            vec![crate::assets::Vertex3 {
+                position: [0.0, 0.0, 0.0],
+            }],
+            vec![0],
+        )
+        .unwrap();
+        renderer.upload_mesh(mesh, &dummy_mesh).unwrap();
+        renderer
+            .upload_material(material, &Material::new([1.0, 1.0, 1.0, 1.0]).unwrap())
+            .unwrap();
         buffer.execute(&mut renderer, [640, 480]).unwrap();
         assert_eq!(renderer.frames(), 1);
+        assert!(renderer.is_uploaded(mesh));
+        renderer.release_resource(mesh).unwrap();
+        assert!(renderer.is_released(mesh));
+        assert!(renderer.release_resource(mesh).is_err());
+    }
+
+    #[test]
+    fn headless_renderer_rejects_draws_with_unknown_resources() {
+        use crate::render::Renderable;
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let mut scene = RenderScene::default();
+        scene.add(Renderable {
+            mesh,
+            material,
+            transform: [0.0; 16],
+        });
+        let mut buffer = CommandBuffer::default();
+        record_scene(&mut buffer, &scene, [0.0, 0.0, 0.0, 1.0]).unwrap();
+        let mut renderer = HeadlessRenderer::default();
+        assert!(buffer.execute(&mut renderer, [640, 480]).is_err());
     }
 
     struct Tone;

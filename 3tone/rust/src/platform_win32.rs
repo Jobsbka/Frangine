@@ -10,6 +10,11 @@
     clippy::unreadable_literal
 )]
 
+use std::collections::BTreeMap;
+use std::ffi::{c_int, c_uint, c_void};
+use std::ptr;
+
+use crate::assets::MeshAsset;
 use crate::audio::AudioSpec;
 use crate::audio_nodes::AudioProcessor;
 use crate::input::{ButtonState, InputEvent};
@@ -17,10 +22,8 @@ use crate::platform::{
     AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
 };
 use crate::platform_wasapi::WasapiOutput;
-use crate::render::{DrawCommand, Renderer};
-
-use std::ffi::{c_int, c_uint, c_void};
-use std::ptr;
+use crate::render::{identity, DrawCommand, Mat4, Material, Renderer};
+use crate::resource::ResourceHandle;
 
 /// Win32 object handles are opaque pointers. Moving the handle value between threads is
 /// safe; the object lifetime is owned by the wrapper and all API calls are synchronized
@@ -61,6 +64,12 @@ const WS_VISIBLE: c_uint = 0x10000000;
 const CW_USEDEFAULT: c_int = i32::MIN;
 const PM_REMOVE: c_uint = 0x0001;
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
+const GL_DEPTH_TEST: u32 = 0x0B71;
+const GL_MODELVIEW: u32 = 0x1700;
+const GL_PROJECTION: u32 = 0x1701;
+const GL_TRIANGLES: u32 = 0x0004;
+const GL_NO_ERROR: u32 = 0;
 const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
 const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
 const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
@@ -188,6 +197,16 @@ extern "system" {
     fn wglSwapBuffers(device: HDC) -> c_int;
     fn glClear(mask: u32);
     fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+    fn glClearDepth(depth: f64);
+    fn glEnable(capability: u32);
+    fn glMatrixMode(mode: u32);
+    fn glLoadMatrixf(matrix: *const f32);
+    fn glMultMatrixf(matrix: *const f32);
+    fn glColor4f(red: f32, green: f32, blue: f32, alpha: f32);
+    fn glBegin(mode: u32);
+    fn glEnd();
+    fn glVertex3f(x: f32, y: f32, z: f32);
+    fn glGetError() -> u32;
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
 }
 
@@ -400,6 +419,10 @@ pub struct WglContext {
     device: HDC,
     context: HGLRC,
     viewport: [u32; 2],
+    meshes: BTreeMap<ResourceHandle, MeshAsset>,
+    materials: BTreeMap<ResourceHandle, Material>,
+    view: Mat4,
+    projection: Mat4,
 }
 
 impl WglContext {
@@ -455,11 +478,17 @@ impl WglContext {
             }
             let viewport = window.size;
             glClearColor(0.02, 0.02, 0.03, 1.0);
+            glClearDepth(1.0);
+            glEnable(GL_DEPTH_TEST);
             Ok(Self {
                 window: window.hwnd,
                 device,
                 context,
                 viewport,
+                meshes: BTreeMap::new(),
+                materials: BTreeMap::new(),
+                view: identity(),
+                projection: identity(),
             })
         }
     }
@@ -474,25 +503,139 @@ impl Renderer for WglContext {
         // SAFETY: the WGL context is current for this thread while this object exists.
         unsafe {
             glViewport(0, 0, viewport[0] as c_int, viewport[1] as c_int);
+            glMatrixMode(GL_PROJECTION);
+            glLoadMatrixf(self.projection.as_ptr());
+            glMatrixMode(GL_MODELVIEW);
+            glLoadMatrixf(self.view.as_ptr());
         }
         Ok(())
     }
 
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String> {
         for command in commands {
-            if let DrawCommand::Clear { color, .. } = command {
-                // SAFETY: the WGL context is current and `glClearColor`/`glClear` are
-                // valid on the calling thread while this context is alive.
-                unsafe {
-                    glClearColor(color[0], color[1], color[2], color[3]);
-                    glClear(GL_COLOR_BUFFER_BIT);
+            // SAFETY: every GL call below runs on the thread that made the WGL context
+            // current and while `self` still owns that context.
+            unsafe {
+                match *command {
+                    DrawCommand::SetCamera { view, projection } => {
+                        self.view = view;
+                        self.projection = projection;
+                    }
+                    DrawCommand::SetViewport {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => {
+                        if width == 0 || height == 0 {
+                            return Err("viewport dimensions must be nonzero".into());
+                        }
+                        glViewport(x, y, width as c_int, height as c_int);
+                    }
+                    DrawCommand::SetRenderTarget(_) => {
+                        return Err("WGL backend does not support offscreen render targets".into());
+                    }
+                    DrawCommand::Clear { color, depth } => {
+                        glClearColor(color[0], color[1], color[2], color[3]);
+                        glClearDepth(f64::from(depth));
+                        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    }
+                    DrawCommand::DrawIndexed {
+                        mesh,
+                        material,
+                        model,
+                        index_count,
+                    } => {
+                        let mesh_data = self
+                            .meshes
+                            .get(&mesh)
+                            .ok_or_else(|| format!("unknown mesh handle {mesh:?}"))?;
+                        let material_data = self
+                            .materials
+                            .get(&material)
+                            .ok_or_else(|| format!("unknown material handle {material:?}"))?;
+                        let count = index_count as usize;
+                        if count == 0 || count > mesh_data.indices.len() {
+                            return Err("draw index count is out of range".into());
+                        }
+                        glMatrixMode(GL_PROJECTION);
+                        glLoadMatrixf(self.projection.as_ptr());
+                        glMatrixMode(GL_MODELVIEW);
+                        glLoadMatrixf(self.view.as_ptr());
+                        glMultMatrixf(model.as_ptr());
+                        glColor4f(
+                            material_data.albedo[0],
+                            material_data.albedo[1],
+                            material_data.albedo[2],
+                            material_data.albedo[3],
+                        );
+                        glBegin(GL_TRIANGLES);
+                        for &index in &mesh_data.indices[..count] {
+                            let position = mesh_data.vertices[index as usize].position;
+                            glVertex3f(position[0], position[1], position[2]);
+                        }
+                        glEnd();
+                    }
                 }
             }
         }
-        Ok(())
+        // SAFETY: `glGetError` only reads and clears GL's per-thread error flag.
+        let error = unsafe { glGetError() };
+        if error == GL_NO_ERROR {
+            Ok(())
+        } else {
+            Err(format!("OpenGL error: {error:#010X}"))
+        }
     }
 
     fn end_frame(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return Err("cannot upload an empty mesh".into());
+        }
+        if mesh
+            .indices
+            .iter()
+            .any(|&index| index as usize >= mesh.vertices.len())
+        {
+            return Err("mesh index is out of range".into());
+        }
+        if self.meshes.contains_key(&handle) {
+            return Err("mesh handle is already uploaded".into());
+        }
+        self.meshes.insert(handle, mesh.clone());
+        Ok(())
+    }
+
+    fn upload_material(
+        &mut self,
+        handle: ResourceHandle,
+        material: &Material,
+    ) -> Result<(), String> {
+        Material::new(material.albedo)?;
+        if self.materials.contains_key(&handle) {
+            return Err("material handle is already uploaded".into());
+        }
+        self.materials.insert(handle, *material);
+        Ok(())
+    }
+
+    fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
+        let mesh = self.meshes.remove(&handle).is_some();
+        let material = self.materials.remove(&handle).is_some();
+        if mesh || material {
+            Ok(())
+        } else {
+            Err(format!("unknown resource handle {handle:?}"))
+        }
+    }
+
+    fn release_all(&mut self) -> Result<(), String> {
+        self.meshes.clear();
+        self.materials.clear();
         Ok(())
     }
 }

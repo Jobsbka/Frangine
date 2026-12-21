@@ -35,9 +35,13 @@ cargo run -- run-graph path/to/graph.json
 
 # Full native host path without an OS window or audio device (safe on CI):
 cargo run -- headless-smoke 8
+cargo run -- headless-smoke-no-audio 8
 
-# Windows only: real Win32 window + WGL context + WASAPI output:
+# Windows only: real Win32 window + WGL context + WASAPI output.
+# The smoke app uploads a mesh/material and draws an indexed triangle;
+# `no-audio` keeps the same window/render path without opening an audio device.
 cargo run -- native-smoke 120
+cargo run -- native-smoke-no-audio 120
 ```
 
 ## Architecture map
@@ -50,12 +54,12 @@ cargo run -- native-smoke 120
 | `math.rs`, `dsp.rs` | Column-major 3D math; biquad filters with allocation-free blocks |
 | `audio.rs`, `audio_nodes.rs`, `audio_asset.rs` | PCM buffers, device contracts, processors, WAV import/export |
 | `assets.rs`, `resource.rs` | Texture/mesh formats, caches, generational handles |
-| `render.rs` | Camera math, render scene, owned command buffer, `Renderer` contract |
+| `render.rs` | Camera math, materials, render scene, owned command buffer, resource upload/release `Renderer` contract |
 | `game.rs`, `ui.rs`, `input.rs`, `examples.rs` | Scene/objects, game loop, input state, Doodle Jump sample |
 | `headless.rs` | Software renderer, virtual host, offline audio, `HeadlessPlatform` |
 | `platform.rs` | Platform-neutral contracts and backend selection |
 | `platform_win32.rs`, `platform_wasapi.rs` | Hand-written Win32/WGL and WASAPI FFI adapters |
-| `native.rs` | `NativeHost`: connects the portable game loop to platform backends |
+| `native.rs` | `NativeHost`, `ClearApp`, `SceneApp`: portable game loop, resource uploads, and command-buffer drawing |
 | `main.rs` | `threetone` CLI |
 
 See `RUST_MIGRATION.md` for the migration plan and release gates.
