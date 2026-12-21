@@ -131,6 +131,7 @@ extern "system" {
     fn wglSwapBuffers(device: HDC) -> c_int;
     fn glClear(mask: u32);
     fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+    fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
 }
 
 unsafe extern "system" fn window_proc(
@@ -333,7 +334,14 @@ impl WglContext {
 
 impl Renderer for WglContext {
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
+        if viewport[0] == 0 || viewport[1] == 0 {
+            return Err("viewport dimensions must be nonzero".into());
+        }
         self.viewport = viewport;
+        // SAFETY: the WGL context is current for this thread while this object exists.
+        unsafe {
+            glViewport(0, 0, viewport[0] as c_int, viewport[1] as c_int);
+        }
         Ok(())
     }
 
