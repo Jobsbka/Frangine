@@ -1,0 +1,34 @@
+name: Rust gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The engine core has no third-party crate dependencies. These checks therefore run the
+# same commands on every supported desktop target; platform-specific backends are
+# cfg-gated, so the headless smoke command exercises the full host path everywhere.
+jobs:
+  gates:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: 3tone
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --all-targets
+      - name: Headless host smoke
+        run: cargo run --quiet -- headless-smoke 8
