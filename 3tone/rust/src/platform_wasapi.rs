@@ -27,17 +27,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+// GUID byte arrays are in COM in-memory (little-endian) order. Verified against the
+// Windows SDK: CLSID_MMDeviceEnumerator = {BCDE0395-E52F-467C-8E3D-C4579291692E}, etc.
 const CLSID_MM_DEVICE_ENUMERATOR: [u8; 16] = [
-    0xBC, 0xDE, 0x66, 0x3F, 0x5C, 0x50, 0x11, 0xD0, 0x8A, 0x2B, 0x00, 0x00, 0x0C, 0x0A, 0x8E, 0xCB,
+    0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E,
 ];
 const IID_IMM_DEVICE_ENUMERATOR: [u8; 16] = [
-    0xA9, 0xBC, 0x08, 0x65, 0x36, 0xF3, 0x46, 0xA3, 0x82, 0x14, 0x2B, 0xE1, 0x88, 0x3B, 0xC5, 0x91,
+    0xD2, 0x64, 0x56, 0xA9, 0x14, 0x96, 0x35, 0x4F, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6,
 ];
 const IID_IAUDIO_CLIENT: [u8; 16] = [
-    0x1C, 0xBD, 0x6A, 0xDA, 0x29, 0x19, 0x4E, 0x4B, 0xA0, 0x90, 0x0F, 0x25, 0x35, 0xFD, 0x16, 0xC0,
+    0x4C, 0xAD, 0xB9, 0x1C, 0xFA, 0xDB, 0x32, 0x4C, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2,
 ];
 const IID_IAUDIO_RENDER_CLIENT: [u8; 16] = [
-    0xF6, 0xB4, 0x0B, 0x44, 0x0C, 0x29, 0x4B, 0x9B, 0x5C, 0x7C, 0x6F, 0x26, 0x54, 0x0E, 0xA8, 0x82,
+    0xFC, 0xAC, 0x94, 0xF2, 0x46, 0x31, 0x83, 0x44, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2,
 ];
 
 const CLSCTX_ALL: u32 = 0x17;
@@ -55,7 +57,7 @@ const REFERENCE_TIME_SECOND: i64 = 10_000_000;
 // COM vtable slots. The first three are always IUnknown::QueryInterface/AddRef/Release.
 const IUNKNOWN_RELEASE: usize = 2;
 const ENUMERATOR_GET_DEFAULT: usize = 4;
-const DEVICE_ACTIVATE: usize = 7;
+const DEVICE_ACTIVATE: usize = 3;
 const CLIENT_INITIALIZE: usize = 3;
 const CLIENT_GET_BUFFER_SIZE: usize = 4;
 const CLIENT_GET_CURRENT_PADDING: usize = 6;
@@ -509,13 +511,41 @@ mod tests {
         assert!(output.last_error().is_none());
     }
 
+    fn guid_string(bytes: [u8; 16]) -> String {
+        let g = Guid::from_bytes(bytes);
+        format!(
+            "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            g.data1,
+            g.data2,
+            g.data3,
+            g.data4[0],
+            g.data4[1],
+            g.data4[2],
+            g.data4[3],
+            g.data4[4],
+            g.data4[5],
+            g.data4[6],
+            g.data4[7]
+        )
+    }
+
     #[test]
-    fn guid_layout_matches_com_layout() {
-        let guid = Guid::from_bytes(CLSID_MM_DEVICE_ENUMERATOR);
-        assert_eq!(guid.data1, 0x3F66_DEBC);
-        assert_eq!(guid.data2, 0x505C);
-        assert_eq!(guid.data3, 0xD011);
-        assert_eq!(guid.data4[0], 0x8A);
-        assert_eq!(guid.data4[7], 0xCB);
+    fn guid_values_match_windows_sdk() {
+        assert_eq!(
+            guid_string(CLSID_MM_DEVICE_ENUMERATOR),
+            "BCDE0395-E52F-467C-8E3D-C4579291692E"
+        );
+        assert_eq!(
+            guid_string(IID_IMM_DEVICE_ENUMERATOR),
+            "A95664D2-9614-4F35-A746-DE8DB63617E6"
+        );
+        assert_eq!(
+            guid_string(IID_IAUDIO_CLIENT),
+            "1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"
+        );
+        assert_eq!(
+            guid_string(IID_IAUDIO_RENDER_CLIENT),
+            "F294ACFC-3146-4483-A7BF-ADDCA7C260E2"
+        );
     }
 }

@@ -81,8 +81,7 @@ fn parse_frames(text: &str) -> Result<usize, String> {
 
 /// Runs the full host stack for a bounded number of frames. The same code path works for
 /// real native backends and for the dependency-free headless platform used in CI.
-/// Audio is optional so native window/render smoke can still run on machines without a
-/// working audio endpoint (or in minimal CI images); `native-smoke` reports that case.
+/// Audio errors are fatal unless the explicit `*-no-audio` command disables audio.
 fn run_smoke<P: Platform>(
     platform: &P,
     frames: usize,
@@ -101,27 +100,11 @@ fn run_smoke<P: Platform>(
                 block_size: 256,
             };
             let oscillator = SineOscillator::new(220.0, 0.05).map_err(|error| error.to_string())?;
-            match platform.create_audio_output(spec, Box::new(oscillator)) {
-                Ok(mut output) => match output.start() {
-                    Ok(()) => Some(output),
-                    Err(error) => {
-                        eprintln!(
-                            "threetone: audio unavailable on {} ({}); continuing without audio",
-                            platform.name(),
-                            error
-                        );
-                        None
-                    }
-                },
-                Err(error) => {
-                    eprintln!(
-                        "threetone: audio unavailable on {} ({}); continuing without audio",
-                        platform.name(),
-                        error
-                    );
-                    None
-                }
-            }
+            let mut output = platform
+                .create_audio_output(spec, Box::new(oscillator))
+                .map_err(|error| error.to_string())?;
+            output.start().map_err(|error| error.to_string())?;
+            Some(output)
         }
     };
 
