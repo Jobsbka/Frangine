@@ -219,6 +219,10 @@ impl AudioOutput for WasapiOutput {
         self.spec
     }
 
+    fn last_error(&self) -> Option<String> {
+        self.last_error()
+    }
+
     fn start(&mut self) -> Result<(), PlatformError> {
         if self.running.load(Ordering::Acquire) {
             return Err(PlatformError::Backend("device already started".into()));

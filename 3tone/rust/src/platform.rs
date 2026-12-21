@@ -55,6 +55,18 @@ pub trait AudioOutput: Send {
     fn spec(&self) -> AudioSpec;
     fn start(&mut self) -> Result<(), PlatformError>;
     fn stop(&mut self) -> Result<(), PlatformError>;
+
+    /// Non-fatal device/render-thread error observed by the backend. Real-time
+    /// backends surface failures here because the audio callback cannot return them.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Synchronous backends (headless/null) render one block on demand. Real-time
+    /// backends run their own callback/thread and keep the default no-op.
+    fn pump(&mut self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 }
 
 /// A native window and the graphics context bound to its device at creation time.

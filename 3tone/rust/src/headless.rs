@@ -340,6 +340,10 @@ impl AudioOutput for NullAudioOutput {
         self.running = false;
         Ok(())
     }
+
+    fn pump(&mut self) -> Result<(), PlatformError> {
+        NullAudioOutput::pump(self)
+    }
 }
 
 /// Window with a scripted lifetime: each poll is one frame and `is_open` follows the

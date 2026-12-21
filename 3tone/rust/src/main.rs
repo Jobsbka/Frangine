@@ -87,8 +87,12 @@ fn run_smoke<P: Platform>(platform: &P, frames: usize) -> Result<(), String> {
     let mut app = ClearApp::default();
     let result = host.run(&mut app);
     let audio_error = audio.stop().map_err(|error| error.to_string());
+    let device_error = audio.last_error();
     result.map_err(|error| error.to_string())?;
     audio_error?;
+    if let Some(message) = device_error {
+        return Err(format!("audio device reported an error: {message}"));
+    }
     println!("smoke: presented {frames} frames on {}", platform.name());
     Ok(())
 }
