@@ -49,7 +49,6 @@ const WM_KEYUP: c_uint = 0x0101;
 const WM_LBUTTONDOWN: c_uint = 0x0201;
 const WM_LBUTTONUP: c_uint = 0x0202;
 const WM_MOUSEMOVE: c_uint = 0x0200;
-const GWL_WNDPROC: c_int = -4;
 const CS_OWNDC: c_uint = 0x0020;
 const WS_OVERLAPPEDWINDOW: c_uint = 0x00CF0000;
 const WS_VISIBLE: c_uint = 0x10000000;
@@ -118,17 +117,10 @@ extern "system" {
     ) -> c_int;
     fn TranslateMessage(message: *const Msg) -> c_int;
     fn DispatchMessageW(message: *const Msg) -> LRESULT;
+    fn DefWindowProcW(window: HWND, message: c_uint, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn PostQuitMessage(code: c_int);
     fn GetDC(window: HWND) -> HDC;
     fn ReleaseDC(window: HWND, device: HDC) -> c_int;
-    fn GetWindowLongPtrW(window: HWND, index: c_int) -> isize;
-    fn CallWindowProcW(
-        previous: Option<unsafe extern "system" fn(HWND, c_uint, WPARAM, LPARAM) -> LRESULT>,
-        window: HWND,
-        message: c_uint,
-        w_param: WPARAM,
-        l_param: LPARAM,
-    ) -> LRESULT;
 }
 
 #[link(name = "opengl32")]
@@ -147,14 +139,16 @@ unsafe extern "system" fn window_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
-    let previous = GetWindowLongPtrW(window, GWL_WNDPROC) as usize;
-    let previous_proc: Option<unsafe extern "system" fn(HWND, c_uint, WPARAM, LPARAM) -> LRESULT> =
-        std::mem::transmute(previous);
+    if message == WM_CLOSE {
+        // SAFETY: `window` is a live handle passed by the system; DestroyWindow posts WM_DESTROY.
+        DestroyWindow(window);
+        return 0;
+    }
     if message == WM_DESTROY {
         PostQuitMessage(0);
         return 0;
     }
-    CallWindowProcW(previous_proc, window, message, w_param, l_param)
+    DefWindowProcW(window, message, w_param, l_param)
 }
 
 fn wide(text: &str) -> Vec<u16> {
