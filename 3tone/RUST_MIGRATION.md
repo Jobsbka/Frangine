@@ -30,8 +30,8 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Headless platform adapters: a recording software renderer, a scripted virtual game host with bounded frames and input playback, an offline audio device with sample-exact capture, and validated key bindings for GLFW-compatible key codes.
 - A cross-platform `platform` layer with `Window`, `GraphicsContext`, and `AudioOutput` contracts. The first hand-written backend is Win32 (`user32` window/message loop + `opengl32`/WGL clear-and-swap context); other targets use a buildable stub until their adapters are added. FFI is isolated in `platform_win32.rs`; the core remains safe, dependency-free Rust.
 - A hand-written WASAPI shared-mode render client (`platform_wasapi.rs`): COM `IMMDeviceEnumerator`/`IMMDevice`/`IAudioClient`/`IAudioRenderClient` declared locally, float32 endpoint with format conversion, one preallocated buffer reused on the render thread, no allocation/locking/panic in the callback, processor returned to the owner on stop, device errors surfaced via `last_error`.
-- A native host (`native.rs`) that plugs platform window/graphics/audio into the portable `GameLoop`: swap-on-end-frame, bounded frame count, monotonic clock, and a `ClearApp` demo. `threetone native-smoke <frames>` exercises the full Win32/WGL/WASAPI stack end to end.
-- A dependency-free `HeadlessPlatform` implementing the same `Platform` contracts (scripted window, recording renderer, `NullAudioOutput`). `threetone headless-smoke <frames>` runs the identical host path on CI without a window or audio device.
+- A native host (`native.rs`) that plugs platform window/graphics/audio into the portable `GameLoop`: swap-on-end-frame, bounded frame count, monotonic clock, and a `ClearApp` demo. `threetone native-smoke <frames>` exercises the full Win32/WGL/WASAPI stack end to end; `native-smoke-no-audio <frames>` runs the same window/render path when an audio device is unavailable.
+- A dependency-free `HeadlessPlatform` implementing the same `Platform` contracts (scripted window, recording renderer, `NullAudioOutput`). `threetone headless-smoke <frames>` runs the identical host path on CI without a window or audio device (`headless-smoke-no-audio` also supported).
 
 ## Migration order
 
@@ -44,10 +44,10 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 
 ## Release gates (not yet met)
 
-- Rust toolchain installed and CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. These pass locally on Windows (62 lib + 2 CLI tests), including `headless-smoke` through the real CLI binary. The native Win32/WGL and WASAPI backends compile and link, but have not yet been exercised against a visible window or a real audio device.
+- Rust toolchain installed and CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. These pass locally on Windows (62 lib + 3 CLI tests), including `headless-smoke` through the real CLI binary. The native Win32/WGL backends compile and link; `native-smoke-no-audio` presented frames on Windows, but WASAPI real-device audio and a visible interactive window still need manual verification on a normal audio-capable environment.
 - Supported OS/compiler/backend matrix documented and built from clean checkouts.
 - No known data loss in graph serialization; schema versioning and compatibility tests.
 - Audio callback and render loop profiled; shutdown/device-loss paths tested.
 - User-facing build/run instructions, license/dependency inventory, changelog, and release packaging.
 
-The local environment now has a stable Rust toolchain (1.95). `cargo test --all-targets` (62 lib + 2 CLI tests), `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check` all pass from `3tone/`. The crate keeps `rust-version = 1.70`, so MSRV compatibility must be rechecked when adding new standard-library APIs. The remaining gates (platform matrix, clean-checkout builds, profiling, packaging, docs/license inventory) are still open.
+The local environment now has a stable Rust toolchain (1.95). `cargo test --all-targets` (62 lib + 3 CLI tests), `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check` all pass from `3tone/`. The crate keeps `rust-version = 1.70`, so MSRV compatibility must be rechecked when adding new standard-library APIs. The remaining gates (real-device audio/visible window smoke, platform matrix, clean-checkout builds, profiling, packaging, docs/license inventory) are still open.
