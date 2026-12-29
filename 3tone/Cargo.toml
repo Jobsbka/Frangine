@@ -24,11 +24,6 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# FFI to system window/render/audio APIs is unavoidable for native backends. Unsafe is
-# confined to cfg-gated platform adapters; the engine core remains safe Rust.
-[lints.rust]
-unsafe_code = "warn"
-
-[lints.clippy]
-all = "warn"
-pedantic = "warn"
+# Lint configuration lives in `rust/src/lib.rs` and `rust/src/main.rs` as crate-level
+# attributes so it is honored by the 1.70 MSRV toolchain (which predates Cargo's `[lints]`
+# table). FFI `unsafe` is allowed only inside cfg-gated platform adapter modules.

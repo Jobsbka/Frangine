@@ -68,8 +68,9 @@ impl NativeHost {
             frames,
             max_frames: *max_frames,
         };
-        let mut renderer = PresentingRenderer {
+        let mut renderer = ContextRenderer {
             inner: &mut **graphics,
+            present: true,
         };
         let result = GameLoop::default().run(&mut host, app, &mut renderer);
         if let Err(cleanup_error) = renderer.release_all() {
@@ -118,12 +119,29 @@ impl GameHost for HostView<'_> {
     }
 }
 
-/// Swaps the native back buffer once `GameLoop` has ended the frame.
-struct PresentingRenderer<'a> {
+/// Renderer view over a graphics context. Swaps the native back buffer on `end_frame`
+/// when built with `present = true`.
+struct ContextRenderer<'a> {
     inner: &'a mut dyn GraphicsContext,
+    present: bool,
 }
 
-impl Renderer for PresentingRenderer<'_> {
+/// Run `f` with a [`Renderer`] view over a graphics context. Trait upcasting from
+/// `dyn GraphicsContext` to `dyn Renderer` is unavailable on the 1.70 MSRV, so this
+/// adapter forwards the renderer methods explicitly.
+pub fn with_context_renderer<R>(
+    context: &mut dyn GraphicsContext,
+    present: bool,
+    f: impl FnOnce(&mut dyn Renderer) -> R,
+) -> R {
+    let mut renderer = ContextRenderer {
+        inner: context,
+        present,
+    };
+    f(&mut renderer)
+}
+
+impl Renderer for ContextRenderer<'_> {
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         self.inner.begin_frame(viewport)
     }
@@ -134,7 +152,12 @@ impl Renderer for PresentingRenderer<'_> {
 
     fn end_frame(&mut self) -> Result<(), String> {
         self.inner.end_frame()?;
-        self.inner.swap_buffers().map_err(|error| error.to_string())
+        if self.present {
+            self.inner
+                .swap_buffers()
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {

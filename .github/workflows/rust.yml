@@ -52,3 +52,20 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 \
             xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
             cargo run --quiet -- native-render-check
+
+  msrv:
+    name: MSRV 1.70
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: 3tone
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.70.0
+      - name: Install Linux native backend headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libgl1-mesa-dev libasound2-dev
+      - name: Check minimum supported Rust version
+        run: cargo check --all-targets --locked

@@ -2,6 +2,8 @@
 //!
 //! The graph is deliberately independent of rendering and audio backends so it can
 //! be tested without a window, device, or platform-specific dependencies.
+#![warn(clippy::all, clippy::pedantic)]
+#![warn(unsafe_code)]
 #![allow(
     clippy::missing_errors_doc,
     clippy::must_use_candidate,

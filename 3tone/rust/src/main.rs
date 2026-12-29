@@ -1,3 +1,6 @@
+#![warn(clippy::all, clippy::pedantic)]
+#![warn(unsafe_code)]
+
 use std::env;
 use std::fs;
 use std::process::ExitCode;
@@ -6,7 +9,7 @@ use threetone::audio::AudioSpec;
 use threetone::audio_nodes::SineOscillator;
 use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
-use threetone::native::{NativeHost, SceneApp};
+use threetone::native::{with_context_renderer, NativeHost, SceneApp};
 use threetone::platform::{platform, Platform};
 use threetone::render::Renderer;
 use threetone::{nodes::register_core_kernels, Executor, Graph};
@@ -153,7 +156,7 @@ fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     let mut app = SceneApp::new()?;
     app.on_init()?;
     graphics.begin_frame(size)?;
-    app.on_render(&mut *graphics)?;
+    with_context_renderer(&mut *graphics, false, |renderer| app.on_render(renderer))?;
     let pixels = graphics.read_pixels(size[0], size[1])?;
     graphics.end_frame()?;
     graphics.swap_buffers().map_err(|error| error.to_string())?;
