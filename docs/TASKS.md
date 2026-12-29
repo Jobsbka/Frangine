@@ -59,7 +59,7 @@
 | UI-052 | `ui_immediate`: Context/Ui/Memory, базовые виджеты, фокус/клики/drag | P0 | done | `docs/tasks/UI-052-ui-immediate.md` | Принято 30.12.2026; `ui_immediate.rs`, 22 теста, 433 lib-теста |
 | UI-053 | `dock`: split-дерево PanelId, tabs, floating, drag/resize/close, JSON persistence | P1 | done | `docs/tasks/UI-053-dock.md` | Модель dock принята 30.12.2026 (27 тестов, 468 lib-тестов); drag/отрисовка — UI-053b |
 | UI-054 | `ui_render`: UI batch путь в Renderer (headless+GL), scissor/blend/atlas | P0 | done | `docs/tasks/UI-054a-ui-render-headless.md`, `docs/tasks/UI-054b-ui-render-gl.md` | UI-054a software renderer + UI-054b GL submit_ui (живой GL-чек), 477 lib-тестов |
-| UI-055 | `ui_hud` retained: дерево/ECS, anchors/flex/grid, стили, текст/картинки, сериализация | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
+| UI-055 | `ui_hud` retained: дерево/ECS, anchors/flex/grid, стили, текст/картинки, состояния, привязки | P0 | done | `docs/tasks/UI-055-ui-hud.md` | Принято 30.12.2026; `ui_hud.rs` (anchor/flex, hit-test, JSON), 20 тестов, 518 lib-тестов; анимации/биндинги — UI-056 |
 | UI-056 | HUD states/animations: состояния/переходы, tween/easing/spring/timeline, bindings | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-055 |
 | UI-057 | `node_editor`: pan/zoom, ноды/связи, hit-test, drag/selection/marquee/minimap | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-051/052 |
 | T-053 | GA-адаптер UI: UiPoint/UiTransform/UiClip/hit-test/animations/pan-zoom на GA (2D-проективная подалгебра или PGA3D z=0; масштаб — dilation/оператор), boundary в UiDrawList остаётся пиксельным | P0 | done | `docs/tasks/T-053-ui-ga-adapter.md` | Принято 30.12.2026; `ui_ga.rs`, 15 тестов, 352 lib-теста; интеграция с ui_core — после UI-050 |

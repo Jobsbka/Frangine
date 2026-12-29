@@ -1,6 +1,42 @@
 # UI-055 — `ui_hud`: retained HUD-дерево (generational arena), layout, hit-test, JSON
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 01:32 GMT+3. Возвращено: 2026-12-30 01:35 GMT+3.
+Длительность (факт): 3 мин.
+
+## Результат приёмки
+- `ui_hud.rs`: generational `HudNodeId` (index+generation, free-list,
+  рекурсивное удаление поддеревьев, stale/unknown -> ошибка, переиспользование
+  слота с новой генерацией), `HudNode`/`HudNodeSpec`/`HudLayout`
+  (`Anchor`/`Row`/`Column`), `HudAlign`, `HudStyle` (background/text_color/
+  padding/border), `HudPlacement`, `HudError` (Display+Error+source(JsonError)
+  +From<JsonError/UiError>); лимиты MAX_NODES=4096/MAX_DEPTH=32/MAX_CHILDREN=
+  256/MAX_TEXT_BYTES=4096; мутации валидируют/резервируют до изменения
+  состояния.
+- `layout(viewport)`: pre-order roots/children, скрытые узлы/поддеревья
+  пропускаются; Anchor Start/Center/End+offset/size без clamp; Row/Column
+  flex без wrap/grow/cross-align (контейнер занимает viewport/остаток,
+  Anchor-дети в flex используют только `size`, gap/padding учитываются,
+  переполнение -> `InvalidSize`); placements сортируются по z стабильно;
+  `hit_test` — topmost интерактивный в обратном порядке отрисовки,
+  visible/interactive/z, включительная граница, NaN/Inf -> ошибка;
+  `to_draw_list`/`draw_list` — фоны/рамки в порядке отрисовки, текст в
+  placements.
+- JSON schema 1: плоский список с временными id/parent (pre-order),
+  произвольный порядок записей при загрузке, строгая проверка ключей/типов/
+  версии/цветов/чисел/размеров/дублей/циклов/глубины/лимитов, транзакционная
+  сборка; id после загрузки выделяются заново с сохранением структуры/
+  порядка/данных; round-trip через `crate::json`.
+- 20 тестов `ui_hud::` (арена/stale/generational reuse/лимиты/атомарность,
+  Anchor точные rect'ы, Row/Column+gap/padding+вложенность, visible, z/
+  порядок/детерминизм/ошибки viewport, hit-test topmost/границы, JSON
+  round-trip/отказы, Display/Error/source); `cargo test --lib` — 518 passed;
+  `cargo clippy --lib --tests -- -D warnings` — 0 ошибок.
+- Задокументированные ограничения: нет wrap/grow/shrink/cross-axis
+  выравнивания; Anchor-дети в flex игнорируют alignment/offset; узлы с
+  детьми обязаны быть Row/Column; Anchor-корни не клампятся к viewport
+  (hit-test ограничен viewport); `HudStyle::padding` — визуальные метаданные,
+  не layout; id после from_json новые (структура/порядок сохранены).
 Основание: `docs/UI_RESEARCH.md`, ADR-012 (HUD = собственное retained-дерево,
 не ECS-дерево; generational `UiNodeId`, typed components, layout
 measure/arrange, детерминизм, JSON), `docs/tasks/UI-051-057-plan.md` (UI-055).
