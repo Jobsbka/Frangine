@@ -88,7 +88,8 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
 | `math.rs`, `dsp.rs` | Column-major 3D math; biquad filters with allocation-free blocks |
 | `audio.rs`, `audio_nodes.rs`, `audio_graph.rs`, `audio_bridge.rs`, `audio_asset.rs`, `spatial.rs` | PCM buffers, device contracts, processors (sine/noise/gain/pan/biquad/clip source/mixer), linear audio graph/offline render, versioned audio presets, core-graph→audio-graph bridge, 3D spatialization, WAV import/export |
 | `assets.rs`, `image.rs`, `font.rs`, `pack.rs`, `baking.rs`, `resource.rs` | Texture/mesh formats, caches, dependency-free PNG/BMP/TGA image import, TrueType font parsing/glyph rasterization/text textures, deterministic `3PAK` asset packs, graph baking/subgraph replacement, generational handles |
-| `nodes.rs`, `factory.rs`, `types.rs` | Built-in graph kernels (constants, math, conversions, Gain, CheckerTexture, TextTexture, AssetNode with native/image/obj types) and conversion registry |
+| `nodes.rs`, `factory.rs`, `types.rs` | Built-in graph kernels (constants, math, conversions, Gain, CheckerTexture, NoiseTexture, TextTexture, AssetNode with native/image/obj types) and conversion registry |
+| `shader.rs` | GLSL 110/120 shader source validation, reflection, library, standard material shader generation |
 | `render.rs` | Camera math, materials, render scene, owned command buffer, resource upload/release `Renderer` contract |
 | `game.rs`, `ui.rs`, `input.rs`, `examples.rs` | Scene/objects, game loop, input state, Doodle Jump sample |
 | `headless.rs` | Software renderer, virtual host, offline audio, `HeadlessPlatform` |

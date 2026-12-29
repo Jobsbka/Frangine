@@ -54,6 +54,12 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   quadratic contour flattening, deterministic 4x4 supersampled non-zero-winding
   rasterization to `GlyphBitmap` coverage masks, RGBA expansion, and single-line
   `render_text` textures.
+- Shader source layer (`shader.rs`): GLSL 110/120 validation,
+  `ShaderProgram::reflect`, deterministic `ShaderLibrary`, and standard material
+  program generation (`standard_material_shader`) matching the vertex/UV/albedo/
+  texture contract.
+- Procedural `NoiseTexture` graph kernel (deterministic seeded value-noise/fBm)
+  and CLI `unpack <pack.3pak> <dir>` with path-traversal protection.
 - UI text layout (`ui.rs`): `layout_text` with explicit lines and word wrapping at
   spaces, `TextLayout`/`TextGlyph` metrics, and `render_text_layout` into a
   transparent RGBA8 texture using the font rasterizer; CLI `export-texture`

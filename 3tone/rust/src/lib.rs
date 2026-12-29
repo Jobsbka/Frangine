@@ -58,6 +58,7 @@ pub mod profile;
 pub mod render;
 pub mod resource;
 pub mod runtime;
+pub mod shader;
 pub mod spatial;
 pub mod types;
 pub mod ui;

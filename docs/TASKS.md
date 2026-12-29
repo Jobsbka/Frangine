@@ -15,9 +15,11 @@
 | T-014 | CLI импорта/упаковки ассетов (import-texture/mesh, pack, inspect-pack) | P1 | done | `docs/tasks/T-014-cli-assets.md` | Принято локально 29.12.2026, 5 CLI-тестов |
 | T-015 | CLI аудио-пресетов (render-audio, validate-audio-preset) | P1 | done | `docs/tasks/T-015-cli-audio.md` | Принято локально 29.12.2026, 6 CLI-тестов |
 | T-016 | Мостик core Graph → AudioGraph | P1 | done | `docs/tasks/T-016-audio-bridge.md` | Принято локально 29.12.2026, 4 теста |
-| T-017 | Шейдерный слой: GLSL-программы, валидация, рефлексия, библиотека | P1 | in-progress | — | Выполняет субагент 29.12.2026 (~23:30): `shader.rs` |
+| T-017 | Шейдерный слой: GLSL-программы, валидация, рефлексия, библиотека | P1 | done | `docs/tasks/T-017-shader-layer.md` | Принято 29.12.2026: `shader.rs`, 11 тестов |
 | T-018 | UI-лейаут и рендер текста | P2 | done | `docs/tasks/T-018-ui-text.md` | Принято локально 29.12.2026, 3 теста |
 | T-019 | Экспорт PNG и CLI export-texture | P2 | done | `docs/tasks/T-019-png-export.md` | Принято локально 29.12.2026, тесты image/bin |
+| T-020 | CLI распаковки 3PAK (unpack) | P2 | done | `docs/tasks/T-020-pack-unpack.md` | Принято локально 29.12.2026, 6 CLI-тестов |
+| T-021 | Процедурная текстура шума (NoiseTexture) | P2 | done | `docs/tasks/T-021-noise-texture.md` | Принято локально 29.12.2026, 17 тестов nodes |
 | T-004 | Декодер изображений (PNG/BMP/TGA) → `TextureAsset` | P1 | done | `docs/tasks/T-004-image-decode.md` | Принято 29.12.2026: `image.rs`, `AssetManager::load_texture_image`, тесты, гейты зелёные |
 | T-005 | Импорт мешей (OBJ) → `MeshAsset` v2 | P1 | done | `docs/tasks/T-005-obj-import.md` | Принято 29.12.2026: `MeshAsset::from_obj`, `AssetManager::load_mesh_obj`, тесты |
 | T-006 | Шрифты: TTF-парсер + растеризация глифов/текстовых текстур | P2 | done | `docs/tasks/T-006-font.md` | Реализовано владельцем: `font.rs`, тесты включая arial.ttf |

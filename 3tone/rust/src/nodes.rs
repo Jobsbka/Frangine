@@ -210,6 +210,138 @@ impl TextTextureKernel {
         Ok(font)
     }
 }
+struct NoiseTextureKernel;
+impl NoiseTextureKernel {
+    fn parameter(node: &Node, name: &str, default: Option<i64>) -> Result<i64, String> {
+        match node.parameter(name) {
+            Some(Value::Integer(value)) => Ok(*value),
+            Some(other) => Err(format!(
+                "NoiseTexture {name} must be an integer, got {}",
+                other.type_name()
+            )),
+            None => default.ok_or_else(|| format!("NoiseTexture requires {name}")),
+        }
+    }
+    fn float_parameter(node: &Node, name: &str, default: f64) -> Result<f64, String> {
+        match node.parameter(name) {
+            Some(Value::Number(value)) if value.is_finite() => Ok(*value),
+            Some(Value::Integer(value)) => Ok(*value as f64),
+            Some(other) => Err(format!(
+                "NoiseTexture {name} must be numeric, got {}",
+                other.type_name()
+            )),
+            None => Ok(default),
+        }
+    }
+}
+impl NodeKernel for NoiseTextureKernel {
+    fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
+        Err("NoiseTexture requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        if !inputs.is_empty() {
+            return Err("NoiseTexture does not accept inputs".into());
+        }
+        let width = Self::parameter(node, "width", None)?;
+        let height = Self::parameter(node, "height", None)?;
+        let seed = Self::parameter(node, "seed", Some(0))? as u64;
+        let octaves = Self::parameter(node, "octaves", Some(4))?;
+        let scale = Self::float_parameter(node, "scale", 4.0)?;
+        let persistence = Self::float_parameter(node, "persistence", 0.5)?;
+        if !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+            || !(1..=8).contains(&octaves)
+            || !scale.is_finite()
+            || !(0.0 < scale && scale <= 4096.0)
+            || !(0.0..=1.0).contains(&persistence)
+        {
+            return Err("NoiseTexture parameters are out of range".into());
+        }
+        let width_u32 = width as u32;
+        let height_u32 = height as u32;
+        let pixels = usize::try_from(width_u32)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(height_u32)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .ok_or("NoiseTexture size overflow")?;
+        if pixels > 16_777_216 {
+            return Err("NoiseTexture exceeds pixel limit".into());
+        }
+        let mut rgba = vec![0_u8; pixels * 4];
+        let cell_size = width as f64 / scale;
+        let octave_count = octaves as usize;
+        for y in 0..height_u32 {
+            for x in 0..width_u32 {
+                let value = fractal_value_noise(
+                    x as f64 / cell_size,
+                    y as f64 / cell_size,
+                    seed,
+                    octave_count,
+                    persistence,
+                );
+                let gray = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let offset = ((y * width_u32 + x) * 4) as usize;
+                rgba[offset] = gray;
+                rgba[offset + 1] = gray;
+                rgba[offset + 2] = gray;
+                rgba[offset + 3] = 255;
+            }
+        }
+        let texture =
+            TextureAsset::new(width_u32, height_u32, rgba).map_err(|error| error.to_string())?;
+        Ok(vec![Value::Texture(Arc::new(texture))])
+    }
+}
+
+fn hash_noise(x: i64, y: i64, seed: u64) -> f64 {
+    let mut value = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (y as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ seed.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 31;
+    (value >> 11) as f64 / ((1_u64 << 53) as f64)
+}
+
+fn smooth(value: f64) -> f64 {
+    value * value * (3.0 - 2.0 * value)
+}
+
+fn value_noise(x: f64, y: f64, seed: u64) -> f64 {
+    let x0 = x.floor() as i64;
+    let y0 = y.floor() as i64;
+    let tx = smooth(x - x.floor());
+    let ty = smooth(y - y.floor());
+    let a = hash_noise(x0, y0, seed);
+    let b = hash_noise(x0 + 1, y0, seed);
+    let c = hash_noise(x0, y0 + 1, seed);
+    let d = hash_noise(x0 + 1, y0 + 1, seed);
+    (a + (b - a) * tx) * (1.0 - ty) + (c + (d - c) * tx) * ty
+}
+
+fn fractal_value_noise(x: f64, y: f64, seed: u64, octaves: usize, persistence: f64) -> f64 {
+    let mut total = 0.0;
+    let mut amplitude = 1.0;
+    let mut normalization = 0.0;
+    let mut frequency = 1.0;
+    for octave in 0..octaves {
+        total += value_noise(x * frequency, y * frequency, seed + octave as u64) * amplitude;
+        normalization += amplitude;
+        amplitude *= persistence;
+        frequency *= 2.0;
+    }
+    if normalization > 0.0 {
+        total / normalization
+    } else {
+        0.0
+    }
+}
+
 impl NodeKernel for TextTextureKernel {
     fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
         Err("TextTexture requires node parameters".into())
@@ -306,6 +438,7 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
     });
     executor.register_kind("Gain", GainKernel);
     executor.register_kind("CheckerTexture", CheckerTextureKernel);
+    executor.register_kind("NoiseTexture", NoiseTextureKernel);
     executor.register_kind("TextTexture", TextTextureKernel::new());
     executor.register_kind("Vector3Add", |inputs: &[Value]| match inputs {
         [Value::Vector3(a), Value::Vector3(b)] => Ok(vec![Value::Vector3([
@@ -562,6 +695,71 @@ mod tests {
         assert_eq!(&texture.rgba8[0..4], &[255, 255, 255, 255]);
         assert_eq!(&texture.rgba8[8..12], &[0, 0, 0, 255]);
         assert_eq!(&texture.rgba8[16..20], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn evaluates_deterministic_noise_texture_kernel() {
+        let mut graph = Graph::new();
+        let node = graph
+            .add_node(Node::new("NoiseTexture", vec![], vec!["texture".into()]))
+            .unwrap();
+        {
+            let node = graph.node_mut(node).unwrap();
+            node.set_parameter("width", Value::Integer(16));
+            node.set_parameter("height", Value::Integer(16));
+            node.set_parameter("seed", Value::Integer(42));
+            node.set_parameter("scale", Value::Number(4.0));
+        }
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let outputs = executor.run().unwrap();
+        let Value::Texture(first) = &outputs[&node][0] else {
+            panic!("expected texture output");
+        };
+        assert_eq!((first.width, first.height), (16, 16));
+        assert!(first.rgba8.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(first
+            .rgba8
+            .chunks_exact(4)
+            .any(|pixel| pixel[0] != first.rgba8[0]));
+        let second = executor.run().unwrap();
+        let Value::Texture(second) = &second[&node][0] else {
+            panic!("expected texture output");
+        };
+        assert_eq!(first, second);
+
+        let mut changed = Graph::new();
+        let other = changed
+            .add_node(Node::new("NoiseTexture", vec![], vec!["texture".into()]))
+            .unwrap();
+        {
+            let node = changed.node_mut(other).unwrap();
+            node.set_parameter("width", Value::Integer(16));
+            node.set_parameter("height", Value::Integer(16));
+            node.set_parameter("seed", Value::Integer(43));
+            node.set_parameter("scale", Value::Number(4.0));
+        }
+        let mut executor = Executor::new(&changed);
+        register_core_kernels(&mut executor);
+        let outputs = executor.run().unwrap();
+        let Value::Texture(second) = &outputs[&other][0] else {
+            panic!("expected texture output");
+        };
+        assert_ne!(first, second);
+
+        let mut invalid = Graph::new();
+        let bad = invalid
+            .add_node(Node::new("NoiseTexture", vec![], vec!["texture".into()]))
+            .unwrap();
+        {
+            let node = invalid.node_mut(bad).unwrap();
+            node.set_parameter("width", Value::Integer(8));
+            node.set_parameter("height", Value::Integer(8));
+            node.set_parameter("octaves", Value::Integer(99));
+        }
+        let mut executor = Executor::new(&invalid);
+        register_core_kernels(&mut executor);
+        assert!(executor.run().is_err());
     }
 
     #[test]

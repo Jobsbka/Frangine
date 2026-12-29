@@ -8,7 +8,6 @@ use std::process::ExitCode;
 
 use threetone::assets::MeshAsset;
 use threetone::audio::AudioSpec;
-use threetone::audio_asset::AudioAsset;
 use threetone::audio_graph::AudioPreset;
 use threetone::audio_nodes::SineOscillator;
 use threetone::game::GameApplication;
@@ -127,6 +126,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [command, output, entries @ ..] if command == "pack" => run_pack(output, entries),
         [command, path] if command == "inspect-pack" => run_inspect_pack(path),
+        [command, pack, directory] if command == "unpack" => run_unpack(pack, directory),
         [command, preset, output, duration] if command == "render-audio" => {
             let preset = AudioPreset::from_file(preset)
                 .map_err(|error| format!("cannot load audio preset {preset}: {error}"))?;
@@ -158,7 +158,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | export-texture <in.3tex> <out.png> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak> | render-audio <preset.json> <out.wav> <seconds> | validate-audio-preset <preset.json>"
+            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | export-texture <in.3tex> <out.png> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak> | unpack <pack.3pak> <dir> | render-audio <preset.json> <out.wav> <seconds> | validate-audio-preset <preset.json>"
                 .into(),
         ),
     }
@@ -426,6 +426,65 @@ fn run_inspect_pack(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn run_unpack(pack: &str, directory: &str) -> Result<(), String> {
+    let reader = PackReader::load_from_file(pack)
+        .map_err(|error| format!("cannot read pack {pack}: {error}"))?;
+    let root = Path::new(directory);
+    let mut written = 0;
+    for name in reader.names() {
+        let relative = safe_relative_path(name)?;
+        let kind = reader.kind(name).unwrap_or(PackKind::Blob);
+        let destination = match kind {
+            PackKind::Blob => root.join(relative),
+            PackKind::Texture => root.join(relative).with_extension("3tex"),
+            PackKind::Mesh => root.join(relative).with_extension("3msh"),
+        };
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        let bytes: Vec<u8> = match kind {
+            PackKind::Blob => reader
+                .read_blob(name)
+                .map_err(|error| error.to_string())?
+                .to_vec(),
+            PackKind::Texture => reader
+                .read_texture(name)
+                .map_err(|error| error.to_string())?
+                .to_bytes(),
+            PackKind::Mesh => reader
+                .read_mesh(name)
+                .map_err(|error| error.to_string())?
+                .to_bytes()
+                .map_err(|error| error.to_string())?,
+        };
+        fs::write(&destination, bytes)
+            .map_err(|error| format!("cannot write {}: {error}", destination.display()))?;
+        written += 1;
+    }
+    println!("unpacked {written} entries -> {directory}");
+    Ok(())
+}
+
+fn safe_relative_path(name: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    let path = Path::new(name);
+    if path.is_absolute() || name.is_empty() {
+        return Err(format!("unsafe pack entry path: {name}"));
+    }
+    let mut safe = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => safe.push(part),
+            _ => return Err(format!("unsafe pack entry path: {name}")),
+        }
+    }
+    if safe.as_os_str().is_empty() {
+        return Err(format!("unsafe pack entry path: {name}"));
+    }
+    Ok(safe)
+}
+
 fn kind_name(kind: PackKind) -> &'static str {
     match kind {
         PackKind::Blob => "blob",
@@ -527,6 +586,7 @@ mod tests {
 
     #[test]
     fn renders_and_validates_audio_presets_through_cli() {
+        use threetone::audio_asset::AudioAsset;
         use threetone::audio_graph::AudioStage;
         let preset_path = temp_path("preset.json");
         let wav_path = temp_path("out.wav");
@@ -585,7 +645,20 @@ mod tests {
         assert_eq!(reader.kind("tex/one"), Some(PackKind::Texture));
         assert_eq!(reader.kind("mesh/tri"), Some(PackKind::Mesh));
         assert!(run(&["inspect-pack".into(), pack_path.clone()]).is_ok());
+        let directory = temp_path("unpacked");
+        assert!(run(&["unpack".into(), pack_path.clone(), directory.clone()]).is_ok());
+        let unpacked = Path::new(&directory);
+        let texture = threetone::assets::TextureAsset::from_bytes(
+            &fs::read(unpacked.join("tex").join("one.3tex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(texture.rgba8, vec![30, 20, 10, 255]);
+        let mesh =
+            MeshAsset::from_bytes(&fs::read(unpacked.join("mesh").join("tri.3msh")).unwrap())
+                .unwrap();
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
         assert!(run(&["pack".into(), pack_path.clone(), "broken".into()]).is_err());
+        let _ = fs::remove_dir_all(&directory);
         let _ = fs::remove_file(&tga_path);
         let _ = fs::remove_file(&obj_path);
         let _ = fs::remove_file(&pack_path);
