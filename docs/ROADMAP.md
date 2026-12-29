@@ -66,18 +66,25 @@
 - [ ] Нагрузочные/визуальные проверки, скриншот-тесты.
 
 ### UI-направление (ADR-012, исследование `docs/UI_RESEARCH.md`)
-- [ ] UI-050 `ui_core` (UiInput/UiId/UiMemory/DrawList+UiBatch/SideEffects,
-      input routing, темы, headless-тесты) — в работе (Arena Agent, ветка
-      `arena/...`), ревью/интеграция на владельце.
-- [x] UI-051 текст UI (FontAtlas/layout_text → квады, TextShaper facade, DPI) —
-      `ui_text.rs`, T-051a кернинг (30.12.2026).
-- [ ] UI-052 `ui_immediate` (Context/Ui/Memory, виджеты, фокус).
-- [ ] UI-053 `dock` (split-дерево, панели, tabs, drag/resize, JSON).
-- [ ] UI-054 `ui_render` (UI batch в Renderer, GL/headless, scissor/blend).
-- [ ] UI-055/056 `ui_hud` retained (дерево/ECS, layout, состояния, анимации,
-      bindings, сериализация).
-- [ ] UI-057 `node_editor` (Werkkzeug-style граф: pan/zoom, ноды/связи,
-      hit-test, drag, миникарта).
+- [x] UI-050 `ui_core` (UiInput/UiId/UiMemory/DrawList+UiBatch/SideEffects,
+      input routing, темы, clip-стек, headless-тесты) — ветка Arena 346d369 +
+      ревью-фиксы UI-050b, 28 тестов.
+- [x] UI-051 текст UI (FontAtlas/layout_text → квады, TextShaper facade, DPI,
+      push_shaped_text + атласы в UiDrawList) — `ui_text.rs`, T-051a кернинг.
+- [x] UI-052 `ui_immediate` (`Ui`, button/checkbox/slider, фокус/клики/drag,
+      честные `ResponseFlags`).
+- [x] UI-053 `dock` модель (split-дерево, панели, tabs, floating, JSON);
+      UI-053b отрисовка/drag мышью — остаётся.
+- [x] UI-054 `ui_render` (UI-054a headless software blend/scissor/атласы;
+      UI-054b GL `Renderer::submit_ui`, живой GL-чек).
+- [x] UI-055/056 `ui_hud` retained (generational tree, anchor/flex layout,
+      hit-test, JSON; tween/sequence/spring, pause/resume, HudData/HudBinder).
+- [x] UI-057 `node_editor` (pan/zoom на GA-камере, ноды/порты/связи с
+      проверкой циклов, hit-test, drag, marquee, link-drag, minimap).
+- [x] T-053 `ui_ga` (GA-адаптер UI: точки/transform/clip/hit-test; интеграция
+      в `ui_core` — T-053b).
+- [x] DEMO-002: играбельное 3D-демо `examples/arena_demo.rs` с главным меню
+      (Play/Controls/Quit), HUD, паузой и результатом; ручной прогон/скриншоты.
 
 ### Фаза 4. Игра, UI, тулинг — частично
 - [x] Scene JSON (schema 1, транзакционная загрузка, ID/transform инварианты),

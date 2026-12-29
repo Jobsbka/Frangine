@@ -25,8 +25,10 @@ crate-зависимостей, системные API подключаются 
 
 ```
 L6 Tooling/CLI     main.rs, examples.rs, profile.rs
-L5 Game/UI/Input   game.rs, ui.rs, ui_text.rs, ui_core.rs (UI-050), input.rs,
-                   resource.rs
+L5 Game/UI/Input   game.rs, ui.rs, ui_core.rs, ui_immediate.rs, ui_text.rs,
+                   ui_ga.rs, ui_render.rs, ui_dock.rs, ui_hud.rs,
+                   ui_hud_anim.rs, ui_node_editor.rs, arena_demo.rs,
+                   input.rs, resource.rs; examples/arena_demo.rs (DEMO-002)
 L4 Render          render.rs, shader.rs, platform_gl.rs (общий GL-рендерер)
 L3 Audio           audio.rs, audio_nodes.rs, audio_graph.rs, audio_asset.rs,
                    audio_bridge.rs, spatial.rs, dsp.rs
@@ -116,13 +118,23 @@ L0 Core            std только; типы ошибок, контракты, 
 - Windows: Win32 (`user32`/`gdi32`) + WGL (`opengl32`) + WASAPI (`ole32`).
 - Linux: X11 (`libX11`) + GLX (`libGL`) + ALSA (`libasound`).
 - `native.rs`: `NativeHost` + `ClearApp`/`SceneApp` — портируемый game loop.
-- `game.rs`, `ui.rs`, `input.rs`, `ui_text.rs`, `ui_core.rs` — сцена/объекты,
-  ввод, UI-примитивы/`layout_text`/`render_text_layout`, глифовые квады с
-  `TextShaper`/DPI (`ui_text.rs`), общий UI-фундамент (`ui_core.rs` — UI-050:
-  ввод, ID/память, draw list/батчи, темы, headless) и headless-симуляция Doodle
-  Jump. Три UI-системы (editor immediate+dock, retained HUD, node editor) —
-  отдельные фронтенды над `ui_core` (ADR-012); внутри UI-геометрия/трансформации
-  переводятся на GA (T-053), наружу в `UiDrawList` — пиксельная граница.
+- `game.rs`, `ui.rs`, `input.rs`, `ui_text.rs`, `ui_core.rs`,
+  `ui_immediate.rs`, `ui_ga.rs`, `ui_render.rs`, `ui_dock.rs`, `ui_hud.rs`,
+  `ui_hud_anim.rs`, `ui_node_editor.rs`, `arena_demo.rs` — сцена/объекты,
+  ввод, UI-примитивы/`layout_text`/`render_text_layout`, глифовые квады и
+  `TextShaper`/DPI (`ui_text.rs`), общий UI-фундамент (`ui_core.rs` — ввод,
+  ID/память, темы, DrawList с упорядоченными батчами и clip-стеком, роутер),
+  immediate-виджеты (`ui_immediate.rs`), GA-геометрия UI (`ui_ga.rs`),
+  headless software-рендер (`ui_render.rs`) и GL UI-батчи
+  (`Renderer::submit_ui`), dock-модель (`ui_dock.rs`), retained HUD
+  (`ui_hud.rs` + анимации/биндинги `ui_hud_anim.rs`), node editor view
+  (`ui_node_editor.rs`), детерминированная логика арены (`arena_demo.rs`) и
+  headless-симуляция Doodle Jump. Три UI-системы (editor immediate+dock,
+  retained HUD, node editor) — отдельные фронтенды над `ui_core` (ADR-012);
+  внутри UI-геометрия/трансформации переводятся на GA (T-053/`ui_ga.rs`, в
+  т.ч. камера node editor), наружу в `UiDrawList` — пиксельная граница.
+  Демо: `examples/arena_demo.rs` (DEMO-002 — 3D-арена + главное меню/HUD на
+  реальном UI-стеке).
 - `profile.rs` — кольцевой буфер фаз кадра и lock-free статистика аудио-колбэков.
 
 ### 2.6 Центральный математический аппарат: Geometric Algebra
