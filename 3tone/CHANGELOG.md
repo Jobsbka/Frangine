@@ -26,6 +26,12 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   allocation-free playback, looping, seeking, end-of-clip silence, and reset;
   `MixerProcessor` sums multiple prepared sources with per-source gains using a
   preallocated scratch buffer and no callback-time allocation.
+- Audio presets (`audio_graph.rs`): `AudioStage`/`AudioSourceStage`/
+  `AudioMixerSource`/`AudioPreset` with strict versioned JSON (`schema_version: 1`),
+  file I/O, validation, and `AudioPreset::build()` into a prepared `AudioGraph`
+  (Sine/WhiteNoise/Gain/Panner/Biquad/Spatial/Clip/Mixer).
+- CLI asset pipeline: `import-texture`, `import-mesh`, `pack`, and
+  `inspect-pack` commands built on `image.rs`, OBJ import, and `3PAK`.
 - Versioned scene persistence (`game.rs`): `Scene::to_json` / `Scene::from_json`
   with deterministic schema 1, transactional loading, ID/next_id validation, finite
   transform checks, and strict rejection of unknown or missing fields.

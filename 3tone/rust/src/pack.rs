@@ -274,6 +274,10 @@ impl PackReader {
     pub fn kind(&self, name: &str) -> Option<PackKind> {
         self.entries.get(name).map(|entry| entry.kind)
     }
+    #[must_use]
+    pub fn size(&self, name: &str) -> Option<usize> {
+        self.entries.get(name).map(|entry| entry.data.len())
+    }
     pub fn read_blob(&self, name: &str) -> Result<&[u8], PackError> {
         let entry = self
             .entries

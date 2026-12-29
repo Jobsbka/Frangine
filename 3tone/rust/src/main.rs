@@ -3,13 +3,17 @@
 
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
+use threetone::assets::MeshAsset;
 use threetone::audio::AudioSpec;
 use threetone::audio_nodes::SineOscillator;
 use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
+use threetone::image;
 use threetone::native::{with_context_renderer, NativeHost, SceneApp};
+use threetone::pack::{PackKind, PackReader, PackWriter};
 use threetone::platform::{platform, Platform};
 use threetone::profile::FrameProfiler;
 use threetone::render::{DrawCommand, Renderer};
@@ -78,8 +82,38 @@ fn run(args: &[String]) -> Result<(), String> {
             run_smoke(&platform, frames, SmokeAudio::Disabled, true)
         }
         [command] if command == "native-render-check" => run_render_check(&platform()),
+        [command, input, output] if command == "import-texture" => {
+            let texture = image::load_image(input)
+                .map_err(|error| format!("cannot import texture {input}: {error}"))?;
+            fs::write(output, texture.to_bytes())
+                .map_err(|error| format!("cannot write texture {output}: {error}"))?;
+            println!(
+                "imported texture: {}x{} -> {output}",
+                texture.width, texture.height
+            );
+            Ok(())
+        }
+        [command, input, output] if command == "import-mesh" => {
+            let text = fs::read_to_string(input)
+                .map_err(|error| format!("cannot read mesh {input}: {error}"))?;
+            let mesh = MeshAsset::from_obj(&text)
+                .map_err(|error| format!("cannot import mesh {input}: {error}"))?;
+            let bytes = mesh
+                .to_bytes()
+                .map_err(|error| format!("cannot encode mesh: {error}"))?;
+            fs::write(output, bytes)
+                .map_err(|error| format!("cannot write mesh {output}: {error}"))?;
+            println!(
+                "imported mesh: {} vertices, {} indices -> {output}",
+                mesh.vertices.len(),
+                mesh.indices.len()
+            );
+            Ok(())
+        }
+        [command, output, entries @ ..] if command == "pack" => run_pack(output, entries),
+        [command, path] if command == "inspect-pack" => run_inspect_pack(path),
         _ => Err(
-            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check"
+            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak>"
                 .into(),
         ),
     }
@@ -290,6 +324,71 @@ fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     Ok(())
 }
 
+fn run_pack(output: &str, entries: &[String]) -> Result<(), String> {
+    let mut writer = PackWriter::new();
+    for entry in entries {
+        let (name, path) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("pack entry must be name=path: {entry}"))?;
+        let extension = Path::new(path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("png" | "bmp" | "tga") => {
+                let texture = image::load_image(path)
+                    .map_err(|error| format!("cannot import texture {path}: {error}"))?;
+                writer
+                    .add_texture(name, &texture)
+                    .map_err(|error| format!("cannot pack texture {name}: {error}"))?;
+            }
+            Some("obj") => {
+                let text = fs::read_to_string(path)
+                    .map_err(|error| format!("cannot read mesh {path}: {error}"))?;
+                let mesh = MeshAsset::from_obj(&text)
+                    .map_err(|error| format!("cannot import mesh {path}: {error}"))?;
+                writer
+                    .add_mesh(name, &mesh)
+                    .map_err(|error| format!("cannot pack mesh {name}: {error}"))?;
+            }
+            _ => {
+                let data =
+                    fs::read(path).map_err(|error| format!("cannot read blob {path}: {error}"))?;
+                writer
+                    .add_blob(name, data)
+                    .map_err(|error| format!("cannot pack blob {name}: {error}"))?;
+            }
+        }
+    }
+    let count = writer.len();
+    let bytes = writer
+        .build()
+        .map_err(|error| format!("cannot build pack: {error}"))?;
+    fs::write(output, &bytes).map_err(|error| format!("cannot write pack {output}: {error}"))?;
+    println!("packed {count} entries, {} bytes -> {output}", bytes.len());
+    Ok(())
+}
+
+fn run_inspect_pack(path: &str) -> Result<(), String> {
+    let reader = PackReader::load_from_file(path)
+        .map_err(|error| format!("cannot read pack {path}: {error}"))?;
+    println!("pack: {} entries", reader.len());
+    for name in reader.names() {
+        let kind = reader.kind(name).unwrap_or(PackKind::Blob);
+        let size = reader.size(name).unwrap_or(0);
+        println!("{name}\t{}\t{size}", kind_name(kind));
+    }
+    Ok(())
+}
+
+fn kind_name(kind: PackKind) -> &'static str {
+    match kind {
+        PackKind::Blob => "blob",
+        PackKind::Texture => "texture",
+        PackKind::Mesh => "mesh",
+    }
+}
+
 fn load_graph(path: &str) -> Result<Graph, String> {
     let contents =
         fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
@@ -315,5 +414,84 @@ mod tests {
     #[test]
     fn headless_smoke_can_run_without_audio() {
         assert!(run(&["headless-smoke-no-audio".into(), "2".into()]).is_ok());
+    }
+
+    fn temp_path(label: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!("threetone-cli-{}-{id}-{label}", std::process::id()))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn tiny_tga() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 21];
+        bytes[2] = 2; // uncompressed true-color
+        bytes[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[16] = 24;
+        bytes[17] = 0x20; // top origin
+        bytes[18..21].copy_from_slice(&[10, 20, 30]); // BGR
+        bytes
+    }
+
+    #[test]
+    fn imports_texture_and_mesh_through_cli() {
+        let tga_path = temp_path("in.tga");
+        let texture_path = temp_path("out.3tex");
+        fs::write(&tga_path, tiny_tga()).unwrap();
+        assert!(run(&[
+            "import-texture".into(),
+            tga_path.clone(),
+            texture_path.clone()
+        ])
+        .is_ok());
+        let texture =
+            threetone::assets::TextureAsset::from_bytes(&fs::read(&texture_path).unwrap()).unwrap();
+        assert_eq!((texture.width, texture.height), (1, 1));
+        assert_eq!(texture.rgba8, vec![30, 20, 10, 255]);
+        let _ = fs::remove_file(&tga_path);
+        let _ = fs::remove_file(&texture_path);
+
+        let obj_path = temp_path("in.obj");
+        let mesh_path = temp_path("out.3msh");
+        fs::write(
+            &obj_path,
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
+        )
+        .unwrap();
+        assert!(run(&["import-mesh".into(), obj_path.clone(), mesh_path.clone()]).is_ok());
+        let mesh = MeshAsset::from_bytes(&fs::read(&mesh_path).unwrap()).unwrap();
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        let _ = fs::remove_file(&obj_path);
+        let _ = fs::remove_file(&mesh_path);
+    }
+
+    #[test]
+    fn packs_and_inspects_asset_archive_through_cli() {
+        let tga_path = temp_path("pack.tga");
+        let obj_path = temp_path("pack.obj");
+        let pack_path = temp_path("out.3pak");
+        fs::write(&tga_path, tiny_tga()).unwrap();
+        fs::write(&obj_path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        assert!(run(&[
+            "pack".into(),
+            pack_path.clone(),
+            format!("tex/one={tga_path}"),
+            format!("mesh/tri={obj_path}"),
+        ])
+        .is_ok());
+        let reader = PackReader::load_from_file(&pack_path).unwrap();
+        assert_eq!(reader.len(), 2);
+        assert_eq!(reader.kind("tex/one"), Some(PackKind::Texture));
+        assert_eq!(reader.kind("mesh/tri"), Some(PackKind::Mesh));
+        assert!(run(&["inspect-pack".into(), pack_path.clone()]).is_ok());
+        assert!(run(&["pack".into(), pack_path.clone(), "broken".into()]).is_err());
+        let _ = fs::remove_file(&tga_path);
+        let _ = fs::remove_file(&obj_path);
+        let _ = fs::remove_file(&pack_path);
     }
 }

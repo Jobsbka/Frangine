@@ -98,7 +98,7 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
 | `platform_x11.rs`, `platform_alsa.rs` | Hand-written X11/GLX and ALSA FFI adapters |
 | `native.rs` | `NativeHost`, `ClearApp`, `SceneApp`: portable game loop, resource uploads, and command-buffer drawing |
 | `profile.rs` | Fixed-capacity, allocation-free frame profiler plus lock-free audio callback stats |
-| `main.rs` | `threetone` CLI |
+| `main.rs` | `threetone` CLI (graphs, smoke/profile, render check, `import-texture`, `import-mesh`, `pack`, `inspect-pack`) |
 
 See `RUST_MIGRATION.md` for the migration plan and release gates, `CHANGELOG.md` for the
 current Rust release notes, and `THIRD_PARTY.md` for the dependency and license
