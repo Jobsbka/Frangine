@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -317,6 +318,7 @@ pub enum AssetError {
     SizeLimit,
     PoisonedLock,
     Image(ImageError),
+    InvalidSearchPath(PathBuf),
 }
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -324,6 +326,13 @@ impl fmt::Display for AssetError {
             Self::Io(e) => write!(f, "asset I/O error: {e}"),
             Self::UnsupportedFormat => f.write_str("asset format version is not supported"),
             Self::Image(e) => write!(f, "asset image error: {e}"),
+            Self::InvalidSearchPath(path) => {
+                write!(
+                    f,
+                    "asset search path is not an existing directory: {}",
+                    path.display()
+                )
+            }
             other => write!(f, "asset error: {other:?}"),
         }
     }
@@ -340,12 +349,18 @@ impl From<ImageError> for AssetError {
     }
 }
 
-/// Thread-safe asset cache. Cache keys are canonicalized where possible, preventing
-/// equivalent relative paths from creating duplicate entries.
+/// Thread-safe asset cache and search-path resolver.
+///
+/// Texture and mesh caches are keyed by canonical file paths, so every loading method
+/// (native, image import, OBJ import, and the `load_*_auto` dispatchers) shares one
+/// entry per source file and returns the same `Arc` for repeated loads. The two caches
+/// are independent: saving a texture evicts any mesh cached at the same path and vice
+/// versa.
 #[derive(Default)]
 pub struct AssetManager {
     textures: RwLock<BTreeMap<PathBuf, Arc<TextureAsset>>>,
     meshes: RwLock<BTreeMap<PathBuf, Arc<MeshAsset>>>,
+    search_paths: RwLock<Vec<PathBuf>>,
 }
 
 impl AssetManager {
@@ -354,91 +369,213 @@ impl AssetManager {
         Self::default()
     }
 
-    pub fn load_texture(&self, path: impl AsRef<Path>) -> Result<Arc<TextureAsset>, AssetError> {
-        let key = cache_key(path.as_ref());
-        if let Some(asset) = self
+    /// Add a directory to the ordered search path list used by [`Self::resolve_path`].
+    ///
+    /// The path must exist and be a directory; it is canonicalized before storage.
+    /// Duplicate directories (including different spellings of the same canonical
+    /// directory) are ignored, and existing entries keep their order.
+    pub fn add_search_path(&self, path: impl AsRef<Path>) -> Result<(), AssetError> {
+        let raw = path.as_ref();
+        let canonical =
+            fs::canonicalize(raw).map_err(|_| AssetError::InvalidSearchPath(raw.to_path_buf()))?;
+        let metadata = fs::metadata(&canonical)
+            .map_err(|_| AssetError::InvalidSearchPath(raw.to_path_buf()))?;
+        if !metadata.is_dir() {
+            return Err(AssetError::InvalidSearchPath(raw.to_path_buf()));
+        }
+        let mut paths = self
+            .search_paths
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?;
+        if !paths.iter().any(|existing| existing == &canonical) {
+            paths.push(canonical);
+        }
+        Ok(())
+    }
+
+    /// Remove all configured search paths. Cached assets are left untouched.
+    pub fn clear_search_paths(&self) -> Result<(), AssetError> {
+        self.search_paths
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?
+            .clear();
+        Ok(())
+    }
+
+    /// Return a snapshot of the canonicalized search paths in priority order.
+    pub fn search_paths(&self) -> Vec<PathBuf> {
+        self.search_paths
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Resolve an asset path against the configured search paths.
+    ///
+    /// Returns the canonicalized path when `path` is an existing absolute path or an
+    /// existing path relative to the current directory. Otherwise, search paths are
+    /// tried in insertion order and the first existing regular file is returned
+    /// (canonicalized). Returns `None` when no existing file matches. Poisoned lock
+    /// state is treated as "no search paths" rather than panicking.
+    pub fn resolve_path(&self, path: impl AsRef<Path>) -> Option<PathBuf> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        if path.is_absolute() {
+            return canonical_existing_file(path);
+        }
+        if let Some(resolved) = canonical_existing_file(path) {
+            return Some(resolved);
+        }
+        let search_paths = self
+            .search_paths
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for directory in search_paths.iter() {
+            if let Some(resolved) = canonical_existing_file(&directory.join(path)) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    fn resolve_existing(&self, path: &Path) -> Result<PathBuf, AssetError> {
+        self.resolve_path(path).ok_or_else(|| {
+            AssetError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("asset path not found: {}", path.display()),
+            ))
+        })
+    }
+
+    fn cached_texture(&self, key: &Path) -> Result<Option<Arc<TextureAsset>>, AssetError> {
+        Ok(self
             .textures
             .read()
             .map_err(|_| AssetError::PoisonedLock)?
-            .get(&key)
-            .cloned()
-        {
-            return Ok(asset);
-        }
-        let texture = Arc::new(TextureAsset::decode(&read_limited(&key)?)?);
-        self.textures
+            .get(key)
+            .cloned())
+    }
+
+    fn store_texture(
+        &self,
+        key: PathBuf,
+        texture: Arc<TextureAsset>,
+    ) -> Result<Arc<TextureAsset>, AssetError> {
+        let mut textures = self
+            .textures
             .write()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .insert(key, Arc::clone(&texture));
+            .map_err(|_| AssetError::PoisonedLock)?;
+        if let Some(existing) = textures.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        textures.insert(key, Arc::clone(&texture));
         Ok(texture)
     }
 
-    pub fn load_mesh(&self, path: impl AsRef<Path>) -> Result<Arc<MeshAsset>, AssetError> {
-        let key = cache_key(path.as_ref());
-        if let Some(asset) = self
+    fn cached_mesh(&self, key: &Path) -> Result<Option<Arc<MeshAsset>>, AssetError> {
+        Ok(self
             .meshes
             .read()
             .map_err(|_| AssetError::PoisonedLock)?
-            .get(&key)
-            .cloned()
-        {
+            .get(key)
+            .cloned())
+    }
+
+    fn store_mesh(&self, key: PathBuf, mesh: Arc<MeshAsset>) -> Result<Arc<MeshAsset>, AssetError> {
+        let mut meshes = self.meshes.write().map_err(|_| AssetError::PoisonedLock)?;
+        if let Some(existing) = meshes.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        meshes.insert(key, Arc::clone(&mesh));
+        Ok(mesh)
+    }
+
+    /// Load a native texture (`.3tex` binary format), resolving `path` through the
+    /// search paths and sharing the canonical-path texture cache with every other
+    /// texture loader.
+    pub fn load_texture(&self, path: impl AsRef<Path>) -> Result<Arc<TextureAsset>, AssetError> {
+        let key = self.resolve_existing(path.as_ref())?;
+        if let Some(asset) = self.cached_texture(&key)? {
+            return Ok(asset);
+        }
+        let texture = Arc::new(TextureAsset::decode(&read_limited(&key)?)?);
+        self.store_texture(key, texture)
+    }
+
+    /// Load a texture, choosing the decoder from the file extension or magic bytes.
+    ///
+    /// `.png`, `.bmp`, and `.tga` files use the corresponding image decoder. Other
+    /// extensions inspect magic bytes (`3TEX`, PNG signature, `BM`) and otherwise
+    /// fall back to the native texture decoder. Results share the canonical-path
+    /// cache with [`Self::load_texture`] and [`Self::load_texture_image`].
+    pub fn load_texture_auto(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<Arc<TextureAsset>, AssetError> {
+        let key = self.resolve_existing(path.as_ref())?;
+        if let Some(asset) = self.cached_texture(&key)? {
+            return Ok(asset);
+        }
+        let bytes = read_limited(&key)?;
+        let texture = Arc::new(decode_texture_auto(&key, &bytes)?);
+        self.store_texture(key, texture)
+    }
+
+    /// Load a native mesh (`.3msh` binary format), resolving `path` through the search
+    /// paths and sharing the canonical-path mesh cache with every other mesh loader.
+    pub fn load_mesh(&self, path: impl AsRef<Path>) -> Result<Arc<MeshAsset>, AssetError> {
+        let key = self.resolve_existing(path.as_ref())?;
+        if let Some(asset) = self.cached_mesh(&key)? {
             return Ok(asset);
         }
         let mesh = Arc::new(MeshAsset::decode(&read_limited(&key)?)?);
-        self.meshes
-            .write()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .insert(key, Arc::clone(&mesh));
-        Ok(mesh)
+        self.store_mesh(key, mesh)
     }
 
     /// Import a Wavefront OBJ mesh from disk and cache it under the canonical source
     /// path. The on-disk file is not rewritten; use [`Self::save_mesh`] to persist the
     /// engine's native binary mesh format.
     pub fn load_mesh_obj(&self, path: impl AsRef<Path>) -> Result<Arc<MeshAsset>, AssetError> {
-        let key = cache_key(path.as_ref());
-        if let Some(asset) = self
-            .meshes
-            .read()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .get(&key)
-            .cloned()
-        {
+        let key = self.resolve_existing(path.as_ref())?;
+        if let Some(asset) = self.cached_mesh(&key)? {
             return Ok(asset);
         }
         let bytes = read_limited(&key)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| AssetError::InvalidMesh)?;
         let mesh = Arc::new(MeshAsset::from_obj(text)?);
-        self.meshes
-            .write()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .insert(key, Arc::clone(&mesh));
-        Ok(mesh)
+        self.store_mesh(key, mesh)
+    }
+
+    /// Load a mesh, choosing the decoder from the file extension.
+    ///
+    /// `.obj` files use [`MeshAsset::from_obj`]; every other extension uses the native
+    /// binary mesh decoder (validating its `3MSH` magic and version). Results share the
+    /// canonical-path cache with [`Self::load_mesh`] and [`Self::load_mesh_obj`].
+    pub fn load_mesh_auto(&self, path: impl AsRef<Path>) -> Result<Arc<MeshAsset>, AssetError> {
+        let key = self.resolve_existing(path.as_ref())?;
+        if let Some(asset) = self.cached_mesh(&key)? {
+            return Ok(asset);
+        }
+        let bytes = read_limited(&key)?;
+        let mesh = Arc::new(decode_mesh_auto(&key, &bytes)?);
+        self.store_mesh(key, mesh)
     }
 
     /// Import an external image (PNG/BMP/TGA), convert it to RGBA8, and cache it under
-    /// the source path. The on-disk file is not rewritten; use [`Self::save_texture`]
-    /// to persist the engine's native binary texture format.
+    /// the canonical source path. The on-disk file is not rewritten; use
+    /// [`Self::save_texture`] to persist the engine's native binary texture format.
     pub fn load_texture_image(
         &self,
         path: impl AsRef<Path>,
     ) -> Result<Arc<TextureAsset>, AssetError> {
-        let key = cache_key(path.as_ref());
-        if let Some(asset) = self
-            .textures
-            .read()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .get(&key)
-            .cloned()
-        {
+        let key = self.resolve_existing(path.as_ref())?;
+        if let Some(asset) = self.cached_texture(&key)? {
             return Ok(asset);
         }
         let texture = Arc::new(image::load_image(&key)?);
-        self.textures
-            .write()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .insert(key, Arc::clone(&texture));
-        Ok(texture)
+        self.store_texture(key, texture)
     }
 
     pub fn save_texture(
@@ -446,9 +583,12 @@ impl AssetManager {
         path: impl AsRef<Path>,
         texture: TextureAsset,
     ) -> Result<(), AssetError> {
-        let key = cache_key(path.as_ref());
+        let path = path.as_ref();
         let bytes = texture.encode();
-        write_asset(&key, &bytes)?;
+        write_asset(path, &bytes)?;
+        // Canonicalize only after writing so a newly created file gets the same key as
+        // subsequent loads (and evicts any mesh cached under the same canonical path).
+        let key = cache_key(path);
         self.meshes
             .write()
             .map_err(|_| AssetError::PoisonedLock)?
@@ -460,9 +600,10 @@ impl AssetManager {
         Ok(())
     }
     pub fn save_mesh(&self, path: impl AsRef<Path>, mesh: MeshAsset) -> Result<(), AssetError> {
-        let key = cache_key(path.as_ref());
+        let path = path.as_ref();
         let bytes = mesh.encode()?;
-        write_asset(&key, &bytes)?;
+        write_asset(path, &bytes)?;
+        let key = cache_key(path);
         self.textures
             .write()
             .map_err(|_| AssetError::PoisonedLock)?
@@ -473,7 +614,9 @@ impl AssetManager {
             .insert(key, Arc::new(mesh));
         Ok(())
     }
-    pub fn clear(&self) -> Result<(), AssetError> {
+
+    /// Clear both the texture and mesh caches. Search paths are not modified.
+    pub fn clear_cache(&self) -> Result<(), AssetError> {
         self.textures
             .write()
             .map_err(|_| AssetError::PoisonedLock)?
@@ -484,6 +627,105 @@ impl AssetManager {
             .clear();
         Ok(())
     }
+
+    /// Backwards-compatible alias for [`Self::clear_cache`].
+    pub fn clear(&self) -> Result<(), AssetError> {
+        self.clear_cache()
+    }
+
+    /// Number of cached textures.
+    pub fn texture_count(&self) -> Result<usize, AssetError> {
+        Ok(self
+            .textures
+            .read()
+            .map_err(|_| AssetError::PoisonedLock)?
+            .len())
+    }
+
+    /// Number of cached meshes.
+    pub fn mesh_count(&self) -> Result<usize, AssetError> {
+        Ok(self
+            .meshes
+            .read()
+            .map_err(|_| AssetError::PoisonedLock)?
+            .len())
+    }
+
+    /// Total number of cached entries across both caches.
+    pub fn cache_len(&self) -> Result<usize, AssetError> {
+        self.texture_count()?
+            .checked_add(self.mesh_count()?)
+            .ok_or(AssetError::SizeLimit)
+    }
+
+    /// Remove one texture from the cache if present, returning whether an entry was
+    /// removed. The path is resolved like a load (canonicalized while the file exists).
+    pub fn evict_texture(&self, path: impl AsRef<Path>) -> Result<bool, AssetError> {
+        let key = self.eviction_key(path.as_ref());
+        Ok(self
+            .textures
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?
+            .remove(&key)
+            .is_some())
+    }
+
+    /// Remove one mesh from the cache if present, returning whether an entry was
+    /// removed. The path is resolved like a load (canonicalized while the file exists).
+    pub fn evict_mesh(&self, path: impl AsRef<Path>) -> Result<bool, AssetError> {
+        let key = self.eviction_key(path.as_ref());
+        Ok(self
+            .meshes
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?
+            .remove(&key)
+            .is_some())
+    }
+
+    fn eviction_key(&self, path: &Path) -> PathBuf {
+        self.resolve_path(path).unwrap_or_else(|| cache_key(path))
+    }
+}
+
+fn canonical_existing_file(path: &Path) -> Option<PathBuf> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    fs::canonicalize(path).ok()
+}
+
+fn lowercase_extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn decode_texture_auto(path: &Path, bytes: &[u8]) -> Result<TextureAsset, AssetError> {
+    match lowercase_extension(path).as_deref() {
+        Some("png") => return Ok(image::decode_png(bytes)?),
+        Some("bmp") => return Ok(image::decode_bmp(bytes)?),
+        Some("tga") => return Ok(image::decode_tga(bytes)?),
+        _ => {}
+    }
+    if bytes.starts_with(b"3TEX") {
+        return TextureAsset::decode(bytes);
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(image::decode_png(bytes)?);
+    }
+    if bytes.starts_with(b"BM") {
+        return Ok(image::decode_bmp(bytes)?);
+    }
+    Err(AssetError::InvalidFormat)
+}
+
+fn decode_mesh_auto(path: &Path, bytes: &[u8]) -> Result<MeshAsset, AssetError> {
+    if lowercase_extension(path).as_deref() == Some("obj") {
+        let text = std::str::from_utf8(bytes).map_err(|_| AssetError::InvalidMesh)?;
+        return MeshAsset::from_obj(text);
+    }
+    MeshAsset::decode(bytes)
 }
 
 fn write_asset(path: &Path, bytes: &[u8]) -> Result<(), AssetError> {
@@ -635,6 +877,90 @@ fn parse_obj_face_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "3tone_assets_{label}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_texture(pixel: [u8; 4]) -> TextureAsset {
+        TextureAsset::new(1, 1, pixel.to_vec()).unwrap()
+    }
+
+    fn sample_png() -> Vec<u8> {
+        image::encode_png(&sample_texture([9, 8, 7, 6])).unwrap()
+    }
+
+    fn sample_bmp() -> Vec<u8> {
+        // 1x1 top-down 24-bit BMP with a single RGB pixel (10, 20, 30).
+        let mut bytes = vec![0_u8; 58];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[2..6].copy_from_slice(&58_u32.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54_u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&(-1_i32).to_le_bytes());
+        bytes[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24_u16.to_le_bytes());
+        bytes[34..38].copy_from_slice(&4_u32.to_le_bytes());
+        bytes[54] = 30;
+        bytes[55] = 20;
+        bytes[56] = 10;
+        bytes
+    }
+
+    fn sample_tga() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 21];
+        bytes[2] = 2;
+        bytes[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[16] = 24;
+        bytes[17] = 0x20;
+        bytes[18] = 30;
+        bytes[19] = 20;
+        bytes[20] = 10;
+        bytes
+    }
+
+    fn sample_mesh() -> MeshAsset {
+        MeshAsset::new(
+            vec![
+                Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap()
+    }
+
+    const SAMPLE_OBJ: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/1 2/1 3/1\n";
+
     #[test]
     fn validates_texture_layout_and_mesh_indices() {
         assert!(TextureAsset::new(2, 2, vec![0; 15]).is_err());
@@ -869,5 +1195,301 @@ f 1 2 3
         let _ = fs::remove_file(&path);
         assert!(matches!(non_utf8, Err(AssetError::InvalidMesh)));
         assert!(matches!(bad_mesh, Err(AssetError::InvalidMesh)));
+    }
+
+    #[test]
+    fn search_paths_resolve_order_duplicates_absolute_and_missing() {
+        let temp = TempDir::new("search");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("shared.txt"), b"first").unwrap();
+        fs::write(second.join("shared.txt"), b"second").unwrap();
+        fs::write(second.join("only.txt"), b"only").unwrap();
+
+        let manager = AssetManager::new();
+        assert!(manager.search_paths().is_empty());
+        manager.add_search_path(&first).unwrap();
+        manager.add_search_path(&second).unwrap();
+        manager.add_search_path(&first).unwrap();
+        manager.add_search_path(first.join(".")).unwrap();
+
+        let canonical_first = fs::canonicalize(&first).unwrap();
+        let canonical_second = fs::canonicalize(&second).unwrap();
+        assert_eq!(
+            manager.search_paths(),
+            vec![canonical_first.clone(), canonical_second.clone()]
+        );
+
+        assert_eq!(
+            manager.resolve_path("shared.txt"),
+            Some(canonical_first.join("shared.txt"))
+        );
+        assert_eq!(
+            manager.resolve_path("only.txt"),
+            Some(canonical_second.join("only.txt"))
+        );
+        assert_eq!(
+            manager.resolve_path(second.join("shared.txt")),
+            Some(canonical_second.join("shared.txt"))
+        );
+        assert_eq!(manager.resolve_path("definitely_missing_asset.txt"), None);
+        assert_eq!(manager.resolve_path(""), None);
+
+        manager.clear_search_paths().unwrap();
+        assert!(manager.search_paths().is_empty());
+        assert_eq!(manager.resolve_path("shared.txt"), None);
+    }
+
+    #[test]
+    fn add_search_path_rejects_missing_paths_and_files() {
+        let temp = TempDir::new("search_bad");
+        let file = temp.path().join("not_a_directory.txt");
+        fs::write(&file, b"x").unwrap();
+        let manager = AssetManager::new();
+
+        assert!(matches!(
+            manager.add_search_path(temp.path().join("missing_dir")),
+            Err(AssetError::InvalidSearchPath(_))
+        ));
+        assert!(matches!(
+            manager.add_search_path(&file),
+            Err(AssetError::InvalidSearchPath(_))
+        ));
+        assert!(manager.search_paths().is_empty());
+        assert_eq!(
+            manager.resolve_path(&file),
+            Some(fs::canonicalize(&file).unwrap())
+        );
+        assert_eq!(manager.resolve_path(temp.path().join("missing.3tex")), None);
+    }
+
+    #[test]
+    fn load_texture_auto_handles_native_image_formats_magic_and_errors() {
+        let temp = TempDir::new("texture_auto");
+        let native_texture = sample_texture([1, 2, 3, 4]);
+        let native_path = temp.path().join("native.3tex");
+        fs::write(&native_path, native_texture.encode()).unwrap();
+        let png_path = temp.path().join("image.png");
+        fs::write(&png_path, sample_png()).unwrap();
+        let bmp_path = temp.path().join("image.bmp");
+        fs::write(&bmp_path, sample_bmp()).unwrap();
+        let tga_path = temp.path().join("image.tga");
+        fs::write(&tga_path, sample_tga()).unwrap();
+        let magic_png_path = temp.path().join("magic_png.dat");
+        fs::write(&magic_png_path, sample_png()).unwrap();
+        let magic_bmp_path = temp.path().join("magic_bmp.dat");
+        fs::write(&magic_bmp_path, sample_bmp()).unwrap();
+        let magic_native_path = temp.path().join("magic_native.bin");
+        fs::write(&magic_native_path, native_texture.encode()).unwrap();
+        let broken_png_path = temp.path().join("broken.png");
+        fs::write(&broken_png_path, b"not a png").unwrap();
+        let broken_bin_path = temp.path().join("broken.bin");
+        fs::write(&broken_bin_path, b"not an asset").unwrap();
+
+        let manager = AssetManager::new();
+        let native = manager.load_texture_auto(&native_path).unwrap();
+        assert_eq!(*native, native_texture);
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        let native_again = manager.load_texture_auto(&native_path).unwrap();
+        assert!(Arc::ptr_eq(&native, &native_again));
+        let native_via_legacy = manager.load_texture(&native_path).unwrap();
+        assert!(Arc::ptr_eq(&native, &native_via_legacy));
+        assert_eq!(manager.texture_count().unwrap(), 1);
+
+        let png = manager.load_texture_auto(&png_path).unwrap();
+        assert_eq!(png.rgba8, vec![9, 8, 7, 6]);
+        let png_via_image = manager.load_texture_image(&png_path).unwrap();
+        assert!(Arc::ptr_eq(&png, &png_via_image));
+        assert_eq!(manager.texture_count().unwrap(), 2);
+
+        let bmp_via_image = manager.load_texture_image(&bmp_path).unwrap();
+        assert_eq!(bmp_via_image.rgba8, vec![10, 20, 30, 255]);
+        let bmp = manager.load_texture_auto(&bmp_path).unwrap();
+        assert!(Arc::ptr_eq(&bmp_via_image, &bmp));
+        let tga = manager.load_texture_auto(&tga_path).unwrap();
+        assert_eq!(tga.rgba8, vec![10, 20, 30, 255]);
+        let magic_png = manager.load_texture_auto(&magic_png_path).unwrap();
+        assert_eq!(magic_png.rgba8, vec![9, 8, 7, 6]);
+        let magic_bmp = manager.load_texture_auto(&magic_bmp_path).unwrap();
+        assert_eq!(magic_bmp.rgba8, vec![10, 20, 30, 255]);
+        let magic_native = manager.load_texture_auto(&magic_native_path).unwrap();
+        assert_eq!(*magic_native, native_texture);
+        let magic_native_again = manager.load_texture_auto(&magic_native_path).unwrap();
+        assert!(Arc::ptr_eq(&magic_native, &magic_native_again));
+        assert_eq!(manager.texture_count().unwrap(), 7);
+
+        assert!(matches!(
+            manager.load_texture_auto(&broken_png_path),
+            Err(AssetError::Image(
+                ImageError::InvalidFormat | ImageError::UnsupportedFormat
+            ))
+        ));
+        assert!(matches!(
+            manager.load_texture_auto(&broken_bin_path),
+            Err(AssetError::InvalidFormat)
+        ));
+        assert!(matches!(
+            manager.load_texture_auto(temp.path().join("missing.3tex")),
+            Err(AssetError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(manager.texture_count().unwrap(), 7);
+    }
+
+    #[test]
+    fn load_mesh_auto_handles_native_obj_magic_and_errors() {
+        let temp = TempDir::new("mesh_auto");
+        let native_mesh = sample_mesh();
+        let native_path = temp.path().join("mesh.3msh");
+        fs::write(&native_path, native_mesh.encode().unwrap()).unwrap();
+        let magic_path = temp.path().join("magic.bin");
+        fs::write(&magic_path, native_mesh.encode().unwrap()).unwrap();
+        let obj_path = temp.path().join("shape.obj");
+        fs::write(&obj_path, SAMPLE_OBJ).unwrap();
+        let bad_bin_path = temp.path().join("bad.bin");
+        fs::write(&bad_bin_path, b"garbage").unwrap();
+        let bad_obj_path = temp.path().join("bad.obj");
+        fs::write(&bad_obj_path, [0xff_u8, 0xfe]).unwrap();
+        let old_version_path = temp.path().join("old.3msh");
+        let mut old_version = b"3MSH\0\0\0\x01".to_vec();
+        old_version.extend_from_slice(&0_u32.to_le_bytes());
+        old_version.extend_from_slice(&0_u32.to_le_bytes());
+        fs::write(&old_version_path, old_version).unwrap();
+
+        let manager = AssetManager::new();
+        let native = manager.load_mesh_auto(&native_path).unwrap();
+        assert_eq!(*native, native_mesh);
+        assert_eq!(manager.mesh_count().unwrap(), 1);
+        let native_again = manager.load_mesh_auto(&native_path).unwrap();
+        assert!(Arc::ptr_eq(&native, &native_again));
+        let native_via_legacy = manager.load_mesh(&native_path).unwrap();
+        assert!(Arc::ptr_eq(&native, &native_via_legacy));
+
+        let magic = manager.load_mesh_auto(&magic_path).unwrap();
+        assert_eq!(*magic, native_mesh);
+        let magic_again = manager.load_mesh_auto(&magic_path).unwrap();
+        assert!(Arc::ptr_eq(&magic, &magic_again));
+
+        let obj = manager.load_mesh_auto(&obj_path).unwrap();
+        assert_eq!(*obj, MeshAsset::from_obj(SAMPLE_OBJ).unwrap());
+        let obj_via_legacy = manager.load_mesh_obj(&obj_path).unwrap();
+        assert!(Arc::ptr_eq(&obj, &obj_via_legacy));
+        assert_eq!(manager.mesh_count().unwrap(), 3);
+
+        assert!(matches!(
+            manager.load_mesh_auto(&bad_bin_path),
+            Err(AssetError::InvalidFormat)
+        ));
+        assert!(matches!(
+            manager.load_mesh_auto(&bad_obj_path),
+            Err(AssetError::InvalidMesh)
+        ));
+        assert!(matches!(
+            manager.load_mesh_auto(&old_version_path),
+            Err(AssetError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            manager.load_mesh_auto(temp.path().join("missing.3msh")),
+            Err(AssetError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(manager.mesh_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn all_loaders_resolve_relative_paths_through_search_paths() {
+        let temp = TempDir::new("resolve_load");
+        let assets = temp.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let native_texture = sample_texture([5, 6, 7, 8]);
+        fs::write(assets.join("tex.3tex"), native_texture.encode()).unwrap();
+        fs::write(assets.join("image.png"), sample_png()).unwrap();
+        let native_mesh = sample_mesh();
+        fs::write(assets.join("mesh.3msh"), native_mesh.encode().unwrap()).unwrap();
+        fs::write(assets.join("shape.obj"), SAMPLE_OBJ).unwrap();
+
+        let manager = AssetManager::new();
+        manager.add_search_path(&assets).unwrap();
+        let texture = manager.load_texture_auto("tex.3tex").unwrap();
+        assert_eq!(*texture, native_texture);
+        assert!(Arc::ptr_eq(
+            &texture,
+            &manager.load_texture("tex.3tex").unwrap()
+        ));
+        let png = manager.load_texture_image("image.png").unwrap();
+        assert_eq!(png.rgba8, vec![9, 8, 7, 6]);
+        assert!(Arc::ptr_eq(
+            &png,
+            &manager.load_texture_auto("image.png").unwrap()
+        ));
+        let mesh = manager.load_mesh_auto("mesh.3msh").unwrap();
+        assert_eq!(*mesh, native_mesh);
+        assert!(Arc::ptr_eq(&mesh, &manager.load_mesh("mesh.3msh").unwrap()));
+        let obj = manager.load_mesh_auto("shape.obj").unwrap();
+        assert_eq!(*obj, MeshAsset::from_obj(SAMPLE_OBJ).unwrap());
+        assert!(Arc::ptr_eq(
+            &obj,
+            &manager.load_mesh_obj("shape.obj").unwrap()
+        ));
+
+        manager.clear_search_paths().unwrap();
+        assert!(matches!(
+            manager.load_texture_auto("tex.3tex"),
+            Err(AssetError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn cache_management_counts_eviction_clear_and_isolation() {
+        let temp = TempDir::new("cache");
+        let texture_path = temp.path().join("tex.3tex");
+        fs::write(&texture_path, sample_texture([1, 2, 3, 4]).encode()).unwrap();
+        let mesh_path = temp.path().join("mesh.3msh");
+        fs::write(&mesh_path, sample_mesh().encode().unwrap()).unwrap();
+
+        let manager = AssetManager::new();
+        assert_eq!(manager.cache_len().unwrap(), 0);
+        manager.load_texture_auto(&texture_path).unwrap();
+        manager.load_mesh_auto(&mesh_path).unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 1);
+        assert_eq!(manager.cache_len().unwrap(), 2);
+
+        assert!(manager.evict_texture(&texture_path).unwrap());
+        assert!(!manager.evict_texture(&texture_path).unwrap());
+        assert_eq!(manager.texture_count().unwrap(), 0);
+        assert_eq!(manager.mesh_count().unwrap(), 1);
+        assert!(manager.evict_mesh(&mesh_path).unwrap());
+        assert!(!manager.evict_mesh(&mesh_path).unwrap());
+        assert_eq!(manager.cache_len().unwrap(), 0);
+
+        manager.add_search_path(temp.path()).unwrap();
+        manager.load_texture("tex.3tex").unwrap();
+        manager.load_mesh("mesh.3msh").unwrap();
+        manager.clear_cache().unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 0);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
+        assert_eq!(manager.cache_len().unwrap(), 0);
+
+        manager.load_texture("tex.3tex").unwrap();
+        manager.clear_search_paths().unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        manager.clear_cache().unwrap();
+
+        let shared_path = temp.path().join("shared.bin");
+        manager
+            .save_texture(&shared_path, sample_texture([4, 3, 2, 1]))
+            .unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
+        manager.save_mesh(&shared_path, sample_mesh()).unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 0);
+        assert_eq!(manager.mesh_count().unwrap(), 1);
+        assert_eq!(manager.cache_len().unwrap(), 1);
+        manager
+            .save_texture(&shared_path, sample_texture([8, 7, 6, 5]))
+            .unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
     }
 }

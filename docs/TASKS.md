@@ -41,7 +41,7 @@
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |
 | T-032 | Mesh v3: нормали/тангенты + освещение, matpass | P1 | todo | — | Идея из легаси Material shader |
 | T-033 | Spatial audio: Doppler + скорость звука | P2 | todo | — | Идея из `sound/ga_spatial` |
-| T-034 | Asset pipeline: search paths, loader registry, manifest, 3PAK в AssetManager | P2 | todo | — | Идея из ArxCore AssetManager |
+| T-034 | AssetManager: search paths, unified auto-load, cache management | P2 | done | `docs/tasks/T-034-asset-pipeline.md` | Принято 29.12.2026; 18 тестов assets |
 | T-035 | Execution backends: fixed-step/frame-barrier/adaptive + sandbox/timeouts | P2 | todo | — | Идея из ArxCore/ArxOrxtr; не ломать DAG |
 | T-036 | DSL/скриптовый слой графов | P2 | todo | — | Идея ArxCore/GenThree; ADR |
 | T-037 | Собственный shader DSL/компилятор в духе .asc/altona | P2 | todo | — | ADR-009 |

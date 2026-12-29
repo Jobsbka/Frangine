@@ -45,6 +45,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - Content graph kernels (`nodes.rs`): deterministic `CheckerTexture` generator,
   `TextTexture` node using `Font::render_text` with cached parsed fonts, and
   `AssetNode` import types `"image"` (PNG/BMP/TGA) and `"obj"` (Wavefront OBJ).
+- AssetManager pipeline (`assets.rs`): ordered canonical search paths,
+  `resolve_path`, format-sniffing `load_texture_auto`/`load_mesh_auto`, shared
+  canonical cache across all loaders with race-safe insertion, cache
+  inspection/eviction/clear, and `AssetError::InvalidSearchPath`.
 - Versioned asset pack archive (`pack.rs`): deterministic `3PAK` v1 writer/reader
   with sorted entries, CRC-32 payload verification, typed texture/mesh/blob entries,
   limits, and file I/O (`PackWriter`/`PackReader`); public

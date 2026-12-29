@@ -1,6 +1,18 @@
 # T-034 — AssetManager: search paths, unified import, cache management
 
-Статус: todo (готово к передаче субагенту). P2.
+Статус: done (принято 29.12.2026 после ревью/локальных тестов; полные гейты —
+в конце смены). P2.
+Получено: 2026-12-29 23:35 GMT+3. Возвращено: 2026-12-29 23:37 GMT+3.
+Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `assets.rs`: search paths (`add_search_path/clear_search_paths/search_paths/
+  resolve_path`), `InvalidSearchPath`, auto-загрузчики `load_texture_auto`/
+  `load_mesh_auto` (native/image/OBJ + магия), общий канонический кэш и
+  перепроверка под write-lock, исправлен ключ кэша при `save_*` после записи,
+  `clear_cache`/`texture_count`/`mesh_count`/`cache_len`/`evict_texture`/
+  `evict_mesh`; 18 тестов assets (всего 168 lib-тестов по отчёту).
+- Владелец: diff просмотрен, локальный `cargo test --lib assets::` — 18 passed.
 Идея из ArxCore `AssetManagerAC` (search paths/loaders/cache) и нашего
 `assets.rs` (нативные форматы + image/OBJ импорт).
 
