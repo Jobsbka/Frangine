@@ -819,6 +819,37 @@ mod tests {
         output.stop().unwrap();
     }
 
+    struct FailingProcessor;
+    impl AudioProcessor for FailingProcessor {
+        fn prepare(&mut self, _spec: AudioSpec) -> Result<(), crate::audio_nodes::AudioNodeError> {
+            Ok(())
+        }
+        fn process(
+            &mut self,
+            _buffer: &mut AudioBuffer,
+        ) -> Result<(), crate::audio_nodes::AudioNodeError> {
+            Err(crate::audio_nodes::AudioNodeError::InvalidParameter)
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn processor_failure_propagates_and_device_can_restart() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            block_size: 128,
+        };
+        let mut output = NullAudioOutput::new(spec, Box::new(FailingProcessor)).unwrap();
+        assert!(matches!(output.stop(), Err(PlatformError::Backend(_))));
+        output.start().unwrap();
+        assert!(matches!(output.pump(), Err(PlatformError::Backend(_))));
+        assert_eq!(output.stats().unwrap().callbacks, 0);
+        output.stop().unwrap();
+        output.start().unwrap();
+        output.stop().unwrap();
+    }
+
     struct JumpApp {
         game: DoodleJump,
         updates: usize,

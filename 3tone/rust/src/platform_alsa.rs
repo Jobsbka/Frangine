@@ -362,4 +362,33 @@ mod tests {
         assert!(!output.running.load(Ordering::Acquire));
         assert!(output.last_error().is_none());
     }
+
+    struct FailingPrepare;
+    impl AudioProcessor for FailingPrepare {
+        fn prepare(&mut self, _spec: AudioSpec) -> Result<(), crate::audio_nodes::AudioNodeError> {
+            Err(crate::audio_nodes::AudioNodeError::InvalidParameter)
+        }
+        fn process(
+            &mut self,
+            _buffer: &mut AudioBuffer,
+        ) -> Result<(), crate::audio_nodes::AudioNodeError> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn failed_prepare_keeps_processor_for_restart() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            block_size: 256,
+        };
+        let mut output = AlsaOutput::new(spec, Box::new(FailingPrepare)).unwrap();
+        assert!(output.start().is_err());
+        assert!(output.processor.is_some());
+        assert!(output.last_error().is_none());
+        assert!(output.start().is_err());
+        assert!(output.processor.is_some());
+    }
 }

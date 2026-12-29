@@ -58,6 +58,17 @@ cargo run -- native-smoke-no-audio 120
 cargo run -- native-render-check
 ```
 
+## Supported targets
+
+| Target | Window / input | Graphics | Audio | Status |
+| --- | --- | --- | --- | --- |
+| Windows x64 | Win32 (`user32`) | WGL + shared OpenGL renderer (`opengl32`) | WASAPI shared mode (`ole32`) | Native smoke, render/offscreen pixel checks, gates and MSRV verified |
+| Linux x64 | X11 (`libX11`) | GLX + shared OpenGL renderer (`libGL`) | ALSA PCM (`libasound`) | Native smoke, render/offscreen pixel checks (Xvfb + Mesa software GL), gates and MSRV verified |
+| macOS, consoles, mobile | — | — | — | Buildable stub; core crate and headless platform build and run |
+
+Rust 1.70 is the minimum supported version; CI checks it separately from the stable
+toolchain jobs.
+
 On a headless Linux host the native smoke can run under Xvfb with Mesa software GL:
 
 ```sh
@@ -88,7 +99,9 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
 | `profile.rs` | Fixed-capacity, allocation-free frame profiler plus lock-free audio callback stats |
 | `main.rs` | `threetone` CLI |
 
-See `RUST_MIGRATION.md` for the migration plan and release gates.
+See `RUST_MIGRATION.md` for the migration plan and release gates, `CHANGELOG.md` for the
+current Rust release notes, and `THIRD_PARTY.md` for the dependency and license
+inventory.
 
 ## License
 

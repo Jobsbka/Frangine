@@ -538,6 +538,95 @@ mod tests {
         assert_eq!(swaps.load(Ordering::Acquire), 2);
     }
 
+    struct TrackingGraphics {
+        swaps: Arc<AtomicUsize>,
+        releases: Arc<AtomicUsize>,
+        active: bool,
+    }
+
+    impl Renderer for TrackingGraphics {
+        fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
+            if viewport[0] == 0 || viewport[1] == 0 {
+                return Err("zero viewport".into());
+            }
+            self.active = true;
+            Ok(())
+        }
+
+        fn submit(&mut self, _commands: &[DrawCommand]) -> Result<(), String> {
+            if !self.active {
+                return Err("submit before begin_frame".into());
+            }
+            Ok(())
+        }
+
+        fn end_frame(&mut self) -> Result<(), String> {
+            self.active = false;
+            Ok(())
+        }
+
+        fn release_all(&mut self) -> Result<(), String> {
+            self.releases.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    impl GraphicsContext for TrackingGraphics {
+        fn swap_buffers(&mut self) -> Result<(), PlatformError> {
+            self.swaps.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    struct FailingRenderApp {
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl GameApplication for FailingRenderApp {
+        fn on_init(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_update(&mut self, _: f32, _: &InputSnapshot) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_render(&mut self, _: &mut dyn Renderer) -> Result<(), String> {
+            Err("simulated device loss during render".into())
+        }
+        fn on_shutdown(&mut self) -> Result<(), String> {
+            self.shutdowns.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn render_failure_shuts_down_application_and_releases_resources() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let swaps = Arc::new(AtomicUsize::new(0));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let window = TestWindow {
+            polls,
+            max_frames: 5,
+            frames,
+        };
+        let graphics = TrackingGraphics {
+            swaps: Arc::clone(&swaps),
+            releases: Arc::clone(&releases),
+            active: false,
+        };
+        let mut host = NativeHost::new(Box::new(window), Box::new(graphics)).unwrap();
+        let mut app = FailingRenderApp {
+            shutdowns: Arc::clone(&shutdowns),
+        };
+        let result = host.run(&mut app);
+        assert!(matches!(result, Err(GameLoopError::Application(_))));
+        assert_eq!(shutdowns.load(Ordering::Acquire), 1);
+        assert_eq!(releases.load(Ordering::Acquire), 1);
+        // `end_frame` still closes the frame before the render error propagates.
+        assert_eq!(swaps.load(Ordering::Acquire), 1);
+    }
+
     #[test]
     fn zero_frame_bound_is_rejected() {
         let window = TestWindow {

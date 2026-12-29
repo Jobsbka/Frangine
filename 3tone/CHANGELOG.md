@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to the Rust implementation of 3Tone are recorded here.
+
+## 0.5.0
+
+### Added
+
+- Zero-dependency core crate (`rust-version = "1.70"`) with hand-written strict JSON
+  reader/writer, typed graph runtime, node factory, conversion registry, executor with
+  reusable kernels and bounded-worker parallel DAG evaluation.
+- Column-major 3D math, quaternions, camera projection/view matrices, scene/object model,
+  input state, UI layout controls, and the Doodle Jump sample simulation.
+- Audio layer: validated PCM buffers, audio backend/device contracts, WAV import/export,
+  sine/noise sources, gain, mixing, constant-power panning, and per-channel biquads with
+  allocation-free block processing.
+- Assets and resources: versioned mesh v2 (with per-vertex UVs) and RGBA8 texture
+  formats, typed concurrent caches, filesystem persistence, and generational handles.
+- Renderer contracts: owned command buffer, render scenes, materials, texture sampling,
+  camera/model transforms, resource upload/release, and offscreen render targets
+  (`Renderer::upload_render_target`, `DrawCommand::SetRenderTarget`) with framebuffer
+  completeness validation.
+- Cross-platform `platform` contracts (`Window`, `GraphicsContext`, `AudioOutput`,
+  `Platform`) with real backends:
+  - Windows: Win32 window/message input, WGL/OpenGL context, WASAPI shared-mode output.
+  - Linux: X11 window/events, GLX/OpenGL context, ALSA PCM output.
+  - Shared fixed-function OpenGL renderer (`platform_gl.rs`) with RGBA8 textures, depth
+    testing, `glReadPixels` readback, and FBO offscreen targets.
+  - Buildable stub on targets without a native adapter.
+- Native host (`NativeHost`, `SceneApp`) integrating platform window/graphics/audio with
+  the portable game loop, including cleanup of GPU resources on loop errors.
+- Headless platform: recording software renderer, scripted virtual host, offline null
+  audio device with sample-exact capture, and validated key bindings.
+- Allocation-free profiling: ring-buffer frame phase timings and lock-free audio
+  callback statistics exposed through `AudioOutput::stats`.
+- CLI commands: `--version`, `validate-graph`, `run-graph`, `native-smoke`,
+  `native-smoke-no-audio`, `native-profile`, `headless-smoke`,
+  `headless-smoke-no-audio`, `headless-profile`, and `native-render-check`.
+- CI workflow with Windows/Linux/macOS gate matrix, Linux Xvfb/Mesa native smoke and
+  render check, and a dedicated MSRV 1.70 check job.
+- Documentation: `README.md` build/run instructions, `RUST_MIGRATION.md` plan and release
+  gates, and `THIRD_PARTY.md` dependency/license inventory.
+
+### Verification
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and
+  `cargo test --all-targets` pass on Windows and Linux (WSL Ubuntu).
+- `cargo +1.70.0 check --all-targets` passes on both platforms.
+- Native smoke and render/offscreen pixel checks run on Windows (Win32/WGL/WASAPI) and
+  Linux under Xvfb with Mesa software GL and ALSA null device.

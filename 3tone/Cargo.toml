@@ -5,6 +5,16 @@ edition = "2021"
 rust-version = "1.70"
 description = "A modular node-based game and multimedia engine"
 license = "MIT"
+readme = "README.md"
+include = [
+    "rust/**",
+    "Cargo.toml",
+    "README.md",
+    "RUST_MIGRATION.md",
+    "CHANGELOG.md",
+    "THIRD_PARTY.md",
+    "LICENSE",
+]
 
 # The core deliberately has no third-party dependencies. System render/audio/window
 # APIs are integrated through hand-written adapters at the platform boundary only.
