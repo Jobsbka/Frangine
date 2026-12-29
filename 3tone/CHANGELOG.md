@@ -54,6 +54,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   quadratic contour flattening, deterministic 4x4 supersampled non-zero-winding
   rasterization to `GlyphBitmap` coverage masks, RGBA expansion, and single-line
   `render_text` textures.
+- Render-scene recording (`render.rs`): `RenderScene::validate` and
+  `RenderScene::record` with transactional validation of transforms, clear
+  colour/depth, mesh index counts, and camera/clear/draw command emission;
+  single-page `Font::build_atlas` shelf-packing glyph coverage into RGBA8
+  textures with metrics.
 - Shader source layer (`shader.rs`): GLSL 110/120 validation,
   `ShaderProgram::reflect`, deterministic `ShaderLibrary`, and standard material
   program generation (`standard_material_shader`) matching the vertex/UV/albedo/

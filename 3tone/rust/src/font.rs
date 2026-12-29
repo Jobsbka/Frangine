@@ -504,6 +504,149 @@ impl Font {
     }
 }
 
+/// One packed glyph rectangle inside a [`FontAtlas`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtlasGlyph {
+    pub ch: char,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub advance: f32,
+}
+
+/// Packed single-page atlas of rendered glyph coverage masks. The texture is RGBA8
+/// with white RGB and coverage in the alpha channel so it can be tinted when drawn.
+#[derive(Clone, Debug)]
+pub struct FontAtlas {
+    pub font_size: f32,
+    pub width: u32,
+    pub height: u32,
+    pub glyphs: BTreeMap<char, AtlasGlyph>,
+    pub texture: TextureAsset,
+}
+
+impl Font {
+    /// Rasterize and shelf-pack the requested characters into one RGBA8 atlas page.
+    ///
+    /// Characters are deduplicated and packed in Unicode order for deterministic output.
+    /// Space-like empty glyphs still contribute advance metrics with a zero-size rect.
+    pub fn build_atlas(
+        &self,
+        font_size: f32,
+        chars: &str,
+        max_width: u32,
+    ) -> Result<FontAtlas, FontError> {
+        if !font_size.is_finite() || font_size <= 0.0 || font_size > 1024.0 {
+            return Err(FontError::InvalidSize);
+        }
+        if max_width == 0 || max_width > 4096 {
+            return Err(FontError::InvalidSize);
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for ch in chars.chars() {
+            if !matches!(ch, '\n' | '\r') {
+                unique.insert(ch);
+            }
+        }
+        struct Placement {
+            ch: char,
+            x: u32,
+            y: u32,
+            bitmap: GlyphBitmap,
+        }
+        let mut placements = Vec::new();
+        let mut cursor_x = 0_u32;
+        let mut cursor_y = 0_u32;
+        let mut row_height = 0_u32;
+        let mut used_width = 0_u32;
+        for ch in unique {
+            let glyph = self.glyph_index(ch).ok_or(FontError::MissingGlyph)?;
+            let bitmap = self.rasterize_glyph(glyph, font_size)?;
+            if bitmap.width > max_width {
+                return Err(FontError::InvalidSize);
+            }
+            let w = bitmap.width;
+            let h = bitmap.height;
+            if cursor_x > 0 && cursor_x + w > max_width {
+                cursor_x = 0;
+                cursor_y = cursor_y
+                    .checked_add(row_height + 1)
+                    .ok_or(FontError::InvalidSize)?;
+                row_height = 0;
+            }
+            if w > 0 && h > 0 {
+                let next_width = cursor_x.saturating_add(w);
+                used_width = used_width.max(next_width);
+                row_height = row_height.max(h);
+                placements.push(Placement {
+                    ch,
+                    x: cursor_x,
+                    y: cursor_y,
+                    bitmap,
+                });
+                cursor_x = cursor_x.checked_add(w + 1).ok_or(FontError::InvalidSize)?;
+            } else {
+                placements.push(Placement {
+                    ch,
+                    x: cursor_x,
+                    y: cursor_y,
+                    bitmap,
+                });
+            }
+        }
+        let height = cursor_y
+            .checked_add(row_height)
+            .ok_or(FontError::InvalidSize)?
+            .max(1);
+        let width = used_width.max(1);
+        if width > 4096 || height > 4096 || u64::from(width) * u64::from(height) > 16_777_216 {
+            return Err(FontError::InvalidSize);
+        }
+        let mut rgba = vec![0_u8; width as usize * height as usize * 4];
+        let mut glyphs = BTreeMap::new();
+        for placement in placements {
+            let bitmap = placement.bitmap;
+            for y in 0..bitmap.height {
+                for x in 0..bitmap.width {
+                    let coverage = bitmap.coverage[(y * bitmap.width + x) as usize];
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let offset = (((placement.y + y) * width + placement.x + x) * 4) as usize;
+                    rgba[offset] = 255;
+                    rgba[offset + 1] = 255;
+                    rgba[offset + 2] = 255;
+                    rgba[offset + 3] = coverage;
+                }
+            }
+            glyphs.insert(
+                placement.ch,
+                AtlasGlyph {
+                    ch: placement.ch,
+                    x: placement.x,
+                    y: placement.y,
+                    width: bitmap.width,
+                    height: bitmap.height,
+                    left: bitmap.left,
+                    top: bitmap.top,
+                    advance: bitmap.advance,
+                },
+            );
+        }
+        let texture = TextureAsset::new(width, height, rgba)?;
+        Ok(FontAtlas {
+            font_size,
+            width,
+            height,
+            glyphs,
+            texture,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GlyphPoint {
     x: i32,
@@ -1060,6 +1203,49 @@ mod tests {
         assert!(matches!(
             Font::parse(otto),
             Err(FontError::UnsupportedFormat)
+        ));
+    }
+
+    #[test]
+    fn builds_deterministic_glyph_atlas_when_font_available() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("include/fonts/arial.ttf");
+        let Ok(data) = fs::read(&path) else {
+            return;
+        };
+        let font = Font::parse(data).unwrap();
+        let chars = "Hello World!";
+        let first = font.build_atlas(24.0, chars, 96).unwrap();
+        let second = font.build_atlas(24.0, chars, 96).unwrap();
+        assert_eq!(first.width, second.width);
+        assert_eq!(first.height, second.height);
+        assert_eq!(first.texture, second.texture);
+        assert_eq!(first.glyphs.len(), 9);
+        assert!(first.width <= 96 && first.height <= 4096);
+        assert!(first.texture.rgba8.chunks_exact(4).any(|p| p[3] > 0));
+        for glyph in first.glyphs.values() {
+            assert!(glyph.x + glyph.width <= first.width);
+            assert!(glyph.y + glyph.height <= first.height);
+            if glyph.width > 0 && glyph.height > 0 {
+                let mut painted = false;
+                for y in glyph.y..glyph.y + glyph.height {
+                    for x in glyph.x..glyph.x + glyph.width {
+                        let offset = ((y * first.width + x) * 4) as usize;
+                        if first.texture.rgba8[offset + 3] > 0 {
+                            assert_eq!(first.texture.rgba8[offset], 255);
+                            painted = true;
+                        }
+                    }
+                }
+                assert!(painted, "glyph {:?} has no painted pixels", glyph.ch);
+            }
+        }
+        assert!(matches!(
+            font.build_atlas(0.0, "A", 96),
+            Err(FontError::InvalidSize)
+        ));
+        assert!(matches!(
+            font.build_atlas(24.0, "A", 0),
+            Err(FontError::InvalidSize)
         ));
     }
 

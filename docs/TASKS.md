@@ -20,6 +20,8 @@
 | T-019 | Экспорт PNG и CLI export-texture | P2 | done | `docs/tasks/T-019-png-export.md` | Принято локально 29.12.2026, тесты image/bin |
 | T-020 | CLI распаковки 3PAK (unpack) | P2 | done | `docs/tasks/T-020-pack-unpack.md` | Принято локально 29.12.2026, 6 CLI-тестов |
 | T-021 | Процедурная текстура шума (NoiseTexture) | P2 | done | `docs/tasks/T-021-noise-texture.md` | Принято локально 29.12.2026, 17 тестов nodes |
+| T-022 | Валидация и запись RenderScene в CommandBuffer | P1 | done | `docs/tasks/T-022-render-scene-record.md` | Принято локально 29.12.2026, 4 теста render |
+| T-023 | Атлас глифов шрифта (FontAtlas) | P2 | done | `docs/tasks/T-023-font-atlas.md` | Принято локально 29.12.2026, 4 теста font |
 | T-004 | Декодер изображений (PNG/BMP/TGA) → `TextureAsset` | P1 | done | `docs/tasks/T-004-image-decode.md` | Принято 29.12.2026: `image.rs`, `AssetManager::load_texture_image`, тесты, гейты зелёные |
 | T-005 | Импорт мешей (OBJ) → `MeshAsset` v2 | P1 | done | `docs/tasks/T-005-obj-import.md` | Принято 29.12.2026: `MeshAsset::from_obj`, `AssetManager::load_mesh_obj`, тесты |
 | T-006 | Шрифты: TTF-парсер + растеризация глифов/текстовых текстур | P2 | done | `docs/tasks/T-006-font.md` | Реализовано владельцем: `font.rs`, тесты включая arial.ttf |

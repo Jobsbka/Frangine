@@ -279,6 +279,37 @@ pub struct Renderable {
 pub struct RenderScene {
     renderables: Vec<Renderable>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderSceneError {
+    NonFiniteTransform(usize),
+    UnknownMesh(ResourceHandle),
+    InvalidClearColor,
+    InvalidDepth,
+    CommandBuffer(CommandBufferError),
+}
+impl fmt::Display for RenderSceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFiniteTransform(index) => {
+                write!(f, "renderable {index} has a non-finite transform")
+            }
+            Self::UnknownMesh(handle) => {
+                write!(f, "renderable references unknown mesh {handle:?}")
+            }
+            Self::InvalidClearColor => f.write_str("clear colour must be finite"),
+            Self::InvalidDepth => f.write_str("clear depth must be finite and within 0..=1"),
+            Self::CommandBuffer(error) => write!(f, "command buffer error: {error}"),
+        }
+    }
+}
+impl std::error::Error for RenderSceneError {}
+impl From<CommandBufferError> for RenderSceneError {
+    fn from(value: CommandBufferError) -> Self {
+        Self::CommandBuffer(value)
+    }
+}
+
 impl RenderScene {
     pub fn add(&mut self, renderable: Renderable) {
         self.renderables.push(renderable);
@@ -289,6 +320,62 @@ impl RenderScene {
     }
     pub fn clear(&mut self) {
         self.renderables.clear();
+    }
+
+    /// Validate every renderable transform before any command is recorded.
+    pub fn validate(&self) -> Result<(), RenderSceneError> {
+        for (index, renderable) in self.renderables.iter().enumerate() {
+            if !renderable.transform.iter().all(|value| value.is_finite()) {
+                return Err(RenderSceneError::NonFiniteTransform(index));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a complete frame (camera, clear, indexed draws) into the command buffer.
+    ///
+    /// `index_count` resolves the triangle index count for each mesh handle; returning
+    /// `None` rejects the scene before buffer recording starts.
+    pub fn record(
+        &self,
+        buffer: &mut CommandBuffer,
+        camera: &Camera,
+        clear_color: [f32; 4],
+        depth: f32,
+        index_count: impl Fn(ResourceHandle) -> Option<u32>,
+    ) -> Result<usize, RenderSceneError> {
+        if !clear_color.iter().all(|value| value.is_finite()) {
+            return Err(RenderSceneError::InvalidClearColor);
+        }
+        if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
+            return Err(RenderSceneError::InvalidDepth);
+        }
+        self.validate()?;
+        let mut draws = Vec::with_capacity(self.renderables.len());
+        for renderable in &self.renderables {
+            let count = index_count(renderable.mesh)
+                .ok_or(RenderSceneError::UnknownMesh(renderable.mesh))?;
+            draws.push(DrawCommand::DrawIndexed {
+                mesh: renderable.mesh,
+                material: renderable.material,
+                model: renderable.transform,
+                index_count: count,
+            });
+        }
+        buffer.begin()?;
+        buffer.push(DrawCommand::SetCamera {
+            view: *camera.view(),
+            projection: *camera.projection(),
+        })?;
+        buffer.push(DrawCommand::Clear {
+            color: clear_color,
+            depth,
+        })?;
+        for command in draws {
+            buffer.push(command)?;
+        }
+        buffer.end()?;
+        Ok(self.renderables.len())
     }
 }
 
@@ -384,6 +471,7 @@ impl CommandBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource::ResourceArena;
     #[test]
     fn creates_projection_and_view_matrices() {
         let mut camera = Camera::default();
@@ -416,6 +504,72 @@ mod tests {
             .unwrap();
         commands.end().unwrap();
         assert_eq!(commands.commands().len(), 1);
+    }
+
+    #[test]
+    fn render_scene_records_camera_clear_and_draws_transactionally() {
+        let mut arena = ResourceArena::new();
+        let handle_a = arena.insert(()).unwrap();
+        let handle_b = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let mut scene = RenderScene::default();
+        scene.add(Renderable {
+            mesh: handle_a,
+            material,
+            transform: identity(),
+        });
+        scene.add(Renderable {
+            mesh: handle_b,
+            material,
+            transform: identity(),
+        });
+        let camera = Camera::default();
+        let mut buffer = CommandBuffer::default();
+        let recorded = scene
+            .record(&mut buffer, &camera, [0.1, 0.2, 0.3, 1.0], 1.0, |handle| {
+                if handle == handle_a {
+                    Some(3)
+                } else if handle == handle_b {
+                    Some(6)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(recorded, 2);
+        assert_eq!(buffer.commands().len(), 4);
+        assert!(matches!(
+            buffer.commands()[0],
+            DrawCommand::SetCamera { .. }
+        ));
+        assert!(matches!(buffer.commands()[1], DrawCommand::Clear { .. }));
+
+        let mut bad = RenderScene::default();
+        let mut transform = identity();
+        transform[0] = f32::NAN;
+        bad.add(Renderable {
+            mesh: handle_a,
+            material,
+            transform,
+        });
+        let mut untouched = CommandBuffer::default();
+        assert!(matches!(
+            bad.record(&mut untouched, &camera, [0.0; 4], 1.0, |_| Some(3)),
+            Err(RenderSceneError::NonFiniteTransform(0))
+        ));
+        assert!(untouched.commands().is_empty());
+        assert!(matches!(
+            scene.record(&mut untouched, &camera, [0.0; 4], 1.0, |_| None),
+            Err(RenderSceneError::UnknownMesh(_))
+        ));
+        assert!(matches!(
+            scene.record(&mut untouched, &camera, [0.0; 4], 2.0, |_| Some(3)),
+            Err(RenderSceneError::InvalidDepth)
+        ));
+        assert!(matches!(
+            scene.record(&mut untouched, &camera, [f32::NAN; 4], 1.0, |_| Some(3)),
+            Err(RenderSceneError::InvalidClearColor)
+        ));
     }
 
     #[test]
