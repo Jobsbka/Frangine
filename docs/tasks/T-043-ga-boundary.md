@@ -1,7 +1,21 @@
 # T-043 — Границы `math.rs ↔ GA` и семантика направлений/плоскостей
 
-Статус: todo (готово к передаче субагенту после T-041). P0. ADR-011 п.6.
-Зависит от T-040 (done).
+Статус: done (принято 29.12.2026; полные гейты — в конце смены). P0.
+ADR-011 п.6. Зависит от T-040 (done).
+Получено: 2026-12-29 23:57 GMT+3. Возвращено: 2026-12-29 23:59 GMT+3.
+Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `ga.rs`: `Pga3d::point_from_array`/`point_to_array`, boundary-конверсии
+  Vector3 для точки/направления/плоскости (`point_*_vector3`,
+  `direction_*_vector3`, `plane_*_vector3`), `Motor::transform_direction`
+  через идеальную точку w=0; doc-раздел «Points, directions, and planes»;
+  тесты эквивалентности Motor↔Quaternion/Matrix4, column-major, round-trip,
+  инвариантности направления к переносу, ошибок.
+- `math.rs`: модуль/типы помечены как boundary/compatibility (ADR-011,
+  T-043), новые внутренние API — только GA; публичные сигнатуры сохранены;
+  добавлены doc-комментарии и тесты boundary-семантики.
+- Локально: `cargo test --lib` — 196 passed; `cargo check` ok.
 
 ## Цель
 Зафиксировать `math.rs` как boundary/compatibility-слой и дать явные,

@@ -1,8 +1,26 @@
-//! Small dependency-free 3D math layer with explicit column-major matrix semantics.
+//! Boundary/compatibility 3D math layer (`ADR-011`, T-043).
+//!
+//! `Vector3`, `Quaternion`, and `Matrix4` are **not** the engine's internal
+//! mathematical apparatus. They exist only as the boundary between 3Tone and
+//! external representations: GPU/GL matrices, file formats, platform/audio
+//! interfaces, and legacy compatibility. The internal mathematical apparatus
+//! is Geometric Algebra in [`crate::ga`] (points, directions, planes, motors,
+//! and generalised signatures); see `docs/ADR/ADR-011-geometric-algebra.md`.
+//!
+//! New internal subsystems must not add vector/quaternion-centric types or
+//! APIs here. Use GA objects internally and convert only at the boundary via
+//! the explicit, documented helpers in [`crate::ga`] (and the existing
+//! compatibility methods below). Existing public signatures remain stable
+//! while callers migrate. All matrices use column-major layout
+//! (`m[col * 4 + row]`), matching `Motor::to_matrix`/`from_matrix`.
 
 use std::fmt;
 use std::ops::{Add, Mul, Sub};
 
+/// Boundary/compatibility 3D vector (`ADR-011`, T-043).
+///
+/// Use for GPU/formats/platform and legacy callers; internal geometry should
+/// use GA points, directions, and planes from [`crate::ga`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vector3 {
     pub x: f32,
@@ -97,6 +115,10 @@ impl Mul<f32> for Vector3 {
     }
 }
 
+/// Boundary/compatibility quaternion (`ADR-011`, T-043), stored as `x, y, z, w`.
+///
+/// Matches the rotational part of a GA motor (`Motor::to_quaternion` /
+/// `Motor::from_quaternion`); internal rotations should use GA motors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quaternion {
     pub x: f32,
@@ -183,6 +205,10 @@ impl Quaternion {
         }
         .normalized()
     }
+    /// Rotate a vector/direction by this quaternion (right-handed).
+    ///
+    /// For a pure rotation this is equivalent to GA
+    /// `Motor::transform_direction` after `Motor::from_quaternion`.
     #[must_use]
     pub fn rotate(self, vector: Vector3) -> Vector3 {
         let qv = Vector3 {
@@ -195,6 +221,12 @@ impl Quaternion {
     }
 }
 
+/// Boundary/compatibility column-major 4x4 matrix (`ADR-011`, T-043).
+///
+/// Layout is `m[col * 4 + row]`; `transform_point` and `from_quaternion` are
+/// the GPU/format boundary counterparts of GA `Motor::apply_point` and
+/// `Motor::to_matrix`/`from_matrix`. Rigid transforms are validated by GA on
+/// conversion; internal transforms should use GA motors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix4(pub [f32; 16]);
 impl Default for Matrix4 {
@@ -322,6 +354,79 @@ mod tests {
                 y: 3.0,
                 z: 4.0
             }
+        );
+    }
+
+    #[test]
+    fn boundary_quaternion_matrix_and_error_semantics() {
+        let axis = Vector3 {
+            x: 1.0,
+            y: -2.0,
+            z: 0.5,
+        };
+        let quaternion = Quaternion::from_axis_angle(axis, 0.9).unwrap();
+        let rotation = Matrix4::from_quaternion(quaternion).unwrap();
+        let vector = Vector3 {
+            x: 0.5,
+            y: -1.25,
+            z: 2.0,
+        };
+        let by_quaternion = quaternion.rotate(vector);
+        let by_matrix = rotation.transform_point(vector);
+        for (actual, expected) in [
+            (by_matrix.x, by_quaternion.x),
+            (by_matrix.y, by_quaternion.y),
+            (by_matrix.z, by_quaternion.z),
+        ] {
+            assert!((actual - expected).abs() <= 1e-5);
+        }
+
+        let translation = Vector3 {
+            x: 10.0,
+            y: -20.0,
+            z: 30.0,
+        };
+        let combined = Matrix4::translation(translation) * rotation;
+        assert_eq!(combined.0[12], translation.x);
+        assert_eq!(combined.0[13], translation.y);
+        assert_eq!(combined.0[14], translation.z);
+        let transformed = combined.transform_point(vector);
+        let expected = by_quaternion + translation;
+        assert!((transformed.x - expected.x).abs() <= 1e-5);
+        assert!((transformed.y - expected.y).abs() <= 1e-5);
+        assert!((transformed.z - expected.z).abs() <= 1e-5);
+
+        assert_eq!(Vector3::ZERO.normalized(), Err(MathError::DegenerateVector));
+        assert_eq!(
+            Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            }
+            .normalized(),
+            Err(MathError::DegenerateQuaternion)
+        );
+        assert_eq!(
+            Matrix4::from_quaternion(Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            }),
+            Err(MathError::DegenerateQuaternion)
+        );
+        assert_eq!(
+            Quaternion::from_axis_angle(Vector3::Z, f32::NAN),
+            Err(MathError::NonFinite)
+        );
+        assert_eq!(
+            Quaternion::from_axis_angle(Vector3::ZERO, 1.0),
+            Err(MathError::DegenerateVector)
+        );
+        assert_eq!(
+            Quaternion::IDENTITY.slerp(Quaternion::IDENTITY, f32::INFINITY),
+            Err(MathError::NonFinite)
         );
     }
 }

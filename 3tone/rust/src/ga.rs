@@ -75,6 +75,35 @@
 //! `nx*e1 + ny*e2 + nz*e3 + d*e0` with equation `nx*x + ny*y + nz*z + d = 0`
 //! and transform correctly by the same sandwich.
 //!
+//! # Points, directions, and planes
+//!
+//! These three concepts are intentionally distinct and have explicit names:
+//!
+//! - **Point**: the grade-3 trivector
+//!   `P(x, y, z, w) = w*e123 - x*e230 + y*e130 - z*e120`.
+//!   [`Pga3d::point_from_array`] / [`Pga3d::point_to_array`] and the
+//!   `Vector3` boundary pair [`Pga3d::point_from_vector3`] /
+//!   [`Pga3d::point_to_vector3`] convert affine points to and from the
+//!   canonical `w = 1` trivector. [`Motor::apply_point`] moves a point with
+//!   both rotation and translation.
+//! - **Direction**: a free Euclidean vector. Under a rigid motor it is
+//!   represented by an ideal point (`w = 0`), so
+//!   [`Motor::transform_direction`] rotates it while ignoring the motor's
+//!   translation. A bare spatial grade-1 vector
+//!   `x*e1 + y*e2 + z*e3` (see [`Pga3d::direction_from_vector3`]) is a plane
+//!   through the origin, not an ideal direction: a direct translation
+//!   sandwich on it changes its `e0` offset.
+//! - **Plane**: a grade-1 vector `a*e1 + b*e2 + c*e3 + d*e0` for the plane
+//!   `a*x + b*y + c*z + d = 0` ([`Pga3d::plane`],
+//!   [`Pga3d::plane_from_vector3`]). It transforms by the same sandwich as a
+//!   point, and translation updates `d` while preserving `(a, b, c)`. A plane
+//!   is therefore not a direction even though both carry a spatial normal
+//!   `(a, b, c)`.
+//!
+//! `Vector3`, `Quaternion`, and `Matrix4` conversions in this module are
+//! boundary/compatibility adapters (`ADR-011`, T-043); they always state
+//! whether they mean a point, a direction, or a plane.
+//!
 //! # Error and non-finite policy
 //!
 //! Public constructors and fallible operations validate inputs and results:
@@ -85,7 +114,7 @@
 //! non-rigid matrices return typed errors. Operations use fixed arrays only
 //! and never allocate.
 
-use crate::math::{MathError, Matrix4, Quaternion};
+use crate::math::{MathError, Matrix4, Quaternion, Vector3};
 use std::fmt;
 use std::ops::{Mul, Neg};
 
@@ -812,6 +841,25 @@ impl Pga3d {
         Self::from_coefficients(coeffs)
     }
 
+    /// Convert an affine `[x, y, z]` point into the canonical point trivector
+    /// (`w = 1`).
+    ///
+    /// Boundary/compatibility helper (`ADR-011`, T-043). Non-finite inputs
+    /// return [`GaError::NonFinite`]. This represents a point, not a direction
+    /// or a plane; use [`Motor::transform_direction`] for free directions.
+    pub fn point_from_array(point: [f32; 3]) -> Result<Self, GaError> {
+        Self::point(point[0], point[1], point[2])
+    }
+
+    /// Extract affine `[x, y, z]` point coordinates from a homogeneous point
+    /// trivector by dehomogenising with the `e123` coefficient.
+    ///
+    /// Equivalent to [`Self::extract_point`]; boundary/compatibility helper
+    /// (`ADR-011`, T-043).
+    pub fn point_to_array(&self, epsilon: f32) -> Result<[f32; 3], GaError> {
+        self.extract_point(epsilon)
+    }
+
     /// Extract affine point coordinates from a homogeneous point trivector.
     ///
     /// Uses `w = coeff(e123)`, `x = -coeff(e230)/w`,
@@ -897,6 +945,65 @@ impl Pga3d {
             self.coeffs[4],
             self.coeffs[8],
         ])
+    }
+
+    /// Convert a `math::Vector3` affine point into the canonical point
+    /// trivector (`w = 1`).
+    ///
+    /// Boundary/compatibility conversion (`ADR-011`, T-043). This is a point;
+    /// directions and planes have separate explicit conversions
+    /// ([`Self::direction_from_vector3`], [`Self::plane_from_vector3`]).
+    pub fn point_from_vector3(point: Vector3) -> Result<Self, GaError> {
+        Self::point_from_array([point.x, point.y, point.z])
+    }
+
+    /// Extract an affine point trivector as `math::Vector3`.
+    ///
+    /// Boundary/compatibility conversion (`ADR-011`, T-043).
+    pub fn point_to_vector3(&self, epsilon: f32) -> Result<Vector3, GaError> {
+        let [x, y, z] = self.extract_point(epsilon)?;
+        Ok(Vector3 { x, y, z })
+    }
+
+    /// Convert a Euclidean direction or normal `Vector3` into the spatial
+    /// grade-1 vector `x*e1 + y*e2 + z*e3`.
+    ///
+    /// Boundary/compatibility conversion (`ADR-011`, T-043). The result is a
+    /// plane through the origin (normal `(x, y, z)`, offset `0`), not a point
+    /// and not an ideal-point direction carrier: a direct translation sandwich
+    /// adds an `e0` offset. For the rigid action on a free direction use
+    /// [`Motor::transform_direction`].
+    pub fn direction_from_vector3(direction: Vector3) -> Result<Self, GaError> {
+        Self::vector(direction.x, direction.y, direction.z)
+    }
+
+    /// Extract the spatial `(e1, e2, e3)` components of a grade-1 multivector
+    /// as `math::Vector3`.
+    ///
+    /// Boundary/compatibility conversion (`ADR-011`, T-043). For a plane this
+    /// returns only the normal `(a, b, c)` and discards the offset `d`; use
+    /// [`Self::plane_to_vector3`] or [`Self::extract_plane`] to retain it.
+    pub fn direction_to_vector3(&self) -> Result<Vector3, GaError> {
+        let [x, y, z] = self.extract_vector()?;
+        Ok(Vector3 { x, y, z })
+    }
+
+    /// Convert a `math::Vector3` plane normal and offset `d` into the grade-1
+    /// plane vector `a*e1 + b*e2 + c*e3 + d*e0` for
+    /// `a*x + b*y + c*z + d = 0`.
+    ///
+    /// Boundary/compatibility conversion (`ADR-011`, T-043).
+    pub fn plane_from_vector3(normal: Vector3, offset: f32) -> Result<Self, GaError> {
+        Self::plane(normal.x, normal.y, normal.z, offset)
+    }
+
+    /// Extract a grade-1 plane as `(normal, offset)` where `normal` is
+    /// `(a, b, c)` and `offset` is `d` in `a*x + b*y + c*z + d = 0`.
+    ///
+    /// Boundary/compatibility conversion (`ADR-011`, T-043).
+    pub fn plane_to_vector3(&self) -> Result<(Vector3, f32), GaError> {
+        let [a, b, c, d] = self.extract_plane()?;
+        Ok((Vector3 { x: a, y: b, z: c }, d))
     }
 }
 
@@ -1201,6 +1308,36 @@ impl Motor {
         let homogeneous = Pga3d::point(point[0], point[1], point[2])?;
         let transformed = self.apply_multivector(&homogeneous)?;
         transformed.extract_point(EPSILON)
+    }
+
+    /// Transform a Euclidean direction `[x, y, z]` via the ideal point
+    /// `point_homogeneous(x, y, z, 0)`.
+    ///
+    /// The motor's translation does not affect the result; its rotational part
+    /// rotates the direction while preserving its length. This is deliberately
+    /// distinct from [`Self::apply_point`] (which moves an affine point by both
+    /// rotation and translation) and from applying the sandwich to a grade-1
+    /// [`Pga3d::plane`] / [`Pga3d::vector`] (which moves a plane and changes
+    /// its `e0` offset under translation).
+    ///
+    /// Boundary/compatibility helper (`ADR-011`, T-043). Non-finite inputs
+    /// return [`GaError::NonFinite`].
+    pub fn transform_direction(&self, direction: [f32; 3]) -> Result<[f32; 3], GaError> {
+        if direction.iter().any(|value| !value.is_finite()) {
+            return Err(GaError::NonFinite);
+        }
+        let ideal = Pga3d::point_homogeneous(direction[0], direction[1], direction[2], 0.0)?;
+        let transformed = self.apply_multivector(&ideal)?;
+        let coeffs = transformed.coefficients();
+        // For an ideal point (w = 0) the homogeneous weight is zero and the
+        // spatial direction is carried by the same trivector numerators used
+        // by `extract_point`, without dividing by w:
+        // P = -x*e230 + y*e130 - z*e120.
+        Ok([
+            checked_f32(-f64::from(coeffs[14]))?,
+            checked_f32(f64::from(coeffs[13]))?,
+            checked_f32(-f64::from(coeffs[11]))?,
+        ])
     }
 
     /// Approximate equality of motor multivectors component-wise.
@@ -2410,6 +2547,410 @@ mod tests {
             identity.slerp(&rz90, f32::INFINITY),
             Err(GaError::NonFinite)
         );
+    }
+
+    fn boundary_motors() -> Vec<Motor> {
+        let rotation_z = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let rotation_x = Motor::rotation([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let translation = Motor::translation(10.0, -20.0, 30.0).unwrap();
+        let axis_angle = Motor::from_axis_angle([1.0, 2.0, 3.0], 0.7, [4.0, -5.0, 6.0]).unwrap();
+        let composed = translation.compose(&rotation_z).unwrap();
+        let mixed_composition = composed.compose(&rotation_x).unwrap();
+        let quaternion = Quaternion::from_axis_angle(
+            Vector3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            0.5,
+        )
+        .unwrap();
+        let rotation_matrix = Matrix4::from_quaternion(quaternion).unwrap();
+        let matrix_with_translation = Matrix4::translation(Vector3 {
+            x: -3.0,
+            y: 0.5,
+            z: 2.0,
+        }) * rotation_matrix;
+        let from_matrix = Motor::from_matrix(matrix_with_translation.0).unwrap();
+        vec![
+            Motor::identity(),
+            rotation_z,
+            rotation_x,
+            translation,
+            axis_angle,
+            composed,
+            mixed_composition,
+            from_matrix,
+        ]
+    }
+
+    fn quaternion_same_rotation(a: Quaternion, b: Quaternion, tolerance: f32) -> bool {
+        let components = [(a.x, b.x), (a.y, b.y), (a.z, b.z), (a.w, b.w)];
+        let same = components
+            .iter()
+            .all(|&(left, right)| (left - right).abs() <= tolerance);
+        let opposite = components
+            .iter()
+            .all(|&(left, right)| (left + right).abs() <= tolerance);
+        same || opposite
+    }
+
+    #[test]
+    fn ga_boundary_point_direction_plane_conversions() {
+        let point = Pga3d::point_from_array([1.0, -2.0, 3.0]).unwrap();
+        assert!(point.approx_eq(&Pga3d::point(1.0, -2.0, 3.0).unwrap(), 0.0));
+        assert_point_close(point.point_to_array(1e-6).unwrap(), [1.0, -2.0, 3.0], TOL);
+
+        let vector_point = Vector3 {
+            x: 1.0,
+            y: -2.0,
+            z: 3.0,
+        };
+        let from_vector = Pga3d::point_from_vector3(vector_point).unwrap();
+        assert!(from_vector.approx_eq(&point, 0.0));
+        let back_vector = from_vector.point_to_vector3(1e-6).unwrap();
+        assert_close(back_vector.x, vector_point.x, TOL);
+        assert_close(back_vector.y, vector_point.y, TOL);
+        assert_close(back_vector.z, vector_point.z, TOL);
+
+        let direction = Pga3d::direction_from_vector3(Vector3 {
+            x: 1.0,
+            y: -2.0,
+            z: 3.0,
+        })
+        .unwrap();
+        assert!(direction.approx_eq(&Pga3d::vector(1.0, -2.0, 3.0).unwrap(), 0.0));
+        assert_eq!(direction.coefficients()[8], 0.0);
+        let extracted_direction = direction.direction_to_vector3().unwrap();
+        assert_close(extracted_direction.x, 1.0, TOL);
+        assert_close(extracted_direction.y, -2.0, TOL);
+        assert_close(extracted_direction.z, 3.0, TOL);
+
+        let normal = Vector3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        };
+        let plane = Pga3d::plane_from_vector3(normal, -5.0).unwrap();
+        assert!(plane.approx_eq(&Pga3d::plane(0.0, 1.0, 0.0, -5.0).unwrap(), 0.0));
+        let (plane_normal, offset) = plane.plane_to_vector3().unwrap();
+        assert_close(plane_normal.x, normal.x, TOL);
+        assert_close(plane_normal.y, normal.y, TOL);
+        assert_close(plane_normal.z, normal.z, TOL);
+        assert_close(offset, -5.0, TOL);
+        assert_eq!(plane.extract_plane().unwrap(), [0.0, 1.0, 0.0, -5.0]);
+
+        // A plane and a direction share spatial components, but only the
+        // plane carries the e0 offset d; the direction conversion has d = 0.
+        let origin_plane = Pga3d::plane_from_vector3(normal, 0.0).unwrap();
+        assert!(direction_to_plane_spatial_equal(&origin_plane, &plane));
+        assert_eq!(origin_plane.coefficients()[8], 0.0);
+        assert_eq!(plane.coefficients()[8], -5.0);
+
+        assert_eq!(
+            Pga3d::point_from_array([f32::NAN, 0.0, 0.0]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Pga3d::point_from_array([0.0, f32::INFINITY, 0.0]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Pga3d::point_from_vector3(Vector3 {
+                x: f32::NEG_INFINITY,
+                y: 0.0,
+                z: 0.0,
+            }),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Pga3d::direction_from_vector3(Vector3 {
+                x: 0.0,
+                y: f32::NAN,
+                z: 0.0,
+            }),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Pga3d::plane_from_vector3(normal, f32::INFINITY),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Pga3d::point_homogeneous(1.0, 2.0, 3.0, 0.0)
+                .unwrap()
+                .point_to_array(1e-6),
+            Err(GaError::DegeneratePoint)
+        );
+        assert_eq!(point.point_to_array(f32::NAN), Err(GaError::InvalidEpsilon));
+        assert_eq!(point.point_to_array(-1.0), Err(GaError::InvalidEpsilon));
+    }
+
+    fn direction_to_plane_spatial_equal(first: &Pga3d, second: &Pga3d) -> bool {
+        let first = first.extract_plane().unwrap();
+        let second = second.extract_plane().unwrap();
+        (first[0] - second[0]).abs() <= TOL
+            && (first[1] - second[1]).abs() <= TOL
+            && (first[2] - second[2]).abs() <= TOL
+    }
+
+    #[test]
+    fn ga_boundary_direction_semantics_translation_point_plane() {
+        let translation = Motor::translation(10.0, 20.0, 30.0).unwrap();
+        assert_point_close(
+            translation.transform_direction([1.0, 0.0, 0.0]).unwrap(),
+            [1.0, 0.0, 0.0],
+            TOL,
+        );
+        assert_point_close(
+            translation.transform_direction([1.0, -2.0, 3.0]).unwrap(),
+            [1.0, -2.0, 3.0],
+            TOL,
+        );
+        assert_eq!(
+            translation.transform_direction([f32::NAN, 0.0, 0.0]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            translation.transform_direction([0.0, f32::INFINITY, 0.0]),
+            Err(GaError::NonFinite)
+        );
+
+        let rotation = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        assert_point_close(
+            rotation.transform_direction([1.0, 0.0, 0.0]).unwrap(),
+            [0.0, 1.0, 0.0],
+            TOL,
+        );
+        assert_point_close(
+            rotation.transform_direction([0.0, 1.0, 0.0]).unwrap(),
+            [-1.0, 0.0, 0.0],
+            TOL,
+        );
+
+        let combined = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            std::f32::consts::FRAC_PI_2,
+            [10.0, 20.0, 30.0],
+        )
+        .unwrap();
+        // Rotation acts; translation does not.
+        assert_point_close(
+            combined.transform_direction([1.0, 0.0, 0.0]).unwrap(),
+            [0.0, 1.0, 0.0],
+            TOL,
+        );
+        // Points move by both rotation and translation.
+        assert_point_close(
+            combined.apply_point([1.0, 0.0, 0.0]).unwrap(),
+            [10.0, 21.0, 30.0],
+            TOL,
+        );
+        assert_point_close(
+            translation.apply_point([1.0, 0.0, 0.0]).unwrap(),
+            [11.0, 20.0, 30.0],
+            TOL,
+        );
+
+        // A grade-1 plane translates differently: normal stays, offset d
+        // changes (x = 0 translated by +10 in x becomes x - 10 = 0).
+        let plane = Pga3d::direction_from_vector3(Vector3::X).unwrap();
+        let moved_plane = translation.apply_multivector(&plane).unwrap();
+        let [a, b, c, d] = moved_plane.extract_plane().unwrap();
+        assert_close(a, 1.0, TOL);
+        assert_close(b, 0.0, TOL);
+        assert_close(c, 0.0, TOL);
+        assert_close(d, -10.0, TOL);
+        let moved_plane_direction = moved_plane.direction_to_vector3().unwrap();
+        assert_close(moved_plane_direction.x, 1.0, TOL);
+        assert_close(moved_plane_direction.y, 0.0, TOL);
+        assert_close(moved_plane_direction.z, 0.0, TOL);
+        assert_point_close(
+            translation.transform_direction([1.0, 0.0, 0.0]).unwrap(),
+            [1.0, 0.0, 0.0],
+            TOL,
+        );
+
+        let rotated_moved_plane = combined
+            .apply_multivector(&Pga3d::plane(1.0, 0.0, 0.0, 0.0).unwrap())
+            .unwrap();
+        let [a, b, c, d] = rotated_moved_plane.extract_plane().unwrap();
+        assert_close(a, 0.0, TOL);
+        assert_close(b, 1.0, TOL);
+        assert_close(c, 0.0, TOL);
+        assert_close(d, -20.0, TOL);
+
+        // The ideal point w = 0 is the carrier used by transform_direction:
+        // it stays ideal (cannot be dehomogenised) and matches the direction.
+        let ideal = Pga3d::point_homogeneous(1.0, -2.0, 3.0, 0.0).unwrap();
+        assert_eq!(ideal.extract_point(1e-6), Err(GaError::DegeneratePoint));
+        let transformed_ideal = combined.apply_multivector(&ideal).unwrap();
+        assert_eq!(
+            transformed_ideal.extract_point(1e-6),
+            Err(GaError::DegeneratePoint)
+        );
+        let transformed_direction = combined.transform_direction([1.0, -2.0, 3.0]).unwrap();
+        let expected_ideal = Pga3d::point_homogeneous(
+            transformed_direction[0],
+            transformed_direction[1],
+            transformed_direction[2],
+            0.0,
+        )
+        .unwrap();
+        assert!(transformed_ideal.approx_eq(&expected_ideal, TOL));
+
+        // Composition order for directions matches point composition order.
+        let first = Motor::from_axis_angle([1.0, 0.0, 0.0], 0.4, [1.0, 2.0, 3.0]).unwrap();
+        let second = Motor::from_axis_angle([0.0, 1.0, 0.0], -0.8, [-4.0, 5.0, 6.0]).unwrap();
+        let composed = first.compose(&second).unwrap();
+        let probe = [0.3, -1.7, 2.2];
+        let sequential = first
+            .transform_direction(second.transform_direction(probe).unwrap())
+            .unwrap();
+        assert_point_close(
+            composed.transform_direction(probe).unwrap(),
+            sequential,
+            TOL,
+        );
+        let sequential_point = first
+            .apply_point(second.apply_point(probe).unwrap())
+            .unwrap();
+        assert_point_close(composed.apply_point(probe).unwrap(), sequential_point, TOL);
+    }
+
+    #[test]
+    fn ga_boundary_motor_quaternion_equivalence_over_set() {
+        let direction = [0.5, -1.25, 2.0];
+        let direction_vector = Vector3 {
+            x: direction[0],
+            y: direction[1],
+            z: direction[2],
+        };
+        for motor in boundary_motors() {
+            let quaternion = motor.to_quaternion().unwrap();
+            let rebuilt = Motor::from_quaternion(quaternion).unwrap();
+            let by_motor = motor.transform_direction(direction).unwrap();
+            let by_rebuilt = rebuilt.transform_direction(direction).unwrap();
+            assert_point_close(by_motor, by_rebuilt, TOL);
+            let by_quaternion = quaternion.rotate(direction_vector);
+            assert_point_close(
+                by_motor,
+                [by_quaternion.x, by_quaternion.y, by_quaternion.z],
+                TOL,
+            );
+            let roundtrip = rebuilt.to_quaternion().unwrap();
+            assert!(quaternion_same_rotation(quaternion, roundtrip, TOL));
+        }
+
+        let translation = Motor::translation(1.0, 2.0, 3.0).unwrap();
+        let translation_quaternion = translation.to_quaternion().unwrap();
+        assert!(translation_quaternion.x.abs() <= TOL);
+        assert!(translation_quaternion.y.abs() <= TOL);
+        assert!(translation_quaternion.z.abs() <= TOL);
+        assert_close(translation_quaternion.w, 1.0, TOL);
+
+        let near_zero = Quaternion {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 5e-7,
+        };
+        assert_eq!(
+            Motor::from_quaternion(near_zero),
+            Err(GaError::DegenerateQuaternion)
+        );
+        assert_eq!(
+            Motor::from_quaternion(Quaternion {
+                x: 0.0,
+                y: f32::INFINITY,
+                z: 0.0,
+                w: 1.0,
+            }),
+            Err(GaError::NonFinite)
+        );
+    }
+
+    #[test]
+    fn ga_boundary_motor_matrix_equivalence_over_set() {
+        let probes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.5, -2.0, 3.25],
+            [-4.0, 5.0, -6.0],
+        ];
+        for motor in boundary_motors() {
+            let matrix_array = motor.to_matrix().unwrap();
+            let matrix = Matrix4(matrix_array);
+            for point in probes {
+                let expected = motor.apply_point(point).unwrap();
+                let transformed = matrix.transform_point(Vector3 {
+                    x: point[0],
+                    y: point[1],
+                    z: point[2],
+                });
+                assert_point_close([transformed.x, transformed.y, transformed.z], expected, TOL);
+            }
+            let roundtrip = Motor::from_matrix(matrix_array).unwrap();
+            assert_same_transform(&motor, &roundtrip, TOL);
+            assert_unit_motor(&roundtrip);
+        }
+
+        let motor = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            std::f32::consts::FRAC_PI_2,
+            [10.0, 20.0, 30.0],
+        )
+        .unwrap();
+        let matrix = motor.to_matrix().unwrap();
+        // Explicit column-major layout: rotation columns 0..=2, translation
+        // column 3 at indices 12..=14.
+        assert_close(matrix[0], 0.0, TOL);
+        assert_close(matrix[1], 1.0, TOL);
+        assert_close(matrix[2], 0.0, TOL);
+        assert_close(matrix[3], 0.0, TOL);
+        assert_close(matrix[4], -1.0, TOL);
+        assert_close(matrix[5], 0.0, TOL);
+        assert_close(matrix[6], 0.0, TOL);
+        assert_close(matrix[7], 0.0, TOL);
+        assert_close(matrix[8], 0.0, TOL);
+        assert_close(matrix[9], 0.0, TOL);
+        assert_close(matrix[10], 1.0, TOL);
+        assert_close(matrix[11], 0.0, TOL);
+        assert_close(matrix[12], 10.0, TOL);
+        assert_close(matrix[13], 20.0, TOL);
+        assert_close(matrix[14], 30.0, TOL);
+        assert_close(matrix[15], 1.0, TOL);
+
+        // Transposing a rigid rotation matrix gives its inverse rotation,
+        // proving entries are interpreted as column-major (m[col * 4 + row]).
+        let pure_rotation = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let pure_matrix = pure_rotation.to_matrix().unwrap();
+        let mut transposed = [0.0f32; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                transposed[col * 4 + row] = pure_matrix[row * 4 + col];
+            }
+        }
+        let inverse_from_transpose = Motor::from_matrix(transposed).unwrap();
+        assert_same_transform(
+            &inverse_from_transpose,
+            &pure_rotation.inverse().unwrap(),
+            TOL,
+        );
+
+        assert_eq!(
+            Motor::from_matrix([f32::INFINITY; 16]),
+            Err(GaError::NonFinite)
+        );
+        let mut nan_matrix = Matrix4::IDENTITY.0;
+        nan_matrix[14] = f32::NAN;
+        assert_eq!(Motor::from_matrix(nan_matrix), Err(GaError::NonFinite));
+        assert_eq!(Motor::from_matrix([0.0; 16]), Err(GaError::InvalidMatrix));
+        let mut anisoscale = Matrix4::IDENTITY.0;
+        anisoscale[0] = 1.5;
+        anisoscale[5] = 0.5;
+        assert_eq!(Motor::from_matrix(anisoscale), Err(GaError::InvalidMatrix));
     }
 
     #[test]

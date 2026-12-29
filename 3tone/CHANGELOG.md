@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA boundary semantics (`ga.rs`, `math.rs`): explicit point/direction/plane
+  conversions, `Motor::transform_direction` via ideal points (translation
+  invariant), `Pga3d` array/Vector3 helpers, equivalence tests for
+  Motor↔Quaternion/Matrix4, and `math.rs` documented as the boundary/
+  compatibility layer (ADR-011).
 - GA graph integration (`runtime.rs`, `nodes.rs`): `Value::Pga3d` / `Value::Motor`
   with strict tagged JSON serialization (16 finite coefficients), and core
   kernels `ConstantMultivectorPGA`, `GeometricProductPGA`, `WedgePGA`,
