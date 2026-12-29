@@ -75,6 +75,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA UI geometry adapter (`ui_ga.rs`): GA points/rects/transforms
+  (Motor rigid T*R + documented axial dilation S), GA clip point containment
+  and boundary corners for pixel-space draw lists (T-053).
 - GA animation tracks (`ga_animation.rs`): easing curves, validated motor
   keyframes, deterministic `MotorTrack::sample` via `Motor::slerp` with
   clamping, limits and typed errors.

@@ -1,6 +1,34 @@
 # T-053 — GA-адаптер UI: точки/трансформации/clip/hit-test на GA (2D-граница)
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 00:44 GMT+3. Возвращено: 2026-12-30 00:46
+GMT+3. Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `ui_ga.rs`: `GaUiPoint`/`GaUiRect` (валидация, corners TL/TR/BR/BL,
+  contains_local включительно, intersect только положительная площадь),
+  `GaUiTransform` (translation/rotation/scale; жёсткая часть — `Motor`
+  rotation([0,0,1], angle) + translation, `apply_point`/`apply_vector`/
+  `apply_rect_corners`; масштаб — документированный осевой dilation `T*R*S`;
+  `compose`/`inverse` возвращают `InvalidTransform` для непредставимого
+  non-uniform scale + неосевого поворота; `inverse_apply_point` работает для
+  всех валидных `T*R*S`), `GaUiClip` (обратная GA-трансформация + локальный
+  rect с допуском 1e-4 на границе; `intersect_with` — консервативный AABB,
+  явно задокументировано), `UiGaError: Display + Error + source + From<GaError>`.
+- Соглашения: логические пиксели/y вниз; `+90°` вокруг `+Z` переводит
+  (1,0)->(0,1) (как `Motor::rotation([0,0,1], PI/2)`); scale `1e-4..=1e4`;
+  без аллокаций в apply_point/contains_point/apply_vector; без unsafe/
+  зависимостей/unwrap в библиотечном коде.
+- 15 тестов `ui_ga::` (identity/translation/rotation/scale/T*R*S/углы/вектор,
+  compose/inverse/inverse_apply_point, rect contains/intersect/corners, clip
+  внутри/снаружи/граница/поворот 45°/scale/translation, ошибки NaN/Inf/scale/
+  size/overflow, Display/source/From, детерминизм bit-identical);
+  `cargo test --lib` — 352 passed; `cargo clippy --lib --tests -- -D warnings`
+  — 0 ошибок.
+- Принятые ограничения: публичные поля `GaUiPoint`/`GaUiRect` (методы
+  защищены проверками); `compose/inverse` ограничены формой `T*R*S`;
+  `intersect_with` — AABB-аппроксимация, не polygon clip; интеграция с
+  `ui_core`/UI-054 — отдельный шаг после ревью UI-050.
 Основание: решение владельца продукта (30.12.2026) в ADR-012:
 UI внутри — тоже GA-модель движка; геометрия/трансформации/hit-test/clip
 выражаются через GA (2D-проективная подалгебра / ограничение PGA3D на

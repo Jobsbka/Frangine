@@ -61,7 +61,7 @@
 | UI-055 | `ui_hud` retained: дерево/ECS, anchors/flex/grid, стили, текст/картинки, сериализация | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
 | UI-056 | HUD states/animations: состояния/переходы, tween/easing/spring/timeline, bindings | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-055 |
 | UI-057 | `node_editor`: pan/zoom, ноды/связи, hit-test, drag/selection/marquee/minimap | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-051/052 |
-| T-053 | GA-адаптер UI: UiPoint/UiTransform/UiClip/hit-test/animations/pan-zoom на GA (2D-проективная подалгебра или PGA3D z=0; масштаб — dilation/оператор), boundary в UiDrawList остаётся пиксельным | P0 | in-progress | `docs/tasks/T-053-ui-ga-adapter.md` | Субагент 30.12.2026 (~00:44): `ui_ga.rs`; интеграция с ui_core — после UI-050 |
+| T-053 | GA-адаптер UI: UiPoint/UiTransform/UiClip/hit-test/animations/pan-zoom на GA (2D-проективная подалгебра или PGA3D z=0; масштаб — dilation/оператор), boundary в UiDrawList остаётся пиксельным | P0 | done | `docs/tasks/T-053-ui-ga-adapter.md` | Принято 30.12.2026; `ui_ga.rs`, 15 тестов, 352 lib-теста; интеграция с ui_core — после UI-050 |
 | T-030 | UI-модель и draw list (CPU): items, z-order, visibleMode, hit-test, layout | P1 | todo | `docs/tasks/T-030-ui-model.md` | Идея из легаси `nodes/uin` |
 | T-030b | UI Renderer adapter (headless + GL) | P1 | todo | `docs/tasks/T-030b-ui-renderer.md` | Зависит от T-030 |
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |

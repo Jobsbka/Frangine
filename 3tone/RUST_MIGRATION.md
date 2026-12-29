@@ -41,6 +41,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Spatial Doppler (`spatial.rs`): speed of sound, Doppler enable flag, listener/source velocities and GA-projected `doppler_factor()` (playback-rate factor; auto pitch-shift/resampling remains future work).
 - GA object algebra base (`ga_field.rs`): domain-role `GaValue` + schema-1 JSON, dense 3D `GaField` with allocation-free sampling, `GaOperator`/`MotorOperator` (ADR-013).
 - GA animation (`ga_animation.rs`): eased `MotorTrack` keyframe sampling built on `Motor::slerp` (deterministic keyframe tracks).
+- GA UI geometry adapter (`ui_ga.rs`): `GaUiPoint`/`GaUiRect`/`GaUiTransform`/`GaUiClip` with Motor-based rigid transforms, documented dilation for scale, hit-testing via inverse GA transform (T-053).
 - Content kernels and asset packs: `CheckerTexture` and `TextTexture` graph kernels, `AssetNode` types `"image"`/`"obj"`, and a deterministic versioned `3PAK` archive (`pack.rs`) with CRC-32 validated blob/texture/mesh entries.
 - AssetManager search paths and unified auto-loading (`assets.rs`): canonical ordered search paths, `resolve_path`, `load_texture_auto`/`load_mesh_auto` with shared canonical cache across native/image/OBJ loaders, and cache inspection/eviction/clear APIs.
 - Scene persistence: versioned transactional `Scene::to_json`/`Scene::from_json` with deterministic object records, ID/next_id invariants, and finite transform validation.
