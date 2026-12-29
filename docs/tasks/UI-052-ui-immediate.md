@@ -1,6 +1,42 @@
 # UI-052 — `ui_immediate`: immediate-mode виджеты поверх `ui_core` (меню/редактор)
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после ревью и доработки: убран трюк
+`type Bool = bool`, Response/Interaction переведены на битовые флаги).
+Получено: 2026-12-30 01:02 GMT+3 (системно 00:59). Возвращено: 2026-12-30
+01:05 GMT+3. Длительность (факт): ~5–6 мин.
+
+## Результат приёмки
+- `ui_immediate.rs`: `Ui` (memory/theme/draw_list/id_stack/frame state),
+  `begin_frame`/`end_frame` (повторный begin/end без begin ->
+  `InvalidFrameState`, очистка draw list с сохранением capacity, сброс
+  id-стека, Tab/Shift+Tab по focus_order прошлого кадра, потеря фокуса окна
+  сбрасывает hover/capture/pressed/drag и игнорирует ввод), `push_id`/
+  `pop_id`/`current_id` (FNV-1a 64 + UiId::derive, дубликат ключа ->
+  `DuplicateWidget` до мутаций, лимит глубины 1024/widgets).
+- `Response` с `ResponseFlags` (публичные константы HOVERED/PRESSED/CLICKED/
+  FOCUSED/DISABLED/CHANGED + bitops) и методами `hovered()/pressed()/
+  clicked()/focused()/disabled()/changed()`; внутренний `Interaction` — тоже
+  битовая маска (без `type Bool`/`#[allow]`).
+- `button` (hover/press/click только Down+Up на том же виджете, release
+  снаружи/Up без press не кликают, focus по press, Enter/Space по focus,
+  disabled, тема button colors + focus accent, draw rect_logical с DPP,
+  порядок вызовов), `checkbox` (клик/Enter/Space переключает, changed только
+  в кадр изменения, box+индикатор), `slider` (валидация finite/min<max/span,
+  clamp value, drag через capture с обновлением вне rect, завершение Up,
+  один активный drag, Left/Right шагом span/100, Home/End, track/fill/handle,
+  disabled).
+- Соглашения: координаты/rect логические, отрисовка `UiShader::Rect` atlas 0
+  через `rect_logical`, Enter/Space каждое KeyDown — активация (флага repeat
+  в UiInput нет), slider `clicked=false` (`pressed`=dragging, `changed`),
+  потеря фокуса окна сохраняет логический keyboard focus, но игнорирует ввод.
+- 22 теста `ui_immediate::` (button состояния/цвета/DPP/порядок/release
+  снаружи; focus/Tab/Enter/Space 2 кадра; checkbox toggle/changed/disabled;
+  slider drag/clamp/capture вне rect/disabled/клавиатура/ошибки; id-стек;
+  lifecycle; draw_list.validate(); ResponseFlags/bitops); `cargo test --lib`
+  — 433 passed; `cargo clippy --lib --tests -- -D warnings` — 0 ошибок;
+  в библиотечной части нет allow/unwrap/panic/unsafe/TODO.
+- Дальше: UI-051b — текст `ui_text` → `UiDrawList`/атласы для подписей меню;
+  UI-054b — GL-адаптер UI; UI-053 dock; DEMO-002.
 Основание: `docs/UI_RESEARCH.md`, ADR-012, `docs/tasks/UI-051-057-plan.md`,
 DEMO-002 (`docs/DEMOS.md` — главное меню). Зависит от UI-050 (`ui_core.rs`),
 UI-051 (`ui_text.rs`), UI-054a (`ui_render.rs`) — все в main.

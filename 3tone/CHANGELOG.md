@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Immediate-mode UI (`ui_immediate.rs`): `Ui` context over `ui_core` with
+  `Button`/`Checkbox`/`Slider` widgets, `Response`/`ResponseFlags`, hover/
+  press/click/focus/Tab/Enter/Space, slider drag capture, disabled states,
+  theme-driven draw-list output and DPI scaling.
 - Headless UI software renderer (`ui_render.rs`): `UiSurface` RGBA8,
   `render_draw_list`/`render_to_texture` with premultiplied-alpha blending,
   scissor clipping, glyph atlas bilinear sampling, strict batch order and

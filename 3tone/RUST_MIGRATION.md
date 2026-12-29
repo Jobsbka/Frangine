@@ -45,6 +45,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - GA graph integration (`runtime.rs`, `nodes.rs`): `Value::GaValue`/`Value::GaField` and kernels `GaFieldSample`/`GaValueFromPga3d`/`GaValueToPga3d`/`GaFieldRole`.
 - UI core foundation (`ui_core.rs`, UI-050): deterministic `UiId`, `UiInput`/`UiEvent`, `UiMemory`, geometry/themes, `UiDrawList` with ordered batches/clip stack/texture requests/side effects, `UiRouter` (headless tests).
 - Headless UI software renderer (`ui_render.rs`, UI-054a): `UiDrawList` → RGBA8 `UiSurface`/`TextureAsset` with premultiplied blend, scissor, atlas sampling and ordered batches (GL UI adapter UI-054b remains).
+- Immediate-mode UI (`ui_immediate.rs`, UI-052): `Ui` with button/checkbox/slider widgets, `Response`/`ResponseFlags`, keyboard/mouse focus/drag, disabled states and themed draw output.
 - Content kernels and asset packs: `CheckerTexture` and `TextTexture` graph kernels, `AssetNode` types `"image"`/`"obj"`, and a deterministic versioned `3PAK` archive (`pack.rs`) with CRC-32 validated blob/texture/mesh entries.
 - AssetManager search paths and unified auto-loading (`assets.rs`): canonical ordered search paths, `resolve_path`, `load_texture_auto`/`load_mesh_auto` with shared canonical cache across native/image/OBJ loaders, and cache inspection/eviction/clear APIs.
 - Scene persistence: versioned transactional `Scene::to_json`/`Scene::from_json` with deterministic object records, ID/next_id invariants, and finite transform validation.

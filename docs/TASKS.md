@@ -56,7 +56,7 @@
 | UI-051..057 | Текст UI, ui_immediate, dock, ui_render, ui_hud, HUD animation, node_editor | P0/P1 | todo | `docs/tasks/UI-051-057-plan.md` | План/ТЗ после UI-050 |
 | UI-051 | Текст для UI: FontAtlas/layout_text → глифовые квады, TextShaper facade, DPI | P0 | done | `docs/tasks/UI-051a-ui-text-quads.md` | Принято 30.12.2026; `ui_text.rs`, 13 тестов, 276 lib-тестов |
 | T-051a | Кернинг шрифта: парсер `kern` format 0 + учёт в `ui::layout_text`/`render_text` | P1 | done | `docs/tasks/T-051a-font-kerning.md` | Принято 30.12.2026; 245 lib-тестов |
-| UI-052 | `ui_immediate`: Context/Ui/Memory, базовые виджеты, фокус/шорткаты | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
+| UI-052 | `ui_immediate`: Context/Ui/Memory, базовые виджеты, фокус/клики/drag | P0 | done | `docs/tasks/UI-052-ui-immediate.md` | Принято 30.12.2026; `ui_immediate.rs`, 22 теста, 433 lib-теста |
 | UI-053 | `dock`: split-дерево, PanelId, tabs, drag/resize/close, JSON persistence | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-052 |
 | UI-054 | `ui_render`: UI batch путь в Renderer (headless+GL), scissor/blend/atlas | P0 | in-progress | `docs/tasks/UI-054a-ui-render-headless.md` | UI-054a headless software-растеризатор принят 30.12.2026 (20 тестов, 411 lib-тестов); остаётся UI-054b GL-адаптер и UI-052/меню |
 | UI-055 | `ui_hud` retained: дерево/ECS, anchors/flex/grid, стили, текст/картинки, сериализация | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
