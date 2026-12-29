@@ -31,7 +31,14 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   file I/O, validation, and `AudioPreset::build()` into a prepared `AudioGraph`
   (Sine/WhiteNoise/Gain/Panner/Biquad/Spatial/Clip/Mixer).
 - CLI asset pipeline: `import-texture`, `import-mesh`, `pack`, and
-  `inspect-pack` commands built on `image.rs`, OBJ import, and `3PAK`.
+  `inspect-pack` commands built on `image.rs`, OBJ import, and `3PAK`; audio
+  preset commands `render-audio <preset> <out.wav> <seconds>` and
+  `validate-audio-preset <preset>`.
+- Core graph to audio graph bridge (`audio_bridge.rs`): `build_audio_graph`
+  translates linear `"audio"`-port chains of `AudioSine`, `AudioWhiteNoise`,
+  `AudioClip`, `AudioGain`, `AudioPanner`, `AudioBiquad`, and `AudioSpatial`
+  nodes into a prepared `AudioGraph` with strict parameter and topology
+  validation.
 - Versioned scene persistence (`game.rs`): `Scene::to_json` / `Scene::from_json`
   with deterministic schema 1, transactional loading, ID/next_id validation, finite
   transform checks, and strict rejection of unknown or missing fields.

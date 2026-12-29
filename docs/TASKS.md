@@ -9,10 +9,12 @@
 | --- | --- | --- | --- | --- | --- |
 | T-000 | Приёмка и фиксация среза `audio_graph` + `SpatialProcessor` | P0 | done | `docs/tasks/T-000-audio-graph.md` | Принято 29.12.2026: убрано предупреждение clippy, обновлены CHANGELOG/README/RUST_MIGRATION, гейты зелёные |
 | T-001 | Аудио IO-процессоры: WAV-клип источник + реалтайм-контракт, микшер | P0 | done | `docs/tasks/T-001-audio-io.md` | Принято 29.12.2026: субагент реализовал `AudioClipSource` и `MixerProcessor`, гейты зелёные |
-| T-002 | Мостик core Graph ↔ AudioGraph и звуковые узлы (генераторы/фильтры/микшер/spatial) | P1 | todo | — | Зависит от T-001 и архитектурного ADR-007 |
+| T-002 | Мостик core Graph ↔ AudioGraph и звуковые узлы (генераторы/фильтры/микшер/spatial) | P1 | done | `docs/tasks/T-016-audio-bridge.md` | Реализовано как T-016 (линейные цепочки; микшер в bridge пока не поддержан) |
 | T-003 | Сериализация аудио-графа/пресетов + golden-тесты | P1 | done | `docs/tasks/T-003-audio-preset.md` | Принято 29.12.2026: `AudioPreset`/`AudioStage`, JSON, build; 12 тестов |
 | T-013 | Сериализация сцены (Scene JSON) | P1 | done | `docs/tasks/T-013-scene-json.md` | Принято локально 29.12.2026 |
 | T-014 | CLI импорта/упаковки ассетов (import-texture/mesh, pack, inspect-pack) | P1 | done | `docs/tasks/T-014-cli-assets.md` | Принято локально 29.12.2026, 5 CLI-тестов |
+| T-015 | CLI аудио-пресетов (render-audio, validate-audio-preset) | P1 | done | `docs/tasks/T-015-cli-audio.md` | Принято локально 29.12.2026, 6 CLI-тестов |
+| T-016 | Мостик core Graph → AudioGraph | P1 | done | `docs/tasks/T-016-audio-bridge.md` | Принято локально 29.12.2026, 4 теста |
 | T-004 | Декодер изображений (PNG/BMP/TGA) → `TextureAsset` | P1 | done | `docs/tasks/T-004-image-decode.md` | Принято 29.12.2026: `image.rs`, `AssetManager::load_texture_image`, тесты, гейты зелёные |
 | T-005 | Импорт мешей (OBJ) → `MeshAsset` v2 | P1 | done | `docs/tasks/T-005-obj-import.md` | Принято 29.12.2026: `MeshAsset::from_obj`, `AssetManager::load_mesh_obj`, тесты |
 | T-006 | Шрифты: TTF-парсер + растеризация глифов/текстовых текстур | P2 | done | `docs/tasks/T-006-font.md` | Реализовано владельцем: `font.rs`, тесты включая arial.ttf |

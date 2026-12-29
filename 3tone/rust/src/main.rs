@@ -8,6 +8,8 @@ use std::process::ExitCode;
 
 use threetone::assets::MeshAsset;
 use threetone::audio::AudioSpec;
+use threetone::audio_asset::AudioAsset;
+use threetone::audio_graph::AudioPreset;
 use threetone::audio_nodes::SineOscillator;
 use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
@@ -112,8 +114,38 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [command, output, entries @ ..] if command == "pack" => run_pack(output, entries),
         [command, path] if command == "inspect-pack" => run_inspect_pack(path),
+        [command, preset, output, duration] if command == "render-audio" => {
+            let preset = AudioPreset::from_file(preset)
+                .map_err(|error| format!("cannot load audio preset {preset}: {error}"))?;
+            let seconds: f64 = duration
+                .parse()
+                .map_err(|error| format!("invalid duration {duration}: {error}"))?;
+            let mut graph = preset
+                .build()
+                .map_err(|error| format!("cannot build audio preset: {error}"))?;
+            graph
+                .render_to_wav(output, seconds)
+                .map_err(|error| format!("cannot render audio {output}: {error}"))?;
+            println!("rendered {seconds}s audio -> {output}");
+            Ok(())
+        }
+        [command, path] if command == "validate-audio-preset" => {
+            let preset = AudioPreset::from_file(path)
+                .map_err(|error| format!("invalid audio preset {path}: {error}"))?;
+            let graph = preset
+                .build()
+                .map_err(|error| format!("cannot build audio preset {path}: {error}"))?;
+            println!(
+                "valid audio preset: {} stages, {} Hz, {} channels -> {} prepared stages",
+                preset.stages.len(),
+                preset.spec.sample_rate,
+                preset.spec.channels,
+                graph.len()
+            );
+            Ok(())
+        }
         _ => Err(
-            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak>"
+            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak> | render-audio <preset.json> <out.wav> <seconds> | validate-audio-preset <preset.json>"
                 .into(),
         ),
     }
@@ -468,6 +500,47 @@ mod tests {
         assert_eq!(mesh.indices, vec![0, 1, 2]);
         let _ = fs::remove_file(&obj_path);
         let _ = fs::remove_file(&mesh_path);
+    }
+
+    #[test]
+    fn renders_and_validates_audio_presets_through_cli() {
+        use threetone::audio_graph::AudioStage;
+        let preset_path = temp_path("preset.json");
+        let wav_path = temp_path("out.wav");
+        let preset = AudioPreset {
+            spec: AudioSpec {
+                sample_rate: 8_000,
+                channels: 2,
+                block_size: 16,
+            },
+            stages: vec![
+                AudioStage::Sine {
+                    frequency: 100.0,
+                    amplitude: 0.5,
+                },
+                AudioStage::Gain { gain: 0.5 },
+            ],
+        };
+        preset.to_file(&preset_path).unwrap();
+        assert!(run(&["validate-audio-preset".into(), preset_path.clone()]).is_ok());
+        assert!(run(&[
+            "render-audio".into(),
+            preset_path.clone(),
+            wav_path.clone(),
+            "0.01".into()
+        ])
+        .is_ok());
+        let asset = AudioAsset::load_wav(&wav_path).unwrap();
+        assert_eq!(asset.buffer().frames(), 80);
+        assert!(run(&[
+            "render-audio".into(),
+            preset_path.clone(),
+            wav_path.clone(),
+            "bad".into()
+        ])
+        .is_err());
+        let _ = fs::remove_file(&preset_path);
+        let _ = fs::remove_file(&wav_path);
     }
 
     #[test]

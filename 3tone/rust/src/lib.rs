@@ -26,6 +26,7 @@ use std::fmt;
 pub mod assets;
 pub mod audio;
 pub mod audio_asset;
+pub mod audio_bridge;
 pub mod audio_graph;
 pub mod audio_nodes;
 pub mod baking;
