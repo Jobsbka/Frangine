@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+pub mod arena_demo;
 pub mod assets;
 pub mod audio;
 pub mod audio_asset;

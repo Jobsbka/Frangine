@@ -1,6 +1,34 @@
 # DEMO-002a — Детерминированная 3D-механика арены (библиотечный модуль для DEMO-002)
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 01:18 GMT+3. Возвращено: 2026-12-30 01:21 GMT+3.
+Длительность (факт): 3 мин.
+
+## Результат приёмки
+- `arena_demo.rs`: константы (ARENA_RADIUS=8, PLAYER_SPEED=6, BOOST=1.6,
+  радиусы, ORB_COUNT=6, HAZARD_COUNT=4, TARGET_SCORE=10, START_LIVES=3,
+  ROUND_TIME=45, MAX_DELTA_TIME=0.1, HAZARD_SPEED=2.2, HAZARD_BOUND_RADIUS=
+  7.35, HIT_COOLDOWN=1.0, Y=0.6, LCG), `ArenaPhase{Running,Won,Lost}`,
+  `ArenaInput`, `Orb`, `Hazard`, `ArenaRun` (new/start/restart(seed),
+  геттеры, is_running), `ArenaError: Display+Error+source+From<GaError>`.
+- `step`: валидация dt finite 0<dt<=0.1 и input finite до no-op/мутаций
+  (симуляция на клоне, коммит в конце); оси +X вправо/+Z к зрителю, Y=0.6;
+  позиции/расстояния/движение через Pga3d-точки/Motor::translation.apply_point;
+  clamp по кругу радиуса с скольжением; сбор орбов -> score+1, детерминированный
+  LCG-респавн (rejection + ring fallback, лимит попыток), победа при
+  TARGET_SCORE; мины с отражением от HAZARD_BOUND_RADIUS и проецированием на
+  границу, столкновение -> lives-1, игрок в центр, cooldown 1.0 (несколько
+  мин за кадр не снимают >1 жизни), lives=0 -> Lost; таймер clamp>=0 -> Lost;
+  Won/Lost останавливают изменения; без аллокаций в step.
+- 15 тестов `arena_demo::` (старт/restart, движение/boost/clamp/ошибки без
+  мутации, no-op Won/Lost с валидацией, сбор/респавн/победа, удар мины/lives/
+  cooldown, lives=0, отражение/границы 400 шагов, таймер, детерминизм seed,
+  Display/Error/source/From); `cargo test --lib` — 492 passed; `cargo clippy
+  --lib --tests -- -D warnings` — 0 ошибок.
+- Замечание ревью: в `make_point` есть недостижимый fallback
+  `Pga3d::point(..).unwrap_or_default()` (не `unwrap`); допустимо, но при
+  развитии лучше явная ошибка/инвариант. Тесты точечно меняют приватные поля
+  внутри `#[cfg(test)]` — публичный debug-API не добавлен.
 Основание: `docs/DEMOS.md` (DEMO-002 — играбельное 3D-демо с главным меню),
 ADR-011 (GA — центральный матаппарат: позиции/движение/расстояния через
 `Pga3d`/`Motor`), UI-052/051b/054b уже в main. Зависит от T-040/T-043.
