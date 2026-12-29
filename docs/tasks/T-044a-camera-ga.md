@@ -1,7 +1,21 @@
 # T-044a — Камера на GA (Motor-поза), view — граница для backend
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0 (миграция 3D на GA,
-ADR-011 п.5, T-044). Зависит от T-040/T-043/T-045 (done).
+Статус: done (принято 30.12.2026; полные гейты — в конце смены). P0
+(миграция 3D на GA, ADR-011 п.5, T-044). Зависит от T-040/T-043/T-045 (done).
+Получено: 2026-12-30 00:03 GMT+3. Возвращено: 2026-12-30 00:03 GMT+3.
+Длительность (факт): <1 мин.
+
+## Результат приёмки
+- `render.rs::Camera`: хранит `pose: Motor` (camera-to-world, forward -Z,
+  up +Y, right +X) + кэш `view` и `projection`; `Default` identity.
+- `look_at` строит rigid позу через `Motor::from_matrix`, `view` из
+  `pose.inverse().to_matrix()`; сохранены `CameraError::DegenerateView` и
+  транзакционность; `set_perspective`, `view()/projection() -> &Mat4`
+  без изменений API.
+- Добавлены `pose()`, `set_pose(Motor)` с валидацией/транзакционностью.
+- Тесты: 10 render (эквивалентность look_at эталонной view-матрице,
+  set_pose/axis-angle, композиция, Default, ошибки degenerate/NaN/overflow без
+  мутации, RenderScene::record с GA-камерой); `cargo test --lib` — 206 passed.
 
 ## Цель
 Перевести `render.rs::Camera` на `Motor` из `ga.rs` как единственный источник

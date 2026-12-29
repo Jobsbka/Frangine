@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA camera (`render.rs`): `Camera` stores its pose as a `Motor` (camera-to-world)
+  with cached view/projection boundary matrices, `pose()`/`set_pose()`,
+  GA-driven `look_at` equivalent to the reference view matrix, and transactional
+  pose validation.
 - GA spatial audio (`spatial.rs`): `SpatialListener`/`Spatializer` store `Motor`
   poses; position/orientation/direction/gains computed through GA operations
   with unchanged distance/rear/constant-power coefficients; new pose setters/

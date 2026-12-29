@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::assets::{MeshAsset, TextureAsset};
+use crate::ga::Motor;
 use crate::resource::ResourceHandle;
 
 pub type Mat4 = [f32; 16];
@@ -47,20 +48,42 @@ impl fmt::Display for CameraError {
 }
 impl std::error::Error for CameraError {}
 
+/// Camera with a `PGA3D` motor pose mapping camera-local coordinates to world space.
+///
+/// The local frame follows the OpenGL convention: right `+X`, up `+Y`, forward `-Z`.
+/// The cached `view` matrix is the GPU-boundary inverse of the pose and the projection
+/// remains a matrix; the motor is the single source of truth for camera placement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Camera {
+    pose: Motor,
     view: Mat4,
     projection: Mat4,
 }
 impl Default for Camera {
     fn default() -> Self {
         Self {
+            pose: Motor::identity(),
             view: identity(),
             projection: identity(),
         }
     }
 }
 impl Camera {
+    /// Camera-to-world pose motor. Local forward is `-Z`, up is `+Y`, right is `+X`.
+    #[must_use]
+    pub fn pose(&self) -> Motor {
+        self.pose
+    }
+
+    /// Replace the camera pose atomically after validating that it produces a finite
+    /// rigid view transform. On error the previous pose and view remain unchanged.
+    pub fn set_pose(&mut self, pose: Motor) -> Result<(), CameraError> {
+        let view = view_from_pose(&pose)?;
+        self.pose = pose;
+        self.view = view;
+        Ok(())
+    }
+
     #[must_use]
     pub fn view(&self) -> &Mat4 {
         &self.view
@@ -115,22 +138,45 @@ impl Camera {
         let forward = normalize(sub(center, eye)).ok_or(CameraError::DegenerateView)?;
         let side = normalize(cross(forward, up)).ok_or(CameraError::DegenerateView)?;
         let corrected_up = cross(side, forward);
-        let mut view = identity();
-        view[0] = side[0];
-        view[1] = corrected_up[0];
-        view[2] = -forward[0];
-        view[4] = side[1];
-        view[5] = corrected_up[1];
-        view[6] = -forward[1];
-        view[8] = side[2];
-        view[9] = corrected_up[2];
-        view[10] = -forward[2];
-        view[12] = -dot(side, eye);
-        view[13] = -dot(corrected_up, eye);
-        view[14] = dot(forward, eye);
+        // Column-major camera-to-world frame: local +X right, +Y up, +Z backward.
+        let pose_matrix = [
+            side[0],
+            side[1],
+            side[2],
+            0.0,
+            corrected_up[0],
+            corrected_up[1],
+            corrected_up[2],
+            0.0,
+            -forward[0],
+            -forward[1],
+            -forward[2],
+            0.0,
+            eye[0],
+            eye[1],
+            eye[2],
+            1.0,
+        ];
+        let pose = Motor::from_matrix(pose_matrix).map_err(|_| CameraError::DegenerateView)?;
+        let view = view_from_pose(&pose)?;
+        self.pose = pose;
         self.view = view;
         Ok(())
     }
+}
+
+fn view_from_pose(pose: &Motor) -> Result<Mat4, CameraError> {
+    if !pose.multivector().is_finite() {
+        return Err(CameraError::DegenerateView);
+    }
+    let inverse = pose.inverse().map_err(|_| CameraError::DegenerateView)?;
+    let view = inverse
+        .to_matrix()
+        .map_err(|_| CameraError::DegenerateView)?;
+    if !view.iter().all(|value| value.is_finite()) {
+        return Err(CameraError::DegenerateView);
+    }
+    Ok(view)
 }
 
 #[must_use]
@@ -644,5 +690,248 @@ mod tests {
             Err(CameraError::DegenerateView)
         );
         assert_eq!(camera.view, initial);
+    }
+
+    fn assert_close(actual: f32, expected: f32, tolerance: f32) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected}, got {actual}, tolerance {tolerance}"
+        );
+    }
+
+    fn assert_point_close(actual: [f32; 3], expected: [f32; 3], tolerance: f32) {
+        for index in 0..3 {
+            assert_close(actual[index], expected[index], tolerance);
+        }
+    }
+
+    fn assert_matrix_close(actual: &Mat4, expected: &Mat4, tolerance: f32) {
+        for index in 0..16 {
+            assert_close(actual[index], expected[index], tolerance);
+        }
+    }
+
+    fn transform_point(matrix: &Mat4, point: [f32; 3]) -> [f32; 3] {
+        [
+            matrix[0] * point[0] + matrix[4] * point[1] + matrix[8] * point[2] + matrix[12],
+            matrix[1] * point[0] + matrix[5] * point[1] + matrix[9] * point[2] + matrix[13],
+            matrix[2] * point[0] + matrix[6] * point[1] + matrix[10] * point[2] + matrix[14],
+        ]
+    }
+
+    fn reference_look_at(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+        let forward = normalize(sub(center, eye)).unwrap();
+        let side = normalize(cross(forward, up)).unwrap();
+        let corrected_up = cross(side, forward);
+        let mut view = identity();
+        view[0] = side[0];
+        view[1] = corrected_up[0];
+        view[2] = -forward[0];
+        view[4] = side[1];
+        view[5] = corrected_up[1];
+        view[6] = -forward[1];
+        view[8] = side[2];
+        view[9] = corrected_up[2];
+        view[10] = -forward[2];
+        view[12] = -dot(side, eye);
+        view[13] = -dot(corrected_up, eye);
+        view[14] = dot(forward, eye);
+        view
+    }
+
+    #[test]
+    fn default_camera_uses_identity_motor_pose() {
+        let camera = Camera::default();
+        assert_eq!(camera.pose(), Motor::identity());
+        assert_eq!(camera.view(), &identity());
+        assert_eq!(camera.projection(), &identity());
+        let derived_view = camera.pose().inverse().unwrap().to_matrix().unwrap();
+        assert_matrix_close(camera.view(), &derived_view, 1e-6);
+    }
+
+    #[test]
+    fn look_at_builds_rigid_motor_equivalent_to_reference_view() {
+        let cases = [
+            ([0.0, 0.0, 3.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([1.0, 2.0, 3.0], [-4.0, 0.5, 2.0], [0.2, 1.0, 0.1]),
+            ([-3.0, 5.0, 2.0], [7.0, -1.0, 4.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+            ([2.0, -1.0, 0.5], [2.0, 4.0, -2.5], [1.0, 0.0, 0.25]),
+        ];
+        for (eye, center, up) in cases {
+            let mut camera = Camera::default();
+            camera.look_at(eye, center, up).unwrap();
+            let reference = reference_look_at(eye, center, up);
+            assert_matrix_close(camera.view(), &reference, 2e-4);
+            let derived_view = camera.pose().inverse().unwrap().to_matrix().unwrap();
+            assert_matrix_close(camera.view(), &derived_view, 2e-5);
+
+            let pose = camera.pose();
+            assert_point_close(pose.apply_point([0.0, 0.0, 0.0]).unwrap(), eye, 2e-4);
+            let forward = normalize(sub(center, eye)).unwrap();
+            let side = normalize(cross(forward, up)).unwrap();
+            let corrected_up = cross(side, forward);
+            assert_point_close(
+                pose.transform_direction([0.0, 0.0, -1.0]).unwrap(),
+                forward,
+                2e-4,
+            );
+            assert_point_close(
+                pose.transform_direction([1.0, 0.0, 0.0]).unwrap(),
+                side,
+                2e-4,
+            );
+            assert_point_close(
+                pose.transform_direction([0.0, 1.0, 0.0]).unwrap(),
+                corrected_up,
+                2e-4,
+            );
+        }
+    }
+
+    #[test]
+    fn set_pose_with_axis_angle_motor_produces_expected_view_and_points() {
+        let mut camera = Camera::default();
+        camera.set_perspective(1.0, 4.0 / 3.0, 0.1, 100.0).unwrap();
+        let pose = Motor::from_axis_angle(
+            [0.0, 1.0, 0.0],
+            std::f32::consts::FRAC_PI_2,
+            [0.0, 0.0, 3.0],
+        )
+        .unwrap();
+        camera.set_pose(pose).unwrap();
+        assert_eq!(camera.pose(), pose);
+        let expected_view = pose.inverse().unwrap().to_matrix().unwrap();
+        assert_matrix_close(camera.view(), &expected_view, 1e-5);
+
+        let local_ahead = [0.0, 0.0, -1.0];
+        let world = pose.apply_point(local_ahead).unwrap();
+        assert_point_close(world, [-1.0, 0.0, 3.0], 1e-4);
+        assert_point_close(transform_point(camera.view(), world), local_ahead, 1e-4);
+
+        let mut look_at_camera = Camera::default();
+        look_at_camera
+            .look_at([0.0, 0.0, 3.0], [-1.0, 0.0, 3.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        assert_matrix_close(camera.view(), look_at_camera.view(), 2e-4);
+    }
+
+    #[test]
+    fn composed_camera_poses_match_sequential_motor_application() {
+        let parent = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.75, [2.0, -1.0, 4.0]).unwrap();
+        let local = Motor::translation(0.5, 1.5, -2.0)
+            .unwrap()
+            .compose(&Motor::rotation([1.0, 0.0, 0.0], -0.4).unwrap())
+            .unwrap();
+        let composed = parent.compose(&local).unwrap();
+        let mut camera = Camera::default();
+        camera.set_pose(composed).unwrap();
+        assert_eq!(camera.pose(), composed);
+        assert_matrix_close(
+            camera.view(),
+            &composed.inverse().unwrap().to_matrix().unwrap(),
+            1e-5,
+        );
+
+        let probe = [0.5, -1.25, 2.0];
+        let expected_world = parent
+            .apply_point(local.apply_point(probe).unwrap())
+            .unwrap();
+        assert_point_close(composed.apply_point(probe).unwrap(), expected_world, 1e-4);
+        assert_point_close(transform_point(camera.view(), expected_world), probe, 2e-4);
+    }
+
+    #[test]
+    fn invalid_camera_updates_are_transactional() {
+        let mut camera = Camera::default();
+        camera.set_perspective(1.0, 16.0 / 9.0, 0.1, 100.0).unwrap();
+        camera
+            .look_at([1.0, 2.0, 8.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        let initial_pose = camera.pose();
+        let initial_view = *camera.view();
+        let initial_projection = *camera.projection();
+
+        assert_eq!(
+            camera.look_at([1.0; 3], [1.0; 3], [0.0, 1.0, 0.0]),
+            Err(CameraError::DegenerateView)
+        );
+        assert_eq!(camera.pose(), initial_pose);
+        assert_eq!(camera.view(), &initial_view);
+        assert_eq!(camera.projection(), &initial_projection);
+
+        assert_eq!(
+            camera.look_at([0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 1.0, 0.0]),
+            Err(CameraError::DegenerateView)
+        );
+        assert_eq!(camera.pose(), initial_pose);
+        assert_eq!(camera.view(), &initial_view);
+
+        let nan_cases = [
+            ([f32::NAN, 0.0, 3.0], [0.0; 3], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 3.0], [f32::INFINITY, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 3.0], [0.0; 3], [0.0, f32::NAN, 1.0]),
+        ];
+        for (eye, center, up) in nan_cases {
+            assert_eq!(
+                camera.look_at(eye, center, up),
+                Err(CameraError::DegenerateView)
+            );
+            assert_eq!(camera.pose(), initial_pose);
+            assert_eq!(camera.view(), &initial_view);
+        }
+
+        // A finite even motor whose translation scales outside representable f32
+        // view coefficients must be rejected without mutating the camera.
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = 1.0;
+        coeffs[9] = 2.0e38;
+        let huge_translation =
+            Motor::from_multivector(crate::ga::Pga3d::from_coefficients(coeffs).unwrap()).unwrap();
+        assert_eq!(
+            camera.set_pose(huge_translation),
+            Err(CameraError::DegenerateView)
+        );
+        assert_eq!(camera.pose(), initial_pose);
+        assert_eq!(camera.view(), &initial_view);
+        assert_eq!(camera.projection(), &initial_projection);
+
+        // Invalid multivectors cannot become motor poses at all.
+        let mut odd = [0.0f32; 16];
+        odd[1] = 1.0;
+        assert!(
+            Motor::from_multivector(crate::ga::Pga3d::from_coefficients(odd).unwrap()).is_err()
+        );
+        let mut non_finite = [0.0f32; 16];
+        non_finite[0] = f32::NAN;
+        assert!(crate::ga::Pga3d::from_coefficients(non_finite).is_err());
+        assert_eq!(camera.pose(), initial_pose);
+        assert_eq!(camera.view(), &initial_view);
+    }
+
+    #[test]
+    fn render_scene_records_camera_view_and_projection_from_motor_pose() {
+        let mut camera = Camera::default();
+        camera.set_perspective(1.0, 3.0 / 2.0, 0.25, 50.0).unwrap();
+        let pose = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.5, [1.0, 2.0, 3.0]).unwrap();
+        camera.set_pose(pose).unwrap();
+        let scene = RenderScene::default();
+        let mut buffer = CommandBuffer::default();
+        let recorded = scene
+            .record(&mut buffer, &camera, [0.05, 0.1, 0.15, 1.0], 1.0, |_| {
+                Some(3)
+            })
+            .unwrap();
+        assert_eq!(recorded, 0);
+        assert_eq!(buffer.commands().len(), 2);
+        match buffer.commands()[0] {
+            DrawCommand::SetCamera { view, projection } => {
+                assert_eq!(view, *camera.view());
+                assert_eq!(projection, *camera.projection());
+                assert_matrix_close(&view, &pose.inverse().unwrap().to_matrix().unwrap(), 1e-5);
+            }
+            _ => panic!("expected SetCamera command"),
+        }
+        assert!(matches!(buffer.commands()[1], DrawCommand::Clear { .. }));
     }
 }
