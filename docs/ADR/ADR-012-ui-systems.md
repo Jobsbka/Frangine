@@ -30,16 +30,30 @@
    `TextShaper`-фасадом (ядро не тянет чужие crate; объём собственного
    шейпера/внешнего boundary — отдельным решением). IME/accessibility хуки
    закладываются в `UiInput`/`SideEffects` сразу, полная реализация — позже.
-6. **Dock**: раскладка — дерево сплитов/листьев с устойчивыми `PanelId`,
-   вкладками, resize/min-size, drag-to-dock/float, сериализация в JSON
-   (версионированный schema), property-тесты инвариантов дерева.
-7. **HUD**: дерево/ECS-сущности в мире игры (или отдельный UI-мир с привязкой
-   к игровым сущностям/узлам графа — уточнить в T-055), ограниченный layout
-   (anchors/box/flex/grid), состояния/анимации/переходы/tween/spring,
-   привязки к данным, фокус/навигация (клавиатура/геймпад/тач), сериализация.
-8. **Node editor**: модель — core `Graph`/`NodeId`; view хранит позиции/камеру/
-   выделение; hit-test связей, drag/drop, рамка, миникарта, синхронизация с
-   инспектором; тесты headless.
+6. **Dock**: retained-дерево `DockNode { Split { axis, ratio, first, second },
+   Tabs { active, tabs } }` + `DockLayout` в состоянии редактора (не в
+   `UiMemory`), устойчивые `PanelId`, вкладки, resize/min-size, drag-to-dock/
+   float через команды (split/merge/move) для undo/redo; сериализация JSON
+   (версионированный schema), двухпроходный layout measure→place с кэшем в
+   `UiMemory`, property-тесты инвариантов дерева.
+7. **HUD**: сущности/компоненты (`UiNode`, `UiStyle`, `UiStateMachine`,
+   `UiBinding { source: EntityId|GraphNodeId, target: PropertyId }`) в мире
+   игры (или отдельный UI-мир с привязкой к игровым сущностям/узлам графа —
+   уточнить в T-055); стабильные игровые ID для привязок (не позиционные
+   UiId), ограниченный layout (anchors/box/flex/grid), состояния/переходы
+   по событиям (Open/ValueChanged/Input), tween/keyframes/easing/spring,
+   реактивные bindings с dirty-флагами, разделение UI-анимации представления
+   и данных Graph/Value, фокус/навигация (клавиатура/геймпад/тач),
+   сериализация, виртуальное время для headless-тестов.
+8. **Node editor**: retained-canvas документ (позиции/выделение/камера) в
+   состоянии редактора; модель — core `Graph`/`NodeId`; hit-testing через
+   retained-индексы (spatial hash/BVH) по bbox нод и кривым связей; pan/zoom
+   как часть состояния (мировые координаты нод), миникарта — второй viewport;
+   drag/drop, рамка, синхронизация с инспектором; до реализации решить:
+   произвольный граф или стек операторов Werkkzeug-style.
+   Дополнительно: DPI — логические пиксели в `ui_core`, физические в
+   `DrawList`; IME preedit/commit хуки; accessibility role/label в MVP не
+   внедрять, но заложить; `UiContext::new_headless()` — первоклассный.
 9. **Легаси-уроки**: никаких строковых `Context::state` ключей (`ui.mode`,
    `ui.text.*`), никаких GL-вызовов/глобальных статических кэшей в узлах;
    типизированные компоненты/привязки/ID; zOrder/visibleMode/состояния

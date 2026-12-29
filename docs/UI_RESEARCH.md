@@ -178,6 +178,50 @@
   tree hooks) в `RawInput`/`SideEffects`, но реализацию можно отложить; не
   обещать «полный a11y» с первого дня.
 
+### 4.2.1 Дополнительные выводы из текста DeepSeek (вторая итерация)
+
+- **Docking — retained-документ в состоянии редактора, не в `UiMemory`.**
+  Модель: `enum DockNode { Split { axis, ratio, first, second }, Tabs { active,
+  tabs } }` + `DockLayout { surfaces }`; immediate-mode каждый кадр только
+  рисует дерево; перетаскивание таба меняет дерево **командами**
+  (split/merge/move), что даёт undo/redo и сериализуемость. Ловушка egui:
+  первый кадр с неправильными размерами из-за измерения в том же проходе;
+  решение — двухпроходный layout **measure → place** с кэшем измерений в
+  `UiMemory`.
+- **HUD — entities + компоненты**, а не UI-позиционные ID:
+  `UiNode (anchor/size/pivot)`, `UiStyle (colors/font/atlas)`,
+  `UiStateMachine { current, transitions }`, `UiBinding { source:
+  GraphNodeId|EntityId, target: PropertyId }`. Переходы запускаются событиями
+  (`Open`, `ValueChanged`, `Input`), анимация — интерполяция свойства внутри
+  перехода; время/состояние переживают кадр, детерминированность через
+  виртуальное время. Привязки — реактивные dirty-флаги (в духе Slint property
+  bindings), без DSL/компилятора; UI-анимация представления (fade/slide) не
+  должна мутировать данные Graph/Value.
+- **Node-editor — retained-canvas**: граф/позиции/выделение — retained-документ
+  в состоянии редактора; hit-testing через retained-индексы (spatial hash/BVH)
+  по bbox нод и кривым связей, не перебором каждый кадр; pan/zoom — часть
+  состояния/UiMemory, координаты нод — мировые; миникарта — второй viewport с
+  другой трансформацией. Вопрос до реализации: операторный граф 3Tone — это
+  произвольный граф или стек операторов Werkkzeug-style?
+- **DPI**: все координаты `ui_core` — логические пиксели; `DrawList` для
+  рендерера — уже физические пиксели (scale factor на surface, не смешивать с
+  zoom node-graph).
+- **IME**: `UiInput::ImePreedit`/`ImeCommit`, preedit-регион в текстовых полях;
+  **accessibility**: не тащить AccessKit в MVP, но заложить `role`/`label` в
+  UI-узлы.
+- **Headless**: `UiContext::new_headless()` — первоклассный конструктор;
+  синтетический ввод, JSON-снимки дерева/состояний, опционально софтверный
+  растеризатор PNG; для HUD — прокрутка виртуального времени.
+- **Текстовый шейпинг**: собственная логика — `TextLayout` (переносы,
+  выравнивание, rich-runs, fallback-цепочка шрифтов, кэш измерений);
+  шейпинг/kerning/ligatures/bidi/emoji — за трейтом `TextShaper` (собственный
+  простой шейпер по умолчанию; сложный — либо позже свой, либо осознанное
+  решение владельца о boundary-модуле; в ядро чужие crate не тащим).
+- **MVP-инкременты DeepSeek** хорошо совпадают с нашими UI-050..057:
+  skeleton+headless → примитивы/DrawList+software snapshot → текст →
+  immediate-редактор/инспектор → dock → node-graph → HUD ECS/state machines →
+  интеграция/DPI/IME/сериализация.
+
 ### 4.3 `ui_immediate` (редактор) + `dock`
 - `Context::run(raw_input, |ui| ...)` → `FullOutput { draw_list, side_effects }`.
 - Виджеты: label, button, checkbox, slider, drag-value, text edit, combo,
