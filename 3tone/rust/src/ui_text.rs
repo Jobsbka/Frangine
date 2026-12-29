@@ -18,6 +18,30 @@
 //! - [`ShapedText`] metrics (`width`, `height`, `line_height`) are logical
 //!   pixels; [`FontAtlas::font_size`] is the physical pixel size.
 //!
+//! # Draw-list integration contract
+//! [`push_shaped_text`] converts a [`ShapedText`] into [`UiDrawList`] geometry:
+//! - `origin` is in logical pixels (top-left of the shaped text block) and
+//!   [`TextQuad::rect`] stays logical, so every emitted physical vertex is
+//!   `(origin + rect) * pixels_per_point`. `pixels_per_point` must be finite
+//!   and within `MIN_DPI_SCALE..=MAX_DPI_SCALE`; `origin` must be finite.
+//! - Each `TextQuad` becomes one [`UiVertex`] TL/TR/BR/BL quad with the quad UV
+//!   and straight color, local indices `[0, 1, 2, 0, 2, 3]`, `atlas_id`,
+//!   [`UiShader::Text`], and flags `0`, pushed through [`UiDrawList::push_quad`]
+//!   in `shaped.quads` order.
+//! - The atlas is registered in [`UiDrawList::textures`] as
+//!   `TextureFormat::Rgba8` with `width = atlas.width`,
+//!   `height = atlas.height`, and `data = atlas.texture.rgba8`. If the same
+//!   `atlas_id` is already registered with matching format/size/data the
+//!   request is reused without duplication; any mismatch is
+//!   [`UiTextError::AtlasConflict`]. An empty shaped text (`0` quads) adds no
+//!   quad and no texture request and returns `0`.
+//! - [`DEFAULT_TEXT_ATLAS_ID`] is the conventional text atlas id; id `0` is
+//!   reserved for solid [`UiShader::Rect`] geometry in `ui_immediate`.
+//! - All placement, geometry, atlas conflict, texture-budget, and draw-list
+//!   budget checks run before any mutation. Any error (including mapped
+//!   [`UiError`] limits) leaves the draw list unchanged, and batches preserve
+//!   submission order exactly (same rules as [`UiDrawList::push_quad`]).
+//!
 //! # Glyph policy
 //! Missing characters and whitespace produce no quad: [`layout_text`] has
 //! already accounted for their fallback/space advances, so dropping the quad
@@ -38,7 +62,16 @@ use std::fmt;
 
 use crate::font::{Font, FontAtlas, FontError};
 use crate::ui::{layout_text, TextError};
+use crate::ui_core::{
+    Color, TextureFormat, TextureRequest, UiDrawList, UiError, UiLimits, UiQuad, UiShader,
+    UiVertex, Vec2,
+};
 
+/// Default text atlas id used by [`draw_text`].
+///
+/// Id `0` is reserved for solid [`UiShader::Rect`] geometry in `ui_immediate`,
+/// so the conventional text atlas starts at `1`.
+pub const DEFAULT_TEXT_ATLAS_ID: u32 = 1;
 /// Maximum number of Unicode scalar values accepted in a single request.
 pub const MAX_TEXT_CHARS: usize = 16_384;
 /// Maximum number of quads emitted by a single shaping call.
@@ -126,8 +159,19 @@ pub enum UiTextError {
     TextTooLong,
     /// Shaping would emit more than [`MAX_QUADS`] quads.
     TooManyQuads,
-    /// Computed quad geometry is non-finite or UV falls outside the atlas.
+    /// Computed quad geometry is non-finite, UV falls outside the atlas, or
+    /// physical coordinates overflowed.
     InvalidGeometry,
+    /// Draw-list `origin` contains a non-finite coordinate.
+    InvalidOrigin,
+    /// `atlas_id` is already registered in the draw list with a different
+    /// format, dimensions, or pixel data.
+    AtlasConflict {
+        /// Conflicting atlas identifier.
+        atlas_id: u32,
+    },
+    /// Underlying [`UiDrawList`] operation failed (limits, validation, overflow).
+    Ui(UiError),
 }
 
 impl fmt::Display for UiTextError {
@@ -149,6 +193,12 @@ impl fmt::Display for UiTextError {
             Self::InvalidGeometry => {
                 f.write_str("UI text produced non-finite geometry or UV outside the atlas")
             }
+            Self::InvalidOrigin => f.write_str("UI text origin must be finite"),
+            Self::AtlasConflict { atlas_id } => write!(
+                f,
+                "UI text atlas id {atlas_id} conflicts with an existing texture request"
+            ),
+            Self::Ui(error) => write!(f, "UI text draw-list error: {error}"),
         }
     }
 }
@@ -158,11 +208,14 @@ impl std::error::Error for UiTextError {
         match self {
             Self::Font(error) => Some(error),
             Self::Text(error) => Some(error),
+            Self::Ui(error) => Some(error),
             Self::InvalidSize
             | Self::InvalidDpi
             | Self::TextTooLong
             | Self::TooManyQuads
-            | Self::InvalidGeometry => None,
+            | Self::InvalidGeometry
+            | Self::InvalidOrigin
+            | Self::AtlasConflict { .. } => None,
         }
     }
 }
@@ -176,6 +229,12 @@ impl From<FontError> for UiTextError {
 impl From<TextError> for UiTextError {
     fn from(value: TextError) -> Self {
         Self::Text(value)
+    }
+}
+
+impl From<UiError> for UiTextError {
+    fn from(value: UiError) -> Self {
+        Self::Ui(value)
     }
 }
 
@@ -365,11 +424,223 @@ fn validate_metrics(width: f32, height: f32, line_height: f32) -> Result<(), UiT
     Ok(())
 }
 
+fn validate_placement(origin: [f32; 2], pixels_per_point: f32) -> Result<(), UiTextError> {
+    if !pixels_per_point.is_finite() || !(MIN_DPI_SCALE..=MAX_DPI_SCALE).contains(&pixels_per_point)
+    {
+        return Err(UiTextError::InvalidDpi);
+    }
+    if !origin.iter().all(|value| value.is_finite()) {
+        return Err(UiTextError::InvalidOrigin);
+    }
+    Ok(())
+}
+
+fn build_draw_quad(
+    atlas_id: u32,
+    origin: [f32; 2],
+    pixels_per_point: f32,
+    quad: &TextQuad,
+) -> Result<UiQuad, UiTextError> {
+    validate_quad_geometry(quad.rect, quad.uv)?;
+    let left = origin[0] + quad.rect[0];
+    let top = origin[1] + quad.rect[1];
+    let right = left + quad.rect[2];
+    let bottom = top + quad.rect[3];
+    let x0 = left * pixels_per_point;
+    let y0 = top * pixels_per_point;
+    let x1 = right * pixels_per_point;
+    let y1 = bottom * pixels_per_point;
+    if ![x0, y0, x1, y1].iter().all(|value| value.is_finite()) {
+        return Err(UiTextError::InvalidGeometry);
+    }
+    let color = Color::new(quad.color[0], quad.color[1], quad.color[2], quad.color[3]);
+    let [u0, v0, u1, v1] = quad.uv;
+    let vertices = [
+        UiVertex::new(Vec2::new(x0, y0), Vec2::new(u0, v0), color, 0),
+        UiVertex::new(Vec2::new(x1, y0), Vec2::new(u1, v0), color, 0),
+        UiVertex::new(Vec2::new(x1, y1), Vec2::new(u1, v1), color, 0),
+        UiVertex::new(Vec2::new(x0, y1), Vec2::new(u0, v1), color, 0),
+    ];
+    Ok(UiQuad::new(
+        atlas_id,
+        UiShader::Text,
+        vertices,
+        [0, 1, 2, 0, 2, 3],
+    ))
+}
+
+fn prepare_atlas_request(
+    list: &UiDrawList,
+    shaped: &ShapedText,
+    atlas_id: u32,
+) -> Result<Option<TextureRequest>, UiTextError> {
+    let width = shaped.atlas.width;
+    let height = shaped.atlas.height;
+    let data = &shaped.atlas.texture.rgba8;
+    if let Some(existing) = list.textures.get(atlas_id) {
+        if existing.format != TextureFormat::Rgba8
+            || existing.width != width
+            || existing.height != height
+            || existing.data.as_slice() != data.as_slice()
+        {
+            return Err(UiTextError::AtlasConflict { atlas_id });
+        }
+        return Ok(None);
+    }
+    let request = TextureRequest::new(atlas_id, width, height, TextureFormat::Rgba8, data.clone())?;
+    UiLimits::DEFAULT.check_textures(list.textures.len().saturating_add(1))?;
+    Ok(Some(request))
+}
+
+fn preflight_quads(list: &UiDrawList, atlas_id: u32, quad_count: usize) -> Result<(), UiError> {
+    let limits = UiLimits::DEFAULT;
+    let vertices = quad_count
+        .checked_mul(4)
+        .ok_or(UiError::ArithmeticOverflow("text quad vertices"))?;
+    let indices = quad_count
+        .checked_mul(6)
+        .ok_or(UiError::ArithmeticOverflow("text quad indices"))?;
+    let total_vertices = list
+        .total_vertices()
+        .checked_add(vertices)
+        .ok_or(UiError::ArithmeticOverflow("text total vertices"))?;
+    limits.check_total_vertices(total_vertices)?;
+    let total_indices = list
+        .total_indices()
+        .checked_add(indices)
+        .ok_or(UiError::ArithmeticOverflow("text total indices"))?;
+    limits.check_total_indices(total_indices)?;
+
+    let scissor = list.current_clip();
+    let mut base_vertices = 0_usize;
+    let mut base_indices = 0_usize;
+    let mut needs_new_batch = true;
+    if let Some(last) = list.batches.last() {
+        if last.atlas_id == atlas_id && last.shader == UiShader::Text && last.scissor == scissor {
+            base_vertices = last.vertices.len();
+            base_indices = last.indices.len();
+            needs_new_batch = false;
+        }
+    }
+    if needs_new_batch {
+        limits.check_batches(list.batches.len().saturating_add(1))?;
+    }
+    let batch_vertices = base_vertices
+        .checked_add(vertices)
+        .ok_or(UiError::ArithmeticOverflow("text batch vertices"))?;
+    let batch_indices = base_indices
+        .checked_add(indices)
+        .ok_or(UiError::ArithmeticOverflow("text batch indices"))?;
+    limits.check_vertices_per_batch(batch_vertices)?;
+    limits.check_indices_per_batch(batch_indices)?;
+    u32::try_from(batch_vertices)
+        .map_err(|_| UiError::ArithmeticOverflow("text batch vertex count"))?;
+    Ok(())
+}
+
+/// Append a shaped text block to `list` as Text quads and register its atlas.
+///
+/// `origin` is the logical top-left of the shaped text block; `rect` values in
+/// `shaped.quads` are logical pixels as well, so physical vertex positions are
+/// `(origin + rect) * pixels_per_point`. `pixels_per_point` must be finite and
+/// within `MIN_DPI_SCALE..=MAX_DPI_SCALE`; `origin` must be finite.
+///
+/// The atlas is registered once under `atlas_id` as `TextureFormat::Rgba8`
+/// (`width`, `height`, and `data` copied from `shaped.atlas`). Reusing the same
+/// id with matching format/size/data does not duplicate the request; any
+/// mismatch returns [`UiTextError::AtlasConflict`]. Empty text returns `0`
+/// without adding a texture request or batch.
+///
+/// All validation (placement, per-quad geometry, atlas conflict, texture and
+/// draw-list budgets) happens before the first mutation, so any error leaves
+/// `list` unchanged. Quads are pushed in `shaped.quads` order through
+/// [`UiDrawList::push_quad`], preserving its batch and index ordering rules.
+pub fn push_shaped_text(
+    list: &mut UiDrawList,
+    shaped: &ShapedText,
+    atlas_id: u32,
+    origin: [f32; 2],
+    pixels_per_point: f32,
+) -> Result<usize, UiTextError> {
+    validate_placement(origin, pixels_per_point)?;
+    if shaped.quads.is_empty() {
+        return Ok(0);
+    }
+    ensure_quad_limit(shaped.quads.len())?;
+    let mut quads = Vec::with_capacity(shaped.quads.len());
+    for text_quad in &shaped.quads {
+        quads.push(build_draw_quad(
+            atlas_id,
+            origin,
+            pixels_per_point,
+            text_quad,
+        )?);
+    }
+    let request = prepare_atlas_request(list, shaped, atlas_id)?;
+    preflight_quads(list, atlas_id, quads.len())?;
+    if let Some(request) = request {
+        list.textures_mut().push(request)?;
+    }
+    let count = quads.len();
+    for quad in quads {
+        list.push_quad(quad)?;
+    }
+    Ok(count)
+}
+
+/// Shape `request` with `shaper` and append the result to `list` via
+/// [`push_shaped_text`].
+///
+/// Returns the produced [`ShapedText`] (metrics and quads). Placement is
+/// validated before shaping, and a shaping or push error leaves `list`
+/// unchanged.
+pub fn shape_and_draw_text(
+    font: &Font,
+    request: &TextShapeRequest<'_>,
+    shaper: &dyn TextShaper,
+    list: &mut UiDrawList,
+    atlas_id: u32,
+    origin: [f32; 2],
+    pixels_per_point: f32,
+) -> Result<ShapedText, UiTextError> {
+    validate_placement(origin, pixels_per_point)?;
+    let shaped = shaper.shape(font, request)?;
+    push_shaped_text(list, &shaped, atlas_id, origin, pixels_per_point)?;
+    Ok(shaped)
+}
+
+/// Convenience wrapper shaping `request` with [`BasicTextShaper`] and drawing
+/// it at [`DEFAULT_TEXT_ATLAS_ID`].
+///
+/// `origin` is in logical pixels. The request's `dpi_scale` drives both glyph
+/// rasterization and the physical-pixel scaling (`pixels_per_point`), matching
+/// the coordinate contract of [`shape_text`].
+pub fn draw_text(
+    font: &Font,
+    request: &TextShapeRequest<'_>,
+    list: &mut UiDrawList,
+    origin: [f32; 2],
+) -> Result<ShapedText, UiTextError> {
+    shape_and_draw_text(
+        font,
+        request,
+        &BasicTextShaper::new(),
+        list,
+        DEFAULT_TEXT_ATLAS_ID,
+        origin,
+        request.dpi_scale,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assets::TextureAsset;
     use crate::font::test_support;
     use crate::ui::layout_text;
+    use crate::ui_core::{Rect, UiLimitKind};
+    use crate::ui_render::{render_draw_list, UiSurface};
+    use std::collections::BTreeMap;
 
     fn approx(actual: f32, expected: f32) {
         assert!(
@@ -827,17 +1098,534 @@ mod tests {
         assert!(text_error.to_string().contains("layout"));
         assert!(std::error::Error::source(&text_error).is_some());
 
+        let ui_error: UiTextError = UiError::ArithmeticOverflow("test").into();
+        assert!(ui_error.to_string().contains("draw-list"));
+        assert!(std::error::Error::source(&ui_error).is_some());
+
         let standalone = [
             UiTextError::InvalidSize,
             UiTextError::InvalidDpi,
             UiTextError::TextTooLong,
             UiTextError::TooManyQuads,
             UiTextError::InvalidGeometry,
+            UiTextError::InvalidOrigin,
+            UiTextError::AtlasConflict { atlas_id: 7 },
         ];
         for error in standalone {
             let _: &dyn std::error::Error = &error;
             assert!(!error.to_string().is_empty());
             assert!(std::error::Error::source(&error).is_none());
         }
+        assert!(UiTextError::AtlasConflict { atlas_id: 7 }
+            .to_string()
+            .contains('7'));
+    }
+
+    fn assert_vertex_eq(
+        actual: &UiVertex,
+        expected_pos: [f32; 2],
+        expected_uv: [f32; 2],
+        color: Color,
+    ) {
+        approx(actual.pos.x, expected_pos[0]);
+        approx(actual.pos.y, expected_pos[1]);
+        approx(actual.uv.x, expected_uv[0]);
+        approx(actual.uv.y, expected_uv[1]);
+        assert_eq!(actual.color, color);
+        assert_eq!(actual.flags, 0);
+    }
+
+    fn text_quads_in_batch(batch: &crate::ui_core::UiBatch) -> Vec<UiQuad> {
+        let mut quads = Vec::new();
+        for chunk in batch.vertices.chunks_exact(4) {
+            let mut vertices = [UiVertex::default(); 4];
+            vertices.copy_from_slice(chunk);
+            quads.push(UiQuad::new(
+                batch.atlas_id,
+                batch.shader,
+                vertices,
+                [0, 1, 2, 0, 2, 3],
+            ));
+        }
+        quads
+    }
+
+    #[test]
+    fn push_shaped_text_emits_vertices_uv_colors_and_atlas() {
+        assert_eq!(DEFAULT_TEXT_ATLAS_ID, 1);
+        let font = kerned_font();
+        let mut colored = request("AV");
+        colored.color = [12, 34, 56, 200];
+        let shaped = shape_text(&font, &colored).unwrap();
+        assert_eq!(shaped.quads.len(), 2);
+
+        let origin = [10.0, 20.0];
+        let mut list = UiDrawList::new();
+        let pushed =
+            push_shaped_text(&mut list, &shaped, DEFAULT_TEXT_ATLAS_ID, origin, 1.0).unwrap();
+        assert_eq!(pushed, 2);
+        assert_eq!(list.batches.len(), 1);
+        let batch = &list.batches[0];
+        assert_eq!(batch.atlas_id, DEFAULT_TEXT_ATLAS_ID);
+        assert_eq!(batch.shader, UiShader::Text);
+        assert_eq!(batch.vertices.len(), 8);
+        assert_eq!(batch.indices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        assert!(list.validate().is_ok());
+
+        for (quad_index, text_quad) in shaped.quads.iter().enumerate() {
+            let rect = text_quad.rect;
+            let x0 = origin[0] + rect[0];
+            let y0 = origin[1] + rect[1];
+            let x1 = x0 + rect[2];
+            let y1 = y0 + rect[3];
+            let [u0, v0, u1, v1] = text_quad.uv;
+            let color = Color::new(
+                text_quad.color[0],
+                text_quad.color[1],
+                text_quad.color[2],
+                text_quad.color[3],
+            );
+            let base = quad_index * 4;
+            let vertices = &batch.vertices[base..base + 4];
+            assert_vertex_eq(&vertices[0], [x0, y0], [u0, v0], color);
+            assert_vertex_eq(&vertices[1], [x1, y0], [u1, v0], color);
+            assert_vertex_eq(&vertices[2], [x1, y1], [u1, v1], color);
+            assert_vertex_eq(&vertices[3], [x0, y1], [u0, v1], color);
+        }
+
+        assert_eq!(list.textures.len(), 1);
+        let request = list.textures.get(DEFAULT_TEXT_ATLAS_ID).unwrap();
+        assert_eq!(request.atlas_id, DEFAULT_TEXT_ATLAS_ID);
+        assert_eq!(request.format, TextureFormat::Rgba8);
+        assert_eq!(request.width, shaped.atlas.width);
+        assert_eq!(request.height, shaped.atlas.height);
+        assert_eq!(request.data, shaped.atlas.texture.rgba8);
+    }
+
+    #[test]
+    fn push_shaped_text_scales_physical_vertices_by_pixels_per_point() {
+        let font = kerned_font();
+        let shaped = shape_text(&font, &request("AV")).unwrap();
+        let origin = [10.0, 20.0];
+        let mut unit = UiDrawList::new();
+        assert_eq!(
+            push_shaped_text(&mut unit, &shaped, 1, origin, 1.0).unwrap(),
+            2
+        );
+        let mut double = UiDrawList::new();
+        assert_eq!(
+            push_shaped_text(&mut double, &shaped, 1, origin, 2.0).unwrap(),
+            2
+        );
+        assert_eq!(double.batches.len(), 1);
+        let unit_vertices = &unit.batches[0].vertices;
+        let double_vertices = &double.batches[0].vertices;
+        assert_eq!(unit_vertices.len(), double_vertices.len());
+        for (base, scaled) in unit_vertices.iter().zip(double_vertices) {
+            approx(scaled.pos.x, base.pos.x * 2.0);
+            approx(scaled.pos.y, base.pos.y * 2.0);
+            assert_eq!(scaled.uv, base.uv);
+            assert_eq!(scaled.color, base.color);
+            assert_eq!(scaled.flags, 0);
+        }
+        assert_eq!(
+            double.textures.get(1).map(|request| &request.data),
+            Some(&shaped.atlas.texture.rgba8)
+        );
+        assert!(double.validate().is_ok());
+    }
+
+    #[test]
+    fn push_shaped_text_reuses_matching_atlas_and_rejects_conflicts() {
+        let font = kerned_font();
+        let shaped = shape_text(&font, &request("AV")).unwrap();
+        let mut list = UiDrawList::new();
+        assert_eq!(
+            push_shaped_text(&mut list, &shaped, 1, [0.0, 0.0], 1.0).unwrap(),
+            2
+        );
+        assert_eq!(
+            push_shaped_text(&mut list, &shaped, 1, [4.0, 6.0], 1.0).unwrap(),
+            2
+        );
+        assert_eq!(list.textures.len(), 1);
+        assert_eq!(list.batches.len(), 1);
+        assert_eq!(list.batches[0].vertices.len(), 16);
+        assert_eq!(list.batches[0].indices.len(), 24);
+
+        let snapshot = list.clone();
+        let other = shape_text(&font, &request("A")).unwrap();
+        let error = push_shaped_text(&mut list, &other, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(error, UiTextError::AtlasConflict { atlas_id: 1 }));
+        assert_eq!(list, snapshot);
+
+        let mut altered = shaped.clone();
+        altered.atlas.texture.rgba8[0] ^= 0xFF;
+        let error = push_shaped_text(&mut list, &altered, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(error, UiTextError::AtlasConflict { atlas_id: 1 }));
+        assert_eq!(list, snapshot);
+
+        let mut metadata_only = UiDrawList::new();
+        metadata_only
+            .textures_mut()
+            .request(
+                1,
+                shaped.atlas.width,
+                shaped.atlas.height,
+                TextureFormat::Alpha8,
+            )
+            .unwrap();
+        let metadata_snapshot = metadata_only.clone();
+        let error = push_shaped_text(&mut metadata_only, &shaped, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(error, UiTextError::AtlasConflict { atlas_id: 1 }));
+        assert_eq!(metadata_only, metadata_snapshot);
+    }
+
+    #[test]
+    fn push_shaped_text_skips_empty_text_and_validates_placement() {
+        let font = kerned_font();
+        let empty = shape_text(&font, &request("")).unwrap();
+        let mut list = UiDrawList::new();
+        assert_eq!(
+            push_shaped_text(&mut list, &empty, 1, [0.0, 0.0], 1.0).unwrap(),
+            0
+        );
+        assert_eq!(list, UiDrawList::new());
+        assert!(list.textures.is_empty());
+        assert!(list.batches.is_empty());
+
+        let spaces = shape_text(&font, &request("   ")).unwrap();
+        assert_eq!(
+            push_shaped_text(&mut list, &spaces, 1, [0.0, 0.0], 1.0).unwrap(),
+            0
+        );
+        assert_eq!(list, UiDrawList::new());
+        assert!(matches!(
+            push_shaped_text(&mut list, &empty, 1, [0.0, 0.0], 0.0),
+            Err(UiTextError::InvalidDpi)
+        ));
+        assert!(matches!(
+            push_shaped_text(&mut list, &empty, 1, [f32::NAN, 0.0], 1.0),
+            Err(UiTextError::InvalidOrigin)
+        ));
+        assert_eq!(list, UiDrawList::new());
+    }
+
+    #[test]
+    fn push_shaped_text_preserves_batch_order_across_atlases_and_shaders() {
+        let font = kerned_font();
+        let white = shape_text(&font, &request("AV")).unwrap();
+        let mut red_request = request("AV");
+        red_request.color = [255, 0, 0, 255];
+        let red = shape_text(&font, &red_request).unwrap();
+        let mut list = UiDrawList::new();
+        push_shaped_text(&mut list, &white, 1, [0.0, 0.0], 1.0).unwrap();
+        push_shaped_text(&mut list, &red, 2, [0.0, 0.0], 1.0).unwrap();
+        push_shaped_text(&mut list, &white, 1, [0.0, 0.0], 1.0).unwrap();
+        assert_eq!(list.batches.len(), 3);
+        assert_eq!(
+            list.batches
+                .iter()
+                .map(|batch| batch.atlas_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 1]
+        );
+        assert!(list
+            .batches
+            .iter()
+            .all(|batch| batch.shader == UiShader::Text));
+        assert!(list.batches[0]
+            .vertices
+            .iter()
+            .all(|vertex| vertex.color == Color::WHITE));
+        assert!(list.batches[1]
+            .vertices
+            .iter()
+            .all(|vertex| vertex.color == Color::RED));
+        assert!(list.batches[2]
+            .vertices
+            .iter()
+            .all(|vertex| vertex.color == Color::WHITE));
+        for batch in &list.batches {
+            assert_eq!(batch.vertices.len(), 8);
+            assert_eq!(batch.indices.len(), 12);
+        }
+        assert_eq!(list.textures.len(), 2);
+        assert!(list.textures.get(1).is_some());
+        assert!(list.textures.get(2).is_some());
+        assert!(list.validate().is_ok());
+
+        let mut mixed = UiDrawList::new();
+        let rect_a = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(8.0, 8.0)).unwrap();
+        let rect_b = Rect::new(Vec2::new(20.0, 0.0), Vec2::new(28.0, 8.0)).unwrap();
+        mixed.rect(rect_a, Color::WHITE, 0, UiShader::Rect).unwrap();
+        push_shaped_text(&mut mixed, &white, 1, [2.0, 2.0], 1.0).unwrap();
+        mixed.rect(rect_b, Color::BLUE, 0, UiShader::Rect).unwrap();
+        assert_eq!(mixed.batches.len(), 3);
+        assert_eq!(
+            mixed
+                .batches
+                .iter()
+                .map(|batch| batch.shader)
+                .collect::<Vec<_>>(),
+            vec![UiShader::Rect, UiShader::Text, UiShader::Rect]
+        );
+        assert_eq!(
+            mixed
+                .batches
+                .iter()
+                .map(|batch| batch.atlas_id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0]
+        );
+        assert_eq!(mixed.batches[0].vertices.len(), 4);
+        assert_eq!(mixed.batches[1].vertices.len(), 8);
+        assert_eq!(mixed.batches[2].vertices.len(), 4);
+        assert!(mixed.validate().is_ok());
+
+        let parsed = text_quads_in_batch(&mixed.batches[1]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].shader, UiShader::Text);
+    }
+
+    #[test]
+    fn push_shaped_text_rejects_bad_placement_geometry_and_limits_atomically() {
+        let font = kerned_font();
+        let shaped = shape_text(&font, &request("AV")).unwrap();
+        let empty = UiDrawList::new();
+
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -1.0,
+            0.2,
+            8.1,
+        ] {
+            let mut list = UiDrawList::new();
+            let error = push_shaped_text(&mut list, &shaped, 1, [0.0, 0.0], bad).unwrap_err();
+            assert!(
+                matches!(error, UiTextError::InvalidDpi),
+                "ppp {bad} must be rejected"
+            );
+            assert_eq!(list, empty);
+        }
+        for good in [MIN_DPI_SCALE, MAX_DPI_SCALE] {
+            let mut list = UiDrawList::new();
+            assert!(push_shaped_text(&mut list, &shaped, 1, [0.0, 0.0], good).is_ok());
+        }
+        for bad_origin in [
+            [f32::NAN, 0.0],
+            [0.0, f32::NAN],
+            [f32::INFINITY, 0.0],
+            [0.0, f32::NEG_INFINITY],
+        ] {
+            let mut list = UiDrawList::new();
+            let error = push_shaped_text(&mut list, &shaped, 1, bad_origin, 1.0).unwrap_err();
+            assert!(matches!(error, UiTextError::InvalidOrigin));
+            assert_eq!(list, empty);
+        }
+
+        let mut huge_rect = shaped.clone();
+        huge_rect.quads[0].rect = [f32::MAX, 0.0, f32::MAX, 10.0];
+        let mut list = UiDrawList::new();
+        let error = push_shaped_text(&mut list, &huge_rect, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(error, UiTextError::InvalidGeometry));
+        assert_eq!(list, empty);
+
+        let mut bad_uv = shaped.clone();
+        bad_uv.quads[0].uv[2] = 1.5;
+        let error = push_shaped_text(&mut list, &bad_uv, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(error, UiTextError::InvalidGeometry));
+        assert_eq!(list, empty);
+
+        let error = push_shaped_text(&mut list, &shaped, 1, [f32::MAX, f32::MAX], 2.0).unwrap_err();
+        assert!(matches!(error, UiTextError::InvalidGeometry));
+        assert_eq!(list, empty);
+
+        let mut many = shaped.clone();
+        many.quads = vec![shaped.quads[0]; 16_385];
+        let error = push_shaped_text(&mut list, &many, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(
+            error,
+            UiTextError::Ui(UiError::LimitExceeded {
+                kind: UiLimitKind::VerticesPerBatch,
+                ..
+            })
+        ));
+        assert_eq!(list, empty);
+
+        let mut too_many = shaped.clone();
+        too_many.quads = vec![shaped.quads[0]; MAX_QUADS + 1];
+        let error = push_shaped_text(&mut list, &too_many, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(error, UiTextError::TooManyQuads));
+        assert_eq!(list, empty);
+
+        let mut batches_full = UiDrawList::new();
+        let rect = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(2.0, 2.0)).unwrap();
+        for index in 0..UiLimits::DEFAULT.max_batches {
+            batches_full
+                .rect(rect, Color::WHITE, index as u32, UiShader::Rect)
+                .unwrap();
+        }
+        let batches_snapshot = batches_full.clone();
+        let error = push_shaped_text(&mut batches_full, &shaped, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(
+            error,
+            UiTextError::Ui(UiError::LimitExceeded {
+                kind: UiLimitKind::Batches,
+                ..
+            })
+        ));
+        assert_eq!(batches_full, batches_snapshot);
+
+        let mut textures_full = UiDrawList::new();
+        for index in 0..UiLimits::DEFAULT.max_textures {
+            textures_full
+                .textures_mut()
+                .request(100 + index as u32, 1, 1, TextureFormat::Alpha8)
+                .unwrap();
+        }
+        let textures_snapshot = textures_full.clone();
+        let error = push_shaped_text(&mut textures_full, &shaped, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(
+            error,
+            UiTextError::Ui(UiError::LimitExceeded {
+                kind: UiLimitKind::Textures,
+                ..
+            })
+        ));
+        assert_eq!(textures_full, textures_snapshot);
+    }
+
+    #[test]
+    fn shape_and_draw_text_and_draw_text_wrappers_register_and_draw() {
+        let font = kerned_font();
+        let shape_request = request("AV");
+        let shaper = BasicTextShaper::new();
+        let mut list = UiDrawList::new();
+        let shaped = shape_and_draw_text(
+            &font,
+            &shape_request,
+            &shaper,
+            &mut list,
+            3,
+            [4.0, 5.0],
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(shaped.quads.len(), 2);
+        assert_eq!(list.batches.len(), 1);
+        assert_eq!(list.batches[0].atlas_id, 3);
+        assert_eq!(list.batches[0].shader, UiShader::Text);
+        assert_eq!(list.batches[0].vertices.len(), 8);
+        assert_eq!(
+            list.textures.get(3).map(|entry| &entry.data),
+            Some(&shaped.atlas.texture.rgba8)
+        );
+        assert!(list.validate().is_ok());
+
+        let mut bad_list = UiDrawList::new();
+        let mut bad_ppp_request = request("AV");
+        assert!(matches!(
+            shape_and_draw_text(
+                &font,
+                &bad_ppp_request,
+                &shaper,
+                &mut bad_list,
+                3,
+                [0.0, 0.0],
+                0.0
+            ),
+            Err(UiTextError::InvalidDpi)
+        ));
+        assert_eq!(bad_list, UiDrawList::new());
+        bad_ppp_request.font_size = 0.0;
+        assert!(matches!(
+            shape_and_draw_text(
+                &font,
+                &bad_ppp_request,
+                &shaper,
+                &mut bad_list,
+                3,
+                [0.0, 0.0],
+                1.0
+            ),
+            Err(UiTextError::InvalidSize)
+        ));
+        assert_eq!(bad_list, UiDrawList::new());
+
+        let mut dpi_request = request("AV");
+        dpi_request.dpi_scale = 2.0;
+        let mut drawn = UiDrawList::new();
+        let shaped = draw_text(&font, &dpi_request, &mut drawn, [1.0, 2.0]).unwrap();
+        assert_eq!(shaped.atlas.font_size, 200.0);
+        assert_eq!(drawn.batches.len(), 1);
+        assert_eq!(drawn.batches[0].atlas_id, DEFAULT_TEXT_ATLAS_ID);
+        assert_eq!(drawn.batches[0].vertices.len(), 8);
+        let quad = shaped.quads[0];
+        let expected_x = (1.0 + quad.rect[0]) * 2.0;
+        let expected_y = (2.0 + quad.rect[1]) * 2.0;
+        approx(drawn.batches[0].vertices[0].pos.x, expected_x);
+        approx(drawn.batches[0].vertices[0].pos.y, expected_y);
+        assert_eq!(
+            drawn
+                .textures
+                .get(DEFAULT_TEXT_ATLAS_ID)
+                .map(|entry| &entry.data),
+            Some(&shaped.atlas.texture.rgba8)
+        );
+        assert!(drawn.validate().is_ok());
+    }
+
+    #[test]
+    fn rendered_shaped_text_is_visible_deterministic_and_preserves_background() {
+        let font = kerned_font();
+        let shaped = shape_text(&font, &request("AV")).unwrap();
+        let origin = [2.0, 2.0];
+        let mut list = UiDrawList::new();
+        assert_eq!(
+            push_shaped_text(&mut list, &shaped, DEFAULT_TEXT_ATLAS_ID, origin, 1.0).unwrap(),
+            2
+        );
+        let mut atlases = BTreeMap::new();
+        for request in list.textures.iter() {
+            assert_eq!(request.format, TextureFormat::Rgba8);
+            let asset =
+                TextureAsset::new(request.width, request.height, request.data.clone()).unwrap();
+            atlases.insert(request.atlas_id, asset);
+        }
+        assert_eq!(atlases.len(), 1);
+
+        let clear = [10, 20, 30, 255];
+        let mut first = UiSurface::new(128, 128).unwrap();
+        first.clear(clear);
+        render_draw_list(&mut first, &list, &atlases).unwrap();
+        let mut second = UiSurface::new(128, 128).unwrap();
+        second.clear(clear);
+        render_draw_list(&mut second, &list, &atlases).unwrap();
+        assert_eq!(first.rgba8(), second.rgba8());
+
+        let mut changed = 0_usize;
+        let mut bright = 0_usize;
+        for y in 0..128_u32 {
+            for x in 0..128_u32 {
+                let pixel = first.pixel(x, y).unwrap();
+                let inside = (2..102).contains(&x) && (2..102).contains(&y);
+                if inside {
+                    if pixel != clear {
+                        changed += 1;
+                    }
+                    if pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200 {
+                        bright += 1;
+                    }
+                } else {
+                    assert_eq!(pixel, clear, "background pixel ({x},{y}) changed");
+                }
+            }
+        }
+        assert!(changed > 0, "text must change pixels inside its bounds");
+        assert!(bright > 0, "white text must produce bright pixels");
     }
 }

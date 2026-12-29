@@ -1,6 +1,28 @@
 # UI-051b — Текст в `UiDrawList`: `ShapedText` → Text-квады + атлас в `TextureRequests`
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 01:07 GMT+3. Возвращено: 2026-12-30 01:09
+GMT+3. Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `ui_text.rs`: `DEFAULT_TEXT_ATLAS_ID = 1`, `UiTextError::{InvalidOrigin,
+  AtlasConflict{atlas_id}, Ui(UiError)}` (+From/source/Display),
+  `push_shaped_text` (валидация ppp `MIN..=MAX_DPI_SCALE`/origin;
+  пустой текст — 0 без запроса; Text-квады `(origin+rect)*ppp`, UV/цвет из
+  TextQuad, индексы [0,1,2,0,2,3], `UiDrawList::push_quad`; атлас
+  `TextureRequest` Rgba8 с дедупликацией и точной проверкой конфликта
+  формата/размера/данных; атомарный preflight бюджетов до мутаций),
+  `shape_and_draw_text`, `draw_text` (BasicTextShaper, ppp=request.dpi_scale).
+- 21 тест `ui_text::` (AV ppp 1/2, вершины/UV/цвета/индексы/батч/TextureRequest,
+  повтор без дубля, конфликты размера/данных/формата без мутаций, пустой текст,
+  порядок Text A/Text B/Text A и Rect→Text→Rect, ошибки ppp/origin/overflow/
+  UV/TooManyQuads/лимиты Batches/Textures/VerticesPerBatch с атомарностью,
+  обёртки, end-to-end `ui_render::render_draw_list` с пикселями текста и
+  детерминизмом); `cargo test --lib` — 441 passed; `cargo clippy --lib
+  --tests -- -D warnings` — 0 ошибок.
+- Принятые соглашения/риски: metadata-only TextureRequest с тем же atlas_id
+  считается конфликтом; preflight дублирует проверки `UiDrawList`/`Textures`
+  (при изменении их лимитов синхронизировать; покрыто тестами).
 Основание: UI-051a (`ui_text.rs` — `ShapedText`/`TextQuad`/`TextShaper`),
 UI-050 (`ui_core.rs` — `UiDrawList`/`UiQuad`/`UiShader::Text`/`TextureRequests`),
 UI-054a (`ui_render.rs` — headless рендер текста по alpha-атласу). Зависит от
