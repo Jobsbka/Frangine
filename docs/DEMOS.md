@@ -14,7 +14,21 @@
 - Скриншоты: `%TEMP%\opencode\gui\shots\showcase_3.png`, `showcase_4.png`.
 - Цель: показать, что 3D/ассеты/свет/GA уже работают.
 
-## DEMO-002 — играбельное 3D-демо с главным меню (следующая цель)
+## DEMO-002 — играбельное 3D-демо с главным меню (сделано 30.12.2026)
+
+**Реализовано** в `3tone/examples/arena_demo.rs` (`cargo run --example
+arena_demo`): «3Tone Arena — DEMO-002» — сбор энергетических орбов и
+уклонение от мин на 3D-арене; главное меню (PLAY/CONTROLS/QUIT) поверх
+живой 3D-сцены на реальном UI (`ui_immediate` + `ui_text` + `Renderer::
+submit_ui` с alpha blend), HUD (SCORE/TIME/LIVES/BOOST), пауза и
+VICTORY/DEFEAT с рестартом; управление WASD/стрелки, Space/Shift boost,
+Esc пауза, мышь/Tab/Enter в меню. Скриншоты: `%TEMP%\opencode\gui\shots\
+arena_menu5.png`, `arena_play4.png`, `arena_boost_move.png`,
+`arena_paused.png`, `arena_result.png`, `arena_controls.png`.
+Задача: DEMO-002a (логика `arena_demo.rs`) + DEMO-002b (example); отчёт —
+`docs/tasks/DEMO-002a-arena-logic.md`, `docs/tasks/DEMO-002b-arena-example.md`.
+
+### Исходная цель DEMO-002 (выполнена)
 Подготовить и провести после закрытия необходимых UI/игровых подсистем; не
 подменять «игрушечной» имитацией. Демо должно запускаться в нативном окне,
 иметь полноценный 3D-вид и играбельную механику.

@@ -1,6 +1,50 @@
 # DEMO-002b — Нативное 3D-демо `examples/arena_demo.rs`: играбельная арена + главное меню
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после ревью и ручного прогона; полные гейты
+— в конце смены). Получено: 2026-12-30 01:22 GMT+3. Возвращено: 2026-12-30
+01:30 GMT+3. Длительность (факт): 8 мин.
+
+## Результат приёмки
+- `3tone/examples/arena_demo.rs` (~2120 строк): нативное окно 1100×720
+  «3Tone Arena — DEMO-002» через `NativeHost`/`GameApplication`.
+- Состояния Menu / Playing / Paused / Result(Won|Lost) с переходами
+  PLAY/CONTROLS/QUIT, RESUME/RESTART/MAIN MENU, PLAY AGAIN/MAIN MENU,
+  QUIT → задокументированный `quit_process()` (`std::process::exit(0)`).
+- 3D: процедурные меши/текстуры (звёздное небо на NDC-кваде z=0.98,
+  сетчатый диск 16×16, кольцо, 8 пилонов, корабль с нормалями, сферы-орбы,
+  октаэдры-мины); GA-позы `Motor::translation/rotation/compose`; lit-путь;
+  камера от третьего лица с плавным следованием; в меню облёт живой арены;
+  ресурсы грузятся один раз; `near=1.0` для корректного depth фона/арены.
+- Игрок: наклон по скорости, boost-материал, мигание при cooldown (локальный
+  таймер по факту уменьшения lives). UI: `ui_immediate::Ui` с полупрозрачной
+  темой, `ui_text::shape_text`/`push_shaped_text`, кэш 22 текстовых слотов
+  с фиксированными atlas_id и заменой `BTreeMap<u32,TextureAsset>` при смене
+  строки; меню «3TONE ARENA» + PLAY/CONTROLS/QUIT, HUD (SCORE/TIME/LIVES/
+  BOOST+полоса/подсказка), пауза, VICTORY/DEFEAT; текст центрируется и
+  рисуется после виджетов; fallback UI через `ui_render::render_to_texture`
+  + текстурированный квад при Err от GL `submit_ui`.
+- Ввод: `InputSnapshot` → `UiInput` (курсор/левая кнопка/Enter/Tab/Space/
+  Escape/стрелки, FocusGained/Lost), геймплей WASD/стрелки → move_x/move_z,
+  Space/Shift boost, Esc пауза; фиксированный шаг 1/60 с аккумулятором,
+  максимум 8 подшагов; `ArenaRun`.
+- Проверки: `rustfmt`, `cargo clippy --example arena_demo -- -D warnings`
+  — 0 ошибок (pedantic атрибутом примера), `cargo check --example arena_demo`
+  — ok, `cargo test --lib` — 492 passed; ручной прогон в окне: меню →
+  CONTROLS → PLAY → WASD+Space (BOOST ACTIVE) → Esc (PAUSED) → RESUME →
+  поражение по таймеру/жизням (DEFEAT) → MAIN MENU → QUIT (exit 0).
+  Скриншоты: `arena_menu5.png`, `arena_controls.png`, `arena_play4.png`,
+  `arena_boost_move.png`, `arena_paused.png`, `arena_result.png`,
+  `arena_menu_before_quit.png` в `%TEMP%\opencode\gui\shots\`.
+- Открытые замечания: (1) `platform_win32::Win32Window::create` задаёт
+  внешний размер окна 1100×720, клиент получается ~1084×681, а `size()`/
+  viewport сообщают 1100×720 → хит-тест UI и картинка расходятся ~5% по
+  вертикали (центры кнопок кликабельны, но у нижних зон смещение); нужно
+  исправить платформенный расчёт клиентского размера (ADR/задача);
+  (2) `ArenaRun` не имеет публичного геттера `cooldown()` — визуальный
+  cooldown в примере локальный; (3) fallback UI непрозрачен и перекрывает
+  3D — осознанное упрощение, на текущей машине GL UI-путь работает штатно.
+- Управление: меню/пауза/результат — мышь, Tab/Shift+Tab, Enter/Space,
+  Esc снимает паузу; Playing — WASD/стрелки, Space/Shift boost, Esc пауза.
 Основание: `docs/DEMOS.md` (DEMO-002), DEMO-002a (`arena_demo.rs` — логика
 готова), UI-052 (`ui_immediate`), UI-051b (`ui_text` → `UiDrawList`),
 UI-054b (`Renderer::submit_ui` — GL UI с blend/scissor/атласами), UI-054a

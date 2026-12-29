@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Playable arena example (`examples/arena_demo.rs`, DEMO-002b): native 3D
+  arena demo with main menu, controls panel, HUD, pause/result screens,
+  procedural lit meshes/textures, third-person camera, GA motor poses and UI
+  rendered through `ui_immediate`/`ui_text`/`Renderer::submit_ui` (with
+  software fallback).
 - Arena demo logic (`arena_demo.rs`, DEMO-002a): deterministic 3D arena
   collection/dodge gameplay state on GA points/motors (player movement/boost/
   bounds, orb collection and LCG respawn, bouncing hazards, lives/cooldown,
