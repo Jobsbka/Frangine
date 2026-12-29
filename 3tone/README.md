@@ -86,8 +86,8 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
 | `json.rs` | Strict RFC 8259 reader/writer with depth, length, and duplicate-key limits |
 | `runtime.rs`, `nodes.rs`, `factory.rs`, `types.rs` | Typed values (including shared texture/mesh assets), kernels, conversion registry, executor |
 | `math.rs`, `dsp.rs` | Column-major 3D math; biquad filters with allocation-free blocks |
-| `audio.rs`, `audio_nodes.rs`, `audio_graph.rs`, `audio_asset.rs`, `spatial.rs` | PCM buffers, device contracts, processors, linear audio graph/offline render, 3D spatialization, WAV import/export |
-| `assets.rs`, `baking.rs`, `resource.rs` | Texture/mesh formats, caches, graph baking/subgraph replacement, generational handles |
+| `audio.rs`, `audio_nodes.rs`, `audio_graph.rs`, `audio_asset.rs`, `spatial.rs` | PCM buffers, device contracts, processors (sine/noise/gain/pan/biquad/clip source/mixer), linear audio graph/offline render, 3D spatialization, WAV import/export |
+| `assets.rs`, `image.rs`, `baking.rs`, `resource.rs` | Texture/mesh formats, caches, dependency-free PNG/BMP/TGA image import to RGBA8, graph baking/subgraph replacement, generational handles |
 | `render.rs` | Camera math, materials, render scene, owned command buffer, resource upload/release `Renderer` contract |
 | `game.rs`, `ui.rs`, `input.rs`, `examples.rs` | Scene/objects, game loop, input state, Doodle Jump sample |
 | `headless.rs` | Software renderer, virtual host, offline audio, `HeadlessPlatform` |

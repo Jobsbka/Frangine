@@ -9,6 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use crate::image::{self, ImageError};
+
 const TEXTURE_MAGIC: &[u8; 8] = b"3TEX\0\0\0\x01";
 const MESH_MAGIC: &[u8; 8] = b"3MSH\0\0\0\x02";
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
@@ -200,12 +202,14 @@ pub enum AssetError {
     InvalidMesh,
     SizeLimit,
     PoisonedLock,
+    Image(ImageError),
 }
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "asset I/O error: {e}"),
             Self::UnsupportedFormat => f.write_str("asset format version is not supported"),
+            Self::Image(e) => write!(f, "asset image error: {e}"),
             other => write!(f, "asset error: {other:?}"),
         }
     }
@@ -214,6 +218,11 @@ impl std::error::Error for AssetError {}
 impl From<std::io::Error> for AssetError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
+    }
+}
+impl From<ImageError> for AssetError {
+    fn from(value: ImageError) -> Self {
+        Self::Image(value)
     }
 }
 
@@ -267,6 +276,31 @@ impl AssetManager {
             .map_err(|_| AssetError::PoisonedLock)?
             .insert(key, Arc::clone(&mesh));
         Ok(mesh)
+    }
+
+    /// Import an external image (PNG/BMP/TGA), convert it to RGBA8, and cache it under
+    /// the source path. The on-disk file is not rewritten; use [`Self::save_texture`]
+    /// to persist the engine's native binary texture format.
+    pub fn load_texture_image(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<Arc<TextureAsset>, AssetError> {
+        let key = cache_key(path.as_ref());
+        if let Some(asset) = self
+            .textures
+            .read()
+            .map_err(|_| AssetError::PoisonedLock)?
+            .get(&key)
+            .cloned()
+        {
+            return Ok(asset);
+        }
+        let texture = Arc::new(image::load_image(&key)?);
+        self.textures
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?
+            .insert(key, Arc::clone(&texture));
+        Ok(texture)
     }
 
     pub fn save_texture(

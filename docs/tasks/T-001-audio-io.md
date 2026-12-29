@@ -1,6 +1,6 @@
-# T-001 — Аудио IO-процессоры (черновик ТЗ)
+# T-001 — Аудио IO-процессоры
 
-Статус: todo. Приоритет P0. Кандидат на передачу субагенту после утверждения.
+Статус: done (принято 29.12.2026). Приоритет P0. Исполнитель: субагент, приёмка — владелец.
 
 ## Цель
 Дополнить `audio_graph` стадиями, необходимыми для полноценного звукового
@@ -41,3 +41,14 @@
   `cargo test --all-targets` — зелёные.
 - Unit-тесты покрывают успешные и ошибочные сценарии.
 - Публичные API документированы; обновлены CHANGELOG/README/RUST_MIGRATION.
+
+## Результат приёмки
+- `audio_nodes.rs`: `AudioClipSource` (`new`/`from_asset`/`from_wav`, prepare-time
+  конвертация каналов 1↔2 и линейный ресемплинг, loop/seek/reset, конец → нули,
+  без аллокаций в `process`), `MixerProcessor` (источники + гейны, preallocated
+  scratch, `prepare` атомарен, `process` без аллокаций; блок ограничен
+  `block_size`), `AudioNodeError::Asset`.
+- 8 новых unit-тестов (10 в audio_nodes::tests); `cargo test --all-targets` —
+  109 lib + 3 CLI passed; `cargo +1.70.0 check --all-targets` — pass.
+- Владелец принял после личного прогона fmt/clippy/test/headless-smoke и
+  просмотра diff; commit вместе с T-004.

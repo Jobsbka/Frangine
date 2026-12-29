@@ -1,12 +1,15 @@
 //! Allocation-free core audio processors corresponding to the legacy audio nodes.
 
 use crate::audio::{AudioBuffer, AudioError, AudioSpec};
+use crate::audio_asset::{AudioAsset, AudioAssetError};
 use crate::dsp::{BiquadFilter, BiquadType, DspError};
 use std::fmt;
+use std::path::Path;
 
 #[derive(Debug)]
 pub enum AudioNodeError {
     Audio(AudioError),
+    Asset(AudioAssetError),
     Dsp(DspError),
     InvalidParameter,
     SpecMismatch,
@@ -21,6 +24,11 @@ impl std::error::Error for AudioNodeError {}
 impl From<AudioError> for AudioNodeError {
     fn from(value: AudioError) -> Self {
         Self::Audio(value)
+    }
+}
+impl From<AudioAssetError> for AudioNodeError {
+    fn from(value: AudioAssetError) -> Self {
+        Self::Asset(value)
     }
 }
 impl From<DspError> for AudioNodeError {
@@ -313,9 +321,347 @@ impl AudioProcessor for BiquadProcessor {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PreparedClip {
+    spec: AudioSpec,
+    samples: Vec<f32>,
+    frames: usize,
+}
+
+fn prepare_clip(source: &AudioBuffer, target: AudioSpec) -> Result<PreparedClip, AudioNodeError> {
+    let source_spec = source.spec();
+    let source_channels = usize::from(source_spec.channels);
+    let target_channels = usize::from(target.channels);
+    if !(1..=2).contains(&source_channels) || !(1..=2).contains(&target_channels) {
+        return Err(AudioNodeError::InvalidParameter);
+    }
+    let source_frames = source.frames();
+    let frames = if source_frames == 0 || source_spec.sample_rate == target.sample_rate {
+        source_frames
+    } else {
+        let numerator = (source_frames as u128) * u128::from(target.sample_rate);
+        let denominator = u128::from(source_spec.sample_rate);
+        let resampled = (numerator + denominator - 1) / denominator;
+        usize::try_from(resampled).map_err(|_| AudioError::SizeOverflow)?
+    };
+    let total = frames
+        .checked_mul(target_channels)
+        .ok_or(AudioError::SizeOverflow)?;
+    let mut samples = vec![0.0_f32; total];
+    if source_frames == 0 {
+        return Ok(PreparedClip {
+            spec: target,
+            samples,
+            frames,
+        });
+    }
+    let source_samples = source.samples();
+    if source_spec.sample_rate == target.sample_rate {
+        for frame in 0..source_frames {
+            let source_base = frame * source_channels;
+            let target_base = frame * target_channels;
+            match (source_channels, target_channels) {
+                (1, 1) => samples[target_base] = source_samples[source_base],
+                (1, 2) => {
+                    let value = source_samples[source_base];
+                    samples[target_base] = value;
+                    samples[target_base + 1] = value;
+                }
+                (2, 1) => {
+                    samples[target_base] =
+                        0.5 * (source_samples[source_base] + source_samples[source_base + 1]);
+                }
+                (2, 2) => {
+                    samples[target_base] = source_samples[source_base];
+                    samples[target_base + 1] = source_samples[source_base + 1];
+                }
+                _ => return Err(AudioNodeError::InvalidParameter),
+            }
+        }
+        return Ok(PreparedClip {
+            spec: target,
+            samples,
+            frames,
+        });
+    }
+    let ratio = f64::from(source_spec.sample_rate) / f64::from(target.sample_rate);
+    let last_source_frame = source_frames - 1;
+    for frame in 0..frames {
+        let position = frame as f64 * ratio;
+        let index = position.floor() as usize;
+        let (frame0, frame1, fraction) = if index >= last_source_frame {
+            (last_source_frame, last_source_frame, 0.0)
+        } else {
+            (index, index + 1, position - index as f64)
+        };
+        let target_base = frame * target_channels;
+        let read = |source_frame: usize, channel: usize| -> f64 {
+            f64::from(source_samples[source_frame * source_channels + channel])
+        };
+        let interpolate = |channel: usize| -> f32 {
+            let a = read(frame0, channel);
+            let b = read(frame1, channel);
+            (a + (b - a) * fraction) as f32
+        };
+        match (source_channels, target_channels) {
+            (1, 1) => samples[target_base] = interpolate(0),
+            (1, 2) => {
+                let value = interpolate(0);
+                samples[target_base] = value;
+                samples[target_base + 1] = value;
+            }
+            (2, 1) => {
+                samples[target_base] = 0.5 * (interpolate(0) + interpolate(1));
+            }
+            (2, 2) => {
+                samples[target_base] = interpolate(0);
+                samples[target_base + 1] = interpolate(1);
+            }
+            _ => return Err(AudioNodeError::InvalidParameter),
+        }
+    }
+    Ok(PreparedClip {
+        spec: target,
+        samples,
+        frames,
+    })
+}
+
+/// Audio source that replays an in-memory [`AudioAsset`].
+///
+/// [`AudioProcessor::prepare`] converts the channel layout and resamples the clip once;
+/// [`AudioProcessor::process`] only copies precomputed output frames and never allocates.
+#[derive(Clone, Debug)]
+pub struct AudioClipSource {
+    asset: AudioAsset,
+    prepared: Option<PreparedClip>,
+    position: usize,
+    looping: bool,
+}
+
+impl AudioClipSource {
+    #[must_use]
+    pub fn new(asset: AudioAsset) -> Self {
+        Self {
+            asset,
+            prepared: None,
+            position: 0,
+            looping: false,
+        }
+    }
+
+    #[must_use]
+    pub fn from_asset(asset: AudioAsset) -> Self {
+        Self::new(asset)
+    }
+
+    pub fn from_wav(path: impl AsRef<Path>) -> Result<Self, AudioNodeError> {
+        Ok(Self::new(AudioAsset::load_wav(path)?))
+    }
+
+    #[must_use]
+    pub fn is_looping(&self) -> bool {
+        self.looping
+    }
+
+    pub fn set_loop(&mut self, looping: bool) {
+        self.looping = looping;
+    }
+
+    /// Set the playback position in output frames. Positions up to the clip length are
+    /// accepted; seeking past the end fails with [`AudioNodeError::InvalidParameter`].
+    pub fn seek_frame(&mut self, frame: usize) -> Result<(), AudioNodeError> {
+        let clip = self.prepared.as_ref().ok_or(AudioNodeError::NotPrepared)?;
+        if frame > clip.frames {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        self.position = frame;
+        Ok(())
+    }
+}
+
+impl AudioProcessor for AudioClipSource {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        self.prepared = None;
+        self.position = 0;
+        let spec = spec.validate()?;
+        let prepared = prepare_clip(self.asset.buffer(), spec)?;
+        self.prepared = Some(prepared);
+        Ok(())
+    }
+
+    fn process(&mut self, output: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let clip = self.prepared.as_ref().ok_or(AudioNodeError::NotPrepared)?;
+        if output.spec() != clip.spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let channels = usize::from(clip.spec.channels);
+        if clip.frames == 0 {
+            output.clear();
+            self.position = 0;
+            return Ok(());
+        }
+        let frame_count = output.frames();
+        let output_samples = output.samples_mut();
+        for frame in 0..frame_count {
+            let target_start = frame * channels;
+            if self.position >= clip.frames {
+                if self.looping {
+                    self.position = 0;
+                } else {
+                    output_samples[target_start..target_start + channels].fill(0.0);
+                    continue;
+                }
+            }
+            let source_start = self.position * channels;
+            output_samples[target_start..target_start + channels]
+                .copy_from_slice(&clip.samples[source_start..source_start + channels]);
+            self.position += 1;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.position = 0;
+    }
+}
+
+struct MixerSource {
+    processor: Box<dyn AudioProcessor>,
+    gain: f32,
+}
+
+/// Mixes several prepared processors into one output block with per-source gains.
+pub struct MixerProcessor {
+    sources: Vec<MixerSource>,
+    spec: Option<AudioSpec>,
+    scratch: Option<AudioBuffer>,
+}
+
+impl MixerProcessor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sources: Vec::new(),
+            spec: None,
+            scratch: None,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    /// Append a source with a linear gain. Adding a source invalidates preparation.
+    pub fn add_source(
+        &mut self,
+        processor: impl AudioProcessor + 'static,
+        gain: f32,
+    ) -> Result<(), AudioNodeError> {
+        if !gain.is_finite() {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        self.sources.push(MixerSource {
+            processor: Box::new(processor),
+            gain,
+        });
+        self.spec = None;
+        self.scratch = None;
+        Ok(())
+    }
+
+    pub fn set_gain(&mut self, index: usize, gain: f32) -> Result<(), AudioNodeError> {
+        if !gain.is_finite() {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        let source = self
+            .sources
+            .get_mut(index)
+            .ok_or(AudioNodeError::InvalidParameter)?;
+        source.gain = gain;
+        Ok(())
+    }
+
+    /// Remove all sources and invalidate preparation.
+    pub fn clear_sources(&mut self) {
+        self.sources.clear();
+        self.spec = None;
+        self.scratch = None;
+    }
+}
+
+impl Default for MixerProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioProcessor for MixerProcessor {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        self.spec = None;
+        self.scratch = None;
+        let spec = spec.validate()?;
+        let scratch = AudioBuffer::new(spec, usize::from(spec.block_size))?;
+        for source in &mut self.sources {
+            source.processor.prepare(spec)?;
+        }
+        self.scratch = Some(scratch);
+        self.spec = Some(spec);
+        Ok(())
+    }
+
+    fn process(&mut self, output: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.spec.ok_or(AudioNodeError::NotPrepared)?;
+        if output.spec() != spec || output.frames() > usize::from(spec.block_size) {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        output.clear();
+        let scratch = self.scratch.as_mut().ok_or(AudioNodeError::NotPrepared)?;
+        scratch.resize(output.frames(), true)?;
+        let sample_count = output.samples().len();
+        for source in &mut self.sources {
+            scratch.clear();
+            source.processor.process(scratch)?;
+            let gain = source.gain;
+            for (out, sample) in output
+                .samples_mut()
+                .iter_mut()
+                .zip(&scratch.samples()[..sample_count])
+            {
+                *out += sample * gain;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        for source in &mut self.sources {
+            source.processor.reset();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(extension: &str) -> std::path::PathBuf {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "threetone-audio-nodes-{}-{id}.{extension}",
+            std::process::id()
+        ))
+    }
+
     fn spec() -> AudioSpec {
         AudioSpec {
             sample_rate: 48_000,
@@ -344,5 +690,312 @@ mod tests {
         Panner::new(-1.0).unwrap().process(&mut b).unwrap();
         assert!(b.samples()[0] > 0.0);
         assert_eq!(b.samples()[1], 0.0);
+    }
+
+    fn buffer_with_samples(spec: AudioSpec, samples: &[f32]) -> AudioBuffer {
+        let frames = samples.len() / usize::from(spec.channels);
+        let mut buffer = AudioBuffer::new(spec, frames).unwrap();
+        buffer.samples_mut().copy_from_slice(samples);
+        buffer
+    }
+
+    fn mono_spec(sample_rate: u32, block_size: u16) -> AudioSpec {
+        AudioSpec {
+            sample_rate,
+            channels: 1,
+            block_size,
+        }
+    }
+
+    #[test]
+    fn clip_source_plays_truncates_loops_seeks_and_resets() {
+        let clip_spec = mono_spec(8_000, 4);
+        let asset = AudioAsset::new(buffer_with_samples(clip_spec, &[0.1, 0.2, 0.3, 0.4]));
+        let mut source = AudioClipSource::new(asset);
+        let mut output = AudioBuffer::new(clip_spec, 6).unwrap();
+        output.samples_mut().fill(9.0);
+        assert!(matches!(
+            source.process(&mut output),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        assert!(matches!(
+            source.seek_frame(1),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        source.prepare(clip_spec).unwrap();
+        source.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[0.1, 0.2, 0.3, 0.4, 0.0, 0.0]);
+
+        let mut tail = AudioBuffer::new(clip_spec, 3).unwrap();
+        tail.samples_mut().fill(7.0);
+        source.process(&mut tail).unwrap();
+        assert_eq!(tail.samples(), &[0.0, 0.0, 0.0]);
+
+        source.set_loop(true);
+        assert!(source.is_looping());
+        source.reset();
+        let mut looped = AudioBuffer::new(clip_spec, 6).unwrap();
+        source.process(&mut looped).unwrap();
+        assert_eq!(looped.samples(), &[0.1, 0.2, 0.3, 0.4, 0.1, 0.2]);
+
+        source.reset();
+        let mut one = AudioBuffer::new(clip_spec, 1).unwrap();
+        source.process(&mut one).unwrap();
+        assert_eq!(one.samples(), &[0.1]);
+        source.seek_frame(2).unwrap();
+        let mut seeking = AudioBuffer::new(clip_spec, 3).unwrap();
+        source.process(&mut seeking).unwrap();
+        assert_eq!(seeking.samples(), &[0.3, 0.4, 0.1]);
+        assert!(matches!(
+            source.seek_frame(5),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+    }
+
+    #[test]
+    fn clip_source_rejects_spec_mismatch_and_invalid_specs() {
+        let clip_spec = mono_spec(8_000, 4);
+        let asset = AudioAsset::new(buffer_with_samples(clip_spec, &[0.5, 0.5]));
+        let mut source = AudioClipSource::from_asset(asset);
+        source.prepare(clip_spec).unwrap();
+        let wrong = AudioSpec {
+            channels: 2,
+            ..clip_spec
+        };
+        let mut output = AudioBuffer::new(wrong, 2).unwrap();
+        assert!(matches!(
+            source.process(&mut output),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+        let invalid = AudioSpec {
+            sample_rate: 0,
+            ..clip_spec
+        };
+        assert!(matches!(
+            source.prepare(invalid),
+            Err(AudioNodeError::Audio(AudioError::InvalidSampleRate))
+        ));
+        assert!(matches!(
+            source.process(&mut output),
+            Err(AudioNodeError::NotPrepared)
+        ));
+    }
+
+    #[test]
+    fn clip_source_handles_empty_clip_and_unsupported_channels() {
+        let clip_spec = mono_spec(8_000, 4);
+        let empty = AudioAsset::new(AudioBuffer::new(clip_spec, 0).unwrap());
+        let mut source = AudioClipSource::new(empty);
+        source.set_loop(true);
+        source.prepare(clip_spec).unwrap();
+        let mut output = AudioBuffer::new(clip_spec, 3).unwrap();
+        output.samples_mut().fill(5.0);
+        source.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[0.0, 0.0, 0.0]);
+        source.seek_frame(0).unwrap();
+        assert!(matches!(
+            source.seek_frame(1),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+
+        let three = AudioSpec {
+            channels: 3,
+            ..clip_spec
+        };
+        let mut source = AudioClipSource::new(AudioAsset::new(AudioBuffer::new(three, 2).unwrap()));
+        assert!(matches!(
+            source.prepare(clip_spec),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        let mut source =
+            AudioClipSource::new(AudioAsset::new(AudioBuffer::new(clip_spec, 2).unwrap()));
+        assert!(matches!(
+            source.prepare(three),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+    }
+
+    #[test]
+    fn clip_source_loads_wav_and_reports_missing_files() {
+        let clip_spec = mono_spec(8_000, 4);
+        let asset = AudioAsset::new(buffer_with_samples(clip_spec, &[0.25, -0.5]));
+        let path = temp_path("wav");
+        asset.save_wav(&path).unwrap();
+        let mut source = AudioClipSource::from_wav(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        source.prepare(clip_spec).unwrap();
+        let mut output = AudioBuffer::new(clip_spec, 2).unwrap();
+        source.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[0.25, -0.5]);
+
+        let missing = temp_path("wav");
+        assert!(matches!(
+            AudioClipSource::from_wav(&missing),
+            Err(AudioNodeError::Asset(_))
+        ));
+    }
+
+    #[test]
+    fn clip_source_converts_mono_and_stereo_layouts() {
+        let mono = mono_spec(8_000, 4);
+        let stereo = AudioSpec {
+            channels: 2,
+            ..mono
+        };
+        let asset = AudioAsset::new(buffer_with_samples(mono, &[0.25, -0.5]));
+        let mut source = AudioClipSource::new(asset);
+        source.prepare(stereo).unwrap();
+        let mut output = AudioBuffer::new(stereo, 2).unwrap();
+        source.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[0.25, 0.25, -0.5, -0.5]);
+
+        let asset = AudioAsset::new(buffer_with_samples(stereo, &[1.0, -0.5, 0.25, 0.75]));
+        let mut source = AudioClipSource::new(asset);
+        source.prepare(mono).unwrap();
+        let mut output = AudioBuffer::new(mono, 2).unwrap();
+        source.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[0.25, 0.5]);
+    }
+
+    #[test]
+    fn clip_source_resamples_linearly_between_rates() {
+        let base = mono_spec(8_000, 16);
+        let up = AudioSpec {
+            sample_rate: 16_000,
+            ..base
+        };
+        let down = AudioSpec {
+            sample_rate: 4_000,
+            ..base
+        };
+        let asset = AudioAsset::new(buffer_with_samples(base, &[0.0, 0.25, 0.5, 0.75]));
+
+        let mut source = AudioClipSource::new(asset.clone());
+        source.prepare(up).unwrap();
+        let mut output = AudioBuffer::new(up, 8).unwrap();
+        source.process(&mut output).unwrap();
+        let expected_up = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.75];
+        for (actual, expected) in output.samples().iter().zip(expected_up) {
+            assert!((actual - expected).abs() < 1.0e-5);
+        }
+
+        let mut source = AudioClipSource::new(asset);
+        source.prepare(down).unwrap();
+        let mut output = AudioBuffer::new(down, 2).unwrap();
+        source.process(&mut output).unwrap();
+        for (actual, expected) in output.samples().iter().zip([0.0, 0.5]) {
+            assert!((actual - expected).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn mixer_sums_sources_with_gains_and_resets() {
+        let spec = mono_spec(8_000, 4);
+        let a = AudioClipSource::new(AudioAsset::new(buffer_with_samples(
+            spec,
+            &[1.0, 2.0, 3.0, 4.0],
+        )));
+        let b = AudioClipSource::new(AudioAsset::new(buffer_with_samples(
+            spec,
+            &[0.5, 0.5, 0.5, 0.5],
+        )));
+        let mut mixer = MixerProcessor::new();
+        assert!(mixer.is_empty());
+        assert!(matches!(
+            mixer.add_source(a.clone(), f32::NAN),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(mixer.is_empty());
+        mixer.add_source(a, 0.5).unwrap();
+        mixer.add_source(b, 2.0).unwrap();
+        assert_eq!(mixer.len(), 2);
+        assert!(!mixer.is_empty());
+
+        let mut output = AudioBuffer::new(spec, 4).unwrap();
+        assert!(matches!(
+            mixer.process(&mut output),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        mixer.prepare(spec).unwrap();
+        output.samples_mut().fill(99.0);
+        mixer.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[1.5, 2.0, 2.5, 3.0]);
+
+        mixer.reset();
+        output.samples_mut().fill(-5.0);
+        mixer.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[1.5, 2.0, 2.5, 3.0]);
+
+        mixer.set_gain(0, 0.0).unwrap();
+        mixer.reset();
+        mixer.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[1.0, 1.0, 1.0, 1.0]);
+        assert!(matches!(
+            mixer.set_gain(5, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            mixer.set_gain(0, f32::INFINITY),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+    }
+
+    #[test]
+    fn mixer_prepare_failure_keeps_it_unprepared_and_checks_spec() {
+        let mono = mono_spec(8_000, 4);
+        let mut mixer = MixerProcessor::new();
+        mixer
+            .add_source(
+                AudioClipSource::new(AudioAsset::new(buffer_with_samples(mono, &[1.0, 1.0]))),
+                1.0,
+            )
+            .unwrap();
+        mixer.add_source(Panner::new(0.0).unwrap(), 1.0).unwrap();
+        assert!(matches!(
+            mixer.prepare(mono),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        let mut output = AudioBuffer::new(mono, 2).unwrap();
+        assert!(matches!(
+            mixer.process(&mut output),
+            Err(AudioNodeError::NotPrepared)
+        ));
+
+        let stereo = AudioSpec {
+            channels: 2,
+            ..mono
+        };
+        let mut mixer = MixerProcessor::new();
+        mixer
+            .add_source(
+                AudioClipSource::new(AudioAsset::new(buffer_with_samples(stereo, &[1.0, 2.0]))),
+                1.0,
+            )
+            .unwrap();
+        mixer.prepare(stereo).unwrap();
+        let mut wrong = AudioBuffer::new(mono, 1).unwrap();
+        assert!(matches!(
+            mixer.process(&mut wrong),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+        let mut oversized = AudioBuffer::new(stereo, 5).unwrap();
+        assert!(matches!(
+            mixer.process(&mut oversized),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+
+        mixer.clear_sources();
+        assert!(mixer.is_empty());
+        assert!(matches!(
+            mixer.process(&mut AudioBuffer::new(stereo, 2).unwrap()),
+            Err(AudioNodeError::NotPrepared)
+        ));
+
+        let mut empty = MixerProcessor::default();
+        empty.prepare(mono).unwrap();
+        let mut output = AudioBuffer::new(mono, 2).unwrap();
+        output.samples_mut().fill(3.0);
+        empty.process(&mut output).unwrap();
+        assert_eq!(output.samples(), &[0.0, 0.0]);
     }
 }

@@ -34,6 +34,7 @@ pub mod examples;
 pub mod factory;
 pub mod game;
 pub mod headless;
+pub mod image;
 pub mod input;
 pub mod json;
 pub mod math;

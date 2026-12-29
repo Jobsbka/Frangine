@@ -21,6 +21,16 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   graph-level prepare/reset/process contracts, allocation-free `process_block`, and
   offline rendering to `AudioAsset` or float32 WAV; `SpatialProcessor` adapts 3D
   spatialization to the same processor contract for stereo and mono outputs.
+- Audio IO processors (`audio_nodes.rs`): `AudioClipSource` plays an `AudioAsset`/WAV
+  clip with one-time prepare-time channel conversion and linear resampling,
+  allocation-free playback, looping, seeking, end-of-clip silence, and reset;
+  `MixerProcessor` sums multiple prepared sources with per-source gains using a
+  preallocated scratch buffer and no callback-time allocation.
+- Dependency-free image import (`image.rs`): strict PNG decoder with local
+  zlib/INFLATE (stored, fixed, dynamic Huffman), CRC-32/Adler-32 validation, PNG
+  filters 0-4, palette/tRNS and 8-bit color types; BMP 24/32-bit and TGA
+  uncompressed/RLE (true-color and grayscale) decoders; `AssetManager::load_texture_image`
+  converts imported images to cached `TextureAsset` RGBA8 data.
 - Assets and resources: versioned mesh v2 (with per-vertex UVs) and RGBA8 texture
   formats, typed concurrent caches, filesystem persistence, and generational handles.
 - Renderer contracts: owned command buffer, render scenes, materials, texture sampling,
