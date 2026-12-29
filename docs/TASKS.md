@@ -22,7 +22,7 @@
 | T-021 | Процедурная текстура шума (NoiseTexture) | P2 | done | `docs/tasks/T-021-noise-texture.md` | Принято локально 29.12.2026, 17 тестов nodes |
 | T-022 | Валидация и запись RenderScene в CommandBuffer | P1 | done | `docs/tasks/T-022-render-scene-record.md` | Принято локально 29.12.2026, 4 теста render |
 | T-023 | Атлас глифов шрифта (FontAtlas) | P2 | done | `docs/tasks/T-023-font-atlas.md` | Принято локально 29.12.2026, 4 теста font |
-| T-024 | Шейдерный путь в GL-рендерере с fallback | P1 | review | `docs/tasks/T-024-gl-shader-path.md` | Принят локально; живой GL проверить в полном гейте ~02:40 |
+| T-024 | Шейдерный путь в GL-рендерере с fallback | P1 | done | `docs/tasks/T-024-gl-shader-path.md` | Принято + native GL 02:40 ok (native-smoke/render-check; fallback не понадобился) |
 | T-027 | PNG 1/2/4-bit palette/gray | P1 | done | `docs/tasks/T-027-png-lowbit.md` | Принято локально 29.12.2026; реальный 4-bit PNG импортируется |
 | T-025 | Валидация команд CommandBuffer | P2 | done | `docs/tasks/T-025-command-validation.md` | Принято локально 29.12.2026 |
 | T-026 | Fix PNG dynamic Huffman + проверка на реальных PNG | P0 | done | `docs/tasks/T-026-png-dynamic-fix.md` | Bugfix 29.12.2026: реальные PNG декодируются; 10 тестов image |
@@ -67,7 +67,7 @@
 | T-030 | UI-модель и draw list (CPU): items, z-order, visibleMode, hit-test, layout | P1 | todo | `docs/tasks/T-030-ui-model.md` | Идея из легаси `nodes/uin` |
 | T-030b | UI Renderer adapter (headless + GL) | P1 | todo | `docs/tasks/T-030b-ui-renderer.md` | Зависит от T-030 |
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |
-| T-032 | Mesh v3: нормали, OBJ vn, lit-шейдеры и GL lit-путь с fallback | P1 | done | `docs/tasks/T-032-mesh-normals-lighting.md` | Принято 30.12.2026; 215 lib-тестов; native GL проверить в 02:40 |
+| T-032 | Mesh v3: нормали, OBJ vn, lit-шейдеры и GL lit-путь с fallback | P1 | done | `docs/tasks/T-032-mesh-normals-lighting.md` | Принято 30.12.2026; native GL подтверждён 02:40 (render-check + DEMO-002b) |
 | T-033 | Spatial audio: Doppler + скорость звука | P2 | done | \docs/tasks/T-042-spatial-doppler.md\ | Закрыто в T-042 (30.12.2026); авторесемплинг — отдельная задача |
 | T-034 | AssetManager: search paths, unified auto-load, cache management | P2 | done | `docs/tasks/T-034-asset-pipeline.md` | Принято 29.12.2026; 18 тестов assets |
 | T-035 | Execution backends: fixed-step/frame-barrier/adaptive + sandbox/timeouts | P2 | todo | — | Идея из ArxCore/ArxOrxtr; не ломать DAG |

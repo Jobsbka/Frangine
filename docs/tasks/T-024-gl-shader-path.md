@@ -1,7 +1,17 @@
 # T-024 — Шейдерный путь в GL-рендерере с fallback
 
-Статус: accepted locally / needs native verification (29.12.2026; native
-проверка — в полном гейте ~02:40). P1.
+Статус: done (native GL проверен в полном гейте 30.12.2026 02:40 GMT+3).
+P1.
+
+## Результат полного гейта (30.12.2026 02:40)
+- `cargo run -- native-smoke-no-audio 3` — ok (`smoke: presented 3 frames on
+  win32 (no-audio)`), `native-render-check` — ok (`win32 default
+  center=rgba(64,255,64,255) corner=rgba(5,5,13,255) offscreen center=...
+  corner=...`); живой шейдерный путь (включая lit/UI `submit_ui`) работает,
+  fallback не потребовался; `cargo test --all-targets` — 562 lib + 6 CLI,
+  `cargo +1.70.0 check --all-targets` — ok.
+- Дополнительно DEMO-002b (`examples/arena_demo.rs`) и UI-демо проверены на
+  живом GL (скриншоты в журнале смены); T-032 lit-путь также подтверждён.
 Исполнитель: субагент, приёмка — владелец.
 Получено: 2026-12-29 23:31 GMT+3. Возвращено: 2026-12-29 23:32 GMT+3.
 Длительность (факт): 1 мин.
