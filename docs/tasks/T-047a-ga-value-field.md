@@ -1,6 +1,33 @@
 # T-047a — GA-объектная алгебра: GaValue, GaField (сетка), GaOperator, JSON
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 00:34 GMT+3. Возвращено: 2026-12-30 00:37
+GMT+3. Длительность (факт): 3 мин.
+
+## Результат приёмки
+- `ga_field.rs`: `DomainRole` (Geometry/Space/Light/Sound/Animation/Ui/Generic,
+  строгий parse/as_str), `GaValue` (приватные Pga3d+role, finite-валидация,
+  JSON schema 1 `{schema,role,coeffs[16]}` со строгим разбором/отказами),
+  `GaField` (3D-сетка, dims 1..=64, лимит 65 536 сэмплов, checked total,
+  finite origin/spacing>0, `index = x + y*nx + z*nx*ny`, `new/from_fn/get/set/
+  contains/sample_nearest/sample_trilinear` с edge clamp и трилинейной
+  интерполяцией через GA scale/add без аллокаций, точный узел возвращается
+  без интерполяции), `GaOperator` (object-safe) + `MotorOperator` (валидация/
+  нормализация мотора, роль-проверка, сэндвич через `apply_multivector`) +
+  `apply_operator`, `GaFieldError` (`Display + Error + source`, +`InvalidMotor`
+  для `GaError`).
+- Соглашения задокументированы: порядок индекса z-outer/y/x, clamp вне поля,
+  `round` half away from zero для nearest, JSON strict/неизвестные ключи
+  отклоняются, `GaField` JSON отложен на T-051/позже.
+- 28 тестов `ga_field::` (роли, валидация, границы/лимиты, индекс/доступ,
+  nearest/trilinear аналитика/clamp/overflow, set атомарность, JSON
+  round-trip/отказы, мотор-оператор/роли/полиморфизм, Display/source);
+  `cargo test --lib` — 314 passed; `cargo clippy --lib --tests -- -D warnings`
+  — 0 ошибок.
+- Замечание ревью: веса трилинейной интерполяции считаются в f64 и
+  приводятся к f32 по углам (возможна разница в 1 ulp от идеальной суммы 1,
+  тесты используют допуск) — приемлемо для CPU-эталона; `Pga3d::scale/add`
+  checked-проверки ловят overflow.
 Основание: `docs/GA_OBJECT_ALGEBRA.md`, `docs/ADR/ADR-013-ga-object-algebra.md`
 (T-047 — контракт/спецификация; этот инкремент — базовые типы без доменной
 физики). Зависит от T-040/T-043/T-048/T-049 (done).

@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA values/fields/operators (`ga_field.rs`): `DomainRole`, `GaValue` with
+  strict schema-1 JSON, `GaField` dense 3D PGA3D grid (limits, validated
+  geometry, nearest/trilinear allocation-free sampling with edge clamp),
+  object-safe `GaOperator` and `MotorOperator` role-remapping sandwich.
 - Spatial Doppler (`spatial.rs`): `Spatializer` speed of sound, Doppler
   enable flag, listener/source velocities and GA-based `doppler_factor()` with
   analytic sign convention, clamping and typed errors; `SpatialProcessor`

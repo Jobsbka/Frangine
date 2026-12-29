@@ -36,6 +36,7 @@ pub mod factory;
 pub mod font;
 pub mod ga;
 pub mod ga_acoustics;
+pub mod ga_field;
 pub mod ga_lighting;
 pub mod game;
 pub mod headless;
