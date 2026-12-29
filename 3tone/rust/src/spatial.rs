@@ -7,7 +7,8 @@
 
 use std::fmt;
 
-use crate::audio::{AudioBuffer, AudioError};
+use crate::audio::{AudioBuffer, AudioError, AudioSpec};
+use crate::audio_nodes::{AudioNodeError, AudioProcessor};
 
 pub type Point3 = [f32; 3];
 
@@ -255,6 +256,75 @@ impl Spatializer {
         }
         Ok(())
     }
+}
+
+/// In-place [`AudioProcessor`] wrapper: downmixes any interleaved input layout to mono,
+/// spatializes it with the configured listener/source pose, and writes stereo (or averaged
+/// mono when the output spec has one channel) without allocating during `process`.
+pub struct SpatialProcessor {
+    spatializer: Spatializer,
+    spec: Option<AudioSpec>,
+}
+
+impl SpatialProcessor {
+    #[must_use]
+    pub fn new(spatializer: Spatializer) -> Self {
+        Self {
+            spatializer,
+            spec: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn spatializer(&self) -> &Spatializer {
+        &self.spatializer
+    }
+
+    pub fn set_listener_position(&mut self, position: Point3) -> Result<(), SpatialError> {
+        self.spatializer.set_listener_position(position)
+    }
+
+    pub fn set_listener_orientation(
+        &mut self,
+        forward: Point3,
+        up: Point3,
+    ) -> Result<(), SpatialError> {
+        self.spatializer.set_listener_orientation(forward, up)
+    }
+
+    pub fn set_source_position(&mut self, position: Point3) -> Result<(), SpatialError> {
+        self.spatializer.set_source_position(position)
+    }
+}
+
+impl AudioProcessor for SpatialProcessor {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        let spec = spec.validate()?;
+        self.spec = Some(spec);
+        Ok(())
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.spec.ok_or(AudioNodeError::NotPrepared)?;
+        if buffer.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let channels = usize::from(spec.channels);
+        let gains = self.spatializer.gains();
+        for row in buffer.samples_mut().chunks_exact_mut(channels) {
+            let mono = row.iter().sum::<f32>() / channels as f32;
+            if channels >= 2 {
+                row[0] = mono * gains.left;
+                row[1] = mono * gains.right;
+                row[2..].fill(0.0);
+            } else {
+                row[0] = (mono * gains.left + mono * gains.right) * 0.5;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {}
 }
 
 #[cfg(test)]

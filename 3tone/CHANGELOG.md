@@ -17,6 +17,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   sine/noise sources, gain, mixing, constant-power panning, per-channel biquads with
   allocation-free block processing, and 3D spatialization (distance/rear attenuation and
   constant-power stereo panning).
+- Linear audio processing graph (`audio_graph.rs`): ordered `AudioProcessor` stages,
+  graph-level prepare/reset/process contracts, allocation-free `process_block`, and
+  offline rendering to `AudioAsset` or float32 WAV; `SpatialProcessor` adapts 3D
+  spatialization to the same processor contract for stereo and mono outputs.
 - Assets and resources: versioned mesh v2 (with per-vertex UVs) and RGBA8 texture
   formats, typed concurrent caches, filesystem persistence, and generational handles.
 - Renderer contracts: owned command buffer, render scenes, materials, texture sampling,
