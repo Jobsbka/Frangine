@@ -59,6 +59,18 @@
       macOS-адаптер.
 - [ ] Нагрузочные/визуальные проверки, скриншот-тесты.
 
+### UI-направление (ADR-012, исследование `docs/UI_RESEARCH.md`)
+- [ ] UI-050 `ui_core` (UiInput/UiId/UiMemory/DrawList+UiBatch/SideEffects,
+      input routing, темы, headless-тесты).
+- [ ] UI-051 текст UI (FontAtlas/layout_text → квады, TextShaper facade, DPI).
+- [ ] UI-052 `ui_immediate` (Context/Ui/Memory, виджеты, фокус).
+- [ ] UI-053 `dock` (split-дерево, панели, tabs, drag/resize, JSON).
+- [ ] UI-054 `ui_render` (UI batch в Renderer, GL/headless, scissor/blend).
+- [ ] UI-055/056 `ui_hud` retained (дерево/ECS, layout, состояния, анимации,
+      bindings, сериализация).
+- [ ] UI-057 `node_editor` (Werkkzeug-style граф: pan/zoom, ноды/связи,
+      hit-test, drag, миникарта).
+
 ### Фаза 4. Игра, UI, тулинг — частично
 - [x] Scene JSON (schema 1, транзакционная загрузка, ID/transform инварианты),
       Headless DoodleJump, UI Button/Slider/layout, TextLayout/FontAtlas.

@@ -43,6 +43,14 @@
 | T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | todo | `docs/tasks/T-044-ga-scene-camera.md` | ADR-011 п.5; черновик, декомпозиция после T-043 |
 | T-045 | Миграция звука/пространственных формул на GA (позы, направления, затухание, панорама) | P0 | todo | `docs/tasks/T-045-ga-audio.md` | ADR-011 п.5; после T-043 |
 | T-046 | GA в DSL/редакторе/узлах (мультивекторы как первоклассные значения) | P1 | todo | — | ADR-011 п.5 |
+| UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | todo | `docs/UI_RESEARCH.md` | ADR-012; первый UI-инкремент |
+| UI-051 | Текст для UI: FontAtlas/layout_text → глифовые квады, TextShaper facade, DPI | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050 |
+| UI-052 | `ui_immediate`: Context/Ui/Memory, базовые виджеты, фокус/шорткаты | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
+| UI-053 | `dock`: split-дерево, PanelId, tabs, drag/resize/close, JSON persistence | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-052 |
+| UI-054 | `ui_render`: UI batch путь в Renderer (headless+GL), scissor/blend/atlas | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050; native гейт |
+| UI-055 | `ui_hud` retained: дерево/ECS, anchors/flex/grid, стили, текст/картинки, сериализация | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
+| UI-056 | HUD states/animations: состояния/переходы, tween/easing/spring/timeline, bindings | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-055 |
+| UI-057 | `node_editor`: pan/zoom, ноды/связи, hit-test, drag/selection/marquee/minimap | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-051/052 |
 | T-030 | UI-модель и draw list (CPU): items, z-order, visibleMode, hit-test, layout | P1 | todo | `docs/tasks/T-030-ui-model.md` | Идея из легаси `nodes/uin` |
 | T-030b | UI Renderer adapter (headless + GL) | P1 | todo | `docs/tasks/T-030b-ui-renderer.md` | Зависит от T-030 |
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |
