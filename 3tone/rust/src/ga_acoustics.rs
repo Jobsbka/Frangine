@@ -38,7 +38,7 @@
 //!   `transmission * (1 - absorption)`. `transmission = 0` blocks the path.
 //! - **Material model**: `AcousticMaterial` fields are amplitude coefficients
 //!   in `0..=1` with `reflection + transmission + absorption <= 1 + eps`
-//!   (conservative simplex bound). For this PoC, absorption is applied as an
+//!   (conservative simplex bound). For this `PoC`, absorption is applied as an
 //!   explicit dissipative loss factor: a bounce multiplies amplitude by
 //!   `reflection * (1 - absorption)` and a transmitted wall crossing by
 //!   `transmission * (1 - absorption)`. Both factors are monotone in their
@@ -59,7 +59,7 @@
 //!   [`MAX_CANDIDATE_SEQUENCES`]; `AcousticResponse::truncated` reports whether
 //!   a limit stopped enumeration early.
 //!
-//! This is a CPU PoC, not a real-time audio callback: it allocates result
+//! This is a CPU `PoC`, not a real-time audio callback: it allocates result
 //! `Vec`s outside any audio `process` path and performs no I/O, threading, or
 //! time-dependent work.
 
@@ -861,19 +861,10 @@ fn make_contribution(
 }
 
 /// Geometric acoustic space built from mesh triangles and a surface material.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AcousticSpace {
     material: AcousticMaterial,
     triangles: Vec<AcousticTriangle>,
-}
-
-impl Default for AcousticSpace {
-    fn default() -> Self {
-        Self {
-            material: AcousticMaterial::default(),
-            triangles: Vec::new(),
-        }
-    }
 }
 
 impl AcousticSpace {
@@ -1764,7 +1755,7 @@ mod tests {
             .unwrap();
         assert_eq!(first, second);
         assert!(first.truncated);
-        assert!(first.paths().len() >= 1);
+        assert!(!first.paths().is_empty());
     }
 
     #[test]

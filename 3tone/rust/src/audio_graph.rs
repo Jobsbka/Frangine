@@ -1240,12 +1240,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn preset_from_json_rejects_malformed_and_invalid_documents() {
-        let valid = r#"{"schema_version":1,"spec":{"sample_rate":8000,"channels":2,"block_size":16},"stages":[]}"#;
-        assert!(AudioPreset::from_json(valid).is_ok());
-
-        let cases: &[(&str, &str)] = &[
+    fn invalid_preset_documents() -> &'static [(&'static str, &'static str)] {
+        &[
             ("invalid syntax", "{"),
             (
                 "trailing data",
@@ -1336,6 +1332,11 @@ mod tests {
                 "unknown filter",
                 r#"{"schema_version":1,"spec":{"sample_rate":8000,"channels":2,"block_size":16},"stages":[{"type":"biquad","filter":"all_pass","frequency":1000,"q":0.7,"gain_db":0}]}"#,
             ),
+        ]
+    }
+
+    fn invalid_stage_preset_documents() -> &'static [(&'static str, &'static str)] {
+        &[
             (
                 "spatial point wrong length",
                 r#"{"schema_version":1,"spec":{"sample_rate":8000,"channels":2,"block_size":16},"stages":[{"type":"spatial","listener_position":[0,0],"listener_forward":[0,0,-1],"listener_up":[0,1,0],"source_position":[0,0,0]}]}"#,
@@ -1364,8 +1365,19 @@ mod tests {
                 "mixer sources wrong type",
                 r#"{"schema_version":1,"spec":{"sample_rate":8000,"channels":2,"block_size":16},"stages":[{"type":"mixer","sources":{}}]}"#,
             ),
-        ];
-        for (name, text) in cases {
+        ]
+    }
+
+    #[test]
+    fn preset_from_json_rejects_malformed_and_invalid_documents() {
+        let valid = r#"{"schema_version":1,"spec":{"sample_rate":8000,"channels":2,"block_size":16},"stages":[]}"#;
+        assert!(AudioPreset::from_json(valid).is_ok());
+
+        for (name, text) in invalid_preset_documents()
+            .iter()
+            .copied()
+            .chain(invalid_stage_preset_documents().iter().copied())
+        {
             assert!(
                 AudioPreset::from_json(text).is_err(),
                 "preset parser accepted: {name}"

@@ -84,84 +84,98 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [command] if command == "native-render-check" => run_render_check(&platform()),
         [command, input, output] if command == "import-texture" => {
-            let texture = image::load_image(input)
-                .map_err(|error| format!("cannot import texture {input}: {error}"))?;
-            fs::write(output, texture.to_bytes())
-                .map_err(|error| format!("cannot write texture {output}: {error}"))?;
-            println!(
-                "imported texture: {}x{} -> {output}",
-                texture.width, texture.height
-            );
-            Ok(())
+            run_import_texture(input, output)
         }
-        [command, input, output] if command == "import-mesh" => {
-            let text = fs::read_to_string(input)
-                .map_err(|error| format!("cannot read mesh {input}: {error}"))?;
-            let mesh = MeshAsset::from_obj(&text)
-                .map_err(|error| format!("cannot import mesh {input}: {error}"))?;
-            let bytes = mesh
-                .to_bytes()
-                .map_err(|error| format!("cannot encode mesh: {error}"))?;
-            fs::write(output, bytes)
-                .map_err(|error| format!("cannot write mesh {output}: {error}"))?;
-            println!(
-                "imported mesh: {} vertices, {} indices -> {output}",
-                mesh.vertices.len(),
-                mesh.indices.len()
-            );
-            Ok(())
-        }
+        [command, input, output] if command == "import-mesh" => run_import_mesh(input, output),
         [command, input, output] if command == "export-texture" => {
-            let bytes = fs::read(input)
-                .map_err(|error| format!("cannot read texture {input}: {error}"))?;
-            let texture = threetone::assets::TextureAsset::from_bytes(&bytes)
-                .map_err(|error| format!("cannot decode texture {input}: {error}"))?;
-            image::save_png(output, &texture)
-                .map_err(|error| format!("cannot write PNG {output}: {error}"))?;
-            println!(
-                "exported texture: {}x{} -> {output}",
-                texture.width, texture.height
-            );
-            Ok(())
+            run_export_texture(input, output)
         }
         [command, output, entries @ ..] if command == "pack" => run_pack(output, entries),
         [command, path] if command == "inspect-pack" => run_inspect_pack(path),
         [command, pack, directory] if command == "unpack" => run_unpack(pack, directory),
         [command, preset, output, duration] if command == "render-audio" => {
-            let preset = AudioPreset::from_file(preset)
-                .map_err(|error| format!("cannot load audio preset {preset}: {error}"))?;
-            let seconds: f64 = duration
-                .parse()
-                .map_err(|error| format!("invalid duration {duration}: {error}"))?;
-            let mut graph = preset
-                .build()
-                .map_err(|error| format!("cannot build audio preset: {error}"))?;
-            graph
-                .render_to_wav(output, seconds)
-                .map_err(|error| format!("cannot render audio {output}: {error}"))?;
-            println!("rendered {seconds}s audio -> {output}");
-            Ok(())
+            run_render_audio(preset, output, duration)
         }
-        [command, path] if command == "validate-audio-preset" => {
-            let preset = AudioPreset::from_file(path)
-                .map_err(|error| format!("invalid audio preset {path}: {error}"))?;
-            let graph = preset
-                .build()
-                .map_err(|error| format!("cannot build audio preset {path}: {error}"))?;
-            println!(
-                "valid audio preset: {} stages, {} Hz, {} channels -> {} prepared stages",
-                preset.stages.len(),
-                preset.spec.sample_rate,
-                preset.spec.channels,
-                graph.len()
-            );
-            Ok(())
-        }
+        [command, path] if command == "validate-audio-preset" => run_validate_audio_preset(path),
         _ => Err(
             "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | export-texture <in.3tex> <out.png> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak> | unpack <pack.3pak> <dir> | render-audio <preset.json> <out.wav> <seconds> | validate-audio-preset <preset.json>"
                 .into(),
         ),
     }
+}
+
+fn run_import_texture(input: &str, output: &str) -> Result<(), String> {
+    let texture = image::load_image(input)
+        .map_err(|error| format!("cannot import texture {input}: {error}"))?;
+    fs::write(output, texture.to_bytes())
+        .map_err(|error| format!("cannot write texture {output}: {error}"))?;
+    println!(
+        "imported texture: {}x{} -> {output}",
+        texture.width, texture.height
+    );
+    Ok(())
+}
+
+fn run_import_mesh(input: &str, output: &str) -> Result<(), String> {
+    let text =
+        fs::read_to_string(input).map_err(|error| format!("cannot read mesh {input}: {error}"))?;
+    let mesh = MeshAsset::from_obj(&text)
+        .map_err(|error| format!("cannot import mesh {input}: {error}"))?;
+    let bytes = mesh
+        .to_bytes()
+        .map_err(|error| format!("cannot encode mesh: {error}"))?;
+    fs::write(output, bytes).map_err(|error| format!("cannot write mesh {output}: {error}"))?;
+    println!(
+        "imported mesh: {} vertices, {} indices -> {output}",
+        mesh.vertices.len(),
+        mesh.indices.len()
+    );
+    Ok(())
+}
+
+fn run_export_texture(input: &str, output: &str) -> Result<(), String> {
+    let bytes = fs::read(input).map_err(|error| format!("cannot read texture {input}: {error}"))?;
+    let texture = threetone::assets::TextureAsset::from_bytes(&bytes)
+        .map_err(|error| format!("cannot decode texture {input}: {error}"))?;
+    image::save_png(output, &texture)
+        .map_err(|error| format!("cannot write PNG {output}: {error}"))?;
+    println!(
+        "exported texture: {}x{} -> {output}",
+        texture.width, texture.height
+    );
+    Ok(())
+}
+
+fn run_render_audio(preset: &str, output: &str, duration: &str) -> Result<(), String> {
+    let preset = AudioPreset::from_file(preset)
+        .map_err(|error| format!("cannot load audio preset {preset}: {error}"))?;
+    let seconds: f64 = duration
+        .parse()
+        .map_err(|error| format!("invalid duration {duration}: {error}"))?;
+    let mut graph = preset
+        .build()
+        .map_err(|error| format!("cannot build audio preset: {error}"))?;
+    graph
+        .render_to_wav(output, seconds)
+        .map_err(|error| format!("cannot render audio {output}: {error}"))?;
+    println!("rendered {seconds}s audio -> {output}");
+    Ok(())
+}
+
+fn run_validate_audio_preset(path: &str) -> Result<(), String> {
+    let preset = AudioPreset::from_file(path)
+        .map_err(|error| format!("invalid audio preset {path}: {error}"))?;
+    let graph = preset
+        .build()
+        .map_err(|error| format!("cannot build audio preset {path}: {error}"))?;
+    println!(
+        "valid audio preset: {} stages, {} Hz, {} channels -> {} prepared stages",
+        preset.stages.len(),
+        preset.spec.sample_rate,
+        preset.spec.channels,
+        graph.len()
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

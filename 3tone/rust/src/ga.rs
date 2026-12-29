@@ -2693,6 +2693,36 @@ mod tests {
             && (first[2] - second[2]).abs() <= TOL
     }
 
+    fn assert_plane_transforms(translation: &Motor, combined: &Motor) {
+        // A grade-1 plane translates differently: normal stays, offset d
+        // changes (x = 0 translated by +10 in x becomes x - 10 = 0).
+        let plane = Pga3d::direction_from_vector3(Vector3::X).unwrap();
+        let moved_plane = translation.apply_multivector(&plane).unwrap();
+        let [a, b, c, d] = moved_plane.extract_plane().unwrap();
+        assert_close(a, 1.0, TOL);
+        assert_close(b, 0.0, TOL);
+        assert_close(c, 0.0, TOL);
+        assert_close(d, -10.0, TOL);
+        let moved_plane_direction = moved_plane.direction_to_vector3().unwrap();
+        assert_close(moved_plane_direction.x, 1.0, TOL);
+        assert_close(moved_plane_direction.y, 0.0, TOL);
+        assert_close(moved_plane_direction.z, 0.0, TOL);
+        assert_point_close(
+            translation.transform_direction([1.0, 0.0, 0.0]).unwrap(),
+            [1.0, 0.0, 0.0],
+            TOL,
+        );
+
+        let rotated_moved_plane = combined
+            .apply_multivector(&Pga3d::plane(1.0, 0.0, 0.0, 0.0).unwrap())
+            .unwrap();
+        let [a, b, c, d] = rotated_moved_plane.extract_plane().unwrap();
+        assert_close(a, 0.0, TOL);
+        assert_close(b, 1.0, TOL);
+        assert_close(c, 0.0, TOL);
+        assert_close(d, -20.0, TOL);
+    }
+
     #[test]
     fn ga_boundary_direction_semantics_translation_point_plane() {
         let translation = Motor::translation(10.0, 20.0, 30.0).unwrap();
@@ -2751,33 +2781,7 @@ mod tests {
             TOL,
         );
 
-        // A grade-1 plane translates differently: normal stays, offset d
-        // changes (x = 0 translated by +10 in x becomes x - 10 = 0).
-        let plane = Pga3d::direction_from_vector3(Vector3::X).unwrap();
-        let moved_plane = translation.apply_multivector(&plane).unwrap();
-        let [a, b, c, d] = moved_plane.extract_plane().unwrap();
-        assert_close(a, 1.0, TOL);
-        assert_close(b, 0.0, TOL);
-        assert_close(c, 0.0, TOL);
-        assert_close(d, -10.0, TOL);
-        let moved_plane_direction = moved_plane.direction_to_vector3().unwrap();
-        assert_close(moved_plane_direction.x, 1.0, TOL);
-        assert_close(moved_plane_direction.y, 0.0, TOL);
-        assert_close(moved_plane_direction.z, 0.0, TOL);
-        assert_point_close(
-            translation.transform_direction([1.0, 0.0, 0.0]).unwrap(),
-            [1.0, 0.0, 0.0],
-            TOL,
-        );
-
-        let rotated_moved_plane = combined
-            .apply_multivector(&Pga3d::plane(1.0, 0.0, 0.0, 0.0).unwrap())
-            .unwrap();
-        let [a, b, c, d] = rotated_moved_plane.extract_plane().unwrap();
-        assert_close(a, 0.0, TOL);
-        assert_close(b, 1.0, TOL);
-        assert_close(c, 0.0, TOL);
-        assert_close(d, -20.0, TOL);
+        assert_plane_transforms(&translation, &combined);
 
         // The ideal point w = 0 is the carrier used by transform_direction:
         // it stays ideal (cannot be dehomogenised) and matches the direction.

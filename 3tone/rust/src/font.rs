@@ -1192,7 +1192,7 @@ pub(crate) mod test_support {
     }
 
     /// Build a 4-glyph synthetic font mapping `' '`->3, `'A'`->1, `'V'`->2.
-    /// Advances are 500/600/300/250 FUnits with 1000 units per em.
+    /// Advances are 500/600/300/250 `FUnits` with 1000 units per em.
     pub(crate) fn build_font_with_kern(kern: Option<&[u8]>) -> Vec<u8> {
         let mut glyph = Vec::new();
         push_i16(&mut glyph, 1);

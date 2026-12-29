@@ -210,6 +210,55 @@ pub struct TextLayout {
     pub font_size: f32,
 }
 
+fn pair_kerning(
+    font: &Font,
+    font_size: f32,
+    left: Option<u16>,
+    right: Option<u16>,
+    ch: char,
+) -> f32 {
+    if ch == ' ' {
+        return 0.0;
+    }
+    match (left, right) {
+        (Some(left), Some(right)) => font.kerning_scaled(left, right, font_size),
+        _ => 0.0,
+    }
+}
+
+fn reflow_wrapped_tail(
+    font: &Font,
+    font_size: f32,
+    line_height: f32,
+    glyphs: &mut Vec<TextGlyph>,
+    tail: Vec<TextGlyph>,
+    line: usize,
+) -> (f32, Option<u16>) {
+    let mut new_x = 0.0_f32;
+    let mut tail_previous: Option<u16> = None;
+    for mut tail_glyph in tail {
+        let tail_kern = pair_kerning(
+            font,
+            font_size,
+            tail_previous,
+            tail_glyph.glyph,
+            tail_glyph.ch,
+        );
+        new_x += tail_kern;
+        tail_glyph.line = line;
+        tail_glyph.baseline_y = line as f32 * line_height + font_size;
+        tail_glyph.x = new_x;
+        new_x += tail_glyph.advance;
+        tail_previous = if tail_glyph.ch == ' ' || tail_glyph.glyph.is_none() {
+            None
+        } else {
+            tail_glyph.glyph
+        };
+        glyphs.push(tail_glyph);
+    }
+    (new_x, tail_previous)
+}
+
 /// Lay out text using a parsed [`Font`] with optional width-based word wrapping.
 ///
 /// Explicit `\n` starts a new line. Wrapping happens at spaces; a single word wider
@@ -234,15 +283,6 @@ pub fn layout_text(
     let mut x = 0.0_f32;
     let mut last_space: Option<(usize, usize)> = None;
     let mut previous_glyph: Option<u16> = None;
-    let pair_kerning = |left: Option<u16>, right: Option<u16>, ch: char| -> f32 {
-        if ch == ' ' {
-            return 0.0;
-        }
-        match (left, right) {
-            (Some(left), Some(right)) => font.kerning_scaled(left, right, font_size),
-            _ => 0.0,
-        }
-    };
     for ch in text.chars() {
         if ch == '\r' {
             continue;
@@ -262,34 +302,19 @@ pub fn layout_text(
                 f32::from(font.advance_width(id)) * scale
             })
         };
-        let mut kern = pair_kerning(previous_glyph, glyph, ch);
+        let mut kern = pair_kerning(font, font_size, previous_glyph, glyph, ch);
         if let Some(limit) = max_width {
             if x > 0.0 && x + kern + advance > limit {
                 if let Some((space_glyph_index, tail_start)) = last_space {
                     let tail = glyphs.split_off(tail_start);
                     glyphs.truncate(space_glyph_index);
                     line += 1;
-                    let mut new_x = 0.0_f32;
-                    let mut tail_previous: Option<u16> = None;
-                    for mut tail_glyph in tail {
-                        let tail_kern =
-                            pair_kerning(tail_previous, tail_glyph.glyph, tail_glyph.ch);
-                        new_x += tail_kern;
-                        tail_glyph.line = line;
-                        tail_glyph.baseline_y = line as f32 * line_height + font_size;
-                        tail_glyph.x = new_x;
-                        new_x += tail_glyph.advance;
-                        tail_previous = if tail_glyph.ch == ' ' || tail_glyph.glyph.is_none() {
-                            None
-                        } else {
-                            tail_glyph.glyph
-                        };
-                        glyphs.push(tail_glyph);
-                    }
+                    let (new_x, tail_previous) =
+                        reflow_wrapped_tail(font, font_size, line_height, &mut glyphs, tail, line);
                     x = new_x;
                     previous_glyph = tail_previous;
                     last_space = None;
-                    kern = pair_kerning(previous_glyph, glyph, ch);
+                    kern = pair_kerning(font, font_size, previous_glyph, glyph, ch);
                 }
             }
         }

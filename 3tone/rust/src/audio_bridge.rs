@@ -635,30 +635,7 @@ mod tests {
         assert_eq!(bridged.len(), 1);
     }
 
-    #[test]
-    fn rejects_unsupported_invalid_and_nonlinear_graphs() {
-        let mut graph = Graph::new();
-        let core_gain = graph
-            .add_node(Node::new(
-                "Gain",
-                vec!["number".into()],
-                vec!["number".into()],
-            ))
-            .unwrap();
-        assert!(matches!(
-            build_audio_graph(&graph, core_gain, spec()),
-            Err(AudioBridgeError::UnsupportedNode(_)) | Err(AudioBridgeError::InvalidPorts(_))
-        ));
-
-        let mut graph = Graph::new();
-        let bad_ports = graph
-            .add_node(Node::new("AudioGain", vec![], vec![AUDIO_PORT.into()]))
-            .unwrap();
-        assert!(matches!(
-            build_audio_graph(&graph, bad_ports, spec()),
-            Err(AudioBridgeError::InvalidPorts(_))
-        ));
-
+    fn two_input_mixer_graph() -> (Graph, NodeId) {
         let mut graph = Graph::new();
         let left = add_node(&mut graph, "AudioSine", true);
         let right = add_node(&mut graph, "AudioSine", true);
@@ -685,9 +662,37 @@ mod tests {
                 destination_port: 1,
             })
             .unwrap();
+        (graph, mixer)
+    }
+
+    #[test]
+    fn rejects_unsupported_invalid_and_nonlinear_graphs() {
+        let mut graph = Graph::new();
+        let core_gain = graph
+            .add_node(Node::new(
+                "Gain",
+                vec!["number".into()],
+                vec!["number".into()],
+            ))
+            .unwrap();
+        assert!(matches!(
+            build_audio_graph(&graph, core_gain, spec()),
+            Err(AudioBridgeError::UnsupportedNode(_) | AudioBridgeError::InvalidPorts(_))
+        ));
+
+        let mut graph = Graph::new();
+        let bad_ports = graph
+            .add_node(Node::new("AudioGain", vec![], vec![AUDIO_PORT.into()]))
+            .unwrap();
+        assert!(matches!(
+            build_audio_graph(&graph, bad_ports, spec()),
+            Err(AudioBridgeError::InvalidPorts(_))
+        ));
+
+        let (graph, mixer) = two_input_mixer_graph();
         assert!(matches!(
             build_audio_graph(&graph, mixer, spec()),
-            Err(AudioBridgeError::InvalidPorts(_)) | Err(AudioBridgeError::NonLinearGraph(_))
+            Err(AudioBridgeError::InvalidPorts(_) | AudioBridgeError::NonLinearGraph(_))
         ));
 
         let mut graph = Graph::new();
