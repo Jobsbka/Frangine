@@ -1,6 +1,42 @@
 # UI-056 — `ui_hud_anim`: анимации/твины/spring/последовательности и биндинги HUD
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 01:36 GMT+3. Возвращено: 2026-12-30 01:39 GMT+3.
+Длительность (факт): 3 мин.
+
+## Результат приёмки
+- `ui_hud_anim.rs`: `HudProperty` (Opacity/OffsetX/OffsetY/Scale),
+  `HudMotion` (opacity clamp 0..=1, scale 0.01..=100, offset finite,
+  validate/apply), `HudTween`/`HudAnimator` поверх `(HudNodeId, HudProperty)`
+  в BTreeMap: `tween` с `ga_animation::Easing` (старт от текущего значения,
+  замена активного, duration=0 мгновенно, отрицательная/NaN ->
+  InvalidDuration), `sequence` (1..=64 шага, нулевые сегменты мгновенно),
+  `spring` (semi-implicit Euler, f64 подшаг 1/120, аккумулятор остатка,
+  порог 1e-3 по позиции/скорости, лимит 256 подшагов, stiffness/damping в
+  (0,1000]), `update(dt)` (валидация finite 0..=0.5 включая паузу до
+  мутаций, dt=0 no-op, стадия+коммит — атомарно), `pause/resume`,
+  `clear_property` (сброс в default), `reset_node`, `clear`, `motion`,
+  `is_animating`, `active_count`, `active_tween`; лимиты
+  MAX_ANIMATED_NODES=1024/MAX_ACTIVE_TRACKS=4096.
+- `HudValue` (Text/Number finite/Bool), `HudData` (BTreeMap, лимиты ключей
+  128 байт/текста 4096/1024 ключей), `HudBindingKind` (Text/Visible),
+  `HudBinder` (одна привязка на (node,kind), замена при повторе, лимит
+  1024): Text из Text/Number (`format!("{n}")`), Bool для Text и не-Bool
+  для Visible -> BindingTypeMismatch, отсутствующий ключ — no-op с проверкой
+  liveness узла, `apply` двухфазный (план -> мутации, без частичных
+  изменений), unknown/stale -> UnknownNode.
+- `apply_motion`/`motion_rect`: scale вокруг центра rect + translate offset,
+  `AnimatedPlacement { placement, opacity }`; `HudAnimError: Display+Error+
+  source+From<HudError/UiError>`.
+- 23 теста `ui_hud_anim::` (tween/easing/середина/завершение/замена/
+  duration=0/ошибки dt без мутации, sequence, spring сходимость/
+  детерминизм разбиения dt/pause/resume, bindings text/number/bool/missing/
+  type error/unknown node/атомарность, apply_motion, Display/Error/source,
+  тест-страж library_source_has_no_forbidden_patterns); `cargo test --lib` —
+  541 passed; `cargo clippy --lib --tests -- -D warnings` — 0 ошибок.
+- Принятые ограничения: JSON для HudData/HudBinder/анимаций не делается
+  (не-цель); motion-записи живут до reset_node/clear; spring с порогом 1e-3
+  и bounds (0,1000]; `clear_property` сбрасывает в default.
 Основание: `docs/UI_RESEARCH.md`, ADR-012 (HUD states/animations, детерминизм
 dt, bindings health/score/menu state), `docs/tasks/UI-051-057-plan.md`
 (UI-056), UI-055 (`ui_hud.rs` — `HudNodeId`/`HudTree`/`HudPlacement`/

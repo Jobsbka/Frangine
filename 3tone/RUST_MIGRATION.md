@@ -49,6 +49,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - UI text integration (`ui_text.rs`, UI-051b): shaped glyph quads pushed into `UiDrawList` with atlas texture requests and end-to-end headless rendering.
 - Dock model (`ui_dock.rs`, UI-053): split tree/tabs/floating panels, deterministic layout and strict schema-1 JSON persistence.
 - Retained HUD tree (`ui_hud.rs`, UI-055): generational arena, anchor/flex layout, hit-testing, draw-list backgrounds and schema-1 JSON.
+- HUD animation/bindings (`ui_hud_anim.rs`, UI-056): deterministic tweens/sequences/springs, pause/resume, `HudData`/`HudBinder` text/visibility bindings and motion-to-placement helper.
 - UI GL adapter (`render.rs`, `native.rs`, `platform_gl.rs`, UI-054b): `Renderer::submit_ui` with GLSL 120 UI shader, premultiplied blend, scissor and temporary atlases; Win32/X11 wrappers forward it (live GL check done).
 - Arena demo logic (`arena_demo.rs`, DEMO-002a): deterministic 3D arena game state built on GA points/motors (movement, orbs, hazards, lives/cooldown, timer, win/lose).
 - Content kernels and asset packs: `CheckerTexture` and `TextTexture` graph kernels, `AssetNode` types `"image"`/`"obj"`, and a deterministic versioned `3PAK` archive (`pack.rs`) with CRC-32 validated blob/texture/mesh entries.
