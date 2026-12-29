@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Mesh v3 and lighting (`assets.rs`, `shader.rs`, `platform_gl.rs`): optional
+  per-vertex normals with `3MSH` v3 encoding and v2 decoding, OBJ `vn` support,
+  GLSL 120 lit shader variants (`standard_material_shader_lit`) with Lambert
+  light uniforms, and a best-effort GL lit draw path with fallback.
 - GA renderables (`render.rs`, `headless.rs`): `Renderable.transform` is a
   `Motor` pose, converted to a GPU `Mat4` only at `RenderScene::record`/
   `record_scene` boundaries with typed validation (`TransformError`/

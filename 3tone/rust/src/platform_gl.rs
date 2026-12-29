@@ -21,7 +21,7 @@ use std::ptr;
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::render::{identity, DrawCommand, Mat4, Material, Renderer};
 use crate::resource::ResourceHandle;
-use crate::shader::{standard_material_shader, ShaderProgram};
+use crate::shader::{standard_material_shader, standard_material_shader_lit, ShaderProgram};
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
 const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
@@ -48,6 +48,12 @@ const GL_COMPILE_STATUS: u32 = 0x8B81;
 const GL_LINK_STATUS: u32 = 0x8B82;
 const GL_FLOAT: u32 = 0x1406;
 const GL_UNSIGNED_INT: u32 = 0x1405;
+/// Default directional light direction: `normalize([1, 1, 1])`.
+const DEFAULT_LIGHT_DIR: [f32; 3] = [0.577_350_3, 0.577_350_3, 0.577_350_3];
+/// Default directional light colour (white).
+const DEFAULT_LIGHT_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
+/// Default ambient term so unlit sides remain visible.
+const DEFAULT_AMBIENT: [f32; 3] = [0.15, 0.15, 0.15];
 
 #[cfg(target_os = "windows")]
 #[link(name = "opengl32")]
@@ -250,6 +256,7 @@ struct ShaderApi {
     get_attrib_location: unsafe extern "system" fn(u32, *const c_char) -> c_int,
     uniform_matrix_4fv: unsafe extern "system" fn(c_int, c_int, u8, *const f32),
     uniform_4f: unsafe extern "system" fn(c_int, f32, f32, f32, f32),
+    uniform_3f: unsafe extern "system" fn(c_int, f32, f32, f32),
     uniform_1i: unsafe extern "system" fn(c_int, c_int),
     vertex_attrib_pointer: unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void),
     enable_vertex_attrib_array: unsafe extern "system" fn(u32),
@@ -304,6 +311,10 @@ impl ShaderApi {
                 "glUniform4f",
                 unsafe extern "system" fn(c_int, f32, f32, f32, f32)
             ),
+            uniform_3f: load_proc!(
+                "glUniform3f",
+                unsafe extern "system" fn(c_int, f32, f32, f32)
+            ),
             uniform_1i: load_proc!("glUniform1i", unsafe extern "system" fn(c_int, c_int)),
             vertex_attrib_pointer: load_proc!(
                 "glVertexAttribPointer",
@@ -334,15 +345,25 @@ struct GlShaderProgram {
     u_albedo: c_int,
     u_texture: c_int,
     u_use_texture: c_int,
+    u_light_dir: c_int,
+    u_light_color: c_int,
+    u_ambient: c_int,
     a_position: c_int,
     a_uv: c_int,
+    a_normal: c_int,
 }
 
 /// Compiled standard material programs and the entry points that operate on them.
+///
+/// Lit variants are best-effort: a compilation or link failure leaves the corresponding
+/// `Option` as `None` so drawing falls back to the base program (or fixed-function
+/// rendering when the base shader state itself is unavailable).
 struct ShaderState {
     api: ShaderApi,
     untextured: GlShaderProgram,
     textured: GlShaderProgram,
+    lit_untextured: Option<GlShaderProgram>,
+    lit_textured: Option<GlShaderProgram>,
 }
 
 fn compile_shader_stage(api: &ShaderApi, stage: u32, source: &str) -> Option<u32> {
@@ -380,6 +401,7 @@ fn build_shader_program(
     api: &ShaderApi,
     source: &ShaderProgram,
     textured: bool,
+    lit: bool,
 ) -> Option<GlShaderProgram> {
     let vertex = compile_shader_stage(api, GL_VERTEX_SHADER, &source.vertex)?;
     let fragment = match compile_shader_stage(api, GL_FRAGMENT_SHADER, &source.fragment) {
@@ -433,6 +455,16 @@ fn build_shader_program(
         } else {
             (-1, -1)
         };
+        let (u_light_dir, u_light_color, u_ambient, a_normal) = if lit {
+            (
+                (api.get_uniform_location)(program, b"u_light_dir\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_light_color\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_ambient\0".as_ptr().cast()),
+                (api.get_attrib_location)(program, b"a_normal\0".as_ptr().cast()),
+            )
+        } else {
+            (-1, -1, -1, -1)
+        };
         let a_position = (api.get_attrib_location)(program, b"a_position\0".as_ptr().cast());
         let a_uv = (api.get_attrib_location)(program, b"a_uv\0".as_ptr().cast());
         let valid = u_projection >= 0
@@ -440,7 +472,9 @@ fn build_shader_program(
             && u_model >= 0
             && u_albedo >= 0
             && a_position >= 0
-            && (!textured || (u_texture >= 0 && u_use_texture >= 0 && a_uv >= 0));
+            && (!textured || (u_texture >= 0 && u_use_texture >= 0 && a_uv >= 0))
+            && (!lit
+                || (u_light_dir >= 0 && u_light_color >= 0 && u_ambient >= 0 && a_normal >= 0));
         if !valid {
             (api.delete_program)(program);
             return None;
@@ -453,8 +487,12 @@ fn build_shader_program(
             u_albedo,
             u_texture,
             u_use_texture,
+            u_light_dir,
+            u_light_color,
+            u_ambient,
             a_position,
             a_uv,
+            a_normal,
         })
     }
 }
@@ -462,8 +500,10 @@ fn build_shader_program(
 impl ShaderState {
     fn load() -> Option<Self> {
         let api = ShaderApi::load()?;
-        let untextured = build_shader_program(&api, &standard_material_shader(false), false)?;
-        let Some(textured) = build_shader_program(&api, &standard_material_shader(true), true)
+        let untextured =
+            build_shader_program(&api, &standard_material_shader(false), false, false)?;
+        let Some(textured) =
+            build_shader_program(&api, &standard_material_shader(true), true, false)
         else {
             // SAFETY: program id belongs to the current context and is deleted once.
             unsafe {
@@ -471,20 +511,34 @@ impl ShaderState {
             }
             return None;
         };
+        // Lit programs are optional: any failure keeps the base shader path intact.
+        let lit_untextured =
+            build_shader_program(&api, &standard_material_shader_lit(false), false, true);
+        let lit_textured =
+            build_shader_program(&api, &standard_material_shader_lit(true), true, true);
         Some(Self {
             api,
             untextured,
             textured,
+            lit_untextured,
+            lit_textured,
         })
     }
 
     fn destroy(&self) {
         // SAFETY: program ids belong to the current context and are deleted exactly once
-        // by the renderer that owns them.
+        // by the renderer that owns them. `ShaderState` is moved out of `GlRenderer` via
+        // `Option::take`, so subsequent release calls cannot delete them again.
         unsafe {
             (self.api.use_program)(0);
             (self.api.delete_program)(self.untextured.program);
             (self.api.delete_program)(self.textured.program);
+            if let Some(program) = self.lit_untextured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.lit_textured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
         }
     }
 }
@@ -684,7 +738,21 @@ impl GlRenderer {
         let count = c_int::try_from(indices.len())
             .map_err(|_| "draw index count is too large".to_string())?;
         let api = &shaders.api;
-        let program = if texture.is_some() {
+        let mesh_normals = mesh
+            .normals()
+            .filter(|normals| normals.len() == mesh.vertices.len());
+        let lit_program = if mesh.has_normals() && mesh_normals.is_some() {
+            if texture.is_some() {
+                shaders.lit_textured.as_ref()
+            } else {
+                shaders.lit_untextured.as_ref()
+            }
+        } else {
+            None
+        };
+        let program = if let Some(program) = lit_program {
+            program
+        } else if texture.is_some() {
             &shaders.textured
         } else {
             &shaders.untextured
@@ -694,6 +762,13 @@ impl GlRenderer {
         for vertex in &mesh.vertices {
             positions.extend_from_slice(&vertex.position);
             uvs.extend_from_slice(&vertex.uv);
+        }
+        let mut normals = Vec::new();
+        if let Some(mesh_normals) = lit_program.and(mesh_normals) {
+            normals.reserve(mesh.vertices.len().saturating_mul(3));
+            for normal in mesh_normals {
+                normals.extend_from_slice(normal);
+            }
         }
         // SAFETY: the owning context is current, all arrays live until the draw returns,
         // and the program locations were validated when the program was linked.
@@ -711,6 +786,26 @@ impl GlRenderer {
                 material.albedo[2],
                 material.albedo[3],
             );
+            if lit_program.is_some() {
+                (api.uniform_3f)(
+                    program.u_light_dir,
+                    DEFAULT_LIGHT_DIR[0],
+                    DEFAULT_LIGHT_DIR[1],
+                    DEFAULT_LIGHT_DIR[2],
+                );
+                (api.uniform_3f)(
+                    program.u_light_color,
+                    DEFAULT_LIGHT_COLOR[0],
+                    DEFAULT_LIGHT_COLOR[1],
+                    DEFAULT_LIGHT_COLOR[2],
+                );
+                (api.uniform_3f)(
+                    program.u_ambient,
+                    DEFAULT_AMBIENT[0],
+                    DEFAULT_AMBIENT[1],
+                    DEFAULT_AMBIENT[2],
+                );
+            }
             if let Some(texture_id) = texture {
                 glBindTexture(GL_TEXTURE_2D, texture_id);
                 (api.uniform_1i)(program.u_texture, 0);
@@ -734,12 +829,23 @@ impl GlRenderer {
             } else {
                 None
             };
+            let normal_location = if lit_program.is_some() {
+                let location = program.a_normal as u32;
+                (api.enable_vertex_attrib_array)(location);
+                (api.vertex_attrib_pointer)(location, 3, GL_FLOAT, 0, 0, normals.as_ptr().cast());
+                Some(location)
+            } else {
+                None
+            };
             (api.draw_elements)(
                 GL_TRIANGLES,
                 count,
                 GL_UNSIGNED_INT,
                 indices.as_ptr().cast::<c_void>(),
             );
+            if let Some(location) = normal_location {
+                (api.disable_vertex_attrib_array)(location);
+            }
             if let Some(location) = uv_location {
                 (api.disable_vertex_attrib_array)(location);
             }

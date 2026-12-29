@@ -248,6 +248,85 @@ void main() {
 }
 ";
 
+/// Build the deterministic GLSL 120 lit standard material program.
+///
+/// The program keeps the [`standard_material_shader`] contract (attributes `a_position`,
+/// `a_uv`; uniforms `u_projection`, `u_view`, `u_model`, `u_albedo`, and for textured
+/// variants `u_texture`/`u_use_texture`) and adds attribute `a_normal` (`vec3`), varying
+/// `v_normal`, and the Lambert uniforms `u_light_dir`, `u_light_color`, and `u_ambient`
+/// (`vec3`). The vertex stage transforms normals with `mat3(u_model)`, which assumes a
+/// rigid model matrix (rotation and translation from GA motors, without scale). The
+/// fragment stage modulates RGB by
+/// `u_ambient + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color`.
+/// The names are `standard_lit_untextured` and `standard_lit_textured`.
+#[must_use]
+pub fn standard_material_shader_lit(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        ("standard_lit_textured", LIT_TEXTURED_FRAGMENT)
+    } else {
+        ("standard_lit_untextured", LIT_UNTEXTURED_FRAGMENT)
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: STANDARD_LIT_VERTEX.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+const STANDARD_LIT_VERTEX: &str = "\
+#version 120
+attribute vec3 a_position;
+attribute vec2 a_uv;
+attribute vec3 a_normal;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+varying vec2 v_uv;
+varying vec3 v_normal;
+void main() {
+    v_uv = a_uv;
+    v_normal = mat3(u_model) * a_normal;
+    gl_Position = u_projection * u_view * u_model * vec4(a_position, 1.0);
+}
+";
+
+const LIT_TEXTURED_FRAGMENT: &str = "\
+#version 120
+varying vec2 v_uv;
+varying vec3 v_normal;
+uniform vec4 u_albedo;
+uniform sampler2D u_texture;
+uniform int u_use_texture;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+void main() {
+    vec4 color = u_albedo;
+    if (u_use_texture != 0) {
+        color *= texture2D(u_texture, v_uv);
+    }
+    float diff = max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0);
+    color.rgb *= u_ambient + diff * u_light_color;
+    gl_FragColor = color;
+}
+";
+
+const LIT_UNTEXTURED_FRAGMENT: &str = "\
+#version 120
+varying vec2 v_uv;
+varying vec3 v_normal;
+uniform vec4 u_albedo;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+void main() {
+    vec4 color = u_albedo;
+    float diff = max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0);
+    color.rgb *= u_ambient + diff * u_light_color;
+    gl_FragColor = color;
+}
+";
+
 fn validate_source(source: &str) -> Result<(), ShaderError> {
     if source.trim().is_empty() {
         return Err(ShaderError::EmptySource);
@@ -607,6 +686,113 @@ mod tests {
         assert_eq!(
             standard_material_shader(true),
             standard_material_shader(true)
+        );
+    }
+
+    #[test]
+    fn lit_shaders_validate_reflect_and_contain_lighting() {
+        let untextured = standard_material_shader_lit(false);
+        assert_eq!(untextured.name, "standard_lit_untextured");
+        untextured.validate().unwrap();
+        let reflection = untextured.reflect().unwrap();
+        assert_eq!(
+            reflection.attributes,
+            vec![
+                "a_normal".to_owned(),
+                "a_position".to_owned(),
+                "a_uv".to_owned()
+            ]
+        );
+        assert_eq!(
+            reflection.uniforms,
+            vec![
+                "u_albedo".to_owned(),
+                "u_ambient".to_owned(),
+                "u_light_color".to_owned(),
+                "u_light_dir".to_owned(),
+                "u_model".to_owned(),
+                "u_projection".to_owned(),
+                "u_view".to_owned(),
+            ]
+        );
+        assert!(untextured.vertex.contains("attribute vec3 a_normal;"));
+        assert!(untextured
+            .vertex
+            .contains("v_normal = mat3(u_model) * a_normal;"));
+        assert!(untextured
+            .fragment
+            .contains("normalize(v_normal), normalize(u_light_dir)"));
+        assert!(untextured
+            .fragment
+            .contains("color.rgb *= u_ambient + diff * u_light_color;"));
+        assert!(!untextured.fragment.contains("texture2D"));
+        assert!(!untextured.fragment.contains("u_texture"));
+
+        let textured = standard_material_shader_lit(true);
+        assert_eq!(textured.name, "standard_lit_textured");
+        textured.validate().unwrap();
+        let reflection = textured.reflect().unwrap();
+        assert_eq!(
+            reflection.attributes,
+            vec![
+                "a_normal".to_owned(),
+                "a_position".to_owned(),
+                "a_uv".to_owned()
+            ]
+        );
+        assert_eq!(
+            reflection.uniforms,
+            vec![
+                "u_albedo".to_owned(),
+                "u_ambient".to_owned(),
+                "u_light_color".to_owned(),
+                "u_light_dir".to_owned(),
+                "u_model".to_owned(),
+                "u_projection".to_owned(),
+                "u_texture".to_owned(),
+                "u_use_texture".to_owned(),
+                "u_view".to_owned(),
+            ]
+        );
+        assert!(textured.fragment.contains("texture2D(u_texture, v_uv)"));
+        assert!(textured.fragment.contains("u_use_texture != 0"));
+        assert!(textured
+            .fragment
+            .contains("color.rgb *= u_ambient + diff * u_light_color;"));
+    }
+
+    #[test]
+    fn lit_shaders_are_deterministic_and_register_in_library() {
+        assert_eq!(
+            standard_material_shader_lit(false),
+            standard_material_shader_lit(false)
+        );
+        assert_eq!(
+            standard_material_shader_lit(true),
+            standard_material_shader_lit(true)
+        );
+        let mut library = ShaderLibrary::new();
+        library
+            .register(standard_material_shader_lit(false))
+            .unwrap();
+        library
+            .register(standard_material_shader_lit(true))
+            .unwrap();
+        assert_eq!(
+            library.names(),
+            vec!["standard_lit_textured", "standard_lit_untextured"]
+        );
+        assert_eq!(
+            library
+                .get("standard_lit_textured")
+                .map(|program| program.name.as_str()),
+            Some("standard_lit_textured")
+        );
+        assert_eq!(
+            library
+                .get("standard_lit_untextured")
+                .map(|program| program.name.as_str()),
+            Some("standard_lit_untextured")
         );
     }
 

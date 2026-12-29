@@ -13,7 +13,11 @@ use std::sync::{Arc, RwLock};
 use crate::image::{self, ImageError};
 
 const TEXTURE_MAGIC: &[u8; 8] = b"3TEX\0\0\0\x01";
-const MESH_MAGIC: &[u8; 8] = b"3MSH\0\0\0\x02";
+const MESH_MAGIC_V2: &[u8; 8] = b"3MSH\0\0\0\x02";
+const MESH_MAGIC_V3: &[u8; 8] = b"3MSH\0\0\0\x03";
+const MESH_HEADER_BYTES_V2: usize = 16;
+const MESH_HEADER_BYTES_V3: usize = 20;
+const MESH_FLAG_NORMALS: u32 = 1;
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_MESH_VERTICES: usize = MAX_ASSET_BYTES / 20;
 const MAX_MESH_INDICES: usize = MAX_ASSET_BYTES / 4;
@@ -93,38 +97,62 @@ impl Vertex3 {
     }
 }
 
+/// Validated mesh geometry with optional per-vertex normals.
+///
+/// `vertices` and `indices` stay public for compatibility; use [`Self::with_normals`]
+/// to attach normals so the one-normal-per-vertex invariant is checked. The native
+/// binary format is `3MSH` version 3; version 2 files without normals remain readable.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshAsset {
     pub vertices: Vec<Vertex3>,
+    normals: Option<Vec<[f32; 3]>>,
     pub indices: Vec<u32>,
 }
 
 impl MeshAsset {
+    /// Create a mesh without normals.
     pub fn new(vertices: Vec<Vertex3>, indices: Vec<u32>) -> Result<Self, AssetError> {
-        if vertices
-            .iter()
-            .flat_map(|v| v.position.into_iter().chain(v.uv))
-            .any(|component| !component.is_finite())
-        {
-            return Err(AssetError::InvalidMesh);
-        }
-        if indices
-            .iter()
-            .any(|&index| !matches!(usize::try_from(index), Ok(i) if i < vertices.len()))
-        {
-            return Err(AssetError::InvalidMesh);
-        }
-        Ok(Self { vertices, indices })
+        validate_mesh_data(&vertices, &indices)?;
+        Ok(Self {
+            vertices,
+            normals: None,
+            indices,
+        })
+    }
+
+    /// Attach one finite normal per vertex.
+    ///
+    /// `normals.len()` must equal `self.vertices.len()` and every component must be
+    /// finite; otherwise `InvalidMesh` is returned without producing a mesh.
+    pub fn with_normals(mut self, normals: Vec<[f32; 3]>) -> Result<Self, AssetError> {
+        validate_normals(&normals, self.vertices.len())?;
+        self.normals = Some(normals);
+        Ok(self)
+    }
+
+    /// Per-vertex normals, if the mesh carries them.
+    #[must_use]
+    pub fn normals(&self) -> Option<&[[f32; 3]]> {
+        self.normals.as_deref()
+    }
+
+    /// Whether the mesh carries per-vertex normals.
+    #[must_use]
+    pub fn has_normals(&self) -> bool {
+        self.normals.is_some()
     }
 
     /// Parse a Wavefront OBJ text mesh.
     ///
-    /// Supports `v`, `vt`, `vn` (validated but discarded), and polygonal `f` records
-    /// using 1-based or negative (relative to previously declared elements) indices in
-    /// the `v`, `v/vt`, `v//vn`, and `v/vt/vn` forms. Polygons are triangulated as a
-    /// fan around their first vertex. Every face reference emits one output vertex in
-    /// face order; references without `vt` get `[0.0, 0.0]`. Comments and unknown
-    /// directives are ignored; an OBJ without faces yields an empty mesh.
+    /// Supports `v`, `vt`, `vn`, and polygonal `f` records using 1-based or negative
+    /// (relative to previously declared elements) indices in the `v`, `v/vt`, `v//vn`,
+    /// and `v/vt/vn` forms. Polygons are triangulated as a fan around their first
+    /// vertex. Every face reference emits one output vertex in face order; references
+    /// without `vt` get `[0.0, 0.0]`. When every face reference has a `vn` normal, one
+    /// normal per output vertex is stored; when no face reference has a normal, the mesh
+    /// has no normals. Mixing references with and without a normal (within one face or
+    /// across faces) is rejected with `InvalidMesh`. Comments and unknown directives
+    /// are ignored; an OBJ without faces yields an empty mesh.
     pub fn from_obj(text: &str) -> Result<Self, AssetError> {
         Self::from_obj_limited(text, MAX_ASSET_BYTES)
     }
@@ -135,8 +163,9 @@ impl MeshAsset {
         }
         let mut positions: Vec<[f32; 3]> = Vec::new();
         let mut uvs: Vec<[f32; 2]> = Vec::new();
-        let mut normal_count: usize = 0;
+        let mut normals_store: Vec<[f32; 3]> = Vec::new();
         let mut vertices: Vec<Vertex3> = Vec::new();
+        let mut out_normals = ObjNormals::default();
         let mut indices: Vec<u32> = Vec::new();
         for raw_line in text.lines() {
             let line = raw_line.split('#').next().unwrap_or_default().trim();
@@ -174,10 +203,10 @@ impl MeshAsset {
                     if coords.len() != 3 {
                         return Err(AssetError::InvalidMesh);
                     }
-                    normal_count = normal_count
-                        .checked_add(1)
-                        .filter(|&count| count <= MAX_MESH_VERTICES)
-                        .ok_or(AssetError::SizeLimit)?;
+                    if normals_store.len() >= MAX_MESH_VERTICES {
+                        return Err(AssetError::SizeLimit);
+                    }
+                    normals_store.push([coords[0], coords[1], coords[2]]);
                 }
                 "f" => {
                     let refs: Vec<&str> = words.collect();
@@ -185,7 +214,8 @@ impl MeshAsset {
                         &refs,
                         &positions,
                         &uvs,
-                        normal_count,
+                        &normals_store,
+                        &mut out_normals,
                         &mut vertices,
                         &mut indices,
                     )?;
@@ -193,7 +223,7 @@ impl MeshAsset {
                 _ => {}
             }
         }
-        let encoded_len = 16_usize
+        let mut encoded_len = MESH_HEADER_BYTES_V3
             .checked_add(
                 vertices
                     .len()
@@ -202,10 +232,26 @@ impl MeshAsset {
             )
             .and_then(|n| n.checked_add(indices.len().checked_mul(4)?))
             .ok_or(AssetError::SizeLimit)?;
+        if out_normals.style == Some(true) {
+            encoded_len = encoded_len
+                .checked_add(
+                    out_normals
+                        .out
+                        .len()
+                        .checked_mul(12)
+                        .ok_or(AssetError::SizeLimit)?,
+                )
+                .ok_or(AssetError::SizeLimit)?;
+        }
         if encoded_len > MAX_ASSET_BYTES {
             return Err(AssetError::SizeLimit);
         }
-        Self::new(vertices, indices)
+        let mesh = Self::new(vertices, indices)?;
+        if out_normals.style == Some(true) {
+            mesh.with_normals(out_normals.out)
+        } else {
+            Ok(mesh)
+        }
     }
 
     /// Serialize this mesh into the engine's versioned native binary format.
@@ -218,10 +264,20 @@ impl MeshAsset {
         Self::decode(bytes)
     }
 
+    /// Encode the mesh into native `3MSH` version 3.
+    ///
+    /// Version 3 is always written, with the normal flag set when the mesh has normals
+    /// and clear otherwise. Version 2 files remain readable by [`Self::from_bytes`].
     fn encode(&self) -> Result<Vec<u8>, AssetError> {
+        validate_mesh_data(&self.vertices, &self.indices)?;
+        if let Some(normals) = self.normals.as_deref() {
+            validate_normals(normals, self.vertices.len())?;
+        }
         let vertex_count = u32::try_from(self.vertices.len()).map_err(|_| AssetError::SizeLimit)?;
         let index_count = u32::try_from(self.indices.len()).map_err(|_| AssetError::SizeLimit)?;
-        let byte_len = 16_usize
+        let has_normals = self.normals.is_some();
+        let flags = if has_normals { MESH_FLAG_NORMALS } else { 0 };
+        let byte_len = MESH_HEADER_BYTES_V3
             .checked_add(
                 self.vertices
                     .len()
@@ -229,14 +285,22 @@ impl MeshAsset {
                     .ok_or(AssetError::SizeLimit)?,
             )
             .and_then(|n| n.checked_add(self.indices.len().checked_mul(4)?))
+            .and_then(|n| {
+                if has_normals {
+                    n.checked_add(self.vertices.len().checked_mul(12)?)
+                } else {
+                    Some(n)
+                }
+            })
             .ok_or(AssetError::SizeLimit)?;
         if byte_len > MAX_ASSET_BYTES {
             return Err(AssetError::SizeLimit);
         }
         let mut bytes = Vec::with_capacity(byte_len);
-        bytes.extend_from_slice(MESH_MAGIC);
+        bytes.extend_from_slice(MESH_MAGIC_V3);
         bytes.extend_from_slice(&vertex_count.to_le_bytes());
         bytes.extend_from_slice(&index_count.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
         for vertex in &self.vertices {
             for component in vertex.position.into_iter().chain(vertex.uv) {
                 bytes.extend_from_slice(&component.to_le_bytes());
@@ -245,16 +309,45 @@ impl MeshAsset {
         for index in &self.indices {
             bytes.extend_from_slice(&index.to_le_bytes());
         }
+        if let Some(normals) = self.normals.as_deref() {
+            for normal in normals {
+                for component in normal {
+                    bytes.extend_from_slice(&component.to_le_bytes());
+                }
+            }
+        }
         Ok(bytes)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, AssetError> {
-        if bytes.len() < 16 || bytes.len() > MAX_ASSET_BYTES || &bytes[..4] != b"3MSH" {
+        if bytes.len() < MESH_HEADER_BYTES_V2
+            || bytes.len() > MAX_ASSET_BYTES
+            || &bytes[..4] != b"3MSH"
+        {
             return Err(AssetError::InvalidFormat);
         }
-        if &bytes[..8] != MESH_MAGIC {
+        let magic = &bytes[..8];
+        let (header_len, has_normals) = if magic == MESH_MAGIC_V2 {
+            (MESH_HEADER_BYTES_V2, false)
+        } else if magic == MESH_MAGIC_V3 {
+            if bytes.len() < MESH_HEADER_BYTES_V3 {
+                return Err(AssetError::InvalidFormat);
+            }
+            let flags = u32::from_le_bytes(
+                bytes[16..20]
+                    .try_into()
+                    .map_err(|_| AssetError::InvalidFormat)?,
+            );
+            if flags & !MESH_FLAG_NORMALS != 0 {
+                return Err(AssetError::InvalidFormat);
+            }
+            (
+                MESH_HEADER_BYTES_V3,
+                flags & MESH_FLAG_NORMALS == MESH_FLAG_NORMALS,
+            )
+        } else {
             return Err(AssetError::UnsupportedFormat);
-        }
+        };
         let vertices_len = u32::from_le_bytes(
             bytes[8..12]
                 .try_into()
@@ -265,14 +358,19 @@ impl MeshAsset {
                 .try_into()
                 .map_err(|_| AssetError::InvalidFormat)?,
         ) as usize;
-        let expected = 16_usize
+        let mut expected = header_len
             .checked_add(vertices_len.checked_mul(20).ok_or(AssetError::SizeLimit)?)
             .and_then(|n| n.checked_add(indices_len.checked_mul(4)?))
             .ok_or(AssetError::SizeLimit)?;
+        if has_normals {
+            expected = expected
+                .checked_add(vertices_len.checked_mul(12).ok_or(AssetError::SizeLimit)?)
+                .ok_or(AssetError::SizeLimit)?;
+        }
         if expected != bytes.len() {
             return Err(AssetError::InvalidFormat);
         }
-        let mut offset = 16;
+        let mut offset = header_len;
         let mut vertices = Vec::with_capacity(vertices_len);
         for _ in 0..vertices_len {
             let mut position = [0.0; 3];
@@ -304,8 +402,54 @@ impl MeshAsset {
             ));
             offset += 4;
         }
-        Self::new(vertices, indices)
+        let mesh = Self::new(vertices, indices)?;
+        if has_normals {
+            let mut normals = Vec::with_capacity(vertices_len);
+            for _ in 0..vertices_len {
+                let mut normal = [0.0; 3];
+                for component in &mut normal {
+                    *component = f32::from_le_bytes(
+                        bytes[offset..offset + 4]
+                            .try_into()
+                            .map_err(|_| AssetError::InvalidFormat)?,
+                    );
+                    offset += 4;
+                }
+                normals.push(normal);
+            }
+            mesh.with_normals(normals)
+        } else {
+            Ok(mesh)
+        }
     }
+}
+
+fn validate_mesh_data(vertices: &[Vertex3], indices: &[u32]) -> Result<(), AssetError> {
+    if vertices
+        .iter()
+        .flat_map(|v| v.position.into_iter().chain(v.uv))
+        .any(|component| !component.is_finite())
+    {
+        return Err(AssetError::InvalidMesh);
+    }
+    if indices
+        .iter()
+        .any(|&index| !matches!(usize::try_from(index), Ok(i) if i < vertices.len()))
+    {
+        return Err(AssetError::InvalidMesh);
+    }
+    Ok(())
+}
+
+fn validate_normals(normals: &[[f32; 3]], vertex_count: usize) -> Result<(), AssetError> {
+    if normals.len() != vertex_count
+        || normals
+            .iter()
+            .any(|normal| normal.iter().any(|component| !component.is_finite()))
+    {
+        return Err(AssetError::InvalidMesh);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -781,11 +925,18 @@ fn parse_obj_index(token: &str, count: usize) -> Result<usize, AssetError> {
     Ok(index)
 }
 
+#[derive(Default)]
+struct ObjNormals {
+    style: Option<bool>,
+    out: Vec<[f32; 3]>,
+}
+
 fn parse_obj_face(
     refs: &[&str],
     positions: &[[f32; 3]],
     uvs: &[[f32; 2]],
-    normal_count: usize,
+    normals: &[[f32; 3]],
+    out_normals: &mut ObjNormals,
     vertices: &mut Vec<Vertex3>,
     indices: &mut Vec<u32>,
 ) -> Result<(), AssetError> {
@@ -815,12 +966,45 @@ fn parse_obj_face(
     indices
         .try_reserve(added_indices)
         .map_err(|_| AssetError::SizeLimit)?;
-    let face_start = vertices.len();
+    let mut parsed = Vec::new();
+    parsed
+        .try_reserve(refs.len())
+        .map_err(|_| AssetError::SizeLimit)?;
+    let mut face_has_normals: Option<bool> = None;
     for reference in refs.iter().copied() {
-        let (position_index, uv_index) =
-            parse_obj_face_ref(reference, positions.len(), uvs.len(), normal_count)?;
+        let (position_index, uv_index, normal_index) =
+            parse_obj_face_ref(reference, positions.len(), uvs.len(), normals.len())?;
+        let has_normal = normal_index.is_some();
+        match face_has_normals {
+            None => face_has_normals = Some(has_normal),
+            Some(expected) if expected != has_normal => {
+                return Err(AssetError::InvalidMesh);
+            }
+            Some(_) => {}
+        }
+        parsed.push((position_index, uv_index, normal_index));
+    }
+    let face_has_normals = face_has_normals.unwrap_or(false);
+    match out_normals.style {
+        None => out_normals.style = Some(face_has_normals),
+        Some(expected) if expected != face_has_normals => {
+            return Err(AssetError::InvalidMesh);
+        }
+        Some(_) => {}
+    }
+    if face_has_normals {
+        out_normals
+            .out
+            .try_reserve(refs.len())
+            .map_err(|_| AssetError::SizeLimit)?;
+    }
+    let face_start = vertices.len();
+    for (position_index, uv_index, normal_index) in parsed {
         let uv = uv_index.map_or([0.0, 0.0], |index| uvs[index]);
         vertices.push(Vertex3::new(positions[position_index], uv));
+        if let Some(normal_index) = normal_index {
+            out_normals.out.push(normals[normal_index]);
+        }
     }
     let first = u32::try_from(face_start).map_err(|_| AssetError::SizeLimit)?;
     for i in 1..refs.len() - 1 {
@@ -836,7 +1020,7 @@ fn parse_obj_face_ref(
     position_count: usize,
     uv_count: usize,
     normal_count: usize,
-) -> Result<(usize, Option<usize>), AssetError> {
+) -> Result<(usize, Option<usize>, Option<usize>), AssetError> {
     let mut parts = reference.split('/');
     let Some(position_token) = parts.next() else {
         return Err(AssetError::InvalidMesh);
@@ -851,12 +1035,12 @@ fn parse_obj_face_ref(
         return Err(AssetError::InvalidMesh);
     }
     match (second, third) {
-        (None, None) => Ok((position, None)),
+        (None, None) => Ok((position, None, None)),
         (Some(uv_token), None) => {
             if uv_token.is_empty() {
                 return Err(AssetError::InvalidMesh);
             }
-            Ok((position, Some(parse_obj_index(uv_token, uv_count)?)))
+            Ok((position, Some(parse_obj_index(uv_token, uv_count)?), None))
         }
         (Some(uv_token), Some(normal_token)) => {
             if normal_token.is_empty() {
@@ -867,8 +1051,8 @@ fn parse_obj_face_ref(
             } else {
                 Some(parse_obj_index(uv_token, uv_count)?)
             };
-            parse_obj_index(normal_token, normal_count)?;
-            Ok((position, uv))
+            let normal = Some(parse_obj_index(normal_token, normal_count)?);
+            Ok((position, uv, normal))
         }
         (None, Some(_)) => Err(AssetError::InvalidMesh),
     }
@@ -971,10 +1155,116 @@ mod tests {
     fn mesh_binary_round_trip_and_corruption_detection() {
         let mesh =
             MeshAsset::new(vec![Vertex3::new([1.0, 2.0, 3.0], [0.25, 0.75])], vec![0]).unwrap();
+        assert!(!mesh.has_normals());
+        assert_eq!(mesh.normals(), None);
         let bytes = mesh.encode().unwrap();
+        assert_eq!(&bytes[..8], MESH_MAGIC_V3);
+        assert_eq!(&bytes[16..20], &0_u32.to_le_bytes());
         assert_eq!(MeshAsset::decode(&bytes).unwrap(), mesh);
         assert!(MeshAsset::decode(&bytes[..bytes.len() - 1]).is_err());
     }
+
+    #[test]
+    fn mesh_v3_normals_round_trip_and_v2_backward_compatibility() {
+        let mesh = sample_mesh()
+            .with_normals(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+            .unwrap();
+        assert!(mesh.has_normals());
+        assert_eq!(
+            mesh.normals(),
+            Some([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]].as_slice())
+        );
+        let bytes = mesh.to_bytes().unwrap();
+        assert_eq!(&bytes[..8], MESH_MAGIC_V3);
+        assert_eq!(&bytes[16..20], &MESH_FLAG_NORMALS.to_le_bytes());
+        let decoded = MeshAsset::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, mesh);
+        assert_eq!(decoded.normals(), mesh.normals());
+
+        // A legacy version 2 body without a flags field decodes as a mesh without normals.
+        let plain = sample_mesh();
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(MESH_MAGIC_V2);
+        v2.extend_from_slice(&(plain.vertices.len() as u32).to_le_bytes());
+        v2.extend_from_slice(&(plain.indices.len() as u32).to_le_bytes());
+        for vertex in &plain.vertices {
+            for component in vertex.position.into_iter().chain(vertex.uv) {
+                v2.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for index in &plain.indices {
+            v2.extend_from_slice(&index.to_le_bytes());
+        }
+        let decoded_v2 = MeshAsset::decode(&v2).unwrap();
+        assert_eq!(decoded_v2, plain);
+        assert!(!decoded_v2.has_normals());
+        assert_eq!(decoded_v2.normals(), None);
+        assert!(matches!(
+            MeshAsset::decode(&v2[..v2.len() - 1]),
+            Err(AssetError::InvalidFormat)
+        ));
+    }
+
+    #[test]
+    fn mesh_rejects_bad_normals_and_corrupt_v3_headers() {
+        let vertices = vec![
+            Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+            Vertex3::new([1.0, 0.0, 0.0], [0.0, 0.0]),
+        ];
+        let base = MeshAsset::new(vertices, vec![0, 1, 0]).unwrap();
+        assert!(matches!(
+            base.clone().with_normals(vec![[0.0, 0.0, 1.0]]),
+            Err(AssetError::InvalidMesh)
+        ));
+        assert!(matches!(
+            base.clone()
+                .with_normals(vec![[0.0, 0.0, 1.0], [f32::NAN, 0.0, 0.0]]),
+            Err(AssetError::InvalidMesh)
+        ));
+        assert!(matches!(
+            base.clone()
+                .with_normals(vec![[0.0, 0.0, 1.0], [f32::INFINITY, 0.0, 0.0]]),
+            Err(AssetError::InvalidMesh)
+        ));
+        let good = base
+            .with_normals(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+            .unwrap();
+        let bytes = good.encode().unwrap();
+
+        // Reserved flag bits are rejected.
+        let mut bad_flags = bytes.clone();
+        bad_flags[16..20].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(matches!(
+            MeshAsset::decode(&bad_flags),
+            Err(AssetError::InvalidFormat)
+        ));
+
+        // NaN in a stored normal is rejected on decode.
+        let mut nan_normal = bytes.clone();
+        let normal_offset =
+            MESH_HEADER_BYTES_V3 + good.vertices.len() * 20 + good.indices.len() * 4;
+        nan_normal[normal_offset..normal_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(matches!(
+            MeshAsset::decode(&nan_normal),
+            Err(AssetError::InvalidMesh)
+        ));
+
+        // Truncated normal payload and missing trailing normals are rejected.
+        assert!(matches!(
+            MeshAsset::decode(&bytes[..bytes.len() - 1]),
+            Err(AssetError::InvalidFormat)
+        ));
+        // Version 3 with the normal flag but without the flag/header bytes.
+        let mut truncated_header = Vec::new();
+        truncated_header.extend_from_slice(MESH_MAGIC_V3);
+        truncated_header.extend_from_slice(&0_u32.to_le_bytes());
+        truncated_header.extend_from_slice(&0_u32.to_le_bytes());
+        assert!(matches!(
+            MeshAsset::decode(&truncated_header),
+            Err(AssetError::InvalidFormat)
+        ));
+    }
+
     #[test]
     fn mesh_rejects_nonfinite_uvs_and_old_format_versions() {
         let bad = vec![Vertex3::new([0.0, 0.0, 0.0], [f32::NAN, 0.0])];
@@ -989,6 +1279,18 @@ mod tests {
         assert!(matches!(
             MeshAsset::decode(&old),
             Err(AssetError::UnsupportedFormat)
+        ));
+        let mut unknown = old.clone();
+        unknown[7] = 4;
+        assert!(matches!(
+            MeshAsset::decode(&unknown),
+            Err(AssetError::UnsupportedFormat)
+        ));
+        let mut bad_vertices = sample_mesh();
+        bad_vertices.vertices[0].position[1] = f32::NAN;
+        assert!(matches!(
+            bad_vertices.encode(),
+            Err(AssetError::InvalidMesh)
         ));
     }
 
@@ -1046,7 +1348,7 @@ vt 1 1
 vn 0 0 1
 f -3/-3/-1 -2/-2/-1 -1/-1/-1
 f 1//1 2//1 3//1
-f 1/1 2/2 3/3
+f 1/1/1 2/2/1 3/3/1
 ";
         let mesh = MeshAsset::from_obj(obj).unwrap();
         assert_eq!(mesh.vertices.len(), 9);
@@ -1067,6 +1369,86 @@ f 1/1 2/2 3/3
             ]
         );
         assert_eq!(mesh.indices, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let normals = mesh.normals().unwrap();
+        assert_eq!(normals.len(), 9);
+        assert!(normals.iter().all(|normal| *normal == [0.0, 0.0, 1.0]));
+
+        let uv_only = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.25 0.5\nvt 0.75\nvt 1 1\nf 1/1 2/2 3/3\n";
+        let mesh = MeshAsset::from_obj(uv_only).unwrap();
+        assert!(!mesh.has_normals());
+        assert_eq!(mesh.normals(), None);
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn obj_imports_vn_per_vertex_and_rejects_mixed_normal_references() {
+        let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0.25 0.5
+vn 0 0 1
+vn 0 1 0
+f 1/1/1 2/1/2 3/1/1
+f 1//2 2//1 3//2
+";
+        let mesh = MeshAsset::from_obj(obj).unwrap();
+        assert!(mesh.has_normals());
+        assert_eq!(
+            mesh.normals().unwrap(),
+            &[
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+            ]
+        );
+
+        // Normals declared but never referenced leave the mesh without normals.
+        let unused = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1 2 3\n";
+        let mesh = MeshAsset::from_obj(unused).unwrap();
+        assert!(!mesh.has_normals());
+
+        let mixed_faces = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vn 0 0 1
+f 1//1 2//1 3//1
+f 1 2 3
+";
+        assert!(matches!(
+            MeshAsset::from_obj(mixed_faces),
+            Err(AssetError::InvalidMesh)
+        ));
+
+        let mixed_within_face = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vn 0 0 1
+f 1//1 2 3//1
+";
+        assert!(matches!(
+            MeshAsset::from_obj(mixed_within_face),
+            Err(AssetError::InvalidMesh)
+        ));
+
+        let mixed_uv_forms_with_normals = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0.5 0.5
+vn 0 0 1
+f 1/1/1 2//1 3//1
+";
+        let mesh = MeshAsset::from_obj(mixed_uv_forms_with_normals).unwrap();
+        assert_eq!(mesh.vertices[0].uv, [0.5, 0.5]);
+        assert_eq!(mesh.vertices[1].uv, [0.0, 0.0]);
+        assert!(mesh.has_normals());
     }
 
     #[test]

@@ -1,6 +1,25 @@
 # T-032 — Mesh v3: нормали, OBJ vn, lit-шейдеры и GL lit-путь
 
-Статус: in-progress (передаётся субагенту 30.12.2026 ~00:06). P1.
+Статус: done (принято 30.12.2026; native GL-проверка — в полном гейте
+~02:40). P1. Получено: 2026-12-30 00:06 GMT+3. Возвращено: 2026-12-30
+00:08 GMT+3. Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `assets.rs`: `MeshAsset` с `normals: Option<Vec<[f32;3]>>`, `with_normals`/
+  `normals()/has_normals()`; формат `3MSH` v3 (флаг нормалей) пишется всегда,
+  декодер поддерживает v2 и v3, v1/неизвестные -> Unsupported, NaN/truncated/
+  flags -> ошибки; OBJ парсит `vn`/`v/vt/vn`/`v//vn` (отрицательные индексы),
+  смешанные грани -> InvalidMesh; 21 тест assets.
+- `shader.rs`: `standard_material_shader_lit(use_texture)` (GLSL 120,
+  `a_normal`, `mat3(u_model)`, Lambert с `u_light_dir`/`u_light_color`/
+  `u_ambient`, textured/untextured), validate/reflect/library; 13 тестов
+  shader.
+- `platform_gl.rs`: lit-программы компилируются best-effort (ошибка lit не
+  ломает standard/fixed path), `DrawIndexed` с нормалями использует lit-путь
+  при доступности, дефолтный свет normalize([1,1,1])/white/ambient 0.15,
+  корректное удаление программ; `cargo test --lib` — 215 passed.
+- Риск: живой GL lit-путь проверить в полном гейте (native-render-check);
+  untextured lit допускает отсутствие a_uv.
 Идея из легаси `nodes/rendern/render_nodes.cpp` (Material shader с
 нормалью/светом) и Werkkzeug-материалов; согласуется с ADR-011 (нормали —
 GA-направления, трансформация мотором) и T-024 (GL shader path + fallback).
