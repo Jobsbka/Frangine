@@ -1,6 +1,32 @@
 # T-049 — CPU PoC: GA-оператор «свет × геометрия/материал»
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P1.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 00:21 GMT+3. Возвращено: 2026-12-30 00:25
+GMT+3. Длительность (факт): 4 мин.
+
+## Результат приёмки
+- `ga_lighting.rs`: `SurfaceMaterial` (albedo/specular/shininess/emissive,
+  валидация), `LightSource` Point/Directional (GA-точка/направление,
+  конструкторы, валидация), `LightingOptions` (shadows/bias/max distance),
+  `LightingScene::new` (лимиты 16 источников/2048 треугольников), `shade_point`/
+  `shade_triangle`/`shade_centroid`, `ShadingSample`/`LightContribution`,
+  `LightError: Display + Error + source + From<GaError>`.
+- GA-математика: нормаль треугольника через клин/дуал, плоскость `Pga3d::plane`,
+  `L` из разности GA-точек (идеальная точка) или `-direction`, `n·l`/`n·h`
+  скалярной частью геометрического произведения, Blinn-Phong половиной
+  `normalize(L+V)`, двусторонняя ориентация нормали к наблюдателю, тени через
+  сегмент GA-плоскости + барицентрику GA-клиньями с bias/epsilon; формулы,
+  единицы, HDR-политика (не клампится, overflow -> ошибка) задокументированы.
+- 18 аналитических тестов (diffuse 1/0.5/0, directional, несколько источников,
+  затухание, specular max/falloff/mirror/zero, ambient/emissive, тени
+  стена/без стены/shadows=false/directional/сбоку, наклонная плоскость,
+  ошибки NaN/Inf/диапазонов/лимитов/геометрии/вида, Display/Error,
+  детерминизм); `cargo test --lib ga_lighting::` — 18 passed; всего 263
+  lib-теста.
+- Принятые риски (задокументированы в модуле): Blinn-Phong не
+  энергосберегающий; `world_pos` проверяется на плоскости треугольника, а не
+  на попадание внутрь; вершинные нормали не интерполируются; `shade_*`
+  выделяет `Vec` вкладов (CPU PoC, не real-time путь).
 Основание: `docs/GA_OBJECT_ALGEBRA.md`, `docs/ADR/ADR-013-ga-object-algebra.md`.
 Зависит от T-040/T-043/T-032/T-048 (done). Не трогать `ga_acoustics.rs` и
 `platform_gl.rs`/`shader.rs` (граница shader уже есть в T-032).

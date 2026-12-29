@@ -48,7 +48,7 @@
 | T-046 | GA в DSL/редакторе/узлах (мультивекторы как первоклассные значения) | P1 | todo | — | ADR-011 п.5 |
 | T-047 | GA-объектная алгебра: GaValue/GaField/GaOperator, доменные роли, сериализация; ADR-013 | P0 | todo | `docs/GA_OBJECT_ALGEBRA.md` | Спецификация/контракт до кода |
 | T-048 | CPU PoC «звук × меш пространства»: GA-поля и кросс-доменный оператор + тесты инвариантов | P0 | done | `docs/tasks/T-048-ga-acoustics.md` | Принято 30.12.2026; `ga_acoustics.rs`, 18 тестов, 237 lib-тестов |
-| T-049 | Свет × геометрия/материал: GA-оператор освещения (CPU + граница shader) | P1 | in-progress | `docs/tasks/T-049-ga-lighting.md` | Субагент 30.12.2026 (~00:22); связано с T-032/T-048 |
+| T-049 | Свет × геометрия/материал: GA-оператор освещения (CPU + граница shader) | P1 | done | `docs/tasks/T-049-ga-lighting.md` | Принято 30.12.2026; `ga_lighting.rs`, 18 тестов, 263 lib-тестов |
 | T-051 | GA-поля в узлах/Value/сериализации и редакторе | P1 | todo | `docs/GA_OBJECT_ALGEBRA.md` | Связано с T-041/T-046 |
 | T-052 | GA-поля: тайлы/параллельная обработка/профилирование/GPU-граница | P2 | todo | `docs/GA_OBJECT_ALGEBRA.md` | После T-047/T-048 |
 | UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | in-progress | `docs/tasks/UI-050-ui-core.md` | ADR-012; передан Arena Agent 29.12.2026 (ветка arena/...) |
