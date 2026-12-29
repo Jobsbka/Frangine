@@ -2,8 +2,9 @@
 //!
 //! The engine core is dependency-free and platform-neutral. This module defines the
 //! contracts every target implements, then provides hand-written FFI backends for
-//! Windows (User32 window + WGL/OpenGL context + WASAPI output). Other targets (Linux,
-//! Android, iOS, consoles) add their own `#[cfg]`-gated modules without touching the core.
+//! Windows (User32 window + WGL/OpenGL context + WASAPI output) and Linux (X11 window +
+//! GLX/OpenGL context + ALSA output). Other targets (Android, iOS, consoles) add their
+//! own `#[cfg]`-gated modules without touching the core.
 //!
 //! All `unsafe` is confined to these thin adapters and is documented at each site.
 
@@ -105,15 +106,20 @@ pub fn platform() -> impl Platform {
     crate::platform_win32::Win32Platform
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn platform() -> impl Platform {
+    crate::platform_x11::X11Platform
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn platform() -> impl Platform {
     StubPlatform
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 struct StubPlatform;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 impl Platform for StubPlatform {
     fn name(&self) -> &'static str {
         "stub"
@@ -152,7 +158,7 @@ mod tests {
             .contains("oops"));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     #[test]
     fn stub_platform_reports_unsupported() {
         let platform = platform();

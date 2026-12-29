@@ -24,6 +24,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install Linux native backend dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libgl1-mesa-dev libasound2-dev xvfb
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -32,3 +38,14 @@ jobs:
         run: cargo test --all-targets
       - name: Headless host smoke
         run: cargo run --quiet -- headless-smoke 8
+      - name: Native X11/GLX/ALSA smoke (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cat > /tmp/3tone-alsa-null.conf <<'EOF'
+          pcm.!default {
+            type null
+          }
+          EOF
+          LIBGL_ALWAYS_SOFTWARE=1 ALSA_CONFIG_PATH=/tmp/3tone-alsa-null.conf \
+            xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
+            cargo run --quiet -- native-smoke 3

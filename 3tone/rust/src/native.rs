@@ -12,9 +12,11 @@ use crate::render::{identity, Camera, CommandBuffer, DrawCommand, Material, Rend
 use crate::resource::{ResourceArena, ResourceHandle};
 
 /// Owns a native render target and runs portable applications against it.
+/// Graphics is declared before window so the GPU context is released while its
+/// window/device is still alive (Rust drops struct fields in declaration order).
 pub struct NativeHost {
-    window: Box<dyn Window>,
     graphics: Box<dyn GraphicsContext>,
+    window: Box<dyn Window>,
     started: Instant,
     frames: usize,
     max_frames: Option<usize>,
@@ -30,8 +32,8 @@ impl NativeHost {
             return Err(PlatformError::InvalidConfig);
         }
         Ok(Self {
-            window,
             graphics,
+            window,
             started: Instant::now(),
             frames: 0,
             max_frames: None,

@@ -10,7 +10,6 @@
     clippy::unreadable_literal
 )]
 
-use std::collections::BTreeMap;
 use std::ffi::{c_int, c_uint, c_void};
 use std::ptr;
 
@@ -21,8 +20,9 @@ use crate::input::{ButtonState, InputEvent};
 use crate::platform::{
     AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
 };
+use crate::platform_gl::{initialize_context, GlRenderer};
 use crate::platform_wasapi::WasapiOutput;
-use crate::render::{identity, DrawCommand, Mat4, Material, Renderer};
+use crate::render::{DrawCommand, Material, Renderer};
 use crate::resource::ResourceHandle;
 
 /// Win32 object handles are opaque pointers. Moving the handle value between threads is
@@ -46,10 +46,14 @@ type LPARAM = isize;
 type LRESULT = isize;
 
 const WM_DESTROY: c_uint = 0x0002;
-const WM_CLOSE: c_uint = 0x0010;
 const WM_SIZE: c_uint = 0x0005;
+const WM_SETFOCUS: c_uint = 0x0007;
+const WM_KILLFOCUS: c_uint = 0x0008;
+const WM_CLOSE: c_uint = 0x0010;
 const WM_KEYDOWN: c_uint = 0x0100;
 const WM_KEYUP: c_uint = 0x0101;
+const WM_SYSKEYDOWN: c_uint = 0x0104;
+const WM_SYSKEYUP: c_uint = 0x0105;
 const WM_LBUTTONDOWN: c_uint = 0x0201;
 const WM_LBUTTONUP: c_uint = 0x0202;
 const WM_RBUTTONDOWN: c_uint = 0x0204;
@@ -63,19 +67,6 @@ const WS_OVERLAPPEDWINDOW: c_uint = 0x00CF0000;
 const WS_VISIBLE: c_uint = 0x10000000;
 const CW_USEDEFAULT: c_int = i32::MIN;
 const PM_REMOVE: c_uint = 0x0001;
-const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
-const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
-const GL_DEPTH_TEST: u32 = 0x0B71;
-const GL_MODELVIEW: u32 = 0x1700;
-const GL_PROJECTION: u32 = 0x1701;
-const GL_TRIANGLES: u32 = 0x0004;
-const GL_NO_ERROR: u32 = 0;
-const GL_TEXTURE_2D: u32 = 0x0DE1;
-const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
-const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
-const GL_NEAREST: c_int = 0x2600;
-const GL_RGBA: u32 = 0x1908;
-const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
 const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
 const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
@@ -201,36 +192,6 @@ extern "system" {
     fn wglDeleteContext(context: HGLRC) -> c_int;
     fn wglMakeCurrent(device: HDC, context: HGLRC) -> c_int;
     fn wglSwapBuffers(device: HDC) -> c_int;
-    fn glClear(mask: u32);
-    fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
-    fn glClearDepth(depth: f64);
-    fn glEnable(capability: u32);
-    fn glDisable(capability: u32);
-    fn glGenTextures(count: c_int, textures: *mut u32);
-    fn glDeleteTextures(count: c_int, textures: *const u32);
-    fn glBindTexture(target: u32, texture: u32);
-    fn glTexParameteri(target: u32, name: u32, value: c_int);
-    fn glTexImage2D(
-        target: u32,
-        level: c_int,
-        internal_format: c_int,
-        width: c_int,
-        height: c_int,
-        border: c_int,
-        format: u32,
-        pixel_type: u32,
-        pixels: *const c_void,
-    );
-    fn glTexCoord2f(s: f32, t: f32);
-    fn glMatrixMode(mode: u32);
-    fn glLoadMatrixf(matrix: *const f32);
-    fn glMultMatrixf(matrix: *const f32);
-    fn glColor4f(red: f32, green: f32, blue: f32, alpha: f32);
-    fn glBegin(mode: u32);
-    fn glEnd();
-    fn glVertex3f(x: f32, y: f32, z: f32);
-    fn glGetError() -> u32;
-    fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
 }
 
 unsafe extern "system" fn window_proc(
@@ -240,12 +201,7 @@ unsafe extern "system" fn window_proc(
     l_param: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_CLOSE => {
-            // Mark close intent by destroying the window; Drop is guarded against double-destroy.
-            // SAFETY: `window` is a live handle passed by the system.
-            DestroyWindow(window);
-            0
-        }
+        WM_CLOSE => 0,
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -256,6 +212,55 @@ unsafe extern "system" fn window_proc(
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Translate a Win32 virtual-key code into the GLFW-compatible numeric key codes used
+/// by the portable input layer (`headless::keys`).
+fn virtual_key_to_key(vk: u32) -> Option<i32> {
+    let code = match vk {
+        0x08 => 259,        // Back
+        0x09 => 258,        // Tab
+        0x0D => 257,        // Return
+        0x10 | 0xA0 => 340, // Shift / LShift
+        0x11 | 0xA2 => 341, // Control / LControl
+        0x12 | 0xA4 => 342, // Menu / LMenu
+        0x13 => 284,        // Pause
+        0x14 => 280,        // Capital
+        0x1B => 256,        // Escape
+        0x20 => 32,         // Space
+        0x21 => 266,        // Prior / Page_Up
+        0x22 => 267,        // Next / Page_Down
+        0x23 => 269,        // End
+        0x24 => 268,        // Home
+        0x25 => 263,        // Left
+        0x26 => 265,        // Up
+        0x27 => 262,        // Right
+        0x28 => 264,        // Down
+        0x2C => 283,        // Snapshot / Print
+        0x2D => 260,        // Insert
+        0x2E => 261,        // Delete
+        0x30..=0x39 | 0x41..=0x5A => vk as i32,
+        0x5B => 343,                             // LWin
+        0x5C => 347,                             // RWin
+        0x70..=0x7B => 290 + (vk - 0x70) as i32, // F1..F12
+        0x90 => 282,                             // Num_lock
+        0xA1 => 344,                             // RShift
+        0xA3 => 345,                             // RControl
+        0xA5 => 346,                             // RMenu
+        0xBA => 59,                              // OEM_1 ';'
+        0xBB => 61,                              // OEM_PLUS '='
+        0xBC => 44,                              // OEM_COMMA ','
+        0xBD => 45,                              // OEM_MINUS '-'
+        0xBE => 46,                              // OEM_PERIOD '.'
+        0xBF => 47,                              // OEM_2 '/'
+        0xC0 => 96,                              // OEM_3 '`'
+        0xDB => 91,                              // OEM_4 '['
+        0xDC => 92,                              // OEM_5 '\'
+        0xDD => 93,                              // OEM_6 ']'
+        0xDE => 39,                              // OEM_7 '\''
+        _ => return None,
+    };
+    Some(code)
 }
 
 pub struct Win32Window {
@@ -358,6 +363,8 @@ impl Window for Win32Window {
             }
             match message.message {
                 WM_CLOSE | WM_DESTROY => self.open = false,
+                WM_SETFOCUS => events.push(InputEvent::Focused(true)),
+                WM_KILLFOCUS => events.push(InputEvent::Focused(false)),
                 WM_SIZE => {
                     let width = (message.l_param as u32) & 0xFFFF;
                     let height = ((message.l_param as u32) >> 16) & 0xFFFF;
@@ -365,14 +372,22 @@ impl Window for Win32Window {
                         self.size = [width, height];
                     }
                 }
-                WM_KEYDOWN => events.push(InputEvent::Key {
-                    code: message.w_param as i32,
-                    state: ButtonState::Pressed,
-                }),
-                WM_KEYUP => events.push(InputEvent::Key {
-                    code: message.w_param as i32,
-                    state: ButtonState::Released,
-                }),
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    if let Some(code) = virtual_key_to_key(message.w_param as u32) {
+                        events.push(InputEvent::Key {
+                            code,
+                            state: ButtonState::Pressed,
+                        });
+                    }
+                }
+                WM_KEYUP | WM_SYSKEYUP => {
+                    if let Some(code) = virtual_key_to_key(message.w_param as u32) {
+                        events.push(InputEvent::Key {
+                            code,
+                            state: ButtonState::Released,
+                        });
+                    }
+                }
                 WM_LBUTTONDOWN => events.push(InputEvent::MouseButton {
                     code: 0,
                     state: ButtonState::Pressed,
@@ -398,8 +413,9 @@ impl Window for Win32Window {
                     state: ButtonState::Released,
                 }),
                 WM_MOUSEMOVE => {
-                    let x = (message.l_param as i32) & 0xFFFF;
-                    let y = ((message.l_param >> 16) as i32) & 0xFFFF;
+                    let packed = message.l_param as u32;
+                    let x = i32::from((packed & 0xFFFF) as u16 as i16);
+                    let y = i32::from((packed >> 16) as u16 as i16);
                     events.push(InputEvent::Cursor {
                         x: f64::from(x),
                         y: f64::from(y),
@@ -441,12 +457,7 @@ pub struct WglContext {
     window: HWND,
     device: HDC,
     context: HGLRC,
-    viewport: [u32; 2],
-    meshes: BTreeMap<ResourceHandle, MeshAsset>,
-    textures: BTreeMap<ResourceHandle, u32>,
-    materials: BTreeMap<ResourceHandle, Material>,
-    view: Mat4,
-    projection: Mat4,
+    gl: GlRenderer,
 }
 
 impl WglContext {
@@ -498,22 +509,15 @@ impl WglContext {
             }
             if wglMakeCurrent(device, context) == 0 {
                 wglDeleteContext(context);
+                ReleaseDC(window.hwnd, device);
                 return Err(PlatformError::Backend("wglMakeCurrent failed".into()));
             }
-            let viewport = window.size;
-            glClearColor(0.02, 0.02, 0.03, 1.0);
-            glClearDepth(1.0);
-            glEnable(GL_DEPTH_TEST);
+            initialize_context();
             Ok(Self {
                 window: window.hwnd,
                 device,
                 context,
-                viewport,
-                meshes: BTreeMap::new(),
-                textures: BTreeMap::new(),
-                materials: BTreeMap::new(),
-                view: identity(),
-                projection: identity(),
+                gl: GlRenderer::new(),
             })
         }
     }
@@ -521,135 +525,19 @@ impl WglContext {
 
 impl Renderer for WglContext {
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
-        if viewport[0] == 0 || viewport[1] == 0 {
-            return Err("viewport dimensions must be nonzero".into());
-        }
-        self.viewport = viewport;
-        // SAFETY: the WGL context is current for this thread while this object exists.
-        unsafe {
-            glViewport(0, 0, viewport[0] as c_int, viewport[1] as c_int);
-            glMatrixMode(GL_PROJECTION);
-            glLoadMatrixf(self.projection.as_ptr());
-            glMatrixMode(GL_MODELVIEW);
-            glLoadMatrixf(self.view.as_ptr());
-        }
-        Ok(())
+        self.gl.begin_frame(viewport)
     }
 
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String> {
-        for command in commands {
-            // SAFETY: every GL call below runs on the thread that made the WGL context
-            // current and while `self` still owns that context.
-            unsafe {
-                match *command {
-                    DrawCommand::SetCamera { view, projection } => {
-                        self.view = view;
-                        self.projection = projection;
-                    }
-                    DrawCommand::SetViewport {
-                        x,
-                        y,
-                        width,
-                        height,
-                    } => {
-                        if width == 0 || height == 0 {
-                            return Err("viewport dimensions must be nonzero".into());
-                        }
-                        glViewport(x, y, width as c_int, height as c_int);
-                    }
-                    DrawCommand::SetRenderTarget(_) => {
-                        return Err("WGL backend does not support offscreen render targets".into());
-                    }
-                    DrawCommand::Clear { color, depth } => {
-                        glClearColor(color[0], color[1], color[2], color[3]);
-                        glClearDepth(f64::from(depth));
-                        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-                    }
-                    DrawCommand::DrawIndexed {
-                        mesh,
-                        material,
-                        model,
-                        index_count,
-                    } => {
-                        let mesh_data = self
-                            .meshes
-                            .get(&mesh)
-                            .ok_or_else(|| format!("unknown mesh handle {mesh:?}"))?;
-                        let material_data = self
-                            .materials
-                            .get(&material)
-                            .ok_or_else(|| format!("unknown material handle {material:?}"))?;
-                        let count = index_count as usize;
-                        if count == 0 || count > mesh_data.indices.len() {
-                            return Err("draw index count is out of range".into());
-                        }
-                        let texture = match material_data.texture {
-                            Some(handle) => Some(
-                                *self
-                                    .textures
-                                    .get(&handle)
-                                    .ok_or_else(|| format!("unknown texture handle {handle:?}"))?,
-                            ),
-                            None => None,
-                        };
-                        glMatrixMode(GL_PROJECTION);
-                        glLoadMatrixf(self.projection.as_ptr());
-                        glMatrixMode(GL_MODELVIEW);
-                        glLoadMatrixf(self.view.as_ptr());
-                        glMultMatrixf(model.as_ptr());
-                        glColor4f(
-                            material_data.albedo[0],
-                            material_data.albedo[1],
-                            material_data.albedo[2],
-                            material_data.albedo[3],
-                        );
-                        if let Some(texture) = texture {
-                            glEnable(GL_TEXTURE_2D);
-                            glBindTexture(GL_TEXTURE_2D, texture);
-                        } else {
-                            glDisable(GL_TEXTURE_2D);
-                        }
-                        glBegin(GL_TRIANGLES);
-                        for &index in &mesh_data.indices[..count] {
-                            let vertex = &mesh_data.vertices[index as usize];
-                            glTexCoord2f(vertex.uv[0], vertex.uv[1]);
-                            glVertex3f(vertex.position[0], vertex.position[1], vertex.position[2]);
-                        }
-                        glEnd();
-                        glBindTexture(GL_TEXTURE_2D, 0);
-                    }
-                }
-            }
-        }
-        // SAFETY: `glGetError` only reads and clears GL's per-thread error flag.
-        let error = unsafe { glGetError() };
-        if error == GL_NO_ERROR {
-            Ok(())
-        } else {
-            Err(format!("OpenGL error: {error:#010X}"))
-        }
+        self.gl.submit(commands)
     }
 
     fn end_frame(&mut self) -> Result<(), String> {
-        Ok(())
+        self.gl.end_frame()
     }
 
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
-        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-            return Err("cannot upload an empty mesh".into());
-        }
-        if mesh
-            .indices
-            .iter()
-            .any(|&index| index as usize >= mesh.vertices.len())
-        {
-            return Err("mesh index is out of range".into());
-        }
-        if self.meshes.contains_key(&handle) {
-            return Err("mesh handle is already uploaded".into());
-        }
-        self.meshes.insert(handle, mesh.clone());
-        Ok(())
+        self.gl.upload_mesh(handle, mesh)
     }
 
     fn upload_texture(
@@ -657,64 +545,7 @@ impl Renderer for WglContext {
         handle: ResourceHandle,
         texture: &TextureAsset,
     ) -> Result<(), String> {
-        let required = usize::try_from(texture.width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(texture.height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "texture dimensions overflow".to_string())?;
-        if texture.width == 0 || texture.height == 0 || texture.rgba8.len() != required {
-            return Err("invalid texture dimensions or pixel payload".into());
-        }
-        if self.textures.contains_key(&handle) {
-            return Err("texture handle is already uploaded".into());
-        }
-        let width =
-            c_int::try_from(texture.width).map_err(|_| "texture width is too large".to_string())?;
-        let height = c_int::try_from(texture.height)
-            .map_err(|_| "texture height is too large".to_string())?;
-        let mut id = 0_u32;
-        // SAFETY: the WGL context is current; `id` is a valid out-parameter and the
-        // pixel slice stays alive for the duration of `glTexImage2D`.
-        unsafe {
-            glGenTextures(1, &mut id);
-            if id == 0 {
-                return Err("glGenTextures failed".into());
-            }
-            glBindTexture(GL_TEXTURE_2D, id);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as c_int,
-                width,
-                height,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                texture.rgba8.as_ptr().cast(),
-            );
-        }
-        // SAFETY: reads and clears GL's per-thread error state.
-        let error = unsafe { glGetError() };
-        if error != GL_NO_ERROR {
-            // SAFETY: `id` was created above and is deleted while the context is current.
-            unsafe {
-                glBindTexture(GL_TEXTURE_2D, 0);
-                glDeleteTextures(1, &id);
-            }
-            return Err(format!("OpenGL texture upload error: {error:#010X}"));
-        }
-        // SAFETY: unbind so later draws cannot accidentally sample this texture.
-        unsafe {
-            glBindTexture(GL_TEXTURE_2D, 0);
-        }
-        self.textures.insert(handle, id);
-        Ok(())
+        self.gl.upload_texture(handle, texture)
     }
 
     fn upload_material(
@@ -722,51 +553,15 @@ impl Renderer for WglContext {
         handle: ResourceHandle,
         material: &Material,
     ) -> Result<(), String> {
-        Material::new(material.albedo)?;
-        if let Some(texture) = material.texture {
-            if !self.textures.contains_key(&texture) {
-                return Err("material references an unuploaded texture".into());
-            }
-        }
-        if self.materials.contains_key(&handle) {
-            return Err("material handle is already uploaded".into());
-        }
-        self.materials.insert(handle, *material);
-        Ok(())
+        self.gl.upload_material(handle, material)
     }
 
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
-        let mesh = self.meshes.remove(&handle).is_some();
-        let material = self.materials.remove(&handle).is_some();
-        let texture = self.textures.remove(&handle);
-        if let Some(id) = texture {
-            // SAFETY: `id` belongs to this current WGL context and is released once.
-            unsafe {
-                glDeleteTextures(1, &id);
-            }
-        }
-        if mesh || material || texture.is_some() {
-            Ok(())
-        } else {
-            Err(format!("unknown resource handle {handle:?}"))
-        }
+        self.gl.release_resource(handle)
     }
 
     fn release_all(&mut self) -> Result<(), String> {
-        let textures: Vec<u32> = self.textures.values().copied().collect();
-        if !textures.is_empty() {
-            // SAFETY: every id belongs to this current WGL context and is deleted once.
-            unsafe {
-                glDeleteTextures(
-                    c_int::try_from(textures.len()).unwrap_or(c_int::MAX),
-                    textures.as_ptr(),
-                );
-            }
-        }
-        self.meshes.clear();
-        self.textures.clear();
-        self.materials.clear();
-        Ok(())
+        self.gl.release_all()
     }
 }
 
@@ -784,16 +579,10 @@ impl GraphicsContext for WglContext {
 
 impl Drop for WglContext {
     fn drop(&mut self) {
-        let textures: Vec<u32> = self.textures.values().copied().collect();
         // SAFETY: this is the sole owner of the WGL context and device created above.
         // Texture objects must be deleted while their context is still current.
+        self.gl.delete_textures_for_drop();
         unsafe {
-            if !textures.is_empty() {
-                glDeleteTextures(
-                    c_int::try_from(textures.len()).unwrap_or(c_int::MAX),
-                    textures.as_ptr(),
-                );
-            }
             wglMakeCurrent(NativeHandle(ptr::null_mut()), NativeHandle(ptr::null_mut()));
             wglDeleteContext(self.context);
             ReleaseDC(self.window, self.device);
@@ -839,4 +628,22 @@ impl Platform for Win32Platform {
 
 pub fn create_graphics_context(window: &Win32Window) -> Result<WglContext, PlatformError> {
     WglContext::create(window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_keys_map_to_portable_key_codes() {
+        assert_eq!(virtual_key_to_key(0x41), Some(65)); // A
+        assert_eq!(virtual_key_to_key(0x31), Some(49)); // 1
+        assert_eq!(virtual_key_to_key(0x20), Some(32)); // Space
+        assert_eq!(virtual_key_to_key(0x1B), Some(256)); // Escape
+        assert_eq!(virtual_key_to_key(0x26), Some(265)); // Up
+        assert_eq!(virtual_key_to_key(0xA0), Some(340)); // LShift
+        assert_eq!(virtual_key_to_key(0x70), Some(290)); // F1
+        assert_eq!(virtual_key_to_key(0x70 + 11), Some(301)); // F12
+        assert_eq!(virtual_key_to_key(0x99), None);
+    }
 }

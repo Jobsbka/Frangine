@@ -21,7 +21,13 @@ the Rust build and is not the migration target.
 
 ## Build and run
 
-Requires a stable Rust toolchain (edition 2021, `rust-version = 1.70`).
+Requires a stable Rust toolchain (edition 2021, `rust-version = 1.70`). Native backends
+link only against system libraries that are already present on the target OS. On Linux
+install the development symlinks first:
+
+```sh
+sudo apt-get install -y libx11-dev libgl1-mesa-dev libasound2-dev
+```
 
 ```sh
 cd 3tone
@@ -37,11 +43,19 @@ cargo run -- run-graph path/to/graph.json
 cargo run -- headless-smoke 8
 cargo run -- headless-smoke-no-audio 8
 
-# Windows only: real Win32 window + WGL context + WASAPI output.
+# Windows: real Win32 window + WGL context + WASAPI output.
+# Linux (X11): X11 window + GLX context + ALSA output.
 # The smoke app uploads a UV mesh, a texture and a material, then draws an
 # indexed triangle; `no-audio` keeps the same window/render path without audio.
 cargo run -- native-smoke 120
 cargo run -- native-smoke-no-audio 120
+```
+
+On a headless Linux host the native smoke can run under Xvfb with Mesa software GL:
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
+  cargo run -- native-smoke-no-audio 3
 ```
 
 ## Architecture map
@@ -58,7 +72,9 @@ cargo run -- native-smoke-no-audio 120
 | `game.rs`, `ui.rs`, `input.rs`, `examples.rs` | Scene/objects, game loop, input state, Doodle Jump sample |
 | `headless.rs` | Software renderer, virtual host, offline audio, `HeadlessPlatform` |
 | `platform.rs` | Platform-neutral contracts and backend selection |
+| `platform_gl.rs` | Shared fixed-function OpenGL renderer used by WGL and GLX contexts |
 | `platform_win32.rs`, `platform_wasapi.rs` | Hand-written Win32/WGL and WASAPI FFI adapters |
+| `platform_x11.rs`, `platform_alsa.rs` | Hand-written X11/GLX and ALSA FFI adapters |
 | `native.rs` | `NativeHost`, `ClearApp`, `SceneApp`: portable game loop, resource uploads, and command-buffer drawing |
 | `main.rs` | `threetone` CLI |
 

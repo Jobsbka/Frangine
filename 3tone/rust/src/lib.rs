@@ -36,10 +36,16 @@ pub mod math;
 pub mod native;
 pub mod nodes;
 pub mod platform;
+#[cfg(target_os = "linux")]
+pub mod platform_alsa;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod platform_gl;
 #[cfg(target_os = "windows")]
 pub mod platform_wasapi;
 #[cfg(target_os = "windows")]
 pub mod platform_win32;
+#[cfg(target_os = "linux")]
+pub mod platform_x11;
 pub mod render;
 pub mod resource;
 pub mod runtime;
