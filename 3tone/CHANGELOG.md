@@ -75,6 +75,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA animation tracks (`ga_animation.rs`): easing curves, validated motor
+  keyframes, deterministic `MotorTrack::sample` via `Motor::slerp` with
+  clamping, limits and typed errors.
 - GA values/fields/operators (`ga_field.rs`): `DomainRole`, `GaValue` with
   strict schema-1 JSON, `GaField` dense 3D PGA3D grid (limits, validated
   geometry, nearest/trilinear allocation-free sampling with edge clamp),

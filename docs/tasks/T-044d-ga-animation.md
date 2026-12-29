@@ -1,6 +1,32 @@
 # T-044d — GA-анимация: ключевые кадры моторов, easing, детерминированная выборка
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P1.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 00:38 GMT+3. Возвращено: 2026-12-30 00:39
+GMT+3. Длительность (факт): 1 мин.
+
+## Результат приёмки
+- `ga_animation.rs`: `Easing` (Linear/Step/EaseInQuad/EaseOutQuad/
+  EaseInOutQuad/Smoothstep; строгий `apply` 0..=1, `as_str`/`parse`),
+  `MotorKeyframe` (валидация времени/нормализация мотора),
+  `MotorTrack::new` (непустой, лимит `MAX_KEYFRAMES=4096`, времена finite
+  `>=0` строго возрастают, нормализация поз, детерминированный порядок
+  ошибок), `keys/easing/duration/sample/sample_with`, `AnimError: Display +
+  Error + source + From<GaError>`.
+- `sample`: NaN/Inf -> `InvalidTime`; конечное время <= первого (включая
+  отрицательное) clamp к первому, >= последнего — к последнему; точный ключ
+  возвращается без интерполяции; внутри сегмента `u` в f64/clamp, easing,
+  существующий `Motor::slerp` (decoupled rotor-slerp + линейный перенос),
+  проверка finite результата; бинарный поиск, без аллокаций/мутаций.
+- Соглашения задокументированы: `duration()` одно-ключевого трека = 0.0;
+  clamp времени; семантика Step; `InvalidPose`-ветка защитная (safe API не
+  даёт сконструировать невалидный Motor), `AllocationFailed`
+  зарезервирован — отмечено в отчёте/ревью.
+- 23 теста (easing endpoints/midpoints/монотонность/ошибки, new: empty/limit/
+  NaN/negative/duplicate/descending/duration, sample: clamp/точные ключи/
+  translation(10)->5/поворот 90°->45° через apply_point/несколько сегментов/
+  Step/override/NaN Inf/overflow/детерминизм, Display/Error/source/From);
+  `cargo test --lib` — 337 passed; `cargo clippy --lib --tests -- -D warnings`
+  — 0 ошибок.
 Основание: ADR-011 (GA-моторы — единый аппарат поз/анимации; decoupled
 rotor-slerp + линейный перенос), T-044 (сцена/камера/анимация), легаси
 `spline`/`meshanim`/`timeline` в Werkkzeug/GenThree (идея ключевых кадров).
