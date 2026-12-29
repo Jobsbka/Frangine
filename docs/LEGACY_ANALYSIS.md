@@ -99,14 +99,33 @@
 
 ### Замеченные идеи/нюансы легаси
 - В легаси UI-узлы обменивались через `Context::state` строковыми ключами
-  (`ui.text.xxx`, `ui.mode`) — в Rust стоит явно спроектировать UI-модель
-  данных (дерево/список команд) вместо строкового state.
+  (`ui.text.xxx`, `ui.mode`), а `UIRenderNode` исполнял GL-команды прямо в
+  `execute`, кэшируя quad-mesh/шейдер в статических переменных
+  (`createQuadMesh`/`createUIMaterial`), сортировал `ui.drawCommands` по
+  `zOrder`, сам ставил viewport/blend/depth state. В Rust так делать нельзя:
+  узлы/модель должны быть чистыми и портируемыми, а рендер — отдельным
+  адаптером (`UiDrawList` → команды backend'а).
+- Легаси `SceneNode`/`RenderSceneNode`/`RenderToTextureNode` также вызывают
+  `GraphicsDevice`/GLFW прямо из `execute` (и получают aspect из окна);
+  `SceneNode` фактически не сериализует renderables (заглушка). В Rust
+  render-узлы должны возвращать данные/описания, которые хост конвертирует в
+  `CommandBuffer`; для `RenderToTexture` нужен явный контракт ресурсов.
+- Легаси UI: `RectNode`/`TextNode`/`ImageNode`/`ButtonNode`/`SliderNode`/
+  `HorizontalLayoutNode`/`VerticalLayoutNode`/`CanvasNode`, цвета/размеры/
+  позиции/zOrder/visibleMode, layout-контейнеры с `m_children` (но дети не
+  подключены к графу executor'ом — фактически вложенные данные). Полезные
+  идеи: zOrder-сортировка, visibleMode-фильтр, layout-контейнеры, состояния
+  кнопок/слайдеров (в Rust примитивы уже есть, но нет UI-модели/графа/рендера).
 - `ga_spatial` поддерживал скорость звука и Doppler — полезная фича для 3D
   аудио; в `spatial.rs` её нет (кандидат в бэклог).
 - Легаси `LoadMeshNode` читал сырой `.3tm` без версии; наш формат версионирован
   (`3MSH` v2) — не повторять ошибку.
 - Легаси `TextTextureNode` при ошибке шрифта возвращал заглушку 64x64 — в Rust
   мы возвращаем ошибку (правильно), не маскировать.
+- Легаси `MaterialNode` использовал GLSL 450 (`layout(location=...)`,
+  `transpose(inverse(uModel))`, нормаль/свет), а наш GL-путь — GLSL 120
+  compatibility; при переносе освещения (T-032) нужен осознанный выбор
+  версии/профиля и нормальной матрицы.
 - Многие легаси-файлы имеют cp1251/битую кодировку комментариев; полезные
   заметки — `3tone/docs/diary/*`, `gres/kkrieger-werkkzeug3/genthree/OVERVIEW.txt`,
   `system.txt`, `concept.txt`, `gres/Werkkzeug4CE/altona/altona.doc.txt`.
