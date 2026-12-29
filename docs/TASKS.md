@@ -58,7 +58,7 @@
 | T-051a | Кернинг шрифта: парсер `kern` format 0 + учёт в `ui::layout_text`/`render_text` | P1 | done | `docs/tasks/T-051a-font-kerning.md` | Принято 30.12.2026; 245 lib-тестов |
 | UI-052 | `ui_immediate`: Context/Ui/Memory, базовые виджеты, фокус/шорткаты | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
 | UI-053 | `dock`: split-дерево, PanelId, tabs, drag/resize/close, JSON persistence | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-052 |
-| UI-054 | `ui_render`: UI batch путь в Renderer (headless+GL), scissor/blend/atlas | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050; native гейт |
+| UI-054 | `ui_render`: UI batch путь в Renderer (headless+GL), scissor/blend/atlas | P0 | in-progress | `docs/tasks/UI-054a-ui-render-headless.md` | UI-054a headless software-растеризатор принят 30.12.2026 (20 тестов, 411 lib-тестов); остаётся UI-054b GL-адаптер и UI-052/меню |
 | UI-055 | `ui_hud` retained: дерево/ECS, anchors/flex/grid, стили, текст/картинки, сериализация | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
 | UI-056 | HUD states/animations: состояния/переходы, tween/easing/spring/timeline, bindings | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-055 |
 | UI-057 | `node_editor`: pan/zoom, ноды/связи, hit-test, drag/selection/marquee/minimap | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-051/052 |

@@ -1,6 +1,35 @@
 # UI-054a — `ui_render`: headless software-растеризатор `UiDrawList` (blend, scissor, атласы)
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 00:56 GMT+3. Возвращено: 2026-12-30 00:58
+GMT+3. Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `ui_render.rs`: `UiSurface` (RGBA8 straight, лимиты 4096/8 388 608 пикселей,
+  clear/pixel/to_texture/from_rgba8), `UiRenderError: Display + Error + source
+  + From<UiError/AssetError>`, `render_draw_list`/`render_to_texture`.
+- Растеризация: полная валидация списка/атласов до записи (ошибка не мутирует
+  surface), строгий порядок батчей, scissor с outward-округлением и
+  пересечением с поверхностью, индексы-тройки с проверкой диапазона/конечности,
+  пропуск вырожденных, нормализация winding, барицентрика в f64, pixel-center
+  top-left правило без дыр/двойного покрытия.
+- Blend: premultiplied float с переводом в straight RGBA8 на выходе
+  (`out_rgb_premul = src_rgb*src_a + dst_rgb*dst_a*(1-src_a)`, `out_a = ...`,
+  rgb = premul/out_a, квантование round после шага); Text/Sdf — alpha-coverage
+  из атласа через bilinear+clamp (`rgb = vertex.rgb*texel.rgb`,
+  `alpha = vertex.a*texel.a`), Rect игнорирует атлас/UV, отсутствие атласа
+  для Text/Sdf -> `MissingAtlas`.
+- 20 тестов `ui_render::` (clear/Rect/alpha 50%/порядок A,B,A/слияние соседних/
+  top-left/scissor частичный/вне/вложенный/дробный/Text 2x2 и 4x4/bilinear/
+  clamp/модуляция/missing atlas/Sdf/ошибки surface/limit/индексы/NaN/truncated
+  indices/вырожденные/CW/Display/source/to_texture/детерминизм байт-в-байт);
+  `cargo test --lib` — 411 passed; `cargo clippy --lib --tests -- -D warnings`
+  — 0 ошибок.
+- Принятые ограничения: квантование на каждом шаге blend (дрейф ±1 при
+  многократных наложениях); лимит пикселей 8 388 608 (< 4096²); Sdf — alpha
+  coverage без distance-field; опциональный `SoftwareUiRenderer` не добавлен.
+- Дальше: UI-054b — GL-адаптер UI-батчей (native-проверка), UI-052
+  `ui_immediate` для меню/HUD (DEMO-002).
 Основание: `docs/tasks/UI-051-057-plan.md` (UI-054), ADR-012 (UI-батчи:
 premultiplied alpha, scissor clip, порядок батчей, UiMaterial/атласы), UI-050
 (`ui_core.rs` уже в main), UI-051 (`ui_text.rs`). Зависит от UI-050/UI-051.

@@ -69,6 +69,7 @@ pub mod types;
 pub mod ui;
 pub mod ui_core;
 pub mod ui_ga;
+pub mod ui_render;
 pub mod ui_text;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
 
