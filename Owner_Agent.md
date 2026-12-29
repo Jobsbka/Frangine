@@ -222,23 +222,35 @@ frontend-код, если это не мешает роли владельца (
   чтение/копии в temp), примеры, smoke/profile; результаты — в журнал смены.
 - Не копировать чужой код/ассеты; проверять лицензии и фиксировать решения.
 
-## 7. Текущий срез (на 29.12.2026)
+## 7. Текущий срез (на 30.12.2026, после UI/DEMO-002, до полных гейтов 02:40)
 
-- Версия крейта `0.5.0`; 93 lib + 3 CLI теста проходят локально на Windows.
-- В Rust уже есть: строгий JSON, граф + типизированный executor (включая
-  параллельный DAG), реестр конверсий, factory, математика, DSP (biquad),
-  WAV import/export, аудио-процессоры, 3D-спатиализация, `audio_graph.rs` +
-  `SpatialProcessor`, ассеты (texture/mesh с версиями), генерационные handles,
-  baking/AssetNode, render-контракты (command buffer, render target, camera),
-  headless-платформа, профилировщик, game/UI/input, Win32/WGL/WASAPI и
-  X11/GLX/ALSA адаптеры, CLI (`validate-graph`, `run-graph`, smoke/profile,
-  `native-render-check`).
-- Только что принят и зафиксирован срез `audio_graph` (после исправления
-  предупреждения clippy и обновления документации).
-- Открытые крупные направления: звуковой граф/IO-процессоры и связка с core
-  Graph, PNG/изображения и шрифты, шейдерный рендер вместо fixed-function,
-  редактор/тулинг, консольные/мобильные/макос-адаптеры, лицензия и релизная
-  упаковка.
+- Версия крейта `0.5.0`; 562 lib-теста проходят локально; полные гейты
+  (fmt/clippy --all-targets/test --all-targets/MSRV 1.70/smoke) — в 02:40.
+- Ядро: строгий JSON, граф + executor (seq/parallel/DAG), конверсии, factory,
+  ассеты (image PNG/BMP/TGA, TTF+`kern`, `3PAK`, OBJ vn, Mesh v3 с нормалями),
+  `AssetManager` search paths/autoload/cache, baking/AssetNode, аудио
+  (AudioGraph, клипы/миксер/пресеты, spatial на GA, Doppler-фактор/скорость
+  звука), шейдерный слой (`shader.rs`), GL shader/lit пути с fallback,
+  Win32/WGL/WASAPI + X11/GLX/ALSA адаптеры, CLI.
+- **GA как центральный матаппарат** (ADR-011/013): `ga.rs` (PGA3D/моторы/
+  сигнатуры/конверсии), GA-узлы/`Value::Pga3d/Motor/GaValue/GaField`, GA
+  камера/renderable/меши (T-044a/b/c/d анимация), `ga_field.rs`
+  (GaValue/GaField/GaOperator), `ga_acoustics.rs` («звук × меш пространства»),
+  `ga_lighting.rs` («свет × материал»).
+- **UI-стек** (ADR-012, T-053): `ui_core` (UI-050, ветка Arena 346d369 +
+  ревью-фиксы), `ui_immediate` (UI-052), `ui_text` (UI-051a/b), `ui_render`
+  (UI-054a software), `Renderer::submit_ui` GL-адаптер (UI-054b, живой
+  GL-чек), `ui_dock` (UI-053 модель), `ui_hud` (UI-055) + `ui_hud_anim`
+  (UI-056), `ui_node_editor` (UI-057), `ui_ga` (T-053).
+- **DEMO-002**: `examples/arena_demo.rs` — играбельная 3D-арена с настоящим
+  главным меню (PLAY/CONTROLS/QUIT), HUD, паузой, результатом, на lit-GL и
+  UI через `submit_ui`; логика в `arena_demo.rs` (детерминированная,
+  headless-тесты).
+- Открытые крупные направления: UI-053b (отрисовка/drag dock), T-053b
+  (интеграция `ui_ga` в `ui_core`), звук в демо (опционально), render graph
+  nodes (T-031), execution backends (T-035), DSL/шader DSL/плагины/сжатие,
+  macOS/консоли/мобильные, лицензия и релизная упаковка, T-058 material
+  params.
 
 Точное состояние и очередь задач — в `docs/TASKS.md`, `docs/ROADMAP.md` и
 `docs/LEGACY_ANALYSIS.md` (разбор легаси/идей и приоритеты).
