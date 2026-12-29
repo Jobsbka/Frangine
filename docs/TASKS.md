@@ -57,7 +57,7 @@
 | T-030 | UI-модель и draw list (CPU): items, z-order, visibleMode, hit-test, layout | P1 | todo | `docs/tasks/T-030-ui-model.md` | Идея из легаси `nodes/uin` |
 | T-030b | UI Renderer adapter (headless + GL) | P1 | todo | `docs/tasks/T-030b-ui-renderer.md` | Зависит от T-030 |
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |
-| T-032 | Mesh v3: нормали/тангенты + освещение, matpass | P1 | todo | — | Идея из легаси Material shader |
+| T-032 | Mesh v3: нормали, OBJ vn, lit-шейдеры и GL lit-путь с fallback | P1 | in-progress | `docs/tasks/T-032-mesh-normals-lighting.md` | Субагент 30.12.2026 (~00:06) |
 | T-033 | Spatial audio: Doppler + скорость звука | P2 | todo | — | Идея из `sound/ga_spatial` |
 | T-034 | AssetManager: search paths, unified auto-load, cache management | P2 | done | `docs/tasks/T-034-asset-pipeline.md` | Принято 29.12.2026; 18 тестов assets |
 | T-035 | Execution backends: fixed-step/frame-barrier/adaptive + sandbox/timeouts | P2 | todo | — | Идея из ArxCore/ArxOrxtr; не ломать DAG |
