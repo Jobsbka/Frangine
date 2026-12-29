@@ -2,17 +2,19 @@
 
 use std::fmt;
 
-use crate::assets::MeshAsset;
+use crate::assets::{MeshAsset, TextureAsset};
 use crate::resource::ResourceHandle;
 
 pub type Mat4 = [f32; 16];
 pub type Vec3 = [f32; 3];
 
 /// CPU-side material description uploaded to a renderer backend by handle. Backends own
-/// the corresponding device objects and must reject stale handles on draw.
+/// the corresponding device objects and must reject stale handles on draw. When a texture
+/// handle is present the backend validates that it was uploaded before the material.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     pub albedo: [f32; 4],
+    pub texture: Option<ResourceHandle>,
 }
 
 impl Material {
@@ -20,7 +22,16 @@ impl Material {
         if !albedo.iter().all(|component| component.is_finite()) {
             return Err("material albedo must be finite".into());
         }
-        Ok(Self { albedo })
+        Ok(Self {
+            albedo,
+            texture: None,
+        })
+    }
+
+    pub fn with_texture(albedo: [f32; 4], texture: ResourceHandle) -> Result<Self, String> {
+        let mut material = Self::new(albedo)?;
+        material.texture = Some(texture);
+        Ok(material)
     }
 }
 
@@ -162,6 +173,14 @@ pub trait Renderer: Send {
 
     fn upload_mesh(&mut self, _handle: ResourceHandle, _mesh: &MeshAsset) -> Result<(), String> {
         Err("renderer does not support mesh uploads".into())
+    }
+
+    fn upload_texture(
+        &mut self,
+        _handle: ResourceHandle,
+        _texture: &TextureAsset,
+    ) -> Result<(), String> {
+        Err("renderer does not support texture uploads".into())
     }
 
     fn upload_material(

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use crate::assets::{MeshAsset, TextureAsset};
 use crate::audio::{AudioBuffer, AudioCallback, AudioDevice, AudioSpec};
 use crate::audio_nodes::AudioProcessor;
 use crate::game::{GameApplication, GameHost, GameLoop};
@@ -27,6 +28,7 @@ pub struct HeadlessRenderer {
     swaps: Arc<AtomicUsize>,
     uploaded: BTreeSet<ResourceHandle>,
     released: BTreeSet<ResourceHandle>,
+    materials: BTreeMap<ResourceHandle, Material>,
 }
 
 impl HeadlessRenderer {
@@ -55,6 +57,7 @@ impl HeadlessRenderer {
         self.viewport = None;
         self.uploaded.clear();
         self.released.clear();
+        self.materials.clear();
     }
 
     #[must_use]
@@ -93,8 +96,14 @@ impl Renderer for HeadlessRenderer {
                 if !self.uploaded.contains(mesh) {
                     return Err(format!("mesh handle {mesh:?} was never uploaded"));
                 }
-                if !self.uploaded.contains(material) {
-                    return Err(format!("material handle {material:?} was never uploaded"));
+                let material_data = self
+                    .materials
+                    .get(material)
+                    .ok_or_else(|| format!("material handle {material:?} was never uploaded"))?;
+                if let Some(texture) = material_data.texture {
+                    if !self.uploaded.contains(&texture) {
+                        return Err(format!("texture handle {texture:?} was never uploaded"));
+                    }
                 }
             }
         }
@@ -110,13 +119,38 @@ impl Renderer for HeadlessRenderer {
         Ok(())
     }
 
-    fn upload_mesh(
-        &mut self,
-        handle: ResourceHandle,
-        mesh: &crate::assets::MeshAsset,
-    ) -> Result<(), String> {
+    fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
         if mesh.vertices.is_empty() || mesh.indices.is_empty() {
             return Err("cannot upload an empty mesh".into());
+        }
+        if mesh
+            .indices
+            .iter()
+            .any(|&index| index as usize >= mesh.vertices.len())
+        {
+            return Err("mesh index is out of range".into());
+        }
+        self.uploaded.insert(handle);
+        self.released.remove(&handle);
+        Ok(())
+    }
+
+    fn upload_texture(
+        &mut self,
+        handle: ResourceHandle,
+        texture: &TextureAsset,
+    ) -> Result<(), String> {
+        let required = usize::try_from(texture.width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(texture.height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "texture dimensions overflow".to_string())?;
+        if texture.width == 0 || texture.height == 0 || texture.rgba8.len() != required {
+            return Err("invalid texture dimensions or pixel payload".into());
         }
         self.uploaded.insert(handle);
         self.released.remove(&handle);
@@ -128,13 +162,13 @@ impl Renderer for HeadlessRenderer {
         handle: ResourceHandle,
         material: &Material,
     ) -> Result<(), String> {
-        if !material
-            .albedo
-            .iter()
-            .all(|component| component.is_finite())
-        {
-            return Err("material albedo must be finite".into());
+        Material::new(material.albedo)?;
+        if let Some(texture) = material.texture {
+            if !self.uploaded.contains(&texture) {
+                return Err("material references an unuploaded texture".into());
+            }
         }
+        self.materials.insert(handle, *material);
         self.uploaded.insert(handle);
         self.released.remove(&handle);
         Ok(())
@@ -144,6 +178,7 @@ impl Renderer for HeadlessRenderer {
         if !self.uploaded.remove(&handle) {
             return Err(format!("cannot release unknown resource {handle:?}"));
         }
+        self.materials.remove(&handle);
         self.released.insert(handle);
         Ok(())
     }
@@ -151,6 +186,7 @@ impl Renderer for HeadlessRenderer {
     fn release_all(&mut self) -> Result<(), String> {
         self.released.extend(self.uploaded.iter().copied());
         self.uploaded.clear();
+        self.materials.clear();
         Ok(())
     }
 }
@@ -639,25 +675,26 @@ mod tests {
         renderer.begin_frame([640, 480]).unwrap();
         let mesh_data = crate::assets::MeshAsset::new(
             vec![
-                crate::assets::Vertex3 {
-                    position: [-0.6, -0.4, 0.0],
-                },
-                crate::assets::Vertex3 {
-                    position: [0.6, -0.4, 0.0],
-                },
-                crate::assets::Vertex3 {
-                    position: [0.0, 0.6, 0.0],
-                },
+                crate::assets::Vertex3::new([-0.6, -0.4, 0.0], [0.0, 0.0]),
+                crate::assets::Vertex3::new([0.6, -0.4, 0.0], [1.0, 0.0]),
+                crate::assets::Vertex3::new([0.0, 0.6, 0.0], [0.5, 1.0]),
             ],
             vec![0, 1, 2],
         )
         .unwrap();
+        let texture_data =
+            crate::assets::TextureAsset::new(1, 1, vec![255, 255, 255, 255]).unwrap();
         let mut arena = crate::resource::ResourceArena::<()>::new();
         let mesh = arena.insert(()).unwrap();
+        let texture = arena.insert(()).unwrap();
         let material = arena.insert(()).unwrap();
         renderer.upload_mesh(mesh, &mesh_data).unwrap();
+        renderer.upload_texture(texture, &texture_data).unwrap();
         renderer
-            .upload_material(material, &Material::new([0.16, 0.72, 0.38, 1.0]).unwrap())
+            .upload_material(
+                material,
+                &Material::with_texture([1.0, 1.0, 1.0, 1.0], texture).unwrap(),
+            )
             .unwrap();
         renderer
             .submit(&[
@@ -782,9 +819,7 @@ mod tests {
         assert_eq!(buffer.commands().len(), 2);
         let mut renderer = HeadlessRenderer::default();
         let dummy_mesh = crate::assets::MeshAsset::new(
-            vec![crate::assets::Vertex3 {
-                position: [0.0, 0.0, 0.0],
-            }],
+            vec![crate::assets::Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0])],
             vec![0],
         )
         .unwrap();
@@ -816,6 +851,42 @@ mod tests {
         record_scene(&mut buffer, &scene, [0.0, 0.0, 0.0, 1.0]).unwrap();
         let mut renderer = HeadlessRenderer::default();
         assert!(buffer.execute(&mut renderer, [640, 480]).is_err());
+    }
+
+    #[test]
+    fn headless_renderer_enforces_texture_upload_before_material() {
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let texture = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let mesh_data = MeshAsset::new(
+            vec![crate::assets::Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0])],
+            vec![0],
+        )
+        .unwrap();
+        let texture_data = TextureAsset::new(1, 1, vec![7, 8, 9, 255]).unwrap();
+        let material_data = Material::with_texture([1.0; 4], texture).unwrap();
+
+        renderer.upload_mesh(mesh, &mesh_data).unwrap();
+        assert!(renderer.upload_material(material, &material_data).is_err());
+        renderer.upload_texture(texture, &texture_data).unwrap();
+        renderer.upload_material(material, &material_data).unwrap();
+
+        let draw = DrawCommand::DrawIndexed {
+            mesh,
+            material,
+            model: crate::render::identity(),
+            index_count: 1,
+        };
+        renderer.begin_frame([64, 64]).unwrap();
+        renderer.submit(std::slice::from_ref(&draw)).unwrap();
+        renderer.end_frame().unwrap();
+
+        renderer.release_resource(texture).unwrap();
+        assert!(renderer.is_released(texture));
+        renderer.begin_frame([64, 64]).unwrap();
+        assert!(renderer.submit(&[draw]).is_err());
     }
 
     struct Tone;

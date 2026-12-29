@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use crate::assets::{MeshAsset, Vertex3};
+use crate::assets::{MeshAsset, TextureAsset, Vertex3};
 use crate::game::{GameApplication, GameHost, GameLoop, GameLoopError};
 use crate::input::{InputBackend, InputEvent, InputSnapshot};
 use crate::platform::{GraphicsContext, PlatformError, Window};
@@ -139,6 +139,14 @@ impl Renderer for PresentingRenderer<'_> {
         self.inner.upload_mesh(handle, mesh)
     }
 
+    fn upload_texture(
+        &mut self,
+        handle: ResourceHandle,
+        texture: &TextureAsset,
+    ) -> Result<(), String> {
+        self.inner.upload_texture(handle, texture)
+    }
+
     fn upload_material(
         &mut self,
         handle: ResourceHandle,
@@ -192,8 +200,10 @@ impl GameApplication for ClearApp {
 pub struct SceneApp {
     resources: ResourceArena<()>,
     mesh_data: MeshAsset,
+    texture_data: TextureAsset,
     material_data: Material,
     mesh: Option<ResourceHandle>,
+    texture: Option<ResourceHandle>,
     material: Option<ResourceHandle>,
     camera: Camera,
     commands: CommandBuffer,
@@ -205,24 +215,28 @@ impl SceneApp {
     pub fn new() -> Result<Self, String> {
         let mesh_data = MeshAsset::new(
             vec![
-                Vertex3 {
-                    position: [-0.6, -0.4, 0.0],
-                },
-                Vertex3 {
-                    position: [0.6, -0.4, 0.0],
-                },
-                Vertex3 {
-                    position: [0.0, 0.6, 0.0],
-                },
+                Vertex3::new([-0.6, -0.4, 0.0], [0.0, 0.0]),
+                Vertex3::new([0.6, -0.4, 0.0], [1.0, 0.0]),
+                Vertex3::new([0.0, 0.6, 0.0], [0.5, 1.0]),
             ],
             vec![0, 1, 2],
+        )
+        .map_err(|error| error.to_string())?;
+        let texture_data = TextureAsset::new(
+            2,
+            2,
+            vec![
+                255, 64, 64, 255, 64, 255, 64, 255, 64, 64, 255, 255, 255, 255, 255, 255,
+            ],
         )
         .map_err(|error| error.to_string())?;
         Ok(Self {
             resources: ResourceArena::new(),
             mesh_data,
-            material_data: Material::new([0.16, 0.72, 0.38, 1.0])?,
+            texture_data,
+            material_data: Material::new([1.0, 1.0, 1.0, 1.0])?,
             mesh: None,
+            texture: None,
             material: None,
             camera: Camera::default(),
             commands: CommandBuffer::default(),
@@ -246,10 +260,15 @@ impl GameApplication for SceneApp {
             .resources
             .insert(())
             .map_err(|error| error.to_string())?;
+        let texture = self
+            .resources
+            .insert(())
+            .map_err(|error| error.to_string())?;
         let material = self
             .resources
             .insert(())
             .map_err(|error| error.to_string())?;
+        self.material_data = Material::with_texture([1.0, 1.0, 1.0, 1.0], texture)?;
 
         self.camera
             .set_perspective(1.0, 4.0 / 3.0, 0.1, 100.0)
@@ -259,6 +278,7 @@ impl GameApplication for SceneApp {
             .map_err(|error| error.to_string())?;
 
         self.mesh = Some(mesh);
+        self.texture = Some(texture);
         self.material = Some(material);
         Ok(())
     }
@@ -271,8 +291,10 @@ impl GameApplication for SceneApp {
     fn on_render(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
         if !self.uploaded {
             let mesh = self.mesh.ok_or("scene mesh was not initialized")?;
+            let texture = self.texture.ok_or("scene texture was not initialized")?;
             let material = self.material.ok_or("scene material was not initialized")?;
             renderer.upload_mesh(mesh, &self.mesh_data)?;
+            renderer.upload_texture(texture, &self.texture_data)?;
             renderer.upload_material(material, &self.material_data)?;
             self.uploaded = true;
         }

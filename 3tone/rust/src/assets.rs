@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 const TEXTURE_MAGIC: &[u8; 8] = b"3TEX\0\0\0\x01";
-const MESH_MAGIC: &[u8; 8] = b"3MSH\0\0\0\x01";
+const MESH_MAGIC: &[u8; 8] = b"3MSH\0\0\0\x02";
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +67,14 @@ impl TextureAsset {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vertex3 {
     pub position: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+impl Vertex3 {
+    #[must_use]
+    pub const fn new(position: [f32; 3], uv: [f32; 2]) -> Self {
+        Self { position, uv }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,8 +87,8 @@ impl MeshAsset {
     pub fn new(vertices: Vec<Vertex3>, indices: Vec<u32>) -> Result<Self, AssetError> {
         if vertices
             .iter()
-            .flat_map(|v| v.position)
-            .any(|v| !v.is_finite())
+            .flat_map(|v| v.position.into_iter().chain(v.uv))
+            .any(|component| !component.is_finite())
         {
             return Err(AssetError::InvalidMesh);
         }
@@ -100,7 +108,7 @@ impl MeshAsset {
             .checked_add(
                 self.vertices
                     .len()
-                    .checked_mul(12)
+                    .checked_mul(20)
                     .ok_or(AssetError::SizeLimit)?,
             )
             .and_then(|n| n.checked_add(self.indices.len().checked_mul(4)?))
@@ -113,7 +121,7 @@ impl MeshAsset {
         bytes.extend_from_slice(&vertex_count.to_le_bytes());
         bytes.extend_from_slice(&index_count.to_le_bytes());
         for vertex in &self.vertices {
-            for component in vertex.position {
+            for component in vertex.position.into_iter().chain(vertex.uv) {
                 bytes.extend_from_slice(&component.to_le_bytes());
             }
         }
@@ -124,8 +132,11 @@ impl MeshAsset {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, AssetError> {
-        if bytes.len() < 16 || bytes.len() > MAX_ASSET_BYTES || &bytes[..8] != MESH_MAGIC {
+        if bytes.len() < 16 || bytes.len() > MAX_ASSET_BYTES || &bytes[..4] != b"3MSH" {
             return Err(AssetError::InvalidFormat);
+        }
+        if &bytes[..8] != MESH_MAGIC {
+            return Err(AssetError::UnsupportedFormat);
         }
         let vertices_len = u32::from_le_bytes(
             bytes[8..12]
@@ -138,7 +149,7 @@ impl MeshAsset {
                 .map_err(|_| AssetError::InvalidFormat)?,
         ) as usize;
         let expected = 16_usize
-            .checked_add(vertices_len.checked_mul(12).ok_or(AssetError::SizeLimit)?)
+            .checked_add(vertices_len.checked_mul(20).ok_or(AssetError::SizeLimit)?)
             .and_then(|n| n.checked_add(indices_len.checked_mul(4)?))
             .ok_or(AssetError::SizeLimit)?;
         if expected != bytes.len() {
@@ -156,7 +167,16 @@ impl MeshAsset {
                 );
                 offset += 4;
             }
-            vertices.push(Vertex3 { position });
+            let mut uv = [0.0; 2];
+            for component in &mut uv {
+                *component = f32::from_le_bytes(
+                    bytes[offset..offset + 4]
+                        .try_into()
+                        .map_err(|_| AssetError::InvalidFormat)?,
+                );
+                offset += 4;
+            }
+            vertices.push(Vertex3 { position, uv });
         }
         let mut indices = Vec::with_capacity(indices_len);
         for _ in 0..indices_len {
@@ -175,6 +195,7 @@ impl MeshAsset {
 pub enum AssetError {
     Io(std::io::Error),
     InvalidFormat,
+    UnsupportedFormat,
     InvalidDimensions,
     InvalidMesh,
     SizeLimit,
@@ -184,6 +205,7 @@ impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "asset I/O error: {e}"),
+            Self::UnsupportedFormat => f.write_str("asset format version is not supported"),
             other => write!(f, "asset error: {other:?}"),
         }
     }
@@ -323,22 +345,31 @@ mod tests {
     #[test]
     fn validates_texture_layout_and_mesh_indices() {
         assert!(TextureAsset::new(2, 2, vec![0; 15]).is_err());
-        let vertices = vec![Vertex3 {
-            position: [0.0, 0.0, 0.0],
-        }];
+        let vertices = vec![Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0])];
         assert!(MeshAsset::new(vertices, vec![1]).is_err());
     }
     #[test]
     fn mesh_binary_round_trip_and_corruption_detection() {
-        let mesh = MeshAsset::new(
-            vec![Vertex3 {
-                position: [1.0, 2.0, 3.0],
-            }],
-            vec![0],
-        )
-        .unwrap();
+        let mesh =
+            MeshAsset::new(vec![Vertex3::new([1.0, 2.0, 3.0], [0.25, 0.75])], vec![0]).unwrap();
         let bytes = mesh.encode().unwrap();
         assert_eq!(MeshAsset::decode(&bytes).unwrap(), mesh);
         assert!(MeshAsset::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+    #[test]
+    fn mesh_rejects_nonfinite_uvs_and_old_format_versions() {
+        let bad = vec![Vertex3::new([0.0, 0.0, 0.0], [f32::NAN, 0.0])];
+        assert!(matches!(
+            MeshAsset::new(bad, vec![0]),
+            Err(AssetError::InvalidMesh)
+        ));
+        let mut old = Vec::new();
+        old.extend_from_slice(b"3MSH\0\0\0\x01");
+        old.extend_from_slice(&0_u32.to_le_bytes());
+        old.extend_from_slice(&0_u32.to_le_bytes());
+        assert!(matches!(
+            MeshAsset::decode(&old),
+            Err(AssetError::UnsupportedFormat)
+        ));
     }
 }

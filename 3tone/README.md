@@ -38,8 +38,8 @@ cargo run -- headless-smoke 8
 cargo run -- headless-smoke-no-audio 8
 
 # Windows only: real Win32 window + WGL context + WASAPI output.
-# The smoke app uploads a mesh/material and draws an indexed triangle;
-# `no-audio` keeps the same window/render path without opening an audio device.
+# The smoke app uploads a UV mesh, a texture and a material, then draws an
+# indexed triangle; `no-audio` keeps the same window/render path without audio.
 cargo run -- native-smoke 120
 cargo run -- native-smoke-no-audio 120
 ```
