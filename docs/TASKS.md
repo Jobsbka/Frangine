@@ -12,8 +12,8 @@
 | T-002 | Мостик core Graph ↔ AudioGraph и звуковые узлы (генераторы/фильтры/микшер/spatial) | P1 | todo | — | Зависит от T-001 и архитектурного ADR-007 |
 | T-003 | Сериализация аудио-графа/пресетов + golden-тесты | P1 | todo | — | — |
 | T-004 | Декодер изображений (PNG/BMP/TGA) → `TextureAsset` | P1 | done | `docs/tasks/T-004-image-decode.md` | Принято 29.12.2026: `image.rs`, `AssetManager::load_texture_image`, тесты, гейты зелёные |
-| T-005 | Импорт мешей (OBJ) → `MeshAsset` v2 | P1 | todo | — | — |
-| T-006 | Шрифты: TTF-парсер + растеризация глифов/текстовых текстур | P2 | todo | — | Легаси `text_texture_node` |
+| T-005 | Импорт мешей (OBJ) → `MeshAsset` v2 | P1 | done | `docs/tasks/T-005-obj-import.md` | Принято 29.12.2026: `MeshAsset::from_obj`, `AssetManager::load_mesh_obj`, тесты |
+| T-006 | Шрифты: TTF-парсер + растеризация глифов/текстовых текстур | P2 | done | `docs/tasks/T-006-font.md` | Реализовано владельцем: `font.rs`, тесты включая arial.ttf |
 | T-007 | Шейдерный рендер: замена fixed-function, материалы/параметры | P1 | todo | — | Крупная, разбить на подзадачи |
 | T-008 | macOS-адаптер платформы (Cocoa/Metal или GL) | P2 | todo | — | Сейчас stub |
 | T-009 | Лицензия/документация: проприетарный статус, ревизия THIRD_PARTY | P1 | todo | — | Требует решения владельца; не делать частично |

@@ -32,6 +32,7 @@ pub mod baking;
 pub mod dsp;
 pub mod examples;
 pub mod factory;
+pub mod font;
 pub mod game;
 pub mod headless;
 pub mod image;

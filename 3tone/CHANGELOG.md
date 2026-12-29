@@ -26,6 +26,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   allocation-free playback, looping, seeking, end-of-clip silence, and reset;
   `MixerProcessor` sums multiple prepared sources with per-source gains using a
   preallocated scratch buffer and no callback-time allocation.
+- Dependency-free TrueType font support (`font.rs`): sfnt table parsing (head,
+  hhea, maxp, hmtx, cmap 4/12, loca, glyf), simple and composite glyph outlines,
+  quadratic contour flattening, deterministic 4x4 supersampled non-zero-winding
+  rasterization to `GlyphBitmap` coverage masks, RGBA expansion, and single-line
+  `render_text` textures.
 - Dependency-free image import (`image.rs`): strict PNG decoder with local
   zlib/INFLATE (stored, fixed, dynamic Huffman), CRC-32/Adler-32 validation, PNG
   filters 0-4, palette/tRNS and 8-bit color types; BMP 24/32-bit and TGA
