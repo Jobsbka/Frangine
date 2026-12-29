@@ -556,6 +556,15 @@ impl Renderer for WglContext {
         self.gl.upload_material(handle, material)
     }
 
+    fn upload_render_target(
+        &mut self,
+        handle: ResourceHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.gl.upload_render_target(handle, width, height)
+    }
+
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         self.gl.release_resource(handle)
     }

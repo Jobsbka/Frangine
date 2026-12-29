@@ -276,6 +276,76 @@ impl SceneApp {
     }
 }
 
+impl SceneApp {
+    fn upload_scene(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
+        if !self.uploaded {
+            let mesh = self.mesh.ok_or("scene mesh was not initialized")?;
+            let texture = self.texture.ok_or("scene texture was not initialized")?;
+            let material = self.material.ok_or("scene material was not initialized")?;
+            renderer.upload_mesh(mesh, &self.mesh_data)?;
+            renderer.upload_texture(texture, &self.texture_data)?;
+            renderer.upload_material(material, &self.material_data)?;
+            self.uploaded = true;
+        }
+        Ok(())
+    }
+
+    fn record_commands(
+        &mut self,
+        target: Option<(ResourceHandle, [u32; 2])>,
+    ) -> Result<(), String> {
+        self.commands.begin().map_err(|error| error.to_string())?;
+        if let Some((target, [width, height])) = target {
+            self.commands
+                .push(DrawCommand::SetRenderTarget(Some(target)))
+                .map_err(|error| error.to_string())?;
+            self.commands
+                .push(DrawCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        self.commands
+            .push(DrawCommand::SetCamera {
+                view: *self.camera.view(),
+                projection: *self.camera.projection(),
+            })
+            .map_err(|error| error.to_string())?;
+        self.commands
+            .push(DrawCommand::Clear {
+                color: [0.02, 0.02, 0.05, 1.0],
+                depth: 1.0,
+            })
+            .map_err(|error| error.to_string())?;
+        self.commands
+            .push(DrawCommand::DrawIndexed {
+                mesh: self.mesh.ok_or("scene mesh was not initialized")?,
+                material: self.material.ok_or("scene material was not initialized")?,
+                model: identity(),
+                index_count: 3,
+            })
+            .map_err(|error| error.to_string())?;
+        self.commands.end().map_err(|error| error.to_string())
+    }
+
+    /// Render the scene into an offscreen render target that was uploaded with
+    /// [`Renderer::upload_render_target`]. The target stays bound after submission so the
+    /// caller can read it back; submit `DrawCommand::SetRenderTarget(None)` when done.
+    pub fn render_to_target(
+        &mut self,
+        renderer: &mut dyn Renderer,
+        target: ResourceHandle,
+        viewport: [u32; 2],
+    ) -> Result<(), String> {
+        self.upload_scene(renderer)?;
+        self.record_commands(Some((target, viewport)))?;
+        renderer.submit(self.commands.commands())
+    }
+}
+
 impl GameApplication for SceneApp {
     fn on_init(&mut self) -> Result<(), String> {
         // A new host may own a different renderer, so cached GPU handles are invalid.
@@ -314,38 +384,8 @@ impl GameApplication for SceneApp {
     }
 
     fn on_render(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
-        if !self.uploaded {
-            let mesh = self.mesh.ok_or("scene mesh was not initialized")?;
-            let texture = self.texture.ok_or("scene texture was not initialized")?;
-            let material = self.material.ok_or("scene material was not initialized")?;
-            renderer.upload_mesh(mesh, &self.mesh_data)?;
-            renderer.upload_texture(texture, &self.texture_data)?;
-            renderer.upload_material(material, &self.material_data)?;
-            self.uploaded = true;
-        }
-
-        self.commands.begin().map_err(|error| error.to_string())?;
-        self.commands
-            .push(DrawCommand::SetCamera {
-                view: *self.camera.view(),
-                projection: *self.camera.projection(),
-            })
-            .map_err(|error| error.to_string())?;
-        self.commands
-            .push(DrawCommand::Clear {
-                color: [0.02, 0.02, 0.05, 1.0],
-                depth: 1.0,
-            })
-            .map_err(|error| error.to_string())?;
-        self.commands
-            .push(DrawCommand::DrawIndexed {
-                mesh: self.mesh.ok_or("scene mesh was not initialized")?,
-                material: self.material.ok_or("scene material was not initialized")?,
-                model: identity(),
-                index_count: 3,
-            })
-            .map_err(|error| error.to_string())?;
-        self.commands.end().map_err(|error| error.to_string())?;
+        self.upload_scene(renderer)?;
+        self.record_commands(None)?;
         renderer.submit(self.commands.commands())
     }
 

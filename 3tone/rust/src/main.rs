@@ -11,7 +11,8 @@ use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
 use threetone::native::{with_context_renderer, NativeHost, SceneApp};
 use threetone::platform::{platform, Platform};
-use threetone::render::Renderer;
+use threetone::render::{DrawCommand, Renderer};
+use threetone::resource::ResourceArena;
 use threetone::{nodes::register_core_kernels, Executor, Graph};
 
 fn main() -> ExitCode {
@@ -143,11 +144,61 @@ fn run_smoke<P: Platform>(
     Ok(())
 }
 
-/// Render the resource-backed scene once through a real native context and verify the
-/// back-buffer pixels: the centre must be the textured triangle, not the clear colour.
+/// Verify the rendered scene: the centre pixel must sample the textured triangle and the
+/// bottom-left corner must remain the clear colour.
+fn check_scene_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<([u8; 4], [u8; 4]), String> {
+    let width_usize = usize::try_from(width).map_err(|_| "render check width overflow")?;
+    let height_usize = usize::try_from(height).map_err(|_| "render check height overflow")?;
+    let row_stride = width_usize
+        .checked_mul(4)
+        .ok_or("render check row stride overflow")?;
+    let center_x = width_usize / 2;
+    let center_y = height_usize / 2;
+    let center_index = center_y
+        .checked_mul(row_stride)
+        .and_then(|offset| offset.checked_add(center_x.checked_mul(4)?))
+        .ok_or("render check center offset overflow")?;
+    let center_end = center_index
+        .checked_add(4)
+        .ok_or("render check center offset overflow")?;
+    let center_slice = pixels
+        .get(center_index..center_end)
+        .ok_or("render check readback is too small")?;
+    let corner_slice = pixels.get(0..4).ok_or("render check readback is empty")?;
+    let center = [
+        center_slice[0],
+        center_slice[1],
+        center_slice[2],
+        center_slice[3],
+    ];
+    let corner = [
+        corner_slice[0],
+        corner_slice[1],
+        corner_slice[2],
+        corner_slice[3],
+    ];
+    let center_max = center[0].max(center[1]).max(center[2]);
+    let center_min = center[0].min(center[1]).min(center[2]);
+    let corner_max = corner[0].max(corner[1]).max(corner[2]);
+    if center_max < 200 || center_min > 160 || corner_max > 32 {
+        return Err(format!(
+            "render check failed: center rgba={center:?} corner rgba={corner:?}"
+        ));
+    }
+    Ok((center, corner))
+}
+
+/// Render the resource-backed scene through a real native context, verify the back-buffer
+/// pixels, then render the same scene into an offscreen framebuffer and verify its pixels.
 fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     const WIDTH: u32 = 320;
     const HEIGHT: u32 = 240;
+    const OFF_WIDTH: u32 = 128;
+    const OFF_HEIGHT: u32 = 96;
     let (mut window, mut graphics) = platform
         .create_render_target("3Tone render check", WIDTH, HEIGHT)
         .map_err(|error| error.to_string())?;
@@ -160,25 +211,24 @@ fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     let pixels = graphics.read_pixels(size[0], size[1])?;
     graphics.end_frame()?;
     graphics.swap_buffers().map_err(|error| error.to_string())?;
+
+    let mut targets = ResourceArena::new();
+    let offscreen = targets.insert(()).map_err(|error| error.to_string())?;
+    graphics.upload_render_target(offscreen, OFF_WIDTH, OFF_HEIGHT)?;
+    graphics.begin_frame([OFF_WIDTH, OFF_HEIGHT])?;
+    with_context_renderer(&mut *graphics, false, |renderer| {
+        app.render_to_target(renderer, offscreen, [OFF_WIDTH, OFF_HEIGHT])
+    })?;
+    let off_pixels = graphics.read_pixels(OFF_WIDTH, OFF_HEIGHT)?;
+    graphics.submit(&[DrawCommand::SetRenderTarget(None)])?;
+    graphics.end_frame()?;
+    graphics.release_resource(offscreen)?;
     graphics.release_all()?;
 
-    let center_x = size[0] / 2;
-    let center_y = size[1] / 2;
-    let center_index = ((center_y * size[0] + center_x) * 4) as usize;
-    let center = pixels
-        .get(center_index..center_index + 4)
-        .ok_or("render check readback is too small")?;
-    let corner = pixels.get(0..4).ok_or("render check readback is empty")?;
-    let center_max = center[0].max(center[1]).max(center[2]);
-    let center_min = center[0].min(center[1]).min(center[2]);
-    let corner_max = corner[0].max(corner[1]).max(corner[2]);
-    if center_max < 200 || center_min > 160 || corner_max > 32 {
-        return Err(format!(
-            "render check failed: center rgba={center:?} corner rgba={corner:?}"
-        ));
-    }
+    let (center, corner) = check_scene_pixels(&pixels, size[0], size[1])?;
+    let (off_center, off_corner) = check_scene_pixels(&off_pixels, OFF_WIDTH, OFF_HEIGHT)?;
     println!(
-        "render-check: {} center=rgba({},{},{},{}) corner=rgba({},{},{},{})",
+        "render-check: {} default center=rgba({},{},{},{}) corner=rgba({},{},{},{}) offscreen center=rgba({},{},{},{}) corner=rgba({},{},{},{})",
         platform.name(),
         center[0],
         center[1],
@@ -187,7 +237,15 @@ fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
         corner[0],
         corner[1],
         corner[2],
-        corner[3]
+        corner[3],
+        off_center[0],
+        off_center[1],
+        off_center[2],
+        off_center[3],
+        off_corner[0],
+        off_corner[1],
+        off_corner[2],
+        off_corner[3]
     );
     Ok(())
 }

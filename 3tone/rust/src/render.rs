@@ -191,6 +191,18 @@ pub trait Renderer: Send {
         Err("renderer does not support material uploads".into())
     }
 
+    /// Allocate an offscreen render target (color + depth) addressable through
+    /// [`DrawCommand::SetRenderTarget`]. Backends without offscreen support keep the
+    /// default error response.
+    fn upload_render_target(
+        &mut self,
+        _handle: ResourceHandle,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), String> {
+        Err("renderer does not support offscreen render targets".into())
+    }
+
     fn release_resource(&mut self, _handle: ResourceHandle) -> Result<(), String> {
         Err("renderer does not support resource release".into())
     }
@@ -203,7 +215,8 @@ pub trait Renderer: Send {
 }
 
 /// A boxed backend is itself a renderer, so hosts can own trait-object contexts while
-/// using the same generic `GameLoop` as statically typed test renderers.
+/// using the same generic `GameLoop` as statically typed test renderers. Every method
+/// must forward explicitly; the trait defaults would otherwise hide the inner backend.
 impl<T: Renderer + ?Sized> Renderer for Box<T> {
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         (**self).begin_frame(viewport)
@@ -215,6 +228,43 @@ impl<T: Renderer + ?Sized> Renderer for Box<T> {
 
     fn end_frame(&mut self) -> Result<(), String> {
         (**self).end_frame()
+    }
+
+    fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
+        (**self).upload_mesh(handle, mesh)
+    }
+
+    fn upload_texture(
+        &mut self,
+        handle: ResourceHandle,
+        texture: &TextureAsset,
+    ) -> Result<(), String> {
+        (**self).upload_texture(handle, texture)
+    }
+
+    fn upload_material(
+        &mut self,
+        handle: ResourceHandle,
+        material: &Material,
+    ) -> Result<(), String> {
+        (**self).upload_material(handle, material)
+    }
+
+    fn upload_render_target(
+        &mut self,
+        handle: ResourceHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        (**self).upload_render_target(handle, width, height)
+    }
+
+    fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
+        (**self).release_resource(handle)
+    }
+
+    fn release_all(&mut self) -> Result<(), String> {
+        (**self).release_all()
     }
 }
 

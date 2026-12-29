@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
+use std::ptr;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::render::{identity, DrawCommand, Mat4, Material, Renderer};
@@ -31,6 +32,12 @@ const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_NEAREST: c_int = 0x2600;
 const GL_RGBA: u32 = 0x1908;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_RENDERBUFFER: u32 = 0x8D41;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 
 #[cfg(target_os = "windows")]
 #[link(name = "opengl32")]
@@ -74,6 +81,7 @@ extern "system" {
         pixel_type: u32,
         pixels: *mut c_void,
     );
+    fn wglGetProcAddress(name: *const std::ffi::c_char) -> *const c_void;
 }
 
 #[cfg(target_os = "linux")]
@@ -118,6 +126,103 @@ extern "C" {
         pixel_type: u32,
         pixels: *mut c_void,
     );
+    fn glXGetProcAddressARB(name: *const u8) -> *const c_void;
+}
+
+fn load_symbol(name: &[u8]) -> *const c_void {
+    // SAFETY: `name` is NUL-terminated and the owning OpenGL context is current.
+    unsafe {
+        #[cfg(target_os = "windows")]
+        {
+            wglGetProcAddress(name.as_ptr().cast::<std::ffi::c_char>())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            glXGetProcAddressARB(name.as_ptr())
+        }
+    }
+}
+
+macro_rules! load_proc {
+    ($name:literal, $ty:ty) => {{
+        let pointer = load_symbol(concat!($name, "\0").as_bytes());
+        if pointer.is_null() {
+            return None;
+        }
+        // SAFETY: OpenGL entry points for these names have the declared signatures.
+        unsafe { std::mem::transmute::<*const c_void, $ty>(pointer) }
+    }};
+}
+
+/// Framebuffer-object entry points resolved through the platform GL proc loader.
+/// These are core in OpenGL 3.0 and shipped as the widely available FBO extension on
+/// older compatibility contexts; `load` returns `None` when the driver lacks them.
+#[derive(Clone, Copy)]
+struct FboApi {
+    gen_framebuffers: unsafe extern "system" fn(c_int, *mut u32),
+    delete_framebuffers: unsafe extern "system" fn(c_int, *const u32),
+    bind_framebuffer: unsafe extern "system" fn(u32, u32),
+    framebuffer_texture_2d: unsafe extern "system" fn(u32, u32, u32, u32, c_int),
+    check_framebuffer_status: unsafe extern "system" fn(u32) -> u32,
+    gen_renderbuffers: unsafe extern "system" fn(c_int, *mut u32),
+    delete_renderbuffers: unsafe extern "system" fn(c_int, *const u32),
+    bind_renderbuffer: unsafe extern "system" fn(u32, u32),
+    renderbuffer_storage: unsafe extern "system" fn(u32, u32, c_int, c_int),
+    framebuffer_renderbuffer: unsafe extern "system" fn(u32, u32, u32, u32),
+}
+
+impl FboApi {
+    fn load() -> Option<Self> {
+        Some(Self {
+            gen_framebuffers: load_proc!(
+                "glGenFramebuffers",
+                unsafe extern "system" fn(c_int, *mut u32)
+            ),
+            delete_framebuffers: load_proc!(
+                "glDeleteFramebuffers",
+                unsafe extern "system" fn(c_int, *const u32)
+            ),
+            bind_framebuffer: load_proc!("glBindFramebuffer", unsafe extern "system" fn(u32, u32)),
+            framebuffer_texture_2d: load_proc!(
+                "glFramebufferTexture2D",
+                unsafe extern "system" fn(u32, u32, u32, u32, c_int)
+            ),
+            check_framebuffer_status: load_proc!(
+                "glCheckFramebufferStatus",
+                unsafe extern "system" fn(u32) -> u32
+            ),
+            gen_renderbuffers: load_proc!(
+                "glGenRenderbuffers",
+                unsafe extern "system" fn(c_int, *mut u32)
+            ),
+            delete_renderbuffers: load_proc!(
+                "glDeleteRenderbuffers",
+                unsafe extern "system" fn(c_int, *const u32)
+            ),
+            bind_renderbuffer: load_proc!(
+                "glBindRenderbuffer",
+                unsafe extern "system" fn(u32, u32)
+            ),
+            renderbuffer_storage: load_proc!(
+                "glRenderbufferStorage",
+                unsafe extern "system" fn(u32, u32, c_int, c_int)
+            ),
+            framebuffer_renderbuffer: load_proc!(
+                "glFramebufferRenderbuffer",
+                unsafe extern "system" fn(u32, u32, u32, u32)
+            ),
+        })
+    }
+}
+
+struct GlRenderTarget {
+    framebuffer: u32,
+    color_texture: u32,
+    depth_renderbuffer: u32,
+    #[allow(dead_code)]
+    width: u32,
+    #[allow(dead_code)]
+    height: u32,
 }
 
 /// Apply the fixed render state once a fresh context is current.
@@ -130,6 +235,120 @@ pub fn initialize_context() {
     }
 }
 
+fn destroy_render_target_objects(
+    fbo: FboApi,
+    framebuffer: u32,
+    color_texture: u32,
+    depth_renderbuffer: u32,
+) {
+    // SAFETY: nonzero ids were created in the current context and are deleted once.
+    unsafe {
+        if framebuffer != 0 {
+            (fbo.delete_framebuffers)(1, &framebuffer);
+        }
+        if color_texture != 0 {
+            glDeleteTextures(1, &color_texture);
+        }
+        if depth_renderbuffer != 0 {
+            (fbo.delete_renderbuffers)(1, &depth_renderbuffer);
+        }
+    }
+}
+
+fn create_render_target_objects(
+    fbo: FboApi,
+    restore_fbo: u32,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32, u32), String> {
+    let width_i =
+        c_int::try_from(width).map_err(|_| "render target width is too large".to_string())?;
+    let height_i =
+        c_int::try_from(height).map_err(|_| "render target height is too large".to_string())?;
+    let mut color_texture = 0_u32;
+    let mut framebuffer = 0_u32;
+    let mut depth_renderbuffer = 0_u32;
+    // SAFETY: the owning context is current; the ids are valid out-parameters and a
+    // null pixel pointer is a valid storage-only call to `glTexImage2D`.
+    unsafe {
+        glGetError();
+        glGenTextures(1, &mut color_texture);
+        if color_texture != 0 {
+            glBindTexture(GL_TEXTURE_2D, color_texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                width_i,
+                height_i,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                ptr::null(),
+            );
+            glBindTexture(GL_TEXTURE_2D, 0);
+            (fbo.gen_framebuffers)(1, &mut framebuffer);
+        }
+        if framebuffer != 0 {
+            (fbo.bind_framebuffer)(GL_FRAMEBUFFER, framebuffer);
+            (fbo.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                color_texture,
+                0,
+            );
+            (fbo.gen_renderbuffers)(1, &mut depth_renderbuffer);
+        }
+        if depth_renderbuffer != 0 {
+            (fbo.bind_renderbuffer)(GL_RENDERBUFFER, depth_renderbuffer);
+            (fbo.renderbuffer_storage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width_i, height_i);
+            (fbo.framebuffer_renderbuffer)(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                GL_RENDERBUFFER,
+                depth_renderbuffer,
+            );
+            (fbo.bind_renderbuffer)(GL_RENDERBUFFER, 0);
+        }
+    }
+    let created = color_texture != 0 && framebuffer != 0 && depth_renderbuffer != 0;
+    // SAFETY: reads and clears GL errors and, when complete, queries framebuffer status.
+    let creation_error = unsafe { glGetError() };
+    let status = if created {
+        // SAFETY: `framebuffer` is bound in the current context.
+        unsafe { (fbo.check_framebuffer_status)(GL_FRAMEBUFFER) }
+    } else {
+        0
+    };
+    let status_error = unsafe { glGetError() };
+    // SAFETY: restores whatever framebuffer was bound before this allocation.
+    unsafe {
+        (fbo.bind_framebuffer)(GL_FRAMEBUFFER, restore_fbo);
+    }
+    let error = if creation_error != 0 {
+        creation_error
+    } else {
+        status_error
+    };
+    if created && status == GL_FRAMEBUFFER_COMPLETE && error == GL_NO_ERROR {
+        Ok((framebuffer, color_texture, depth_renderbuffer))
+    } else {
+        destroy_render_target_objects(fbo, framebuffer, color_texture, depth_renderbuffer);
+        if !created {
+            Err("failed to create framebuffer objects for render target".into())
+        } else if status != GL_FRAMEBUFFER_COMPLETE {
+            Err(format!("framebuffer is incomplete (status {status:#010X})"))
+        } else {
+            Err(format!(
+                "OpenGL render target creation error: {error:#010X}"
+            ))
+        }
+    }
+}
+
 /// Renderer state shared by WGL and GLX contexts. Native context objects stay in the
 /// platform modules; the `unsafe` calls inside this type are valid while that context is
 /// current on the calling thread.
@@ -138,6 +357,9 @@ pub struct GlRenderer {
     meshes: BTreeMap<ResourceHandle, MeshAsset>,
     textures: BTreeMap<ResourceHandle, u32>,
     materials: BTreeMap<ResourceHandle, Material>,
+    render_targets: BTreeMap<ResourceHandle, GlRenderTarget>,
+    bound_target: Option<ResourceHandle>,
+    fbo: Option<FboApi>,
     view: Mat4,
     projection: Mat4,
 }
@@ -155,13 +377,38 @@ impl GlRenderer {
             meshes: BTreeMap::new(),
             textures: BTreeMap::new(),
             materials: BTreeMap::new(),
+            render_targets: BTreeMap::new(),
+            bound_target: None,
+            fbo: FboApi::load(),
             view: identity(),
             projection: identity(),
         }
     }
 
-    /// Read the current back buffer as tightly packed RGBA8 pixels. The returned rows
-    /// are in OpenGL's bottom-up order; callers may flip them for image export.
+    fn bind_default_target(&mut self) {
+        if let Some(fbo) = self.fbo {
+            // SAFETY: the owning platform context is current on this thread.
+            unsafe {
+                (fbo.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            }
+        }
+        self.bound_target = None;
+    }
+
+    fn delete_target_objects(&self, target: &GlRenderTarget) {
+        if let Some(fbo) = self.fbo {
+            // SAFETY: every id belongs to the current context and is deleted once.
+            unsafe {
+                (fbo.delete_framebuffers)(1, &target.framebuffer);
+                glDeleteTextures(1, &target.color_texture);
+                (fbo.delete_renderbuffers)(1, &target.depth_renderbuffer);
+            }
+        }
+    }
+
+    /// Read the currently bound framebuffer (an offscreen render target or the default
+    /// back buffer) as tightly packed RGBA8 pixels. The returned rows are in OpenGL's
+    /// bottom-up order; callers may flip them for image export.
     pub fn read_pixels(&mut self, width: u32, height: u32) -> Result<Vec<u8>, String> {
         if width == 0 || height == 0 {
             return Err("readback dimensions must be nonzero".into());
@@ -201,8 +448,17 @@ impl GlRenderer {
         }
     }
 
-    /// Delete remaining texture objects while the owning context is still current.
+    /// Delete remaining GPU objects while the owning context is still current.
     pub fn delete_textures_for_drop(&mut self) {
+        if let Some(fbo) = self.fbo {
+            // SAFETY: the current context owns these objects; unbind before deletion.
+            unsafe {
+                (fbo.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            }
+            for target in self.render_targets.values() {
+                self.delete_target_objects(target);
+            }
+        }
         let textures: Vec<u32> = self.textures.values().copied().collect();
         if !textures.is_empty() {
             // SAFETY: every id belongs to the current context and is deleted once.
@@ -213,9 +469,11 @@ impl GlRenderer {
                 );
             }
         }
+        self.bound_target = None;
         self.meshes.clear();
         self.textures.clear();
         self.materials.clear();
+        self.render_targets.clear();
     }
 }
 
@@ -225,6 +483,7 @@ impl Renderer for GlRenderer {
             return Err("viewport dimensions must be nonzero".into());
         }
         self.viewport = viewport;
+        self.bind_default_target();
         // SAFETY: the owning platform context is current for this thread.
         unsafe {
             glViewport(0, 0, viewport[0] as c_int, viewport[1] as c_int);
@@ -236,6 +495,7 @@ impl Renderer for GlRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String> {
         for command in commands {
             // SAFETY: every GL call runs while the owning context is current.
@@ -256,11 +516,22 @@ impl Renderer for GlRenderer {
                         }
                         glViewport(x, y, width as c_int, height as c_int);
                     }
-                    DrawCommand::SetRenderTarget(_) => {
-                        return Err(
-                            "OpenGL backend does not support offscreen render targets".into()
-                        );
-                    }
+                    DrawCommand::SetRenderTarget(target) => match target {
+                        Some(handle) => {
+                            let fbo = self.fbo.ok_or_else(|| {
+                                "OpenGL framebuffer objects are not supported by this context"
+                                    .to_string()
+                            })?;
+                            let framebuffer = self
+                                .render_targets
+                                .get(&handle)
+                                .ok_or_else(|| format!("unknown render target handle {handle:?}"))?
+                                .framebuffer;
+                            (fbo.bind_framebuffer)(GL_FRAMEBUFFER, framebuffer);
+                            self.bound_target = Some(handle);
+                        }
+                        None => self.bind_default_target(),
+                    },
                     DrawCommand::Clear { color, depth } => {
                         glClearColor(color[0], color[1], color[2], color[3]);
                         glClearDepth(f64::from(depth));
@@ -332,6 +603,8 @@ impl Renderer for GlRenderer {
     }
 
     fn end_frame(&mut self) -> Result<(), String> {
+        // Never leave an offscreen target bound across frame/present boundaries.
+        self.bind_default_target();
         Ok(())
     }
 
@@ -437,6 +710,43 @@ impl Renderer for GlRenderer {
         Ok(())
     }
 
+    fn upload_render_target(
+        &mut self,
+        handle: ResourceHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("render target dimensions must be nonzero".into());
+        }
+        if width > 16_384 || height > 16_384 {
+            return Err("render target dimensions are too large".into());
+        }
+        if self.render_targets.contains_key(&handle) {
+            return Err("render target handle is already uploaded".into());
+        }
+        let fbo = self.fbo.ok_or_else(|| {
+            "OpenGL framebuffer objects are not supported by this context".to_string()
+        })?;
+        let restore_fbo = self
+            .bound_target
+            .and_then(|bound| self.render_targets.get(&bound))
+            .map_or(0, |target| target.framebuffer);
+        let (framebuffer, color_texture, depth_renderbuffer) =
+            create_render_target_objects(fbo, restore_fbo, width, height)?;
+        self.render_targets.insert(
+            handle,
+            GlRenderTarget {
+                framebuffer,
+                color_texture,
+                depth_renderbuffer,
+                width,
+                height,
+            },
+        );
+        Ok(())
+    }
+
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         let mesh = self.meshes.remove(&handle).is_some();
         let material = self.materials.remove(&handle).is_some();
@@ -447,7 +757,14 @@ impl Renderer for GlRenderer {
                 glDeleteTextures(1, &id);
             }
         }
-        if mesh || material || texture.is_some() {
+        let render_target = self.render_targets.remove(&handle);
+        if render_target.is_some() && self.bound_target == Some(handle) {
+            self.bind_default_target();
+        }
+        if let Some(target) = render_target.as_ref() {
+            self.delete_target_objects(target);
+        }
+        if mesh || material || texture.is_some() || render_target.is_some() {
             Ok(())
         } else {
             Err(format!("unknown resource handle {handle:?}"))

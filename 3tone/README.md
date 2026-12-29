@@ -50,7 +50,8 @@ cargo run -- headless-smoke-no-audio 8
 cargo run -- native-smoke 120
 cargo run -- native-smoke-no-audio 120
 
-# Render the textured scene once and verify back-buffer pixels via glReadPixels.
+# Render the textured scene once and verify both default back-buffer and offscreen
+# framebuffer pixels via glReadPixels.
 cargo run -- native-render-check
 ```
 

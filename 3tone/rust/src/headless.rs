@@ -29,6 +29,7 @@ pub struct HeadlessRenderer {
     uploaded: BTreeSet<ResourceHandle>,
     released: BTreeSet<ResourceHandle>,
     materials: BTreeMap<ResourceHandle, Material>,
+    render_targets: BTreeMap<ResourceHandle, [u32; 2]>,
 }
 
 impl HeadlessRenderer {
@@ -58,6 +59,7 @@ impl HeadlessRenderer {
         self.uploaded.clear();
         self.released.clear();
         self.materials.clear();
+        self.render_targets.clear();
     }
 
     #[must_use]
@@ -92,19 +94,28 @@ impl Renderer for HeadlessRenderer {
             return Err("submit outside of a frame".into());
         }
         for command in commands {
-            if let DrawCommand::DrawIndexed { mesh, material, .. } = command {
-                if !self.uploaded.contains(mesh) {
-                    return Err(format!("mesh handle {mesh:?} was never uploaded"));
+            match command {
+                DrawCommand::SetRenderTarget(Some(target))
+                    if !self.render_targets.contains_key(target) =>
+                {
+                    return Err(format!(
+                        "render target handle {target:?} was never uploaded"
+                    ));
                 }
-                let material_data = self
-                    .materials
-                    .get(material)
-                    .ok_or_else(|| format!("material handle {material:?} was never uploaded"))?;
-                if let Some(texture) = material_data.texture {
-                    if !self.uploaded.contains(&texture) {
-                        return Err(format!("texture handle {texture:?} was never uploaded"));
+                DrawCommand::DrawIndexed { mesh, material, .. } => {
+                    if !self.uploaded.contains(mesh) {
+                        return Err(format!("mesh handle {mesh:?} was never uploaded"));
+                    }
+                    let material_data = self.materials.get(material).ok_or_else(|| {
+                        format!("material handle {material:?} was never uploaded")
+                    })?;
+                    if let Some(texture) = material_data.texture {
+                        if !self.uploaded.contains(&texture) {
+                            return Err(format!("texture handle {texture:?} was never uploaded"));
+                        }
                     }
                 }
+                _ => {}
             }
         }
         self.commands.extend(commands.iter().cloned());
@@ -174,11 +185,33 @@ impl Renderer for HeadlessRenderer {
         Ok(())
     }
 
+    fn upload_render_target(
+        &mut self,
+        handle: ResourceHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("render target dimensions must be nonzero".into());
+        }
+        if width > 16_384 || height > 16_384 {
+            return Err("render target dimensions are too large".into());
+        }
+        if self.render_targets.contains_key(&handle) {
+            return Err("render target handle is already uploaded".into());
+        }
+        self.render_targets.insert(handle, [width, height]);
+        self.uploaded.insert(handle);
+        self.released.remove(&handle);
+        Ok(())
+    }
+
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         if !self.uploaded.remove(&handle) {
             return Err(format!("cannot release unknown resource {handle:?}"));
         }
         self.materials.remove(&handle);
+        self.render_targets.remove(&handle);
         self.released.insert(handle);
         Ok(())
     }
@@ -187,6 +220,7 @@ impl Renderer for HeadlessRenderer {
         self.released.extend(self.uploaded.iter().copied());
         self.uploaded.clear();
         self.materials.clear();
+        self.render_targets.clear();
         Ok(())
     }
 }
@@ -716,6 +750,36 @@ mod tests {
             .unwrap();
         renderer.end_frame().unwrap();
         assert_eq!(renderer.commands().len(), 3);
+    }
+
+    #[test]
+    fn render_targets_validate_bindings_and_boxed_renderer_forwards() {
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let target = arena.insert(()).unwrap();
+        let missing = arena.insert(()).unwrap();
+        assert!(renderer.upload_render_target(target, 0, 64).is_err());
+        renderer.upload_render_target(target, 64, 64).unwrap();
+        assert!(renderer.upload_render_target(target, 64, 64).is_err());
+
+        renderer.begin_frame([64, 64]).unwrap();
+        assert!(renderer
+            .submit(&[DrawCommand::SetRenderTarget(Some(missing))])
+            .is_err());
+        renderer
+            .submit(&[
+                DrawCommand::SetRenderTarget(Some(target)),
+                DrawCommand::SetRenderTarget(None),
+            ])
+            .unwrap();
+        renderer.end_frame().unwrap();
+        renderer.release_resource(target).unwrap();
+
+        let mut boxed = Box::new(HeadlessRenderer::default());
+        boxed.upload_render_target(target, 32, 32).unwrap();
+        assert!(boxed.is_uploaded(target));
+        boxed.release_resource(target).unwrap();
+        assert!(boxed.is_released(target));
     }
 
     #[test]
