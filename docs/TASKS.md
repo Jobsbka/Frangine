@@ -36,6 +36,9 @@
 | T-009 | Лицензия/документация: проприетарный статус, ревизия THIRD_PARTY | P1 | todo | — | Требует решения владельца; не делать частично |
 | T-010 | Редактор/тулинг: CLI bake, инспектор графа, упаковка | P2 | todo | — | ADR-010 |
 | T-028 | Мостик AudioMixer в audio_bridge | P1 | done | `docs/tasks/T-028-audio-mixer-bridge.md` | Принято 29.12.2026 после ревью-доработки; 8 тестов audio_bridge |
+| T-040 | GA ядро: PGA3D + базовые сигнатуры, моторы, конверсии | P0 | in-progress | `docs/tasks/T-040-ga-core.md` | Важная фича (ADR-011); субагент 29.12.2026 |
+| T-041 | GA-узлы графа и Value (ConstantMultivector/GeometricProduct/Wedge/VersorTransform/ConstructMotor/Slerp) | P1 | todo | — | Зависит от T-040 |
+| T-042 | Интеграция GA в spatial (позы моторов) и Doppler/скорость звука | P2 | todo | — | Зависит от T-040 |
 | T-030 | UI-модель и draw list (CPU): items, z-order, visibleMode, hit-test, layout | P1 | todo | `docs/tasks/T-030-ui-model.md` | Идея из легаси `nodes/uin` |
 | T-030b | UI Renderer adapter (headless + GL) | P1 | todo | `docs/tasks/T-030b-ui-renderer.md` | Зависит от T-030 |
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |
