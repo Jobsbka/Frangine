@@ -43,7 +43,8 @@
 | T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | todo | `docs/tasks/T-044-ga-scene-camera.md` | ADR-011 п.5; черновик, декомпозиция после T-043 |
 | T-045 | Миграция звука/пространственных формул на GA (позы, направления, затухание, панорама) | P0 | todo | `docs/tasks/T-045-ga-audio.md` | ADR-011 п.5; после T-043 |
 | T-046 | GA в DSL/редакторе/узлах (мультивекторы как первоклассные значения) | P1 | todo | — | ADR-011 п.5 |
-| UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | todo | `docs/UI_RESEARCH.md` | ADR-012; первый UI-инкремент |
+| UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | in-progress | `docs/tasks/UI-050-ui-core.md` | ADR-012; передан Arena Agent 29.12.2026 (ветка arena/...) |
+| UI-051..057 | Текст UI, ui_immediate, dock, ui_render, ui_hud, HUD animation, node_editor | P0/P1 | todo | `docs/tasks/UI-051-057-plan.md` | План/ТЗ после UI-050 |
 | UI-051 | Текст для UI: FontAtlas/layout_text → глифовые квады, TextShaper facade, DPI | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050 |
 | UI-052 | `ui_immediate`: Context/Ui/Memory, базовые виджеты, фокус/шорткаты | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
 | UI-053 | `dock`: split-дерево, PanelId, tabs, drag/resize/close, JSON persistence | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-052 |
