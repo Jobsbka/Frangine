@@ -12,8 +12,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - Column-major 3D math, quaternions, camera projection/view matrices, scene/object model,
   input state, UI layout controls, and the Doodle Jump sample simulation.
 - Audio layer: validated PCM buffers, audio backend/device contracts, WAV import/export,
-  sine/noise sources, gain, mixing, constant-power panning, and per-channel biquads with
-  allocation-free block processing.
+  sine/noise sources, gain, mixing, constant-power panning, per-channel biquads with
+  allocation-free block processing, and 3D spatialization (distance/rear attenuation and
+  constant-power stereo panning).
 - Assets and resources: versioned mesh v2 (with per-vertex UVs) and RGBA8 texture
   formats, typed concurrent caches, filesystem persistence, and generational handles.
 - Renderer contracts: owned command buffer, render scenes, materials, texture sampling,

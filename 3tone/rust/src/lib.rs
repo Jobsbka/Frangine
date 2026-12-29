@@ -52,6 +52,7 @@ pub mod profile;
 pub mod render;
 pub mod resource;
 pub mod runtime;
+pub mod spatial;
 pub mod types;
 pub mod ui;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
