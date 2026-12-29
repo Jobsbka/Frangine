@@ -38,7 +38,7 @@
 | T-028 | Мостик AudioMixer в audio_bridge | P1 | done | `docs/tasks/T-028-audio-mixer-bridge.md` | Принято 29.12.2026 после ревью-доработки; 8 тестов audio_bridge |
 | T-040 | GA ядро: PGA3D + базовые сигнатуры, моторы, конверсии | P0 | done | `docs/tasks/T-040-ga-core.md` | Принято 29.12.2026; 15 тестов ga, 31 pub API |
 | T-041 | GA-узлы графа и Value (ConstantMultivector/GeometricProduct/Wedge/VersorTransform/ConstructMotor/Slerp/TransformPoint) | P0 | done | `docs/tasks/T-041-ga-nodes.md` | Принято 29.12.2026: 12 GA-ядер, Value/JSON, 191 lib-тестов |
-| T-042 | Централизовать GA в spatial (моторы/позиции/ориентации), Doppler/скорость звука | P0 | in-progress | docs/tasks/T-042-spatial-doppler.md | GA-spatial уже в T-045; Doppler/скорость звука, субагент 30.12.2026 |
+| T-042 | Централизовать GA в spatial (моторы/позиции/ориентации), Doppler/скорость звука | P0 | done | \docs/tasks/T-042-spatial-doppler.md\ | Принято 30.12.2026; Doppler-фактор/скорость звука на GA, 21 тест spatial, 286 lib-тестов |
 | T-043 | Границы math.rs ↔ GA: документированные конверсии/адаптеры, тесты эквивалентности; запрет новых quaternion/vector-центричных API | P0 | done | `docs/tasks/T-043-ga-boundary.md` | Принято 29.12.2026; 196 lib-тестов |
 | T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | in-progress | `docs/tasks/T-044-ga-scene-camera.md` | Декомпозиция: T-044a camera; см. T-044a |
 | T-044a | Камера на GA (Motor-поза), view — граница для backend | P0 | done | `docs/tasks/T-044a-camera-ga.md` | Принято 30.12.2026; 10 тестов render, 206 lib-тестов |
@@ -66,7 +66,7 @@
 | T-030b | UI Renderer adapter (headless + GL) | P1 | todo | `docs/tasks/T-030b-ui-renderer.md` | Зависит от T-030 |
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |
 | T-032 | Mesh v3: нормали, OBJ vn, lit-шейдеры и GL lit-путь с fallback | P1 | done | `docs/tasks/T-032-mesh-normals-lighting.md` | Принято 30.12.2026; 215 lib-тестов; native GL проверить в 02:40 |
-| T-033 | Spatial audio: Doppler + скорость звука | P2 | todo | — | Идея из `sound/ga_spatial` |
+| T-033 | Spatial audio: Doppler + скорость звука | P2 | done | \docs/tasks/T-042-spatial-doppler.md\ | Закрыто в T-042 (30.12.2026); авторесемплинг — отдельная задача |
 | T-034 | AssetManager: search paths, unified auto-load, cache management | P2 | done | `docs/tasks/T-034-asset-pipeline.md` | Принято 29.12.2026; 18 тестов assets |
 | T-035 | Execution backends: fixed-step/frame-barrier/adaptive + sandbox/timeouts | P2 | todo | — | Идея из ArxCore/ArxOrxtr; не ломать DAG |
 | T-036 | DSL/скриптовый слой графов | P2 | todo | — | Идея ArxCore/GenThree; ADR |

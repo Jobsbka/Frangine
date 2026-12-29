@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Spatial Doppler (`spatial.rs`): `Spatializer` speed of sound, Doppler
+  enable flag, listener/source velocities and GA-based `doppler_factor()` with
+  analytic sign convention, clamping and typed errors; `SpatialProcessor`
+  delegation (audio processing remains gain-only and allocation-free).
 - UI glyph quads (`ui_text.rs`): `TextShaper` facade and `BasicTextShaper`
   shaping `Font`/`layout_text`/`FontAtlas` into logical-pixel glyph quads with
   normalized UVs, RGBA color, DPI-aware raster size, wrapping/kerning, typed

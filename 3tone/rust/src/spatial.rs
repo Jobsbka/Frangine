@@ -21,6 +21,32 @@
 //! the listener's right axis (`pan = +1` fully right, `-1` fully left, `0`
 //! centered), and sources behind the listener (forward projection `< 0`) are
 //! attenuated by a factor of `0.7`.
+//!
+//! # Doppler model
+//!
+//! Positions are in metres and velocities in metres per second in world space;
+//! the speed of sound is in metres per second (`DEFAULT_SPEED_OF_SOUND` is
+//! `343.0`, accepted range `MIN_SPEED_OF_SOUND..=MAX_SPEED_OF_SOUND`). Doppler
+//! is disabled by default. [`Spatializer::doppler_factor`] returns `1.0` when
+//! Doppler is disabled, both velocities are zero, or listener and source
+//! positions coincide (`|d| <= 1e-6`). Otherwise `u` is the unit `PGA3D` vector
+//! from listener to source (world positions from `apply_point([0, 0, 0])`) and
+//! the classical Doppler factor is
+//!
+//! ```text
+//! factor = (c + v_l . u) / (c + v_s . u)
+//! ```
+//!
+//! where `c` is the speed of sound and `v_l . u` / `v_s . u` are the scalar
+//! parts of the `PGA3D` geometric products of the listener/source velocity
+//! vectors with `u`. Because `u` points from listener to source, a source or
+//! listener moving towards the other has a negative/positive projection that
+//! yields `factor > 1`, while receding motion yields `factor < 1`. A
+//! non-positive denominator (`<= 1e-6`, e.g. a source approaching at or above
+//! the speed of sound) returns [`SpatialError::InvalidVelocity`]. The result is
+//! clamped to `MIN_DOPPLER_FACTOR..=MAX_DOPPLER_FACTOR` and verified finite.
+//! The factor is a pure query for the host/source playback rate: audio
+//! processing remains gain-only and does not resample or pitch-shift.
 
 use std::fmt;
 
@@ -37,11 +63,30 @@ const LOCAL_FORWARD: [f32; 3] = [0.0, 0.0, -1.0];
 const MIN_DISTANCE: f32 = 0.1;
 const DISTANCE_FALLOFF: f32 = 0.5;
 const REAR_ATTENUATION: f32 = 0.7;
+const DOPPLER_DENOMINATOR_EPSILON: f64 = 1.0e-6;
+const DIRECTION_EPSILON: f32 = 1.0e-6;
+
+/// Default speed of sound in air (metres per second).
+pub const DEFAULT_SPEED_OF_SOUND: f32 = 343.0;
+/// Minimum accepted speed of sound (metres per second).
+pub const MIN_SPEED_OF_SOUND: f32 = 1.0;
+/// Maximum accepted speed of sound (metres per second).
+pub const MAX_SPEED_OF_SOUND: f32 = 100_000.0;
+/// Lower clamp bound for the Doppler frequency/rate factor.
+pub const MIN_DOPPLER_FACTOR: f32 = 0.05;
+/// Upper clamp bound for the Doppler frequency/rate factor.
+pub const MAX_DOPPLER_FACTOR: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpatialError {
     InvalidPosition,
     InvalidOrientation,
+    /// Speed of sound was non-finite or outside
+    /// `MIN_SPEED_OF_SOUND..=MAX_SPEED_OF_SOUND`.
+    InvalidSpeedOfSound,
+    /// A velocity was non-finite, or the Doppler configuration is singular
+    /// (denominator `<= 1e-6`) or non-finite.
+    InvalidVelocity,
     SpecMismatch,
 }
 impl fmt::Display for SpatialError {
@@ -58,6 +103,24 @@ impl From<AudioError> for SpatialError {
 
 fn is_finite_point(point: Point3) -> bool {
     point.iter().all(|value| value.is_finite())
+}
+
+fn is_zero_point(point: Point3) -> bool {
+    point.iter().all(|value| *value == 0.0)
+}
+
+fn validate_speed_of_sound(value: f32) -> Result<(), SpatialError> {
+    if !value.is_finite() || !(MIN_SPEED_OF_SOUND..=MAX_SPEED_OF_SOUND).contains(&value) {
+        return Err(SpatialError::InvalidSpeedOfSound);
+    }
+    Ok(())
+}
+
+fn validate_velocity(velocity: Point3) -> Result<(), SpatialError> {
+    if !is_finite_point(velocity) {
+        return Err(SpatialError::InvalidVelocity);
+    }
+    Ok(())
 }
 
 fn cross(a: Point3, b: Point3) -> Point3 {
@@ -261,6 +324,10 @@ pub struct SpatialGains {
 pub struct Spatializer {
     listener: SpatialListener,
     source_pose: Motor,
+    speed_of_sound: f32,
+    doppler_enabled: bool,
+    listener_velocity: Point3,
+    source_velocity: Point3,
 }
 
 impl Default for Spatializer {
@@ -268,6 +335,10 @@ impl Default for Spatializer {
         Self {
             listener: SpatialListener::default(),
             source_pose: Motor::identity(),
+            speed_of_sound: DEFAULT_SPEED_OF_SOUND,
+            doppler_enabled: false,
+            listener_velocity: [0.0, 0.0, 0.0],
+            source_velocity: [0.0, 0.0, 0.0],
         }
     }
 }
@@ -336,6 +407,142 @@ impl Spatializer {
         validate_source_pose(&pose)?;
         self.source_pose = pose;
         Ok(())
+    }
+
+    /// Set the speed of sound in metres per second. The value must be finite
+    /// and within `MIN_SPEED_OF_SOUND..=MAX_SPEED_OF_SOUND`; on error the
+    /// previous value is preserved.
+    pub fn set_speed_of_sound(&mut self, speed: f32) -> Result<(), SpatialError> {
+        validate_speed_of_sound(speed)?;
+        self.speed_of_sound = speed;
+        Ok(())
+    }
+
+    /// Current speed of sound in metres per second.
+    #[must_use]
+    pub const fn speed_of_sound(&self) -> f32 {
+        self.speed_of_sound
+    }
+
+    /// Enable or disable Doppler computation. Disabled Doppler always yields
+    /// a factor of `1.0`; audio processing is unaffected either way.
+    pub fn set_doppler_enabled(&mut self, enabled: bool) {
+        self.doppler_enabled = enabled;
+    }
+
+    /// Whether Doppler computation is enabled (default `false`).
+    #[must_use]
+    pub const fn doppler_enabled(&self) -> bool {
+        self.doppler_enabled
+    }
+
+    /// Set the listener world-space velocity in metres per second. Rejects
+    /// non-finite values with [`SpatialError::InvalidVelocity`] without
+    /// mutating the previous velocity.
+    pub fn set_listener_velocity(&mut self, velocity: Point3) -> Result<(), SpatialError> {
+        validate_velocity(velocity)?;
+        self.listener_velocity = velocity;
+        Ok(())
+    }
+
+    /// Listener world-space velocity in metres per second.
+    #[must_use]
+    pub const fn listener_velocity(&self) -> Point3 {
+        self.listener_velocity
+    }
+
+    /// Set the source world-space velocity in metres per second. Rejects
+    /// non-finite values with [`SpatialError::InvalidVelocity`] without
+    /// mutating the previous velocity.
+    pub fn set_source_velocity(&mut self, velocity: Point3) -> Result<(), SpatialError> {
+        validate_velocity(velocity)?;
+        self.source_velocity = velocity;
+        Ok(())
+    }
+
+    /// Source world-space velocity in metres per second.
+    #[must_use]
+    pub const fn source_velocity(&self) -> Point3 {
+        self.source_velocity
+    }
+
+    /// Classical Doppler frequency/playback-rate factor for the current
+    /// listener/source positions and velocities.
+    ///
+    /// Returns `1.0` when Doppler is disabled, both velocities are zero, or
+    /// the listener and source positions coincide (`|d| <= 1e-6`). Otherwise
+    /// `u` is the unit `PGA3D` direction from listener to source and
+    ///
+    /// ```text
+    /// factor = (c + v_l . u) / (c + v_s . u)
+    /// ```
+    ///
+    /// with speeds in metres per second and projections taken as the scalar
+    /// part of the `PGA3D` geometric product. Approaching motion yields a
+    /// factor `> 1`; receding motion yields a factor `< 1`. The result is
+    /// clamped to `MIN_DOPPLER_FACTOR..=MAX_DOPPLER_FACTOR`. A denominator
+    /// `<= 1e-6` (source approaching at or above the speed of sound) or a
+    /// non-finite result returns [`SpatialError::InvalidVelocity`]. Performs
+    /// no allocation.
+    pub fn doppler_factor(&self) -> Result<f32, SpatialError> {
+        if !self.doppler_enabled
+            || (is_zero_point(self.listener_velocity) && is_zero_point(self.source_velocity))
+        {
+            return Ok(1.0);
+        }
+        let listener_position = self.listener.position();
+        let source_position = self.source_position();
+        let dx = (f64::from(source_position[0]) - f64::from(listener_position[0])) as f32;
+        let dy = (f64::from(source_position[1]) - f64::from(listener_position[1])) as f32;
+        let dz = (f64::from(source_position[2]) - f64::from(listener_position[2])) as f32;
+        let offset = Pga3d::vector(dx, dy, dz).map_err(|_| SpatialError::InvalidPosition)?;
+        let distance = offset.norm().map_err(|_| SpatialError::InvalidPosition)?;
+        if !distance.is_finite() || distance <= DIRECTION_EPSILON {
+            return Ok(1.0);
+        }
+        let direction = offset
+            .normalize()
+            .map_err(|_| SpatialError::InvalidPosition)?;
+        let listener_velocity = Pga3d::vector(
+            self.listener_velocity[0],
+            self.listener_velocity[1],
+            self.listener_velocity[2],
+        )
+        .map_err(|_| SpatialError::InvalidVelocity)?;
+        let source_velocity = Pga3d::vector(
+            self.source_velocity[0],
+            self.source_velocity[1],
+            self.source_velocity[2],
+        )
+        .map_err(|_| SpatialError::InvalidVelocity)?;
+        let listener_projection = listener_velocity
+            .geometric_product(&direction)
+            .map_err(|_| SpatialError::InvalidVelocity)?
+            .scalar_part();
+        let source_projection = source_velocity
+            .geometric_product(&direction)
+            .map_err(|_| SpatialError::InvalidVelocity)?
+            .scalar_part();
+        let c = f64::from(self.speed_of_sound);
+        let numerator = c + f64::from(listener_projection);
+        let denominator = c + f64::from(source_projection);
+        if !numerator.is_finite()
+            || !denominator.is_finite()
+            || denominator <= DOPPLER_DENOMINATOR_EPSILON
+        {
+            return Err(SpatialError::InvalidVelocity);
+        }
+        let factor = numerator / denominator;
+        if !factor.is_finite() {
+            return Err(SpatialError::InvalidVelocity);
+        }
+        let factor =
+            factor.clamp(f64::from(MIN_DOPPLER_FACTOR), f64::from(MAX_DOPPLER_FACTOR)) as f32;
+        if factor.is_finite() {
+            Ok(factor)
+        } else {
+            Err(SpatialError::InvalidVelocity)
+        }
     }
 
     fn try_gains(&self) -> Result<SpatialGains, crate::ga::GaError> {
@@ -461,6 +668,46 @@ impl SpatialProcessor {
 
     pub fn set_source_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
         self.spatializer.set_source_pose(pose)
+    }
+
+    pub fn set_speed_of_sound(&mut self, speed: f32) -> Result<(), SpatialError> {
+        self.spatializer.set_speed_of_sound(speed)
+    }
+
+    #[must_use]
+    pub const fn speed_of_sound(&self) -> f32 {
+        self.spatializer.speed_of_sound()
+    }
+
+    pub fn set_doppler_enabled(&mut self, enabled: bool) {
+        self.spatializer.set_doppler_enabled(enabled);
+    }
+
+    #[must_use]
+    pub const fn doppler_enabled(&self) -> bool {
+        self.spatializer.doppler_enabled()
+    }
+
+    pub fn set_listener_velocity(&mut self, velocity: Point3) -> Result<(), SpatialError> {
+        self.spatializer.set_listener_velocity(velocity)
+    }
+
+    #[must_use]
+    pub const fn listener_velocity(&self) -> Point3 {
+        self.spatializer.listener_velocity()
+    }
+
+    pub fn set_source_velocity(&mut self, velocity: Point3) -> Result<(), SpatialError> {
+        self.spatializer.set_source_velocity(velocity)
+    }
+
+    #[must_use]
+    pub const fn source_velocity(&self) -> Point3 {
+        self.spatializer.source_velocity()
+    }
+
+    pub fn doppler_factor(&self) -> Result<f32, SpatialError> {
+        self.spatializer.doppler_factor()
     }
 }
 
@@ -854,5 +1101,307 @@ mod tests {
         mono.reset();
         mono.process(&mut repeated).unwrap();
         assert_eq!(mono_buffer.samples(), repeated.samples());
+    }
+
+    #[test]
+    fn doppler_disabled_ignores_positions_and_velocities() {
+        let mut spatializer = Spatializer::new();
+        assert!(!spatializer.doppler_enabled());
+        assert_eq!(spatializer.speed_of_sound(), DEFAULT_SPEED_OF_SOUND);
+        assert_eq!(spatializer.listener_velocity(), [0.0, 0.0, 0.0]);
+        assert_eq!(spatializer.source_velocity(), [0.0, 0.0, 0.0]);
+        spatializer.set_source_position([10.0, 0.0, 0.0]).unwrap();
+        spatializer.set_source_velocity([-30.0, 0.0, 0.0]).unwrap();
+        spatializer.set_listener_velocity([20.0, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+    }
+
+    #[test]
+    fn doppler_x_axis_signs_match_classical_formula() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_speed_of_sound(340.0).unwrap();
+        spatializer.set_source_position([10.0, 0.0, 0.0]).unwrap();
+        spatializer.set_doppler_enabled(true);
+        assert!(spatializer.doppler_enabled());
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+
+        // u = +X. Source approaching listener (-X) -> c / (c - 10) > 1.
+        spatializer.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 340.0 / 330.0));
+        assert!(spatializer.doppler_factor().unwrap() > 1.0);
+
+        // Source receding (+X) -> c / (c + 10) < 1.
+        spatializer.set_source_velocity([10.0, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 340.0 / 350.0));
+        assert!(spatializer.doppler_factor().unwrap() < 1.0);
+
+        spatializer.set_source_velocity([0.0, 0.0, 0.0]).unwrap();
+
+        // Listener approaching source (+X) -> (c + 10) / c > 1.
+        spatializer.set_listener_velocity([10.0, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 350.0 / 340.0));
+
+        // Listener receding from source (-X) -> (c - 10) / c < 1.
+        spatializer
+            .set_listener_velocity([-10.0, 0.0, 0.0])
+            .unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 330.0 / 340.0));
+
+        // Both moving: listener +X and source -X -> (c + 10) / (c - 10).
+        spatializer.set_listener_velocity([10.0, 0.0, 0.0]).unwrap();
+        spatializer.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 350.0 / 330.0));
+
+        // Source on -X: u = -X, so approaching velocity is +X.
+        let mut left = Spatializer::new();
+        left.set_speed_of_sound(340.0).unwrap();
+        left.set_source_position([-10.0, 0.0, 0.0]).unwrap();
+        left.set_doppler_enabled(true);
+        left.set_source_velocity([10.0, 0.0, 0.0]).unwrap();
+        assert!(close(left.doppler_factor().unwrap(), 340.0 / 330.0));
+        left.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        assert!(close(left.doppler_factor().unwrap(), 340.0 / 350.0));
+    }
+
+    #[test]
+    fn doppler_transverse_velocity_is_neutral() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_source_position([10.0, 0.0, 0.0]).unwrap();
+        spatializer.set_doppler_enabled(true);
+        spatializer.set_source_velocity([0.0, 7.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+        spatializer.set_listener_velocity([0.0, 0.0, -3.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+        spatializer.set_source_velocity([0.0, -4.0, 9.0]).unwrap();
+        spatializer.set_listener_velocity([0.0, 5.0, -2.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+    }
+
+    #[test]
+    fn doppler_oblique_direction_uses_ga_projection_and_world_positions() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_speed_of_sound(340.0).unwrap();
+        spatializer.set_listener_position([1.0, 2.0, -1.0]).unwrap();
+        spatializer.set_source_position([4.0, 6.0, -1.0]).unwrap();
+        spatializer.set_doppler_enabled(true);
+        // u = (0.6, 0.8, 0), speed 10 along -u is (-6, -8, 0).
+        spatializer.set_source_velocity([-6.0, -8.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 340.0 / 330.0));
+        spatializer.set_source_velocity([6.0, 8.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 340.0 / 350.0));
+        // Velocity (8, -6, 0) is perpendicular to u: dot = 0.
+        spatializer.set_source_velocity([8.0, -6.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+        spatializer.set_source_velocity([0.0, 0.0, 0.0]).unwrap();
+        // Listener velocity (3, 4, 0) projects to +5 along u -> (c + 5) / c.
+        spatializer.set_listener_velocity([3.0, 4.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 345.0 / 340.0));
+        spatializer
+            .set_listener_velocity([-6.0, -8.0, 0.0])
+            .unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 330.0 / 340.0));
+    }
+
+    #[test]
+    fn speed_of_sound_validation_boundaries_and_effect() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_source_position([10.0, 0.0, 0.0]).unwrap();
+        spatializer.set_doppler_enabled(true);
+        spatializer.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        assert!(close(
+            spatializer.doppler_factor().unwrap(),
+            DEFAULT_SPEED_OF_SOUND / (DEFAULT_SPEED_OF_SOUND - 10.0)
+        ));
+
+        spatializer.set_speed_of_sound(340.0).unwrap();
+        assert_eq!(spatializer.speed_of_sound(), 340.0);
+        assert!(close(spatializer.doppler_factor().unwrap(), 340.0 / 330.0));
+
+        for invalid in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -1.0,
+            MIN_SPEED_OF_SOUND - 0.5,
+            MAX_SPEED_OF_SOUND + 1.0,
+        ] {
+            assert_eq!(
+                spatializer.set_speed_of_sound(invalid),
+                Err(SpatialError::InvalidSpeedOfSound)
+            );
+            assert_eq!(spatializer.speed_of_sound(), 340.0);
+        }
+
+        spatializer.set_speed_of_sound(MIN_SPEED_OF_SOUND).unwrap();
+        assert_eq!(spatializer.speed_of_sound(), MIN_SPEED_OF_SOUND);
+        spatializer.set_speed_of_sound(MAX_SPEED_OF_SOUND).unwrap();
+        assert_eq!(spatializer.speed_of_sound(), MAX_SPEED_OF_SOUND);
+        spatializer.set_speed_of_sound(340.0).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 340.0 / 330.0));
+    }
+
+    #[test]
+    fn velocity_validation_rejects_non_finite_without_mutation() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_listener_velocity([1.0, 2.0, 3.0]).unwrap();
+        spatializer.set_source_velocity([-4.0, 5.0, -6.0]).unwrap();
+        assert_eq!(spatializer.listener_velocity(), [1.0, 2.0, 3.0]);
+        assert_eq!(spatializer.source_velocity(), [-4.0, 5.0, -6.0]);
+
+        for invalid in [
+            [f32::NAN, 0.0, 0.0],
+            [0.0, f32::INFINITY, 0.0],
+            [0.0, 0.0, f32::NEG_INFINITY],
+        ] {
+            assert_eq!(
+                spatializer.set_listener_velocity(invalid),
+                Err(SpatialError::InvalidVelocity)
+            );
+            assert_eq!(
+                spatializer.set_source_velocity(invalid),
+                Err(SpatialError::InvalidVelocity)
+            );
+        }
+        assert_eq!(spatializer.listener_velocity(), [1.0, 2.0, 3.0]);
+        assert_eq!(spatializer.source_velocity(), [-4.0, 5.0, -6.0]);
+    }
+
+    #[test]
+    fn doppler_coincident_positions_return_one() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_speed_of_sound(340.0).unwrap();
+        spatializer.set_doppler_enabled(true);
+        spatializer.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        spatializer.set_listener_velocity([10.0, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+
+        spatializer.set_source_position([1.0e-7, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 1.0));
+
+        spatializer.set_source_position([1.0e-5, 0.0, 0.0]).unwrap();
+        assert!(close(spatializer.doppler_factor().unwrap(), 350.0 / 330.0));
+    }
+
+    #[test]
+    fn doppler_clamps_and_rejects_supersonic_approach() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_speed_of_sound(340.0).unwrap();
+        spatializer.set_source_position([10.0, 0.0, 0.0]).unwrap();
+        spatializer.set_doppler_enabled(true);
+
+        // Source approaching at c - 1: factor c / 1 = 340 -> clamped to MAX.
+        spatializer.set_source_velocity([-339.0, 0.0, 0.0]).unwrap();
+        assert!(close(
+            spatializer.doppler_factor().unwrap(),
+            MAX_DOPPLER_FACTOR
+        ));
+
+        // Listener moving very fast towards the source also clamps to MAX.
+        spatializer.set_source_velocity([0.0, 0.0, 0.0]).unwrap();
+        spatializer
+            .set_listener_velocity([10_000.0, 0.0, 0.0])
+            .unwrap();
+        assert!(close(
+            spatializer.doppler_factor().unwrap(),
+            MAX_DOPPLER_FACTOR
+        ));
+
+        // Source receding very fast: factor < 0.05 -> clamped to MIN.
+        spatializer.set_listener_velocity([0.0, 0.0, 0.0]).unwrap();
+        spatializer
+            .set_source_velocity([10_000.0, 0.0, 0.0])
+            .unwrap();
+        assert!(close(
+            spatializer.doppler_factor().unwrap(),
+            MIN_DOPPLER_FACTOR
+        ));
+
+        // Source approaching at or above c is singular/non-physical.
+        for velocity in [-340.0, -341.0, -1.0e9] {
+            spatializer
+                .set_source_velocity([velocity, 0.0, 0.0])
+                .unwrap();
+            assert_eq!(
+                spatializer.doppler_factor(),
+                Err(SpatialError::InvalidVelocity)
+            );
+        }
+    }
+
+    #[test]
+    fn spatial_processor_delegates_doppler_and_process_stays_gain_only() {
+        let mut processor = SpatialProcessor::new(Spatializer::new());
+        assert_eq!(processor.speed_of_sound(), DEFAULT_SPEED_OF_SOUND);
+        assert!(!processor.doppler_enabled());
+        assert_eq!(processor.listener_velocity(), [0.0, 0.0, 0.0]);
+        assert_eq!(processor.source_velocity(), [0.0, 0.0, 0.0]);
+        assert_eq!(
+            processor.set_speed_of_sound(f32::NAN),
+            Err(SpatialError::InvalidSpeedOfSound)
+        );
+        assert_eq!(processor.speed_of_sound(), DEFAULT_SPEED_OF_SOUND);
+
+        processor.set_speed_of_sound(340.0).unwrap();
+        processor.set_doppler_enabled(true);
+        processor.set_source_position([10.0, 0.0, 0.0]).unwrap();
+        processor.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        processor.set_listener_velocity([2.0, 0.0, 0.0]).unwrap();
+        assert!(processor.doppler_enabled());
+        assert_eq!(processor.speed_of_sound(), 340.0);
+        assert_eq!(processor.source_velocity(), [-10.0, 0.0, 0.0]);
+        assert_eq!(processor.listener_velocity(), [2.0, 0.0, 0.0]);
+        assert!(close(processor.doppler_factor().unwrap(), 342.0 / 330.0));
+
+        let mut expected = Spatializer::new();
+        expected.set_speed_of_sound(340.0).unwrap();
+        expected.set_doppler_enabled(true);
+        expected.set_source_position([10.0, 0.0, 0.0]).unwrap();
+        expected.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        expected.set_listener_velocity([2.0, 0.0, 0.0]).unwrap();
+        assert!(close(
+            processor.doppler_factor().unwrap(),
+            expected.doppler_factor().unwrap()
+        ));
+
+        assert_eq!(
+            processor.set_source_velocity([f32::NAN, 0.0, 0.0]),
+            Err(SpatialError::InvalidVelocity)
+        );
+        processor.set_source_velocity([-340.0, 0.0, 0.0]).unwrap();
+        assert_eq!(
+            processor.doppler_factor(),
+            Err(SpatialError::InvalidVelocity)
+        );
+
+        // Doppler configuration does not alter gain-only processing.
+        processor.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        let gains = processor.spatializer().gains();
+        processor.prepare(stereo_spec()).unwrap();
+        let mut output = buffer(stereo_spec(), 2);
+        output.samples_mut().copy_from_slice(&[1.0, 3.0, -2.0, 2.0]);
+        processor.process(&mut output).unwrap();
+        assert!(close(output.samples()[0], 2.0 * gains.left));
+        assert!(close(output.samples()[1], 2.0 * gains.right));
+        assert!(close(output.samples()[2], 0.0));
+        assert!(close(output.samples()[3], 0.0));
+    }
+
+    #[test]
+    fn spatial_error_display_and_error_trait_cover_new_variants() {
+        let speed = SpatialError::InvalidSpeedOfSound;
+        let velocity = SpatialError::InvalidVelocity;
+        assert_eq!(
+            format!("{speed}"),
+            "spatial audio error: InvalidSpeedOfSound"
+        );
+        assert_eq!(
+            format!("{velocity}"),
+            "spatial audio error: InvalidVelocity"
+        );
+        let boxed_speed: Box<dyn std::error::Error> = Box::new(speed);
+        let boxed_velocity: Box<dyn std::error::Error> = Box::new(velocity);
+        assert!(!boxed_speed.to_string().is_empty());
+        assert!(!boxed_velocity.to_string().is_empty());
     }
 }
