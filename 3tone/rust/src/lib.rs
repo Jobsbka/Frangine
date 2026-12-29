@@ -41,6 +41,7 @@ pub mod json;
 pub mod math;
 pub mod native;
 pub mod nodes;
+pub mod pack;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod platform_alsa;

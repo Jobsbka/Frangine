@@ -26,6 +26,13 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   allocation-free playback, looping, seeking, end-of-clip silence, and reset;
   `MixerProcessor` sums multiple prepared sources with per-source gains using a
   preallocated scratch buffer and no callback-time allocation.
+- Content graph kernels (`nodes.rs`): deterministic `CheckerTexture` generator,
+  `TextTexture` node using `Font::render_text` with cached parsed fonts, and
+  `AssetNode` import types `"image"` (PNG/BMP/TGA) and `"obj"` (Wavefront OBJ).
+- Versioned asset pack archive (`pack.rs`): deterministic `3PAK` v1 writer/reader
+  with sorted entries, CRC-32 payload verification, typed texture/mesh/blob entries,
+  limits, and file I/O (`PackWriter`/`PackReader`); public
+  `TextureAsset::to_bytes/from_bytes` and `MeshAsset::to_bytes/from_bytes`.
 - Dependency-free TrueType font support (`font.rs`): sfnt table parsing (head,
   hhea, maxp, hmtx, cmap 4/12, loca, glyf), simple and composite glyph outlines,
   quadratic contour flattening, deterministic 4x4 supersampled non-zero-winding

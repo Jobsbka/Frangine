@@ -15,6 +15,8 @@
 | T-005 | Импорт мешей (OBJ) → `MeshAsset` v2 | P1 | done | `docs/tasks/T-005-obj-import.md` | Принято 29.12.2026: `MeshAsset::from_obj`, `AssetManager::load_mesh_obj`, тесты |
 | T-006 | Шрифты: TTF-парсер + растеризация глифов/текстовых текстур | P2 | done | `docs/tasks/T-006-font.md` | Реализовано владельцем: `font.rs`, тесты включая arial.ttf |
 | T-007 | Шейдерный рендер: замена fixed-function, материалы/параметры | P1 | todo | — | Крупная, разбить на подзадачи |
+| T-011 | Контентные узлы: CheckerTexture, TextTexture, AssetNode image/obj | P1 | done | `docs/tasks/T-007-content-kernels.md` | Принято локально 29.12.2026 |
+| T-012 | Формат упаковки ассетов 3PAK | P1 | done | `docs/tasks/T-008-pack-format.md` | Принято локально 29.12.2026 |
 | T-008 | macOS-адаптер платформы (Cocoa/Metal или GL) | P2 | todo | — | Сейчас stub |
 | T-009 | Лицензия/документация: проприетарный статус, ревизия THIRD_PARTY | P1 | todo | — | Требует решения владельца; не делать частично |
 | T-010 | Редактор/тулинг: CLI bake, инспектор графа, упаковка | P2 | todo | — | ADR-010 |

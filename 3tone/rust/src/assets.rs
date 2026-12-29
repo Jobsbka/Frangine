@@ -41,6 +41,17 @@ impl TextureAsset {
         })
     }
 
+    /// Serialize this texture into the engine's versioned native binary format.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.encode()
+    }
+
+    /// Parse a texture from the engine's versioned native binary format.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AssetError> {
+        Self::decode(bytes)
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(16 + self.rgba8.len());
         bytes.extend_from_slice(TEXTURE_MAGIC);
@@ -194,6 +205,16 @@ impl MeshAsset {
             return Err(AssetError::SizeLimit);
         }
         Self::new(vertices, indices)
+    }
+
+    /// Serialize this mesh into the engine's versioned native binary format.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, AssetError> {
+        self.encode()
+    }
+
+    /// Parse a mesh from the engine's versioned native binary format.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AssetError> {
+        Self::decode(bytes)
     }
 
     fn encode(&self) -> Result<Vec<u8>, AssetError> {

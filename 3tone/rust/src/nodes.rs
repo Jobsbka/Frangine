@@ -1,8 +1,10 @@
 //! First-party node kernels migrated from the legacy core node collection.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
-use crate::assets::AssetManager;
+use crate::assets::{AssetManager, TextureAsset};
+use crate::font::Font;
 use crate::math::{Quaternion, Vector3};
 use crate::types::TypeRegistry;
 use crate::{Executor, Node, NodeKernel, Value};
@@ -100,13 +102,170 @@ impl NodeKernel for AssetNodeKernel {
                 .load_texture(path)
                 .map(|texture| vec![Value::Texture(texture)])
                 .map_err(|error| error.to_string()),
+            "image" => self
+                .manager
+                .load_texture_image(path)
+                .map(|texture| vec![Value::Texture(texture)])
+                .map_err(|error| error.to_string()),
             "mesh" => self
                 .manager
                 .load_mesh(path)
                 .map(|mesh| vec![Value::Mesh(mesh)])
                 .map_err(|error| error.to_string()),
+            "obj" => self
+                .manager
+                .load_mesh_obj(path)
+                .map(|mesh| vec![Value::Mesh(mesh)])
+                .map_err(|error| error.to_string()),
             other => Err(format!("AssetNode has unknown assetType {other}")),
         }
+    }
+}
+
+struct CheckerTextureKernel;
+impl CheckerTextureKernel {
+    fn parameter(node: &Node, name: &str, default: Option<i64>) -> Result<i64, String> {
+        match node.parameter(name) {
+            Some(Value::Integer(value)) => Ok(*value),
+            Some(other) => Err(format!(
+                "CheckerTexture {name} must be an integer, got {}",
+                other.type_name()
+            )),
+            None => default.ok_or_else(|| format!("CheckerTexture requires {name}")),
+        }
+    }
+}
+impl NodeKernel for CheckerTextureKernel {
+    fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
+        Err("CheckerTexture requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        if !inputs.is_empty() {
+            return Err("CheckerTexture does not accept inputs".into());
+        }
+        let width = Self::parameter(node, "width", None)?;
+        let height = Self::parameter(node, "height", None)?;
+        let cells_x = Self::parameter(node, "cellsX", Some(8))?;
+        let cells_y = Self::parameter(node, "cellsY", Some(8))?;
+        if !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || cells_x < 1
+            || cells_y < 1
+        {
+            return Err("CheckerTexture parameters are out of range".into());
+        }
+        let width = width as u32;
+        let height = height as u32;
+        let pixel_count = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or("CheckerTexture size overflow")?;
+        if pixel_count > 16_777_216 {
+            return Err("CheckerTexture exceeds pixel limit".into());
+        }
+        let cell_width = ((width as i64) / cells_x).max(1) as u32;
+        let cell_height = ((height as i64) / cells_y).max(1) as u32;
+        let mut rgba = vec![0_u8; pixel_count * 4];
+        for y in 0..height {
+            let cell_y = y / cell_height;
+            for x in 0..width {
+                let cell_x = x / cell_width;
+                let value = if (cell_x + cell_y) % 2 == 0 { 255 } else { 0 };
+                let offset = ((y * width + x) * 4) as usize;
+                rgba[offset] = value;
+                rgba[offset + 1] = value;
+                rgba[offset + 2] = value;
+                rgba[offset + 3] = 255;
+            }
+        }
+        let texture = TextureAsset::new(width, height, rgba).map_err(|error| error.to_string())?;
+        Ok(vec![Value::Texture(Arc::new(texture))])
+    }
+}
+
+struct TextTextureKernel {
+    fonts: Mutex<BTreeMap<String, Arc<Font>>>,
+}
+impl TextTextureKernel {
+    fn new() -> Self {
+        Self {
+            fonts: Mutex::new(BTreeMap::new()),
+        }
+    }
+    fn font(&self, path: &str) -> Result<Arc<Font>, String> {
+        if let Some(font) = self
+            .fonts
+            .lock()
+            .map_err(|_| "TextTexture font cache is poisoned".to_owned())?
+            .get(path)
+            .cloned()
+        {
+            return Ok(font);
+        }
+        let font = Arc::new(Font::from_file(path).map_err(|error| error.to_string())?);
+        self.fonts
+            .lock()
+            .map_err(|_| "TextTexture font cache is poisoned".to_owned())?
+            .insert(path.to_owned(), Arc::clone(&font));
+        Ok(font)
+    }
+}
+impl NodeKernel for TextTextureKernel {
+    fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
+        Err("TextTexture requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        if !inputs.is_empty() {
+            return Err("TextTexture does not accept inputs".into());
+        }
+        let text = match node.parameter("text") {
+            Some(Value::Text(text)) => text.as_str(),
+            Some(other) => {
+                return Err(format!(
+                    "TextTexture text must be text, got {}",
+                    other.type_name()
+                ))
+            }
+            None => "",
+        };
+        let font_path = match node.parameter("fontPath") {
+            Some(Value::Text(path)) => path.as_str(),
+            _ => return Err("TextTexture requires a text fontPath parameter".into()),
+        };
+        let font_size = match node.parameter("fontSize") {
+            Some(Value::Number(size)) => *size as f32,
+            Some(Value::Integer(size)) => *size as f32,
+            None => 24.0,
+            Some(other) => {
+                return Err(format!(
+                    "TextTexture fontSize must be numeric, got {}",
+                    other.type_name()
+                ))
+            }
+        };
+        let color = match node.parameter("color") {
+            Some(Value::Integer(value)) => {
+                u32::try_from(*value).map_err(|_| "TextTexture color must fit in u32".to_owned())?
+            }
+            None => 0xffff_ffff,
+            Some(other) => {
+                return Err(format!(
+                    "TextTexture color must be an integer, got {}",
+                    other.type_name()
+                ))
+            }
+        };
+        let rgba = [
+            ((color >> 24) & 0xff) as u8,
+            ((color >> 16) & 0xff) as u8,
+            ((color >> 8) & 0xff) as u8,
+            (color & 0xff) as u8,
+        ];
+        let font = self.font(font_path)?;
+        let texture = font
+            .render_text(text, font_size, rgba)
+            .map_err(|error| error.to_string())?;
+        Ok(vec![Value::Texture(Arc::new(texture))])
     }
 }
 
@@ -146,6 +305,8 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
         }
     });
     executor.register_kind("Gain", GainKernel);
+    executor.register_kind("CheckerTexture", CheckerTextureKernel);
+    executor.register_kind("TextTexture", TextTextureKernel::new());
     executor.register_kind("Vector3Add", |inputs: &[Value]| match inputs {
         [Value::Vector3(a), Value::Vector3(b)] => Ok(vec![Value::Vector3([
             a[0] + b[0],
@@ -376,5 +537,63 @@ mod tests {
         let mut executor = Executor::new(&graph);
         register_core_kernels(&mut executor);
         assert_eq!(executor.run().unwrap()[&add], vec![Value::Integer(42)]);
+    }
+
+    #[test]
+    fn evaluates_checker_texture_kernel() {
+        let mut graph = Graph::new();
+        let node = graph
+            .add_node(Node::new("CheckerTexture", vec![], vec!["texture".into()]))
+            .unwrap();
+        {
+            let node = graph.node_mut(node).unwrap();
+            node.set_parameter("width", Value::Integer(4));
+            node.set_parameter("height", Value::Integer(2));
+            node.set_parameter("cellsX", Value::Integer(2));
+            node.set_parameter("cellsY", Value::Integer(2));
+        }
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let outputs = executor.run().unwrap();
+        let Value::Texture(texture) = &outputs[&node][0] else {
+            panic!("expected texture output");
+        };
+        assert_eq!((texture.width, texture.height), (4, 2));
+        assert_eq!(&texture.rgba8[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&texture.rgba8[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&texture.rgba8[16..20], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn evaluates_text_texture_kernel_when_font_available() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include/fonts/arial.ttf");
+        if !path.exists() {
+            return;
+        }
+        let mut graph = Graph::new();
+        let node = graph
+            .add_node(Node::new("TextTexture", vec![], vec!["texture".into()]))
+            .unwrap();
+        {
+            let node = graph.node_mut(node).unwrap();
+            node.set_parameter("text", Value::Text("Hi".into()));
+            node.set_parameter("fontPath", Value::Text(path.to_string_lossy().into_owned()));
+            node.set_parameter("fontSize", Value::Number(32.0));
+            node.set_parameter("color", Value::Integer(0xff00_8040));
+        }
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let outputs = executor.run().unwrap();
+        let Value::Texture(texture) = &outputs[&node][0] else {
+            panic!("expected texture output");
+        };
+        assert!(texture.width > 0 && texture.height > 0);
+        assert!(texture.rgba8.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        let first_visible = texture
+            .rgba8
+            .chunks_exact(4)
+            .find(|pixel| pixel[3] > 0)
+            .unwrap();
+        assert_eq!(&first_visible[0..3], &[0xff, 0x00, 0x80]);
     }
 }
