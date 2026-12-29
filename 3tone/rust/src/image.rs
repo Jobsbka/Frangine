@@ -741,6 +741,93 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// PNG encoding
+// ---------------------------------------------------------------------------
+
+/// Encode an RGBA8 texture as a valid non-interlaced PNG using stored (uncompressed)
+/// DEFLATE blocks. The output is deterministic and decodable by [`decode_png`].
+pub fn encode_png(texture: &TextureAsset) -> Result<Vec<u8>, ImageError> {
+    let width = texture.width;
+    let height = texture.height;
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let expected = width_usize
+        .checked_mul(height_usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(ImageError::LimitExceeded)?;
+    if expected != texture.rgba8.len() || expected > MAX_DECODED_BYTES {
+        return Err(ImageError::LimitExceeded);
+    }
+    let row_bytes = width_usize
+        .checked_mul(4)
+        .ok_or(ImageError::LimitExceeded)?;
+    let raw_len = height_usize
+        .checked_mul(row_bytes.checked_add(1).ok_or(ImageError::LimitExceeded)?)
+        .ok_or(ImageError::LimitExceeded)?;
+    let raw = encode_png_scanlines(&texture.rgba8, width_usize, height_usize, row_bytes);
+    if raw.len() != raw_len {
+        return Err(ImageError::LimitExceeded);
+    }
+    let compressed = zlib_store(&raw);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    append_png_chunk(&mut out, b"IHDR", &ihdr);
+    append_png_chunk(&mut out, b"IDAT", &compressed);
+    append_png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+/// Encode an RGBA8 texture and write it as a PNG file.
+pub fn save_png(path: impl AsRef<Path>, texture: &TextureAsset) -> Result<(), ImageError> {
+    let bytes = encode_png(texture)?;
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn encode_png_scanlines(rgba: &[u8], width: usize, height: usize, row_bytes: usize) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(height * (row_bytes + 1));
+    for y in 0..height {
+        raw.push(0);
+        let start = y * width * 4;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    raw
+}
+
+fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn zlib_store(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 65_535 * 5 + 16);
+    out.extend_from_slice(&[0x78, 0x01]);
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[]]
+    } else {
+        data.chunks(65_535).collect()
+    };
+    for (index, chunk) in chunks.iter().enumerate() {
+        let final_block = index + 1 == chunks.len();
+        out.push(u8::from(final_block));
+        let length = chunk.len() as u16;
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&(!length).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+// ---------------------------------------------------------------------------
 // BMP
 // ---------------------------------------------------------------------------
 
@@ -1288,6 +1375,28 @@ mod tests {
             decode_tga(&build_tga(2, 1, 10, 32, 0x20, &[0x82, 1, 2, 3, 4])),
             Err(ImageError::InvalidFormat)
         ));
+    }
+
+    #[test]
+    fn png_encoder_round_trips_rgba_and_multiple_stored_blocks() {
+        let texture = TextureAsset::new(
+            2,
+            2,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        )
+        .unwrap();
+        let encoded = encode_png(&texture).unwrap();
+        assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(decode_png(&encoded).unwrap(), texture);
+
+        let width = 200_u32;
+        let height = 100_u32;
+        let pixels: Vec<u8> = (0..width * height * 4)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let large = TextureAsset::new(width, height, pixels).unwrap();
+        let encoded = encode_png(&large).unwrap();
+        assert_eq!(decode_png(&encoded).unwrap(), large);
     }
 
     #[test]

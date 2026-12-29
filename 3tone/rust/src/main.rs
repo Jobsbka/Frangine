@@ -112,6 +112,19 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        [command, input, output] if command == "export-texture" => {
+            let bytes = fs::read(input)
+                .map_err(|error| format!("cannot read texture {input}: {error}"))?;
+            let texture = threetone::assets::TextureAsset::from_bytes(&bytes)
+                .map_err(|error| format!("cannot decode texture {input}: {error}"))?;
+            image::save_png(output, &texture)
+                .map_err(|error| format!("cannot write PNG {output}: {error}"))?;
+            println!(
+                "exported texture: {}x{} -> {output}",
+                texture.width, texture.height
+            );
+            Ok(())
+        }
         [command, output, entries @ ..] if command == "pack" => run_pack(output, entries),
         [command, path] if command == "inspect-pack" => run_inspect_pack(path),
         [command, preset, output, duration] if command == "render-audio" => {
@@ -145,7 +158,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak> | render-audio <preset.json> <out.wav> <seconds> | validate-audio-preset <preset.json>"
+            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | export-texture <in.3tex> <out.png> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak> | render-audio <preset.json> <out.wav> <seconds> | validate-audio-preset <preset.json>"
                 .into(),
         ),
     }
@@ -484,6 +497,16 @@ mod tests {
             threetone::assets::TextureAsset::from_bytes(&fs::read(&texture_path).unwrap()).unwrap();
         assert_eq!((texture.width, texture.height), (1, 1));
         assert_eq!(texture.rgba8, vec![30, 20, 10, 255]);
+        let png_path = temp_path("out.png");
+        assert!(run(&[
+            "export-texture".into(),
+            texture_path.clone(),
+            png_path.clone()
+        ])
+        .is_ok());
+        let exported = image::load_image(&png_path).unwrap();
+        assert_eq!(exported, texture);
+        let _ = fs::remove_file(&png_path);
         let _ = fs::remove_file(&tga_path);
         let _ = fs::remove_file(&texture_path);
 

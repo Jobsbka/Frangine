@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+use crate::assets::TextureAsset;
+use crate::font::{Font, FontError};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -166,6 +169,190 @@ pub fn layout_linear(
     Ok(positions)
 }
 
+#[derive(Debug)]
+pub enum TextError {
+    Font(FontError),
+    InvalidSize,
+}
+impl fmt::Display for TextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Font(error) => write!(f, "UI text font error: {error}"),
+            Self::InvalidSize => f.write_str("UI text size or width must be finite and positive"),
+        }
+    }
+}
+impl std::error::Error for TextError {}
+impl From<FontError> for TextError {
+    fn from(value: FontError) -> Self {
+        Self::Font(value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGlyph {
+    pub ch: char,
+    pub glyph: Option<u16>,
+    pub x: f32,
+    /// Baseline position relative to the top of the text layout.
+    pub baseline_y: f32,
+    pub line: usize,
+    pub advance: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextLayout {
+    pub glyphs: Vec<TextGlyph>,
+    pub width: f32,
+    pub height: f32,
+    pub line_height: f32,
+    pub lines: usize,
+    pub font_size: f32,
+}
+
+/// Lay out text using a parsed [`Font`] with optional width-based word wrapping.
+///
+/// Explicit `\n` starts a new line. Wrapping happens at spaces; a single word wider
+/// than `max_width` overflows rather than being split mid-word.
+pub fn layout_text(
+    font: &Font,
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+) -> Result<TextLayout, TextError> {
+    if !font_size.is_finite() || font_size <= 0.0 || font_size > 1024.0 {
+        return Err(TextError::InvalidSize);
+    }
+    if max_width.is_some_and(|width| !width.is_finite() || width <= 0.0) {
+        return Err(TextError::InvalidSize);
+    }
+    let scale = font_size / f32::from(font.units_per_em());
+    let line_height = font_size * 1.2;
+    let space_advance = f32::from(font.advance_width(font.glyph_index(' ').unwrap_or(0))) * scale;
+    let mut glyphs: Vec<TextGlyph> = Vec::new();
+    let mut line = 0_usize;
+    let mut x = 0.0_f32;
+    let mut last_space: Option<(usize, usize)> = None;
+    for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            line += 1;
+            x = 0.0;
+            last_space = None;
+            continue;
+        }
+        let glyph = font.glyph_index(ch);
+        let advance = if ch == ' ' {
+            space_advance.max(font_size * 0.25)
+        } else {
+            glyph.map_or(font_size * 0.5, |id| {
+                f32::from(font.advance_width(id)) * scale
+            })
+        };
+        if let Some(limit) = max_width {
+            if x > 0.0 && x + advance > limit {
+                if let Some((space_glyph_index, tail_start)) = last_space {
+                    let tail = glyphs.split_off(tail_start);
+                    glyphs.truncate(space_glyph_index);
+                    line += 1;
+                    let mut new_x = 0.0;
+                    for mut tail_glyph in tail {
+                        tail_glyph.line = line;
+                        tail_glyph.baseline_y = line as f32 * line_height + font_size;
+                        tail_glyph.x = new_x;
+                        new_x += tail_glyph.advance;
+                        glyphs.push(tail_glyph);
+                    }
+                    x = new_x;
+                    last_space = None;
+                }
+            }
+        }
+        let baseline_y = line as f32 * line_height + font_size;
+        let index = glyphs.len();
+        glyphs.push(TextGlyph {
+            ch,
+            glyph,
+            x,
+            baseline_y,
+            line,
+            advance,
+        });
+        x += advance;
+        if ch == ' ' {
+            last_space = Some((index, glyphs.len()));
+        }
+    }
+    let lines = glyphs
+        .iter()
+        .map(|glyph| glyph.line)
+        .max()
+        .map_or(0, |line| line + 1);
+    let width = glyphs
+        .iter()
+        .map(|glyph| glyph.x + glyph.advance)
+        .fold(0.0_f32, f32::max);
+    let height = lines as f32 * line_height;
+    Ok(TextLayout {
+        glyphs,
+        width,
+        height,
+        line_height,
+        lines,
+        font_size,
+    })
+}
+
+/// Rasterize a laid-out text block into a transparent RGBA8 texture with straight
+/// alpha in the requested color.
+pub fn render_text_layout(
+    font: &Font,
+    layout: &TextLayout,
+    color: [u8; 4],
+) -> Result<TextureAsset, TextError> {
+    let width = layout.width.ceil().max(1.0) as u32;
+    let height = layout.height.ceil().max(1.0) as u32;
+    if width > 16_384 || height > 16_384 {
+        return Err(TextError::InvalidSize);
+    }
+    let mut rgba = vec![0_u8; width as usize * height as usize * 4];
+    for glyph in &layout.glyphs {
+        let Some(glyph_id) = glyph.glyph else {
+            continue;
+        };
+        let bitmap = font.rasterize_glyph(glyph_id, layout.font_size)?;
+        let dest_x = (glyph.x + bitmap.left as f32).round() as i32;
+        let dest_y = (glyph.baseline_y - bitmap.top as f32).round() as i32;
+        for y in 0..bitmap.height as i32 {
+            let ty = dest_y + y;
+            if ty < 0 || ty >= height as i32 {
+                continue;
+            }
+            for x in 0..bitmap.width as i32 {
+                let tx = dest_x + x;
+                if tx < 0 || tx >= width as i32 {
+                    continue;
+                }
+                let coverage = bitmap.coverage[(y * bitmap.width as i32 + x) as usize];
+                if coverage == 0 {
+                    continue;
+                }
+                let alpha = ((u16::from(coverage) * u16::from(color[3])) / 255) as u8;
+                let offset = ((ty * width as i32 + tx) * 4) as usize;
+                if alpha >= rgba[offset + 3] {
+                    rgba[offset] = color[0];
+                    rgba[offset + 1] = color[1];
+                    rgba[offset + 2] = color[2];
+                    rgba[offset + 3] = alpha;
+                }
+            }
+        }
+    }
+    Ok(TextureAsset::new(width, height, rgba).map_err(|_| TextError::InvalidSize)?)
+}
+
 fn validate_rect(rect: Rect) -> Result<(), UiError> {
     if ![rect.x, rect.y, rect.width, rect.height]
         .iter()
@@ -196,6 +383,40 @@ mod tests {
         assert_eq!(button.update([10.0, 10.0], true), ButtonEvent::Pressed);
         assert_eq!(button.update([100.0, 100.0], false), ButtonEvent::Released);
     }
+    #[test]
+    fn text_layout_wraps_and_renders_with_bundled_font() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include/fonts/arial.ttf");
+        if !path.exists() {
+            return;
+        }
+        let font = Font::from_file(path).unwrap();
+        let single = layout_text(&font, "Hello world", 32.0, None).unwrap();
+        assert_eq!(single.lines, 1);
+        assert_eq!(single.glyphs.len(), 11);
+        assert!(single.width > 0.0);
+        assert_eq!(single.height, 32.0 * 1.2);
+
+        let wrapped =
+            layout_text(&font, "Hello world again", 32.0, Some(single.width * 0.6)).unwrap();
+        assert!(wrapped.lines > 1);
+        assert!(wrapped.glyphs.iter().any(|glyph| glyph.line > 0));
+
+        let multiline = layout_text(&font, "one\ntwo", 16.0, None).unwrap();
+        assert_eq!(multiline.lines, 2);
+
+        let texture = render_text_layout(&font, &single, [10, 20, 30, 255]).unwrap();
+        assert!(texture.width > 0 && texture.height > 0);
+        assert!(texture.rgba8.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(matches!(
+            layout_text(&font, "x", 0.0, None),
+            Err(TextError::InvalidSize)
+        ));
+        assert!(matches!(
+            layout_text(&font, "x", 16.0, Some(f32::NAN)),
+            Err(TextError::InvalidSize)
+        ));
+    }
+
     #[test]
     fn slider_clamps_and_linear_layout_respects_spacing() {
         let mut slider = Slider::new(
