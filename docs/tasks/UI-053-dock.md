@@ -1,6 +1,38 @@
 # UI-053 — `ui_dock`: split-дерево доков, вкладки, плавающие панели, JSON
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 01:09 GMT+3. Возвращено: 2026-12-30 01:13 GMT+3.
+Длительность (факт): 4 мин.
+
+## Результат приёмки
+- `ui_dock.rs`: `PanelId` (new/named через FNV-1a 64/Display), `SplitDir`,
+  `FloatingPanel`, `DockLeaf`/`DockPlacement`/`DockLayout` с приватным
+  бинарным деревом `Leaf{tabs,active} | Split{dir,ratio,first,second}`;
+  лимиты MAX_PANELS=256/MAX_DEPTH=32/MAX_TABS_PER_LEAF=64, ratio 0.1..=0.9
+  (clamp в split-операциях, строгая проверка в JSON), min leaf 8.0.
+- Операции: open_panel (дубль -> фокус), close_panel (collapse/empty,
+  правило active), focus_panel/activate_tab/active_panel, split_focused/
+  split_leaf, move_tab/dock_panel, float_panel/dock_floating, layout
+  (depth-first first->second, ratio-деление, дети >= min; floating отдельно),
+  panels/leaves/floating/panel_count/is_empty/is_open/validate; ошибки
+  `DockError: Display + Error + source(JsonError)` без частичных мутаций.
+- JSON schema 1: `{schema:1, root: node|null, floating:[{panel, rect:{min,max}}]}`;
+  leaf/split узлы; строгий разбор (ключи/типы/версия/дубли/пустые листья/
+  active/ratio/rect/лимиты/глубина); round-trip сохраняет дерево/вкладки/
+  active/floating/ratio. Соглашение для PanelId: значения <= 2^53-1 пишутся
+  числом, большие (обычно FNV-хеши) — канонической десятичной строкой ради
+  точного round-trip при f64-ядре json.rs; парсер принимает обе формы.
+- 27 тестов `ui_dock::` (PanelId/FNV, open/close/collapse/empty/active,
+  split/layout точные/вложенные/min-size, move/float/dock, ошибки без
+  мутации, лимиты/глубина, JSON round-trip/отказы, Display/Error/source,
+  детерминизм); `cargo test --lib` — 468 passed; `cargo clippy --lib --tests
+  -- -D warnings` — 0 ошибок; в библиотечной части нет allow/unwrap/panic/
+  unsafe/TODO.
+- Принятые ограничения/дальше: ratio не меняется после создания (resize-
+  сплиттеры/leaf-keyed drag — UI-053b вместе с отрисовкой); focus не
+  сериализуется (восстанавливается на active первого листа/первого
+  floating); строковое кодирование крупных PanelId — осознанное решение
+  (при строгом числовом u64 потребуется расширение json.rs).
 Основание: `docs/UI_RESEARCH.md`, ADR-012 (dock = binary split tree + tabs +
 отдельный floating list, generational/устойчивые PanelId, инварианты,
 транзакции, логические имена панелей), `docs/tasks/UI-051-057-plan.md`

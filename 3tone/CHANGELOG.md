@@ -75,6 +75,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Dock layout model (`ui_dock.rs`): binary split tree with tabs and stable
+  `PanelId`s, floating panels, open/close/split/move/float/dock operations,
+  deterministic layout, min-size/limit invariants and strict schema-1 JSON.
 - UI text in draw lists (`ui_text.rs`): `push_shaped_text`/`shape_and_draw_text`/
   `draw_text` emit `UiShader::Text` quads with DPI/origin and register the
   glyph atlas in `TextureRequests` (conflict-checked, atomic preflight).
