@@ -35,6 +35,7 @@ pub mod examples;
 pub mod factory;
 pub mod font;
 pub mod ga;
+pub mod ga_acoustics;
 pub mod game;
 pub mod headless;
 pub mod image;

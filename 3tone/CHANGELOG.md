@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA geometric acoustics PoC (`ga_acoustics.rs`): cross-domain "sound × space
+  mesh" operator built on `Pga3d` — triangle planes via GA wedge/dual,
+  plane sandwich reflection, image-source multi-bounce tracing, occlusion/
+  transmission/absorption materials, deterministic limits/diagnostics and
+  typed errors.
 - GA mesh transforms (`assets.rs`): `MeshAsset::transformed(&Motor)`,
   `transformed_in_place`, `translate`/`rotate` helpers transforming positions
   as points and normals as translation-invariant directions via `Motor`,
