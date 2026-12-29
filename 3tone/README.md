@@ -49,6 +49,9 @@ cargo run -- headless-smoke-no-audio 8
 # indexed triangle; `no-audio` keeps the same window/render path without audio.
 cargo run -- native-smoke 120
 cargo run -- native-smoke-no-audio 120
+
+# Render the textured scene once and verify back-buffer pixels via glReadPixels.
+cargo run -- native-render-check
 ```
 
 On a headless Linux host the native smoke can run under Xvfb with Mesa software GL:
@@ -56,6 +59,8 @@ On a headless Linux host the native smoke can run under Xvfb with Mesa software 
 ```sh
 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
   cargo run -- native-smoke-no-audio 3
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
+  cargo run -- native-render-check
 ```
 
 ## Architecture map

@@ -65,6 +65,15 @@ extern "system" {
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
+    fn glReadPixels(
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        format: u32,
+        pixel_type: u32,
+        pixels: *mut c_void,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -100,6 +109,15 @@ extern "C" {
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
+    fn glReadPixels(
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        format: u32,
+        pixel_type: u32,
+        pixels: *mut c_void,
+    );
 }
 
 /// Apply the fixed render state once a fresh context is current.
@@ -139,6 +157,47 @@ impl GlRenderer {
             materials: BTreeMap::new(),
             view: identity(),
             projection: identity(),
+        }
+    }
+
+    /// Read the current back buffer as tightly packed RGBA8 pixels. The returned rows
+    /// are in OpenGL's bottom-up order; callers may flip them for image export.
+    pub fn read_pixels(&mut self, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 {
+            return Err("readback dimensions must be nonzero".into());
+        }
+        if width > 16_384 || height > 16_384 {
+            return Err("readback dimensions are too large".into());
+        }
+        let width_i =
+            c_int::try_from(width).map_err(|_| "readback width is too large".to_string())?;
+        let height_i =
+            c_int::try_from(height).map_err(|_| "readback height is too large".to_string())?;
+        let byte_len = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "readback dimensions overflow".to_string())?;
+        let mut pixels = vec![0_u8; byte_len];
+        // SAFETY: the owning context is current, the buffer is writable for exactly
+        // `width * height * 4` bytes, and GL_RGBA/GL_UNSIGNED_BYTE matches RGBA8.
+        let error = unsafe {
+            glGetError();
+            glReadPixels(
+                0,
+                0,
+                width_i,
+                height_i,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixels.as_mut_ptr().cast(),
+            );
+            glGetError()
+        };
+        if error == GL_NO_ERROR {
+            Ok(pixels)
+        } else {
+            Err(format!("OpenGL readback error: {error:#010X}"))
         }
     }
 

@@ -48,6 +48,12 @@ pub trait Window: Send {
 /// target graphics API; resource handles are validated by the engine before submit.
 pub trait GraphicsContext: Renderer + Send {
     fn swap_buffers(&mut self) -> Result<(), PlatformError>;
+
+    /// Optional framebuffer capture (RGBA8, bottom-up rows) used by render checks and
+    /// screenshots. Backends without readback support return an explicit error.
+    fn read_pixels(&mut self, _width: u32, _height: u32) -> Result<Vec<u8>, String> {
+        Err("graphics backend does not support pixel readback".into())
+    }
 }
 
 /// Native audio output contract. `render` is called on the audio thread and must not

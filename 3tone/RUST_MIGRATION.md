@@ -45,7 +45,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 
 ## Release gates (not yet met)
 
-- Rust toolchain installed and CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. These pass locally on Windows (67 lib + 3 CLI tests) and in WSL Ubuntu (66 lib + 3 CLI tests; one Windows-only key-mapping test), including `headless-smoke` through the real CLI binary. `cargo run -- native-smoke 3` presents the resource-backed scene through Win32/WGL with WASAPI audio on Windows, and through X11/GLX with ALSA (Xvfb + Mesa software GL + null ALSA device) on Linux; visual output of the window is still unverified by a human or pixel readback.
+- Rust toolchain installed and CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. These pass locally on Windows (67 lib + 3 CLI tests) and in WSL Ubuntu (66 lib + 3 CLI tests; one Windows-only key-mapping test), including `headless-smoke` through the real CLI binary. `cargo run -- native-smoke 3` presents the resource-backed scene through Win32/WGL with WASAPI audio on Windows, and through X11/GLX with ALSA (Xvfb + Mesa software GL + null ALSA device) on Linux. `cargo run -- native-render-check` verifies the rendered back-buffer pixels through `glReadPixels` on both Windows (WGL) and Linux (GLX under Xvfb/Mesa) and reports identical centre/corner RGBA values; human visual inspection of the interactive window remains open.
 - Supported OS/compiler/backend matrix documented and built from clean checkouts.
 - No known data loss in graph serialization; schema versioning and compatibility tests.
 - Audio callback and render loop profiled; shutdown/device-loss paths tested.

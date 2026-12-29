@@ -575,6 +575,10 @@ impl GraphicsContext for WglContext {
             Ok(())
         }
     }
+
+    fn read_pixels(&mut self, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        self.gl.read_pixels(width, height)
+    }
 }
 
 impl Drop for WglContext {

@@ -49,3 +49,6 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 ALSA_CONFIG_PATH=/tmp/3tone-alsa-null.conf \
             xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
             cargo run --quiet -- native-smoke 3
+          LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
+            cargo run --quiet -- native-render-check

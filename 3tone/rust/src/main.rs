@@ -4,9 +4,11 @@ use std::process::ExitCode;
 
 use threetone::audio::AudioSpec;
 use threetone::audio_nodes::SineOscillator;
+use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
 use threetone::native::{NativeHost, SceneApp};
 use threetone::platform::{platform, Platform};
+use threetone::render::Renderer;
 use threetone::{nodes::register_core_kernels, Executor, Graph};
 
 fn main() -> ExitCode {
@@ -61,8 +63,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let platform = HeadlessPlatform::new(frames)?;
             run_smoke(&platform, frames, SmokeAudio::Disabled)
         }
+        [command] if command == "native-render-check" => run_render_check(&platform()),
         _ => Err(
-            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames>"
+            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | native-render-check"
                 .into(),
         ),
     }
@@ -133,6 +136,55 @@ fn run_smoke<P: Platform>(
     println!(
         "smoke: presented {frames} frames on {} ({audio_status})",
         platform.name()
+    );
+    Ok(())
+}
+
+/// Render the resource-backed scene once through a real native context and verify the
+/// back-buffer pixels: the centre must be the textured triangle, not the clear colour.
+fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 240;
+    let (mut window, mut graphics) = platform
+        .create_render_target("3Tone render check", WIDTH, HEIGHT)
+        .map_err(|error| error.to_string())?;
+    window.poll_events().map_err(|error| error.to_string())?;
+    let size = window.size();
+    let mut app = SceneApp::new()?;
+    app.on_init()?;
+    graphics.begin_frame(size)?;
+    app.on_render(&mut *graphics)?;
+    let pixels = graphics.read_pixels(size[0], size[1])?;
+    graphics.end_frame()?;
+    graphics.swap_buffers().map_err(|error| error.to_string())?;
+    graphics.release_all()?;
+
+    let center_x = size[0] / 2;
+    let center_y = size[1] / 2;
+    let center_index = ((center_y * size[0] + center_x) * 4) as usize;
+    let center = pixels
+        .get(center_index..center_index + 4)
+        .ok_or("render check readback is too small")?;
+    let corner = pixels.get(0..4).ok_or("render check readback is empty")?;
+    let center_max = center[0].max(center[1]).max(center[2]);
+    let center_min = center[0].min(center[1]).min(center[2]);
+    let corner_max = corner[0].max(corner[1]).max(corner[2]);
+    if center_max < 200 || center_min > 160 || corner_max > 32 {
+        return Err(format!(
+            "render check failed: center rgba={center:?} corner rgba={corner:?}"
+        ));
+    }
+    println!(
+        "render-check: {} center=rgba({},{},{},{}) corner=rgba({},{},{},{})",
+        platform.name(),
+        center[0],
+        center[1],
+        center[2],
+        center[3],
+        corner[0],
+        corner[1],
+        corner[2],
+        corner[3]
     );
     Ok(())
 }
