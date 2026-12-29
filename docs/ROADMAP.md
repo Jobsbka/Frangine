@@ -1,6 +1,6 @@
 # 3Tone — дорожная карта
 
-Обновлено: 29.12.2026. Детальная очередь — `docs/TASKS.md`.
+Обновлено: 30.12.2026. Детальная очередь — `docs/TASKS.md`.
 
 ## Фазы
 
@@ -24,9 +24,11 @@
       `build()`, CLI `render-audio`/`validate-audio-preset`).
 - [x] Мостик core Graph → AudioGraph: линейные цепочки
       `AudioSine/WhiteNoise/Clip/Gain/Panner/Biquad/Spatial` (`audio_bridge.rs`).
-- [ ] Микшер `AudioMixer` в мостике (T-028, в работе).
-- [ ] События/параметры (изменение gain/позиции без аллокаций), Doppler/скорость
-      звука (T-033), device loss на реальных устройствах.
+- [x] Микшер `AudioMixer` в мостике (T-028, 29.12.2026).
+- [x] Spatial на GA-моторах (T-045) + Doppler-фактор/скорость звука (T-042,
+      30.12.2026; без авторесемплинга).
+- [ ] События/параметры (изменение gain/позиции без аллокаций), авторесемплинг
+      Doppler, device loss на реальных устройствах.
 - [ ] AudioOutputNode/плагин устройства как узел core Graph (идея легаси).
 
 **Выход:** звуковой граф собирается из узлов, запекается/рендерится оффлайн и
@@ -42,8 +44,11 @@
       4x4 rasterizer, `render_text`, `FontAtlas`, UI `layout_text`/рендер.
 - [x] Упаковка `3PAK` v1 (CRC-32, blob/texture/mesh), CLI `pack`/`inspect-pack`/
       `unpack`, `import-texture/mesh`, `export-texture`.
-- [ ] AssetManager search paths / единая загрузка / манифест пакетов (T-034).
-- [ ] Mesh v3: нормали/тангенты, освещение (T-032).
+- [x] AssetManager search paths / автозагрузка / кэш (T-034, 29.12.2026);
+      загрузка `3PAK` в AssetManager/манифест пакетов — остаётся.
+- [x] Mesh v3: нормали + OBJ `vn` + lit-шейдеры/GL lit path (T-032, 30.12.2026);
+      тангенты/касательные — остаётся.
+- [x] Шрифты: TTF-парсер/растеризация/атлас/`kern`-кернинг/UI-квады.
 - [ ] Сжатие/упаковка ассетов (T-039), поиск/манифест, пересборка зависимостей.
 
 ### Фаза 3. Рендер следующего поколения — начата
@@ -53,16 +58,19 @@
       (`platform_gl.rs`, T-024; живая проверка — полный гейт в конце смены).
 - [x] `RenderScene::record` (транзакционная валидация+запись команд),
       валидация `CommandBuffer`.
-- [ ] Освещение/нормали, несколько проходов/`matpass`, скайбокс, тени,
-      UI-рендер draw list.
+- [x] Освещение/нормали: lit-шейдеры + GL lit path с fallback (T-032; нативная
+      проверка — полный гейт в конце смены).
+- [ ] Несколько проходов/`matpass`, скайбокс, тени, UI-рендер draw list (UI-054).
 - [ ] Современные контексты/бэкенды (WGL/GLX core, Vulkan/DX12 — по ADR),
       macOS-адаптер.
 - [ ] Нагрузочные/визуальные проверки, скриншот-тесты.
 
 ### UI-направление (ADR-012, исследование `docs/UI_RESEARCH.md`)
 - [ ] UI-050 `ui_core` (UiInput/UiId/UiMemory/DrawList+UiBatch/SideEffects,
-      input routing, темы, headless-тесты).
-- [ ] UI-051 текст UI (FontAtlas/layout_text → квады, TextShaper facade, DPI).
+      input routing, темы, headless-тесты) — в работе (Arena Agent, ветка
+      `arena/...`), ревью/интеграция на владельце.
+- [x] UI-051 текст UI (FontAtlas/layout_text → квады, TextShaper facade, DPI) —
+      `ui_text.rs`, T-051a кернинг (30.12.2026).
 - [ ] UI-052 `ui_immediate` (Context/Ui/Memory, виджеты, фокус).
 - [ ] UI-053 `dock` (split-дерево, панели, tabs, drag/resize, JSON).
 - [ ] UI-054 `ui_render` (UI batch в Renderer, GL/headless, scissor/blend).
@@ -107,26 +115,25 @@
 меши, анимация, сцена, камера, редактор и узлы. `Vector3`/`Quaternion`/
 `Matrix4` — только граница (GPU/форматы/platform) и compatibility на миграцию.
 
-- [ ] T-040: ядро `ga.rs` — PGA3D (16 коэффициентов, allocation-free),
-      корректное геометрическое произведение/клин/контракция/reverse/norm,
-      моторы (поворот/перенос/композиция/обратный/matrix/quaternion/slerp),
-      PGA-конверсии; строгие алгебраические тесты.
-- [ ] T-041: GA-узлы графа (`ConstantMultivectorPGA`, `GeometricProductPGA`,
-      `WedgePGA`, `VersorTransformPGA`, `ConstructMotorPGA`, `SlerpPGA`,
-      `TransformPointPGA`) + `Value`/сериализация коэффициентов.
-- [ ] T-042: моторы в `spatial.rs` (позы listener/source), Doppler/скорость
-      звука.
-- [ ] T-043: границы `math.rs ↔ GA` (документированные конверсии, тесты
-      эквивалентности; новые внутренние API — только GA).
-- [ ] T-044: миграция сцены/камеры/мешей/света/анимации на GA-точки/плоскости/
-      моторы (с конверсией в матрицы на GPU-границе).
-- [ ] T-045: миграция звука и пространственных формул на GA.
-- [ ] T-046: GA в DSL/редакторе/нодах.
-- [ ] T-047/T-048: GA-объектная алгебра (GaValue/GaField/GaOperator, доменные
-      роли) и CPU PoC кросс-доменного произведения «звук × меш пространства»
-      (формальная спецификация/инварианты/тесты; см. `docs/GA_OBJECT_ALGEBRA.md`).
-- [ ] T-049/T-051/T-052: свет × геометрия/материал, GA-поля в узлах/Value,
-      тайлы/производительность/GPU-граница.
+- [x] T-040: ядро `ga.rs` — PGA3D, корректное геометрическое произведение/
+      клин/контракция/reverse/norm, моторы (поворот/перенос/композиция/
+      обратный/matrix/quaternion/slerp), PGA-конверсии; тесты.
+- [x] T-041: GA-узлы графа (ConstantMultivector/GeometricProduct/Wedge/
+      VersorTransform/ConstructMotor/Slerp/TransformPoint) + `Value`/JSON.
+- [x] T-042: моторы в `spatial.rs`, Doppler-фактор и скорость звука (30.12).
+- [x] T-043: границы `math.rs ↔ GA` (конверсии/тесты).
+- [x] T-044a/b/c: камера, Renderable/Scene (`Mat4` — граница GPU), GA-меши
+      (`transformed(&Motor)`, нормали) — 29–30.12.2026; T-044d (render-узлы)
+      и анимация/сцена — остаются.
+- [x] T-045: звук/пространственные формулы на GA (spatial).
+- [ ] T-046: GA в DSL/редакторе/нодах (расширение).
+- [x] T-048/T-049: CPU PoC кросс-доменных GA-операторов: `ga_acoustics.rs`
+      («звук × меш пространства») и `ga_lighting.rs` («свет × геометрия/
+      материал») — 30.12.2026; формальная спецификация — `docs/GA_OBJECT_ALGEBRA.md`,
+      ADR-013.
+- [ ] T-047/T-051/T-052: GA-объектная алгебра (GaValue/GaField/GaOperator,
+      доменные роли, сериализация), GA-поля в Value/узлах/редакторе, тайлы/
+      производительность/GPU-граница.
 - Приоритет: P0, выше большинства задач; легаси-код только как справка по
   идеям, баги легаси (таблица знаков, wedge, slerp моторов) не копировать.
 

@@ -1,6 +1,6 @@
 # 3Tone — архитектура движка
 
-Статус: рабочая версия владельца продукта (29.12.2026).
+Статус: рабочая версия владельца продукта (обновлено 30.12.2026).
 Основано на изучении Rust-крейта `3tone/` и легаси-референсов в `gres/`
 (`ArxTech`, `Werkkzeug4`/`werkkzeug4CE`, `kkrieger-werkkzeug3`, `3tone` C++).
 
@@ -25,12 +25,15 @@ crate-зависимостей, системные API подключаются 
 
 ```
 L6 Tooling/CLI     main.rs, examples.rs, profile.rs
-L5 Game/UI/Input   game.rs, ui.rs, input.rs, resource.rs
-L4 Render          render.rs, platform_gl.rs (общий GL-рендерер)
+L5 Game/UI/Input   game.rs, ui.rs, ui_text.rs, ui_core.rs (UI-050), input.rs,
+                   resource.rs
+L4 Render          render.rs, shader.rs, platform_gl.rs (общий GL-рендерер)
 L3 Audio           audio.rs, audio_nodes.rs, audio_graph.rs, audio_asset.rs,
-                   spatial.rs, dsp.rs
+                   audio_bridge.rs, spatial.rs, dsp.rs
 L2 Assets/Graph    lib.rs (Graph), runtime.rs (Executor/Value), nodes.rs,
-                   factory.rs, types.rs, baking.rs, assets.rs, json.rs, math.rs
+                   factory.rs, types.rs, baking.rs, assets.rs, image.rs,
+                   font.rs, pack.rs, json.rs, math.rs, ga.rs, ga_acoustics.rs,
+                   ga_lighting.rs
 L1 Platform        platform.rs (контракты: Window/GraphicsContext/AudioOutput),
                    platform_win32.rs, platform_wasapi.rs, platform_x11.rs,
                    platform_alsa.rs, platform_gl.rs, headless.rs, native.rs
@@ -43,7 +46,8 @@ L0 Core            std только; типы ошибок, контракты, 
   параметрами; атомарные мутации (откат при ошибке), отказ от циклов, проверка
   типов портов, один источник на вход, детерминированный топологический порядок.
 - `Value`: `bool`, `integer`, `number`, `vec2/3`, `quaternion`, `matrix4`, `text`,
-  `bytes`, `Texture(Arc<...>)`, `Mesh(Arc<...>)`. GPU/аудио-ресурсы — только
+  `bytes`, `Texture(Arc<...>)`, `Mesh(Arc<...>)`, `Pga3d(Pga3d)`, `Motor(Motor)`
+  (GA-значения/версоры, сериализация коэффициентов). GPU/аудио-ресурсы — только
   generational handles, не сырые указатели.
 - `Executor`: последовательный и параллельный (по слоям DAG) режимы, таргетное
   исполнение `run_to(roots)`, kind-уровневые и instance-уровневые `NodeKernel`,
@@ -56,7 +60,11 @@ L0 Core            std только; типы ошибок, контракты, 
 ### 2.2 Ассеты и запекание (`assets.rs`, `baking.rs`, `resource.rs`, `audio_asset.rs`)
 
 - Версионированные little-endian форматы `TextureAsset` (RGBA8) и `MeshAsset`
-  (v2: позиции + UV), валидация при загрузке, конкурентные кэши.
+  (v3: позиции + UV + опциональные нормали), собственный импорт PNG/BMP/TGA
+  (`image.rs`), OBJ `v/vt/vn` (`assets.rs`), TrueType-шрифты/растеризация/
+  атласы/`kern` (`font.rs`), упаковка `3PAK` (`pack.rs`), AssetManager с
+  search paths/автозагрузкой/кэшем, GA-трансформации мешей (`MeshAsset::
+  transformed(&Motor)`), валидация при загрузке, конкурентные кэши.
 - `ResourceArena` — generational handles; устаревшие ссылки отклоняются.
 - `baking.rs`: сбор зависимостей подграфа, исполнение через executor с
   кастомными kernel, сохранение результата в ассет, замена подграфа `AssetNode`
@@ -71,8 +79,12 @@ L0 Core            std только; типы ошибок, контракты, 
 - `AudioGraph` — линейная цепочка процессоров с явным `prepared`-состоянием,
   `process_block` без аллокаций, `render_to_asset`/`render_to_wav` (оффлайн тем
   же путём, что и реальное время).
-- `Spatializer` — позиция/ориентация слушателя, позиция источника, затухание по
-  обратному расстоянию, rear-attenuation, constant-power стерео-панорама.
+- `Spatializer` — позы слушателя/источника на GA-моторах, затухание по
+  обратному расстоянию, rear-attenuation, constant-power стерео-панорама,
+  скорость звука и GA-`doppler_factor()` (T-042; gain-only `process` не
+  ресемплирует — pitch-shift остаётся хосту/будущему ресемплеру).
+- `audio_bridge.rs` — мостик core Graph ↔ `AudioGraph` (линейные цепочки и
+  `AudioMixer`), `audio_asset.rs` — WAV/пресеты.
 - `platform_wasapi.rs` / `platform_alsa.rs` — preallocated буфер, без
   аллокаций/локов в колбэке; ошибки возвращаются владельцу, stats lock-free.
 
@@ -88,9 +100,11 @@ L0 Core            std только; типы ошибок, контракты, 
   материалы, render scene, owned command buffer с валидацией жизненного цикла,
   `Renderer` trait (upload/release ресурсов, render targets, submit),
   generational handles.
-- `platform_gl.rs` — единый фиксированный OpenGL-рендерер для WGL/GLX:
-  RGBA8-текстуры, depth test, индексированные меши с UV, camera/model матрицы,
-  FBO offscreen-таргеты, `glReadPixels`.
+- `platform_gl.rs` — общий OpenGL-рендерер для WGL/GLX: GLSL 120 shader path
+  (standard + lit с нормалями/Ламбертом) с fallback на fixed-function,
+  RGBA8-текстуры, depth test, индексированные меши с UV/нормалями, camera/model
+  матрицы (камера/позы — GA-моторы на границе `Mat4`), FBO offscreen-таргеты,
+  `glReadPixels`; `shader.rs` — валидация/рефлексия/шаблоны GLSL.
 - `headless.rs` — записывающий software-рендерер и виртуальный хост для CI.
 - Направление развития: вытеснить fixed-function шейдерным пайплайном
   (собственный загрузчик/компилятор GLSL-материалов и/или собственный
@@ -102,8 +116,13 @@ L0 Core            std только; типы ошибок, контракты, 
 - Windows: Win32 (`user32`/`gdi32`) + WGL (`opengl32`) + WASAPI (`ole32`).
 - Linux: X11 (`libX11`) + GLX (`libGL`) + ALSA (`libasound`).
 - `native.rs`: `NativeHost` + `ClearApp`/`SceneApp` — портируемый game loop.
-- `game.rs`, `ui.rs`, `input.rs` — сцена/объекты, ввод, UI-примитивы и
-  headless-симуляция Doodle Jump.
+- `game.rs`, `ui.rs`, `input.rs`, `ui_text.rs`, `ui_core.rs` — сцена/объекты,
+  ввод, UI-примитивы/`layout_text`/`render_text_layout`, глифовые квады с
+  `TextShaper`/DPI (`ui_text.rs`), общий UI-фундамент (`ui_core.rs` — UI-050:
+  ввод, ID/память, draw list/батчи, темы, headless) и headless-симуляция Doodle
+  Jump. Три UI-системы (editor immediate+dock, retained HUD, node editor) —
+  отдельные фронтенды над `ui_core` (ADR-012); внутри UI-геометрия/трансформации
+  переводятся на GA (T-053), наружу в `UiDrawList` — пиксельная граница.
 - `profile.rs` — кольцевой буфер фаз кадра и lock-free статистика аудио-колбэков.
 
 ### 2.6 Центральный математический аппарат: Geometric Algebra
@@ -169,6 +188,8 @@ T-046 (DSL/редактор).
 | ADR-009 | Shader-язык: собственный DSL/компилятор vs GLSL | Открыто |
 | ADR-010 | Редактор: собственная GUI-подсистема vs внешний тулинг | Открыто |
 | ADR-011 | GA (PGA3D и обобщённые сигнатуры) — центральный матаппарат движка; vector/quaternion/matrix — только граница/совместимость | Принято |
+| ADR-012 | UI: общий `ui_core`-контракт + отдельные фронтенды (editor/HUD/node graph); внутри UI — GA, наружу — пиксельная граница | Принято |
+| ADR-013 | GA-объектная алгебра: GaValue/GaField/GaOperator, доменные роли, кросс-доменные произведения (звук × пространство, свет × материал) | Принято |
 
 ## 5. Тестирование и качество
 
