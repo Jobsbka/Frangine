@@ -54,6 +54,7 @@ pub mod resource;
 pub mod runtime;
 pub mod types;
 pub mod ui;
+pub mod ui_core;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
 
 /// Stable identifier assigned to a node for the lifetime of a graph.
