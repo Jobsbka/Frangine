@@ -1,6 +1,42 @@
 # UI-054b — GL-адаптер UI-батчей: `Renderer::submit_ui` (alpha blend, scissor, атласы)
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после ревью, доработки форварда Win32/X11 и
+живой проверки на GL; полные гейты — в конце смены). Получено: 2026-12-30
+01:14 GMT+3. Возвращено: 2026-12-30 01:17 GMT+3. Длительность (факт): 3 мин.
+
+## Результат приёмки
+- `render.rs`: `Renderer::submit_ui(list, atlases, viewport)` с явной
+  default-ошибкой (не тихий no-op), doc-контракт (вызов после сцены до
+  end_frame, порядок батчей, premultiplied blend ONE/ONE_MINUS_SRC_ALPHA,
+  scissor, временные атласы, fallback на `ui_render`), форвард в `Box<T>`,
+  тест default-ошибки через `Box<dyn Renderer>`.
+- `native.rs`: `ContextRenderer::submit_ui` форвардит в GraphicsContext, тест
+  через `with_context_renderer`.
+- `platform_gl.rs`: GLSL 120 UI-шейдер (a_pos/a_uv/a_color, u_viewport/
+  u_texture/u_textured; Rect без текстуры, Text/Sdf alpha-coverage×rgb;
+  premultiplied output), ленивая компиляция с кэшем ошибок/логов, валидация
+  до GL (viewport!=0, list.validate, индексы/конечность/scissor/атласы),
+  scissor floor/ceil clamp + Y-flip в GL, временные GL-текстуры атласов
+  GL_LINEAR/CLAMP_TO_EDGE с удалением (RAII cleanup и при ошибке),
+  client-side interleaved buffer pos2/uv2/color4 f32 + u32 indices,
+  glGetError-проверки, восстановление GL-состояния (blend/scissor/attrib/
+  program/texture/depth). 7 unit-тестов чистых helper'ов.
+- `platform_win32.rs`/`platform_x11.rs`: добавлен только форвард
+  `WglContext::submit_ui`/`GlxContext::submit_ui` в GlRenderer (X11 путь
+  компилируется только на Linux — проверить на Linux-гейте/CI).
+- Проверки: `cargo test --lib` — 477 passed; `cargo clippy --lib --tests -- -D
+  warnings` — 0 ошибок; `cargo run -- native-smoke-no-audio 2` и
+  `native-render-check` — ok; **живая проверка UI-054b на GL**:
+  временный `gl_check` (create_render_target → begin/submit/clear/submit_ui/
+  end → read_pixels) сохранил `%TEMP%\opencode\ui_gl_check.png`: видны
+  полупрозрачная синяя панель (alpha blend над тёмным clear), красный квад,
+  зелёный квад, обрезанный scissor до левой половины, текст из двух атласов
+  (белый/голубой) через alpha-coverage — шейдер скомпилировался и работает.
+- Соглашения/риски: GL-состояние после submit_ui — program 0, texture 0,
+  attrib arrays off, blend/scissor off, depth on, cull off; временные текстуры
+  удаляются; X11-форвард не проверен на Windows; на полупрозрачном offscreen
+  таргете premultiplied blend может отличаться от straight-RGBA8 `ui_render`
+  по RGB (на непрозрачном фоне эквивалентно).
 Основание: UI-054a (`ui_render.rs` — эталон blend/UV/edge/scissor), UI-050
 (`ui_core.rs` — `UiDrawList`/`UiBatch`/`UiVertex`/`UiShader`/`ClipRect`),
 `docs/ADR/ADR-012-ui-systems.md` (UI-батчи в Renderer, premultiplied alpha,

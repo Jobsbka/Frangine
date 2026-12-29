@@ -22,10 +22,16 @@ use crate::assets::{MeshAsset, TextureAsset};
 use crate::render::{identity, DrawCommand, Mat4, Material, Renderer};
 use crate::resource::ResourceHandle;
 use crate::shader::{standard_material_shader, standard_material_shader_lit, ShaderProgram};
+use crate::ui_core::{ClipRect, Color, UiBatch, UiDrawList, UiShader, UiVertex};
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
 const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
 const GL_DEPTH_TEST: u32 = 0x0B71;
+const GL_CULL_FACE: u32 = 0x0B44;
+const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_ONE: u32 = 1;
+const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_MODELVIEW: u32 = 0x1700;
 const GL_PROJECTION: u32 = 0x1701;
 const GL_TRIANGLES: u32 = 0x0004;
@@ -33,7 +39,11 @@ const GL_NO_ERROR: u32 = 0;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 const GL_NEAREST: c_int = 0x2600;
+const GL_LINEAR: c_int = 0x2601;
+const GL_CLAMP_TO_EDGE: c_int = 0x812F;
 const GL_RGBA: u32 = 0x1908;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -88,6 +98,8 @@ extern "system" {
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
+    fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
+    fn glBlendFunc(source: u32, destination: u32);
     fn glReadPixels(
         x: c_int,
         y: c_int,
@@ -133,6 +145,8 @@ extern "C" {
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
+    fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
+    fn glBlendFunc(source: u32, destination: u32);
     fn glReadPixels(
         x: c_int,
         y: c_int,
@@ -257,6 +271,7 @@ struct ShaderApi {
     uniform_matrix_4fv: unsafe extern "system" fn(c_int, c_int, u8, *const f32),
     uniform_4f: unsafe extern "system" fn(c_int, f32, f32, f32, f32),
     uniform_3f: unsafe extern "system" fn(c_int, f32, f32, f32),
+    uniform_2f: unsafe extern "system" fn(c_int, f32, f32),
     uniform_1i: unsafe extern "system" fn(c_int, c_int),
     vertex_attrib_pointer: unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void),
     enable_vertex_attrib_array: unsafe extern "system" fn(u32),
@@ -315,6 +330,7 @@ impl ShaderApi {
                 "glUniform3f",
                 unsafe extern "system" fn(c_int, f32, f32, f32)
             ),
+            uniform_2f: load_proc!("glUniform2f", unsafe extern "system" fn(c_int, f32, f32)),
             uniform_1i: load_proc!("glUniform1i", unsafe extern "system" fn(c_int, c_int)),
             vertex_attrib_pointer: load_proc!(
                 "glVertexAttribPointer",
@@ -366,14 +382,25 @@ struct ShaderState {
     lit_textured: Option<GlShaderProgram>,
 }
 
-fn compile_shader_stage(api: &ShaderApi, stage: u32, source: &str) -> Option<u32> {
-    let length = c_int::try_from(source.len()).ok()?;
+fn shader_log_message(log: &[u8], length: c_int) -> String {
+    let available = usize::try_from(length).unwrap_or(0).min(log.len());
+    let bytes = &log[..available];
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+fn compile_shader_stage_report(api: &ShaderApi, stage: u32, source: &str) -> Result<u32, String> {
+    let length =
+        c_int::try_from(source.len()).map_err(|_| "shader source is too large".to_string())?;
     // SAFETY: the owning context is current; source stays alive across `glShaderSource`
     // and `length` describes exactly its byte count.
     unsafe {
         let shader = (api.create_shader)(stage);
         if shader == 0 {
-            return None;
+            return Err("glCreateShader returned 0".into());
         }
         let source_pointer = source.as_ptr().cast::<c_char>();
         (api.shader_source)(shader, 1, &source_pointer, &length);
@@ -381,20 +408,33 @@ fn compile_shader_stage(api: &ShaderApi, stage: u32, source: &str) -> Option<u32
         let mut status: c_int = 0;
         (api.get_shader_iv)(shader, GL_COMPILE_STATUS, &mut status);
         if status == 0 {
-            let mut log = [0; 256];
+            let mut log = [0_u8; 512];
             let mut log_length: c_int = 0;
             (api.get_shader_info_log)(
                 shader,
                 c_int::try_from(log.len()).unwrap_or(c_int::MAX),
                 &mut log_length,
-                log.as_mut_ptr(),
+                log.as_mut_ptr().cast::<c_char>(),
             );
-            let _ = log_length;
+            let message = shader_log_message(&log, log_length);
             (api.delete_shader)(shader);
-            return None;
+            let stage_name = if stage == GL_VERTEX_SHADER {
+                "vertex"
+            } else {
+                "fragment"
+            };
+            return Err(if message.is_empty() {
+                format!("GLSL {stage_name} shader compilation failed")
+            } else {
+                format!("GLSL {stage_name} shader compilation failed: {message}")
+            });
         }
-        Some(shader)
+        Ok(shader)
     }
+}
+
+fn compile_shader_stage(api: &ShaderApi, stage: u32, source: &str) -> Option<u32> {
+    compile_shader_stage_report(api, stage, source).ok()
 }
 
 fn build_shader_program(
@@ -540,6 +580,147 @@ impl ShaderState {
     }
 }
 
+/// GLSL 120 vertex shader mapping top-left physical pixel positions to clip space.
+///
+/// Positions are divided by the physical viewport so UI coordinates stay in the same
+/// top-left pixel space as [`crate::ui_core::UiDrawList`] vertices.
+const UI_VERTEX_SHADER_SOURCE: &str = "\
+#version 120
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+attribute vec4 a_color;
+uniform vec2 u_viewport;
+varying vec2 v_uv;
+varying vec4 v_color;
+void main() {
+    gl_Position = vec4(
+        a_pos.x / u_viewport.x * 2.0 - 1.0,
+        1.0 - a_pos.y / u_viewport.y * 2.0,
+        0.0,
+        1.0
+    );
+    v_uv = a_uv;
+    v_color = a_color;
+}
+";
+
+/// GLSL 120 fragment shader matching the UI-054a software reference semantics.
+///
+/// `Rect` batches use the interpolated vertex colour (`u_textured == 0`); `Text` and
+/// `Sdf` batches sample the atlas, multiplying RGB and alpha by the texel (`u_textured
+/// != 0`). Output is premultiplied and blended with `GL_ONE` /
+/// `GL_ONE_MINUS_SRC_ALPHA`.
+const UI_FRAGMENT_SHADER_SOURCE: &str = "\
+#version 120
+uniform sampler2D u_texture;
+uniform int u_textured;
+varying vec2 v_uv;
+varying vec4 v_color;
+void main() {
+    vec4 c = v_color;
+    if (u_textured != 0) {
+        vec4 t = texture2D(u_texture, v_uv);
+        c.rgb *= t.rgb;
+        c.a *= t.a;
+    }
+    gl_FragColor = vec4(c.rgb * c.a, c.a);
+}
+";
+
+/// Interleaved UI vertex layout: position (2 f32), UV (2 f32), color (4 f32).
+const UI_VERTEX_STRIDE: c_int = 32;
+const UI_UV_OFFSET: usize = 8;
+const UI_COLOR_OFFSET: usize = 16;
+
+#[derive(Clone, Copy)]
+struct UiShaderProgram {
+    program: u32,
+    u_viewport: c_int,
+    u_texture: c_int,
+    u_textured: c_int,
+    a_pos: c_int,
+    a_uv: c_int,
+    a_color: c_int,
+}
+
+enum UiShaderState {
+    Unloaded,
+    Ready {
+        api: ShaderApi,
+        program: UiShaderProgram,
+    },
+    Failed(String),
+}
+
+fn build_ui_shader_program(api: &ShaderApi) -> Result<UiShaderProgram, String> {
+    let vertex = compile_shader_stage_report(api, GL_VERTEX_SHADER, UI_VERTEX_SHADER_SOURCE)?;
+    let fragment =
+        match compile_shader_stage_report(api, GL_FRAGMENT_SHADER, UI_FRAGMENT_SHADER_SOURCE) {
+            Ok(shader) => shader,
+            Err(error) => {
+                // SAFETY: `vertex` was created above in the current context.
+                unsafe {
+                    (api.delete_shader)(vertex);
+                }
+                return Err(error);
+            }
+        };
+    // SAFETY: shader and program objects are created in the current context and every
+    // created object is deleted on both success and failure paths.
+    unsafe {
+        let program = (api.create_program)();
+        if program == 0 {
+            (api.delete_shader)(vertex);
+            (api.delete_shader)(fragment);
+            return Err("glCreateProgram returned 0 for the UI shader".into());
+        }
+        (api.attach_shader)(program, vertex);
+        (api.attach_shader)(program, fragment);
+        (api.link_program)(program);
+        (api.delete_shader)(vertex);
+        (api.delete_shader)(fragment);
+        let mut status: c_int = 0;
+        (api.get_program_iv)(program, GL_LINK_STATUS, &mut status);
+        if status == 0 {
+            let mut log = [0_u8; 512];
+            let mut log_length: c_int = 0;
+            (api.get_program_info_log)(
+                program,
+                c_int::try_from(log.len()).unwrap_or(c_int::MAX),
+                &mut log_length,
+                log.as_mut_ptr().cast::<c_char>(),
+            );
+            let message = shader_log_message(&log, log_length);
+            (api.delete_program)(program);
+            return Err(if message.is_empty() {
+                "UI shader program link failed".into()
+            } else {
+                format!("UI shader program link failed: {message}")
+            });
+        }
+        let u_viewport = (api.get_uniform_location)(program, b"u_viewport\0".as_ptr().cast());
+        let u_texture = (api.get_uniform_location)(program, b"u_texture\0".as_ptr().cast());
+        let u_textured = (api.get_uniform_location)(program, b"u_textured\0".as_ptr().cast());
+        let a_pos = (api.get_attrib_location)(program, b"a_pos\0".as_ptr().cast());
+        let a_uv = (api.get_attrib_location)(program, b"a_uv\0".as_ptr().cast());
+        let a_color = (api.get_attrib_location)(program, b"a_color\0".as_ptr().cast());
+        if u_viewport < 0 || u_texture < 0 || u_textured < 0 || a_pos < 0 || a_uv < 0 || a_color < 0
+        {
+            (api.delete_program)(program);
+            return Err("UI shader program is missing required uniforms or attributes".into());
+        }
+        Ok(UiShaderProgram {
+            program,
+            u_viewport,
+            u_texture,
+            u_textured,
+            a_pos,
+            a_uv,
+            a_color,
+        })
+    }
+}
+
 struct GlRenderTarget {
     framebuffer: u32,
     color_texture: u32,
@@ -674,6 +855,408 @@ fn create_render_target_objects(
     }
 }
 
+/// Pixel scissor rectangle in OpenGL's bottom-left window coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GlScissor {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// Convert a top-left-origin physical pixel clip rectangle into an OpenGL
+/// bottom-left scissor rectangle clipped to `viewport`.
+///
+/// Bounds are rounded outward (`floor(min)`, `ceil(max)`) and clamped to the
+/// viewport exactly like the software reference renderer in `crate::ui_render`.
+/// Returns `None` when the effective rectangle is empty or cannot be represented
+/// in OpenGL's signed integer coordinates.
+fn ui_scissor_rect(clip: ClipRect, viewport: [u32; 2]) -> Option<GlScissor> {
+    if viewport[0] == 0 || viewport[1] == 0 {
+        return None;
+    }
+    let rect = clip.rect();
+    if !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+        || rect.max.x <= rect.min.x
+        || rect.max.y <= rect.min.y
+    {
+        return None;
+    }
+    let width = f64::from(viewport[0]);
+    let height = f64::from(viewport[1]);
+    let x0 = f64::from(rect.min.x).floor().clamp(0.0, width);
+    let x1 = f64::from(rect.max.x).ceil().clamp(0.0, width);
+    let y0 = f64::from(rect.min.y).floor().clamp(0.0, height);
+    let y1 = f64::from(rect.max.y).ceil().clamp(0.0, height);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let x0 = x0 as u32;
+    let x1 = x1 as u32;
+    let y0 = y0 as u32;
+    let y1 = y1 as u32;
+    let flipped_y = viewport[1].checked_sub(y1)?;
+    Some(GlScissor {
+        x: i32::try_from(x0).ok()?,
+        y: i32::try_from(flipped_y).ok()?,
+        width: i32::try_from(x1.checked_sub(x0)?).ok()?,
+        height: i32::try_from(y1.checked_sub(y0)?).ok()?,
+    })
+}
+
+/// Normalize an 8-bit UI colour to straight `0..=1` floats for vertex attributes.
+fn ui_color_to_f32(color: Color) -> [f32; 4] {
+    [
+        f32::from(color.r) / 255.0,
+        f32::from(color.g) / 255.0,
+        f32::from(color.b) / 255.0,
+        f32::from(color.a) / 255.0,
+    ]
+}
+
+/// Whether a UI batch has any geometry to draw.
+fn ui_batch_has_draw(batch: &UiBatch) -> bool {
+    !batch.vertices.is_empty() && !batch.indices.is_empty()
+}
+
+/// Interleave UI vertices as `pos2/uv2/color4` floats matching [`UI_VERTEX_STRIDE`].
+fn ui_vertex_buffer(vertices: &[UiVertex]) -> Vec<f32> {
+    let mut buffer = Vec::with_capacity(vertices.len().saturating_mul(8));
+    for vertex in vertices {
+        let color = ui_color_to_f32(vertex.color);
+        buffer.extend_from_slice(&[
+            vertex.pos.x,
+            vertex.pos.y,
+            vertex.uv.x,
+            vertex.uv.y,
+            color[0],
+            color[1],
+            color[2],
+            color[3],
+        ]);
+    }
+    buffer
+}
+
+fn validate_ui_atlas(texture: &TextureAsset) -> Result<(), &'static str> {
+    if texture.width == 0 || texture.height == 0 {
+        return Err("dimensions must be nonzero");
+    }
+    if c_int::try_from(texture.width).is_err() || c_int::try_from(texture.height).is_err() {
+        return Err("dimensions exceed OpenGL limits");
+    }
+    let width = usize::try_from(texture.width).map_err(|_| "width overflows usize")?;
+    let height = usize::try_from(texture.height).map_err(|_| "height overflows usize")?;
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("pixel byte length overflows usize")?;
+    if texture.rgba8.len() != expected {
+        return Err("pixel payload length mismatch");
+    }
+    Ok(())
+}
+
+fn validate_ui_submission(
+    list: &UiDrawList,
+    atlases: &BTreeMap<u32, TextureAsset>,
+    viewport: [u32; 2],
+) -> Result<(), String> {
+    if viewport[0] == 0 || viewport[1] == 0 {
+        return Err("UI viewport is zero".into());
+    }
+    if c_int::try_from(viewport[0]).is_err() || c_int::try_from(viewport[1]).is_err() {
+        return Err("UI viewport dimensions are too large".into());
+    }
+    list.validate()
+        .map_err(|error| format!("invalid UI draw list: {error}"))?;
+    for (batch_index, batch) in list.batches.iter().enumerate() {
+        let vertex_count = u32::try_from(batch.vertices.len())
+            .map_err(|_| format!("UI batch {batch_index} vertex count exceeds u32"))?;
+        if batch.indices.len() % 3 != 0 {
+            return Err(format!(
+                "invalid UI batch {batch_index}: index count must be a multiple of 3"
+            ));
+        }
+        for &index in &batch.indices {
+            if index >= vertex_count {
+                return Err(format!(
+                    "UI batch {batch_index} index {index} is out of range"
+                ));
+            }
+        }
+        for vertex in &batch.vertices {
+            if !vertex.pos.x.is_finite()
+                || !vertex.pos.y.is_finite()
+                || !vertex.uv.x.is_finite()
+                || !vertex.uv.y.is_finite()
+            {
+                return Err(format!("non-finite UI geometry in batch {batch_index}"));
+            }
+        }
+        if let Some(clip) = batch.scissor {
+            let rect = clip.rect();
+            if !rect.min.x.is_finite()
+                || !rect.min.y.is_finite()
+                || !rect.max.x.is_finite()
+                || !rect.max.y.is_finite()
+                || rect.max.x < rect.min.x
+                || rect.max.y < rect.min.y
+            {
+                return Err(format!("invalid UI scissor in batch {batch_index}"));
+            }
+        }
+        match batch.shader {
+            UiShader::Rect => {}
+            UiShader::Text | UiShader::Sdf => {
+                let texture = atlases
+                    .get(&batch.atlas_id)
+                    .ok_or_else(|| format!("missing UI atlas {}", batch.atlas_id))?;
+                validate_ui_atlas(texture)
+                    .map_err(|reason| format!("invalid UI atlas {}: {reason}", batch.atlas_id))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upload_ui_atlas_texture(texture: &TextureAsset) -> Result<u32, String> {
+    validate_ui_atlas(texture).map_err(|reason| format!("invalid UI atlas: {reason}"))?;
+    let width =
+        c_int::try_from(texture.width).map_err(|_| "UI atlas width is too large".to_string())?;
+    let height =
+        c_int::try_from(texture.height).map_err(|_| "UI atlas height is too large".to_string())?;
+    let mut id = 0_u32;
+    // SAFETY: the owning context is current; `id` is a valid out-parameter and the
+    // pixel slice stays alive for the duration of `glTexImage2D`.
+    unsafe {
+        glGetError();
+        glGenTextures(1, &mut id);
+        if id == 0 {
+            return Err("glGenTextures failed for a UI atlas".into());
+        }
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as c_int,
+            width,
+            height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            texture.rgba8.as_ptr().cast(),
+        );
+        let error = glGetError();
+        if error != GL_NO_ERROR {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(1, &id);
+            return Err(format!("OpenGL UI atlas upload error: {error:#010X}"));
+        }
+    }
+    Ok(id)
+}
+
+/// Restores the OpenGL state borrowed by [`Renderer::submit_ui`] and deletes the
+/// temporary UI atlas textures on both success and error paths.
+struct UiDrawCleanup {
+    api: ShaderApi,
+    attrib_locations: [u32; 3],
+    textures: Vec<u32>,
+}
+
+impl UiDrawCleanup {
+    fn new(api: ShaderApi, program: UiShaderProgram) -> Self {
+        Self {
+            api,
+            attrib_locations: [
+                program.a_pos as u32,
+                program.a_uv as u32,
+                program.a_color as u32,
+            ],
+            textures: Vec::new(),
+        }
+    }
+}
+
+impl Drop for UiDrawCleanup {
+    fn drop(&mut self) {
+        // SAFETY: the guard only lives inside `render_ui_batches`, which requires the
+        // owning GL context to be current. Attribute locations, program and textures were
+        // created or enabled by this UI submission and are released exactly once here.
+        unsafe {
+            for location in self.attrib_locations {
+                (self.api.disable_vertex_attrib_array)(location);
+            }
+            glBindTexture(GL_TEXTURE_2D, 0);
+            for &texture in &self.textures {
+                glDeleteTextures(1, &texture);
+            }
+            (self.api.use_program)(0);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_BLEND);
+            glEnable(GL_DEPTH_TEST);
+        }
+    }
+}
+
+fn ui_atlas_texture(
+    batch: &UiBatch,
+    atlases: &BTreeMap<u32, TextureAsset>,
+    cleanup: &mut UiDrawCleanup,
+    atlas_textures: &mut BTreeMap<u32, u32>,
+) -> Result<u32, String> {
+    if let Some(&texture) = atlas_textures.get(&batch.atlas_id) {
+        return Ok(texture);
+    }
+    let asset = atlases
+        .get(&batch.atlas_id)
+        .ok_or_else(|| format!("missing UI atlas {}", batch.atlas_id))?;
+    let id = upload_ui_atlas_texture(asset)?;
+    cleanup.textures.push(id);
+    atlas_textures.insert(batch.atlas_id, id);
+    Ok(id)
+}
+
+fn draw_ui_batch(
+    batch: &UiBatch,
+    atlases: &BTreeMap<u32, TextureAsset>,
+    viewport: [u32; 2],
+    api: ShaderApi,
+    program: UiShaderProgram,
+    cleanup: &mut UiDrawCleanup,
+    atlas_textures: &mut BTreeMap<u32, u32>,
+) -> Result<(), String> {
+    if !ui_batch_has_draw(batch) {
+        return Ok(());
+    }
+    let scissor = match batch.scissor {
+        Some(clip) => match ui_scissor_rect(clip, viewport) {
+            Some(rect) => Some(rect),
+            None => return Ok(()),
+        },
+        None => None,
+    };
+    let textured = matches!(batch.shader, UiShader::Text | UiShader::Sdf);
+    let texture = if textured {
+        ui_atlas_texture(batch, atlases, cleanup, atlas_textures)?
+    } else {
+        0
+    };
+    let index_count = c_int::try_from(batch.indices.len())
+        .ok()
+        .filter(|&count| count > 0)
+        .ok_or_else(|| format!("invalid UI batch index count {}", batch.indices.len()))?;
+    let interleaved = ui_vertex_buffer(&batch.vertices);
+    // SAFETY: the owning context is current; the program and attribute locations were
+    // validated during link, `interleaved` holds 8 f32 per vertex and stays alive until
+    // the draw returns, and `batch.indices` is a valid u32 slice of `index_count` entries.
+    unsafe {
+        if let Some(rect) = scissor {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(rect.x, rect.y, rect.width, rect.height);
+        } else {
+            glDisable(GL_SCISSOR_TEST);
+        }
+        if textured {
+            glBindTexture(GL_TEXTURE_2D, texture);
+            (api.uniform_1i)(program.u_textured, 1);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            (api.uniform_1i)(program.u_textured, 0);
+        }
+        let base = interleaved.as_ptr().cast::<u8>();
+        let position_location = program.a_pos as u32;
+        let uv_location = program.a_uv as u32;
+        let color_location = program.a_color as u32;
+        (api.vertex_attrib_pointer)(
+            position_location,
+            2,
+            GL_FLOAT,
+            0,
+            UI_VERTEX_STRIDE,
+            base.cast::<c_void>(),
+        );
+        (api.vertex_attrib_pointer)(
+            uv_location,
+            2,
+            GL_FLOAT,
+            0,
+            UI_VERTEX_STRIDE,
+            base.add(UI_UV_OFFSET).cast::<c_void>(),
+        );
+        (api.vertex_attrib_pointer)(
+            color_location,
+            4,
+            GL_FLOAT,
+            0,
+            UI_VERTEX_STRIDE,
+            base.add(UI_COLOR_OFFSET).cast::<c_void>(),
+        );
+        (api.draw_elements)(
+            GL_TRIANGLES,
+            index_count,
+            GL_UNSIGNED_INT,
+            batch.indices.as_ptr().cast::<c_void>(),
+        );
+        let error = glGetError();
+        if error == GL_NO_ERROR {
+            Ok(())
+        } else {
+            Err(format!("OpenGL UI draw error: {error:#010X}"))
+        }
+    }
+}
+
+fn render_ui_batches(
+    list: &UiDrawList,
+    atlases: &BTreeMap<u32, TextureAsset>,
+    viewport: [u32; 2],
+    api: ShaderApi,
+    program: UiShaderProgram,
+) -> Result<(), String> {
+    // SAFETY: the owning context is current; stale errors from earlier work are drained
+    // so failures below are attributed to this UI submission.
+    unsafe {
+        glGetError();
+    }
+    let mut cleanup = UiDrawCleanup::new(api, program);
+    // SAFETY: the owning context is current and the UI program was linked in it.
+    unsafe {
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_SCISSOR_TEST);
+        (api.use_program)(program.program);
+        (api.uniform_2f)(program.u_viewport, viewport[0] as f32, viewport[1] as f32);
+        (api.uniform_1i)(program.u_texture, 0);
+        (api.enable_vertex_attrib_array)(program.a_pos as u32);
+        (api.enable_vertex_attrib_array)(program.a_uv as u32);
+        (api.enable_vertex_attrib_array)(program.a_color as u32);
+    }
+    let mut atlas_textures = BTreeMap::new();
+    for batch in &list.batches {
+        draw_ui_batch(
+            batch,
+            atlases,
+            viewport,
+            api,
+            program,
+            &mut cleanup,
+            &mut atlas_textures,
+        )?;
+    }
+    Ok(())
+}
+
 /// Renderer state shared by WGL and GLX contexts. Native context objects stay in the
 /// platform modules; the `unsafe` calls inside this type are valid while that context is
 /// current on the calling thread.
@@ -686,6 +1269,7 @@ pub struct GlRenderer {
     bound_target: Option<ResourceHandle>,
     fbo: Option<FboApi>,
     shaders: Option<ShaderState>,
+    ui_shader: UiShaderState,
     view: Mat4,
     projection: Mat4,
 }
@@ -715,8 +1299,35 @@ impl GlRenderer {
             bound_target: None,
             fbo: FboApi::load(),
             shaders,
+            ui_shader: UiShaderState::Unloaded,
             view: identity(),
             projection: identity(),
+        }
+    }
+
+    fn ensure_ui_shader(&mut self) -> Result<(ShaderApi, UiShaderProgram), String> {
+        match &self.ui_shader {
+            UiShaderState::Ready { api, program } => return Ok((*api, *program)),
+            UiShaderState::Failed(message) => return Err(message.clone()),
+            UiShaderState::Unloaded => {}
+        }
+        let loaded = match ShaderApi::load() {
+            Some(api) => build_ui_shader_program(&api).map(|program| (api, program)),
+            None => Err(
+                "UI shader pipeline is unavailable: OpenGL shader entry points are \
+                         missing"
+                    .to_string(),
+            ),
+        };
+        match loaded {
+            Ok((api, program)) => {
+                self.ui_shader = UiShaderState::Ready { api, program };
+                Ok((api, program))
+            }
+            Err(message) => {
+                self.ui_shader = UiShaderState::Failed(message.clone());
+                Err(message)
+            }
         }
     }
 
@@ -947,6 +1558,16 @@ impl GlRenderer {
         if let Some(shaders) = self.shaders.take() {
             shaders.destroy();
         }
+        match std::mem::replace(&mut self.ui_shader, UiShaderState::Unloaded) {
+            UiShaderState::Ready { api, program } => {
+                // SAFETY: the program belongs to the current context and is deleted once.
+                unsafe {
+                    (api.use_program)(0);
+                    (api.delete_program)(program.program);
+                }
+            }
+            UiShaderState::Unloaded | UiShaderState::Failed(_) => {}
+        }
         if let Some(fbo) = self.fbo {
             // SAFETY: the current context owns these objects; unbind before deletion.
             unsafe {
@@ -1119,6 +1740,29 @@ impl Renderer for GlRenderer {
         Ok(())
     }
 
+    /// Draw a UI draw list in batch order over the current framebuffer.
+    ///
+    /// The UI program is a GLSL 120 compatibility shader compiled lazily on the first
+    /// non-empty submission; compilation/link errors are cached and returned as `Err`
+    /// (callers can fall back to the `ui_render` software path). The submission borrows
+    /// depth/cull/blend/scissor/program/attribute/texture state and restores the default
+    /// renderer state (`GL_DEPTH_TEST` enabled, blend/scissor disabled, program 0,
+    /// texture 0, UI attributes disabled) even when a draw fails. Atlas textures are
+    /// uploaded temporarily per call and deleted before returning.
+    fn submit_ui(
+        &mut self,
+        list: &UiDrawList,
+        atlases: &BTreeMap<u32, TextureAsset>,
+        viewport: [u32; 2],
+    ) -> Result<(), String> {
+        validate_ui_submission(list, atlases, viewport)?;
+        if !list.batches.iter().any(ui_batch_has_draw) {
+            return Ok(());
+        }
+        let (api, program) = self.ensure_ui_shader()?;
+        render_ui_batches(list, atlases, viewport, api, program)
+    }
+
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
         if mesh.vertices.is_empty() || mesh.indices.is_empty() {
             return Err("cannot upload an empty mesh".into());
@@ -1285,5 +1929,234 @@ impl Renderer for GlRenderer {
     fn release_all(&mut self) -> Result<(), String> {
         self.delete_textures_for_drop();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_core::{Rect, Vec2};
+
+    fn clip(x0: f32, y0: f32, x1: f32, y1: f32) -> ClipRect {
+        ClipRect::new(Rect::new(Vec2::new(x0, y0), Vec2::new(x1, y1)).expect("valid test rect"))
+            .expect("valid clip")
+    }
+
+    fn vertex(x: f32, y: f32, u: f32, v: f32, color: Color) -> UiVertex {
+        UiVertex::new(Vec2::new(x, y), Vec2::new(u, v), color, 0)
+    }
+
+    fn atlas(width: u32, height: u32, rgba8: Vec<u8>) -> BTreeMap<u32, TextureAsset> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            1,
+            TextureAsset::new(width, height, rgba8).expect("valid test atlas"),
+        );
+        map
+    }
+
+    #[test]
+    fn scissor_flips_y_and_rounds_outward() {
+        assert_eq!(
+            ui_scissor_rect(clip(10.0, 5.0, 20.0, 15.0), [100, 50]),
+            Some(GlScissor {
+                x: 10,
+                y: 35,
+                width: 10,
+                height: 10,
+            })
+        );
+        // Fractional bounds round outward: 1.2..2.2 -> 1..3.
+        assert_eq!(
+            ui_scissor_rect(clip(1.2, 1.2, 2.2, 2.2), [4, 4]),
+            Some(GlScissor {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            })
+        );
+        // Partially outside the viewport clamps to the visible region.
+        assert_eq!(
+            ui_scissor_rect(clip(-5.0, -5.0, 2.0, 2.0), [4, 4]),
+            Some(GlScissor {
+                x: 0,
+                y: 2,
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            ui_scissor_rect(clip(99.5, 49.5, 120.0, 70.0), [100, 50]),
+            Some(GlScissor {
+                x: 99,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn scissor_empty_outside_and_zero_viewport_are_skipped() {
+        assert_eq!(ui_scissor_rect(clip(5.0, 5.0, 5.0, 5.0), [4, 4]), None);
+        assert_eq!(
+            ui_scissor_rect(clip(-10.0, -10.0, -1.0, -1.0), [4, 4]),
+            None
+        );
+        assert_eq!(ui_scissor_rect(clip(10.0, 10.0, 20.0, 20.0), [4, 4]), None);
+        assert_eq!(
+            ui_scissor_rect(clip(0.0, 0.0, 4.0, 4.0), [4, 4]),
+            Some(GlScissor {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            })
+        );
+        assert_eq!(ui_scissor_rect(clip(0.0, 0.0, 4.0, 4.0), [0, 4]), None);
+        assert_eq!(ui_scissor_rect(clip(0.0, 0.0, 4.0, 4.0), [4, 0]), None);
+    }
+
+    #[test]
+    fn ndc_conversion_matches_ui_vertex_shader_formula() {
+        fn ndc(position: [f32; 2], viewport: [u32; 2]) -> [f32; 2] {
+            let width = viewport[0] as f32;
+            let height = viewport[1] as f32;
+            [
+                position[0] / width * 2.0 - 1.0,
+                1.0 - position[1] / height * 2.0,
+            ]
+        }
+        let viewport = [800, 600];
+        assert_eq!(ndc([0.0, 0.0], viewport), [-1.0, 1.0]);
+        assert_eq!(ndc([800.0, 0.0], viewport), [1.0, 1.0]);
+        assert_eq!(ndc([0.0, 600.0], viewport), [-1.0, -1.0]);
+        assert_eq!(ndc([800.0, 600.0], viewport), [1.0, -1.0]);
+        assert_eq!(ndc([400.0, 300.0], viewport), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn color_normalization_maps_u8_to_unit_range() {
+        assert_eq!(
+            ui_color_to_f32(Color::new(0, 255, 128, 64)),
+            [0.0, 1.0, 128.0 / 255.0, 64.0 / 255.0,]
+        );
+        assert_eq!(ui_color_to_f32(Color::TRANSPARENT), [0.0; 4]);
+        assert_eq!(ui_color_to_f32(Color::WHITE), [1.0; 4]);
+    }
+
+    #[test]
+    fn vertex_buffer_interleaves_pos_uv_color() {
+        let vertices = [
+            vertex(1.5, 2.5, 0.25, 0.75, Color::new(255, 0, 128, 64)),
+            vertex(-1.0, 4.0, 1.0, 0.0, Color::WHITE),
+        ];
+        let buffer = ui_vertex_buffer(&vertices);
+        assert_eq!(buffer.len(), 16);
+        assert_eq!(
+            buffer[..8],
+            [1.5, 2.5, 0.25, 0.75, 1.0, 0.0, 128.0 / 255.0, 64.0 / 255.0,]
+        );
+        assert_eq!(buffer[8..], [-1.0, 4.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!((UI_VERTEX_STRIDE as usize), std::mem::size_of::<[f32; 8]>());
+        assert_eq!(UI_UV_OFFSET, 2 * std::mem::size_of::<f32>());
+        assert_eq!(UI_COLOR_OFFSET, 4 * std::mem::size_of::<f32>());
+    }
+
+    #[test]
+    fn empty_batches_are_skipped_by_draw_helper() {
+        let mut empty = UiBatch::new(0, UiShader::Rect, None);
+        assert!(!ui_batch_has_draw(&empty));
+        empty
+            .vertices
+            .push(vertex(0.0, 0.0, 0.0, 0.0, Color::WHITE));
+        assert!(!ui_batch_has_draw(&empty));
+        empty.indices.extend_from_slice(&[0, 0, 0]);
+        assert!(ui_batch_has_draw(&empty));
+
+        let mut list = UiDrawList::new();
+        list.batches.push(UiBatch::new(0, UiShader::Rect, None));
+        assert!(validate_ui_submission(&list, &BTreeMap::new(), [32, 32]).is_ok());
+    }
+
+    #[test]
+    fn submission_validation_rejects_bad_inputs_without_gl() {
+        let atlases = atlas(1, 1, vec![255, 255, 255, 255]);
+
+        let empty = UiDrawList::new();
+        assert_eq!(
+            validate_ui_submission(&empty, &BTreeMap::new(), [0, 10]),
+            Err("UI viewport is zero".into())
+        );
+        assert_eq!(
+            validate_ui_submission(&empty, &BTreeMap::new(), [10, 0]),
+            Err("UI viewport is zero".into())
+        );
+        assert!(validate_ui_submission(&empty, &BTreeMap::new(), [10, 10]).is_ok());
+
+        let rect = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0)).expect("valid rect");
+        let mut rect_list = UiDrawList::new();
+        rect_list
+            .rect(rect, Color::RED, 0, UiShader::Rect)
+            .expect("rect batch");
+        assert!(validate_ui_submission(&rect_list, &BTreeMap::new(), [10, 10]).is_ok());
+
+        let mut text_list = UiDrawList::new();
+        text_list
+            .rect(rect, Color::WHITE, 1, UiShader::Text)
+            .expect("text batch");
+        assert_eq!(
+            validate_ui_submission(&text_list, &BTreeMap::new(), [10, 10]),
+            Err("missing UI atlas 1".into())
+        );
+        assert!(validate_ui_submission(&text_list, &atlases, [10, 10]).is_ok());
+
+        let mut sdf_list = UiDrawList::new();
+        sdf_list
+            .rect(rect, Color::WHITE, 9, UiShader::Sdf)
+            .expect("sdf batch");
+        assert_eq!(
+            validate_ui_submission(&sdf_list, &atlases, [10, 10]),
+            Err("missing UI atlas 9".into())
+        );
+
+        let mut bad_triples = UiDrawList::new();
+        bad_triples.batches.push(UiBatch {
+            atlas_id: 0,
+            scissor: None,
+            shader: UiShader::Rect,
+            vertices: vec![vertex(0.0, 0.0, 0.0, 0.0, Color::RED)],
+            indices: vec![0, 0],
+        });
+        let error = validate_ui_submission(&bad_triples, &BTreeMap::new(), [10, 10])
+            .expect_err("index count must be a multiple of 3");
+        assert!(error.contains("multiple of 3"), "unexpected error: {error}");
+
+        let mut bad_index = UiDrawList::new();
+        bad_index.batches.push(UiBatch {
+            atlas_id: 0,
+            scissor: None,
+            shader: UiShader::Rect,
+            vertices: vec![vertex(0.0, 0.0, 0.0, 0.0, Color::RED)],
+            indices: vec![0, 0, 5],
+        });
+        assert!(validate_ui_submission(&bad_index, &BTreeMap::new(), [10, 10]).is_err());
+
+        let mut corrupt_atlas = BTreeMap::new();
+        corrupt_atlas.insert(
+            1,
+            TextureAsset {
+                width: 2,
+                height: 2,
+                rgba8: vec![0; 4],
+            },
+        );
+        let error = validate_ui_submission(&text_list, &corrupt_atlas, [10, 10])
+            .expect_err("corrupt atlas payload must be rejected");
+        assert!(
+            error.contains("invalid UI atlas 1"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! windows, graphics contexts, and audio devices. No platform API is referenced here;
 //! every backend enters through the `platform` contracts.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::assets::{MeshAsset, TextureAsset, Vertex3};
@@ -11,6 +12,7 @@ use crate::platform::{GraphicsContext, PlatformError, Window};
 use crate::profile::FrameProfiler;
 use crate::render::{identity, Camera, CommandBuffer, DrawCommand, Material, Renderer};
 use crate::resource::{ResourceArena, ResourceHandle};
+use crate::ui_core::UiDrawList;
 
 /// Owns a native render target and runs portable applications against it.
 /// Graphics is declared before window so the GPU context is released while its
@@ -173,6 +175,15 @@ impl Renderer for ContextRenderer<'_> {
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    fn submit_ui(
+        &mut self,
+        list: &UiDrawList,
+        atlases: &BTreeMap<u32, TextureAsset>,
+        viewport: [u32; 2],
+    ) -> Result<(), String> {
+        self.inner.submit_ui(list, atlases, viewport)
     }
 
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
@@ -484,6 +495,18 @@ mod tests {
             self.active = false;
             Ok(())
         }
+
+        fn submit_ui(
+            &mut self,
+            _list: &UiDrawList,
+            _atlases: &BTreeMap<u32, TextureAsset>,
+            viewport: [u32; 2],
+        ) -> Result<(), String> {
+            if viewport[0] == 0 || viewport[1] == 0 {
+                return Err("zero UI viewport".into());
+            }
+            Ok(())
+        }
     }
 
     impl GraphicsContext for TestGraphics {
@@ -491,6 +514,28 @@ mod tests {
             self.swaps.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
+    }
+
+    #[test]
+    fn context_renderer_forwards_submit_ui() {
+        let mut graphics = TestGraphics {
+            swaps: Arc::new(AtomicUsize::new(0)),
+            active: false,
+        };
+        let list = UiDrawList::new();
+        let atlases = BTreeMap::new();
+        let result = with_context_renderer(&mut graphics, false, |renderer| {
+            renderer.submit_ui(&list, &atlases, [64, 48])
+        });
+        assert_eq!(result, Ok(()));
+        let error = with_context_renderer(&mut graphics, false, |renderer| {
+            renderer.submit_ui(&list, &atlases, [0, 48])
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("zero UI viewport"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

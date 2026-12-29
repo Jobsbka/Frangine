@@ -1,10 +1,12 @@
 //! Graphics-independent camera math and renderer API contracts.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::{GaError, Motor};
 use crate::resource::ResourceHandle;
+use crate::ui_core::UiDrawList;
 
 pub type Mat4 = [f32; 16];
 pub type Vec3 = [f32; 3];
@@ -235,6 +237,31 @@ pub trait Renderer: Send {
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String>;
     fn end_frame(&mut self) -> Result<(), String>;
 
+    /// Submit a UI draw list over the current frame's framebuffer.
+    ///
+    /// Call after scene commands within a frame and before [`Renderer::end_frame`].
+    /// `viewport` is the physical framebuffer size in pixels used to map top-left UI
+    /// coordinates and clip rectangles; it must be non-zero. Batches are drawn strictly
+    /// in `list.batches` order with premultiplied alpha blending (source `ONE`,
+    /// destination `ONE_MINUS_SRC_ALPHA`), per-batch scissor clipping in physical
+    /// pixels, and temporary atlas textures from `atlases` for `Text`/`Sdf` batches.
+    /// The backend must restore any pipeline state it borrows and release temporary
+    /// resources on both success and failure.
+    ///
+    /// The default implementation returns an explicit error instead of silently
+    /// dropping UI so unsupported backends are visible to the caller. Callers may fall
+    /// back to the software reference renderer in [`crate::ui_render`]; headless
+    /// software rendering is a separate path and does not use this method.
+    fn submit_ui(
+        &mut self,
+        list: &UiDrawList,
+        atlases: &BTreeMap<u32, TextureAsset>,
+        viewport: [u32; 2],
+    ) -> Result<(), String> {
+        let _ = (list, atlases, viewport);
+        Err("UI submit is not supported by this renderer".into())
+    }
+
     fn upload_mesh(&mut self, _handle: ResourceHandle, _mesh: &MeshAsset) -> Result<(), String> {
         Err("renderer does not support mesh uploads".into())
     }
@@ -292,6 +319,15 @@ impl<T: Renderer + ?Sized> Renderer for Box<T> {
 
     fn end_frame(&mut self) -> Result<(), String> {
         (**self).end_frame()
+    }
+
+    fn submit_ui(
+        &mut self,
+        list: &UiDrawList,
+        atlases: &BTreeMap<u32, TextureAsset>,
+        viewport: [u32; 2],
+    ) -> Result<(), String> {
+        (**self).submit_ui(list, atlases, viewport)
     }
 
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
@@ -619,6 +655,37 @@ impl CommandBuffer {
 mod tests {
     use super::*;
     use crate::resource::ResourceArena;
+    struct MinimalRenderer;
+
+    impl Renderer for MinimalRenderer {
+        fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn submit(&mut self, _commands: &[DrawCommand]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn end_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_submit_ui_returns_explicit_error() {
+        let mut renderer = MinimalRenderer;
+        let error = renderer
+            .submit_ui(&UiDrawList::new(), &BTreeMap::new(), [16, 16])
+            .unwrap_err();
+        assert!(error.contains("not supported"), "unexpected error: {error}");
+
+        let mut boxed: Box<dyn Renderer> = Box::new(MinimalRenderer);
+        let error = boxed
+            .submit_ui(&UiDrawList::new(), &BTreeMap::new(), [16, 16])
+            .unwrap_err();
+        assert!(error.contains("not supported"), "unexpected error: {error}");
+    }
+
     #[test]
     fn creates_projection_and_view_matrices() {
         let mut camera = Camera::default();

@@ -536,6 +536,15 @@ impl Renderer for WglContext {
         self.gl.end_frame()
     }
 
+    fn submit_ui(
+        &mut self,
+        list: &crate::ui_core::UiDrawList,
+        atlases: &std::collections::BTreeMap<u32, TextureAsset>,
+        viewport: [u32; 2],
+    ) -> Result<(), String> {
+        self.gl.submit_ui(list, atlases, viewport)
+    }
+
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
         self.gl.upload_mesh(handle, mesh)
     }
