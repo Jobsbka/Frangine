@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::assets::{AssetManager, TextureAsset};
 use crate::font::Font;
+use crate::ga::{Motor, Pga3d, EPSILON};
 use crate::math::{Quaternion, Vector3};
 use crate::types::TypeRegistry;
 use crate::{Executor, Node, NodeKernel, Value};
@@ -401,6 +402,205 @@ impl NodeKernel for TextTextureKernel {
     }
 }
 
+struct ConstantMultivectorPgaKernel;
+impl NodeKernel for ConstantMultivectorPgaKernel {
+    fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
+        Err("ConstantMultivectorPGA requires its value parameter".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        if !inputs.is_empty() {
+            return Err("ConstantMultivectorPGA does not accept inputs".into());
+        }
+        let expected = node
+            .output_types()
+            .first()
+            .ok_or_else(|| "ConstantMultivectorPGA must declare one output".to_owned())?;
+        if expected != "pga3d" {
+            return Err(format!(
+                "ConstantMultivectorPGA must declare a pga3d output, got {expected}"
+            ));
+        }
+        match node.parameter("value") {
+            Some(Value::Pga3d(value)) => Ok(vec![Value::Pga3d(*value)]),
+            Some(other) => Err(format!(
+                "ConstantMultivectorPGA value must be pga3d, got {}",
+                other.type_name()
+            )),
+            None => Err("ConstantMultivectorPGA requires a pga3d value parameter".into()),
+        }
+    }
+}
+
+struct GeometricProductPgaKernel;
+impl NodeKernel for GeometricProductPgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(lhs), Value::Pga3d(rhs)] = inputs else {
+            return Err("GeometricProductPGA expects two pga3d inputs".into());
+        };
+        lhs.geometric_product(rhs)
+            .map(|value| vec![Value::Pga3d(value)])
+            .map_err(|error| format!("GeometricProductPGA failed: {error}"))
+    }
+}
+
+struct WedgePgaKernel;
+impl NodeKernel for WedgePgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(lhs), Value::Pga3d(rhs)] = inputs else {
+            return Err("WedgePGA expects two pga3d inputs".into());
+        };
+        lhs.wedge(rhs)
+            .map(|value| vec![Value::Pga3d(value)])
+            .map_err(|error| format!("WedgePGA failed: {error}"))
+    }
+}
+
+struct LeftContractionPgaKernel;
+impl NodeKernel for LeftContractionPgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(lhs), Value::Pga3d(rhs)] = inputs else {
+            return Err("LeftContractionPGA expects two pga3d inputs".into());
+        };
+        lhs.left_contraction(rhs)
+            .map(|value| vec![Value::Pga3d(value)])
+            .map_err(|error| format!("LeftContractionPGA failed: {error}"))
+    }
+}
+
+struct ReversePgaKernel;
+impl NodeKernel for ReversePgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(value)] = inputs else {
+            return Err("ReversePGA expects one pga3d input".into());
+        };
+        Ok(vec![Value::Pga3d(value.reverse())])
+    }
+}
+
+struct GradePgaKernel;
+impl NodeKernel for GradePgaKernel {
+    fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
+        Err("GradePGA requires its grade parameter".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(value)] = inputs else {
+            return Err("GradePGA expects one pga3d input".into());
+        };
+        let grade = match node.parameter("grade") {
+            Some(Value::Integer(grade)) => *grade,
+            Some(other) => {
+                return Err(format!(
+                    "GradePGA grade must be an integer, got {}",
+                    other.type_name()
+                ))
+            }
+            None => return Err("GradePGA requires a grade parameter".into()),
+        };
+        if !(0..=Pga3d::DIMENSION as i64).contains(&grade) {
+            return Err(format!(
+                "GradePGA grade {grade} is out of range 0..={}",
+                Pga3d::DIMENSION
+            ));
+        }
+        value
+            .grade(grade as usize)
+            .map(|graded| vec![Value::Pga3d(graded)])
+            .map_err(|error| format!("GradePGA failed: {error}"))
+    }
+}
+
+struct NormalizePgaKernel;
+impl NodeKernel for NormalizePgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(value)] = inputs else {
+            return Err("NormalizePGA expects one pga3d input".into());
+        };
+        value
+            .normalize()
+            .map(|normalized| vec![Value::Pga3d(normalized)])
+            .map_err(|error| format!("NormalizePGA failed: {error}"))
+    }
+}
+
+struct ConstructMotorPgaKernel;
+impl NodeKernel for ConstructMotorPgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Vector3(axis), Value::Number(angle), Value::Vector3(translation)] = inputs
+        else {
+            return Err(
+                "ConstructMotorPGA expects vec3 axis, number angle, vec3 translation".into(),
+            );
+        };
+        if !angle.is_finite() {
+            return Err("ConstructMotorPGA angle must be finite".into());
+        }
+        if angle.abs() > f64::from(f32::MAX) {
+            return Err("ConstructMotorPGA angle is outside the f32 range".into());
+        }
+        Motor::from_axis_angle(*axis, *angle as f32, *translation)
+            .map(|motor| vec![Value::Motor(motor)])
+            .map_err(|error| format!("ConstructMotorPGA failed: {error}"))
+    }
+}
+
+struct VersorTransformPgaKernel;
+impl NodeKernel for VersorTransformPgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Motor(motor), Value::Pga3d(value)] = inputs else {
+            return Err("VersorTransformPGA expects motor and pga3d inputs".into());
+        };
+        motor
+            .apply_multivector(value)
+            .map(|transformed| vec![Value::Pga3d(transformed)])
+            .map_err(|error| format!("VersorTransformPGA failed: {error}"))
+    }
+}
+
+struct SlerpPgaKernel;
+impl NodeKernel for SlerpPgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Motor(start), Value::Motor(end), Value::Number(t)] = inputs else {
+            return Err("SlerpPGA expects motor, motor, number inputs".into());
+        };
+        if !t.is_finite() {
+            return Err("SlerpPGA t must be finite".into());
+        }
+        if t.abs() > f64::from(f32::MAX) {
+            return Err("SlerpPGA t is outside the f32 range".into());
+        }
+        start
+            .slerp(end, *t as f32)
+            .map(|motor| vec![Value::Motor(motor)])
+            .map_err(|error| format!("SlerpPGA failed: {error}"))
+    }
+}
+
+struct TransformPointPgaKernel;
+impl NodeKernel for TransformPointPgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Motor(motor), Value::Vector3(point)] = inputs else {
+            return Err("TransformPointPGA expects motor and vec3 inputs".into());
+        };
+        motor
+            .apply_point(*point)
+            .map(|point| vec![Value::Vector3(point)])
+            .map_err(|error| format!("TransformPointPGA failed: {error}"))
+    }
+}
+
+struct ExtractPointPgaKernel;
+impl NodeKernel for ExtractPointPgaKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(value)] = inputs else {
+            return Err("ExtractPointPGA expects one pga3d input".into());
+        };
+        value
+            .extract_point(EPSILON)
+            .map(|point| vec![Value::Vector3(point)])
+            .map_err(|error| format!("ExtractPointPGA failed: {error}"))
+    }
+}
+
 /// Register the filesystem-backed `AssetNode` kernel. Loaded assets flow through the
 /// graph as shared [`Value::Texture`]/[`Value::Mesh`] handles cached by the manager.
 pub fn register_asset_kernels(executor: &mut Executor<'_>, manager: Arc<AssetManager>) {
@@ -493,12 +693,95 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
         .map_err(|e| e.to_string()),
         _ => Err("QuaternionSlerp expects quaternion, quaternion, number".into()),
     });
+    executor.register_kind("ConstantMultivectorPGA", ConstantMultivectorPgaKernel);
+    executor.register_kind("GeometricProductPGA", GeometricProductPgaKernel);
+    executor.register_kind("WedgePGA", WedgePgaKernel);
+    executor.register_kind("LeftContractionPGA", LeftContractionPgaKernel);
+    executor.register_kind("ReversePGA", ReversePgaKernel);
+    executor.register_kind("GradePGA", GradePgaKernel);
+    executor.register_kind("NormalizePGA", NormalizePgaKernel);
+    executor.register_kind("ConstructMotorPGA", ConstructMotorPgaKernel);
+    executor.register_kind("VersorTransformPGA", VersorTransformPgaKernel);
+    executor.register_kind("SlerpPGA", SlerpPgaKernel);
+    executor.register_kind("TransformPointPGA", TransformPointPgaKernel);
+    executor.register_kind("ExtractPointPGA", ExtractPointPgaKernel);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Connection, Graph};
+    use crate::{Connection, ExecutionError, Graph, NodeId};
+
+    fn add_constant(graph: &mut Graph, kind: &str, output: &str, value: Value) -> NodeId {
+        let id = graph
+            .add_node(Node::new(kind, vec![], vec![output.into()]))
+            .unwrap();
+        graph.node_mut(id).unwrap().set_parameter("value", value);
+        id
+    }
+
+    fn add_pga_constant(graph: &mut Graph, value: Pga3d) -> NodeId {
+        add_constant(
+            graph,
+            "ConstantMultivectorPGA",
+            "pga3d",
+            Value::Pga3d(value),
+        )
+    }
+
+    fn connect(graph: &mut Graph, source: NodeId, destination: NodeId, destination_port: u32) {
+        graph
+            .connect(Connection {
+                source,
+                source_port: 0,
+                destination,
+                destination_port,
+            })
+            .unwrap();
+    }
+
+    fn add_motor(graph: &mut Graph, axis: [f32; 3], angle: f64, translation: [f32; 3]) -> NodeId {
+        let axis_node = add_constant(graph, "ConstantVec3", "vec3", Value::Vector3(axis));
+        let angle_node = add_constant(graph, "ConstantFloat", "number", Value::Number(angle));
+        let translation_node =
+            add_constant(graph, "ConstantVec3", "vec3", Value::Vector3(translation));
+        let motor = graph
+            .add_node(Node::new(
+                "ConstructMotorPGA",
+                vec!["vec3".into(), "number".into(), "vec3".into()],
+                vec!["motor".into()],
+            ))
+            .unwrap();
+        connect(graph, axis_node, motor, 0);
+        connect(graph, angle_node, motor, 1);
+        connect(graph, translation_node, motor, 2);
+        motor
+    }
+
+    fn run_core(graph: &Graph) -> BTreeMap<NodeId, Vec<Value>> {
+        let mut executor = Executor::new(graph);
+        register_core_kernels(&mut executor);
+        executor.run().unwrap()
+    }
+
+    fn run_core_error(graph: &Graph) -> ExecutionError {
+        let mut executor = Executor::new(graph);
+        register_core_kernels(&mut executor);
+        executor.run().unwrap_err()
+    }
+
+    fn assert_vec3_close(value: &Value, expected: [f32; 3], tolerance: f32) {
+        let Value::Vector3(actual) = value else {
+            panic!("expected vec3 value, got {}", value.type_name());
+        };
+        for axis in 0..3 {
+            assert!(
+                (actual[axis] - expected[axis]).abs() <= tolerance,
+                "axis {axis}: {actual:?} != {expected:?}"
+            );
+        }
+    }
+
     #[test]
     fn inserts_registered_conversion_kernel_transactionally() {
         let mut graph = Graph::new();
@@ -793,5 +1076,459 @@ mod tests {
             .find(|pixel| pixel[3] > 0)
             .unwrap();
         assert_eq!(&first_visible[0..3], &[0xff, 0x00, 0x80]);
+    }
+
+    #[test]
+    fn evaluates_pga_product_wedge_and_unary_kernels() {
+        let mut graph = Graph::new();
+        let e1 = add_pga_constant(&mut graph, Pga3d::basis_blade(1).unwrap());
+        let e2 = add_pga_constant(&mut graph, Pga3d::basis_blade(2).unwrap());
+        let e12 = add_pga_constant(&mut graph, Pga3d::basis_blade(3).unwrap());
+        let mixed = Pga3d::from_coefficients([
+            2.0, 1.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ])
+        .unwrap();
+        let mixed_node = add_pga_constant(&mut graph, mixed);
+        let scaled = Pga3d::vector(3.0, 4.0, 0.0).unwrap();
+        let scaled_node = add_pga_constant(&mut graph, scaled);
+
+        let product = graph
+            .add_node(Node::new(
+                "GeometricProductPGA",
+                vec!["pga3d".into(), "pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, e1, product, 0);
+        connect(&mut graph, e2, product, 1);
+
+        let wedge_forward = graph
+            .add_node(Node::new(
+                "WedgePGA",
+                vec!["pga3d".into(), "pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, e1, wedge_forward, 0);
+        connect(&mut graph, e2, wedge_forward, 1);
+
+        let wedge_reverse = graph
+            .add_node(Node::new(
+                "WedgePGA",
+                vec!["pga3d".into(), "pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, e2, wedge_reverse, 0);
+        connect(&mut graph, e1, wedge_reverse, 1);
+
+        let contraction = graph
+            .add_node(Node::new(
+                "LeftContractionPGA",
+                vec!["pga3d".into(), "pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, e1, contraction, 0);
+        connect(&mut graph, e12, contraction, 1);
+
+        let reverse = graph
+            .add_node(Node::new(
+                "ReversePGA",
+                vec!["pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, e12, reverse, 0);
+
+        let grade = graph
+            .add_node(Node::new(
+                "GradePGA",
+                vec!["pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        graph
+            .node_mut(grade)
+            .unwrap()
+            .set_parameter("grade", Value::Integer(2));
+        connect(&mut graph, mixed_node, grade, 0);
+
+        let normalize = graph
+            .add_node(Node::new(
+                "NormalizePGA",
+                vec!["pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, scaled_node, normalize, 0);
+
+        let outputs = run_core(&graph);
+        let expected_e12 = Pga3d::basis_blade(3).unwrap();
+        let assert_pga = |id: NodeId, expected: &Pga3d| {
+            let Value::Pga3d(value) = &outputs[&id][0] else {
+                panic!("expected pga3d output");
+            };
+            assert!(value.approx_eq(expected, 1e-6), "{value:?} != {expected:?}");
+        };
+        assert_pga(product, &expected_e12);
+        assert_pga(wedge_forward, &expected_e12);
+        assert_pga(wedge_reverse, &expected_e12.neg());
+        assert_pga(contraction, &Pga3d::basis_blade(2).unwrap());
+        assert_pga(reverse, &expected_e12.neg());
+        assert_pga(grade, &expected_e12.scale(3.0).unwrap());
+        assert_pga(normalize, &Pga3d::vector(0.6, 0.8, 0.0).unwrap());
+        let Value::Pga3d(forward_mv) = &outputs[&wedge_forward][0] else {
+            panic!("expected pga3d output");
+        };
+        let Value::Pga3d(reverse_mv) = &outputs[&wedge_reverse][0] else {
+            panic!("expected pga3d output");
+        };
+        assert!(forward_mv
+            .add(reverse_mv)
+            .unwrap()
+            .approx_eq(&Pga3d::zero(), 1e-6));
+    }
+
+    #[test]
+    fn construct_motor_pga_transforms_points() {
+        let mut graph = Graph::new();
+        let rotation = add_motor(
+            &mut graph,
+            [0.0, 0.0, 1.0],
+            f64::from(std::f32::consts::FRAC_PI_2),
+            [0.0, 0.0, 0.0],
+        );
+        let translation = add_motor(&mut graph, [0.0, 0.0, 1.0], 0.0, [1.0, 2.0, 3.0]);
+        let combined = add_motor(
+            &mut graph,
+            [0.0, 0.0, 1.0],
+            f64::from(std::f32::consts::FRAC_PI_2),
+            [1.0, 0.0, 0.0],
+        );
+        let make_transform = |graph: &mut Graph, motor: NodeId| {
+            let point = add_constant(
+                graph,
+                "ConstantVec3",
+                "vec3",
+                Value::Vector3([1.0, 0.0, 0.0]),
+            );
+            let transform = graph
+                .add_node(Node::new(
+                    "TransformPointPGA",
+                    vec!["motor".into(), "vec3".into()],
+                    vec!["vec3".into()],
+                ))
+                .unwrap();
+            connect(graph, motor, transform, 0);
+            connect(graph, point, transform, 1);
+            transform
+        };
+        let rotation_output = make_transform(&mut graph, rotation);
+        let translation_output = make_transform(&mut graph, translation);
+        let combined_output = make_transform(&mut graph, combined);
+
+        let outputs = run_core(&graph);
+        assert_vec3_close(&outputs[&rotation_output][0], [0.0, 1.0, 0.0], 1e-5);
+        assert_vec3_close(&outputs[&translation_output][0], [2.0, 2.0, 3.0], 1e-5);
+        assert_vec3_close(&outputs[&combined_output][0], [1.0, 1.0, 0.0], 1e-5);
+    }
+
+    #[test]
+    fn evaluates_versor_transform_slerp_and_extract_point() {
+        let mut graph = Graph::new();
+        let motor = add_motor(
+            &mut graph,
+            [0.0, 0.0, 1.0],
+            f64::from(std::f32::consts::FRAC_PI_2),
+            [1.0, 2.0, 3.0],
+        );
+        let point = add_pga_constant(&mut graph, Pga3d::point(1.0, 0.0, 0.0).unwrap());
+        let versor = graph
+            .add_node(Node::new(
+                "VersorTransformPGA",
+                vec!["motor".into(), "pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, motor, versor, 0);
+        connect(&mut graph, point, versor, 1);
+        let extract = graph
+            .add_node(Node::new(
+                "ExtractPointPGA",
+                vec!["pga3d".into()],
+                vec!["vec3".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, versor, extract, 0);
+
+        let start = add_motor(&mut graph, [0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0]);
+        let end = add_motor(
+            &mut graph,
+            [0.0, 0.0, 1.0],
+            f64::from(std::f32::consts::FRAC_PI_2),
+            [0.0, 1.0, 0.0],
+        );
+        let make_slerp = |graph: &mut Graph, t: f64| {
+            let t_node = add_constant(graph, "ConstantFloat", "number", Value::Number(t));
+            let slerp = graph
+                .add_node(Node::new(
+                    "SlerpPGA",
+                    vec!["motor".into(), "motor".into(), "number".into()],
+                    vec!["motor".into()],
+                ))
+                .unwrap();
+            connect(graph, start, slerp, 0);
+            connect(graph, end, slerp, 1);
+            connect(graph, t_node, slerp, 2);
+            let point = add_constant(
+                graph,
+                "ConstantVec3",
+                "vec3",
+                Value::Vector3([1.0, 0.0, 0.0]),
+            );
+            let transform = graph
+                .add_node(Node::new(
+                    "TransformPointPGA",
+                    vec!["motor".into(), "vec3".into()],
+                    vec!["vec3".into()],
+                ))
+                .unwrap();
+            connect(graph, slerp, transform, 0);
+            connect(graph, point, transform, 1);
+            (slerp, transform)
+        };
+        let (slerp_start, transform_start) = make_slerp(&mut graph, 0.0);
+        let (slerp_end, transform_end) = make_slerp(&mut graph, 1.0);
+
+        let outputs = run_core(&graph);
+        let Value::Pga3d(transformed_point) = &outputs[&versor][0] else {
+            panic!("expected pga3d output");
+        };
+        assert!(transformed_point.approx_eq(&Pga3d::point(1.0, 3.0, 3.0).unwrap(), 1e-5));
+        assert_vec3_close(&outputs[&extract][0], [1.0, 3.0, 3.0], 1e-5);
+        assert_vec3_close(&outputs[&transform_start][0], [2.0, 0.0, 0.0], 1e-5);
+        assert_vec3_close(&outputs[&transform_end][0], [0.0, 2.0, 0.0], 1e-5);
+
+        let expected_start = Motor::from_axis_angle([0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0]).unwrap();
+        let expected_end = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            std::f32::consts::FRAC_PI_2,
+            [0.0, 1.0, 0.0],
+        )
+        .unwrap();
+        let Value::Motor(start_motor) = &outputs[&slerp_start][0] else {
+            panic!("expected motor output");
+        };
+        let Value::Motor(end_motor) = &outputs[&slerp_end][0] else {
+            panic!("expected motor output");
+        };
+        assert!(start_motor.approx_eq(&expected_start, 1e-5));
+        assert!(end_motor.approx_eq(&expected_end, 1e-5));
+    }
+
+    #[test]
+    fn ga_kernels_reject_invalid_parameters_and_types() {
+        let node = Node::new("ConstantMultivectorPGA", vec![], vec!["pga3d".into()]);
+        assert!(ConstantMultivectorPgaKernel
+            .evaluate_node(&node, &[])
+            .is_err());
+        let mut wrong_parameter = node;
+        wrong_parameter.set_parameter("value", Value::Number(1.0));
+        assert!(ConstantMultivectorPgaKernel
+            .evaluate_node(&wrong_parameter, &[])
+            .is_err());
+
+        assert!(GeometricProductPgaKernel
+            .evaluate(&[
+                Value::Pga3d(Pga3d::basis_blade(1).unwrap()),
+                Value::Number(1.0),
+            ])
+            .is_err());
+        assert!(WedgePgaKernel.evaluate(&[Value::Number(1.0)]).is_err());
+        assert!(LeftContractionPgaKernel.evaluate(&[]).is_err());
+        assert!(ReversePgaKernel
+            .evaluate(&[Value::Vector3([0.0; 3])])
+            .is_err());
+        assert!(NormalizePgaKernel.evaluate(&[Value::Number(0.0)]).is_err());
+        assert!(ExtractPointPgaKernel
+            .evaluate(&[Value::Text("x".into())])
+            .is_err());
+        assert!(ConstructMotorPgaKernel
+            .evaluate(&[Value::Number(0.0), Value::Number(0.0), Value::Number(0.0),])
+            .is_err());
+        assert!(VersorTransformPgaKernel
+            .evaluate(&[Value::Number(0.0)])
+            .is_err());
+        assert!(SlerpPgaKernel
+            .evaluate(&[Value::Number(0.0), Value::Number(0.0), Value::Number(0.0),])
+            .is_err());
+        assert!(TransformPointPgaKernel
+            .evaluate(&[Value::Number(0.0)])
+            .is_err());
+
+        let mut wrong_type_graph = Graph::new();
+        let first = add_constant(
+            &mut wrong_type_graph,
+            "ConstantVec3",
+            "vec3",
+            Value::Vector3([1.0, 0.0, 0.0]),
+        );
+        let second = add_constant(
+            &mut wrong_type_graph,
+            "ConstantVec3",
+            "vec3",
+            Value::Vector3([0.0, 1.0, 0.0]),
+        );
+        let product = wrong_type_graph
+            .add_node(Node::new(
+                "GeometricProductPGA",
+                vec!["vec3".into(), "vec3".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut wrong_type_graph, first, product, 0);
+        connect(&mut wrong_type_graph, second, product, 1);
+        assert!(matches!(
+            run_core_error(&wrong_type_graph),
+            ExecutionError::Kernel { node, .. } if node == product
+        ));
+
+        let mut grade_graph = Graph::new();
+        let input = add_pga_constant(&mut grade_graph, Pga3d::basis_blade(3).unwrap());
+        let grade = grade_graph
+            .add_node(Node::new(
+                "GradePGA",
+                vec!["pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut grade_graph, input, grade, 0);
+        assert!(matches!(
+            run_core_error(&grade_graph),
+            ExecutionError::Kernel { node, .. } if node == grade
+        ));
+        grade_graph
+            .node_mut(grade)
+            .unwrap()
+            .set_parameter("grade", Value::Integer(5));
+        assert!(matches!(
+            run_core_error(&grade_graph),
+            ExecutionError::Kernel { node, .. } if node == grade
+        ));
+        grade_graph
+            .node_mut(grade)
+            .unwrap()
+            .set_parameter("grade", Value::Integer(-1));
+        assert!(run_core_error(&grade_graph)
+            .to_string()
+            .contains("out of range"));
+        grade_graph
+            .node_mut(grade)
+            .unwrap()
+            .set_parameter("grade", Value::Number(2.0));
+        assert!(run_core_error(&grade_graph)
+            .to_string()
+            .contains("must be an integer"));
+    }
+
+    #[test]
+    fn ga_kernels_reject_degenerate_and_non_finite_inputs() {
+        let mut zero_axis_graph = Graph::new();
+        add_motor(
+            &mut zero_axis_graph,
+            [0.0, 0.0, 0.0],
+            std::f64::consts::FRAC_PI_2,
+            [0.0; 3],
+        );
+        assert!(run_core_error(&zero_axis_graph)
+            .to_string()
+            .contains("rotation axis"));
+
+        let mut tiny_axis_graph = Graph::new();
+        add_motor(&mut tiny_axis_graph, [1.0e-8, 0.0, 0.0], 1.0, [0.0; 3]);
+        assert!(run_core_error(&tiny_axis_graph)
+            .to_string()
+            .contains("rotation axis"));
+
+        let mut nan_angle_graph = Graph::new();
+        add_motor(&mut nan_angle_graph, [0.0, 0.0, 1.0], f64::NAN, [0.0; 3]);
+        assert!(run_core_error(&nan_angle_graph)
+            .to_string()
+            .contains("must be finite"));
+
+        let mut huge_angle_graph = Graph::new();
+        let motor = add_motor(&mut huge_angle_graph, [0.0, 0.0, 1.0], 1.0e300, [0.0; 3]);
+        assert!(matches!(
+            run_core_error(&huge_angle_graph),
+            ExecutionError::Kernel { node, .. } if node == motor
+        ));
+
+        let mut nan_point_graph = Graph::new();
+        let good_motor = add_motor(
+            &mut nan_point_graph,
+            [0.0, 0.0, 1.0],
+            std::f64::consts::FRAC_PI_2,
+            [0.0; 3],
+        );
+        let nan_point = add_constant(
+            &mut nan_point_graph,
+            "ConstantVec3",
+            "vec3",
+            Value::Vector3([f32::NAN, 0.0, 0.0]),
+        );
+        let transform = nan_point_graph
+            .add_node(Node::new(
+                "TransformPointPGA",
+                vec!["motor".into(), "vec3".into()],
+                vec!["vec3".into()],
+            ))
+            .unwrap();
+        connect(&mut nan_point_graph, good_motor, transform, 0);
+        connect(&mut nan_point_graph, nan_point, transform, 1);
+        assert!(matches!(
+            run_core_error(&nan_point_graph),
+            ExecutionError::Kernel { node, .. } if node == transform
+        ));
+
+        let mut zero_normalize_graph = Graph::new();
+        let zero = add_pga_constant(&mut zero_normalize_graph, Pga3d::zero());
+        let normalize = zero_normalize_graph
+            .add_node(Node::new(
+                "NormalizePGA",
+                vec!["pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut zero_normalize_graph, zero, normalize, 0);
+        assert!(run_core_error(&zero_normalize_graph)
+            .to_string()
+            .contains("degenerate"));
+
+        let mut degenerate_point_graph = Graph::new();
+        let point = add_pga_constant(
+            &mut degenerate_point_graph,
+            Pga3d::point_homogeneous(1.0, 2.0, 3.0, 0.0).unwrap(),
+        );
+        let extract = degenerate_point_graph
+            .add_node(Node::new(
+                "ExtractPointPGA",
+                vec!["pga3d".into()],
+                vec!["vec3".into()],
+            ))
+            .unwrap();
+        connect(&mut degenerate_point_graph, point, extract, 0);
+        assert!(matches!(
+            run_core_error(&degenerate_point_graph),
+            ExecutionError::Kernel { node, .. } if node == extract
+        ));
+
+        assert!(SlerpPgaKernel
+            .evaluate(&[
+                Value::Motor(Motor::identity()),
+                Value::Motor(Motor::identity()),
+                Value::Number(f64::NAN),
+            ])
+            .is_err());
     }
 }

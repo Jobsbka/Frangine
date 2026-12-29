@@ -1,6 +1,16 @@
 # T-041 — GA-узлы графа и Value/сериализация
 
-Статус: todo (готово к передаче субагенту). P0 (центральный матаппарат).
+Статус: done (принято 29.12.2026 после локальных проверок/ревью; полные
+гейты — в конце смены). P0 (центральный матаппарат).
+Получено: 2026-12-29 23:46 GMT+3. Возвращено: 2026-12-29 23:48 GMT+3.
+Длительность (факт): 2 мин.
+Результат: `Value::Pga3d`/`Value::Motor` с тегированным JSON (16 finite f32,
+строгая валидация, Motor через `from_multivector`), 12 ядер
+(`ConstantMultivectorPGA`, `GeometricProductPGA`, `WedgePGA`,
+`LeftContractionPGA`, `ReversePGA`, `GradePGA`, `NormalizePGA`,
+`ConstructMotorPGA`, `VersorTransformPGA`, `SlerpPGA`, `TransformPointPGA`,
+`ExtractPointPGA`), регистрация в core kernels, JSON/Graph round-trip и
+error-тесты; локально `cargo test --lib` — 191 passed.
 Зависит от T-040 (`ga.rs`). Основание: `docs/ADR/ADR-011-geometric-algebra.md`,
 легаси `nodes/mathn/ga_nodes.hpp`.
 

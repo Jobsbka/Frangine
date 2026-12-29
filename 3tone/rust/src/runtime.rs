@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::assets::{MeshAsset, TextureAsset};
+use crate::ga::{GaError, Motor, Pga3d};
 use crate::json::{self, JsonError};
 use crate::{Graph, GraphError, Node, NodeId};
 
@@ -27,6 +28,10 @@ pub enum Value {
     Texture(Arc<TextureAsset>),
     /// Shared CPU-side mesh asset flowing through the graph.
     Mesh(Arc<MeshAsset>),
+    /// PGA3D multivector flowing through the graph (16 finite coefficients).
+    Pga3d(Pga3d),
+    /// Rigid PGA3D motor (unit even versor) flowing through the graph.
+    Motor(Motor),
 }
 
 impl Value {
@@ -44,11 +49,13 @@ impl Value {
             Self::Bytes(_) => "bytes",
             Self::Texture(_) => "texture",
             Self::Mesh(_) => "mesh",
+            Self::Pga3d(_) => "pga3d",
+            Self::Motor(_) => "motor",
         }
     }
 
     /// Convert to a portable JSON value using an explicit tagged representation so
-    /// integer, float, vector, and byte values round-trip without coercion.
+    /// integer, float, vector, byte, and GA values round-trip without coercion.
     pub fn to_json_value(&self) -> Result<json::Value, JsonError> {
         use json::Value as Json;
         let mut object = Json::object();
@@ -82,6 +89,20 @@ impl Value {
                 value
                     .iter()
                     .map(|byte| Json::number(f64::from(*byte)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Pga3d(value) => Json::Array(
+                value
+                    .coefficients()
+                    .iter()
+                    .map(|coefficient| Json::number(f64::from(*coefficient)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Motor(value) => Json::Array(
+                value
+                    .coefficients()
+                    .iter()
+                    .map(|coefficient| Json::number(f64::from(*coefficient)))
                     .collect::<Result<_, _>>()?,
             ),
             Self::Texture(_) | Self::Mesh(_) => {
@@ -119,6 +140,27 @@ impl Value {
                         .ok_or(JsonError::Type)
                 })
                 .collect()
+        };
+        let ga_coefficients = || -> Result<[f32; 16], JsonError> {
+            let array = payload.as_array().ok_or(JsonError::Type)?;
+            if array.len() != Pga3d::COEFFICIENT_COUNT {
+                return Err(JsonError::Type);
+            }
+            let mut coefficients = [0.0f32; Pga3d::COEFFICIENT_COUNT];
+            for (index, value) in array.iter().enumerate() {
+                let Json::Number(number) = value else {
+                    return Err(JsonError::Type);
+                };
+                if !number.is_finite() {
+                    return Err(JsonError::NonFinite);
+                }
+                let coefficient = *number as f32;
+                if !coefficient.is_finite() {
+                    return Err(JsonError::NonFinite);
+                }
+                coefficients[index] = coefficient;
+            }
+            Ok(coefficients)
         };
         match kind {
             "bool" => match payload {
@@ -163,9 +205,30 @@ impl Value {
                     .collect::<Result<Vec<_>, _>>()
                     .map(Self::Bytes)
             }
+            "pga3d" => {
+                let coefficients = ga_coefficients()?;
+                Pga3d::from_coefficients(coefficients)
+                    .map(Self::Pga3d)
+                    .map_err(map_ga_json_error)
+            }
+            "motor" => {
+                let coefficients = ga_coefficients()?;
+                let multivector =
+                    Pga3d::from_coefficients(coefficients).map_err(map_ga_json_error)?;
+                Motor::from_multivector(multivector)
+                    .map(Self::Motor)
+                    .map_err(map_ga_json_error)
+            }
             "texture" | "mesh" => Err(JsonError::UnsupportedValue("asset")),
             _ => Err(JsonError::Type),
         }
+    }
+}
+
+fn map_ga_json_error(error: GaError) -> JsonError {
+    match error {
+        GaError::NonFinite => JsonError::NonFinite,
+        _ => JsonError::Type,
     }
 }
 
@@ -616,5 +679,164 @@ mod tests {
             executor.run(),
             Err(ExecutionError::OutputType { .. })
         ));
+    }
+
+    #[test]
+    fn json_round_trip_ga_values() {
+        let pga = Pga3d::point(1.5, -2.0, 3.25)
+            .unwrap()
+            .add(&Pga3d::basis_blade(3).unwrap())
+            .unwrap();
+        let encoded = Value::Pga3d(pga).to_json_value().unwrap();
+        let payload = encoded
+            .get("value")
+            .and_then(json::Value::as_array)
+            .unwrap();
+        assert_eq!(
+            encoded.get("type").and_then(json::Value::as_str),
+            Some("pga3d")
+        );
+        assert_eq!(payload.len(), 16);
+        let text = json::to_string(&encoded).unwrap();
+        let decoded = Value::from_json_value(&json::parse(&text).unwrap()).unwrap();
+        assert_eq!(decoded, Value::Pga3d(pga));
+
+        let motor = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            std::f32::consts::FRAC_PI_2,
+            [1.0, 2.0, 3.0],
+        )
+        .unwrap();
+        let encoded = Value::Motor(motor).to_json_value().unwrap();
+        assert_eq!(
+            encoded.get("type").and_then(json::Value::as_str),
+            Some("motor")
+        );
+        let text = json::to_string(&encoded).unwrap();
+        let decoded = Value::from_json_value(&json::parse(&text).unwrap()).unwrap();
+        let Value::Motor(decoded_motor) = decoded else {
+            panic!("expected motor value");
+        };
+        assert!(motor.approx_eq(&decoded_motor, 1e-5));
+    }
+
+    #[test]
+    fn json_rejects_invalid_ga_values() {
+        let encode = |kind: &str, coefficients: &[f32; 16]| {
+            let mut object = json::Value::object();
+            object.insert("type", json::Value::string(kind)).unwrap();
+            object
+                .insert(
+                    "value",
+                    json::Value::Array(
+                        coefficients
+                            .iter()
+                            .map(|value| json::Value::Number(f64::from(*value)))
+                            .collect(),
+                    ),
+                )
+                .unwrap();
+            object
+        };
+
+        let mut short = json::Value::object();
+        short.insert("type", json::Value::string("pga3d")).unwrap();
+        short
+            .insert(
+                "value",
+                json::Value::Array(vec![json::Value::Number(0.0); 15]),
+            )
+            .unwrap();
+        assert_eq!(Value::from_json_value(&short), Err(JsonError::Type));
+
+        let mut wrong_element = json::Value::object();
+        wrong_element
+            .insert("type", json::Value::string("pga3d"))
+            .unwrap();
+        let mut entries = vec![json::Value::Number(0.0); 16];
+        entries[7] = json::Value::Bool(true);
+        wrong_element
+            .insert("value", json::Value::Array(entries))
+            .unwrap();
+        assert_eq!(Value::from_json_value(&wrong_element), Err(JsonError::Type));
+
+        let mut coefficients = [0.0f32; 16];
+        coefficients[0] = f32::NAN;
+        assert_eq!(
+            Value::from_json_value(&encode("pga3d", &coefficients)),
+            Err(JsonError::NonFinite)
+        );
+
+        let mut overflow = json::Value::object();
+        overflow
+            .insert("type", json::Value::string("pga3d"))
+            .unwrap();
+        let mut entries = vec![json::Value::Number(0.0); 16];
+        entries[0] = json::Value::Number(1.0e300);
+        overflow
+            .insert("value", json::Value::Array(entries))
+            .unwrap();
+        assert_eq!(Value::from_json_value(&overflow), Err(JsonError::NonFinite));
+
+        let mut odd = [0.0f32; 16];
+        odd[1] = 1.0;
+        assert_eq!(
+            Value::from_json_value(&encode("motor", &odd)),
+            Err(JsonError::Type)
+        );
+
+        let mut non_versor = [0.0f32; 16];
+        non_versor[0] = 1.0;
+        non_versor[15] = 1.0;
+        assert_eq!(
+            Value::from_json_value(&encode("motor", &non_versor)),
+            Err(JsonError::Type)
+        );
+
+        let missing_type = json::Value::object();
+        assert_eq!(
+            Value::from_json_value(&missing_type),
+            Err(JsonError::MissingField("type".into()))
+        );
+        let mut missing_value = json::Value::object();
+        missing_value
+            .insert("type", json::Value::string("pga3d"))
+            .unwrap();
+        assert_eq!(
+            Value::from_json_value(&missing_value),
+            Err(JsonError::MissingField("value".into()))
+        );
+    }
+
+    #[test]
+    fn graph_json_round_trip_preserves_ga_parameters() {
+        let mut graph = Graph::new();
+        let node = graph
+            .add_node(Node::new(
+                "ConstantMultivectorPGA",
+                vec![],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        let pga = Pga3d::point(1.0, -2.0, 3.0).unwrap();
+        let motor = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            std::f32::consts::FRAC_PI_2,
+            [1.0, 2.0, 3.0],
+        )
+        .unwrap();
+        {
+            let node = graph.node_mut(node).unwrap();
+            node.set_parameter("value", Value::Pga3d(pga));
+            node.set_parameter("motor", Value::Motor(motor));
+        }
+        let text = graph.to_json().unwrap();
+        let restored = Graph::from_json(&text).unwrap();
+        let restored_node = restored.node(node).unwrap();
+        assert_eq!(restored_node.parameter("value"), Some(&Value::Pga3d(pga)));
+        let Some(Value::Motor(restored_motor)) = restored_node.parameter("motor") else {
+            panic!("expected motor parameter");
+        };
+        assert!(motor.approx_eq(restored_motor, 1e-5));
     }
 }
