@@ -1,8 +1,11 @@
-//! Shared fixed-function OpenGL 1.1 renderer used by native window-system backends.
+//! Shared OpenGL renderer used by native window-system backends.
 //!
-//! The module owns the OpenGL command translation and resource lifetime. Each platform
-//! backend owns the native context and keeps it current around calls into this renderer.
-//! Unsafe FFI is confined here and in the platform adapters.
+//! The module owns the OpenGL command translation and resource lifetime. Draws use the
+//! GLSL 120 standard material shader programs when the context provides the required
+//! entry points and the programs compile and link; otherwise the renderer transparently
+//! falls back to the legacy fixed-function pipeline. Each platform backend owns the native
+//! context and keeps it current around calls into this renderer. Unsafe FFI is confined
+//! here and in the platform adapters.
 
 #![allow(
     unsafe_code,
@@ -12,12 +15,13 @@
 )]
 
 use std::collections::BTreeMap;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::render::{identity, DrawCommand, Mat4, Material, Renderer};
 use crate::resource::ResourceHandle;
+use crate::shader::{standard_material_shader, ShaderProgram};
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
 const GL_DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
@@ -38,6 +42,12 @@ const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+const GL_VERTEX_SHADER: u32 = 0x8B31;
+const GL_COMPILE_STATUS: u32 = 0x8B81;
+const GL_LINK_STATUS: u32 = 0x8B82;
+const GL_FLOAT: u32 = 0x1406;
+const GL_UNSIGNED_INT: u32 = 0x1405;
 
 #[cfg(target_os = "windows")]
 #[link(name = "opengl32")]
@@ -146,7 +156,10 @@ fn load_symbol(name: &[u8]) -> *const c_void {
 macro_rules! load_proc {
     ($name:literal, $ty:ty) => {{
         let pointer = load_symbol(concat!($name, "\0").as_bytes());
-        if pointer.is_null() {
+        let address = pointer as usize;
+        // `wglGetProcAddress` may report failure with small sentinel values (1, 2, 3, -1)
+        // instead of a null pointer; treating them as missing keeps probing safe.
+        if pointer.is_null() || address <= 3 || address == usize::MAX {
             return None;
         }
         // SAFETY: OpenGL entry points for these names have the declared signatures.
@@ -212,6 +225,267 @@ impl FboApi {
                 unsafe extern "system" fn(u32, u32, u32, u32)
             ),
         })
+    }
+}
+
+/// OpenGL 2.0 shader entry points resolved through the platform GL proc loader.
+/// `load` returns `None` when any required function is absent so the renderer can keep
+/// using the fixed-function path.
+#[derive(Clone, Copy)]
+struct ShaderApi {
+    create_shader: unsafe extern "system" fn(u32) -> u32,
+    shader_source: unsafe extern "system" fn(u32, c_int, *const *const c_char, *const c_int),
+    compile_shader: unsafe extern "system" fn(u32),
+    get_shader_iv: unsafe extern "system" fn(u32, u32, *mut c_int),
+    get_shader_info_log: unsafe extern "system" fn(u32, c_int, *mut c_int, *mut c_char),
+    delete_shader: unsafe extern "system" fn(u32),
+    create_program: unsafe extern "system" fn() -> u32,
+    attach_shader: unsafe extern "system" fn(u32, u32),
+    link_program: unsafe extern "system" fn(u32),
+    get_program_iv: unsafe extern "system" fn(u32, u32, *mut c_int),
+    get_program_info_log: unsafe extern "system" fn(u32, c_int, *mut c_int, *mut c_char),
+    delete_program: unsafe extern "system" fn(u32),
+    use_program: unsafe extern "system" fn(u32),
+    get_uniform_location: unsafe extern "system" fn(u32, *const c_char) -> c_int,
+    get_attrib_location: unsafe extern "system" fn(u32, *const c_char) -> c_int,
+    uniform_matrix_4fv: unsafe extern "system" fn(c_int, c_int, u8, *const f32),
+    uniform_4f: unsafe extern "system" fn(c_int, f32, f32, f32, f32),
+    uniform_1i: unsafe extern "system" fn(c_int, c_int),
+    vertex_attrib_pointer: unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void),
+    enable_vertex_attrib_array: unsafe extern "system" fn(u32),
+    disable_vertex_attrib_array: unsafe extern "system" fn(u32),
+    draw_elements: unsafe extern "system" fn(u32, c_int, u32, *const c_void),
+}
+
+impl ShaderApi {
+    fn load() -> Option<Self> {
+        Some(Self {
+            create_shader: load_proc!("glCreateShader", unsafe extern "system" fn(u32) -> u32),
+            shader_source: load_proc!(
+                "glShaderSource",
+                unsafe extern "system" fn(u32, c_int, *const *const c_char, *const c_int)
+            ),
+            compile_shader: load_proc!("glCompileShader", unsafe extern "system" fn(u32)),
+            get_shader_iv: load_proc!(
+                "glGetShaderiv",
+                unsafe extern "system" fn(u32, u32, *mut c_int)
+            ),
+            get_shader_info_log: load_proc!(
+                "glGetShaderInfoLog",
+                unsafe extern "system" fn(u32, c_int, *mut c_int, *mut c_char)
+            ),
+            delete_shader: load_proc!("glDeleteShader", unsafe extern "system" fn(u32)),
+            create_program: load_proc!("glCreateProgram", unsafe extern "system" fn() -> u32),
+            attach_shader: load_proc!("glAttachShader", unsafe extern "system" fn(u32, u32)),
+            link_program: load_proc!("glLinkProgram", unsafe extern "system" fn(u32)),
+            get_program_iv: load_proc!(
+                "glGetProgramiv",
+                unsafe extern "system" fn(u32, u32, *mut c_int)
+            ),
+            get_program_info_log: load_proc!(
+                "glGetProgramInfoLog",
+                unsafe extern "system" fn(u32, c_int, *mut c_int, *mut c_char)
+            ),
+            delete_program: load_proc!("glDeleteProgram", unsafe extern "system" fn(u32)),
+            use_program: load_proc!("glUseProgram", unsafe extern "system" fn(u32)),
+            get_uniform_location: load_proc!(
+                "glGetUniformLocation",
+                unsafe extern "system" fn(u32, *const c_char) -> c_int
+            ),
+            get_attrib_location: load_proc!(
+                "glGetAttribLocation",
+                unsafe extern "system" fn(u32, *const c_char) -> c_int
+            ),
+            uniform_matrix_4fv: load_proc!(
+                "glUniformMatrix4fv",
+                unsafe extern "system" fn(c_int, c_int, u8, *const f32)
+            ),
+            uniform_4f: load_proc!(
+                "glUniform4f",
+                unsafe extern "system" fn(c_int, f32, f32, f32, f32)
+            ),
+            uniform_1i: load_proc!("glUniform1i", unsafe extern "system" fn(c_int, c_int)),
+            vertex_attrib_pointer: load_proc!(
+                "glVertexAttribPointer",
+                unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void)
+            ),
+            enable_vertex_attrib_array: load_proc!(
+                "glEnableVertexAttribArray",
+                unsafe extern "system" fn(u32)
+            ),
+            disable_vertex_attrib_array: load_proc!(
+                "glDisableVertexAttribArray",
+                unsafe extern "system" fn(u32)
+            ),
+            draw_elements: load_proc!(
+                "glDrawElements",
+                unsafe extern "system" fn(u32, c_int, u32, *const c_void)
+            ),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GlShaderProgram {
+    program: u32,
+    u_projection: c_int,
+    u_view: c_int,
+    u_model: c_int,
+    u_albedo: c_int,
+    u_texture: c_int,
+    u_use_texture: c_int,
+    a_position: c_int,
+    a_uv: c_int,
+}
+
+/// Compiled standard material programs and the entry points that operate on them.
+struct ShaderState {
+    api: ShaderApi,
+    untextured: GlShaderProgram,
+    textured: GlShaderProgram,
+}
+
+fn compile_shader_stage(api: &ShaderApi, stage: u32, source: &str) -> Option<u32> {
+    let length = c_int::try_from(source.len()).ok()?;
+    // SAFETY: the owning context is current; source stays alive across `glShaderSource`
+    // and `length` describes exactly its byte count.
+    unsafe {
+        let shader = (api.create_shader)(stage);
+        if shader == 0 {
+            return None;
+        }
+        let source_pointer = source.as_ptr().cast::<c_char>();
+        (api.shader_source)(shader, 1, &source_pointer, &length);
+        (api.compile_shader)(shader);
+        let mut status: c_int = 0;
+        (api.get_shader_iv)(shader, GL_COMPILE_STATUS, &mut status);
+        if status == 0 {
+            let mut log = [0; 256];
+            let mut log_length: c_int = 0;
+            (api.get_shader_info_log)(
+                shader,
+                c_int::try_from(log.len()).unwrap_or(c_int::MAX),
+                &mut log_length,
+                log.as_mut_ptr(),
+            );
+            let _ = log_length;
+            (api.delete_shader)(shader);
+            return None;
+        }
+        Some(shader)
+    }
+}
+
+fn build_shader_program(
+    api: &ShaderApi,
+    source: &ShaderProgram,
+    textured: bool,
+) -> Option<GlShaderProgram> {
+    let vertex = compile_shader_stage(api, GL_VERTEX_SHADER, &source.vertex)?;
+    let fragment = match compile_shader_stage(api, GL_FRAGMENT_SHADER, &source.fragment) {
+        Some(shader) => shader,
+        None => {
+            // SAFETY: `vertex` was created in the current context and is deleted once.
+            unsafe {
+                (api.delete_shader)(vertex);
+            }
+            return None;
+        }
+    };
+    // SAFETY: shader objects were created in the current context; every created object is
+    // deleted on both success and failure paths while the context is current.
+    unsafe {
+        let program = (api.create_program)();
+        if program == 0 {
+            (api.delete_shader)(vertex);
+            (api.delete_shader)(fragment);
+            return None;
+        }
+        (api.attach_shader)(program, vertex);
+        (api.attach_shader)(program, fragment);
+        (api.link_program)(program);
+        (api.delete_shader)(vertex);
+        (api.delete_shader)(fragment);
+        let mut status: c_int = 0;
+        (api.get_program_iv)(program, GL_LINK_STATUS, &mut status);
+        if status == 0 {
+            let mut log = [0; 256];
+            let mut log_length: c_int = 0;
+            (api.get_program_info_log)(
+                program,
+                c_int::try_from(log.len()).unwrap_or(c_int::MAX),
+                &mut log_length,
+                log.as_mut_ptr(),
+            );
+            let _ = log_length;
+            (api.delete_program)(program);
+            return None;
+        }
+        let u_projection = (api.get_uniform_location)(program, b"u_projection\0".as_ptr().cast());
+        let u_view = (api.get_uniform_location)(program, b"u_view\0".as_ptr().cast());
+        let u_model = (api.get_uniform_location)(program, b"u_model\0".as_ptr().cast());
+        let u_albedo = (api.get_uniform_location)(program, b"u_albedo\0".as_ptr().cast());
+        let (u_texture, u_use_texture) = if textured {
+            (
+                (api.get_uniform_location)(program, b"u_texture\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_use_texture\0".as_ptr().cast()),
+            )
+        } else {
+            (-1, -1)
+        };
+        let a_position = (api.get_attrib_location)(program, b"a_position\0".as_ptr().cast());
+        let a_uv = (api.get_attrib_location)(program, b"a_uv\0".as_ptr().cast());
+        let valid = u_projection >= 0
+            && u_view >= 0
+            && u_model >= 0
+            && u_albedo >= 0
+            && a_position >= 0
+            && (!textured || (u_texture >= 0 && u_use_texture >= 0 && a_uv >= 0));
+        if !valid {
+            (api.delete_program)(program);
+            return None;
+        }
+        Some(GlShaderProgram {
+            program,
+            u_projection,
+            u_view,
+            u_model,
+            u_albedo,
+            u_texture,
+            u_use_texture,
+            a_position,
+            a_uv,
+        })
+    }
+}
+
+impl ShaderState {
+    fn load() -> Option<Self> {
+        let api = ShaderApi::load()?;
+        let untextured = build_shader_program(&api, &standard_material_shader(false), false)?;
+        let Some(textured) = build_shader_program(&api, &standard_material_shader(true), true)
+        else {
+            // SAFETY: program id belongs to the current context and is deleted once.
+            unsafe {
+                (api.delete_program)(untextured.program);
+            }
+            return None;
+        };
+        Some(Self {
+            api,
+            untextured,
+            textured,
+        })
+    }
+
+    fn destroy(&self) {
+        // SAFETY: program ids belong to the current context and are deleted exactly once
+        // by the renderer that owns them.
+        unsafe {
+            (self.api.use_program)(0);
+            (self.api.delete_program)(self.untextured.program);
+            (self.api.delete_program)(self.textured.program);
+        }
     }
 }
 
@@ -360,6 +634,7 @@ pub struct GlRenderer {
     render_targets: BTreeMap<ResourceHandle, GlRenderTarget>,
     bound_target: Option<ResourceHandle>,
     fbo: Option<FboApi>,
+    shaders: Option<ShaderState>,
     view: Mat4,
     projection: Mat4,
 }
@@ -372,6 +647,14 @@ impl Default for GlRenderer {
 
 impl GlRenderer {
     pub fn new() -> Self {
+        // The platform adapters make the context current before constructing the renderer.
+        let shaders = ShaderState::load();
+        // Probe setup may leave GL errors on failure paths; clear them so they are not
+        // reported as errors of the first frame.
+        // SAFETY: reads and clears GL's per-thread error flag while the context is current.
+        unsafe {
+            glGetError();
+        }
         Self {
             viewport: [1, 1],
             meshes: BTreeMap::new(),
@@ -380,9 +663,93 @@ impl GlRenderer {
             render_targets: BTreeMap::new(),
             bound_target: None,
             fbo: FboApi::load(),
+            shaders,
             view: identity(),
             projection: identity(),
         }
+    }
+
+    fn draw_indexed_shader(
+        &self,
+        mesh: &MeshAsset,
+        material: &Material,
+        model: &Mat4,
+        texture: Option<u32>,
+        indices: &[u32],
+    ) -> Result<(), String> {
+        let shaders = self
+            .shaders
+            .as_ref()
+            .ok_or_else(|| "shader pipeline is unavailable".to_string())?;
+        let count = c_int::try_from(indices.len())
+            .map_err(|_| "draw index count is too large".to_string())?;
+        let api = &shaders.api;
+        let program = if texture.is_some() {
+            &shaders.textured
+        } else {
+            &shaders.untextured
+        };
+        let mut positions = Vec::with_capacity(mesh.vertices.len().saturating_mul(3));
+        let mut uvs = Vec::with_capacity(mesh.vertices.len().saturating_mul(2));
+        for vertex in &mesh.vertices {
+            positions.extend_from_slice(&vertex.position);
+            uvs.extend_from_slice(&vertex.uv);
+        }
+        // SAFETY: the owning context is current, all arrays live until the draw returns,
+        // and the program locations were validated when the program was linked.
+        unsafe {
+            (api.use_program)(program.program);
+            // `render.rs` matrices are stored column-major, matching OpenGL's default
+            // non-transposed uniform layout.
+            (api.uniform_matrix_4fv)(program.u_projection, 1, 0, self.projection.as_ptr());
+            (api.uniform_matrix_4fv)(program.u_view, 1, 0, self.view.as_ptr());
+            (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
+            (api.uniform_4f)(
+                program.u_albedo,
+                material.albedo[0],
+                material.albedo[1],
+                material.albedo[2],
+                material.albedo[3],
+            );
+            if let Some(texture_id) = texture {
+                glBindTexture(GL_TEXTURE_2D, texture_id);
+                (api.uniform_1i)(program.u_texture, 0);
+                (api.uniform_1i)(program.u_use_texture, 1);
+            }
+            let position_location = program.a_position as u32;
+            (api.enable_vertex_attrib_array)(position_location);
+            (api.vertex_attrib_pointer)(
+                position_location,
+                3,
+                GL_FLOAT,
+                0,
+                0,
+                positions.as_ptr().cast(),
+            );
+            let uv_location = if program.a_uv >= 0 {
+                let location = program.a_uv as u32;
+                (api.enable_vertex_attrib_array)(location);
+                (api.vertex_attrib_pointer)(location, 2, GL_FLOAT, 0, 0, uvs.as_ptr().cast());
+                Some(location)
+            } else {
+                None
+            };
+            (api.draw_elements)(
+                GL_TRIANGLES,
+                count,
+                GL_UNSIGNED_INT,
+                indices.as_ptr().cast::<c_void>(),
+            );
+            if let Some(location) = uv_location {
+                (api.disable_vertex_attrib_array)(location);
+            }
+            (api.disable_vertex_attrib_array)(position_location);
+            if texture.is_some() {
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
+            (api.use_program)(0);
+        }
+        Ok(())
     }
 
     fn bind_default_target(&mut self) {
@@ -450,6 +817,9 @@ impl GlRenderer {
 
     /// Delete remaining GPU objects while the owning context is still current.
     pub fn delete_textures_for_drop(&mut self) {
+        if let Some(shaders) = self.shaders.take() {
+            shaders.destroy();
+        }
         if let Some(fbo) = self.fbo {
             // SAFETY: the current context owns these objects; unbind before deletion.
             unsafe {
@@ -564,31 +934,45 @@ impl Renderer for GlRenderer {
                             ),
                             None => None,
                         };
-                        glMatrixMode(GL_PROJECTION);
-                        glLoadMatrixf(self.projection.as_ptr());
-                        glMatrixMode(GL_MODELVIEW);
-                        glLoadMatrixf(self.view.as_ptr());
-                        glMultMatrixf(model.as_ptr());
-                        glColor4f(
-                            material_data.albedo[0],
-                            material_data.albedo[1],
-                            material_data.albedo[2],
-                            material_data.albedo[3],
-                        );
-                        if let Some(texture) = texture {
-                            glEnable(GL_TEXTURE_2D);
-                            glBindTexture(GL_TEXTURE_2D, texture);
+                        if self.shaders.is_some() {
+                            self.draw_indexed_shader(
+                                mesh_data,
+                                material_data,
+                                &model,
+                                texture,
+                                &mesh_data.indices[..count],
+                            )?;
                         } else {
-                            glDisable(GL_TEXTURE_2D);
+                            glMatrixMode(GL_PROJECTION);
+                            glLoadMatrixf(self.projection.as_ptr());
+                            glMatrixMode(GL_MODELVIEW);
+                            glLoadMatrixf(self.view.as_ptr());
+                            glMultMatrixf(model.as_ptr());
+                            glColor4f(
+                                material_data.albedo[0],
+                                material_data.albedo[1],
+                                material_data.albedo[2],
+                                material_data.albedo[3],
+                            );
+                            if let Some(texture) = texture {
+                                glEnable(GL_TEXTURE_2D);
+                                glBindTexture(GL_TEXTURE_2D, texture);
+                            } else {
+                                glDisable(GL_TEXTURE_2D);
+                            }
+                            glBegin(GL_TRIANGLES);
+                            for &index in &mesh_data.indices[..count] {
+                                let vertex = &mesh_data.vertices[index as usize];
+                                glTexCoord2f(vertex.uv[0], vertex.uv[1]);
+                                glVertex3f(
+                                    vertex.position[0],
+                                    vertex.position[1],
+                                    vertex.position[2],
+                                );
+                            }
+                            glEnd();
+                            glBindTexture(GL_TEXTURE_2D, 0);
                         }
-                        glBegin(GL_TRIANGLES);
-                        for &index in &mesh_data.indices[..count] {
-                            let vertex = &mesh_data.vertices[index as usize];
-                            glTexCoord2f(vertex.uv[0], vertex.uv[1]);
-                            glVertex3f(vertex.position[0], vertex.position[1], vertex.position[2]);
-                        }
-                        glEnd();
-                        glBindTexture(GL_TEXTURE_2D, 0);
                     }
                 }
             }

@@ -64,6 +64,13 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   colour/depth, mesh index counts, and camera/clear/draw command emission;
   single-page `Font::build_atlas` shelf-packing glyph coverage into RGBA8
   textures with metrics.
+- OpenGL shader path (`platform_gl.rs`): proc-loaded GL 2.0 shader entry points
+  compile/link the standard GLSL 120 material programs and draw indexed meshes
+  through client vertex arrays and uniforms, transparently falling back to the
+  fixed-function pipeline when shaders are unavailable.
+- PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
+  with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
+  palette/tRNS handling.
 - Shader source layer (`shader.rs`): GLSL 110/120 validation,
   `ShaderProgram::reflect`, deterministic `ShaderLibrary`, and standard material
   program generation (`standard_material_shader`) matching the vertex/UV/albedo/

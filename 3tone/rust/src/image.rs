@@ -108,9 +108,14 @@ pub fn decode_png(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
     }
     let width = header.width as usize;
     let height = header.height as usize;
-    let row_bytes = width
-        .checked_mul(header.channels)
+    let bits_per_pixel = header
+        .channels
+        .checked_mul(usize::from(header.bit_depth))
         .ok_or(ImageError::LimitExceeded)?;
+    let total_bits = width
+        .checked_mul(bits_per_pixel)
+        .ok_or(ImageError::LimitExceeded)?;
+    let row_bytes = total_bits.checked_add(7).ok_or(ImageError::LimitExceeded)? / 8;
     let expected_raw = height
         .checked_mul(row_bytes.checked_add(1).ok_or(ImageError::LimitExceeded)?)
         .ok_or(ImageError::LimitExceeded)?;
@@ -121,7 +126,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
     if raw.len() != expected_raw {
         return Err(ImageError::InvalidFormat);
     }
-    let pixels = unfilter_png(&raw, width, height, header.channels)?;
+    let filter_bpp = ((bits_per_pixel + 7) / 8).max(1);
+    let pixels = unfilter_png(&raw, height, row_bytes, filter_bpp)?;
     let rgba = expand_png(
         &pixels,
         &header,
@@ -134,6 +140,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
 struct PngHeader {
     width: u32,
     height: u32,
+    bit_depth: u8,
     color_type: u8,
     channels: usize,
 }
@@ -257,7 +264,15 @@ fn parse_png_ihdr(data: &[u8]) -> Result<PngHeader, ImageError> {
     validate_dimensions(width, height)?;
     let bit_depth = data[8];
     let color_type = data[9];
-    if data[10] != 0 || data[11] != 0 || data[12] != 0 || bit_depth != 8 {
+    if data[10] != 0 || data[11] != 0 || data[12] != 0 {
+        return Err(ImageError::UnsupportedFormat);
+    }
+    let supported_depth = match color_type {
+        0 | 3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        2 | 4 | 6 => bit_depth == 8,
+        _ => false,
+    };
+    if !supported_depth {
         return Err(ImageError::UnsupportedFormat);
     }
     let channels = match color_type {
@@ -270,6 +285,7 @@ fn parse_png_ihdr(data: &[u8]) -> Result<PngHeader, ImageError> {
     Ok(PngHeader {
         width,
         height,
+        bit_depth,
         color_type,
         channels,
     })
@@ -277,13 +293,10 @@ fn parse_png_ihdr(data: &[u8]) -> Result<PngHeader, ImageError> {
 
 fn unfilter_png(
     raw: &[u8],
-    width: usize,
     height: usize,
-    channels: usize,
+    row_bytes: usize,
+    filter_bpp: usize,
 ) -> Result<Vec<u8>, ImageError> {
-    let row_bytes = width
-        .checked_mul(channels)
-        .ok_or(ImageError::LimitExceeded)?;
     let mut out = vec![
         0_u8;
         row_bytes
@@ -296,8 +309,8 @@ fn unfilter_png(
         let source = &raw[y * stride + 1..y * stride + 1 + row_bytes];
         let row_start = y * row_bytes;
         for x in 0..row_bytes {
-            let left = if x >= channels {
-                out[row_start + x - channels]
+            let left = if x >= filter_bpp {
+                out[row_start + x - filter_bpp]
             } else {
                 0
             };
@@ -306,8 +319,8 @@ fn unfilter_png(
             } else {
                 0
             };
-            let up_left = if y > 0 && x >= channels {
-                out[row_start + x - row_bytes - channels]
+            let up_left = if y > 0 && x >= filter_bpp {
+                out[row_start + x - row_bytes - filter_bpp]
             } else {
                 0
             };
@@ -342,6 +355,36 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
+fn png_sample(row: &[u8], index: usize, bit_depth: u8) -> Result<u16, ImageError> {
+    if bit_depth == 8 {
+        return row
+            .get(index)
+            .map(|&byte| u16::from(byte))
+            .ok_or(ImageError::InvalidFormat);
+    }
+    let bits = usize::from(bit_depth);
+    let bit_index = index.checked_mul(bits).ok_or(ImageError::LimitExceeded)?;
+    let byte = *row.get(bit_index / 8).ok_or(ImageError::InvalidFormat)?;
+    let shift = 8 - bits - (bit_index % 8);
+    let mask = (1_u16 << bits) - 1;
+    Ok(u16::from((byte >> shift) & mask as u8))
+}
+
+fn scale_gray(value: u16, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => {
+            if value == 0 {
+                0
+            } else {
+                255
+            }
+        }
+        2 => (value * 85) as u8,
+        4 => (value * 17) as u8,
+        _ => value as u8,
+    }
+}
+
 fn expand_png(
     pixels: &[u8],
     header: &PngHeader,
@@ -350,48 +393,56 @@ fn expand_png(
 ) -> Result<Vec<u8>, ImageError> {
     let width = header.width as usize;
     let height = header.height as usize;
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    match header.color_type {
-        0 => {
-            let transparent = if transparency.len() >= 2 {
-                Some(u16::from(transparency[0]) * 256 + u16::from(transparency[1]))
-            } else {
-                None
-            };
-            for &gray in pixels {
-                let a = if transparent == Some(u16::from(gray)) {
-                    0
-                } else {
-                    255
-                };
-                rgba.extend_from_slice(&[gray, gray, gray, a]);
-            }
-        }
-        2 => {
-            for pixel in pixels.chunks_exact(3) {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
-        }
-        3 => {
-            let palette = palette.ok_or(ImageError::InvalidFormat)?;
-            for &index in pixels {
-                let color = palette
-                    .get(usize::from(index))
-                    .ok_or(ImageError::InvalidFormat)?;
-                let alpha = transparency.get(usize::from(index)).copied().unwrap_or(255);
-                rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
-            }
-        }
-        4 => {
-            for pixel in pixels.chunks_exact(2) {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-        }
-        6 => rgba.extend_from_slice(pixels),
-        _ => return Err(ImageError::UnsupportedFormat),
-    }
-    if rgba.len() != width * height * 4 {
+    let bits_per_pixel = header.channels * usize::from(header.bit_depth);
+    let row_bytes = (width * bits_per_pixel + 7) / 8;
+    if pixels.len() != row_bytes * height {
         return Err(ImageError::InvalidFormat);
+    }
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    let transparent_gray = if header.color_type == 0 && transparency.len() >= 2 {
+        Some(u16::from(transparency[0]) * 256 + u16::from(transparency[1]))
+    } else {
+        None
+    };
+    for y in 0..height {
+        let row = &pixels[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..width {
+            match header.color_type {
+                0 => {
+                    let raw = png_sample(row, x, header.bit_depth)?;
+                    let gray = scale_gray(raw, header.bit_depth);
+                    let alpha = if transparent_gray == Some(raw) {
+                        0
+                    } else {
+                        255
+                    };
+                    rgba.extend_from_slice(&[gray, gray, gray, alpha]);
+                }
+                2 => {
+                    let base = x * 3;
+                    let pixel = row.get(base..base + 3).ok_or(ImageError::InvalidFormat)?;
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
+                3 => {
+                    let palette = palette.ok_or(ImageError::InvalidFormat)?;
+                    let index = usize::from(png_sample(row, x, header.bit_depth)?);
+                    let color = palette.get(index).ok_or(ImageError::InvalidFormat)?;
+                    let alpha = transparency.get(index).copied().unwrap_or(255);
+                    rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
+                }
+                4 => {
+                    let base = x * 2;
+                    let pixel = row.get(base..base + 2).ok_or(ImageError::InvalidFormat)?;
+                    rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+                }
+                6 => {
+                    let base = x * 4;
+                    let pixel = row.get(base..base + 4).ok_or(ImageError::InvalidFormat)?;
+                    rgba.extend_from_slice(pixel);
+                }
+                _ => return Err(ImageError::UnsupportedFormat),
+            }
+        }
     }
     Ok(rgba)
 }
@@ -1158,6 +1209,34 @@ mod tests {
         );
         let texture = decode_png(&bytes).unwrap();
         assert_eq!(texture.rgba8, vec![255, 0, 0, 128, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn decodes_low_bit_depth_palette_and_grayscale_png() {
+        let indexed = build_png(
+            3,
+            1,
+            3,
+            4,
+            0,
+            Some(&[255, 0, 0, 0, 255, 0, 0, 0, 255]),
+            Some(&[128]),
+            &[0, 0x12, 0x00],
+        );
+        assert_eq!(
+            decode_png(&indexed).unwrap().rgba8,
+            vec![0, 255, 0, 255, 0, 0, 255, 255, 255, 0, 0, 128]
+        );
+        let gray1 = build_png(4, 1, 0, 1, 0, None, None, &[0, 0xa0]);
+        assert_eq!(
+            decode_png(&gray1).unwrap().rgba8,
+            vec![255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255]
+        );
+        let gray2 = build_png(2, 1, 0, 2, 0, None, None, &[0, 0x70]);
+        assert_eq!(
+            decode_png(&gray2).unwrap().rgba8,
+            vec![85, 85, 85, 255, 255, 255, 255, 255]
+        );
     }
 
     #[test]

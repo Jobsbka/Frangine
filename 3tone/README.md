@@ -94,7 +94,7 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
 | `game.rs`, `ui.rs`, `input.rs`, `examples.rs` | Scene/objects, game loop, input state, Doodle Jump sample |
 | `headless.rs` | Software renderer, virtual host, offline audio, `HeadlessPlatform` |
 | `platform.rs` | Platform-neutral contracts and backend selection |
-| `platform_gl.rs` | Shared fixed-function OpenGL renderer used by WGL and GLX contexts |
+| `platform_gl.rs` | Shared OpenGL renderer used by WGL and GLX contexts: GLSL 120 standard material shader path with fixed-function fallback |
 | `platform_win32.rs`, `platform_wasapi.rs` | Hand-written Win32/WGL and WASAPI FFI adapters |
 | `platform_x11.rs`, `platform_alsa.rs` | Hand-written X11/GLX and ALSA FFI adapters |
 | `native.rs` | `NativeHost`, `ClearApp`, `SceneApp`: portable game loop, resource uploads, and command-buffer drawing |

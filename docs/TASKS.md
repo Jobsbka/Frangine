@@ -22,7 +22,8 @@
 | T-021 | Процедурная текстура шума (NoiseTexture) | P2 | done | `docs/tasks/T-021-noise-texture.md` | Принято локально 29.12.2026, 17 тестов nodes |
 | T-022 | Валидация и запись RenderScene в CommandBuffer | P1 | done | `docs/tasks/T-022-render-scene-record.md` | Принято локально 29.12.2026, 4 теста render |
 | T-023 | Атлас глифов шрифта (FontAtlas) | P2 | done | `docs/tasks/T-023-font-atlas.md` | Принято локально 29.12.2026, 4 теста font |
-| T-024 | Шейдерный путь в GL-рендерере с fallback | P1 | in-progress | — | Выполняет субагент 29.12.2026 (~23:31): только `platform_gl.rs` |
+| T-024 | Шейдерный путь в GL-рендерере с fallback | P1 | review | `docs/tasks/T-024-gl-shader-path.md` | Принят локально; живой GL проверить в полном гейте ~02:40 |
+| T-027 | PNG 1/2/4-bit palette/gray | P1 | done | `docs/tasks/T-027-png-lowbit.md` | Принято локально 29.12.2026; реальный 4-bit PNG импортируется |
 | T-025 | Валидация команд CommandBuffer | P2 | done | `docs/tasks/T-025-command-validation.md` | Принято локально 29.12.2026 |
 | T-026 | Fix PNG dynamic Huffman + проверка на реальных PNG | P0 | done | `docs/tasks/T-026-png-dynamic-fix.md` | Bugfix 29.12.2026: реальные PNG декодируются; 10 тестов image |
 | T-004 | Декодер изображений (PNG/BMP/TGA) → `TextureAsset` | P1 | done | `docs/tasks/T-004-image-decode.md` | Принято 29.12.2026: `image.rs`, `AssetManager::load_texture_image`, тесты, гейты зелёные |
