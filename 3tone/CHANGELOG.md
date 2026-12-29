@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA renderables (`render.rs`, `headless.rs`): `Renderable.transform` is a
+  `Motor` pose, converted to a GPU `Mat4` only at `RenderScene::record`/
+  `record_scene` boundaries with typed validation (`TransformError`/
+  `RenderSceneError::InvalidTransform`) and transactional command recording.
 - GA camera (`render.rs`): `Camera` stores its pose as a `Motor` (camera-to-world)
   with cached view/projection boundary matrices, `pose()`/`set_pose()`,
   GA-driven `look_at` equivalent to the reference view matrix, and transactional

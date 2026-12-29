@@ -241,16 +241,26 @@ pub fn record_scene(
     scene: &RenderScene,
     color: [f32; 4],
 ) -> Result<usize, String> {
+    // Convert every motor pose before touching the buffer so invalid poses or
+    // overflow leave an existing command stream untouched.
+    let mut models = Vec::with_capacity(scene.renderables().len());
+    for renderable in scene.renderables() {
+        models.push(
+            renderable
+                .model_matrix()
+                .map_err(|error| error.to_string())?,
+        );
+    }
     buffer.begin().map_err(|error| error.to_string())?;
     buffer
         .push(DrawCommand::Clear { color, depth: 1.0 })
         .map_err(|error| error.to_string())?;
-    for renderable in scene.renderables() {
+    for (renderable, model) in scene.renderables().iter().zip(models) {
         buffer
             .push(DrawCommand::DrawIndexed {
                 mesh: renderable.mesh,
                 material: renderable.material,
-                model: renderable.transform,
+                model,
                 index_count: 0,
             })
             .map_err(|error| error.to_string())?;
@@ -916,11 +926,7 @@ mod tests {
         let mesh = arena.insert(()).unwrap();
         let material = arena.insert(()).unwrap();
         let mut scene = RenderScene::default();
-        scene.add(Renderable {
-            mesh,
-            material,
-            transform: [0.0; 16],
-        });
+        scene.add(Renderable::identity(mesh, material));
         let mut buffer = CommandBuffer::default();
         assert_eq!(
             record_scene(&mut buffer, &scene, [0.0, 0.0, 0.0, 1.0]).unwrap(),
@@ -952,15 +958,67 @@ mod tests {
         let mesh = arena.insert(()).unwrap();
         let material = arena.insert(()).unwrap();
         let mut scene = RenderScene::default();
-        scene.add(Renderable {
-            mesh,
-            material,
-            transform: [0.0; 16],
-        });
+        scene.add(Renderable::identity(mesh, material));
         let mut buffer = CommandBuffer::default();
         record_scene(&mut buffer, &scene, [0.0, 0.0, 0.0, 1.0]).unwrap();
         let mut renderer = HeadlessRenderer::default();
         assert!(buffer.execute(&mut renderer, [640, 480]).is_err());
+    }
+
+    #[test]
+    fn record_scene_converts_motor_pose_and_rejects_invalid_pose_transactionally() {
+        use crate::ga::{Motor, Pga3d};
+        use crate::render::Renderable;
+
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let pose = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.5, [1.0, -2.0, 3.0]).unwrap();
+        let mut scene = RenderScene::default();
+        scene.add(Renderable::new(mesh, material, pose));
+        let mut buffer = CommandBuffer::default();
+        assert_eq!(
+            record_scene(&mut buffer, &scene, [0.0, 0.0, 0.0, 1.0]).unwrap(),
+            1
+        );
+        assert_eq!(buffer.commands().len(), 2);
+        match &buffer.commands()[1] {
+            DrawCommand::DrawIndexed {
+                mesh: drawn_mesh,
+                material: drawn_material,
+                model,
+                index_count,
+            } => {
+                assert_eq!(*drawn_mesh, mesh);
+                assert_eq!(*drawn_material, material);
+                assert_eq!(*index_count, 0);
+                let expected = pose.to_matrix().unwrap();
+                for index in 0..16 {
+                    assert!((model[index] - expected[index]).abs() <= 1e-6);
+                }
+            }
+            _ => panic!("expected DrawIndexed command"),
+        }
+
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = 1.0;
+        coeffs[9] = 2.0e38;
+        let huge = Motor::from_multivector(Pga3d::from_coefficients(coeffs).unwrap()).unwrap();
+        let mut invalid = RenderScene::default();
+        invalid.add(Renderable::new(mesh, material, huge));
+
+        let mut existing = CommandBuffer::default();
+        existing.begin().unwrap();
+        existing
+            .push(DrawCommand::Clear {
+                color: [0.5, 0.25, 0.125, 1.0],
+                depth: 1.0,
+            })
+            .unwrap();
+        existing.end().unwrap();
+        let before = existing.commands().to_vec();
+        assert!(record_scene(&mut existing, &invalid, [0.0, 0.0, 0.0, 1.0]).is_err());
+        assert_eq!(existing.commands(), before.as_slice());
     }
 
     #[test]

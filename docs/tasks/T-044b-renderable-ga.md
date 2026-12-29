@@ -1,7 +1,22 @@
 # T-044b — Renderable/RenderScene на GA-моторах
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0 (миграция 3D на GA,
-ADR-011 п.5, T-044). Зависит от T-040/T-043/T-044a (done).
+Статус: done (принято 30.12.2026; полные гейты — в конце смены). P0
+(миграция 3D на GA, ADR-011 п.5, T-044). Зависит от T-040/T-043/T-044a (done).
+Получено: 2026-12-30 00:05 GMT+3. Возвращено: 2026-12-30 00:06 GMT+3.
+Длительность (факт): 1 мин.
+
+## Результат приёмки
+- `render.rs`: `Renderable.transform: Motor` (object-to-world, источник
+  истины), `Renderable::new/identity/model_matrix`, `TransformError`
+  (`InvalidPose`/`NonFiniteMatrix`), `RenderSceneError::InvalidTransform`;
+  `RenderScene::validate` проверяет представимость позы; `record` получает
+  GPU-матрицу `motor.to_matrix()` до записи в `CommandBuffer` (транзакционно,
+  ошибки overflow/невалидной позы без мутации буфера).
+- `headless.rs::record_scene` использует `model_matrix()` с транзакционной
+  проверкой; тесты обновлены/добавлены (identity/translation/rotation/
+  composition, эквивалентность apply_point, overflow, порядок команд).
+- GPU-контракты `DrawCommand`/`Renderer`/`Mat4` не менялись; 2D `Transform2D`
+  не трогался; `cargo test --lib` — 210 passed.
 
 ## Цель
 Хранить трансформ `Renderable` как `Motor` (rigid pose объект-в-мир), а

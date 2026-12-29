@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::assets::{MeshAsset, TextureAsset};
-use crate::ga::Motor;
+use crate::ga::{GaError, Motor};
 use crate::resource::ResourceHandle;
 
 pub type Mat4 = [f32; 16];
@@ -47,6 +47,24 @@ impl fmt::Display for CameraError {
     }
 }
 impl std::error::Error for CameraError {}
+
+/// Error converting a renderable's GA motor pose into the GPU-boundary model matrix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransformError {
+    /// The stored motor is not a usable rigid pose for matrix conversion.
+    InvalidPose(GaError),
+    /// Pose conversion overflowed `f32` range or produced a non-finite matrix entry.
+    NonFiniteMatrix,
+}
+impl fmt::Display for TransformError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPose(error) => write!(f, "invalid motor pose: {error}"),
+            Self::NonFiniteMatrix => f.write_str("motor pose produces a non-finite model matrix"),
+        }
+    }
+}
+impl std::error::Error for TransformError {}
 
 /// Camera with a `PGA3D` motor pose mapping camera-local coordinates to world space.
 ///
@@ -314,11 +332,51 @@ impl<T: Renderer + ?Sized> Renderer for Box<T> {
     }
 }
 
+/// Scene object whose rigid object-to-world pose is stored as a `PGA3D` motor.
+///
+/// `transform` is the single source of truth. The column-major `Mat4` model matrix is
+/// derived only at the GPU boundary through [`Self::model_matrix`], for example while
+/// recording [`DrawCommand::DrawIndexed`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Renderable {
     pub mesh: ResourceHandle,
     pub material: ResourceHandle,
-    pub transform: Mat4,
+    /// Object-to-world rigid pose motor.
+    pub transform: Motor,
+}
+impl Renderable {
+    #[must_use]
+    pub fn new(mesh: ResourceHandle, material: ResourceHandle, transform: Motor) -> Self {
+        Self {
+            mesh,
+            material,
+            transform,
+        }
+    }
+
+    /// Renderable placed with the identity motor pose.
+    #[must_use]
+    pub fn identity(mesh: ResourceHandle, material: ResourceHandle) -> Self {
+        Self::new(mesh, material, Motor::identity())
+    }
+
+    /// Derive the column-major GPU model matrix from the motor pose.
+    ///
+    /// Rejects invalid poses and `f32` overflow with a typed [`TransformError`] and
+    /// leaves the renderable unchanged.
+    pub fn model_matrix(&self) -> Result<Mat4, TransformError> {
+        if !self.transform.multivector().is_finite() {
+            return Err(TransformError::InvalidPose(GaError::NonFinite));
+        }
+        let matrix = self.transform.to_matrix().map_err(|error| match error {
+            GaError::NonFinite => TransformError::NonFiniteMatrix,
+            other => TransformError::InvalidPose(other),
+        })?;
+        if !matrix.iter().all(|value| value.is_finite()) {
+            return Err(TransformError::NonFiniteMatrix);
+        }
+        Ok(matrix)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -329,16 +387,28 @@ pub struct RenderScene {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderSceneError {
     NonFiniteTransform(usize),
+    InvalidTransform(usize, GaError),
     UnknownMesh(ResourceHandle),
     InvalidClearColor,
     InvalidDepth,
     CommandBuffer(CommandBufferError),
+}
+impl RenderSceneError {
+    fn from_transform(index: usize, error: TransformError) -> Self {
+        match error {
+            TransformError::NonFiniteMatrix => Self::NonFiniteTransform(index),
+            TransformError::InvalidPose(source) => Self::InvalidTransform(index, source),
+        }
+    }
 }
 impl fmt::Display for RenderSceneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonFiniteTransform(index) => {
                 write!(f, "renderable {index} has a non-finite transform")
+            }
+            Self::InvalidTransform(index, error) => {
+                write!(f, "renderable {index} has an invalid transform: {error}")
             }
             Self::UnknownMesh(handle) => {
                 write!(f, "renderable references unknown mesh {handle:?}")
@@ -368,18 +438,21 @@ impl RenderScene {
         self.renderables.clear();
     }
 
-    /// Validate every renderable transform before any command is recorded.
+    /// Validate every renderable pose can produce a finite model matrix before any
+    /// command is recorded.
     pub fn validate(&self) -> Result<(), RenderSceneError> {
         for (index, renderable) in self.renderables.iter().enumerate() {
-            if !renderable.transform.iter().all(|value| value.is_finite()) {
-                return Err(RenderSceneError::NonFiniteTransform(index));
-            }
+            renderable
+                .model_matrix()
+                .map_err(|error| RenderSceneError::from_transform(index, error))?;
         }
         Ok(())
     }
 
     /// Record a complete frame (camera, clear, indexed draws) into the command buffer.
     ///
+    /// Each motor pose is converted to its GPU-boundary model matrix before recording
+    /// starts, so any pose or `index_count` error leaves the buffer untouched.
     /// `index_count` resolves the triangle index count for each mesh handle; returning
     /// `None` rejects the scene before buffer recording starts.
     pub fn record(
@@ -398,13 +471,16 @@ impl RenderScene {
         }
         self.validate()?;
         let mut draws = Vec::with_capacity(self.renderables.len());
-        for renderable in &self.renderables {
+        for (index, renderable) in self.renderables.iter().enumerate() {
             let count = index_count(renderable.mesh)
                 .ok_or(RenderSceneError::UnknownMesh(renderable.mesh))?;
+            let model = renderable
+                .model_matrix()
+                .map_err(|error| RenderSceneError::from_transform(index, error))?;
             draws.push(DrawCommand::DrawIndexed {
                 mesh: renderable.mesh,
                 material: renderable.material,
-                model: renderable.transform,
+                model,
                 index_count: count,
             });
         }
@@ -622,16 +698,8 @@ mod tests {
         let handle_b = arena.insert(()).unwrap();
         let material = arena.insert(()).unwrap();
         let mut scene = RenderScene::default();
-        scene.add(Renderable {
-            mesh: handle_a,
-            material,
-            transform: identity(),
-        });
-        scene.add(Renderable {
-            mesh: handle_b,
-            material,
-            transform: identity(),
-        });
+        scene.add(Renderable::identity(handle_a, material));
+        scene.add(Renderable::identity(handle_b, material));
         let camera = Camera::default();
         let mut buffer = CommandBuffer::default();
         let recorded = scene
@@ -654,13 +722,11 @@ mod tests {
         assert!(matches!(buffer.commands()[1], DrawCommand::Clear { .. }));
 
         let mut bad = RenderScene::default();
-        let mut transform = identity();
-        transform[0] = f32::NAN;
-        bad.add(Renderable {
-            mesh: handle_a,
+        bad.add(Renderable::new(
+            handle_a,
             material,
-            transform,
-        });
+            huge_translation_motor(),
+        ));
         let mut untouched = CommandBuffer::default();
         assert!(matches!(
             bad.record(&mut untouched, &camera, [0.0; 4], 1.0, |_| Some(3)),
@@ -717,6 +783,13 @@ mod tests {
             matrix[1] * point[0] + matrix[5] * point[1] + matrix[9] * point[2] + matrix[13],
             matrix[2] * point[0] + matrix[6] * point[1] + matrix[10] * point[2] + matrix[14],
         ]
+    }
+
+    fn huge_translation_motor() -> Motor {
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = 1.0;
+        coeffs[9] = 2.0e38;
+        Motor::from_multivector(crate::ga::Pga3d::from_coefficients(coeffs).unwrap()).unwrap()
     }
 
     fn reference_look_at(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
@@ -933,5 +1006,167 @@ mod tests {
             _ => panic!("expected SetCamera command"),
         }
         assert!(matches!(buffer.commands()[1], DrawCommand::Clear { .. }));
+    }
+
+    #[test]
+    fn renderable_model_matrix_matches_motor_pose_and_point_application() {
+        let mut arena = ResourceArena::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let parent = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.75, [2.0, -1.0, 4.0]).unwrap();
+        let local = Motor::translation(0.5, 1.5, -2.0)
+            .unwrap()
+            .compose(&Motor::rotation([1.0, 0.0, 0.0], -0.4).unwrap())
+            .unwrap();
+        let composed = parent.compose(&local).unwrap();
+        let probes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.5, -2.0, 3.25],
+        ];
+        for motor in [
+            Motor::identity(),
+            Motor::translation(1.5, -2.0, 3.25).unwrap(),
+            Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap(),
+            composed,
+        ] {
+            let renderable = Renderable::new(mesh, material, motor);
+            assert_eq!(renderable.mesh, mesh);
+            assert_eq!(renderable.material, material);
+            assert_eq!(renderable.transform, motor);
+
+            let matrix = renderable.model_matrix().unwrap();
+            let expected = motor.to_matrix().unwrap();
+            assert_matrix_close(&matrix, &expected, 1e-6);
+            for probe in probes {
+                assert_point_close(
+                    transform_point(&matrix, probe),
+                    motor.apply_point(probe).unwrap(),
+                    2e-4,
+                );
+            }
+        }
+
+        let identity_renderable = Renderable::identity(mesh, material);
+        assert_eq!(identity_renderable.transform, Motor::identity());
+        assert_matrix_close(
+            &identity_renderable.model_matrix().unwrap(),
+            &identity(),
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn render_scene_record_uses_motor_model_matrices_in_order() {
+        let mut arena = ResourceArena::new();
+        let mesh_a = arena.insert(()).unwrap();
+        let mesh_b = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let translation = Motor::translation(2.0, -3.0, 4.5).unwrap();
+        let rotation = Motor::rotation([0.0, 1.0, 0.0], 0.9).unwrap();
+        let composed = translation.compose(&rotation).unwrap();
+        let mut scene = RenderScene::default();
+        scene.add(Renderable::new(mesh_a, material, translation));
+        scene.add(Renderable::new(mesh_b, material, composed));
+        scene.validate().unwrap();
+
+        let camera = Camera::default();
+        let mut buffer = CommandBuffer::default();
+        let recorded = scene
+            .record(&mut buffer, &camera, [0.0, 0.0, 0.0, 1.0], 1.0, |handle| {
+                if handle == mesh_a {
+                    Some(3)
+                } else {
+                    Some(6)
+                }
+            })
+            .unwrap();
+        assert_eq!(recorded, 2);
+        assert_eq!(buffer.commands().len(), 4);
+        match &buffer.commands()[2] {
+            DrawCommand::DrawIndexed {
+                mesh,
+                material: command_material,
+                model,
+                index_count,
+            } => {
+                assert_eq!(*mesh, mesh_a);
+                assert_eq!(*command_material, material);
+                assert_eq!(*index_count, 3);
+                assert_matrix_close(model, &translation.to_matrix().unwrap(), 1e-6);
+                let probe = [0.25, -1.5, 2.0];
+                assert_point_close(
+                    transform_point(model, probe),
+                    translation.apply_point(probe).unwrap(),
+                    2e-4,
+                );
+            }
+            _ => panic!("expected DrawIndexed command"),
+        }
+        match &buffer.commands()[3] {
+            DrawCommand::DrawIndexed {
+                mesh,
+                model,
+                index_count,
+                ..
+            } => {
+                assert_eq!(*mesh, mesh_b);
+                assert_eq!(*index_count, 6);
+                assert_matrix_close(model, &composed.to_matrix().unwrap(), 1e-6);
+                let probe = [-0.75, 2.25, 0.5];
+                assert_point_close(
+                    transform_point(model, probe),
+                    composed.apply_point(probe).unwrap(),
+                    2e-4,
+                );
+            }
+            _ => panic!("expected DrawIndexed command"),
+        }
+    }
+
+    #[test]
+    fn renderable_rejects_overflowing_pose_without_mutating_command_buffer() {
+        let mut arena = ResourceArena::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let renderable = Renderable::new(mesh, material, huge_translation_motor());
+        assert_eq!(
+            renderable.model_matrix(),
+            Err(TransformError::NonFiniteMatrix)
+        );
+
+        let mut scene = RenderScene::default();
+        scene.add(Renderable::identity(mesh, material));
+        scene.add(renderable);
+        assert_eq!(
+            scene.validate(),
+            Err(RenderSceneError::NonFiniteTransform(1))
+        );
+
+        let invalid = RenderSceneError::InvalidTransform(0, GaError::InvalidMotor);
+        assert!(invalid.to_string().contains("invalid transform"));
+
+        let mut buffer = CommandBuffer::default();
+        buffer.begin().unwrap();
+        buffer
+            .push(DrawCommand::Clear {
+                color: [0.25, 0.5, 0.75, 1.0],
+                depth: 1.0,
+            })
+            .unwrap();
+        buffer.end().unwrap();
+        let before = buffer.commands().to_vec();
+        let camera = Camera::default();
+        assert_eq!(
+            scene.record(&mut buffer, &camera, [0.0; 4], 1.0, |_| Some(3)),
+            Err(RenderSceneError::NonFiniteTransform(1))
+        );
+        assert_eq!(buffer.commands(), before.as_slice());
+        assert_eq!(
+            TransformError::NonFiniteMatrix.to_string(),
+            "motor pose produces a non-finite model matrix"
+        );
     }
 }
