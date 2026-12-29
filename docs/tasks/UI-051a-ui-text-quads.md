@@ -1,6 +1,34 @@
 # UI-051a — Текст для UI: глифовые квады, TextShaper facade, DPI
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 00:28 GMT+3. Возвращено: 2026-12-30 00:30
+GMT+3. Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `ui_text.rs`: `TextShapeRequest` (логические единицы, DPI, цвет, лимиты),
+  `TextQuad { rect, uv, color, glyph }`, `ShapedText { quads, atlas: FontAtlas,
+  width/height/line_height, lines, font_size, dpi_scale }`, `UiTextError:
+  Display + Error + source`, `TextShaper` (object-safe) + `BasicTextShaper` +
+  `shape_text`.
+- Алгоритм: валидация `font_size/dpi/max_width/atlas_max_width/длины текста`;
+  `layout_text(font, text, pixel_size, max_width*dpi)` (кернинг/переносы/
+  новые строки); `FontAtlas::build_atlas` по детерминированному `BTreeSet`
+  символов с `glyph.is_some()`; квады `(glyph.x + left)/dpi`,
+  `(baseline_y - top)/dpi`, UV по атласу; пропуск пробелов/отсутствующих/
+  нулевых глифов (advance уже в layout); проверка finite/UV `[0,1]`/метрик;
+  лимиты `MAX_TEXT_CHARS=16_384`, `MAX_QUADS=65_536`, DPI `0.25..=8`,
+  `MAX_PIXEL_SIZE=1024`.
+- 13 тестов (AV-кернинг/позиции/UV, пробелы/пустой/отсутствующий/смешанный
+  текст, многострочность, DPI 1/2 и согласие с `layout_text`/
+  `render_text_layout`, переносы, цвет, ошибки/границы, Display/source,
+  детерминизм, UV `[0,1]`, порядок, полиморфизм `&dyn TextShaper`);
+  `cargo test --lib ui_text::` — 13 passed; всего 276 lib-тестов;
+  `cargo clippy --lib --tests -- -D warnings` — 0 ошибок.
+- Задокументированные ограничения: базовый шейпер — латиница/кириллица с
+  `kern`; сложный shaping подключается позже через `TextShaper`; атлас
+  пересобирается на вызов без кэша (UI-054/`ui_theme`); квады — логические
+  float, пиксельное округление на границе рендера; `MAX_QUADS` —
+  defense-in-depth для будущих шейперов.
 Основание: `docs/UI_RESEARCH.md` (5-слойный текст; латиница/кириллица;
 TextShaper facade для сложных скриптов), `docs/ADR/ADR-012-ui-systems.md`,
 `docs/tasks/UI-051-057-plan.md` (UI-051). Зависит от T-006/T-018/T-051a

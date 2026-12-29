@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- UI glyph quads (`ui_text.rs`): `TextShaper` facade and `BasicTextShaper`
+  shaping `Font`/`layout_text`/`FontAtlas` into logical-pixel glyph quads with
+  normalized UVs, RGBA color, DPI-aware raster size, wrapping/kerning, typed
+  errors and limits (Latin/Cyrillic now, complex shaping later via facade).
 - GA geometric lighting PoC (`ga_lighting.rs`): deterministic CPU "light ×
   geometry/material" operator — GA triangle planes/normals, point/directional
   lights, Lambert diffuse and Blinn-Phong specular via geometric products,

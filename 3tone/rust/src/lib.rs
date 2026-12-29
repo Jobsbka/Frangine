@@ -65,6 +65,7 @@ pub mod shader;
 pub mod spatial;
 pub mod types;
 pub mod ui;
+pub mod ui_text;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
 
 /// Stable identifier assigned to a node for the lifetime of a graph.

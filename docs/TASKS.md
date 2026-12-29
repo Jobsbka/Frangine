@@ -53,7 +53,7 @@
 | T-052 | GA-поля: тайлы/параллельная обработка/профилирование/GPU-граница | P2 | todo | `docs/GA_OBJECT_ALGEBRA.md` | После T-047/T-048 |
 | UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | in-progress | `docs/tasks/UI-050-ui-core.md` | ADR-012; передан Arena Agent 29.12.2026 (ветка arena/...) |
 | UI-051..057 | Текст UI, ui_immediate, dock, ui_render, ui_hud, HUD animation, node_editor | P0/P1 | todo | `docs/tasks/UI-051-057-plan.md` | План/ТЗ после UI-050 |
-| UI-051 | Текст для UI: FontAtlas/layout_text → глифовые квады, TextShaper facade, DPI | P0 | in-progress | `docs/tasks/UI-051a-ui-text-quads.md` | Субагент 30.12.2026 (~00:29); `ui_text.rs`, не зависит от UI-050 |
+| UI-051 | Текст для UI: FontAtlas/layout_text → глифовые квады, TextShaper facade, DPI | P0 | done | `docs/tasks/UI-051a-ui-text-quads.md` | Принято 30.12.2026; `ui_text.rs`, 13 тестов, 276 lib-тестов |
 | T-051a | Кернинг шрифта: парсер `kern` format 0 + учёт в `ui::layout_text`/`render_text` | P1 | done | `docs/tasks/T-051a-font-kerning.md` | Принято 30.12.2026; 245 lib-тестов |
 | UI-052 | `ui_immediate`: Context/Ui/Memory, базовые виджеты, фокус/шорткаты | P0 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-050/051 |
 | UI-053 | `dock`: split-дерево, PanelId, tabs, drag/resize/close, JSON persistence | P1 | todo | `docs/UI_RESEARCH.md` | Зависит от UI-052 |
