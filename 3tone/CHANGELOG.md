@@ -75,6 +75,12 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Geometric Algebra core (`ga.rs`): dependency-free allocation-free `Pga3d`
+  (16 coefficients), generated blade product rules for `Ga10`/`Ga11`/`Cga3d`,
+  geometric product, wedge, left contraction, reverse/involute/conjugate,
+  grade extraction, norm/normalize, `Motor` (translation/rotation/from
+  axis-angle/compose/inverse/matrix/quaternion/slerp/sandwich), PGA point/
+  vector/plane conversions, typed `GaError` validation, and 15 algebraic tests.
 - Shader source layer (`shader.rs`): GLSL 110/120 validation,
   `ShaderProgram::reflect`, deterministic `ShaderLibrary`, and standard material
   program generation (`standard_material_shader`) matching the vertex/UV/albedo/
