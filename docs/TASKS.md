@@ -39,9 +39,9 @@
 | T-040 | GA ядро: PGA3D + базовые сигнатуры, моторы, конверсии | P0 | done | `docs/tasks/T-040-ga-core.md` | Принято 29.12.2026; 15 тестов ga, 31 pub API |
 | T-041 | GA-узлы графа и Value (ConstantMultivector/GeometricProduct/Wedge/VersorTransform/ConstructMotor/Slerp/TransformPoint) | P0 | todo | `docs/tasks/T-041-ga-nodes.md` | Готово ТЗ, зависит от T-040 (done) |
 | T-042 | Интеграция GA в spatial (позы моторов), Doppler/скорость звука | P0 | todo | — | Зависит от T-040 |
-| T-043 | Границы math.rs ↔ GA: документированные конверсии/адаптеры, тесты эквивалентности; запрет новых quaternion/vector-центричных API | P0 | todo | — | ADR-011 п.6 |
-| T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | todo | — | ADR-011 п.5 |
-| T-045 | Миграция звука/пространственных формул на GA (позы, направления, затухание, панорама) | P0 | todo | — | ADR-011 п.5 |
+| T-043 | Границы math.rs ↔ GA: документированные конверсии/адаптеры, тесты эквивалентности; запрет новых quaternion/vector-центричных API | P0 | todo | `docs/tasks/T-043-ga-boundary.md` | ADR-011 п.6; после T-041 |
+| T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | todo | `docs/tasks/T-044-ga-scene-camera.md` | ADR-011 п.5; черновик, декомпозиция после T-043 |
+| T-045 | Миграция звука/пространственных формул на GA (позы, направления, затухание, панорама) | P0 | todo | `docs/tasks/T-045-ga-audio.md` | ADR-011 п.5; после T-043 |
 | T-046 | GA в DSL/редакторе/узлах (мультивекторы как первоклассные значения) | P1 | todo | — | ADR-011 п.5 |
 | T-030 | UI-модель и draw list (CPU): items, z-order, visibleMode, hit-test, layout | P1 | todo | `docs/tasks/T-030-ui-model.md` | Идея из легаси `nodes/uin` |
 | T-030b | UI Renderer adapter (headless + GL) | P1 | todo | `docs/tasks/T-030b-ui-renderer.md` | Зависит от T-030 |
