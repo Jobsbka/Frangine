@@ -488,8 +488,8 @@ impl Font {
                     result.push(point);
                     continue;
                 }
-                let x = point.x as f32 * scale_x + point.y as f32 * skew + dx as f32;
-                let y = point.y as f32 * scale_y + dy as f32;
+                let x = point.x as f32 * scale_x + point.y as f32 * skew + f32::from(dx);
+                let y = point.y as f32 * scale_y + f32::from(dy);
                 result.push(GlyphPoint {
                     x: x.round() as i32,
                     y: y.round() as i32,
@@ -528,6 +528,13 @@ pub struct FontAtlas {
     pub texture: TextureAsset,
 }
 
+struct AtlasPlacement {
+    ch: char,
+    x: u32,
+    y: u32,
+    bitmap: GlyphBitmap,
+}
+
 impl Font {
     /// Rasterize and shelf-pack the requested characters into one RGBA8 atlas page.
     ///
@@ -550,12 +557,6 @@ impl Font {
             if !matches!(ch, '\n' | '\r') {
                 unique.insert(ch);
             }
-        }
-        struct Placement {
-            ch: char,
-            x: u32,
-            y: u32,
-            bitmap: GlyphBitmap,
         }
         let mut placements = Vec::new();
         let mut cursor_x = 0_u32;
@@ -581,7 +582,7 @@ impl Font {
                 let next_width = cursor_x.saturating_add(w);
                 used_width = used_width.max(next_width);
                 row_height = row_height.max(h);
-                placements.push(Placement {
+                placements.push(AtlasPlacement {
                     ch,
                     x: cursor_x,
                     y: cursor_y,
@@ -589,7 +590,7 @@ impl Font {
                 });
                 cursor_x = cursor_x.checked_add(w + 1).ok_or(FontError::InvalidSize)?;
             } else {
-                placements.push(Placement {
+                placements.push(AtlasPlacement {
                     ch,
                     x: cursor_x,
                     y: cursor_y,

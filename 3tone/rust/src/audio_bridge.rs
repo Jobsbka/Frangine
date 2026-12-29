@@ -423,10 +423,12 @@ fn vector3(node: &Node, id: NodeId, name: &str) -> Result<Option<[f32; 3]>, Audi
     }
 }
 
+type ListenerOrientation = ([f32; 3], [f32; 3]);
+
 fn listener_orientation(
     node: &Node,
     id: NodeId,
-) -> Result<Option<([f32; 3], [f32; 3])>, AudioBridgeError> {
+) -> Result<Option<ListenerOrientation>, AudioBridgeError> {
     let forward = vector3(node, id, "listenerForward")?;
     let up = vector3(node, id, "listenerUp")?;
     match (forward, up) {

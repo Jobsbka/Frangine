@@ -405,28 +405,7 @@ impl MeshAsset {
         {
             return Err(AssetError::InvalidFormat);
         }
-        let magic = &bytes[..8];
-        let (header_len, has_normals) = if magic == MESH_MAGIC_V2 {
-            (MESH_HEADER_BYTES_V2, false)
-        } else if magic == MESH_MAGIC_V3 {
-            if bytes.len() < MESH_HEADER_BYTES_V3 {
-                return Err(AssetError::InvalidFormat);
-            }
-            let flags = u32::from_le_bytes(
-                bytes[16..20]
-                    .try_into()
-                    .map_err(|_| AssetError::InvalidFormat)?,
-            );
-            if flags & !MESH_FLAG_NORMALS != 0 {
-                return Err(AssetError::InvalidFormat);
-            }
-            (
-                MESH_HEADER_BYTES_V3,
-                flags & MESH_FLAG_NORMALS == MESH_FLAG_NORMALS,
-            )
-        } else {
-            return Err(AssetError::UnsupportedFormat);
-        };
+        let (header_len, has_normals) = parse_mesh_header(bytes)?;
         let vertices_len = u32::from_le_bytes(
             bytes[8..12]
                 .try_into()
@@ -501,6 +480,31 @@ impl MeshAsset {
             Ok(mesh)
         }
     }
+}
+
+fn parse_mesh_header(bytes: &[u8]) -> Result<(usize, bool), AssetError> {
+    let magic = &bytes[..8];
+    if magic == MESH_MAGIC_V2 {
+        return Ok((MESH_HEADER_BYTES_V2, false));
+    }
+    if magic != MESH_MAGIC_V3 {
+        return Err(AssetError::UnsupportedFormat);
+    }
+    if bytes.len() < MESH_HEADER_BYTES_V3 {
+        return Err(AssetError::InvalidFormat);
+    }
+    let flags = u32::from_le_bytes(
+        bytes[16..20]
+            .try_into()
+            .map_err(|_| AssetError::InvalidFormat)?,
+    );
+    if flags & !MESH_FLAG_NORMALS != 0 {
+        return Err(AssetError::InvalidFormat);
+    }
+    Ok((
+        MESH_HEADER_BYTES_V3,
+        flags & MESH_FLAG_NORMALS == MESH_FLAG_NORMALS,
+    ))
 }
 
 fn validate_mesh_data(vertices: &[Vertex3], indices: &[u32]) -> Result<(), AssetError> {
@@ -661,7 +665,7 @@ impl AssetManager {
     pub fn search_paths(&self) -> Vec<PathBuf> {
         self.search_paths
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -686,7 +690,7 @@ impl AssetManager {
         let search_paths = self
             .search_paths
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for directory in search_paths.iter() {
             if let Some(resolved) = canonical_existing_file(&directory.join(path)) {
                 return Some(resolved);

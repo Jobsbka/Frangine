@@ -224,7 +224,7 @@ impl Scene {
     pub fn from_json(text: &str) -> Result<Self, SceneError> {
         let document = json::parse(text).map_err(json_scene_error)?;
         let root = expect_object(&document, &["schema_version", "next_id", "objects"])?;
-        let version = field(&root, "schema_version")
+        let version = field(root, "schema_version")
             .and_then(JsonValue::as_u64)
             .ok_or_else(|| serialization("missing schema_version"))?;
         if version != 1 {
@@ -232,10 +232,10 @@ impl Scene {
                 u32::try_from(version).unwrap_or(u32::MAX),
             ));
         }
-        let next_id = field(&root, "next_id")
+        let next_id = field(root, "next_id")
             .and_then(JsonValue::as_u64)
             .ok_or_else(|| serialization("missing next_id"))?;
-        let records = field(&root, "objects")
+        let records = field(root, "objects")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| serialization("missing objects"))?;
         let mut scene = Scene::new();
@@ -290,17 +290,17 @@ fn field<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonVa
 }
 fn parse_scene_object(value: &JsonValue) -> Result<GameObject, SceneError> {
     let entries = expect_object(value, &["id", "name", "transform", "active"])?;
-    let id = field(&entries, "id")
+    let id = field(entries, "id")
         .and_then(JsonValue::as_u64)
         .ok_or_else(|| serialization("invalid object id"))?;
-    let name = field(&entries, "name")
+    let name = field(entries, "name")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| serialization("invalid object name"))?;
-    let transform_entries = field(&entries, "transform")
+    let transform_entries = field(entries, "transform")
         .ok_or_else(|| serialization("missing object transform"))
         .and_then(|value| expect_object(value, &["x", "y", "rotation", "scale_x", "scale_y"]))?;
     let number = |key: &str| -> Result<f32, SceneError> {
-        let value = field(&transform_entries, key)
+        let value = field(transform_entries, key)
             .ok_or_else(|| serialization("missing transform component"))?;
         match value {
             JsonValue::Number(number)
@@ -311,7 +311,7 @@ fn parse_scene_object(value: &JsonValue) -> Result<GameObject, SceneError> {
             _ => Err(serialization("invalid transform component")),
         }
     };
-    let active = match field(&entries, "active") {
+    let active = match field(entries, "active") {
         Some(JsonValue::Bool(active)) => *active,
         _ => return Err(serialization("invalid object active flag")),
     };

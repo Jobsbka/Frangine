@@ -395,7 +395,7 @@ fn validate_version(stripped: &str) -> Result<(), ShaderError> {
         return Err(ShaderError::MissingVersion);
     };
     let first = after_directive.as_bytes().first().copied();
-    if first.is_some_and(|byte| is_ident_continue(byte)) {
+    if first.is_some_and(is_ident_continue) {
         return Err(ShaderError::MissingVersion);
     }
     let line_end = after_directive.find('\n').unwrap_or(after_directive.len());

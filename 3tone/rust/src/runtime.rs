@@ -141,27 +141,6 @@ impl Value {
                 })
                 .collect()
         };
-        let ga_coefficients = || -> Result<[f32; 16], JsonError> {
-            let array = payload.as_array().ok_or(JsonError::Type)?;
-            if array.len() != Pga3d::COEFFICIENT_COUNT {
-                return Err(JsonError::Type);
-            }
-            let mut coefficients = [0.0f32; Pga3d::COEFFICIENT_COUNT];
-            for (index, value) in array.iter().enumerate() {
-                let Json::Number(number) = value else {
-                    return Err(JsonError::Type);
-                };
-                if !number.is_finite() {
-                    return Err(JsonError::NonFinite);
-                }
-                let coefficient = *number as f32;
-                if !coefficient.is_finite() {
-                    return Err(JsonError::NonFinite);
-                }
-                coefficients[index] = coefficient;
-            }
-            Ok(coefficients)
-        };
         match kind {
             "bool" => match payload {
                 Json::Bool(value) => Ok(Self::Bool(*value)),
@@ -206,13 +185,13 @@ impl Value {
                     .map(Self::Bytes)
             }
             "pga3d" => {
-                let coefficients = ga_coefficients()?;
+                let coefficients = parse_pga_coefficients(payload)?;
                 Pga3d::from_coefficients(coefficients)
                     .map(Self::Pga3d)
                     .map_err(map_ga_json_error)
             }
             "motor" => {
-                let coefficients = ga_coefficients()?;
+                let coefficients = parse_pga_coefficients(payload)?;
                 let multivector =
                     Pga3d::from_coefficients(coefficients).map_err(map_ga_json_error)?;
                 Motor::from_multivector(multivector)
@@ -223,6 +202,29 @@ impl Value {
             _ => Err(JsonError::Type),
         }
     }
+}
+
+fn parse_pga_coefficients(payload: &json::Value) -> Result<[f32; 16], JsonError> {
+    use json::Value as Json;
+    let array = payload.as_array().ok_or(JsonError::Type)?;
+    if array.len() != Pga3d::COEFFICIENT_COUNT {
+        return Err(JsonError::Type);
+    }
+    let mut coefficients = [0.0f32; Pga3d::COEFFICIENT_COUNT];
+    for (index, value) in array.iter().enumerate() {
+        let Json::Number(number) = value else {
+            return Err(JsonError::Type);
+        };
+        if !number.is_finite() {
+            return Err(JsonError::NonFinite);
+        }
+        let coefficient = *number as f32;
+        if !coefficient.is_finite() {
+            return Err(JsonError::NonFinite);
+        }
+        coefficients[index] = coefficient;
+    }
+    Ok(coefficients)
 }
 
 fn map_ga_json_error(error: GaError) -> JsonError {

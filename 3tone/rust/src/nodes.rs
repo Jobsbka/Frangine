@@ -164,8 +164,8 @@ impl NodeKernel for CheckerTextureKernel {
         if pixel_count > 16_777_216 {
             return Err("CheckerTexture exceeds pixel limit".into());
         }
-        let cell_width = ((width as i64) / cells_x).max(1) as u32;
-        let cell_height = ((height as i64) / cells_y).max(1) as u32;
+        let cell_width = (i64::from(width) / cells_x).max(1) as u32;
+        let cell_height = (i64::from(height) / cells_y).max(1) as u32;
         let mut rgba = vec![0_u8; pixel_count * 4];
         for y in 0..height {
             let cell_y = y / cell_height;
@@ -249,13 +249,14 @@ impl NodeKernel for NoiseTextureKernel {
         let octaves = Self::parameter(node, "octaves", Some(4))?;
         let scale = Self::float_parameter(node, "scale", 4.0)?;
         let persistence = Self::float_parameter(node, "persistence", 0.5)?;
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
-            || !(1..=8).contains(&octaves)
-            || !scale.is_finite()
-            || !(0.0 < scale && scale <= 4096.0)
-            || !(0.0..=1.0).contains(&persistence)
-        {
+        let valid_parameters = (1..=4096).contains(&width)
+            && (1..=4096).contains(&height)
+            && (1..=8).contains(&octaves)
+            && scale.is_finite()
+            && scale > 0.0
+            && scale <= 4096.0
+            && (0.0..=1.0).contains(&persistence);
+        if !valid_parameters {
             return Err("NoiseTexture parameters are out of range".into());
         }
         let width_u32 = width as u32;
@@ -277,8 +278,8 @@ impl NodeKernel for NoiseTextureKernel {
         for y in 0..height_u32 {
             for x in 0..width_u32 {
                 let value = fractal_value_noise(
-                    x as f64 / cell_size,
-                    y as f64 / cell_size,
+                    f64::from(x) / cell_size,
+                    f64::from(y) / cell_size,
                     seed,
                     octave_count,
                     persistence,

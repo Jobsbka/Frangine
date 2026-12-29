@@ -350,7 +350,7 @@ pub fn render_text_layout(
             }
         }
     }
-    Ok(TextureAsset::new(width, height, rgba).map_err(|_| TextError::InvalidSize)?)
+    TextureAsset::new(width, height, rgba).map_err(|_| TextError::InvalidSize)
 }
 
 fn validate_rect(rect: Rect) -> Result<(), UiError> {

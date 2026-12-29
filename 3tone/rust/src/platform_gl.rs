@@ -404,15 +404,12 @@ fn build_shader_program(
     lit: bool,
 ) -> Option<GlShaderProgram> {
     let vertex = compile_shader_stage(api, GL_VERTEX_SHADER, &source.vertex)?;
-    let fragment = match compile_shader_stage(api, GL_FRAGMENT_SHADER, &source.fragment) {
-        Some(shader) => shader,
-        None => {
-            // SAFETY: `vertex` was created in the current context and is deleted once.
-            unsafe {
-                (api.delete_shader)(vertex);
-            }
-            return None;
+    let Some(fragment) = compile_shader_stage(api, GL_FRAGMENT_SHADER, &source.fragment) else {
+        // SAFETY: `vertex` was created in the current context and is deleted once.
+        unsafe {
+            (api.delete_shader)(vertex);
         }
+        return None;
     };
     // SAFETY: shader objects were created in the current context; every created object is
     // deleted on both success and failure paths while the context is current.
@@ -723,6 +720,60 @@ impl GlRenderer {
         }
     }
 
+    /// Bind the shader program, set its stage uniforms, and bind the optional texture.
+    ///
+    /// # Safety
+    /// The owning GL context must be current on this thread and `program` must be a
+    /// linked program created in that context.
+    unsafe fn bind_shader_draw_state(
+        &self,
+        api: &ShaderApi,
+        program: &GlShaderProgram,
+        material: &Material,
+        model: &Mat4,
+        texture: Option<u32>,
+        lit: bool,
+    ) {
+        (api.use_program)(program.program);
+        // `render.rs` matrices are stored column-major, matching OpenGL's default
+        // non-transposed uniform layout.
+        (api.uniform_matrix_4fv)(program.u_projection, 1, 0, self.projection.as_ptr());
+        (api.uniform_matrix_4fv)(program.u_view, 1, 0, self.view.as_ptr());
+        (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
+        (api.uniform_4f)(
+            program.u_albedo,
+            material.albedo[0],
+            material.albedo[1],
+            material.albedo[2],
+            material.albedo[3],
+        );
+        if lit {
+            (api.uniform_3f)(
+                program.u_light_dir,
+                DEFAULT_LIGHT_DIR[0],
+                DEFAULT_LIGHT_DIR[1],
+                DEFAULT_LIGHT_DIR[2],
+            );
+            (api.uniform_3f)(
+                program.u_light_color,
+                DEFAULT_LIGHT_COLOR[0],
+                DEFAULT_LIGHT_COLOR[1],
+                DEFAULT_LIGHT_COLOR[2],
+            );
+            (api.uniform_3f)(
+                program.u_ambient,
+                DEFAULT_AMBIENT[0],
+                DEFAULT_AMBIENT[1],
+                DEFAULT_AMBIENT[2],
+            );
+        }
+        if let Some(texture_id) = texture {
+            glBindTexture(GL_TEXTURE_2D, texture_id);
+            (api.uniform_1i)(program.u_texture, 0);
+            (api.uniform_1i)(program.u_use_texture, 1);
+        }
+    }
+
     fn draw_indexed_shader(
         &self,
         mesh: &MeshAsset,
@@ -773,44 +824,14 @@ impl GlRenderer {
         // SAFETY: the owning context is current, all arrays live until the draw returns,
         // and the program locations were validated when the program was linked.
         unsafe {
-            (api.use_program)(program.program);
-            // `render.rs` matrices are stored column-major, matching OpenGL's default
-            // non-transposed uniform layout.
-            (api.uniform_matrix_4fv)(program.u_projection, 1, 0, self.projection.as_ptr());
-            (api.uniform_matrix_4fv)(program.u_view, 1, 0, self.view.as_ptr());
-            (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
-            (api.uniform_4f)(
-                program.u_albedo,
-                material.albedo[0],
-                material.albedo[1],
-                material.albedo[2],
-                material.albedo[3],
+            self.bind_shader_draw_state(
+                api,
+                program,
+                material,
+                model,
+                texture,
+                lit_program.is_some(),
             );
-            if lit_program.is_some() {
-                (api.uniform_3f)(
-                    program.u_light_dir,
-                    DEFAULT_LIGHT_DIR[0],
-                    DEFAULT_LIGHT_DIR[1],
-                    DEFAULT_LIGHT_DIR[2],
-                );
-                (api.uniform_3f)(
-                    program.u_light_color,
-                    DEFAULT_LIGHT_COLOR[0],
-                    DEFAULT_LIGHT_COLOR[1],
-                    DEFAULT_LIGHT_COLOR[2],
-                );
-                (api.uniform_3f)(
-                    program.u_ambient,
-                    DEFAULT_AMBIENT[0],
-                    DEFAULT_AMBIENT[1],
-                    DEFAULT_AMBIENT[2],
-                );
-            }
-            if let Some(texture_id) = texture {
-                glBindTexture(GL_TEXTURE_2D, texture_id);
-                (api.uniform_1i)(program.u_texture, 0);
-                (api.uniform_1i)(program.u_use_texture, 1);
-            }
             let position_location = program.a_position as u32;
             (api.enable_vertex_attrib_array)(position_location);
             (api.vertex_attrib_pointer)(

@@ -830,9 +830,9 @@ pub fn encode_png(texture: &TextureAsset) -> Result<Vec<u8>, ImageError> {
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    append_png_chunk(&mut out, b"IHDR", &ihdr);
-    append_png_chunk(&mut out, b"IDAT", &compressed);
-    append_png_chunk(&mut out, b"IEND", &[]);
+    append_png_chunk(&mut out, *b"IHDR", &ihdr);
+    append_png_chunk(&mut out, *b"IDAT", &compressed);
+    append_png_chunk(&mut out, *b"IEND", &[]);
     Ok(out)
 }
 
@@ -853,12 +853,12 @@ fn encode_png_scanlines(rgba: &[u8], width: usize, height: usize, row_bytes: usi
     raw
 }
 
-fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+fn append_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
+    out.extend_from_slice(&kind);
     out.extend_from_slice(data);
     let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(&kind);
     crc_input.extend_from_slice(data);
     out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
 }
