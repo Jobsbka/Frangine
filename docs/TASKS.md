@@ -40,7 +40,8 @@
 | T-041 | GA-узлы графа и Value (ConstantMultivector/GeometricProduct/Wedge/VersorTransform/ConstructMotor/Slerp/TransformPoint) | P0 | done | `docs/tasks/T-041-ga-nodes.md` | Принято 29.12.2026: 12 GA-ядер, Value/JSON, 191 lib-тестов |
 | T-042 | Интеграция GA в spatial (позы моторов), Doppler/скорость звука | P0 | todo | — | Зависит от T-040 |
 | T-043 | Границы math.rs ↔ GA: документированные конверсии/адаптеры, тесты эквивалентности; запрет новых quaternion/vector-центричных API | P0 | done | `docs/tasks/T-043-ga-boundary.md` | Принято 29.12.2026; 196 lib-тестов |
-| T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | todo | `docs/tasks/T-044-ga-scene-camera.md` | ADR-011 п.5; черновик, декомпозиция после T-043 |
+| T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | in-progress | `docs/tasks/T-044-ga-scene-camera.md` | Декомпозиция: T-044a camera; см. T-044a |
+| T-044a | Камера на GA (Motor-поза), view — граница для backend | P0 | in-progress | `docs/tasks/T-044a-camera-ga.md` | Субагент 30.12.2026 (~00:03) |
 | T-045 | Миграция звука/пространственных формул на GA (позы, направления, затухание, панорама) | P0 | done | `docs/tasks/T-045-ga-audio.md` | Принято 29.12.2026; spatial на моторах, 11 тестов, 200 lib-тестов |
 | T-046 | GA в DSL/редакторе/узлах (мультивекторы как первоклассные значения) | P1 | todo | — | ADR-011 п.5 |
 | UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | in-progress | `docs/tasks/UI-050-ui-core.md` | ADR-012; передан Arena Agent 29.12.2026 (ветка arena/...) |
