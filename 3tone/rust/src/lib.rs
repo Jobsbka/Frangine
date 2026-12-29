@@ -74,6 +74,7 @@ pub mod ui_ga;
 pub mod ui_hud;
 pub mod ui_hud_anim;
 pub mod ui_immediate;
+pub mod ui_node_editor;
 pub mod ui_render;
 pub mod ui_text;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};

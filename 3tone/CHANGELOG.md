@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Node editor view (`ui_node_editor.rs`, UI-057): headless graph canvas with
+  typed ports/links (type/duplicate/self/cycle checks), pan/zoom camera via
+  `GaUiTransform`, screen-space hit-testing, node drag, marquee selection,
+  link drag and minimap.
 - HUD animation/bindings (`ui_hud_anim.rs`, UI-056): deterministic
   `HudAnimator` (eased tweens, sequences, fixed-step springs, pause/resume),
   `HudData`/`HudBinder` text/visibility bindings and motion applied to

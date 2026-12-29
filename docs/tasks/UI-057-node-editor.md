@@ -1,6 +1,49 @@
 # UI-057 — `ui_node_editor`: pan/zoom канвас, ноды/порты/связи, hit-test, drag/marquee, minimap
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 01:40 GMT+3. Возвращено: 2026-12-30 01:44 GMT+3.
+Длительность (факт): ~4 мин.
+
+## Результат приёмки
+- `ui_node_editor.rs`: `EditorNodeId(u64)`, `LinkId`, `PortDirection{Input,
+  Output}`, `PortRef`, `PortSpec`, `NodeSpec`, `EditorNode`, `EditorLink`,
+  `MinimapNode`; лимиты MAX_NODES=1024/MAX_LINKS=4096/MAX_PORTS_PER_NODE=64
+  (суммарно входы+выходы)/MAX_STRING_LEN=256.
+- `NodeEditor`: add_node (валидация/детерминированные id с 1), remove_node
+  (чистит связи/выделение/drag; unknown -> ошибка), node/link/nodes/links/
+  ports_of/set_node_position; connect (направления/существование/self/
+  дубликат пары/равенство data_type/цикл через has_path/лимит, без мутаций
+  при ошибке), disconnect, has_path.
+- `EditorCamera`: pan/zoom (0.1..=8.0, zoom_by clamp, set_pan/set_zoom,
+  pan_by screen-space), `transform()`/`world_to_screen`/`screen_to_world`
+  через `ui_ga::GaUiTransform` (translation=pan, scale=[zoom,zoom]).
+- Hit-test: `hit_node` (обратный порядок id = topmost, включительно),
+  `port_world_position/port_screen_position/port_screen_rect`
+  (`y = pos.y + size.y*(i+1)/(n+1)`, входы слева/выходы справа),
+  `hit_port` (topmost-узел/ближайший порт в радиусе), `hit_link`
+  (кубическая Безье в screen-space, offset max(40,|dx|*0.5), 32 сегмента,
+  inclusive tolerance, ближайшая связь/меньший LinkId, без аллокаций).
+- Взаимодействия: selected_nodes/selected_links, select_only_*/toggle_*/
+  clear_selection; node drag (capture offset, атомарные ошибки); marquee
+  (экранные endpoint'ы, world-пересечение включительно, вырожденная рамка
+  ничего не выделяет, end возвращает отсортированный Vec); link drag
+  (старт только с Output, preview/cancel, end: None -> Ok(None), валидный
+  Input -> connect, ошибки без изменения графа; drag сбрасывается);
+  minimap (padding 2% меньшей стороны, uniform scale/центрирование,
+  clamp внутрь mapping, независимость от камеры, пусто -> пусто, mapping
+  валидируется).
+- `EditorError`: все варианты + UnknownLink/EmptyString/Ga(UiGaError),
+  Display/Error/source, From<UiGaError>.
+- 21 тест `ui_node_editor::` (add/remove/cleanup/лимиты, connect ошибки без
+  мутаций/циклы/has_path, camera round-trip/zoom/pan/hit, hit_link,
+  drag node/marquee/link drag, minimap, Display/Error, детерминизм,
+  тест-страж отсутствия запрещённых паттернов); `cargo test --lib` — 562
+  passed; `cargo clippy --lib --tests -- -D warnings` — 0 ошибок.
+- Принятые соглашения/риски: MAX_PORTS_PER_NODE суммарный; remove_node
+  отсутствующего id -> UnknownNode; end_link_drag на невалидную цель
+  возвращает типизированную ошибку при сброшенном drag и неизменном графе;
+  minimap валидирует mapping даже для пустого редактора; JSON/отрисовка/
+  синхронизация с core Graph — не-цели (отдельные задачи).
 Основание: `docs/UI_RESEARCH.md` (node graph editor), ADR-012 (отдельная
 graph model/view, camera pan/zoom, spatial hit-test, minimap; внутри UI —
 GA-геометрия), `docs/tasks/UI-051-057-plan.md` (UI-057), `ui_ga.rs`
