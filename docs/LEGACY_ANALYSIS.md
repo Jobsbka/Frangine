@@ -242,5 +242,30 @@
    для будущих capability/диагностики рендера и аудио (не копировать C++).
 4. **GA-легаси vs Rust**: наши `ga.rs`/`ga_acoustics.rs`/`ga_lighting.rs` уже
    строже легаси (каноническая точка, знак клина, decoupled slerp, проверки
-   NaN/лимитов); недостающие идеи — Doppler/speed-of-sound и GA-поля/узлы
-   полей (T-047+), а не векторные обёртки.
+   NaN/лимитов); недостающие идеи — Doppler/speed-of-sound (закрыто T-042) и
+   GA-поля/узлы полей (T-047a/T-051a), а не векторные обёртки.
+5. **`render/material.cpp` (30.12.2026)**: легаси `Material` — это
+   `shader` + именованные текстуры (`std::unordered_map<std::string,
+   Texture>`) + именованные параметры-униформы (`std::unordered_map<string,
+   std::any>`: int/f32/bool/vec3/vec4/mat4), которые `apply()` биндит через
+   рефлексию/имена шейдера. Наш `render::Material` пока только
+   `albedo+texture` (плюс lit-шейдер с фиксированным светом). Полезная идея
+   на будущее: **именованные параметры/текстуры материала + рефлексия
+   `shader.rs`** (сейчас рефлексия уже есть) для произвольных шейдеров/
+   материалов и `matpass`; не копировать реализацию, спроектировать
+   типизированно (enum значений, лимиты, без `std::any`, сериализация).
+   Кандидат T-058.
+6. **`nodes/soundn/spatial_nodes.cpp` (30.12.2026)**: легаси
+   `GASpatializerNode::process` **аллоцирует `AudioBuffer monoInput` в
+   real-time колбэке** (и вызывает `clear()`), плюс `listenerForward`/
+   `listenerUp` по отдельности перезаписывают ориентацию друг друга
+   (несогласованный фрейм). Это антипример: наш `SpatialProcessor`/`Spatializer`
+   заранее готовит буферы, не аллоцирует в `process`, а ориентация задаётся
+   через `set_orientation(forward, up)` с ортонормированием; GA-позы +
+   `doppler_factor()` (T-042) — чистый query, без ресинтеза в колбэке.
+7. **DEMO-002 и UI-стек (30.12.2026)**: собственный UI-стек (`ui_core`,
+   `ui_immediate`, `ui_text`, `ui_render`, `ui_immediate`, `ui_hud`,
+   `ui_hud_anim`, `ui_dock`, `ui_node_editor`, `ui_ga`, `Renderer::submit_ui`)
+   закрывает базовые потребности редактора/HUD/меню; осталось UI-053b
+   (отрисовка dock/drag), интеграция `ui_ga` в `ui_core` (T-053b), звук в
+   DEMO-002 (опционально).

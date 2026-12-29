@@ -75,6 +75,7 @@
 | T-037 | Собственный shader DSL/компилятор в духе .asc/altona | P2 | todo | — | ADR-009 |
 | T-038 | Плагины/extension API | P2 | todo | — | Идея ArxCore |
 | T-039 | Сжатие/упаковка ассетов | P2 | todo | — | Идея packfile/kkrunchy |
+| T-058 | Именованные параметры/текстуры материала + рефлексия `shader.rs` (идея легаси `render/material.cpp`; типизированные uniforms, лимиты, сериализация) | P2 | todo | `docs/LEGACY_ANALYSIS.md` (свежие находки 30.12) | После T-037/материалов; не `std::any`-подход |
 
 ## Завершённые задачи
 
