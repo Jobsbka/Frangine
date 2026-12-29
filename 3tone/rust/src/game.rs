@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::Instant;
 
 use crate::input::{InputBackend, InputSnapshot, InputState};
+use crate::json::{self, JsonError, Value as JsonValue};
 use crate::profile::FrameProfiler;
 use crate::render::Renderer;
 
@@ -77,6 +78,8 @@ impl GameObject {
 pub enum SceneError {
     IdExhausted,
     InvalidDeltaTime,
+    UnsupportedSchema(u32),
+    Serialization(String),
 }
 impl fmt::Display for SceneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -171,6 +174,163 @@ impl Scene {
         }
         Ok(())
     }
+
+    /// Serialize the scene with a versioned, deterministic JSON schema.
+    pub fn to_json(&self) -> Result<String, SceneError> {
+        let mut document = JsonValue::object();
+        insert_json(&mut document, "schema_version", json_number(1.0)?)?;
+        insert_json(&mut document, "next_id", json_number(self.next_id as f64)?)?;
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for object in self.objects.values() {
+            let mut record = JsonValue::object();
+            insert_json(&mut record, "id", json_number(object.id.get() as f64)?)?;
+            insert_json(&mut record, "name", JsonValue::string(&object.name))?;
+            let mut transform = JsonValue::object();
+            insert_json(
+                &mut transform,
+                "x",
+                json_number(f64::from(object.transform.position.x))?,
+            )?;
+            insert_json(
+                &mut transform,
+                "y",
+                json_number(f64::from(object.transform.position.y))?,
+            )?;
+            insert_json(
+                &mut transform,
+                "rotation",
+                json_number(f64::from(object.transform.rotation_radians))?,
+            )?;
+            insert_json(
+                &mut transform,
+                "scale_x",
+                json_number(f64::from(object.transform.scale.x))?,
+            )?;
+            insert_json(
+                &mut transform,
+                "scale_y",
+                json_number(f64::from(object.transform.scale.y))?,
+            )?;
+            insert_json(&mut record, "transform", transform)?;
+            insert_json(&mut record, "active", JsonValue::Bool(object.active))?;
+            objects.push(record);
+        }
+        insert_json(&mut document, "objects", JsonValue::Array(objects))?;
+        json::to_string_pretty(&document).map_err(json_scene_error)
+    }
+
+    /// Load a scene transactionally: invalid schemas, IDs, transforms, or duplicate
+    /// objects leave no partial scene behind.
+    pub fn from_json(text: &str) -> Result<Self, SceneError> {
+        let document = json::parse(text).map_err(json_scene_error)?;
+        let root = expect_object(&document, &["schema_version", "next_id", "objects"])?;
+        let version = field(&root, "schema_version")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| serialization("missing schema_version"))?;
+        if version != 1 {
+            return Err(SceneError::UnsupportedSchema(
+                u32::try_from(version).unwrap_or(u32::MAX),
+            ));
+        }
+        let next_id = field(&root, "next_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| serialization("missing next_id"))?;
+        let records = field(&root, "objects")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| serialization("missing objects"))?;
+        let mut scene = Scene::new();
+        let mut maximum_id = 0_u64;
+        for record in records {
+            let object = parse_scene_object(record)?;
+            let id = object.id.get();
+            if id == 0 || scene.objects.insert(object.id, object).is_some() {
+                return Err(serialization("object IDs must be unique and nonzero"));
+            }
+            maximum_id = maximum_id.max(id);
+        }
+        if next_id == 0 || next_id <= maximum_id {
+            return Err(serialization("next_id must exceed every object ID"));
+        }
+        scene.next_id = next_id;
+        Ok(scene)
+    }
+}
+
+fn json_number(value: f64) -> Result<JsonValue, SceneError> {
+    JsonValue::number(value).map_err(json_scene_error)
+}
+fn insert_json(object: &mut JsonValue, key: &str, value: JsonValue) -> Result<(), SceneError> {
+    object.insert(key, value).map_err(json_scene_error)
+}
+fn json_scene_error(error: JsonError) -> SceneError {
+    SceneError::Serialization(error.to_string())
+}
+fn serialization(message: &str) -> SceneError {
+    SceneError::Serialization(message.to_owned())
+}
+fn expect_object<'a>(
+    value: &'a JsonValue,
+    allowed: &[&str],
+) -> Result<&'a [(String, JsonValue)], SceneError> {
+    let entries = value
+        .as_object()
+        .ok_or_else(|| serialization("expected JSON object"))?;
+    for (key, _) in entries {
+        if !allowed.contains(&key.as_str()) {
+            return Err(serialization(&format!("unknown field {key}")));
+        }
+    }
+    Ok(entries)
+}
+fn field<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+    entries
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+fn parse_scene_object(value: &JsonValue) -> Result<GameObject, SceneError> {
+    let entries = expect_object(value, &["id", "name", "transform", "active"])?;
+    let id = field(&entries, "id")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| serialization("invalid object id"))?;
+    let name = field(&entries, "name")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| serialization("invalid object name"))?;
+    let transform_entries = field(&entries, "transform")
+        .ok_or_else(|| serialization("missing object transform"))
+        .and_then(|value| expect_object(value, &["x", "y", "rotation", "scale_x", "scale_y"]))?;
+    let number = |key: &str| -> Result<f32, SceneError> {
+        let value = field(&transform_entries, key)
+            .ok_or_else(|| serialization("missing transform component"))?;
+        match value {
+            JsonValue::Number(number)
+                if number.is_finite() && number.abs() <= f64::from(f32::MAX) =>
+            {
+                Ok(*number as f32)
+            }
+            _ => Err(serialization("invalid transform component")),
+        }
+    };
+    let active = match field(&entries, "active") {
+        Some(JsonValue::Bool(active)) => *active,
+        _ => return Err(serialization("invalid object active flag")),
+    };
+    Ok(GameObject {
+        id: EntityId(id),
+        name: name.to_owned(),
+        transform: Transform2D {
+            position: Vec2 {
+                x: number("x")?,
+                y: number("y")?,
+            },
+            rotation_radians: number("rotation")?,
+            scale: Vec2 {
+                x: number("scale_x")?,
+                y: number("scale_y")?,
+            },
+        },
+        active,
+    })
 }
 
 /// Native host API integration (GLFW/SDL/windowing system). Time is monotonic seconds.
@@ -439,5 +599,75 @@ mod tests {
             Err(SceneError::InvalidDeltaTime)
         );
         assert_eq!(scene.get(id).unwrap().transform().position, Vec2::default());
+    }
+
+    #[test]
+    fn scene_json_round_trip_preserves_ids_transforms_and_next_id() {
+        let mut scene = Scene::new();
+        let first = scene.spawn("player").unwrap();
+        let second = scene.spawn("platform").unwrap();
+        scene.despawn(first);
+        scene.get_mut(second).unwrap().set_transform(Transform2D {
+            position: Vec2 { x: 1.5, y: -2.25 },
+            rotation_radians: 0.5,
+            scale: Vec2 { x: 2.0, y: 0.5 },
+        });
+        scene.get_mut(second).unwrap().set_active(false);
+        let json = scene.to_json().unwrap();
+        let restored = Scene::from_json(&json).unwrap();
+        assert_eq!(restored.len(), 1);
+        let object = restored.get(second).unwrap();
+        assert_eq!(object.name(), "platform");
+        assert_eq!(
+            object.transform(),
+            Transform2D {
+                position: Vec2 { x: 1.5, y: -2.25 },
+                rotation_radians: 0.5,
+                scale: Vec2 { x: 2.0, y: 0.5 },
+            }
+        );
+        assert!(!object.is_active());
+        // next_id is preserved, so a new spawn does not reuse the despawned id.
+        let mut restored = restored;
+        assert_eq!(restored.spawn("next").unwrap().get(), 3);
+        assert_eq!(restored.len(), 2);
+    }
+
+    #[test]
+    fn scene_json_rejects_invalid_documents_atomically() {
+        assert!(matches!(
+            Scene::from_json("{}"),
+            Err(SceneError::Serialization(_))
+        ));
+        assert!(matches!(
+            Scene::from_json(r#"{"schema_version":2,"next_id":1,"objects":[]}"#),
+            Err(SceneError::UnsupportedSchema(2))
+        ));
+        assert!(matches!(
+            Scene::from_json(
+                r#"{"schema_version":1,"next_id":1,"objects":[{"id":5,"name":"a","transform":{"x":0,"y":0,"rotation":0,"scale_x":1,"scale_y":1},"active":true}]}"#
+            ),
+            Err(SceneError::Serialization(_))
+        ));
+        let duplicate = r#"{"schema_version":1,"next_id":3,"objects":[
+            {"id":1,"name":"a","transform":{"x":0,"y":0,"rotation":0,"scale_x":1,"scale_y":1},"active":true},
+            {"id":1,"name":"b","transform":{"x":0,"y":0,"rotation":0,"scale_x":1,"scale_y":1},"active":true}
+        ]}"#;
+        assert!(matches!(
+            Scene::from_json(duplicate),
+            Err(SceneError::Serialization(_))
+        ));
+        let missing = r#"{"schema_version":1,"next_id":2,"objects":[
+            {"id":1,"name":"a","transform":{"x":0,"y":0,"rotation":0,"scale_x":1},"active":true}
+        ]}"#;
+        assert!(matches!(
+            Scene::from_json(missing),
+            Err(SceneError::Serialization(_))
+        ));
+        let unknown = r#"{"schema_version":1,"next_id":1,"objects":[],"extra":1}"#;
+        assert!(matches!(
+            Scene::from_json(unknown),
+            Err(SceneError::Serialization(_))
+        ));
     }
 }

@@ -26,6 +26,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   allocation-free playback, looping, seeking, end-of-clip silence, and reset;
   `MixerProcessor` sums multiple prepared sources with per-source gains using a
   preallocated scratch buffer and no callback-time allocation.
+- Versioned scene persistence (`game.rs`): `Scene::to_json` / `Scene::from_json`
+  with deterministic schema 1, transactional loading, ID/next_id validation, finite
+  transform checks, and strict rejection of unknown or missing fields.
 - Content graph kernels (`nodes.rs`): deterministic `CheckerTexture` generator,
   `TextTexture` node using `Font::render_text` with cached parsed fonts, and
   `AssetNode` import types `"image"` (PNG/BMP/TGA) and `"obj"` (Wavefront OBJ).
