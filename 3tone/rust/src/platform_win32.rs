@@ -97,6 +97,15 @@ struct Point {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Rect {
+    left: c_int,
+    top: c_int,
+    right: c_int,
+    bottom: c_int,
+}
+
+#[repr(C)]
 struct Msg {
     hwnd: HWND,
     message: c_uint,
@@ -169,6 +178,8 @@ extern "system" {
     fn PostQuitMessage(code: c_int);
     fn GetDC(window: HWND) -> HDC;
     fn ReleaseDC(window: HWND, device: HDC) -> c_int;
+    fn AdjustWindowRectEx(rect: *mut Rect, style: c_uint, menu: c_int, style_ex: c_uint) -> c_int;
+    fn GetClientRect(window: HWND, rect: *mut Rect) -> c_int;
 }
 
 #[link(name = "kernel32")]
@@ -270,11 +281,80 @@ pub struct Win32Window {
     open: bool,
 }
 
+/// Computes outer window dimensions such that the client area is exactly `width × height`.
+///
+/// The process has no DPI-awareness manifest, so Windows treats it as system-DPI aware
+/// and `AdjustWindowRectEx` returns frame extents in the same coordinate space that
+/// `CreateWindowExW` consumes. If per-monitor DPI awareness is added later, this call
+/// must switch to `AdjustWindowRectExForDpi` with the target window's DPI.
+fn outer_window_size(width: u32, height: u32) -> Result<(c_int, c_int), PlatformError> {
+    let client_width = c_int::try_from(width).map_err(|_| PlatformError::InvalidConfig)?;
+    let client_height = c_int::try_from(height).map_err(|_| PlatformError::InvalidConfig)?;
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: client_width,
+        bottom: client_height,
+    };
+    // SAFETY: `rect` is a live, writable RECT initialized to the desired client
+    // rectangle; `AdjustWindowRectEx` only writes to it and does not retain the pointer.
+    let ok = unsafe { AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0) };
+    if ok == 0 {
+        return Err(PlatformError::Backend("AdjustWindowRectEx failed".into()));
+    }
+    outer_size_from_rect(&rect, client_width, client_height)
+}
+
+/// Converts an `AdjustWindowRectEx` result into checked outer dimensions. The Win32
+/// result has a negative `top` for the caption, so extents are `right - left` and
+/// `bottom - top`.
+fn outer_size_from_rect(
+    rect: &Rect,
+    client_width: c_int,
+    client_height: c_int,
+) -> Result<(c_int, c_int), PlatformError> {
+    let outer_width = rect
+        .right
+        .checked_sub(rect.left)
+        .ok_or_else(|| PlatformError::Backend("AdjustWindowRectEx width overflow".into()))?;
+    let outer_height = rect
+        .bottom
+        .checked_sub(rect.top)
+        .ok_or_else(|| PlatformError::Backend("AdjustWindowRectEx height overflow".into()))?;
+    // Never create a window smaller than the requested client area, even if a style
+    // without decorations (or a custom window proc) yields a smaller outer rectangle.
+    Ok((
+        outer_width.max(client_width),
+        outer_height.max(client_height),
+    ))
+}
+
+/// Extracts the client size reported by `GetClientRect`, clamping non-positive extents
+/// to 1 so the `Window::size()` contract always returns usable pixel dimensions.
+fn client_size_from_rect(rect: &Rect) -> Result<[u32; 2], PlatformError> {
+    let width = rect
+        .right
+        .checked_sub(rect.left)
+        .ok_or_else(|| PlatformError::Backend("GetClientRect width overflow".into()))?
+        .max(1);
+    let height = rect
+        .bottom
+        .checked_sub(rect.top)
+        .ok_or_else(|| PlatformError::Backend("GetClientRect height overflow".into()))?
+        .max(1);
+    let width = u32::try_from(width)
+        .map_err(|_| PlatformError::Backend("GetClientRect invalid width".into()))?;
+    let height = u32::try_from(height)
+        .map_err(|_| PlatformError::Backend("GetClientRect invalid height".into()))?;
+    Ok([width, height])
+}
+
 impl Win32Window {
     pub fn create(title: &str, width: u32, height: u32) -> Result<Self, PlatformError> {
         if width == 0 || height == 0 {
             return Err(PlatformError::InvalidConfig);
         }
+        let (outer_width, outer_height) = outer_window_size(width, height)?;
         // SAFETY: `class_name` points to a live, NUL-terminated wide string for the
         // duration of the call; the window proc is a plain function conforming to WNDPROC.
         unsafe {
@@ -310,8 +390,8 @@ impl Win32Window {
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                width as c_int,
-                height as c_int,
+                outer_width,
+                outer_height,
                 NativeHandle(ptr::null_mut()),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -320,11 +400,29 @@ impl Win32Window {
             if hwnd.0.is_null() {
                 return Err(PlatformError::Backend("CreateWindowExW failed".into()));
             }
+            let mut client_rect = Rect::default();
+            // SAFETY: `hwnd` was just created and is live; `client_rect` is a writable
+            // RECT that `GetClientRect` fills with the actual client area.
+            if GetClientRect(hwnd, &mut client_rect) == 0 {
+                // SAFETY: `hwnd` is owned here and is not wrapped in `Self` (so `Drop`
+                // will not run); destroy it before propagating the error.
+                DestroyWindow(hwnd);
+                return Err(PlatformError::Backend("GetClientRect failed".into()));
+            }
+            let size = match client_size_from_rect(&client_rect) {
+                Ok(size) => size,
+                Err(error) => {
+                    // SAFETY: same ownership rule as above; release the window so the
+                    // failure path does not leak an HWND.
+                    DestroyWindow(hwnd);
+                    return Err(error);
+                }
+            };
             ShowWindow(hwnd, 5);
             Ok(Self {
                 hwnd,
                 title: title.into(),
-                size: [width, height],
+                size,
                 open: true,
             })
         }
@@ -667,5 +765,106 @@ mod tests {
         assert_eq!(virtual_key_to_key(0x70), Some(290)); // F1
         assert_eq!(virtual_key_to_key(0x70 + 11), Some(301)); // F12
         assert_eq!(virtual_key_to_key(0x99), None);
+    }
+
+    #[test]
+    fn outer_size_accounts_for_negative_caption_top() {
+        // Typical AdjustWindowRectEx output for WS_OVERLAPPEDWINDOW: the caption extends
+        // above the client origin, so `top` is negative and `bottom - top` is used.
+        let rect = Rect {
+            left: -8,
+            top: -31,
+            right: 1108,
+            bottom: 751,
+        };
+        assert_eq!(outer_size_from_rect(&rect, 1100, 720), Ok((1116, 782)));
+    }
+
+    #[test]
+    fn outer_size_never_shrinks_below_client_dimensions() {
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 99,
+            bottom: 49,
+        };
+        assert_eq!(outer_size_from_rect(&rect, 100, 50), Ok((100, 50)));
+    }
+
+    #[test]
+    fn outer_size_reports_checked_arithmetic_overflow() {
+        let width_overflow = Rect {
+            left: c_int::MIN,
+            top: 0,
+            right: 0,
+            bottom: 10,
+        };
+        assert!(matches!(
+            outer_size_from_rect(&width_overflow, 1, 1),
+            Err(PlatformError::Backend(_))
+        ));
+        let height_overflow = Rect {
+            left: 0,
+            top: c_int::MIN,
+            right: 10,
+            bottom: 0,
+        };
+        assert!(matches!(
+            outer_size_from_rect(&height_overflow, 1, 1),
+            Err(PlatformError::Backend(_))
+        ));
+    }
+
+    #[test]
+    fn client_size_clamps_and_validates() {
+        let normal = Rect {
+            left: 0,
+            top: 0,
+            right: 1100,
+            bottom: 720,
+        };
+        assert_eq!(client_size_from_rect(&normal), Ok([1100, 720]));
+
+        let collapsed = Rect {
+            left: 5,
+            top: 7,
+            right: 5,
+            bottom: 3,
+        };
+        assert_eq!(client_size_from_rect(&collapsed), Ok([1, 1]));
+
+        let inverted = Rect {
+            left: c_int::MIN,
+            top: 0,
+            right: 0,
+            bottom: 1,
+        };
+        assert!(matches!(
+            client_size_from_rect(&inverted),
+            Err(PlatformError::Backend(_))
+        ));
+    }
+
+    #[test]
+    fn outer_window_size_rejects_dimensions_outside_c_int() {
+        assert!(matches!(
+            outer_window_size(u32::MAX, 1),
+            Err(PlatformError::InvalidConfig)
+        ));
+        assert!(matches!(
+            outer_window_size(1, u32::MAX),
+            Err(PlatformError::InvalidConfig)
+        ));
+    }
+
+    #[test]
+    fn outer_window_size_matches_adjust_window_rect_ex() {
+        let (outer_width, outer_height) =
+            outer_window_size(1100, 720).expect("AdjustWindowRectEx should succeed");
+        assert!(outer_width >= 1100);
+        assert!(outer_height >= 720);
+        // The outer size must include frame/caption overhead on a standard window.
+        assert!(outer_width > 1100);
+        assert!(outer_height > 720);
     }
 }

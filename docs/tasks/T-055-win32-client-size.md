@@ -1,6 +1,26 @@
 # T-055 — Win32: точный клиентский размер окна (`AdjustWindowRectEx`)
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P1 (bugfix).
+Статус: done (принято 30.12.2026; полные гейты — в конце смены).
+Получено: 2026-12-30 01:27 GMT+3. Возвращено: 2026-12-30 01:31 GMT+3.
+Длительность (факт): ~4 мин.
+
+## Результат приёмки
+- `platform_win32.rs`: FFI `AdjustWindowRectEx`/`GetClientRect` + `#[repr(C)]
+  Rect`; `outer_window_size` с checked-арифметикой/`c_int`-границами и учётом
+  отрицательного `top` (`right-left`, `bottom-top`, max с клиентским);
+  `CreateWindowExW` получает внешний размер; после создания `GetClientRect`
+  сохраняет фактический клиентский `size = [max(1,w), max(1,h)]`, при ошибке
+  FFI — `DestroyWindow` + `PlatformError::Backend` (без утечки HWND);
+  `Window::size()`/`WM_SIZE` контракт не изменён; DPI-оговорка (system-DPI
+  aware; при per-monitor DPI — AdjustWindowRectExForDpi) задокументирована.
+- 7 unit-тестов `platform_win32::` (helper'ы outer/rect/overflow/границы,
+  вызов реального AdjustWindowRectEx 1100×720); `cargo test --lib` — 499
+  passed (после добавления тестов), `cargo clippy --lib --tests -- -D
+  warnings` — 0 ошибок; `native-smoke-no-audio 2` и `native-render-check` —
+  ok; на реальном окне `arena_demo` клиент ровно 1100×720 (внешний 1116×759),
+  viewport и координаты курсора теперь совпадают.
+- Не проверено вживую: клик мышью по нижней кнопке QUIT (следует из
+  совпадения client size); владелец может проверить при следующем запуске.
 Основание: замечание из DEMO-002b (`docs/tasks/DEMO-002b-arena-example.md`):
 `Win32Window::create` передаёт `CreateWindowExW` желаемый клиентский размер
 как внешний (`width/height`), из-за чего фактический клиент меньше
