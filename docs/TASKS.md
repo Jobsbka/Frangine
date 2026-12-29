@@ -35,7 +35,7 @@
 | T-008 | macOS-адаптер платформы (Cocoa/Metal или GL) | P2 | todo | — | Сейчас stub |
 | T-009 | Лицензия/документация: проприетарный статус, ревизия THIRD_PARTY | P1 | todo | — | Требует решения владельца; не делать частично |
 | T-010 | Редактор/тулинг: CLI bake, инспектор графа, упаковка | P2 | todo | — | ADR-010 |
-| T-028 | Мостик AudioMixer в audio_bridge | P1 | in-progress | — | Субагент 29.12.2026 (~23:35), только `audio_bridge.rs` |
+| T-028 | Мостик AudioMixer в audio_bridge | P1 | done | `docs/tasks/T-028-audio-mixer-bridge.md` | Принято 29.12.2026 после ревью-доработки; 8 тестов audio_bridge |
 | T-030 | UI draw list и UI-узлы графа (Canvas/Rect/Text/Image/Button + backend) | P1 | todo | — | Идея из легаси `nodes/uin`; см. `docs/LEGACY_ANALYSIS.md` |
 | T-031 | Render graph nodes (Material/Camera/Scene/RenderToTexture) | P1 | todo | — | Идея из `nodes/rendern`; нужен дизайн Value/графа |
 | T-032 | Mesh v3: нормали/тангенты + освещение, matpass | P1 | todo | — | Идея из легаси Material shader |

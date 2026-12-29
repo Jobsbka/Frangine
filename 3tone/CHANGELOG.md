@@ -36,9 +36,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   `validate-audio-preset <preset>`.
 - Core graph to audio graph bridge (`audio_bridge.rs`): `build_audio_graph`
   translates linear `"audio"`-port chains of `AudioSine`, `AudioWhiteNoise`,
-  `AudioClip`, `AudioGain`, `AudioPanner`, `AudioBiquad`, and `AudioSpatial`
-  nodes into a prepared `AudioGraph` with strict parameter and topology
-  validation.
+  `AudioClip`, `AudioGain`, `AudioPanner`, `AudioBiquad`, `AudioSpatial`, and
+  `AudioMixer` nodes (source-only inputs ordered by port with `gainN` parameters)
+  into a prepared `AudioGraph` with strict parameter and topology validation.
 - Versioned scene persistence (`game.rs`): `Scene::to_json` / `Scene::from_json`
   with deterministic schema 1, transactional loading, ID/next_id validation, finite
   transform checks, and strict rejection of unknown or missing fields.

@@ -1,17 +1,21 @@
 //! Bridge from the deterministic core [`Graph`] to a real-time [`AudioGraph`].
 //!
 //! Core graph nodes named `AudioSine`, `AudioWhiteNoise`, `AudioGain`,
-//! `AudioPanner`, `AudioBiquad`, `AudioSpatial`, and `AudioClip` use the `"audio"`
-//! port type. A linear chain (one source followed by effects, ending at the selected
-//! root) is translated into prepared [`AudioProcessor`](crate::audio_nodes::AudioProcessor)
-//! stages without allocating during audio callbacks.
+//! `AudioPanner`, `AudioBiquad`, `AudioSpatial`, `AudioClip`, and `AudioMixer` use
+//! the `"audio"` port type. A linear chain (one source or one mixer followed by
+//! effects, ending at the selected root) is translated into prepared
+//! [`AudioProcessor`](crate::audio_nodes::AudioProcessor) stages without allocating
+//! during audio callbacks. Mixer inputs must be generator sources
+//! (`AudioSine`, `AudioWhiteNoise`, or `AudioClip`) ordered by destination port,
+//! with optional per-input `gain0`, `gain1`, ... parameters.
 
 use std::fmt;
 
 use crate::audio::AudioSpec;
 use crate::audio_graph::{AudioGraph, AudioGraphError};
 use crate::audio_nodes::{
-    AudioClipSource, AudioNodeError, BiquadProcessor, Gain, Panner, SineOscillator, WhiteNoise,
+    AudioClipSource, AudioNodeError, AudioProcessor, BiquadProcessor, Gain, MixerProcessor, Panner,
+    SineOscillator, WhiteNoise,
 };
 use crate::dsp::BiquadType;
 use crate::spatial::{SpatialError, SpatialProcessor, Spatializer};
@@ -69,32 +73,41 @@ impl From<SpatialError> for AudioBridgeError {
 }
 
 fn node_kind(node: &Node, id: NodeId) -> Result<Kind, AudioBridgeError> {
-    let source = match node.name() {
-        "AudioSine" | "AudioWhiteNoise" | "AudioClip" => true,
-        "AudioGain" | "AudioPanner" | "AudioBiquad" | "AudioSpatial" => false,
+    let kind = match node.name() {
+        "AudioSine" | "AudioWhiteNoise" | "AudioClip" => Kind::Source,
+        "AudioGain" | "AudioPanner" | "AudioBiquad" | "AudioSpatial" => Kind::Effect,
+        "AudioMixer" => Kind::Mixer,
         other => {
             return Err(AudioBridgeError::UnsupportedNode(other.to_owned()));
         }
     };
     let inputs = node.input_types();
     let outputs = node.output_types();
-    let valid = if source {
-        inputs.is_empty() && outputs.len() == 1 && outputs[0] == AUDIO_PORT
-    } else {
-        inputs.len() == 1
-            && inputs[0] == AUDIO_PORT
-            && outputs.len() == 1
-            && outputs[0] == AUDIO_PORT
+    let valid = match kind {
+        Kind::Source => inputs.is_empty() && outputs.len() == 1 && outputs[0] == AUDIO_PORT,
+        Kind::Effect => {
+            inputs.len() == 1
+                && inputs[0] == AUDIO_PORT
+                && outputs.len() == 1
+                && outputs[0] == AUDIO_PORT
+        }
+        Kind::Mixer => {
+            !inputs.is_empty()
+                && inputs.iter().all(|port| port == AUDIO_PORT)
+                && outputs.len() == 1
+                && outputs[0] == AUDIO_PORT
+        }
     };
     if !valid {
         return Err(AudioBridgeError::InvalidPorts(id));
     }
-    Ok(if source { Kind::Source } else { Kind::Effect })
+    Ok(kind)
 }
 
 enum Kind {
     Source,
     Effect,
+    Mixer,
 }
 
 /// Translate a linear audio node chain ending at `root` into a prepared [`AudioGraph`].
@@ -107,7 +120,7 @@ pub fn build_audio_graph(
     let mut output = AudioGraph::new(spec)?;
     for id in chain {
         let node = graph.node(id).ok_or(GraphError::UnknownNode(id))?;
-        push_stage(&mut output, id, node)?;
+        push_stage(&mut output, graph, id, node)?;
     }
     output.prepare()?;
     Ok(output)
@@ -129,6 +142,13 @@ fn collect_chain(graph: &Graph, root: NodeId) -> Result<Vec<NodeId>, AudioBridge
                 chain.push(current);
                 break;
             }
+            Kind::Mixer => {
+                // A mixer terminates the upward traversal: its wired inputs must all be
+                // generator sources ordered by destination port.
+                mixer_inputs(graph, current)?;
+                chain.push(current);
+                break;
+            }
             Kind::Effect => {
                 chain.push(current);
                 let incoming = graph.dependencies(current)?;
@@ -143,20 +163,88 @@ fn collect_chain(graph: &Graph, root: NodeId) -> Result<Vec<NodeId>, AudioBridge
     Ok(chain)
 }
 
-fn push_stage(graph: &mut AudioGraph, id: NodeId, node: &Node) -> Result<(), AudioBridgeError> {
+/// Return the source node for every wired mixer input ordered by destination port.
+///
+/// Every declared input port must be wired contiguously from port 0 and every upstream
+/// node must be a generator source; effects and nested mixers are rejected as
+/// non-linear.
+fn mixer_inputs(graph: &Graph, id: NodeId) -> Result<Vec<NodeId>, AudioBridgeError> {
+    let node = graph.node(id).ok_or(GraphError::UnknownNode(id))?;
+    let declared_inputs = node.input_types().len();
+    let mut incoming = Vec::new();
+    for connection in graph.connections() {
+        if connection.destination == id {
+            incoming.push((connection.destination_port, connection.source));
+        }
+    }
+    incoming.sort_by_key(|(port, _)| *port);
+    if incoming.is_empty() || incoming.len() != declared_inputs {
+        return Err(AudioBridgeError::InvalidPorts(id));
+    }
+    let mut sources = Vec::with_capacity(incoming.len());
+    for (index, (port, source)) in incoming.iter().enumerate() {
+        if usize::try_from(*port).ok() != Some(index) {
+            return Err(AudioBridgeError::InvalidPorts(id));
+        }
+        let source_node = graph
+            .node(*source)
+            .ok_or(GraphError::UnknownNode(*source))?;
+        if !matches!(node_kind(source_node, *source)?, Kind::Source) {
+            return Err(AudioBridgeError::NonLinearGraph(*source));
+        }
+        sources.push(*source);
+    }
+    Ok(sources)
+}
+
+enum SourceProcessor {
+    Sine(SineOscillator),
+    WhiteNoise(WhiteNoise),
+    Clip(AudioClipSource),
+}
+
+impl AudioProcessor for SourceProcessor {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        match self {
+            Self::Sine(processor) => processor.prepare(spec),
+            Self::WhiteNoise(processor) => processor.prepare(spec),
+            Self::Clip(processor) => processor.prepare(spec),
+        }
+    }
+
+    fn process(&mut self, buffer: &mut crate::audio::AudioBuffer) -> Result<(), AudioNodeError> {
+        match self {
+            Self::Sine(processor) => processor.process(buffer),
+            Self::WhiteNoise(processor) => processor.process(buffer),
+            Self::Clip(processor) => processor.process(buffer),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Sine(processor) => processor.reset(),
+            Self::WhiteNoise(processor) => processor.reset(),
+            Self::Clip(processor) => processor.reset(),
+        }
+    }
+}
+
+fn build_source(id: NodeId, node: &Node) -> Result<SourceProcessor, AudioBridgeError> {
     match node.name() {
         "AudioSine" => {
             let frequency = number(node, id, "frequency", 440.0)?;
             let amplitude = number(node, id, "amplitude", 0.5)?;
-            graph.push(SineOscillator::new(frequency, amplitude)?);
+            Ok(SourceProcessor::Sine(SineOscillator::new(
+                frequency, amplitude,
+            )?))
         }
         "AudioWhiteNoise" => {
             let amplitude = number(node, id, "amplitude", 0.5)?;
             let seed = integer(node, id, "seed", 1)?;
-            graph.push(WhiteNoise::new(
-                amplitude,
-                u64::try_from(seed).map_err(|_| invalid(id, "seed must be non-negative"))?,
-            )?);
+            let seed = u64::try_from(seed).map_err(|_| invalid(id, "seed must be non-negative"))?;
+            Ok(SourceProcessor::WhiteNoise(WhiteNoise::new(
+                amplitude, seed,
+            )?))
         }
         "AudioClip" => {
             let path = text(node, id, "path")?;
@@ -165,7 +253,33 @@ fn push_stage(graph: &mut AudioGraph, id: NodeId, node: &Node) -> Result<(), Aud
             }
             let mut clip = AudioClipSource::from_wav(path)?;
             clip.set_loop(boolean(node, id, "looping", false)?);
-            graph.push(clip);
+            Ok(SourceProcessor::Clip(clip))
+        }
+        other => Err(AudioBridgeError::UnsupportedNode(other.to_owned())),
+    }
+}
+
+fn push_stage(
+    graph: &mut AudioGraph,
+    core: &Graph,
+    id: NodeId,
+    node: &Node,
+) -> Result<(), AudioBridgeError> {
+    match node.name() {
+        "AudioSine" | "AudioWhiteNoise" | "AudioClip" => {
+            graph.push(build_source(id, node)?);
+        }
+        "AudioMixer" => {
+            let inputs = mixer_inputs(core, id)?;
+            let mut mixer = MixerProcessor::new();
+            for (index, source_id) in inputs.iter().enumerate() {
+                let gain = number(node, id, &format!("gain{index}"), 1.0)?;
+                let source_node = core
+                    .node(*source_id)
+                    .ok_or(GraphError::UnknownNode(*source_id))?;
+                mixer.add_source(build_source(*source_id, source_node)?, gain)?;
+            }
+            graph.push(mixer);
         }
         "AudioGain" => {
             graph.push(Gain::new(number(node, id, "gain", 1.0)?)?);
@@ -354,14 +468,28 @@ mod tests {
     }
 
     fn connect(graph: &mut Graph, source: NodeId, destination: NodeId) {
+        connect_port(graph, source, destination, 0);
+    }
+
+    fn connect_port(graph: &mut Graph, source: NodeId, destination: NodeId, port: u32) {
         graph
             .connect(Connection {
                 source,
                 source_port: 0,
                 destination,
-                destination_port: 0,
+                destination_port: port,
             })
             .unwrap();
+    }
+
+    fn add_mixer(graph: &mut Graph, inputs: usize) -> NodeId {
+        graph
+            .add_node(Node::new(
+                "AudioMixer",
+                vec![AUDIO_PORT.into(); inputs],
+                vec![AUDIO_PORT.into()],
+            ))
+            .unwrap()
     }
 
     fn temp_path(extension: &str) -> PathBuf {
@@ -616,6 +744,222 @@ mod tests {
         assert!(matches!(
             build_audio_graph(&graph, node, spec()),
             Err(AudioBridgeError::Graph(GraphError::UnknownNode(_)))
+        ));
+    }
+
+    #[test]
+    fn mixer_orders_inputs_by_destination_port_and_matches_manual() {
+        let mut graph = Graph::new();
+        let sine_a = add_node(&mut graph, "AudioSine", true);
+        let sine_b = add_node(&mut graph, "AudioSine", true);
+        {
+            let node = graph.node_mut(sine_a).unwrap();
+            node.set_parameter("frequency", Value::Number(100.0));
+            node.set_parameter("amplitude", Value::Number(0.8));
+        }
+        {
+            let node = graph.node_mut(sine_b).unwrap();
+            node.set_parameter("frequency", Value::Number(300.0));
+            node.set_parameter("amplitude", Value::Number(0.4));
+        }
+        let mixer = add_mixer(&mut graph, 2);
+        {
+            let node = graph.node_mut(mixer).unwrap();
+            node.set_parameter("gain0", Value::Number(0.25));
+            node.set_parameter("gain1", Value::Number(0.5));
+        }
+        // Connect in reverse order: port 0 receives sine_b, port 1 receives sine_a.
+        connect_port(&mut graph, sine_a, mixer, 1);
+        connect_port(&mut graph, sine_b, mixer, 0);
+
+        let mut bridged = build_audio_graph(&graph, mixer, spec()).unwrap();
+        let mut manual = AudioGraph::new(spec()).unwrap();
+        let mut manual_mixer = MixerProcessor::new();
+        manual_mixer
+            .add_source(SineOscillator::new(300.0, 0.4).unwrap(), 0.25)
+            .unwrap();
+        manual_mixer
+            .add_source(SineOscillator::new(100.0, 0.8).unwrap(), 0.5)
+            .unwrap();
+        manual.push(manual_mixer);
+        manual.prepare().unwrap();
+
+        let bridged_asset = bridged.render_to_asset(0.005).unwrap();
+        let manual_asset = manual.render_to_asset(0.005).unwrap();
+        assert_eq!(
+            bridged_asset.buffer().samples(),
+            manual_asset.buffer().samples()
+        );
+        assert_eq!(bridged_asset.buffer().frames(), 40);
+        // Frame 20: 100 Hz sine is +1, 300 Hz sine is -1; 0.5*0.8 - 0.25*0.4 = 0.3.
+        let sample = bridged_asset.buffer().channel_sample(0, 20).unwrap();
+        assert!((sample - 0.3).abs() < 1.0e-4);
+        let right = bridged_asset.buffer().channel_sample(1, 20).unwrap();
+        assert!((right - 0.3).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn mixer_with_clip_and_gain_after_mixer_renders_looped_audio() {
+        let clip_spec = AudioSpec {
+            sample_rate: 8_000,
+            channels: 1,
+            block_size: 4,
+        };
+        let mut buffer = AudioBuffer::new(clip_spec, 4).unwrap();
+        buffer.samples_mut().copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+        let path = temp_path("wav");
+        AudioAsset::new(buffer).save_wav(&path).unwrap();
+
+        let mut graph = Graph::new();
+        let clip = add_node(&mut graph, "AudioClip", true);
+        {
+            let node = graph.node_mut(clip).unwrap();
+            node.set_parameter("path", Value::Text(path.to_string_lossy().into_owned()));
+            node.set_parameter("looping", Value::Bool(true));
+        }
+        let mixer = add_mixer(&mut graph, 1);
+        graph
+            .node_mut(mixer)
+            .unwrap()
+            .set_parameter("gain0", Value::Number(0.5));
+        let gain = add_node(&mut graph, "AudioGain", false);
+        graph
+            .node_mut(gain)
+            .unwrap()
+            .set_parameter("gain", Value::Number(0.5));
+        connect(&mut graph, clip, mixer);
+        connect(&mut graph, mixer, gain);
+
+        let mut bridged = build_audio_graph(&graph, gain, spec()).unwrap();
+        let asset = bridged.render_to_asset(0.01).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(asset.buffer().frames(), 80);
+        assert!(asset.buffer().samples().iter().any(|sample| *sample != 0.0));
+        // Clip sample 0.1 * mixer gain 0.5 * post-mixer gain 0.5 = 0.025.
+        for frame in [0, 4] {
+            let left = asset.buffer().channel_sample(0, frame).unwrap();
+            let right = asset.buffer().channel_sample(1, frame).unwrap();
+            assert!((left - 0.025).abs() < 1.0e-6);
+            assert!((right - 0.025).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn mixer_can_be_root_stage_without_following_effects() {
+        let mut graph = Graph::new();
+        let sine_a = add_node(&mut graph, "AudioSine", true);
+        let sine_b = add_node(&mut graph, "AudioSine", true);
+        graph
+            .node_mut(sine_a)
+            .unwrap()
+            .set_parameter("frequency", Value::Number(100.0));
+        graph
+            .node_mut(sine_b)
+            .unwrap()
+            .set_parameter("frequency", Value::Number(200.0));
+        let mixer = add_mixer(&mut graph, 2);
+        connect_port(&mut graph, sine_a, mixer, 0);
+        connect_port(&mut graph, sine_b, mixer, 1);
+
+        let mut bridged = build_audio_graph(&graph, mixer, spec()).unwrap();
+        assert_eq!(bridged.len(), 1);
+        let asset = bridged.render_to_asset(0.005).unwrap();
+        assert_eq!(asset.buffer().frames(), 40);
+        assert!(asset.buffer().samples().iter().any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn rejects_invalid_mixer_graphs_and_parameters() {
+        let mut graph = Graph::new();
+        let mixer = graph
+            .add_node(Node::new("AudioMixer", vec![], vec![AUDIO_PORT.into()]))
+            .unwrap();
+        assert!(matches!(
+            build_audio_graph(&graph, mixer, spec()),
+            Err(AudioBridgeError::InvalidPorts(id)) if id == mixer
+        ));
+
+        let mut graph = Graph::new();
+        let mixer = graph
+            .add_node(Node::new(
+                "AudioMixer",
+                vec!["number".into()],
+                vec![AUDIO_PORT.into()],
+            ))
+            .unwrap();
+        assert!(matches!(
+            build_audio_graph(&graph, mixer, spec()),
+            Err(AudioBridgeError::InvalidPorts(id)) if id == mixer
+        ));
+
+        let mut graph = Graph::new();
+        let mixer = add_mixer(&mut graph, 2);
+        assert!(matches!(
+            build_audio_graph(&graph, mixer, spec()),
+            Err(AudioBridgeError::InvalidPorts(id)) if id == mixer
+        ));
+
+        // Declared two input ports but only port 0 is wired.
+        let mut graph = Graph::new();
+        let sine = add_node(&mut graph, "AudioSine", true);
+        let mixer = add_mixer(&mut graph, 2);
+        connect_port(&mut graph, sine, mixer, 0);
+        assert!(matches!(
+            build_audio_graph(&graph, mixer, spec()),
+            Err(AudioBridgeError::InvalidPorts(id)) if id == mixer
+        ));
+
+        let mut graph = Graph::new();
+        let sine = add_node(&mut graph, "AudioSine", true);
+        let gain = add_node(&mut graph, "AudioGain", false);
+        let mixer = add_mixer(&mut graph, 1);
+        connect(&mut graph, sine, gain);
+        connect(&mut graph, gain, mixer);
+        assert!(matches!(
+            build_audio_graph(&graph, mixer, spec()),
+            Err(AudioBridgeError::NonLinearGraph(id)) if id == gain
+        ));
+
+        let mut graph = Graph::new();
+        let sine = add_node(&mut graph, "AudioSine", true);
+        let inner = add_mixer(&mut graph, 1);
+        let outer = add_mixer(&mut graph, 1);
+        connect(&mut graph, sine, inner);
+        connect(&mut graph, inner, outer);
+        assert!(matches!(
+            build_audio_graph(&graph, outer, spec()),
+            Err(AudioBridgeError::NonLinearGraph(id)) if id == inner
+        ));
+
+        for value in [
+            Value::Text("loud".into()),
+            Value::Number(f64::NAN),
+            Value::Number(f64::INFINITY),
+        ] {
+            let mut graph = Graph::new();
+            let sine = add_node(&mut graph, "AudioSine", true);
+            let mixer = add_mixer(&mut graph, 1);
+            graph.node_mut(mixer).unwrap().set_parameter("gain0", value);
+            connect(&mut graph, sine, mixer);
+            assert!(matches!(
+                build_audio_graph(&graph, mixer, spec()),
+                Err(AudioBridgeError::InvalidParameter { node, .. }) if node == mixer
+            ));
+        }
+
+        let mut graph = Graph::new();
+        let clip = add_node(&mut graph, "AudioClip", true);
+        let missing = temp_path("wav");
+        graph
+            .node_mut(clip)
+            .unwrap()
+            .set_parameter("path", Value::Text(missing.to_string_lossy().into_owned()));
+        let mixer = add_mixer(&mut graph, 1);
+        connect(&mut graph, clip, mixer);
+        assert!(matches!(
+            build_audio_graph(&graph, mixer, spec()),
+            Err(AudioBridgeError::Audio(_))
         ));
     }
 }
