@@ -54,6 +54,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   quadratic contour flattening, deterministic 4x4 supersampled non-zero-winding
   rasterization to `GlyphBitmap` coverage masks, RGBA expansion, and single-line
   `render_text` textures.
+- Command buffer validation (`render.rs`): `push` rejects non-finite camera/model
+  matrices, non-finite clear colours, and clear depths outside `0..=1`.
+- PNG decoder fix (`image.rs`): dynamic Huffman canonical code construction no
+  longer counts unused symbols, enabling real-world 8-bit PNGs; regression test
+  with a dynamic DEFLATE block.
 - Render-scene recording (`render.rs`): `RenderScene::validate` and
   `RenderScene::record` with transactional validation of transforms, clear
   colour/depth, mesh index counts, and camera/clear/draw command emission;

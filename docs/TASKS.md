@@ -22,6 +22,9 @@
 | T-021 | Процедурная текстура шума (NoiseTexture) | P2 | done | `docs/tasks/T-021-noise-texture.md` | Принято локально 29.12.2026, 17 тестов nodes |
 | T-022 | Валидация и запись RenderScene в CommandBuffer | P1 | done | `docs/tasks/T-022-render-scene-record.md` | Принято локально 29.12.2026, 4 теста render |
 | T-023 | Атлас глифов шрифта (FontAtlas) | P2 | done | `docs/tasks/T-023-font-atlas.md` | Принято локально 29.12.2026, 4 теста font |
+| T-024 | Шейдерный путь в GL-рендерере с fallback | P1 | in-progress | — | Выполняет субагент 29.12.2026 (~23:31): только `platform_gl.rs` |
+| T-025 | Валидация команд CommandBuffer | P2 | done | `docs/tasks/T-025-command-validation.md` | Принято локально 29.12.2026 |
+| T-026 | Fix PNG dynamic Huffman + проверка на реальных PNG | P0 | done | `docs/tasks/T-026-png-dynamic-fix.md` | Bugfix 29.12.2026: реальные PNG декодируются; 10 тестов image |
 | T-004 | Декодер изображений (PNG/BMP/TGA) → `TextureAsset` | P1 | done | `docs/tasks/T-004-image-decode.md` | Принято 29.12.2026: `image.rs`, `AssetManager::load_texture_image`, тесты, гейты зелёные |
 | T-005 | Импорт мешей (OBJ) → `MeshAsset` v2 | P1 | done | `docs/tasks/T-005-obj-import.md` | Принято 29.12.2026: `MeshAsset::from_obj`, `AssetManager::load_mesh_obj`, тесты |
 | T-006 | Шрифты: TTF-парсер + растеризация глифов/текстовых текстур | P2 | done | `docs/tasks/T-006-font.md` | Реализовано владельцем: `font.rs`, тесты включая arial.ttf |

@@ -409,6 +409,9 @@ pub enum CommandBufferError {
     AlreadyRecording,
     NotRecording,
     InvalidViewport,
+    NonFiniteMatrix,
+    NonFiniteColor,
+    InvalidDepth,
 }
 impl fmt::Display for CommandBufferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -444,11 +447,33 @@ impl CommandBuffer {
         if !self.recording {
             return Err(CommandBufferError::NotRecording);
         }
-        if matches!(
-            &command,
-            DrawCommand::SetViewport { width: 0, .. } | DrawCommand::SetViewport { height: 0, .. }
-        ) {
-            return Err(CommandBufferError::InvalidViewport);
+        match &command {
+            DrawCommand::SetViewport { width, height, .. } => {
+                if *width == 0 || *height == 0 {
+                    return Err(CommandBufferError::InvalidViewport);
+                }
+            }
+            DrawCommand::SetCamera { view, projection } => {
+                if !view.iter().all(|value| value.is_finite())
+                    || !projection.iter().all(|value| value.is_finite())
+                {
+                    return Err(CommandBufferError::NonFiniteMatrix);
+                }
+            }
+            DrawCommand::DrawIndexed { model, .. } => {
+                if !model.iter().all(|value| value.is_finite()) {
+                    return Err(CommandBufferError::NonFiniteMatrix);
+                }
+            }
+            DrawCommand::Clear { color, depth } => {
+                if !color.iter().all(|value| value.is_finite()) {
+                    return Err(CommandBufferError::NonFiniteColor);
+                }
+                if !depth.is_finite() || !(0.0..=1.0).contains(depth) {
+                    return Err(CommandBufferError::InvalidDepth);
+                }
+            }
+            DrawCommand::SetRenderTarget(_) => {}
         }
         self.commands.push(command);
         Ok(())
@@ -484,6 +509,9 @@ mod tests {
     }
     #[test]
     fn command_buffer_enforces_recording_lifecycle_and_owns_commands() {
+        let mut arena = ResourceArena::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
         let mut commands = CommandBuffer::default();
         assert_eq!(commands.end(), Err(CommandBufferError::NotRecording));
         commands.begin().unwrap();
@@ -504,6 +532,41 @@ mod tests {
             .unwrap();
         commands.end().unwrap();
         assert_eq!(commands.commands().len(), 1);
+
+        commands.begin().unwrap();
+        let mut nan_matrix = identity();
+        nan_matrix[5] = f32::NAN;
+        assert_eq!(
+            commands.push(DrawCommand::SetCamera {
+                view: nan_matrix,
+                projection: identity(),
+            }),
+            Err(CommandBufferError::NonFiniteMatrix)
+        );
+        assert_eq!(
+            commands.push(DrawCommand::DrawIndexed {
+                mesh,
+                material,
+                model: nan_matrix,
+                index_count: 3,
+            }),
+            Err(CommandBufferError::NonFiniteMatrix)
+        );
+        assert_eq!(
+            commands.push(DrawCommand::Clear {
+                color: [f32::NAN, 0.0, 0.0, 1.0],
+                depth: 1.0,
+            }),
+            Err(CommandBufferError::NonFiniteColor)
+        );
+        assert_eq!(
+            commands.push(DrawCommand::Clear {
+                color: [0.0; 4],
+                depth: 1.5,
+            }),
+            Err(CommandBufferError::InvalidDepth)
+        );
+        assert!(commands.commands().is_empty());
     }
 
     #[test]
