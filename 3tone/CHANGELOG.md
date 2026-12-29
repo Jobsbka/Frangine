@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GA mesh transforms (`assets.rs`): `MeshAsset::transformed(&Motor)`,
+  `transformed_in_place`, `translate`/`rotate` helpers transforming positions
+  as points and normals as translation-invariant directions via `Motor`,
+  with normalization/validation and `AssetError::Ga(GaError)`.
 - Mesh v3 and lighting (`assets.rs`, `shader.rs`, `platform_gl.rs`): optional
   per-vertex normals with `3MSH` v3 encoding and v2 decoding, OBJ `vn` support,
   GLSL 120 lit shader variants (`standard_material_shader_lit`) with Lambert

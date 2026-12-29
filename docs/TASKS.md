@@ -43,7 +43,7 @@
 | T-044 | Миграция сцены/камеры/мешей/света/анимации на GA (моторы/точки/плоскости) с GPU-границей | P0 | in-progress | `docs/tasks/T-044-ga-scene-camera.md` | Декомпозиция: T-044a camera; см. T-044a |
 | T-044a | Камера на GA (Motor-поза), view — граница для backend | P0 | done | `docs/tasks/T-044a-camera-ga.md` | Принято 30.12.2026; 10 тестов render, 206 lib-тестов |
 | T-044b | Renderable/RenderScene на GA-моторах (Mat4 — граница GPU) | P0 | done | `docs/tasks/T-044b-renderable-ga.md` | Принято 30.12.2026; 210 lib-тестов |
-| T-044c | Геометрические преобразования мешей через GA-моторы (точки/нормали) | P0 | in-progress | `docs/tasks/T-044c-mesh-ga-transform.md` | Субагент 30.12.2026 (~00:11) |
+| T-044c | Геометрические преобразования мешей через GA-моторы (точки/нормали) | P0 | done | `docs/tasks/T-044c-mesh-ga-transform.md` | Принято 30.12.2026; 219 lib-тестов |
 | T-045 | Миграция звука/пространственных формул на GA (позы, направления, затухание, панорама) | P0 | done | `docs/tasks/T-045-ga-audio.md` | Принято 29.12.2026; spatial на моторах, 11 тестов, 200 lib-тестов |
 | T-046 | GA в DSL/редакторе/узлах (мультивекторы как первоклассные значения) | P1 | todo | — | ADR-011 п.5 |
 | UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | in-progress | `docs/tasks/UI-050-ui-core.md` | ADR-012; передан Arena Agent 29.12.2026 (ветка arena/...) |

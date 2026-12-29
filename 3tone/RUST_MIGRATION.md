@@ -33,6 +33,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - GA camera: `render::Camera` stores its pose as a `Motor`, computes `look_at`/view from GA with cached boundary matrices, and exposes `pose`/`set_pose`.
 - GA renderables: `Renderable.transform` is a `Motor`, converted to the GPU `Mat4` boundary in `RenderScene::record`/headless `record_scene` with typed errors and transactional command recording.
 - Mesh v3/lighting: optional normals with v3 encode/v2 decode, OBJ `vn` import, lit GLSL 120 shader variants and a GL lit draw path with fallback to the existing shader/fixed-function paths.
+- GA mesh transforms: `MeshAsset::transformed`/`transformed_in_place` and `translate`/`rotate` helpers use `Motor::apply_point` for positions and `Motor::transform_direction` for normals.
 - Content kernels and asset packs: `CheckerTexture` and `TextTexture` graph kernels, `AssetNode` types `"image"`/`"obj"`, and a deterministic versioned `3PAK` archive (`pack.rs`) with CRC-32 validated blob/texture/mesh entries.
 - AssetManager search paths and unified auto-loading (`assets.rs`): canonical ordered search paths, `resolve_path`, `load_texture_auto`/`load_mesh_auto` with shared canonical cache across native/image/OBJ loaders, and cache inspection/eviction/clear APIs.
 - Scene persistence: versioned transactional `Scene::to_json`/`Scene::from_json` with deterministic object records, ID/next_id invariants, and finite transform validation.

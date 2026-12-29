@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use crate::ga::{GaError, Motor, EPSILON as GA_EPSILON};
 use crate::image::{self, ImageError};
 
 const TEXTURE_MAGIC: &[u8; 8] = b"3TEX\0\0\0\x01";
@@ -140,6 +141,84 @@ impl MeshAsset {
     #[must_use]
     pub fn has_normals(&self) -> bool {
         self.normals.is_some()
+    }
+
+    /// Return a transformed copy of this mesh using a `PGA3D` motor.
+    ///
+    /// Positions are transformed as affine points (`rotation + translation`).
+    /// Normals, when present, are rotated as free directions (translation has no
+    /// effect) and renormalized to unit length, so a zero or near-zero normal
+    /// (`|n| <= GA_EPSILON`) is rejected with [`AssetError::Ga`] wrapping
+    /// [`GaError::DegenerateNorm`]. UV coordinates and indices are copied
+    /// verbatim. The source mesh is never mutated, and the result is validated
+    /// as a complete [`MeshAsset`].
+    ///
+    /// Invalid source mesh data (non-finite positions/UVs/normals, out-of-range
+    /// indices), meshes or indices over the asset size limits, and non-finite or
+    /// out-of-range transformed values return typed errors without producing a
+    /// partial mesh.
+    pub fn transformed(&self, motor: &Motor) -> Result<MeshAsset, AssetError> {
+        if self.vertices.len() > MAX_MESH_VERTICES || self.indices.len() > MAX_MESH_INDICES {
+            return Err(AssetError::SizeLimit);
+        }
+        validate_mesh_data(&self.vertices, &self.indices)?;
+        if let Some(normals) = self.normals.as_deref() {
+            validate_normals(normals, self.vertices.len())?;
+        }
+
+        let mut vertices = Vec::new();
+        vertices
+            .try_reserve(self.vertices.len())
+            .map_err(|_| AssetError::SizeLimit)?;
+        for vertex in &self.vertices {
+            let position = motor.apply_point(vertex.position)?;
+            vertices.push(Vertex3::new(position, vertex.uv));
+        }
+
+        let mut indices = Vec::new();
+        indices
+            .try_reserve(self.indices.len())
+            .map_err(|_| AssetError::SizeLimit)?;
+        indices.extend_from_slice(&self.indices);
+
+        let mut transformed_normals = None;
+        if let Some(normals) = self.normals.as_deref() {
+            let mut out = Vec::new();
+            out.try_reserve(normals.len())
+                .map_err(|_| AssetError::SizeLimit)?;
+            for normal in normals {
+                let rotated = motor.transform_direction(*normal)?;
+                out.push(normalize_direction(rotated)?);
+            }
+            transformed_normals = Some(out);
+        }
+
+        let mesh = MeshAsset::new(vertices, indices)?;
+        match transformed_normals {
+            Some(normals) => mesh.with_normals(normals),
+            None => Ok(mesh),
+        }
+    }
+
+    /// Replace this mesh with its motor-transformed copy.
+    ///
+    /// The transformation is transactional: on error the mesh is left unchanged.
+    pub fn transformed_in_place(&mut self, motor: &Motor) -> Result<(), AssetError> {
+        let transformed = self.transformed(motor)?;
+        *self = transformed;
+        Ok(())
+    }
+
+    /// Return a copy translated by `translation`, using [`Motor::translation`].
+    pub fn translate(&self, translation: [f32; 3]) -> Result<MeshAsset, AssetError> {
+        let motor = Motor::translation(translation[0], translation[1], translation[2])?;
+        self.transformed(&motor)
+    }
+
+    /// Return a copy rotated right-handed around `axis` by `angle` radians.
+    pub fn rotate(&self, axis: [f32; 3], angle: f32) -> Result<MeshAsset, AssetError> {
+        let motor = Motor::rotation(axis, angle)?;
+        self.transformed(&motor)
     }
 
     /// Parse a Wavefront OBJ text mesh.
@@ -452,6 +531,31 @@ fn validate_normals(normals: &[[f32; 3]], vertex_count: usize) -> Result<(), Ass
     Ok(())
 }
 
+fn normalize_direction(direction: [f32; 3]) -> Result<[f32; 3], GaError> {
+    if direction.iter().any(|component| !component.is_finite()) {
+        return Err(GaError::NonFinite);
+    }
+    let length_squared = f64::from(direction[0]) * f64::from(direction[0])
+        + f64::from(direction[1]) * f64::from(direction[1])
+        + f64::from(direction[2]) * f64::from(direction[2]);
+    let length = length_squared.sqrt();
+    if !length.is_finite() {
+        return Err(GaError::NonFinite);
+    }
+    if length <= f64::from(GA_EPSILON) {
+        return Err(GaError::DegenerateNorm);
+    }
+    let mut normalized = [0.0f32; 3];
+    for (component, value) in direction.into_iter().enumerate() {
+        let scaled = f64::from(value) / length;
+        if !scaled.is_finite() || scaled.abs() > f64::from(f32::MAX) {
+            return Err(GaError::NonFinite);
+        }
+        normalized[component] = scaled as f32;
+    }
+    Ok(normalized)
+}
+
 #[derive(Debug)]
 pub enum AssetError {
     Io(std::io::Error),
@@ -463,6 +567,7 @@ pub enum AssetError {
     PoisonedLock,
     Image(ImageError),
     InvalidSearchPath(PathBuf),
+    Ga(GaError),
 }
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -470,6 +575,7 @@ impl fmt::Display for AssetError {
             Self::Io(e) => write!(f, "asset I/O error: {e}"),
             Self::UnsupportedFormat => f.write_str("asset format version is not supported"),
             Self::Image(e) => write!(f, "asset image error: {e}"),
+            Self::Ga(e) => write!(f, "asset geometry error: {e}"),
             Self::InvalidSearchPath(path) => {
                 write!(
                     f,
@@ -490,6 +596,11 @@ impl From<std::io::Error> for AssetError {
 impl From<ImageError> for AssetError {
     fn from(value: ImageError) -> Self {
         Self::Image(value)
+    }
+}
+impl From<GaError> for AssetError {
+    fn from(value: GaError) -> Self {
+        Self::Ga(value)
     }
 }
 
@@ -1873,5 +1984,195 @@ f 1 2 3
             .unwrap();
         assert_eq!(manager.texture_count().unwrap(), 1);
         assert_eq!(manager.mesh_count().unwrap(), 0);
+    }
+
+    fn assert_vec3_close(actual: [f32; 3], expected: [f32; 3]) {
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 1e-5,
+                "expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_transformed_identity_rotation_translation_and_composition() {
+        let mesh = sample_mesh();
+        let original = mesh.clone();
+
+        let identity = mesh.transformed(&Motor::identity()).unwrap();
+        assert_eq!(identity, mesh);
+        assert_eq!(mesh, original);
+        assert!(!identity.has_normals());
+
+        let rotation = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let rotated = mesh.transformed(&rotation).unwrap();
+        assert_vec3_close(rotated.vertices[0].position, [0.0, 0.0, 0.0]);
+        assert_vec3_close(rotated.vertices[1].position, [0.0, 1.0, 0.0]);
+        assert_vec3_close(rotated.vertices[2].position, [-1.0, 0.0, 0.0]);
+        assert_eq!(rotated.indices, mesh.indices);
+        for (new, old) in rotated.vertices.iter().zip(&mesh.vertices) {
+            assert_eq!(new.uv, old.uv);
+        }
+        assert_eq!(mesh, original);
+
+        let translation = Motor::translation(2.0, -3.0, 4.0).unwrap();
+        let translated = mesh.transformed(&translation).unwrap();
+        assert_vec3_close(translated.vertices[0].position, [2.0, -3.0, 4.0]);
+        assert_vec3_close(translated.vertices[1].position, [3.0, -3.0, 4.0]);
+        assert_vec3_close(translated.vertices[2].position, [2.0, -2.0, 4.0]);
+        assert_eq!(translated.indices, mesh.indices);
+        for (new, old) in translated.vertices.iter().zip(&mesh.vertices) {
+            assert_eq!(new.uv, old.uv);
+        }
+
+        let combined = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            std::f32::consts::FRAC_PI_2,
+            [10.0, 20.0, 30.0],
+        )
+        .unwrap();
+        let composed = mesh.transformed(&combined).unwrap();
+        assert_vec3_close(composed.vertices[1].position, [10.0, 21.0, 30.0]);
+        let combined_translation = Motor::translation(10.0, 20.0, 30.0).unwrap();
+        let sequential = mesh.transformed(&rotation).unwrap();
+        let sequential = sequential.transformed(&combined_translation).unwrap();
+        let manual = combined_translation.compose(&rotation).unwrap();
+        let manual = mesh.transformed(&manual).unwrap();
+        for (actual, expected) in composed.vertices.iter().zip(&sequential.vertices) {
+            assert_vec3_close(actual.position, expected.position);
+            assert_eq!(actual.uv, expected.uv);
+        }
+        for (actual, expected) in composed.vertices.iter().zip(&manual.vertices) {
+            assert_vec3_close(actual.position, expected.position);
+            assert_eq!(actual.uv, expected.uv);
+        }
+        assert_eq!(mesh, original);
+
+        assert_eq!(mesh.translate([2.0, -3.0, 4.0]).unwrap(), translated);
+        assert_eq!(
+            mesh.rotate([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2)
+                .unwrap(),
+            rotated
+        );
+
+        let mut in_place = mesh.clone();
+        in_place.transformed_in_place(&rotation).unwrap();
+        assert_eq!(in_place, rotated);
+        assert_eq!(mesh, original);
+    }
+
+    #[test]
+    fn mesh_transformed_rotates_and_normalizes_normals_ignoring_translation() {
+        let mesh = sample_mesh()
+            .with_normals(vec![[0.0, 0.0, 1.0]; 3])
+            .unwrap();
+        let original = mesh.clone();
+
+        let rotation = Motor::rotation([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let rotated = mesh.transformed(&rotation).unwrap();
+        let normals = rotated.normals().unwrap();
+        assert_eq!(normals.len(), 3);
+        for normal in normals {
+            assert_vec3_close(*normal, [0.0, -1.0, 0.0]);
+        }
+        assert_eq!(mesh, original);
+
+        let translation = Motor::translation(10.0, -20.0, 30.0).unwrap();
+        let translated = mesh.transformed(&translation).unwrap();
+        for normal in translated.normals().unwrap() {
+            assert_vec3_close(*normal, [0.0, 0.0, 1.0]);
+        }
+        assert_vec3_close(translated.vertices[0].position, [10.0, -20.0, 30.0]);
+
+        let scaled = sample_mesh()
+            .with_normals(vec![
+                [0.0, 0.0, 5.0],
+                [f32::MAX, 0.0, 0.0],
+                [0.0, -3.0, 0.0],
+            ])
+            .unwrap();
+        let unit = scaled.transformed(&Motor::identity()).unwrap();
+        let normals = unit.normals().unwrap();
+        assert_vec3_close(normals[0], [0.0, 0.0, 1.0]);
+        assert_vec3_close(normals[1], [1.0, 0.0, 0.0]);
+        assert_vec3_close(normals[2], [0.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn mesh_transformed_rejects_invalid_data_and_degenerate_normals() {
+        let mesh = sample_mesh();
+        let identity = Motor::identity();
+
+        let zero_normal = sample_mesh()
+            .with_normals(vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
+            .unwrap();
+        assert!(matches!(
+            zero_normal.transformed(&identity),
+            Err(AssetError::Ga(GaError::DegenerateNorm))
+        ));
+
+        let mut nan_normal = sample_mesh()
+            .with_normals(vec![[0.0, 0.0, 1.0]; 3])
+            .unwrap();
+        nan_normal.normals = Some(vec![[f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]);
+        assert!(matches!(
+            nan_normal.transformed(&identity),
+            Err(AssetError::InvalidMesh)
+        ));
+
+        let mut nan_position = mesh.clone();
+        nan_position.vertices[1].position[0] = f32::NAN;
+        assert!(matches!(
+            nan_position.transformed(&identity),
+            Err(AssetError::InvalidMesh)
+        ));
+
+        let mut bad_index = mesh.clone();
+        bad_index.indices[0] = 99;
+        assert!(matches!(
+            bad_index.transformed(&identity),
+            Err(AssetError::InvalidMesh)
+        ));
+
+        let huge = MeshAsset::new(
+            vec![Vertex3::new([f32::MAX, 0.0, 0.0], [0.0, 0.0])],
+            vec![0],
+        )
+        .unwrap();
+        let overflow = Motor::translation(f32::MAX, 0.0, 0.0).unwrap();
+        assert!(matches!(
+            huge.transformed(&overflow),
+            Err(AssetError::Ga(GaError::NonFinite))
+        ));
+
+        assert!(matches!(
+            mesh.translate([f32::NAN, 0.0, 0.0]),
+            Err(AssetError::Ga(GaError::NonFinite))
+        ));
+        assert!(matches!(
+            mesh.rotate([0.0, 0.0, 0.0], 1.0),
+            Err(AssetError::Ga(GaError::DegenerateAxis))
+        ));
+
+        let mut untouched = huge.clone();
+        assert!(matches!(
+            untouched.transformed_in_place(&overflow),
+            Err(AssetError::Ga(GaError::NonFinite))
+        ));
+        assert_eq!(untouched, huge);
+    }
+
+    #[test]
+    fn asset_error_ga_display_and_conversion() {
+        let error = AssetError::from(GaError::DegenerateNorm);
+        assert!(matches!(error, AssetError::Ga(GaError::DegenerateNorm)));
+        let message = error.to_string();
+        assert!(message.contains("asset geometry error"));
+        assert!(message.contains("normalise"));
+        assert!(AssetError::Ga(GaError::NonFinite)
+            .to_string()
+            .contains("non-finite"));
+        assert!(AssetError::InvalidMesh.to_string().contains("InvalidMesh"));
     }
 }
