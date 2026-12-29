@@ -1,16 +1,42 @@
-//! Mono-to-stereo 3D spatialization with listener/source positions.
+//! Mono-to-stereo 3D spatialization backed by `PGA3D` motors (`crate::ga`).
+//!
+//! # Conventions
+//!
+//! The listener pose is a [`Motor`] mapping the listener-local frame to world
+//! space: `+X` is right, `+Y` is up, and `-Z` is forward. The default listener
+//! pose is the identity motor (origin, facing `-Z`). The source pose is a
+//! [`Motor`] whose origin (`apply_point([0, 0, 0])`) is the source position;
+//! source rotation is preserved but does not affect mono spatialization.
+//!
+//! All relative geometry is derived through GA operations: the source is
+//! transformed into the listener-local frame with the inverse listener motor,
+//! distance is the `PGA3D` vector norm, the unit direction is the normalized
+//! `PGA3D` vector, and pan/rear projections are scalar parts of geometric
+//! products with the local right/forward axes. No duplicate vector math is
+//! used for the audio gains.
 //!
 //! Processing uses caller-owned [`AudioBuffer`]s and performs no allocation. Distance
-//! attenuation follows an inverse model with a minimum distance clamp; stereo panning is
-//! constant-power based on the source direction projected onto the listener's right
-//! axis, and sources behind the listener are attenuated.
+//! attenuation follows an inverse model with a minimum distance clamp (`0.1`);
+//! stereo panning is constant-power based on the source direction projected onto
+//! the listener's right axis (`pan = +1` fully right, `-1` fully left, `0`
+//! centered), and sources behind the listener (forward projection `< 0`) are
+//! attenuated by a factor of `0.7`.
 
 use std::fmt;
 
 use crate::audio::{AudioBuffer, AudioError, AudioSpec};
 use crate::audio_nodes::{AudioNodeError, AudioProcessor};
+use crate::ga::{Motor, Pga3d};
 
 pub type Point3 = [f32; 3];
+
+const DEFAULT_FORWARD: Point3 = [0.0, 0.0, -1.0];
+const DEFAULT_UP: Point3 = [0.0, 1.0, 0.0];
+const DEFAULT_RIGHT: Point3 = [1.0, 0.0, 0.0];
+const LOCAL_FORWARD: [f32; 3] = [0.0, 0.0, -1.0];
+const MIN_DISTANCE: f32 = 0.1;
+const DISTANCE_FALLOFF: f32 = 0.5;
+const REAR_ATTENUATION: f32 = 0.7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpatialError {
@@ -34,10 +60,6 @@ fn is_finite_point(point: Point3) -> bool {
     point.iter().all(|value| value.is_finite())
 }
 
-fn dot(a: Point3, b: Point3) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
 fn cross(a: Point3, b: Point3) -> Point3 {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -47,7 +69,7 @@ fn cross(a: Point3, b: Point3) -> Point3 {
 }
 
 fn normalize(vector: Point3) -> Option<Point3> {
-    let length = dot(vector, vector).sqrt();
+    let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
     if !length.is_finite() || length <= 1.0e-6 {
         None
     } else {
@@ -55,22 +77,17 @@ fn normalize(vector: Point3) -> Option<Point3> {
     }
 }
 
-/// Listener pose. Defaults to the origin facing `-Z` with `+Y` up and `+X` right.
+/// Listener pose backed by a `PGA3D` motor. Defaults to the origin facing `-Z`
+/// with `+Y` up and `+X` right.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpatialListener {
-    position: Point3,
-    forward: Point3,
-    up: Point3,
-    right: Point3,
+    pose: Motor,
 }
 
 impl Default for SpatialListener {
     fn default() -> Self {
         Self {
-            position: [0.0, 0.0, 0.0],
-            forward: [0.0, 0.0, -1.0],
-            up: [0.0, 1.0, 0.0],
-            right: [1.0, 0.0, 0.0],
+            pose: Motor::identity(),
         }
     }
 }
@@ -81,50 +98,149 @@ impl SpatialListener {
         Self::default()
     }
 
+    /// Listener pose motor mapping listener-local coordinates to world space.
     #[must_use]
-    pub const fn position(&self) -> Point3 {
-        self.position
+    pub fn pose(&self) -> Motor {
+        self.pose
     }
 
     #[must_use]
-    pub const fn forward(&self) -> Point3 {
-        self.forward
+    pub fn position(&self) -> Point3 {
+        pose_position(&self.pose)
     }
 
     #[must_use]
-    pub const fn up(&self) -> Point3 {
-        self.up
+    pub fn forward(&self) -> Point3 {
+        pose_direction(&self.pose, DEFAULT_FORWARD)
     }
 
     #[must_use]
-    pub const fn right(&self) -> Point3 {
-        self.right
+    pub fn up(&self) -> Point3 {
+        pose_direction(&self.pose, DEFAULT_UP)
+    }
+
+    #[must_use]
+    pub fn right(&self) -> Point3 {
+        pose_direction(&self.pose, DEFAULT_RIGHT)
+    }
+
+    /// Replace the listener pose atomically after validating its finite rigid
+    /// transform. On error the previous pose is unchanged.
+    pub fn set_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
+        validate_listener_pose(&pose)?;
+        self.pose = pose;
+        Ok(())
     }
 
     pub fn set_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         if !is_finite_point(position) {
             return Err(SpatialError::InvalidPosition);
         }
-        self.position = position;
+        let rotation = self
+            .pose
+            .to_quaternion()
+            .map_err(|_| SpatialError::InvalidOrientation)?;
+        let rotation =
+            Motor::from_quaternion(rotation).map_err(|_| SpatialError::InvalidOrientation)?;
+        let translation = Motor::translation(position[0], position[1], position[2])
+            .map_err(|_| SpatialError::InvalidPosition)?;
+        let pose = translation
+            .compose(&rotation)
+            .map_err(|_| SpatialError::InvalidPosition)?;
+        validate_listener_pose(&pose)?;
+        self.pose = pose;
         Ok(())
     }
 
     /// Set the view orientation from forward/up vectors. Both are normalized and `up` is
-    /// re-orthogonalized against forward. Fails without mutating on zero or parallel axes.
+    /// re-orthogonalized against forward, then the orthonormal frame is converted to a
+    /// rotation motor while preserving the listener position. Fails without mutating on
+    /// zero, parallel, or non-finite axes.
     pub fn set_orientation(&mut self, forward: Point3, up: Point3) -> Result<(), SpatialError> {
-        if !is_finite_point(forward) || !is_finite_point(up) {
-            return Err(SpatialError::InvalidOrientation);
-        }
-        let forward = normalize(forward).ok_or(SpatialError::InvalidOrientation)?;
-        let up = normalize(up).ok_or(SpatialError::InvalidOrientation)?;
-        let right = normalize(cross(forward, up)).ok_or(SpatialError::InvalidOrientation)?;
-        let orthogonal_up =
-            normalize(cross(right, forward)).ok_or(SpatialError::InvalidOrientation)?;
-        self.forward = forward;
-        self.up = orthogonal_up;
-        self.right = right;
+        let pose = listener_pose_from_orientation(forward, up, self.position())?;
+        validate_listener_pose(&pose)?;
+        self.pose = pose;
         Ok(())
     }
+}
+
+fn listener_pose_from_orientation(
+    forward: Point3,
+    up: Point3,
+    position: Point3,
+) -> Result<Motor, SpatialError> {
+    if !is_finite_point(forward) || !is_finite_point(up) || !is_finite_point(position) {
+        return Err(SpatialError::InvalidOrientation);
+    }
+    let forward = normalize(forward).ok_or(SpatialError::InvalidOrientation)?;
+    let up = normalize(up).ok_or(SpatialError::InvalidOrientation)?;
+    let right = normalize(cross(forward, up)).ok_or(SpatialError::InvalidOrientation)?;
+    let orthogonal_up = normalize(cross(right, forward)).ok_or(SpatialError::InvalidOrientation)?;
+    // Column-major matrix mapping listener-local axes (+X right, +Y up, -Z forward)
+    // into world space, with the listener position as the translation column.
+    let matrix = [
+        right[0],
+        right[1],
+        right[2],
+        0.0,
+        orthogonal_up[0],
+        orthogonal_up[1],
+        orthogonal_up[2],
+        0.0,
+        -forward[0],
+        -forward[1],
+        -forward[2],
+        0.0,
+        position[0],
+        position[1],
+        position[2],
+        1.0,
+    ];
+    Motor::from_matrix(matrix).map_err(|_| SpatialError::InvalidOrientation)
+}
+
+fn pose_position(pose: &Motor) -> Point3 {
+    // Poses stored in this module are validated on construction; the fallback
+    // keeps public getters panic-free even for unreachable GA failures.
+    pose.apply_point([0.0, 0.0, 0.0]).unwrap_or([0.0, 0.0, 0.0])
+}
+
+fn pose_direction(pose: &Motor, direction: Point3) -> Point3 {
+    pose.transform_direction(direction).unwrap_or(direction)
+}
+
+fn validate_listener_pose(pose: &Motor) -> Result<(), SpatialError> {
+    if !pose.multivector().is_finite() {
+        return Err(SpatialError::InvalidPosition);
+    }
+    let position = pose
+        .apply_point([0.0, 0.0, 0.0])
+        .map_err(|_| SpatialError::InvalidPosition)?;
+    if !is_finite_point(position) {
+        return Err(SpatialError::InvalidPosition);
+    }
+    for axis in [DEFAULT_FORWARD, DEFAULT_UP, DEFAULT_RIGHT] {
+        let direction = pose
+            .transform_direction(axis)
+            .map_err(|_| SpatialError::InvalidOrientation)?;
+        if !is_finite_point(direction) || normalize(direction).is_none() {
+            return Err(SpatialError::InvalidOrientation);
+        }
+    }
+    Ok(())
+}
+
+fn validate_source_pose(pose: &Motor) -> Result<(), SpatialError> {
+    if !pose.multivector().is_finite() {
+        return Err(SpatialError::InvalidPosition);
+    }
+    let position = pose
+        .apply_point([0.0, 0.0, 0.0])
+        .map_err(|_| SpatialError::InvalidPosition)?;
+    if !is_finite_point(position) {
+        return Err(SpatialError::InvalidPosition);
+    }
+    Ok(())
 }
 
 /// Final linear gains for one source/listener configuration.
@@ -140,18 +256,18 @@ pub struct SpatialGains {
     pub pan: f32,
 }
 
-/// Listener and source positions used to spatialize mono input into stereo output.
+/// Listener and source poses used to spatialize mono input into stereo output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spatializer {
     listener: SpatialListener,
-    source_position: Point3,
+    source_pose: Motor,
 }
 
 impl Default for Spatializer {
     fn default() -> Self {
         Self {
             listener: SpatialListener::default(),
-            source_position: [0.0, 0.0, 0.0],
+            source_pose: Motor::identity(),
         }
     }
 }
@@ -167,9 +283,21 @@ impl Spatializer {
         &self.listener
     }
 
+    /// Listener pose motor (listener-local to world).
     #[must_use]
-    pub const fn source_position(&self) -> Point3 {
-        self.source_position
+    pub fn listener_pose(&self) -> Motor {
+        self.listener.pose()
+    }
+
+    /// Source pose motor; its origin is the source world position.
+    #[must_use]
+    pub fn source_pose(&self) -> Motor {
+        self.source_pose
+    }
+
+    #[must_use]
+    pub fn source_position(&self) -> Point3 {
+        pose_position(&self.source_pose)
     }
 
     pub fn set_listener_position(&mut self, position: Point3) -> Result<(), SpatialError> {
@@ -184,48 +312,79 @@ impl Spatializer {
         self.listener.set_orientation(forward, up)
     }
 
+    /// Set the full listener pose motor atomically. Rejects non-finite or
+    /// degenerate poses without changing the previous pose.
+    pub fn set_listener_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
+        self.listener.set_pose(pose)
+    }
+
     pub fn set_source_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         if !is_finite_point(position) {
             return Err(SpatialError::InvalidPosition);
         }
-        self.source_position = position;
+        let pose = Motor::translation(position[0], position[1], position[2])
+            .map_err(|_| SpatialError::InvalidPosition)?;
+        validate_source_pose(&pose)?;
+        self.source_pose = pose;
         Ok(())
     }
 
-    /// Compute current stereo and distance gains for the configured pose.
-    #[must_use]
-    pub fn gains(&self) -> SpatialGains {
-        let relative = [
-            self.source_position[0] - self.listener.position[0],
-            self.source_position[1] - self.listener.position[1],
-            self.source_position[2] - self.listener.position[2],
-        ];
-        let distance = dot(relative, relative).sqrt();
-        let clamped_distance = distance.max(0.1);
-        let distance_attenuation = 1.0 / (1.0 + clamped_distance * 0.5);
+    /// Set the full source pose motor atomically. The source origin is the
+    /// spatialized position; rejects non-finite or degenerate poses without
+    /// changing the previous pose.
+    pub fn set_source_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
+        validate_source_pose(&pose)?;
+        self.source_pose = pose;
+        Ok(())
+    }
+
+    fn try_gains(&self) -> Result<SpatialGains, crate::ga::GaError> {
+        let relative_pose = self.listener.pose.inverse()?.compose(&self.source_pose)?;
+        let local_point = relative_pose.apply_point([0.0, 0.0, 0.0])?;
+        let relative = Pga3d::vector(local_point[0], local_point[1], local_point[2])?;
+        let distance = relative.norm()?;
+        let clamped_distance = distance.max(MIN_DISTANCE);
+        let distance_attenuation = 1.0 / (1.0 + clamped_distance * DISTANCE_FALLOFF);
         let direction = if distance > 1.0e-6 {
-            [
-                relative[0] / distance,
-                relative[1] / distance,
-                relative[2] / distance,
-            ]
+            relative.normalize()?
         } else {
-            [0.0, 0.0, 0.0]
+            Pga3d::zero()
         };
-        let pan = dot(direction, self.listener.right).clamp(-1.0, 1.0);
-        let behind = if dot(direction, self.listener.forward) < 0.0 {
-            0.7
+        let right_axis = Pga3d::vector(1.0, 0.0, 0.0)?;
+        let forward_axis = Pga3d::vector(LOCAL_FORWARD[0], LOCAL_FORWARD[1], LOCAL_FORWARD[2])?;
+        let pan = direction
+            .geometric_product(&right_axis)?
+            .scalar_part()
+            .clamp(-1.0, 1.0);
+        let forward_projection = direction.geometric_product(&forward_axis)?.scalar_part();
+        let behind = if forward_projection < 0.0 {
+            REAR_ATTENUATION
         } else {
             1.0
         };
         let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
         let scale = behind * distance_attenuation;
-        SpatialGains {
+        Ok(SpatialGains {
             left: angle.cos() * scale,
             right: angle.sin() * scale,
             distance_attenuation,
             pan,
-        }
+        })
+    }
+
+    /// Compute current stereo and distance gains for the configured pose.
+    ///
+    /// Uses only fixed-size GA operations (no allocation). If an extreme pose
+    /// causes an internal GA overflow, returns silent zero gains instead of
+    /// panicking.
+    #[must_use]
+    pub fn gains(&self) -> SpatialGains {
+        self.try_gains().unwrap_or(SpatialGains {
+            left: 0.0,
+            right: 0.0,
+            distance_attenuation: 0.0,
+            pan: 0.0,
+        })
     }
 
     /// Spatialize the first channel of `input` into a stereo `output` buffer. Both buffers
@@ -292,8 +451,16 @@ impl SpatialProcessor {
         self.spatializer.set_listener_orientation(forward, up)
     }
 
+    pub fn set_listener_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
+        self.spatializer.set_listener_pose(pose)
+    }
+
     pub fn set_source_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         self.spatializer.set_source_position(position)
+    }
+
+    pub fn set_source_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
+        self.spatializer.set_source_pose(pose)
     }
 }
 
@@ -354,6 +521,13 @@ mod tests {
 
     fn close(left: f32, right: f32) -> bool {
         (left - right).abs() < 1.0e-5
+    }
+
+    fn close_point(actual: Point3, expected: Point3) -> bool {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(left, right)| (left - right).abs() < 1.0e-5)
     }
 
     #[test]
@@ -439,6 +613,152 @@ mod tests {
     }
 
     #[test]
+    fn pose_setters_match_position_and_orientation_setters() {
+        let listener_pose = Motor::from_axis_angle(
+            [0.0, 1.0, 0.0],
+            -std::f32::consts::FRAC_PI_2,
+            [1.0, 2.0, -3.0],
+        )
+        .unwrap();
+        let forward = listener_pose.transform_direction([0.0, 0.0, -1.0]).unwrap();
+        let up = listener_pose.transform_direction([0.0, 1.0, 0.0]).unwrap();
+
+        let mut positional = Spatializer::new();
+        positional.set_listener_position([1.0, 2.0, -3.0]).unwrap();
+        positional.set_listener_orientation(forward, up).unwrap();
+        positional.set_source_position([4.0, 0.0, -1.0]).unwrap();
+
+        let source_pose = Motor::translation(4.0, 0.0, -1.0).unwrap();
+        let mut posed = Spatializer::new();
+        posed.set_listener_pose(listener_pose).unwrap();
+        posed.set_source_pose(source_pose).unwrap();
+
+        assert!(close_point(posed.listener().position(), [1.0, 2.0, -3.0]));
+        assert!(close_point(
+            posed.listener().forward(),
+            positional.listener().forward()
+        ));
+        assert!(close_point(
+            posed.listener().up(),
+            positional.listener().up()
+        ));
+        assert!(close_point(
+            posed.listener().right(),
+            positional.listener().right()
+        ));
+        assert!(close_point(
+            posed.source_position(),
+            positional.source_position()
+        ));
+        assert!(posed
+            .listener_pose()
+            .approx_eq(&positional.listener_pose(), 1.0e-5));
+        assert!(posed
+            .source_pose()
+            .approx_eq(&positional.source_pose(), 1.0e-5));
+
+        let posed_gains = posed.gains();
+        let positional_gains = positional.gains();
+        assert!(close(posed_gains.left, positional_gains.left));
+        assert!(close(posed_gains.right, positional_gains.right));
+        assert!(close(posed_gains.pan, positional_gains.pan));
+        assert!(close(
+            posed_gains.distance_attenuation,
+            positional_gains.distance_attenuation
+        ));
+    }
+
+    #[test]
+    fn composed_rotation_and_translation_spatialize_in_listener_frame() {
+        // Listener at (1, 0, 0) facing +X; the right axis becomes +Z.
+        let listener_pose = Motor::from_axis_angle(
+            [0.0, 1.0, 0.0],
+            -std::f32::consts::FRAC_PI_2,
+            [1.0, 0.0, 0.0],
+        )
+        .unwrap();
+        let mut spatializer = Spatializer::new();
+        spatializer.set_listener_pose(listener_pose).unwrap();
+        assert!(close_point(
+            spatializer.listener().forward(),
+            [1.0, 0.0, 0.0]
+        ));
+        assert!(close_point(spatializer.listener().right(), [0.0, 0.0, 1.0]));
+        assert!(close_point(spatializer.listener().up(), [0.0, 1.0, 0.0]));
+
+        // Source pose with its own rotation still places the origin at (1, 0, 2).
+        let source_pose = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            std::f32::consts::FRAC_PI_2,
+            [1.0, 0.0, 2.0],
+        )
+        .unwrap();
+        spatializer.set_source_pose(source_pose).unwrap();
+        assert!(close_point(spatializer.source_position(), [1.0, 0.0, 2.0]));
+
+        let gains = spatializer.gains();
+        assert!(close(gains.pan, 1.0));
+        assert!(close(gains.left, 0.0));
+        assert!(close(gains.distance_attenuation, 0.5));
+        assert!(close(gains.right, 0.5));
+
+        // A transformed direction is independent of the motor translation.
+        let source_rotation = Motor::translation(9.0, 8.0, 7.0).unwrap();
+        assert!(close_point(
+            source_rotation
+                .transform_direction([0.0, 0.0, -1.0])
+                .unwrap(),
+            [0.0, 0.0, -1.0]
+        ));
+    }
+
+    #[test]
+    fn spatializer_pose_errors_are_atomic() {
+        let mut spatializer = Spatializer::new();
+        spatializer
+            .set_listener_pose(
+                Motor::from_axis_angle(
+                    [0.0, 1.0, 0.0],
+                    -std::f32::consts::FRAC_PI_2,
+                    [1.0, 0.0, 0.0],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        spatializer
+            .set_source_pose(Motor::translation(1.0, 0.0, 2.0).unwrap())
+            .unwrap();
+        let original_listener = spatializer.listener_pose();
+        let original_source = spatializer.source_pose();
+        let original_gains = spatializer.gains();
+
+        assert_eq!(
+            spatializer.set_listener_position([f32::NAN, 0.0, 0.0]),
+            Err(SpatialError::InvalidPosition)
+        );
+        assert_eq!(
+            spatializer.set_listener_orientation([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Err(SpatialError::InvalidOrientation)
+        );
+        assert_eq!(
+            spatializer.set_listener_orientation([0.0, 1.0, 0.0], [0.0, 2.0, 0.0]),
+            Err(SpatialError::InvalidOrientation)
+        );
+        assert_eq!(
+            spatializer.set_listener_orientation([0.0, f32::INFINITY, 0.0], [0.0, 1.0, 0.0]),
+            Err(SpatialError::InvalidOrientation)
+        );
+        assert_eq!(
+            spatializer.set_source_position([0.0, 0.0, f32::NAN]),
+            Err(SpatialError::InvalidPosition)
+        );
+
+        assert_eq!(spatializer.listener_pose(), original_listener);
+        assert_eq!(spatializer.source_pose(), original_source);
+        assert_eq!(spatializer.gains(), original_gains);
+    }
+
+    #[test]
     fn process_spatializes_samples_without_changing_other_channels() {
         let mut spatializer = Spatializer::new();
         spatializer.set_source_position([2.0, 0.0, 0.0]).unwrap();
@@ -487,5 +807,52 @@ mod tests {
             spatializer.process_mono_to_stereo(&input, &mut wrong_rate),
             Err(SpatialError::SpecMismatch)
         );
+    }
+
+    #[test]
+    fn spatial_processor_handles_stereo_and_mono_outputs_deterministically() {
+        let mut spatializer = Spatializer::new();
+        spatializer.set_source_position([2.0, 0.0, 0.0]).unwrap();
+        let gains = spatializer.gains();
+
+        // Stereo output downmixes interleaved stereo input to mono first.
+        let mut stereo = SpatialProcessor::new(spatializer.clone());
+        assert!(matches!(
+            stereo.process(&mut buffer(stereo_spec(), 2)),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        stereo.prepare(stereo_spec()).unwrap();
+        let mut stereo_buffer = buffer(stereo_spec(), 2);
+        stereo_buffer
+            .samples_mut()
+            .copy_from_slice(&[1.0, 3.0, -1.0, 1.0]);
+        stereo.process(&mut stereo_buffer).unwrap();
+        assert!(close(stereo_buffer.samples()[0], 2.0 * gains.left));
+        assert!(close(stereo_buffer.samples()[1], 2.0 * gains.right));
+        assert!(close(stereo_buffer.samples()[2], 0.0));
+        assert!(close(stereo_buffer.samples()[3], 0.0));
+
+        let mut wrong_spec = buffer(mono_spec(), 2);
+        assert!(matches!(
+            stereo.process(&mut wrong_spec),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+
+        // Mono output averages left and right gains.
+        let mut mono = SpatialProcessor::new(spatializer);
+        mono.prepare(mono_spec()).unwrap();
+        let mut mono_buffer = buffer(mono_spec(), 2);
+        mono_buffer.samples_mut().copy_from_slice(&[2.0, 4.0]);
+        mono.process(&mut mono_buffer).unwrap();
+        let mono_gain = (gains.left + gains.right) * 0.5;
+        assert!(close(mono_buffer.samples()[0], 2.0 * mono_gain));
+        assert!(close(mono_buffer.samples()[1], 4.0 * mono_gain));
+
+        // reset is a no-op: processing again yields identical output.
+        let mut repeated = buffer(mono_spec(), 2);
+        repeated.samples_mut().copy_from_slice(&[2.0, 4.0]);
+        mono.reset();
+        mono.process(&mut repeated).unwrap();
+        assert_eq!(mono_buffer.samples(), repeated.samples());
     }
 }
