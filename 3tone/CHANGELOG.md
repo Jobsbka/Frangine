@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- UI core (`ui_core.rs`): shared UI foundation — deterministic IDs, input
+  events/state, retained memory with checkpoint/rollback, geometry/color/
+  themes with strict JSON, draw list with ordered adjacent batching, clip
+  stack, texture requests, side effects, layer/modal input router and limits.
 - GA graph values/kernels (`runtime.rs`, `nodes.rs`): `Value::GaValue` with
   schema-1 JSON round-trip, `Value::GaField` shared handle (inline JSON
   rejected), kernels `GaFieldSample`, `GaValueFromPga3d`, `GaValueToPga3d`,

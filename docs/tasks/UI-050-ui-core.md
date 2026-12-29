@@ -1,7 +1,32 @@
 # UI-050 — `ui_core`: общий фундамент UI-систем
 
-Статус: in-progress (передан Arena Agent 29.12.2026; ветка `arena/...`).
+Статус: done (принято 30.12.2026 после ревью ветки Arena
+`origin/arena/537077fc-frangine`, commit `346d369`, и доработки UI-050b).
 P0. Основание: `docs/UI_RESEARCH.md`, `docs/ADR/ADR-012-ui-systems.md`.
+
+## Результат приёмки
+- `ui_core.rs` (ветка Arena, 7.3k строк): `UiId`/`IdStack`, `Vec2`/`Rect`/
+  `Constraints`/`Transform2D`/`ClipRect`, `Color`, ввод `UiInput`/`UiEvent`/
+  `PointerId`/`PointerButton`/`KeyCode`/`Modifiers`, `UiMemory` (checkpoint/
+  rollback/виджеты/анимации/capture/scroll/текст), темы `UiTheme` с JSON
+  round-trip через `json.rs`, `UiDrawList` (`UiBatch`/`UiVertex`/`UiQuad`/
+  `TextureRequests`/`SideEffects`/лимиты), `UiRouter` (слои, modal, hover/
+  press/drag/capture/focus/Tab/scroll/text, `DispatchSummary`).
+- Ревью владельца нашло и UI-050b исправил: (1) `push_quad` сливает только с
+  последним батчем при совпадении atlas/shader/scissor (порядок A,B,A
+  сохраняется); (2) полноценный `clip_stack` с восстановлением предыдущего
+  clip, `with_clip` восстанавливает глубину при ошибке/вложенных push;
+  (3) удалены оба `#[allow]`: `InteractionState` — битовая маска с
+  get/set/константами, `UiLimits::new(UiLimitsConfig)` вместо 8 аргументов.
+- Проверки: `cargo test --lib ui_core::` — 28 passed, всего 391 lib-тест;
+  `cargo clippy --lib --tests -- -D warnings` — 0 ошибок; в библиотечной
+  части нет `#[allow]`/`unwrap`/`panic!`/`unsafe`/`TODO`.
+- Задокументированные ограничения/дальше: `ui_core` пока использует свои
+  2D-примитивы (`Vec2`/`Rect`/`Transform2D`), интеграция GA-адаптера T-053
+  (`ui_ga.rs`) — T-053b; UI-рендер батчей в `Renderer` — UI-054; фронтенды
+  (ui_immediate/dock/HUD/node_editor) — UI-052..057; `UiLimits::DEFAULT`
+  используется в `UiDrawList::push_quad` (настраиваемые лимиты — при
+  необходимости позже).
 
 ## Цель
 Сделать общий zero-dependency слой между UI-подсистемами (редактор immediate,
