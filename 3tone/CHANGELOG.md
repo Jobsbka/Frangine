@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Font kerning (`font.rs`, `ui.rs`): TrueType `kern` v0 format-0 horizontal
+  parser (optional table, validated limits/errors), `Font::kerning`/
+  `kerning_scaled`, and kerning-aware `Font::render_text`/`ui::layout_text`
+  (positions, width, wrapping/reflow).
 - GA geometric acoustics PoC (`ga_acoustics.rs`): cross-domain "sound × space
   mesh" operator built on `Pga3d` — triangle planes via GA wedge/dual,
   plane sandwich reflection, image-source multi-bounce tracing, occlusion/

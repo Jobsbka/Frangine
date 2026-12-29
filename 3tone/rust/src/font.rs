@@ -16,6 +16,8 @@ const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GLYPH_POINTS: usize = 100_000;
 const MAX_COMPOSITE_DEPTH: usize = 8;
 const CURVE_STEPS: usize = 8;
+const MAX_KERN_TABLES: usize = 64;
+const MAX_KERN_PAIRS: usize = 100_000;
 
 #[derive(Debug)]
 pub enum FontError {
@@ -72,6 +74,7 @@ pub struct Font {
     loca_offset: usize,
     glyf_offset: usize,
     hmtx_offset: usize,
+    kern: BTreeMap<(u16, u16), i16>,
 }
 impl fmt::Debug for Font {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -152,6 +155,10 @@ impl Font {
         if loca.length < needed {
             return Err(FontError::InvalidFormat);
         }
+        let kern = match tables.get(b"kern").copied() {
+            Some(record) => parse_kern(&data, record.offset, record.length)?,
+            None => BTreeMap::new(),
+        };
         Ok(Self {
             data,
             tables,
@@ -164,6 +171,7 @@ impl Font {
             loca_offset: loca.offset,
             glyf_offset: glyf.offset,
             hmtx_offset: hmtx.offset,
+            kern,
         })
     }
 
@@ -218,6 +226,32 @@ impl Font {
         read_u16(&self.data, offset).unwrap_or(0)
     }
 
+    /// Horizontal kerning adjustment in font units for an adjacent glyph pair.
+    ///
+    /// Missing pairs return `0`. Only `kern` version 0 format 0 horizontal subtables are
+    /// loaded; unsupported versions/formats are ignored.
+    #[must_use]
+    pub fn kerning(&self, left: u16, right: u16) -> i16 {
+        self.kern.get(&(left, right)).copied().unwrap_or(0)
+    }
+
+    /// Horizontal kerning adjustment in pixels at `font_size` (em size).
+    ///
+    /// Returns `0.0` for non-finite, non-positive, or out-of-range sizes (the same
+    /// `0 < font_size <= 1024` contract as rasterization).
+    #[must_use]
+    pub fn kerning_scaled(&self, left: u16, right: u16, font_size: f32) -> f32 {
+        if !font_size.is_finite() || font_size <= 0.0 || font_size > 1024.0 {
+            return 0.0;
+        }
+        let value = f32::from(self.kerning(left, right)) * font_size / f32::from(self.units_per_em);
+        if value.is_finite() {
+            value
+        } else {
+            0.0
+        }
+    }
+
     /// Rasterize a character into an alpha coverage mask at `pixel_height` (em size).
     pub fn rasterize(&self, ch: char, pixel_height: f32) -> Result<GlyphBitmap, FontError> {
         let glyph = self.glyph_index(ch).ok_or(FontError::MissingGlyph)?;
@@ -260,16 +294,25 @@ impl Font {
         }
         let mut pen = 0.0_f32;
         let mut glyphs = Vec::new();
+        let mut previous: Option<u16> = None;
         for ch in text.chars() {
             if matches!(ch, '\n' | '\r') {
                 return Err(FontError::UnsupportedFormat);
             }
             if let Some(glyph) = self.glyph_index(ch) {
+                if ch != ' ' {
+                    if let Some(left) = previous {
+                        pen += self.kerning_scaled(left, glyph, pixel_height);
+                    }
+                }
                 let bitmap = self.rasterize_glyph(glyph, pixel_height)?;
+                let origin = pen;
                 pen += bitmap.advance;
-                glyphs.push((pen - bitmap.advance, bitmap));
+                glyphs.push((origin, bitmap));
+                previous = if ch == ' ' { None } else { Some(glyph) };
             } else {
                 pen += pixel_height * 0.5;
+                previous = None;
             }
         }
         let min_x = glyphs
@@ -1022,6 +1065,80 @@ fn find_cmap_subtable(data: &[u8], cmap: usize, length: usize) -> Result<(usize,
     Ok((offset, format))
 }
 
+fn parse_kern(
+    data: &[u8],
+    offset: usize,
+    length: usize,
+) -> Result<BTreeMap<(u16, u16), i16>, FontError> {
+    let table_end = offset.checked_add(length).ok_or(FontError::InvalidFormat)?;
+    if table_end > data.len() || length < 4 {
+        return Err(FontError::InvalidFormat);
+    }
+    let version = read_u16(data, offset)?;
+    if version != 0 {
+        return Ok(BTreeMap::new());
+    }
+    let num_tables = usize::from(read_u16(data, offset + 2)?);
+    if num_tables > MAX_KERN_TABLES {
+        return Err(FontError::InvalidFormat);
+    }
+    let mut pairs = BTreeMap::new();
+    let mut cursor = offset.checked_add(4).ok_or(FontError::InvalidFormat)?;
+    for _ in 0..num_tables {
+        let header_end = cursor.checked_add(6).ok_or(FontError::InvalidFormat)?;
+        if header_end > table_end {
+            return Err(FontError::InvalidFormat);
+        }
+        let sub_length = usize::from(read_u16(data, cursor + 2)?);
+        if sub_length < 6 {
+            return Err(FontError::InvalidFormat);
+        }
+        let sub_end = cursor
+            .checked_add(sub_length)
+            .ok_or(FontError::InvalidFormat)?;
+        if sub_end > table_end {
+            return Err(FontError::InvalidFormat);
+        }
+        let coverage = read_u16(data, cursor + 4)?;
+        let format = coverage >> 8;
+        let horizontal = coverage & 0x0001 != 0;
+        let unsupported = coverage & 0x0006 != 0;
+        if format == 0 && horizontal && !unsupported {
+            let body = header_end;
+            let body_end = body.checked_add(8).ok_or(FontError::InvalidFormat)?;
+            if body_end > sub_end {
+                return Err(FontError::InvalidFormat);
+            }
+            let pair_count = usize::from(read_u16(data, body)?);
+            let pair_bytes = pair_count.checked_mul(6).ok_or(FontError::InvalidFormat)?;
+            let needed = body_end
+                .checked_add(pair_bytes)
+                .ok_or(FontError::InvalidFormat)?;
+            if needed > sub_end {
+                return Err(FontError::InvalidFormat);
+            }
+            if pairs
+                .len()
+                .checked_add(pair_count)
+                .map_or(true, |total| total > MAX_KERN_PAIRS)
+            {
+                return Err(FontError::InvalidFormat);
+            }
+            let mut position = body_end;
+            for _ in 0..pair_count {
+                let left = read_u16(data, position)?;
+                let right = read_u16(data, position + 2)?;
+                let value = read_i16(data, position + 4)?;
+                // Deterministic storage; a later subtable pair replaces an earlier one.
+                pairs.insert((left, right), value);
+                position += 6;
+            }
+        }
+        cursor = sub_end;
+    }
+    Ok(pairs)
+}
+
 fn read_u16(data: &[u8], offset: usize) -> Result<u16, FontError> {
     let end = offset.checked_add(2).ok_or(FontError::InvalidFormat)?;
     let bytes = data.get(offset..end).ok_or(FontError::InvalidFormat)?;
@@ -1040,7 +1157,148 @@ fn read_f2dot14(data: &[u8], offset: usize) -> Result<f32, FontError> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+    pub(crate) fn push_i16(out: &mut Vec<u8>, value: i16) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+    pub(crate) fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    /// Build a version 0 `kern` table with a single horizontal format 0 subtable.
+    pub(crate) fn build_kern_format0(pairs: &[(u16, u16, i16)]) -> Vec<u8> {
+        let sub_length =
+            u16::try_from(14 + pairs.len() * 6).expect("synthetic kern subtable length fits u16");
+        let pair_count = u16::try_from(pairs.len()).expect("synthetic kern pair count fits u16");
+        let mut out = Vec::new();
+        push_u16(&mut out, 0); // version
+        push_u16(&mut out, 1); // nTables
+        push_u16(&mut out, 0); // subtable version
+        push_u16(&mut out, sub_length);
+        push_u16(&mut out, 0x0001); // horizontal, format 0
+        push_u16(&mut out, pair_count); // nPairs
+        push_u16(&mut out, 0); // searchRange
+        push_u16(&mut out, 0); // entrySelector
+        push_u16(&mut out, 0); // rangeShift
+        for &(left, right, value) in pairs {
+            push_u16(&mut out, left);
+            push_u16(&mut out, right);
+            push_i16(&mut out, value);
+        }
+        out
+    }
+
+    /// Build a 4-glyph synthetic font mapping `' '`->3, `'A'`->1, `'V'`->2.
+    /// Advances are 500/600/300/250 FUnits with 1000 units per em.
+    pub(crate) fn build_font_with_kern(kern: Option<&[u8]>) -> Vec<u8> {
+        let mut glyph = Vec::new();
+        push_i16(&mut glyph, 1);
+        push_i16(&mut glyph, 0);
+        push_i16(&mut glyph, 0);
+        push_i16(&mut glyph, 500);
+        push_i16(&mut glyph, 1000);
+        push_u16(&mut glyph, 3);
+        push_u16(&mut glyph, 0);
+        glyph.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        for delta in [0_i16, 500, 0, -500] {
+            push_i16(&mut glyph, delta);
+        }
+        for delta in [0_i16, 0, 1000, 0] {
+            push_i16(&mut glyph, delta);
+        }
+        let glyph_len = glyph.len() as u32;
+        let mut glyf = glyph.clone();
+        glyf.extend_from_slice(&glyph);
+
+        let mut head = vec![0_u8; 54];
+        head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1_i16.to_be_bytes());
+
+        let mut hhea = vec![0_u8; 36];
+        hhea[34..36].copy_from_slice(&4_u16.to_be_bytes());
+
+        let mut maxp = vec![0_u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000_u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&4_u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for (advance, lsb) in [(500_u16, 0_i16), (600, 0), (300, 0), (250, 0)] {
+            push_u16(&mut hmtx, advance);
+            push_i16(&mut hmtx, lsb);
+        }
+
+        let mut cmap = Vec::new();
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 1);
+        push_u16(&mut cmap, 3);
+        push_u16(&mut cmap, 1);
+        push_u32(&mut cmap, 12);
+        push_u16(&mut cmap, 4);
+        push_u16(&mut cmap, 48);
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 8);
+        push_u16(&mut cmap, 8);
+        push_u16(&mut cmap, 2);
+        push_u16(&mut cmap, 8);
+        for code in [0x0020_u16, 0x0041, 0x0056, 0xffff] {
+            push_u16(&mut cmap, code);
+        }
+        push_u16(&mut cmap, 0);
+        for code in [0x0020_u16, 0x0041, 0x0056, 0xffff] {
+            push_u16(&mut cmap, code);
+        }
+        for delta in [-29_i16, -64, -84, 1] {
+            push_i16(&mut cmap, delta);
+        }
+        for _ in 0..4 {
+            push_u16(&mut cmap, 0);
+        }
+
+        let mut loca = Vec::new();
+        for offset in [0_u32, 0, glyph_len, glyph_len * 2, glyph_len * 2] {
+            push_u32(&mut loca, offset);
+        }
+
+        let mut table_list: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+        ];
+        if let Some(kern) = kern {
+            table_list.push((*b"kern", kern.to_vec()));
+            table_list.sort_by_key(|(tag, _)| *tag);
+        }
+        let mut out = Vec::new();
+        push_u32(&mut out, 0x0001_0000);
+        push_u16(&mut out, table_list.len() as u16);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        let mut offset = 12 + table_list.len() * 16;
+        for (tag, data) in &table_list {
+            out.extend_from_slice(tag);
+            push_u32(&mut out, 0);
+            push_u32(&mut out, offset as u32);
+            push_u32(&mut out, data.len() as u32);
+            offset += data.len();
+        }
+        for (_, data) in &table_list {
+            out.extend_from_slice(data);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support;
     use super::*;
 
     fn push_u16(out: &mut Vec<u8>, value: u16) {
@@ -1266,6 +1524,138 @@ mod tests {
         if let Some(composite) = font.glyph_index('é') {
             let bitmap = font.rasterize_glyph(composite, 48.0).unwrap();
             assert!(bitmap.width > 0 && bitmap.height > 0);
+        }
+    }
+
+    #[test]
+    fn parses_kern_format0_and_scales() {
+        let kern = test_support::build_kern_format0(&[(1, 2, -100), (2, 2, 50)]);
+        let font = Font::parse(test_support::build_font_with_kern(Some(&kern))).unwrap();
+        assert_eq!(font.kerning(1, 2), -100);
+        assert_eq!(font.kerning(2, 2), 50);
+        assert_eq!(font.kerning(2, 1), 0);
+        assert_eq!(font.kerning(999, 999), 0);
+        let scaled = font.kerning_scaled(1, 2, 100.0);
+        assert!((scaled + 10.0).abs() < 1.0e-4);
+        let positive = font.kerning_scaled(2, 2, 200.0);
+        assert!((positive - 10.0).abs() < 1.0e-4);
+        assert_eq!(font.kerning_scaled(1, 2, 0.0), 0.0);
+        assert_eq!(font.kerning_scaled(1, 2, -1.0), 0.0);
+        assert_eq!(font.kerning_scaled(1, 2, f32::NAN), 0.0);
+        assert_eq!(font.kerning_scaled(1, 2, f32::INFINITY), 0.0);
+        assert_eq!(font.kerning_scaled(1, 2, 2000.0), 0.0);
+
+        let plain = Font::parse(test_support::build_font_with_kern(None)).unwrap();
+        assert!(plain.table_len(b"kern").is_none());
+        assert_eq!(plain.kerning(1, 2), 0);
+    }
+
+    #[test]
+    fn ignores_unsupported_kern_tables_and_subtables() {
+        let base = test_support::build_kern_format0(&[(1, 2, -100)]);
+
+        let mut version_one = base.clone();
+        version_one[0..2].copy_from_slice(&1_u16.to_be_bytes());
+        let font = Font::parse(test_support::build_font_with_kern(Some(&version_one))).unwrap();
+        assert_eq!(font.kerning(1, 2), 0);
+
+        let mut vertical = base.clone();
+        vertical[8..10].copy_from_slice(&0x0000_u16.to_be_bytes());
+        let font = Font::parse(test_support::build_font_with_kern(Some(&vertical))).unwrap();
+        assert_eq!(font.kerning(1, 2), 0);
+
+        let mut format_two = base.clone();
+        format_two[8..10].copy_from_slice(&0x0201_u16.to_be_bytes());
+        let font = Font::parse(test_support::build_font_with_kern(Some(&format_two))).unwrap();
+        assert_eq!(font.kerning(1, 2), 0);
+
+        let mut cross_stream = base;
+        cross_stream[8..10].copy_from_slice(&0x0005_u16.to_be_bytes());
+        let font = Font::parse(test_support::build_font_with_kern(Some(&cross_stream))).unwrap();
+        assert_eq!(font.kerning(1, 2), 0);
+    }
+
+    #[test]
+    fn rejects_malformed_kern_table() {
+        let malformed: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0, 0, 0, 1],
+            vec![0, 0, 0, 65],
+            vec![0, 0, 0, 1, 0, 0, 0, 5, 0, 1],
+            vec![0, 0, 0, 1, 0, 0, 0, 20, 0, 1],
+        ];
+        for raw in malformed {
+            assert!(
+                matches!(
+                    Font::parse(test_support::build_font_with_kern(Some(&raw))),
+                    Err(FontError::InvalidFormat)
+                ),
+                "malformed kern should fail: {raw:?}"
+            );
+        }
+
+        let mut bad_count = test_support::build_kern_format0(&[(1, 2, -100)]);
+        bad_count[10..12].copy_from_slice(&5_u16.to_be_bytes());
+        assert!(matches!(
+            Font::parse(test_support::build_font_with_kern(Some(&bad_count))),
+            Err(FontError::InvalidFormat)
+        ));
+
+        let mut truncated = test_support::build_kern_format0(&[(1, 2, -100)]);
+        truncated.truncate(truncated.len() - 2);
+        assert!(matches!(
+            Font::parse(test_support::build_font_with_kern(Some(&truncated))),
+            Err(FontError::InvalidFormat)
+        ));
+    }
+
+    #[test]
+    fn render_text_applies_kerning_and_resets_after_space() {
+        let kern = test_support::build_kern_format0(&[(1, 2, -100)]);
+        let font = Font::parse(test_support::build_font_with_kern(Some(&kern))).unwrap();
+        let texture = font.render_text("AV", 100.0, [255, 255, 255, 255]).unwrap();
+        assert_eq!((texture.width, texture.height), (100, 100));
+        let spaced = font
+            .render_text("A V", 100.0, [255, 255, 255, 255])
+            .unwrap();
+        assert_eq!((spaced.width, spaced.height), (135, 100));
+
+        let plain = Font::parse(test_support::build_font_with_kern(None)).unwrap();
+        let unkerned = plain
+            .render_text("AV", 100.0, [255, 255, 255, 255])
+            .unwrap();
+        assert_eq!((unkerned.width, unkerned.height), (110, 100));
+    }
+
+    #[test]
+    fn parsing_kerning_is_deterministic() {
+        let kern = test_support::build_kern_format0(&[(2, 2, 50), (1, 2, -100), (1, 2, -75)]);
+        let data = test_support::build_font_with_kern(Some(&kern));
+        let first = Font::parse(data.clone()).unwrap();
+        let second = Font::parse(data).unwrap();
+        assert_eq!(first.kerning(1, 2), -75);
+        for left in 0..4_u16 {
+            for right in 0..4_u16 {
+                assert_eq!(first.kerning(left, right), second.kerning(left, right));
+            }
+        }
+    }
+
+    #[test]
+    fn parses_arial_kerning_when_available() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("include/fonts/arial.ttf");
+        let Ok(data) = fs::read(&path) else {
+            return;
+        };
+        let font = Font::parse(data).unwrap();
+        if font.table_len(b"kern").is_some() {
+            let (Some(a), Some(v)) = (font.glyph_index('A'), font.glyph_index('V')) else {
+                return;
+            };
+            let kern = font.kerning(a, v);
+            assert!(kern <= 0, "expected Arial AV kerning <= 0, got {kern}");
+            let scaled = font.kerning_scaled(a, v, 32.0);
+            assert!(scaled.is_finite());
         }
     }
 }

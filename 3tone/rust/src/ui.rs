@@ -233,6 +233,16 @@ pub fn layout_text(
     let mut line = 0_usize;
     let mut x = 0.0_f32;
     let mut last_space: Option<(usize, usize)> = None;
+    let mut previous_glyph: Option<u16> = None;
+    let pair_kerning = |left: Option<u16>, right: Option<u16>, ch: char| -> f32 {
+        if ch == ' ' {
+            return 0.0;
+        }
+        match (left, right) {
+            (Some(left), Some(right)) => font.kerning_scaled(left, right, font_size),
+            _ => 0.0,
+        }
+    };
     for ch in text.chars() {
         if ch == '\r' {
             continue;
@@ -241,6 +251,7 @@ pub fn layout_text(
             line += 1;
             x = 0.0;
             last_space = None;
+            previous_glyph = None;
             continue;
         }
         let glyph = font.glyph_index(ch);
@@ -251,22 +262,34 @@ pub fn layout_text(
                 f32::from(font.advance_width(id)) * scale
             })
         };
+        let mut kern = pair_kerning(previous_glyph, glyph, ch);
         if let Some(limit) = max_width {
-            if x > 0.0 && x + advance > limit {
+            if x > 0.0 && x + kern + advance > limit {
                 if let Some((space_glyph_index, tail_start)) = last_space {
                     let tail = glyphs.split_off(tail_start);
                     glyphs.truncate(space_glyph_index);
                     line += 1;
-                    let mut new_x = 0.0;
+                    let mut new_x = 0.0_f32;
+                    let mut tail_previous: Option<u16> = None;
                     for mut tail_glyph in tail {
+                        let tail_kern =
+                            pair_kerning(tail_previous, tail_glyph.glyph, tail_glyph.ch);
+                        new_x += tail_kern;
                         tail_glyph.line = line;
                         tail_glyph.baseline_y = line as f32 * line_height + font_size;
                         tail_glyph.x = new_x;
                         new_x += tail_glyph.advance;
+                        tail_previous = if tail_glyph.ch == ' ' || tail_glyph.glyph.is_none() {
+                            None
+                        } else {
+                            tail_glyph.glyph
+                        };
                         glyphs.push(tail_glyph);
                     }
                     x = new_x;
+                    previous_glyph = tail_previous;
                     last_space = None;
+                    kern = pair_kerning(previous_glyph, glyph, ch);
                 }
             }
         }
@@ -275,12 +298,17 @@ pub fn layout_text(
         glyphs.push(TextGlyph {
             ch,
             glyph,
-            x,
+            x: x + kern,
             baseline_y,
             line,
             advance,
         });
-        x += advance;
+        x += kern + advance;
+        previous_glyph = if ch == ' ' || glyph.is_none() {
+            None
+        } else {
+            glyph
+        };
         if ch == ' ' {
             last_space = Some((index, glyphs.len()));
         }
@@ -369,6 +397,15 @@ fn validate_rect(rect: Rect) -> Result<(), UiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::font::test_support;
+
+    fn approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1.0e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
     #[test]
     fn button_emits_press_click_and_release_outside() {
         let mut button = Button::new(Rect {
@@ -442,5 +479,73 @@ mod tests {
             .unwrap(),
             vec![[0.0, 2.0], [13.0, 2.0]]
         );
+    }
+
+    #[test]
+    fn layout_text_applies_kerning_and_resets_across_space_and_newline() {
+        let kern = test_support::build_kern_format0(&[(1, 2, -100), (2, 2, 50)]);
+        let font = Font::parse(test_support::build_font_with_kern(Some(&kern))).unwrap();
+        let layout = layout_text(&font, "AV", 100.0, None).unwrap();
+        assert_eq!(layout.glyphs.len(), 2);
+        approx(layout.glyphs[0].x, 0.0);
+        approx(layout.glyphs[0].advance, 60.0);
+        approx(layout.glyphs[1].x, 50.0);
+        approx(layout.glyphs[1].advance, 30.0);
+        approx(layout.width, 80.0);
+        assert!(
+            layout.width < layout.glyphs[0].advance + layout.glyphs[1].advance,
+            "width must include negative kerning"
+        );
+        let again = layout_text(&font, "AV", 100.0, None).unwrap();
+        assert_eq!(layout, again);
+
+        let positive = layout_text(&font, "VV", 100.0, None).unwrap();
+        approx(positive.glyphs[1].x, 35.0);
+        approx(positive.width, 65.0);
+
+        let spaced = layout_text(&font, "A V", 100.0, None).unwrap();
+        assert_eq!(spaced.glyphs.len(), 3);
+        approx(spaced.glyphs[1].x, 60.0);
+        approx(spaced.glyphs[1].advance, 25.0);
+        approx(spaced.glyphs[2].x, 85.0);
+        approx(spaced.width, 115.0);
+
+        let multiline = layout_text(&font, "AV\nAV", 100.0, None).unwrap();
+        assert_eq!(multiline.lines, 2);
+        assert_eq!(multiline.glyphs.len(), 4);
+        approx(multiline.glyphs[2].x, 0.0);
+        assert_eq!(multiline.glyphs[2].line, 1);
+        approx(multiline.glyphs[2].baseline_y, 220.0);
+        approx(multiline.glyphs[3].x, 50.0);
+        approx(multiline.width, 80.0);
+    }
+
+    #[test]
+    fn layout_text_wraps_words_with_kerning() {
+        let kern = test_support::build_kern_format0(&[(1, 2, -100), (2, 2, 50)]);
+        let font = Font::parse(test_support::build_font_with_kern(Some(&kern))).unwrap();
+
+        let wrapped = layout_text(&font, "AV AV", 100.0, Some(120.0)).unwrap();
+        assert_eq!(wrapped.lines, 2);
+        assert_eq!(wrapped.glyphs.len(), 4);
+        approx(wrapped.glyphs[2].x, 0.0);
+        approx(wrapped.glyphs[3].x, 50.0);
+        approx(wrapped.width, 80.0);
+        assert!(wrapped.width <= 120.0);
+
+        let tail = layout_text(&font, "A AVV", 100.0, Some(170.0)).unwrap();
+        assert_eq!(tail.lines, 2);
+        assert_eq!(tail.glyphs.len(), 4);
+        assert_eq!(tail.glyphs[0].line, 0);
+        approx(tail.glyphs[1].x, 0.0);
+        assert_eq!(tail.glyphs[1].line, 1);
+        approx(tail.glyphs[1].baseline_y, 220.0);
+        approx(tail.glyphs[2].x, 50.0);
+        approx(tail.glyphs[3].x, 85.0);
+        approx(tail.width, 115.0);
+        assert!(tail.width <= 170.0);
+
+        let repeated = layout_text(&font, "A AVV", 100.0, Some(170.0)).unwrap();
+        assert_eq!(tail, repeated);
     }
 }
