@@ -120,6 +120,7 @@ pub enum JsonError {
     LengthLimit,
     TrailingData,
     NonFinite,
+    UnsupportedValue(&'static str),
 }
 
 impl fmt::Display for JsonError {
@@ -141,6 +142,9 @@ impl fmt::Display for JsonError {
             Self::LengthLimit => f.write_str("JSON exceeds the length limit"),
             Self::TrailingData => f.write_str("trailing data after JSON value"),
             Self::NonFinite => f.write_str("non-finite number cannot be serialized"),
+            Self::UnsupportedValue(kind) => {
+                write!(f, "runtime value of type {kind} cannot be serialized")
+            }
         }
     }
 }

@@ -11,6 +11,8 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   reusable kernels and bounded-worker parallel DAG evaluation.
 - Column-major 3D math, quaternions, camera projection/view matrices, scene/object model,
   input state, UI layout controls, and the Doodle Jump sample simulation.
+- Graph baking: subgraph dependency collection, execution to texture/mesh assets,
+  persistence, `AssetNode` replacement/rewiring, and cleanup of unreferenced nodes.
 - Audio layer: validated PCM buffers, audio backend/device contracts, WAV import/export,
   sine/noise sources, gain, mixing, constant-power panning, per-channel biquads with
   allocation-free block processing, and 3D spatialization (distance/rear attenuation and

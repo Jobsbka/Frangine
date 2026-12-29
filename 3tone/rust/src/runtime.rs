@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
+use crate::assets::{MeshAsset, TextureAsset};
 use crate::json::{self, JsonError};
 use crate::{Graph, GraphError, Node, NodeId};
 
@@ -19,6 +21,12 @@ pub enum Value {
     Matrix4([f32; 16]),
     Text(String),
     Bytes(Vec<u8>),
+    /// Shared CPU-side texture asset flowing through the graph (for example from an
+    /// `AssetNode` or a procedural generator). Serialized into graph parameters only as
+    /// a rejected value: persistent graphs reference assets by path, not inline data.
+    Texture(Arc<TextureAsset>),
+    /// Shared CPU-side mesh asset flowing through the graph.
+    Mesh(Arc<MeshAsset>),
 }
 
 impl Value {
@@ -34,6 +42,8 @@ impl Value {
             Self::Matrix4(_) => "matrix4",
             Self::Text(_) => "text",
             Self::Bytes(_) => "bytes",
+            Self::Texture(_) => "texture",
+            Self::Mesh(_) => "mesh",
         }
     }
 
@@ -74,6 +84,9 @@ impl Value {
                     .map(|byte| Json::number(f64::from(*byte)))
                     .collect::<Result<_, _>>()?,
             ),
+            Self::Texture(_) | Self::Mesh(_) => {
+                return Err(JsonError::UnsupportedValue(self.type_name()));
+            }
         };
         object.insert("value", payload)?;
         Ok(object)
@@ -150,6 +163,7 @@ impl Value {
                     .collect::<Result<Vec<_>, _>>()
                     .map(Self::Bytes)
             }
+            "texture" | "mesh" => Err(JsonError::UnsupportedValue("asset")),
             _ => Err(JsonError::Type),
         }
     }

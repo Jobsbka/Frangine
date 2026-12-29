@@ -27,6 +27,7 @@ pub mod assets;
 pub mod audio;
 pub mod audio_asset;
 pub mod audio_nodes;
+pub mod baking;
 pub mod dsp;
 pub mod examples;
 pub mod factory;

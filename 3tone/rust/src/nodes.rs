@@ -1,5 +1,8 @@
 //! First-party node kernels migrated from the legacy core node collection.
 
+use std::sync::Arc;
+
+use crate::assets::AssetManager;
 use crate::math::{Quaternion, Vector3};
 use crate::types::TypeRegistry;
 use crate::{Executor, Node, NodeKernel, Value};
@@ -65,6 +68,52 @@ impl NodeKernel for GainKernel {
         };
         Ok(vec![Value::Number(*input * *gain)])
     }
+}
+
+struct AssetNodeKernel {
+    manager: Arc<AssetManager>,
+}
+impl NodeKernel for AssetNodeKernel {
+    fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
+        Err("AssetNode requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        if !inputs.is_empty() {
+            return Err("AssetNode does not accept inputs".into());
+        }
+        let Some(Value::Text(path)) = node.parameter("path") else {
+            return Err("AssetNode requires a text path parameter".into());
+        };
+        let asset_type = match node.parameter("assetType") {
+            Some(Value::Text(kind)) => kind.as_str(),
+            Some(other) => {
+                return Err(format!(
+                    "AssetNode assetType must be text, got {}",
+                    other.type_name()
+                ))
+            }
+            None => "texture",
+        };
+        match asset_type {
+            "texture" => self
+                .manager
+                .load_texture(path)
+                .map(|texture| vec![Value::Texture(texture)])
+                .map_err(|error| error.to_string()),
+            "mesh" => self
+                .manager
+                .load_mesh(path)
+                .map(|mesh| vec![Value::Mesh(mesh)])
+                .map_err(|error| error.to_string()),
+            other => Err(format!("AssetNode has unknown assetType {other}")),
+        }
+    }
+}
+
+/// Register the filesystem-backed `AssetNode` kernel. Loaded assets flow through the
+/// graph as shared [`Value::Texture`]/[`Value::Mesh`] handles cached by the manager.
+pub fn register_asset_kernels(executor: &mut Executor<'_>, manager: Arc<AssetManager>) {
+    executor.register_kind("AssetNode", AssetNodeKernel { manager });
 }
 
 /// Register engine-owned kernels by the node names used in serialized graphs.
