@@ -17,10 +17,12 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use crate::audio::{AudioBuffer, AudioSpec};
 use crate::audio_nodes::AudioProcessor;
 use crate::platform::{AudioOutput, PlatformError};
+use crate::profile::{AudioStats, AudioStatsCell};
 
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
@@ -136,12 +138,16 @@ fn pump_audio(
     mut buffer: AudioBuffer,
     processor: &mut dyn AudioProcessor,
     running: &AtomicBool,
+    stats: &AudioStatsCell,
 ) -> Result<(), String> {
     let channels = usize::from(buffer.spec().channels);
     while running.load(Ordering::Acquire) {
+        let callback_start = Instant::now();
         if let Err(error) = processor.process(&mut buffer) {
             return Err(format!("audio processor failed: {error}"));
         }
+        let callback_nanos = u64::try_from(callback_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        stats.record_callback(buffer.frames() as u64, callback_nanos);
         let frames = buffer.frames();
         let mut offset = 0;
         while offset < frames && running.load(Ordering::Acquire) {
@@ -184,6 +190,7 @@ pub struct AlsaOutput {
     running: Arc<AtomicBool>,
     worker: Option<JoinHandle<WorkerResult>>,
     last_error: Arc<Mutex<Option<String>>>,
+    stats: Arc<AudioStatsCell>,
 }
 
 impl AlsaOutput {
@@ -197,6 +204,7 @@ impl AlsaOutput {
             running: Arc::new(AtomicBool::new(false)),
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
+            stats: Arc::new(AudioStatsCell::new()),
         })
     }
 
@@ -217,6 +225,10 @@ impl AudioOutput for AlsaOutput {
 
     fn last_error(&self) -> Option<String> {
         self.last_error()
+    }
+
+    fn stats(&self) -> Option<AudioStats> {
+        Some(self.stats.snapshot())
     }
 
     fn start(&mut self) -> Result<(), PlatformError> {
@@ -258,11 +270,12 @@ impl AudioOutput for AlsaOutput {
         let running = Arc::clone(&self.running);
         let worker_running = Arc::clone(&running);
         let error_slot = Arc::clone(&self.last_error);
+        let stats = Arc::clone(&self.stats);
         running.store(true, Ordering::Release);
         let spawned = thread::Builder::new()
             .name("3tone-alsa".into())
             .spawn(move || {
-                let result = pump_audio(pcm, buffer, processor.as_mut(), &worker_running);
+                let result = pump_audio(pcm, buffer, processor.as_mut(), &worker_running, &stats);
                 worker_running.store(false, Ordering::Release);
                 if let Ok(mut slot) = error_slot.lock() {
                     *slot = result.as_ref().err().cloned();

@@ -69,6 +69,11 @@ pub trait AudioOutput: Send {
         None
     }
 
+    /// Lock-free callback counters for profiling backends that render on a worker thread.
+    fn stats(&self) -> Option<crate::profile::AudioStats> {
+        None
+    }
+
     /// Synchronous backends (headless/null) render one block on demand. Real-time
     /// backends run their own callback/thread and keep the default no-op.
     fn pump(&mut self) -> Result<(), PlatformError> {

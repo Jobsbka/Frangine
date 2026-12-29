@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Instant;
 
 use crate::input::{InputBackend, InputSnapshot, InputState};
+use crate::profile::FrameProfiler;
 use crate::render::Renderer;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -226,8 +228,29 @@ impl GameLoop {
         app: &mut A,
         renderer: &mut R,
     ) -> Result<(), GameLoopError> {
+        self.run_profiled(host, app, renderer, None)
+    }
+
+    /// Run the loop and record per-phase timings into an allocation-free ring buffer.
+    pub fn run_with_profiler<H: GameHost, A: GameApplication, R: Renderer>(
+        &self,
+        host: &mut H,
+        app: &mut A,
+        renderer: &mut R,
+        profiler: &mut FrameProfiler,
+    ) -> Result<(), GameLoopError> {
+        self.run_profiled(host, app, renderer, Some(profiler))
+    }
+
+    fn run_profiled<H: GameHost, A: GameApplication, R: Renderer>(
+        &self,
+        host: &mut H,
+        app: &mut A,
+        renderer: &mut R,
+        profiler: Option<&mut FrameProfiler>,
+    ) -> Result<(), GameLoopError> {
         app.on_init().map_err(GameLoopError::Application)?;
-        let run_result = self.run_frames(host, app, renderer);
+        let run_result = self.run_frames(host, app, renderer, profiler);
         let shutdown_result = app.on_shutdown().map_err(GameLoopError::Application);
         run_result.and(shutdown_result)
     }
@@ -237,6 +260,7 @@ impl GameLoop {
         host: &mut H,
         app: &mut A,
         renderer: &mut R,
+        mut profiler: Option<&mut FrameProfiler>,
     ) -> Result<(), GameLoopError> {
         let mut input = InputState::new();
         let mut previous = host.time_seconds();
@@ -244,6 +268,7 @@ impl GameLoop {
             return Err(GameLoopError::InvalidClock);
         }
         while !host.should_close() {
+            let frame_start = Instant::now();
             let snapshot = input.poll(host).map_err(GameLoopError::Host)?;
             let now = host.time_seconds();
             if !now.is_finite() || now < previous {
@@ -251,8 +276,14 @@ impl GameLoop {
             }
             let delta = (now - previous).min(f64::from(self.max_delta_seconds)) as f32;
             previous = now;
+            let input_seconds = frame_start.elapsed().as_secs_f32();
+
+            let update_start = Instant::now();
             app.on_update(delta, &snapshot)
                 .map_err(GameLoopError::Application)?;
+            let update_seconds = update_start.elapsed().as_secs_f32();
+
+            let render_start = Instant::now();
             renderer
                 .begin_frame(host.framebuffer_size())
                 .map_err(GameLoopError::Host)?;
@@ -260,7 +291,22 @@ impl GameLoop {
             let end_result = renderer.end_frame().map_err(GameLoopError::Host);
             render_result?;
             end_result?;
+            let render_seconds = render_start.elapsed().as_secs_f32();
+
+            let present_start = Instant::now();
             host.present().map_err(GameLoopError::Host)?;
+            let present_seconds = present_start.elapsed().as_secs_f32();
+
+            if let Some(profiler) = profiler.as_mut() {
+                profiler.record(
+                    delta,
+                    input_seconds,
+                    update_seconds,
+                    render_seconds,
+                    present_seconds,
+                    frame_start.elapsed().as_secs_f32(),
+                );
+            }
         }
         Ok(())
     }
@@ -357,6 +403,29 @@ mod tests {
             GameLoop::default().run(&mut host, &mut app, &mut TestRenderer),
             Ok(())
         );
+        assert_eq!(app.updates, 2);
+        assert_eq!(app.shutdowns, 1);
+    }
+
+    #[test]
+    fn profiler_records_each_loop_frame() {
+        let mut host = TestHost::default();
+        let mut app = TestApp::default();
+        let mut profiler = FrameProfiler::new();
+        assert_eq!(
+            GameLoop::default().run_with_profiler(
+                &mut host,
+                &mut app,
+                &mut TestRenderer,
+                &mut profiler,
+            ),
+            Ok(())
+        );
+        assert_eq!(profiler.len(), 2);
+        let summary = profiler.summary();
+        assert_eq!(summary.samples, 2);
+        assert!(summary.total.average_seconds >= 0.0);
+        assert!(summary.render.max_seconds >= summary.render.min_seconds);
         assert_eq!(app.updates, 2);
         assert_eq!(app.shutdowns, 1);
     }

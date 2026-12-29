@@ -37,7 +37,9 @@ jobs:
       - name: Tests
         run: cargo test --all-targets
       - name: Headless host smoke
-        run: cargo run --quiet -- headless-smoke 8
+        run: |
+          cargo run --quiet -- headless-smoke 8
+          cargo run --quiet -- headless-profile 4
       - name: Native X11/GLX/ALSA smoke (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -49,6 +51,9 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 ALSA_CONFIG_PATH=/tmp/3tone-alsa-null.conf \
             xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
             cargo run --quiet -- native-smoke 3
+          LIBGL_ALWAYS_SOFTWARE=1 ALSA_CONFIG_PATH=/tmp/3tone-alsa-null.conf \
+            xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
+            cargo run --quiet -- native-profile 3
           LIBGL_ALWAYS_SOFTWARE=1 \
             xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
             cargo run --quiet -- native-render-check

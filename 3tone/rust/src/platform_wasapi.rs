@@ -19,13 +19,14 @@
 use crate::audio::{AudioBuffer, AudioSpec};
 use crate::audio_nodes::AudioProcessor;
 use crate::platform::{AudioOutput, PlatformError};
+use crate::profile::{AudioStats, AudioStatsCell};
 
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // GUID byte arrays are in COM in-memory (little-endian) order. Verified against the
 // Windows SDK: CLSID_MMDeviceEnumerator = {BCDE0395-E52F-467C-8E3D-C4579291692E}, etc.
@@ -187,6 +188,7 @@ pub struct WasapiOutput {
     running: Arc<AtomicBool>,
     worker: Option<JoinHandle<WorkerResult>>,
     last_error: Arc<Mutex<Option<String>>>,
+    stats: Arc<AudioStatsCell>,
 }
 
 impl WasapiOutput {
@@ -203,6 +205,7 @@ impl WasapiOutput {
             running: Arc::new(AtomicBool::new(false)),
             worker: None,
             last_error: Arc::new(Mutex::new(None)),
+            stats: Arc::new(AudioStatsCell::new()),
         })
     }
 
@@ -225,6 +228,10 @@ impl AudioOutput for WasapiOutput {
         self.last_error()
     }
 
+    fn stats(&self) -> Option<AudioStats> {
+        Some(self.stats.snapshot())
+    }
+
     fn start(&mut self) -> Result<(), PlatformError> {
         if self.running.load(Ordering::Acquire) {
             return Err(PlatformError::Backend("device already started".into()));
@@ -245,6 +252,7 @@ impl AudioOutput for WasapiOutput {
         let spec = self.spec;
         let running = Arc::clone(&self.running);
         let error_slot = Arc::clone(&self.last_error);
+        let stats = Arc::clone(&self.stats);
         let worker = thread::Builder::new()
             .name("3tone-wasapi".into())
             .spawn(move || {
@@ -255,7 +263,7 @@ impl AudioOutput for WasapiOutput {
                     return (processor, Err(hresult_error("CoInitializeEx", com)));
                 }
                 // SAFETY: COM was initialized above and all objects are used on this thread.
-                let result = unsafe { render_loop(spec, &mut *processor, &running) };
+                let result = unsafe { render_loop(spec, &mut *processor, &running, &stats) };
                 // SAFETY: matches the CoInitializeEx above, even on the error path.
                 unsafe { CoUninitialize() };
                 running.store(false, Ordering::Release);
@@ -312,6 +320,7 @@ unsafe fn render_loop(
     spec: AudioSpec,
     processor: &mut dyn AudioProcessor,
     running: &AtomicBool,
+    stats: &AudioStatsCell,
 ) -> Result<(), String> {
     let enumerator = create_enumerator()?;
     let client = get_audio_client(enumerator)?;
@@ -324,7 +333,7 @@ unsafe fn render_loop(
             return Err(error);
         }
     };
-    let result = pump(&mut session, running);
+    let result = pump(&mut session, running, stats);
     (session.stop)(session.client);
     com_release(session.render_client);
     com_release(session.client);
@@ -409,7 +418,11 @@ unsafe fn open_session(
 
 /// Fill WASAPI's buffer with processed frames until `running` is cleared. This function
 /// must not allocate, lock, or panic: every resource is owned by `session`.
-unsafe fn pump(session: &mut RenderSession<'_>, running: &AtomicBool) -> Result<(), String> {
+unsafe fn pump(
+    session: &mut RenderSession<'_>,
+    running: &AtomicBool,
+    stats: &AudioStatsCell,
+) -> Result<(), String> {
     while running.load(Ordering::Acquire) {
         thread::sleep(session.sleep);
         let mut padding = 0_u32;
@@ -419,9 +432,12 @@ unsafe fn pump(session: &mut RenderSession<'_>, running: &AtomicBool) -> Result<
         if session.device_frames.saturating_sub(padding) < session.submit_frames {
             continue;
         }
+        let callback_start = Instant::now();
         if let Err(error) = session.processor.process(&mut session.buffer) {
             return Err(format!("audio processor failed: {error}"));
         }
+        let callback_nanos = u64::try_from(callback_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        stats.record_callback(u64::from(session.submit_frames), callback_nanos);
 
         let mut data: *mut Byte = ptr::null_mut();
         if (session.get_buffer)(session.render_client, session.submit_frames, &mut data) != S_OK

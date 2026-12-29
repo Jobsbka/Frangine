@@ -16,6 +16,7 @@ use crate::input::{InputBackend, InputEvent};
 use crate::platform::{
     AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
 };
+use crate::profile::AudioStatsCell;
 use crate::render::{CommandBuffer, DrawCommand, Material, RenderScene, Renderer};
 use crate::resource::ResourceHandle;
 
@@ -422,6 +423,7 @@ pub struct NullAudioOutput {
     spec: AudioSpec,
     processor: Option<Box<dyn AudioProcessor>>,
     running: bool,
+    stats: AudioStatsCell,
 }
 
 impl NullAudioOutput {
@@ -433,6 +435,7 @@ impl NullAudioOutput {
             spec,
             processor: Some(processor),
             running: false,
+            stats: AudioStatsCell::new(),
         })
     }
 
@@ -446,9 +449,14 @@ impl NullAudioOutput {
             .ok_or_else(|| PlatformError::Backend("no processor attached".into()))?;
         let mut buffer = AudioBuffer::new(self.spec, usize::from(self.spec.block_size))
             .map_err(|error| PlatformError::Backend(error.to_string()))?;
+        let started = std::time::Instant::now();
         processor
             .process(&mut buffer)
-            .map_err(|error| PlatformError::Backend(error.to_string()))
+            .map_err(|error| PlatformError::Backend(error.to_string()))?;
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.stats
+            .record_callback(u64::from(self.spec.block_size), nanos);
+        Ok(())
     }
 }
 
@@ -482,6 +490,10 @@ impl AudioOutput for NullAudioOutput {
 
     fn pump(&mut self) -> Result<(), PlatformError> {
         NullAudioOutput::pump(self)
+    }
+
+    fn stats(&self) -> Option<crate::profile::AudioStats> {
+        Some(self.stats.snapshot())
     }
 }
 
@@ -801,6 +813,9 @@ mod tests {
         assert!(output.pump().is_err());
         output.start().unwrap();
         output.pump().unwrap();
+        let stats = output.stats().unwrap();
+        assert_eq!(stats.callbacks, 1);
+        assert_eq!(stats.rendered_frames, 256);
         output.stop().unwrap();
     }
 

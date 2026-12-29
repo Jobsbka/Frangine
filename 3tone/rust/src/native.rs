@@ -8,6 +8,7 @@ use crate::assets::{MeshAsset, TextureAsset, Vertex3};
 use crate::game::{GameApplication, GameHost, GameLoop, GameLoopError};
 use crate::input::{InputBackend, InputEvent, InputSnapshot};
 use crate::platform::{GraphicsContext, PlatformError, Window};
+use crate::profile::FrameProfiler;
 use crate::render::{identity, Camera, CommandBuffer, DrawCommand, Material, Renderer};
 use crate::resource::{ResourceArena, ResourceHandle};
 
@@ -55,6 +56,15 @@ impl NativeHost {
     }
 
     pub fn run<A: GameApplication>(&mut self, app: &mut A) -> Result<(), GameLoopError> {
+        self.run_profiled(app, None)
+    }
+
+    /// Run the host loop and optionally record phase timings into a fixed-size profiler.
+    pub fn run_profiled<A: GameApplication>(
+        &mut self,
+        app: &mut A,
+        profiler: Option<&mut FrameProfiler>,
+    ) -> Result<(), GameLoopError> {
         let Self {
             window,
             graphics,
@@ -72,7 +82,12 @@ impl NativeHost {
             inner: &mut **graphics,
             present: true,
         };
-        let result = GameLoop::default().run(&mut host, app, &mut renderer);
+        let result = match profiler {
+            Some(profiler) => {
+                GameLoop::default().run_with_profiler(&mut host, app, &mut renderer, profiler)
+            }
+            None => GameLoop::default().run(&mut host, app, &mut renderer),
+        };
         if let Err(cleanup_error) = renderer.release_all() {
             if result.is_ok() {
                 return Err(GameLoopError::Host(cleanup_error));
@@ -178,6 +193,15 @@ impl Renderer for ContextRenderer<'_> {
         material: &Material,
     ) -> Result<(), String> {
         self.inner.upload_material(handle, material)
+    }
+
+    fn upload_render_target(
+        &mut self,
+        handle: ResourceHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.inner.upload_render_target(handle, width, height)
     }
 
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {

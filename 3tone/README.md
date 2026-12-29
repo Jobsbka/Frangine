@@ -42,6 +42,9 @@ cargo run -- run-graph path/to/graph.json
 # Full native host path without an OS window or audio device (safe on CI):
 cargo run -- headless-smoke 8
 cargo run -- headless-smoke-no-audio 8
+# Bounded run with allocation-free per-phase frame and audio callback timings.
+cargo run -- headless-profile 8
+cargo run -- native-profile 8
 
 # Windows: real Win32 window + WGL context + WASAPI output.
 # Linux (X11): X11 window + GLX context + ALSA output.
@@ -82,6 +85,7 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 800x600x24 +extension GLX' \
 | `platform_win32.rs`, `platform_wasapi.rs` | Hand-written Win32/WGL and WASAPI FFI adapters |
 | `platform_x11.rs`, `platform_alsa.rs` | Hand-written X11/GLX and ALSA FFI adapters |
 | `native.rs` | `NativeHost`, `ClearApp`, `SceneApp`: portable game loop, resource uploads, and command-buffer drawing |
+| `profile.rs` | Fixed-capacity, allocation-free frame profiler plus lock-free audio callback stats |
 | `main.rs` | `threetone` CLI |
 
 See `RUST_MIGRATION.md` for the migration plan and release gates.

@@ -48,6 +48,7 @@ pub mod platform_wasapi;
 pub mod platform_win32;
 #[cfg(target_os = "linux")]
 pub mod platform_x11;
+pub mod profile;
 pub mod render;
 pub mod resource;
 pub mod runtime;

@@ -11,6 +11,7 @@ use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
 use threetone::native::{with_context_renderer, NativeHost, SceneApp};
 use threetone::platform::{platform, Platform};
+use threetone::profile::FrameProfiler;
 use threetone::render::{DrawCommand, Renderer};
 use threetone::resource::ResourceArena;
 use threetone::{nodes::register_core_kernels, Executor, Graph};
@@ -51,25 +52,34 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [command, frames] if command == "native-smoke" => {
             let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Native)
+            run_smoke(&platform(), frames, SmokeAudio::Native, false)
         }
         [command, frames] if command == "native-smoke-no-audio" => {
             let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Disabled)
+            run_smoke(&platform(), frames, SmokeAudio::Disabled, false)
+        }
+        [command, frames] if command == "native-profile" => {
+            let frames = parse_frames(frames)?;
+            run_smoke(&platform(), frames, SmokeAudio::Native, true)
         }
         [command, frames] if command == "headless-smoke" => {
             let frames = parse_frames(frames)?;
             let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Native)
+            run_smoke(&platform, frames, SmokeAudio::Native, false)
         }
         [command, frames] if command == "headless-smoke-no-audio" => {
             let frames = parse_frames(frames)?;
             let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Disabled)
+            run_smoke(&platform, frames, SmokeAudio::Disabled, false)
+        }
+        [command, frames] if command == "headless-profile" => {
+            let frames = parse_frames(frames)?;
+            let platform = HeadlessPlatform::new(frames)?;
+            run_smoke(&platform, frames, SmokeAudio::Disabled, true)
         }
         [command] if command == "native-render-check" => run_render_check(&platform()),
         _ => Err(
-            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | native-render-check"
+            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check"
                 .into(),
         ),
     }
@@ -93,6 +103,7 @@ fn run_smoke<P: Platform>(
     platform: &P,
     frames: usize,
     audio_mode: SmokeAudio,
+    profile: bool,
 ) -> Result<(), String> {
     let (window, graphics) = platform
         .create_render_target("3Tone smoke", 640, 480)
@@ -119,13 +130,20 @@ fn run_smoke<P: Platform>(
     host.set_max_frames(frames)
         .map_err(|error| error.to_string())?;
     let mut app = SceneApp::new()?;
-    let result = host.run(&mut app);
+    let mut profiler = if profile {
+        Some(FrameProfiler::new())
+    } else {
+        None
+    };
+    let result = host.run_profiled(&mut app, profiler.as_mut());
 
     let mut audio_error = None;
     let mut device_error = None;
+    let mut callback_stats = None;
     if let Some(output) = audio.as_mut() {
         audio_error = output.stop().err().map(|error| error.to_string());
         device_error = output.last_error();
+        callback_stats = output.stats();
     }
 
     result.map_err(|error| error.to_string())?;
@@ -141,6 +159,28 @@ fn run_smoke<P: Platform>(
         "smoke: presented {frames} frames on {} ({audio_status})",
         platform.name()
     );
+    if let Some(profiler) = profiler.as_ref() {
+        let summary = profiler.summary();
+        println!(
+            "profile: {} samples, avg {:.3} ms (input {:.3}, update {:.3}, render {:.3}, present {:.3}), max {:.3} ms",
+            summary.samples,
+            summary.total.average_milliseconds(),
+            summary.input.average_milliseconds(),
+            summary.update.average_milliseconds(),
+            summary.render.average_milliseconds(),
+            summary.present.average_milliseconds(),
+            summary.total.max_milliseconds(),
+        );
+        if let Some(stats) = callback_stats {
+            println!(
+                "audio profile: {} callbacks, {} frames, avg {:.1} us, max {:.3} ms",
+                stats.callbacks,
+                stats.rendered_frames,
+                stats.average_callback_microseconds(),
+                stats.max_callback_milliseconds(),
+            );
+        }
+    }
     Ok(())
 }
 
