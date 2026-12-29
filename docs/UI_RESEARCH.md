@@ -291,6 +291,149 @@
   атласа при новых глифах без утечек; `release_all`/drop.
 - Проверка на живом GL — в полном гейте (~02:40) на Windows/Linux.
 
+## 4.7 Критика и уточнения от ChatGPT (третий источник, ответ 51k символов)
+
+Ответ ChatGPT (сохранён текстом из браузера) дал важные поправки к первой
+версии архитектуры:
+
+1. **Не один универсальный `UiContext` на все три системы.** Общий —
+   только `ui_core`-примитивы (ID, ввод, геометрия, clip, draw list, input
+   routing). У редактора, HUD и node-editor — **свои контексты/состояния**;
+   иначе модели состояния смешиваются. (В DeepSeek-варианте был общий
+   `UiContext` — принимаем уточнение ChatGPT: общие примитивы/контракт, но
+   раздельные контексты.)
+2. **Разделение трёх категорий состояния**:
+   - `DocumentState` (долгоживущее: dock layout, открытые документы, выделение,
+     настройки, layout presets) — отдельная сериализуемая модель редактора;
+   - `InteractionState` (`UiMemory`: hot/active/pointer capture/drag/focus/
+     popup/scroll/text-edit/animation/navigation);
+   - `WidgetState` (локальное состояние виджета: незавершённый ввод,
+     раскрытие дерева, scroll, выделение в списке).
+   `UiMemory` лучше делать **типизированными хранилищами**
+   (`TextFieldStore`, `TreeViewStore`, `ScrollStore`, `PopupStore`,
+   `AnimationMemory`, ...), а не `HashMap<UiId, Box<dyn Any>>`; frame epoch и
+   очистка исчезнувших записей; независимый сброс подсистем.
+3. **`UiId`**: `hash(namespace, parent_id, local_key)`; не использовать индекс
+   списка как единственный ключ и не использовать адреса памяти; для
+   динамических коллекций — стабильные ключи.
+4. **Docking**:
+   - бинарное дерево `Split { axis, ratio, first, second }` + листья `Tabs` +
+     **отдельный список floating windows** (не n-ary дерево; floating не
+     принадлежит основному дереву);
+   - собственный generational handle-arena (без внешнего SlotMap);
+   - формальные инварианты: один родитель/root без родителя, Split ровно с 2
+     детьми, уникальность PanelId, active в диапазоне, нет пустых Tabs/Split,
+     нет циклов, ratio в (0,1), после удаления ребёнка Split схлопывается;
+   - `SizeConstraints` min/max рекурсивно; resize клампит по constraints, но
+     **не перезаписывает сохранённый ratio** из-за временно маленького окна;
+   - drag-to-dock: фазы Idle → DragStarted → Dragging → TargetDetection →
+     DropPreview → Commit/Cancel; зоны Left/Right/Top/Bottom/Center/Floating;
+     дерево меняется только атомарной транзакцией с проверкой инвариантов и
+     откатом; preview без мутации дерева;
+   - сериализация логических panel-имён (`editor.inspector`, `editor.console`,
+     ...), не внутренних ID; version/migration, неизвестные панели, layout по
+     умолчанию, нормализация дерева после загрузки;
+   - property-тесты случайных последовательностей операций (insert/split/move/
+     resize/float/dock/remove/serialize/deserialize) с проверкой инвариантов.
+5. **Текст — пять слоёв**: Text Input (Unicode/selection/cursor/IME/clipboard)
+   → Text Processing (UTF-8, grapheme/script runs, bidi) → Shaping (glyph
+   selection/positioning/kerning/substitutions) → Text Layout (line breaking,
+   alignment, baselines, metrics) → Glyph Rendering (rasterization, atlas, UV,
+   cache). Не смешивать shaping с растеризацией; для латиницы/кириллицы
+   минимум: UTF-8, glyph lookup, метрики, **kerning**, baseline, переносы,
+   измерение; сложный Unicode/shaping — отдельная долгосрочная задача за
+   `TextShaper` facade, не блокировать UI MVP. (У нас уже есть TTF/атлас/
+   layout; не хватает kerning/grapheme/bidi/IME-редактирования.)
+6. **HUD — собственное retained UI tree, НЕ ECS-дерево**: `UiArena` с
+   generational `UiNodeId`, иерархия/дети, layout/visual/interaction,
+   типизированный `enum UiComponent` (Panel/Label/Button/Image/ProgressBar/
+   TextInput/ScrollView/Container; без universal trait objects на MVP);
+   связь с игрой через `UiBinding { source: UiLocal|Entity(handle)|
+   GraphNode(handle)|Global, property }` и проверяемые handles (сущность
+   может умереть). Layout — отдельная фаза: Mutation → Measure → Arrange →
+   Transform → Hit-test → Render extraction; dirty flags measure/arrange/paint/
+   hit_test; изменение цвета не запускает полный layout.
+7. **Layout HUD**: anchors (min/max/offset относительно parent, не абсолютные
+   экранные координаты), flex (row/column, grow/shrink/basis/gap/justify/
+   align/min-max — не полный CSS), grid (fixed/fractional/auto tracks, gaps,
+   span) — три механизма, не один.
+8. **Анимации и состояния**: независимая animation subsystem (не свойство
+   кнопки): Animation { target, from, to, elapsed, duration, easing } + spring
+   позже; tween для fade/slide/меню/переходов, spring — точечно; детерминизм:
+   фиксированный timestep, не wall-clock, мгновенное завершение, воспроизведение;
+   `update_with_delta(1/60)` в headless. State machines — отдельные,
+   переходы по событиям. Bindings на первом этапе: OneWay/TwoWay/Computed с
+   явными правилами инвалидации, без скрытых циклов (UI → Game → Computed → UI).
+   Focus — отдельная подсистема: focusable, scopes, traversal, tab order,
+   directional navigation (геометрическое соседство в grid), pointer focus,
+   keyboard activation, focus restoration, disabled, modal focus trap; focus и
+   hover — разные состояния.
+9. **UI render contract — уточнение**:
+   - `UiMaterial { Textured, GlyphBitmap, GlyphSdf, GlyphMsdf, Solid }` вместо
+     одного enum `Rect/Text/Sdf`;
+   - `UiBatch { material, texture_handle, clip, blend, vertex_range,
+     index_range }`, `UiVertex { pos, uv, color }` (общие vertex/index буферы
+     батча/датасета);
+   - clip: пересекать дочерний с родительским, переводить в framebuffer
+     coordinates с DPI, floor(left/top)+ceil(right/bottom), обрабатывать
+     пустые/отрицательные, не выходить за framebuffer;
+   - **premultiplied alpha** как внутренний стандарт UI (RGB*=A), единые
+     правила blend (Opaque/Alpha/Additive);
+   - depth test/write off по умолчанию через `UiPassConfig`, не жёстко в
+     Renderer (world-space UI может включать depth);
+   - **батчинг только соседних совместимых команд**, сохраняя draw order;
+     сортировка по текстурам внутри явно непрозрачных слоёв;
+   - glyph atlas: отдельные bitmap/SDF/MSDF атласы, generation handles,
+     eviction, dirty-region uploads; хранить handle с generation, не только UV;
+   - headless backend: проверка индексов/clip/handles/порядка команд/состояний
+     + простой CPU raster backend для визуальной корректности/детерминизма.
+10. **Node-editor**: строго отдельно от HUD/docking; разделить graph model и
+    graph view (камера/позиции/выделение), генерационные handles, spatial
+    index для hit-test, pan/zoom с якорем под курсором, hit-test портов/
+    связей с tolerance, транзакционные изменения/undo-redo, миникарта как
+    второй viewport, LOD/виртуализация.
+11. **GA и UI**: не тащить GA в UI-контракт искусственно. GA — центральный
+    матаппарат движка для 3D/физики/звука, но UI-геометрия — 2D logical
+    pixels, rects, affine transforms; GA можно использовать внутри
+    трансформаций/пространственных операций, где это выгодно, но контракт
+    `ui_core`/`UiDrawList` не должен зависеть от внутреннего матаппарата.
+12. **Топ-ловушек (ChatGPT)**: универсальный UiContext; один UiMemory на всё;
+    ECS как UI tree; text rendering = glyph rendering; сортировка батчей по
+    текстурам; float ratio без constraints; линейный hit-test графа; анимации
+    на wall-clock; сырые ссылки вместо handles; попытка сделать всё сразу;
+    неопределённая аллокационная модель (нужны арены/переиспользование
+    буферов); отсутствие единого input routing; слишком ранний универсальный
+    widget API (инспектор/кнопка/порт слишком разные).
+13. **MVP ChatGPT (вертикальные инкременты, не три системы параллельно)**:
+    1) ui_core+ui_render (фундамент, headless); 2) ui_text (свой UTF-8/
+    metrics/kerning/переносы/атлас/измерение; латиница+кириллица); 3) ui_editor
+    immediate (panel/label/button/checkbox/slider/text input/scroll/popup/
+    focus/keyboard); 4) docking (binary split/tabs/floating/drag/resize/
+    serialize/validate/восстановление + random ops); 5) ui_hud retained
+    (UiArena/tree/lifecycle/anchors/flex/grid/invalidation/input); 6) HUD
+    advanced (bindings/focus scopes/directional nav/tween/spring/localization/
+    entity bindings/deterministic/headless); 7) node editor (model/camera/pan/
+    zoom/nodes/ports/connections/hit-test/drag/selection/undo-redo);
+    8) optimization/hardening (batching/spatial index/minimap/LOD/atlas
+    eviction/input replay/profiling/fuzz/serialization migration).
+14. **Критерии готовности UI**: zero-deps ядро; MSRV 1.70; детерминизм input
+    replay; отсутствие недопустимых handles/индексов; инварианты docking;
+    корректный UTF-8/grapheme editing; layout HUD не зависит от Renderer;
+    hit-test node-editor без полного обхода графа; нет неконтролируемого роста
+    временного состояния; layout/граф восстанавливаются после загрузки.
+    Ориентиры производительности (цели, не гарантии): UI extraction <1 мс на
+    типичной сцене редактора; HUD layout <0.5 мс; hit-test без полного обхода
+    tree; docking без перестройки неизменившихся поддеревьев; node graph —
+    viewport culling + spatial index.
+15. **Структура модулей** (предложение ChatGPT): `ui/ui_core/{id,input,
+    memory,geometry,transform,focus,interaction,events}`, `ui/ui_render/
+    {draw_list,batch,clip,material,atlas,renderer_bridge}`,
+    `ui/ui_text/{font,ttf,glyph,shaping,layout,unicode,editing}`,
+    `ui/ui_editor/{context,widgets,inspector,console,content_browser,docking/*}`,
+    `ui/ui_hud/{arena,node,component,layout,binding,animation,focus,
+    localization,input}`, `ui/ui_node/*`. У нас пока плоские модули — это
+    целевая структура на будущее; не ломать текущие пути без необходимости.
+
 ## 5. Типичные ловушки (и как избегаем)
 
 1. **Один immediate-mode на всё** — анимации HUD/меню/доступность страдают;

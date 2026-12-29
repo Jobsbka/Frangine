@@ -4,6 +4,36 @@
 инкрементам UI-050..UI-057 (`docs/TASKS.md`), исследование и детали —
 `docs/UI_RESEARCH.md`.
 
+## Уточнения после критики ChatGPT (30.12.2026)
+- Общий у трёх систем — только примитивы/контракт `ui_core`; **контексты и
+  состояние у фронтендов раздельные** (не один универсальный UiContext).
+- `UiMemory` — типизированные хранилища, frame epoch/очистка, не глобальный
+  `HashMap<UiId, Box<dyn Any>>`; документ/взаимодействие/виджет-состояние
+  разделены.
+- Docking: binary split tree + tabs + отдельный список floating; generational
+  handle arena без внешних crate; формальные инварианты, SizeConstraints,
+  атомарные drag-транзакции, preview без мутации, сериализация по логическим
+  panel-именам, property-тесты случайных операций.
+- HUD: собственное retained UI tree (`UiArena`, generational `UiNodeId`,
+  типизированный `enum UiComponent`), связь с ECS через проверяемые handles
+  (`UiBinding`), а не ECS-иерархию; layout — отдельная фаза с dirty flags
+  measure/arrange/paint/hit_test; anchors/flex/grid; animations независимая
+  детерминированная подсистема (fixed timestep); bindings OneWay/TwoWay/
+  Computed с явной инвалидацией; focus/directional navigation отдельно.
+- UI render: `UiMaterial {Textured, GlyphBitmap, GlyphSdf, GlyphMsdf, Solid}`;
+  батч с material/texture/clip/blend/vertex_range/index_range; clip с
+  пересечением дочерних и DPI floor/ceil; premultiplied alpha; depth off
+  через UiPassConfig; батчинг только соседних совместимых команд (draw order
+  важнее сортировки по текстурам); generation handles для атласов; простой CPU
+  raster backend для headless.
+- GA не навязывается UI-контракту: UI-геометрия — 2D logical pixels/rects/
+  affine transforms; GA может использоваться внутри трансформаций, но
+  `ui_core`/`UiDrawList` не зависят от внутреннего матаппарата.
+- MVP — вертикальные инкременты (не три системы параллельно): ui_core+
+  ui_render → ui_text → editor immediate → docking → HUD retained → HUD
+  advanced → node editor → hardening; критерии готовности и performance
+  budgets зафиксированы в `docs/UI_RESEARCH.md` §4.7.
+
 ## Решение
 1. **Не одна GUI-система, а три фронтенда над общим `ui_core`**:
    - `ui_immediate` + `dock` — редактор/инструменты (инспекторы, панели,
