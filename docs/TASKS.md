@@ -49,7 +49,7 @@
 | T-047 | GA-объектная алгебра: GaValue/GaField/GaOperator, доменные роли, сериализация; ADR-013 | P0 | done | \docs/tasks/T-047a-ga-value-field.md\ | Принято 30.12.2026 (T-047a): GaValue/JSON, GaField, GaOperator/MotorOperator, 28 тестов, 314 lib-тестов; GaField-JSON/поля-в-Value — T-051 |
 | T-048 | CPU PoC «звук × меш пространства»: GA-поля и кросс-доменный оператор + тесты инвариантов | P0 | done | `docs/tasks/T-048-ga-acoustics.md` | Принято 30.12.2026; `ga_acoustics.rs`, 18 тестов, 237 lib-тестов |
 | T-049 | Свет × геометрия/материал: GA-оператор освещения (CPU + граница shader) | P1 | done | `docs/tasks/T-049-ga-lighting.md` | Принято 30.12.2026; `ga_lighting.rs`, 18 тестов, 263 lib-тестов |
-| T-051 | GA-поля в узлах/Value/сериализации и редакторе | P1 | in-progress | `docs/GA_OBJECT_ALGEBRA.md` | Связано с T-041/T-046 |
+| T-051 | GA-поля в узлах/Value/сериализации и редакторе (Value::GaValue/GaField, kernels — T-051a; редактор — T-046) | P1 | done | `docs/GA_OBJECT_ALGEBRA.md` | Связано с T-041/T-046 |
 | T-052 | GA-поля: тайлы/параллельная обработка/профилирование/GPU-граница | P2 | todo | `docs/GA_OBJECT_ALGEBRA.md` | После T-047/T-048 |
 | UI-050 | `ui_core`: UiInput/UiId/UiMemory/геометрия/DrawList+UiBatch/SideEffects/input routing/темы; headless-тесты | P0 | in-progress | `docs/tasks/UI-050-ui-core.md` | ADR-012; передан Arena Agent 29.12.2026 (ветка arena/...) |
 | UI-051..057 | Текст UI, ui_immediate, dock, ui_render, ui_hud, HUD animation, node_editor | P0/P1 | todo | `docs/tasks/UI-051-057-plan.md` | План/ТЗ после UI-050 |

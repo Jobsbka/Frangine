@@ -1,6 +1,33 @@
 # T-051a — GA-значения/поля в Value и узлах графа (GaValue/GaField, JSON, kernels)
 
-Статус: todo (готово к передаче субагенту 30.12.2026). P0.
+Статус: done (принято 30.12.2026 после построчного ревью; полные гейты — в
+конце смены). Получено: 2026-12-30 00:49 GMT+3. Возвращено: 2026-12-30 00:51
+GMT+3. Длительность (факт): 2 мин.
+
+## Результат приёмки
+- `runtime.rs`: `Value::GaValue(GaValue)` (`type_name = "ga_value"`, JSON
+  `{"type":"ga_value","value":{schema:1,role,coeffs[16]}}` со строгим
+  round-trip/отказами через `GaValue::to_json_value/from_json_value`,
+  маппинг ошибок в `JsonError::NonFinite/Type`) и
+  `Value::GaField(Arc<GaField>)` (`type_name = "ga_field"`, inline JSON
+  запрещён в обе стороны как Texture/Mesh). Clone/Debug/PartialEq сохранены;
+  исчерпывающие match вне runtime.rs не потребовались.
+- `nodes.rs`: kernels `GaFieldSample` (канонические порты field+position ->
+  pga3d через `sample_trilinear`, плюс режим с параметром узла `field` и
+  одним входом position), `GaValueFromPga3d` (pga3d + обязательный параметр
+  role -> ga_value, строгий `DomainRole::parse`), `GaValueToPga3d`
+  (ga_value -> pga3d), `GaFieldRole` (ga_field -> text); все
+  зарегистрированы в `register_core_kernels_with_types`; проверяют типы/
+  роли/NaN/overflow без паник.
+- Тесты: JSON round-trip/точная форма/отказы (schema/role/coeffs/NaN/типы/
+  лишний ключ/отсутствие value), type_name/PartialEq/Clone, запрет inline
+  ga_field; граф+Executor: ConstantMultivectorPGA -> GaValueFromPga3d ->
+  GaValueToPga3d (роль/значение), неверные роли/типы/mismatch портов;
+  GaFieldSample (узлы/середина/четверть/clamp, оба режима, NaN/типы);
+  GaFieldRole; детерминизм run/run_parallel; `cargo test --lib` — 363
+  passed; `cargo clippy --lib --tests -- -D warnings` — 0 ошибок.
+- Замечание ревью: двойной контракт `GaFieldSample` (порт+параметр)
+  задокументирован в kernel doc; приемлемо для графов без source-узла поля.
 Основание: ADR-013/`docs/GA_OBJECT_ALGEBRA.md`, T-047a (`ga_field.rs` готов),
 T-041 (GA-узлы/`Value::Pga3d`/`Motor`). Зависит от T-040/T-041/T-047a (done).
 

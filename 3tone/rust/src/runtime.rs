@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::{GaError, Motor, Pga3d};
+use crate::ga_field::{GaField, GaFieldError, GaValue};
 use crate::json::{self, JsonError};
 use crate::{Graph, GraphError, Node, NodeId};
 
@@ -32,6 +33,16 @@ pub enum Value {
     Pga3d(Pga3d),
     /// Rigid PGA3D motor (unit even versor) flowing through the graph.
     Motor(Motor),
+    /// Role-tagged PGA3D multivector (`ga_value`) from the GA object algebra.
+    ///
+    /// Inline JSON is `{"type":"ga_value","value":{"schema":1,"role":...,"coeffs":[...]}}`;
+    /// see [`GaValue::to_json_value`] / [`GaValue::from_json_value`].
+    GaValue(GaValue),
+    /// Shared CPU-side GA field (`ga_field`).
+    ///
+    /// Like texture and mesh assets, fields are referenced out-of-band: inline
+    /// JSON serialization and deserialization are rejected.
+    GaField(Arc<GaField>),
 }
 
 impl Value {
@@ -51,11 +62,17 @@ impl Value {
             Self::Mesh(_) => "mesh",
             Self::Pga3d(_) => "pga3d",
             Self::Motor(_) => "motor",
+            Self::GaValue(_) => "ga_value",
+            Self::GaField(_) => "ga_field",
         }
     }
 
     /// Convert to a portable JSON value using an explicit tagged representation so
     /// integer, float, vector, byte, and GA values round-trip without coercion.
+    ///
+    /// `ga_value` wraps the schema-1 object produced by [`GaValue::to_json_value`]
+    /// under `value`. Shared handles (`texture`, `mesh`, `ga_field`) cannot be
+    /// serialized inline and return [`JsonError::UnsupportedValue`].
     pub fn to_json_value(&self) -> Result<json::Value, JsonError> {
         use json::Value as Json;
         let mut object = Json::object();
@@ -105,7 +122,8 @@ impl Value {
                     .map(|coefficient| Json::number(f64::from(*coefficient)))
                     .collect::<Result<_, _>>()?,
             ),
-            Self::Texture(_) | Self::Mesh(_) => {
+            Self::GaValue(value) => value.to_json_value().map_err(map_ga_field_json_error)?,
+            Self::Texture(_) | Self::Mesh(_) | Self::GaField(_) => {
                 return Err(JsonError::UnsupportedValue(self.type_name()));
             }
         };
@@ -113,6 +131,12 @@ impl Value {
         Ok(object)
     }
 
+    /// Parse the tagged representation produced by [`Self::to_json_value`].
+    ///
+    /// `ga_value` accepts exactly the schema-1 object shape; invalid schemas,
+    /// roles, coefficient arrays, or non-finite numbers map to
+    /// [`JsonError::Type`] / [`JsonError::NonFinite`]. Inline `ga_field` is
+    /// rejected with [`JsonError::UnsupportedValue`] like other shared handles.
     pub fn from_json_value(value: &json::Value) -> Result<Self, JsonError> {
         use json::Value as Json;
         let kind = value
@@ -198,7 +222,11 @@ impl Value {
                     .map(Self::Motor)
                     .map_err(map_ga_json_error)
             }
+            "ga_value" => GaValue::from_json_value(payload)
+                .map(Self::GaValue)
+                .map_err(map_ga_field_json_error),
             "texture" | "mesh" => Err(JsonError::UnsupportedValue("asset")),
+            "ga_field" => Err(JsonError::UnsupportedValue("ga_field")),
             _ => Err(JsonError::Type),
         }
     }
@@ -230,6 +258,13 @@ fn parse_pga_coefficients(payload: &json::Value) -> Result<[f32; 16], JsonError>
 fn map_ga_json_error(error: GaError) -> JsonError {
     match error {
         GaError::NonFinite => JsonError::NonFinite,
+        _ => JsonError::Type,
+    }
+}
+
+fn map_ga_field_json_error(error: GaFieldError) -> JsonError {
+    match error {
+        GaFieldError::NonFinite | GaFieldError::NumericOverflow => JsonError::NonFinite,
         _ => JsonError::Type,
     }
 }
@@ -564,6 +599,7 @@ impl<'a> Executor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ga_field::DomainRole;
     use crate::{Connection, Node};
 
     #[test]
@@ -807,6 +843,192 @@ mod tests {
         assert_eq!(
             Value::from_json_value(&missing_value),
             Err(JsonError::MissingField("value".into()))
+        );
+    }
+
+    fn sample_ga_value() -> GaValue {
+        let mut coefficients = [0.0f32; 16];
+        coefficients[0] = 1.5;
+        coefficients[3] = -2.0;
+        coefficients[15] = 0.25;
+        let multivector = Pga3d::from_coefficients(coefficients).unwrap();
+        GaValue::new(multivector, DomainRole::Sound).unwrap()
+    }
+
+    #[test]
+    fn json_round_trip_ga_value() {
+        let ga = sample_ga_value();
+        let encoded = Value::GaValue(ga).to_json_value().unwrap();
+        let keys: Vec<&str> = encoded
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["type", "value"]);
+        assert_eq!(
+            encoded.get("type").and_then(json::Value::as_str),
+            Some("ga_value")
+        );
+        let payload = encoded.get("value").unwrap();
+        assert_eq!(payload, &ga.to_json_value().unwrap());
+        let payload_keys: Vec<&str> = payload
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(payload_keys, vec!["schema", "role", "coeffs"]);
+        assert_eq!(payload.get("schema").and_then(json::Value::as_u64), Some(1));
+        assert_eq!(
+            payload.get("role").and_then(json::Value::as_str),
+            Some("sound")
+        );
+        assert_eq!(
+            payload
+                .get("coeffs")
+                .and_then(json::Value::as_array)
+                .map(<[json::Value]>::len),
+            Some(16)
+        );
+
+        let text = json::to_string(&encoded).unwrap();
+        let decoded = Value::from_json_value(&json::parse(&text).unwrap()).unwrap();
+        assert_eq!(decoded, Value::GaValue(ga));
+    }
+
+    #[test]
+    fn json_rejects_invalid_ga_value_payloads() {
+        let ga = sample_ga_value();
+        let encoded = Value::GaValue(ga).to_json_value().unwrap();
+        let payload = encoded.get("value").unwrap().clone();
+        let with_value = |value: json::Value| {
+            let mut object = json::Value::object();
+            object
+                .insert("type", json::Value::string("ga_value"))
+                .unwrap();
+            object.insert("value", value).unwrap();
+            object
+        };
+        let with_field = |key: &str, replacement: json::Value| {
+            let mut object = json::Value::object();
+            for (name, entry) in payload.as_object().unwrap() {
+                let entry = if name == key {
+                    replacement.clone()
+                } else {
+                    entry.clone()
+                };
+                object.insert(name.clone(), entry).unwrap();
+            }
+            with_value(object)
+        };
+
+        assert_eq!(
+            Value::from_json_value(&with_field("schema", json::Value::Number(2.0))),
+            Err(JsonError::Type)
+        );
+        assert_eq!(
+            Value::from_json_value(&with_field("schema", json::Value::string("1"))),
+            Err(JsonError::Type)
+        );
+        assert_eq!(
+            Value::from_json_value(&with_field("role", json::Value::string("Physics"))),
+            Err(JsonError::Type)
+        );
+        assert_eq!(
+            Value::from_json_value(&with_field("role", json::Value::Number(1.0))),
+            Err(JsonError::Type)
+        );
+        assert_eq!(
+            Value::from_json_value(&with_field(
+                "coeffs",
+                json::Value::Array(vec![json::Value::Number(0.0); 15])
+            )),
+            Err(JsonError::Type)
+        );
+        assert_eq!(
+            Value::from_json_value(&with_field(
+                "coeffs",
+                json::Value::Array(vec![json::Value::Number(0.0); 17])
+            )),
+            Err(JsonError::Type)
+        );
+        let mut nan = vec![json::Value::Number(0.0); 16];
+        nan[0] = json::Value::Number(f64::NAN);
+        assert_eq!(
+            Value::from_json_value(&with_field("coeffs", json::Value::Array(nan))),
+            Err(JsonError::NonFinite)
+        );
+        let mut wrong_element = vec![json::Value::Number(0.0); 16];
+        wrong_element[3] = json::Value::Bool(true);
+        assert_eq!(
+            Value::from_json_value(&with_field("coeffs", json::Value::Array(wrong_element))),
+            Err(JsonError::Type)
+        );
+        assert_eq!(
+            Value::from_json_value(&with_value(json::Value::Array(vec![]))),
+            Err(JsonError::Type)
+        );
+        assert_eq!(
+            Value::from_json_value(&with_value(json::Value::Number(1.0))),
+            Err(JsonError::Type)
+        );
+        let mut extra = json::Value::object();
+        for (name, entry) in payload.as_object().unwrap() {
+            extra.insert(name.clone(), entry.clone()).unwrap();
+        }
+        extra.insert("extra", json::Value::Bool(true)).unwrap();
+        assert_eq!(
+            Value::from_json_value(&with_value(extra)),
+            Err(JsonError::Type)
+        );
+        let mut missing_value = json::Value::object();
+        missing_value
+            .insert("type", json::Value::string("ga_value"))
+            .unwrap();
+        assert_eq!(
+            Value::from_json_value(&missing_value),
+            Err(JsonError::MissingField("value".into()))
+        );
+    }
+
+    #[test]
+    fn ga_value_and_field_value_contracts() {
+        let ga = sample_ga_value();
+        assert_eq!(Value::GaValue(ga).type_name(), "ga_value");
+        assert_eq!(Value::GaValue(ga).clone(), Value::GaValue(ga));
+        assert_ne!(
+            Value::GaValue(ga),
+            Value::GaValue(ga.with_role(DomainRole::Light))
+        );
+
+        let field = GaField::from_fn([2, 1, 1], [0.0; 3], [1.0; 3], DomainRole::Space, |_| {
+            Ok(Pga3d::zero())
+        })
+        .unwrap();
+        let value = Value::GaField(Arc::new(field));
+        assert_eq!(value.type_name(), "ga_field");
+        assert_eq!(value.clone(), value);
+        let other = Value::GaField(Arc::new(
+            GaField::from_fn([2, 1, 1], [0.0; 3], [1.0; 3], DomainRole::Light, |_| {
+                Ok(Pga3d::zero())
+            })
+            .unwrap(),
+        ));
+        assert_ne!(value, other);
+        assert_eq!(
+            value.to_json_value(),
+            Err(JsonError::UnsupportedValue("ga_field"))
+        );
+
+        let mut encoded_field = json::Value::object();
+        encoded_field
+            .insert("type", json::Value::string("ga_field"))
+            .unwrap();
+        encoded_field.insert("value", json::Value::Null).unwrap();
+        assert_eq!(
+            Value::from_json_value(&encoded_field),
+            Err(JsonError::UnsupportedValue("ga_field"))
         );
     }
 

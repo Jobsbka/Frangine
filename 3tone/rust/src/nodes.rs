@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::assets::{AssetManager, TextureAsset};
 use crate::font::Font;
 use crate::ga::{Motor, Pga3d, EPSILON};
+use crate::ga_field::{DomainRole, GaField, GaValue};
 use crate::math::{Quaternion, Vector3};
 use crate::types::TypeRegistry;
 use crate::{Executor, Node, NodeKernel, Value};
@@ -602,6 +603,116 @@ impl NodeKernel for ExtractPointPgaKernel {
     }
 }
 
+fn sample_ga_field(field: &GaField, position: [f32; 3]) -> Result<Vec<Value>, String> {
+    field
+        .sample_trilinear(position)
+        .map(|sample| vec![Value::Pga3d(sample)])
+        .map_err(|error| format!("GaFieldSample failed: {error}"))
+}
+
+/// `GaFieldSample` kernel.
+///
+/// Canonical ports: input 0 `field` (`ga_field`), input 1 `position` (`vec3`);
+/// output `pga3d` from [`GaField::sample_trilinear`]. A node may instead hold
+/// the field in its `field` parameter (`ga_field`) and declare a single
+/// `position` (`vec3`) input.
+struct GaFieldSampleKernel;
+impl NodeKernel for GaFieldSampleKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::GaField(field), Value::Vector3(position)] = inputs else {
+            return Err("GaFieldSample expects field (ga_field) and position (vec3) inputs".into());
+        };
+        sample_ga_field(field, *position)
+    }
+
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        match inputs {
+            [Value::GaField(field), Value::Vector3(position)] => sample_ga_field(field, *position),
+            [Value::Vector3(position)] => {
+                let field = match node.parameter("field") {
+                    Some(Value::GaField(field)) => field,
+                    Some(other) => {
+                        return Err(format!(
+                            "GaFieldSample field parameter must be ga_field, got {}",
+                            other.type_name()
+                        ))
+                    }
+                    None => {
+                        return Err(
+                            "GaFieldSample requires a ga_field input or field parameter".into(),
+                        )
+                    }
+                };
+                sample_ga_field(field, *position)
+            }
+            _ => Err(
+                "GaFieldSample expects field (ga_field) and position (vec3) inputs, or one vec3 position input with a field parameter"
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// `GaValueFromPga3d` kernel.
+///
+/// Input 0 `value` (`pga3d`); required parameter `role` (text parsed strictly
+/// by [`DomainRole::parse`]); output `ga_value`. Missing or unknown roles and
+/// non-finite values are rejected with kernel errors.
+struct GaValueFromPga3dKernel;
+impl NodeKernel for GaValueFromPga3dKernel {
+    fn evaluate(&self, _: &[Value]) -> Result<Vec<Value>, String> {
+        Err("GaValueFromPga3d requires its role parameter".into())
+    }
+
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::Pga3d(value)] = inputs else {
+            return Err("GaValueFromPga3d expects one pga3d input".into());
+        };
+        let role = match node.parameter("role") {
+            Some(Value::Text(role)) => DomainRole::parse(role)
+                .map_err(|error| format!("GaValueFromPga3d has invalid role parameter: {error}"))?,
+            Some(other) => {
+                return Err(format!(
+                    "GaValueFromPga3d role parameter must be text, got {}",
+                    other.type_name()
+                ))
+            }
+            None => return Err("GaValueFromPga3d requires a role parameter".into()),
+        };
+        GaValue::new(*value, role)
+            .map(|value| vec![Value::GaValue(value)])
+            .map_err(|error| format!("GaValueFromPga3d failed: {error}"))
+    }
+}
+
+/// `GaValueToPga3d` kernel.
+///
+/// Input 0 `value` (`ga_value`); output `pga3d` carrying the underlying
+/// multivector unchanged.
+struct GaValueToPga3dKernel;
+impl NodeKernel for GaValueToPga3dKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::GaValue(value)] = inputs else {
+            return Err("GaValueToPga3d expects one ga_value input".into());
+        };
+        Ok(vec![Value::Pga3d(value.into_value())])
+    }
+}
+
+/// `GaFieldRole` kernel.
+///
+/// Input 0 `field` (`ga_field`); output `text` with the field's stable role
+/// name ([`DomainRole::as_str`]).
+struct GaFieldRoleKernel;
+impl NodeKernel for GaFieldRoleKernel {
+    fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let [Value::GaField(field)] = inputs else {
+            return Err("GaFieldRole expects one ga_field input".into());
+        };
+        Ok(vec![Value::Text(field.role().as_str().to_owned())])
+    }
+}
+
 /// Register the filesystem-backed `AssetNode` kernel. Loaded assets flow through the
 /// graph as shared [`Value::Texture`]/[`Value::Mesh`] handles cached by the manager.
 pub fn register_asset_kernels(executor: &mut Executor<'_>, manager: Arc<AssetManager>) {
@@ -706,6 +817,10 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
     executor.register_kind("SlerpPGA", SlerpPgaKernel);
     executor.register_kind("TransformPointPGA", TransformPointPgaKernel);
     executor.register_kind("ExtractPointPGA", ExtractPointPgaKernel);
+    executor.register_kind("GaFieldSample", GaFieldSampleKernel);
+    executor.register_kind("GaValueFromPga3d", GaValueFromPga3dKernel);
+    executor.register_kind("GaValueToPga3d", GaValueToPga3dKernel);
+    executor.register_kind("GaFieldRole", GaFieldRoleKernel);
 }
 
 #[cfg(test)]
@@ -728,6 +843,23 @@ mod tests {
             "pga3d",
             Value::Pga3d(value),
         )
+    }
+
+    fn scalar_pga(scalar: f32) -> Pga3d {
+        let mut coefficients = [0.0f32; 16];
+        coefficients[0] = scalar;
+        Pga3d::from_coefficients(coefficients).unwrap()
+    }
+
+    fn sample_field() -> GaField {
+        GaField::from_fn(
+            [2, 2, 1],
+            [0.0; 3],
+            [1.0; 3],
+            DomainRole::Space,
+            |[x, y, _]| Ok(scalar_pga(x as f32 + 2.0 * y as f32)),
+        )
+        .unwrap()
     }
 
     fn connect(graph: &mut Graph, source: NodeId, destination: NodeId, destination_port: u32) {
@@ -1531,5 +1663,427 @@ mod tests {
                 Value::Number(f64::NAN),
             ])
             .is_err());
+    }
+
+    #[test]
+    fn ga_value_kernels_round_trip_and_preserve_role() {
+        let mut graph = Graph::new();
+        let pga = Pga3d::point(1.5, -2.0, 3.25).unwrap();
+        let source = add_pga_constant(&mut graph, pga);
+        let to_value = graph
+            .add_node(Node::new(
+                "GaValueFromPga3d",
+                vec!["pga3d".into()],
+                vec!["ga_value".into()],
+            ))
+            .unwrap();
+        graph
+            .node_mut(to_value)
+            .unwrap()
+            .set_parameter("role", Value::Text("sound".into()));
+        let to_pga = graph
+            .add_node(Node::new(
+                "GaValueToPga3d",
+                vec!["ga_value".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut graph, source, to_value, 0);
+        connect(&mut graph, to_value, to_pga, 0);
+
+        let outputs = run_core(&graph);
+        let Value::GaValue(value) = &outputs[&to_value][0] else {
+            panic!("expected ga_value output");
+        };
+        assert_eq!(value.role(), DomainRole::Sound);
+        assert_eq!(value.value(), &pga);
+        assert_eq!(outputs[&to_pga], vec![Value::Pga3d(pga)]);
+
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        assert_eq!(executor.run().unwrap(), outputs);
+        assert_eq!(executor.run_parallel(2).unwrap(), outputs);
+    }
+
+    #[test]
+    fn ga_value_kernels_reject_invalid_roles_and_inputs() {
+        let build = |role: Option<Value>| {
+            let mut graph = Graph::new();
+            let source = add_pga_constant(&mut graph, Pga3d::point(1.0, 0.0, 0.0).unwrap());
+            let to_value = graph
+                .add_node(Node::new(
+                    "GaValueFromPga3d",
+                    vec!["pga3d".into()],
+                    vec!["ga_value".into()],
+                ))
+                .unwrap();
+            if let Some(role) = role {
+                graph
+                    .node_mut(to_value)
+                    .unwrap()
+                    .set_parameter("role", role);
+            }
+            let to_pga = graph
+                .add_node(Node::new(
+                    "GaValueToPga3d",
+                    vec!["ga_value".into()],
+                    vec!["pga3d".into()],
+                ))
+                .unwrap();
+            connect(&mut graph, source, to_value, 0);
+            connect(&mut graph, to_value, to_pga, 0);
+            (graph, to_value)
+        };
+
+        let (graph, to_value) = build(Some(Value::Text("Physics".into())));
+        let error = run_core_error(&graph);
+        assert!(matches!(error, ExecutionError::Kernel { node, .. } if node == to_value));
+        assert!(error.to_string().contains("invalid domain role"));
+
+        let (graph, to_value) = build(None);
+        let error = run_core_error(&graph);
+        assert!(matches!(error, ExecutionError::Kernel { node, .. } if node == to_value));
+        assert!(error.to_string().contains("role parameter"));
+
+        let (graph, to_value) = build(Some(Value::Number(1.0)));
+        let error = run_core_error(&graph);
+        assert!(matches!(error, ExecutionError::Kernel { node, .. } if node == to_value));
+        assert!(error.to_string().contains("must be text"));
+    }
+
+    #[test]
+    fn ga_value_kernels_reject_invalid_input_types() {
+        let mut wrong_input = Graph::new();
+        let vec_source = add_constant(
+            &mut wrong_input,
+            "ConstantVec3",
+            "vec3",
+            Value::Vector3([1.0, 0.0, 0.0]),
+        );
+        let from_pga = wrong_input
+            .add_node(Node::new(
+                "GaValueFromPga3d",
+                vec!["vec3".into()],
+                vec!["ga_value".into()],
+            ))
+            .unwrap();
+        wrong_input
+            .node_mut(from_pga)
+            .unwrap()
+            .set_parameter("role", Value::Text("sound".into()));
+        connect(&mut wrong_input, vec_source, from_pga, 0);
+        assert!(matches!(
+            run_core_error(&wrong_input),
+            ExecutionError::Kernel { node, .. } if node == from_pga
+        ));
+
+        let mut wrong_ga_input = Graph::new();
+        let pga_source = add_pga_constant(&mut wrong_ga_input, Pga3d::basis_blade(1).unwrap());
+        let to_pga = wrong_ga_input
+            .add_node(Node::new(
+                "GaValueToPga3d",
+                vec!["pga3d".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        connect(&mut wrong_ga_input, pga_source, to_pga, 0);
+        assert!(matches!(
+            run_core_error(&wrong_ga_input),
+            ExecutionError::Kernel { node, .. } if node == to_pga
+        ));
+
+        let mut port_mismatch = Graph::new();
+        let pga_source = add_pga_constant(&mut port_mismatch, Pga3d::basis_blade(1).unwrap());
+        let to_pga = port_mismatch
+            .add_node(Node::new(
+                "GaValueToPga3d",
+                vec!["ga_value".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        assert!(port_mismatch
+            .connect(Connection {
+                source: pga_source,
+                source_port: 0,
+                destination: to_pga,
+                destination_port: 0,
+            })
+            .is_err());
+
+        assert!(GaValueFromPga3dKernel.evaluate(&[]).is_err());
+        assert!(GaValueFromPga3dKernel
+            .evaluate(&[Value::Number(1.0)])
+            .is_err());
+        assert!(GaValueToPga3dKernel
+            .evaluate(&[Value::Number(1.0)])
+            .is_err());
+        assert!(GaValueToPga3dKernel.evaluate(&[]).is_err());
+        let ga = GaValue::new(Pga3d::zero(), DomainRole::Generic).unwrap();
+        assert_eq!(
+            GaValueToPga3dKernel
+                .evaluate(&[Value::GaValue(ga)])
+                .unwrap(),
+            vec![Value::Pga3d(Pga3d::zero())]
+        );
+    }
+
+    #[test]
+    fn ga_field_sample_graph_interpolates_nodes_midpoints_and_clamps() {
+        let field = sample_field();
+        let build = |position: [f32; 3]| {
+            let mut graph = Graph::new();
+            let sample = graph
+                .add_node(Node::new(
+                    "GaFieldSample",
+                    vec!["vec3".into()],
+                    vec!["pga3d".into()],
+                ))
+                .unwrap();
+            graph
+                .node_mut(sample)
+                .unwrap()
+                .set_parameter("field", Value::GaField(Arc::new(field.clone())));
+            let position_node =
+                add_constant(&mut graph, "ConstantVec3", "vec3", Value::Vector3(position));
+            connect(&mut graph, position_node, sample, 0);
+            (graph, sample)
+        };
+
+        let cases = [
+            ([1.0, 1.0, 0.0], 3.0f32),
+            ([0.5, 0.5, 0.0], 1.5),
+            ([0.25, 0.5, 0.0], 1.25),
+            ([-10.0, -10.0, 0.0], 0.0),
+            ([10.0, 10.0, 0.0], 3.0),
+        ];
+        for (position, expected) in cases {
+            let (graph, sample) = build(position);
+            let outputs = run_core(&graph);
+            let Value::Pga3d(actual) = &outputs[&sample][0] else {
+                panic!("expected pga3d output");
+            };
+            assert!(
+                actual.approx_eq(&scalar_pga(expected), 1e-5),
+                "position {position:?}: expected {expected}, got {actual:?}"
+            );
+            assert_eq!(actual, &field.sample_trilinear(position).unwrap());
+        }
+
+        let (graph, sample) = build([0.25, 0.5, 0.0]);
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let first = executor.run().unwrap();
+        assert_eq!(first, executor.run_parallel(2).unwrap());
+        let Value::Pga3d(actual) = &first[&sample][0] else {
+            panic!("expected pga3d output");
+        };
+        assert!(actual.approx_eq(&scalar_pga(1.25), 1e-5));
+
+        let direct = GaFieldSampleKernel
+            .evaluate(&[
+                Value::GaField(Arc::new(field.clone())),
+                Value::Vector3([0.5, 0.5, 0.0]),
+            ])
+            .unwrap();
+        let Value::Pga3d(direct_sample) = &direct[0] else {
+            panic!("expected pga3d output");
+        };
+        assert!(direct_sample.approx_eq(&scalar_pga(1.5), 1e-5));
+    }
+
+    #[test]
+    fn ga_field_sample_accepts_field_input_port() {
+        let field = sample_field();
+        let mut graph = Graph::new();
+        let source = graph
+            .add_node(Node::new("GaFieldSource", vec![], vec!["ga_field".into()]))
+            .unwrap();
+        let sample = graph
+            .add_node(Node::new(
+                "GaFieldSample",
+                vec!["ga_field".into(), "vec3".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        let position = add_constant(
+            &mut graph,
+            "ConstantVec3",
+            "vec3",
+            Value::Vector3([0.5, 0.5, 0.0]),
+        );
+        connect(&mut graph, source, sample, 0);
+        connect(&mut graph, position, sample, 1);
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        executor
+            .register(source, move |_: &[Value]| {
+                Ok(vec![Value::GaField(Arc::new(field.clone()))])
+            })
+            .unwrap();
+        let outputs = executor.run().unwrap();
+        let Value::Pga3d(actual) = &outputs[&sample][0] else {
+            panic!("expected pga3d output");
+        };
+        assert!(actual.approx_eq(&scalar_pga(1.5), 1e-5));
+    }
+
+    #[test]
+    fn ga_field_kernels_reject_invalid_inputs_and_parameters() {
+        let field = sample_field();
+        assert!(GaFieldSampleKernel
+            .evaluate(&[Value::Number(1.0), Value::Vector3([0.0; 3])])
+            .is_err());
+        assert!(GaFieldSampleKernel
+            .evaluate(&[Value::GaField(Arc::new(field.clone())), Value::Number(0.0)])
+            .is_err());
+        assert!(GaFieldSampleKernel.evaluate(&[]).is_err());
+
+        let build = |parameter: Option<Value>, position: [f32; 3]| {
+            let mut graph = Graph::new();
+            let sample = graph
+                .add_node(Node::new(
+                    "GaFieldSample",
+                    vec!["vec3".into()],
+                    vec!["pga3d".into()],
+                ))
+                .unwrap();
+            if let Some(parameter) = parameter {
+                graph
+                    .node_mut(sample)
+                    .unwrap()
+                    .set_parameter("field", parameter);
+            }
+            let position_node =
+                add_constant(&mut graph, "ConstantVec3", "vec3", Value::Vector3(position));
+            connect(&mut graph, position_node, sample, 0);
+            (graph, sample)
+        };
+
+        let (graph, sample) = build(Some(Value::Number(1.0)), [0.0, 0.0, 0.0]);
+        let error = run_core_error(&graph);
+        assert!(matches!(error, ExecutionError::Kernel { node, .. } if node == sample));
+        assert!(error.to_string().contains("must be ga_field"));
+
+        let (graph, sample) = build(None, [0.0, 0.0, 0.0]);
+        let error = run_core_error(&graph);
+        assert!(matches!(error, ExecutionError::Kernel { node, .. } if node == sample));
+        assert!(error
+            .to_string()
+            .contains("requires a ga_field input or field parameter"));
+
+        let (graph, sample) = build(
+            Some(Value::GaField(Arc::new(field.clone()))),
+            [f32::NAN, 0.0, 0.0],
+        );
+        assert!(matches!(
+            run_core_error(&graph),
+            ExecutionError::Kernel { node, .. } if node == sample
+        ));
+
+        let mut wrong_type = Graph::new();
+        let bad_position = add_constant(
+            &mut wrong_type,
+            "ConstantFloat",
+            "number",
+            Value::Number(1.0),
+        );
+        let sample = wrong_type
+            .add_node(Node::new(
+                "GaFieldSample",
+                vec!["number".into()],
+                vec!["pga3d".into()],
+            ))
+            .unwrap();
+        wrong_type
+            .node_mut(sample)
+            .unwrap()
+            .set_parameter("field", Value::GaField(Arc::new(field.clone())));
+        connect(&mut wrong_type, bad_position, sample, 0);
+        assert!(matches!(
+            run_core_error(&wrong_type),
+            ExecutionError::Kernel { node, .. } if node == sample
+        ));
+    }
+
+    #[test]
+    fn ga_field_role_kernel_rejects_invalid_inputs() {
+        assert!(GaFieldRoleKernel.evaluate(&[]).is_err());
+        assert!(GaFieldRoleKernel.evaluate(&[Value::Number(1.0)]).is_err());
+
+        let mut bad_role_input = Graph::new();
+        let number = add_constant(
+            &mut bad_role_input,
+            "ConstantFloat",
+            "number",
+            Value::Number(1.0),
+        );
+        let role_node = bad_role_input
+            .add_node(Node::new(
+                "GaFieldRole",
+                vec!["number".into()],
+                vec!["text".into()],
+            ))
+            .unwrap();
+        connect(&mut bad_role_input, number, role_node, 0);
+        assert!(matches!(
+            run_core_error(&bad_role_input),
+            ExecutionError::Kernel { node, .. } if node == role_node
+        ));
+
+        let mut wrong_role_kernel = Graph::new();
+        let vec_node = add_constant(
+            &mut wrong_role_kernel,
+            "ConstantVec3",
+            "vec3",
+            Value::Vector3([0.0; 3]),
+        );
+        let role_node = wrong_role_kernel
+            .add_node(Node::new(
+                "GaFieldRole",
+                vec!["vec3".into()],
+                vec!["text".into()],
+            ))
+            .unwrap();
+        connect(&mut wrong_role_kernel, vec_node, role_node, 0);
+        assert!(matches!(
+            run_core_error(&wrong_role_kernel),
+            ExecutionError::Kernel { node, .. } if node == role_node
+        ));
+    }
+
+    #[test]
+    fn ga_field_role_kernel_reports_roles_deterministically() {
+        for role in [
+            DomainRole::Generic,
+            DomainRole::Space,
+            DomainRole::Sound,
+            DomainRole::Ui,
+        ] {
+            let field =
+                GaField::from_fn([1, 1, 1], [0.0; 3], [1.0; 3], role, |_| Ok(Pga3d::zero()))
+                    .unwrap();
+            let mut graph = Graph::new();
+            let source = graph
+                .add_node(Node::new("GaFieldSource", vec![], vec!["ga_field".into()]))
+                .unwrap();
+            let role_node = graph
+                .add_node(Node::new(
+                    "GaFieldRole",
+                    vec!["ga_field".into()],
+                    vec!["text".into()],
+                ))
+                .unwrap();
+            connect(&mut graph, source, role_node, 0);
+            let mut executor = Executor::new(&graph);
+            register_core_kernels(&mut executor);
+            executor
+                .register(source, move |_: &[Value]| {
+                    Ok(vec![Value::GaField(Arc::new(field.clone()))])
+                })
+                .unwrap();
+            let outputs = executor.run().unwrap();
+            assert_eq!(outputs[&role_node], vec![Value::Text(role.as_str().into())]);
+            assert_eq!(executor.run_parallel(2).unwrap(), outputs);
+        }
     }
 }
