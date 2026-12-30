@@ -71,6 +71,28 @@
   попытка запуска `openrouter/z-ai/glm-5.3:free` 30.12.2026 15:40 вернула
   `Access denied by security policy` (политика харнесса/провайдера) —
   использовать только если политика/доступ разрешат; не блокироваться.
+- **VPN (NashVPN, туннель, Нидерланды, 30.12.2026 16:00):** IP
+  `89.41.181.143` (Amsterdam). Проверено:
+  - OpenRouter free заработал: пинг `openrouter/recursive/flint-v1.1:free`
+    вернул `OK` (ранее `z-ai/glm-5.3:free` дал `Provider returned error`);
+  - Google AI Studio в NL недоступен (редирект на available-regions;
+    Netherlands отсутствует в списке — нужен другой регион/аккаунт);
+  - **Groq** зарегистрирован через Google `zorguskimp@gmail.com`, ключ
+    создан (display name `3tone`), сохранён ВНЕ репозитория в
+    `~/.config/opencode/groq-key.txt`, провайдер `groq` добавлен в
+    `~/.config/opencode/opencode.json` (OpenAI-compatible, baseURL
+    `https://api.groq.com/openai/v1`); пинг `groq/openai/gpt-oss-120b` —
+    `OK`; доступны `groq/openai/gpt-oss-120b`, `gpt-oss-20b`,
+    `qwen/qwen3.8-27b` (free tier Groq);
+  - **Z.AI** — существующий аккаунт `zorguskimp@gmail.com`; создан новый
+    API key `3tone`, сохранён ВНЕ репозитория в
+    `~/.config/opencode/zai-key.txt`, провайдер `zai` добавлен в
+    `opencode.json` (baseURL `https://api.z.ai/api/paas/v4`); прямой тест
+    `glm-4.7-flash` пока `429 code 1305` («service temporarily overloaded»),
+    каталог также показывает бесплатную `zai/glm-4.6v-flash` — проверить
+    позже/через harness;
+  - ключи/секреты никогда не пишутся в репозиторий (только
+    `~/.config/opencode/*-key.txt`).
 - **Публичный репозиторий:** `https://github.com/Jobsbka/Frangine` уже
   **public** (`visibility=public`), `origin/main` синхронизируется с
   локальным main (на 30.12.2026 15:40 — `9b502e7`); поэтому бесплатный
