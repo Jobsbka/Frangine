@@ -2563,7 +2563,7 @@ fn draw_profiler_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         text,
         ppp,
         &format!(
-            "FPS {fps:6.1}  ·  {} {frame_ms:6.2} {}  ·  {} {}",
+            "КАДР/С {fps:6.1}  ·  {} {frame_ms:6.2} {}  ·  {} {}",
             s.profiler_frame, s.profiler_ms, s.profiler_frames, summary.samples
         ),
         x,
@@ -2680,7 +2680,7 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         let mut x = 8.0;
         let text_y = top + 4.0;
         let fps_label = format!(
-            "FPS {fps:5.1} · {:.2} {} · {} {}",
+            "КАДР/С {fps:5.1} · {:.2} {} · {} {}",
             summary.total.average_milliseconds(),
             s.profiler_ms,
             summary.samples,

@@ -2590,7 +2590,8 @@ impl ArenaDemoApp {
             .resources
             .as_mut()
             .ok_or_else(|| "scene resources are not initialized".to_string())?;
-        renderer.release_resource(resources.handles.fallback_texture)?;
+        // Re-upload into the existing handle: the fallback material already references it.
+        // Releasing first would invalidate the handle and leave the material stale on errors.
         renderer.upload_texture(resources.handles.fallback_texture, &texture)?;
         let index_count = index_count(&resources.content.overlay_mesh)?;
         let mesh = resources.handles.overlay_mesh;
