@@ -194,6 +194,17 @@ impl MeshImportOptions {
         }
     }
 
+    /// Whether these options perform no conversion at all.
+    ///
+    /// Returns `true` only for exact identity options: right-handed `+Y` up,
+    /// `unit_scale == 1.0`, and `flip_v == false` (all fields compared
+    /// exactly). Callers may use this to skip per-vertex coordinate/UV/index
+    /// conversion while still validating and normalizing input data.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.source == CoordinateSystem::RightHandedYUp && self.unit_scale == 1.0 && !self.flip_v
+    }
+
     /// Validate `unit_scale` (finite, within `1e-6..=1e6`).
     ///
     /// Returns [`MeshImportError::InvalidUnitScale`] for zero, negative,
@@ -1075,6 +1086,41 @@ f 1/1/1 2/2/1 3/3/1
             MeshAsset::from_obj_with_options(zero_normal_obj, MeshImportOptions::identity()),
             Err(AssetError::Ga(GaError::DegenerateNorm))
         ));
+    }
+
+    #[test]
+    fn is_identity_requires_exact_identity_fields() {
+        assert!(MeshImportOptions::identity().is_identity());
+        assert!(MeshImportOptions::default().is_identity());
+        assert!(MeshImportOptions::identity().validate().is_ok());
+
+        assert!(!MeshImportOptions::obj_default().is_identity());
+        for source in [
+            CoordinateSystem::RightHandedZUp,
+            CoordinateSystem::LeftHandedYUp,
+            CoordinateSystem::LeftHandedZUp,
+        ] {
+            assert!(!MeshImportOptions {
+                source,
+                ..MeshImportOptions::identity()
+            }
+            .is_identity());
+        }
+        for unit_scale in [0.5_f32, 2.0, 1.0 + 1e-7, -1.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                !MeshImportOptions {
+                    unit_scale,
+                    ..MeshImportOptions::identity()
+                }
+                .is_identity(),
+                "unit_scale {unit_scale} must not be identity"
+            );
+        }
+        assert!(!MeshImportOptions {
+            flip_v: true,
+            ..MeshImportOptions::identity()
+        }
+        .is_identity());
     }
 
     #[test]
