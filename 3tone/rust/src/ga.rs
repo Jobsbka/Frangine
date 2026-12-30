@@ -1489,6 +1489,38 @@ impl Motor {
         Ok(Self { mv })
     }
 
+    /// Construct a motor from exact even coefficients without renormalising.
+    ///
+    /// This is the lossless persistence counterpart of
+    /// [`Self::from_multivector`]: it validates that every coefficient is
+    /// finite, odd-grade components are zero, and `M * reverse(M)` is within
+    /// `1e-3` of the scalar identity before storing the coefficients verbatim.
+    /// Valid motors that already satisfy the skeleton unit-check tolerance are
+    /// therefore preserved bit-for-bit, while scaled or degenerate motors are
+    /// rejected. Native asset codecs use this constructor so a JSON round trip
+    /// preserves exact SDK motor coefficients.
+    pub fn from_coefficients(coeffs: [f32; 16]) -> Result<Self, GaError> {
+        let mv = Pga3d::from_coefficients(coeffs)?;
+        if !is_even_multivector(&mv) {
+            return Err(GaError::InvalidMotor);
+        }
+        let product = mv.geometric_product(&mv.reverse())?;
+        let tolerance = 1.0e-3_f64 * mv.norm_squared().max(1.0);
+        let scalar = f64::from(product.coeffs[0]);
+        if !scalar.is_finite() || scalar <= f64::from(EPSILON) {
+            return Err(GaError::DegenerateMotor);
+        }
+        if (scalar - 1.0).abs() > tolerance {
+            return Err(GaError::InvalidMotor);
+        }
+        for &value in product.coeffs.iter().skip(1) {
+            if f64::from(value.abs()) > tolerance {
+                return Err(GaError::InvalidMotor);
+            }
+        }
+        Ok(Self { mv })
+    }
+
     /// Construct a unit motor from an even multivector, normalising it.
     ///
     /// Rejects non-finite values, odd-grade components, multivectors whose
