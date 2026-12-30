@@ -143,6 +143,12 @@
       производительность/GPU-граница.
 - Приоритет: P0, выше большинства задач; легаси-код только как справка по
   идеям, баги легаси (таблица знаков, wedge, slerp моторов) не копировать.
+- [ ] Анимация/риг на PGA3D (30.12.2026): исследование `docs/ANIMATION_RESEARCH.md`,
+      ADR-014 (`docs/ADR/ADR-014-animation-rig-pga.md`); задачи T-062b..g (FBX
+      материалы/скелет/анимации/профилирование), T-070..T-082 (математика
+      Motor blend/DQS, SkeletonAsset/Pose, CPU LBS+DQS, GPU LBS/DQS palette,
+      клипы/state machine/события/root motion, IK, morph, retargeting/сжатие,
+      hardening). Цель DEMO-003a: герой/NPC с idle/walk/attack, look-at.
 
 ## Gate-критерии релиза (из RUST_MIGRATION + дополнения владельца)
 - Все гейты зелёные на Windows/Linux/macOS и MSRV.

@@ -97,9 +97,41 @@
 ## Задачи из обратной связи владельца по DEMO-002/003 (30.12.2026 13:25)
 | T-060 | Звук в DEMO-002/оконном примере: подключение аудиодвижка (события/эмбиент, real-time safe процессор) | P1 | done | `docs/tasks/T-060-demo-audio.md` | Принято 30.12.2026; пример 9 тестов, real-time safe DemoAudio, fallback без устройства |
 | T-061 | Импорт OBJ: конвертация осей/единиц/нормалей/UV в мат. движок (GA), выбор объектов/групп | P1 | done | `docs/tasks/T-061-mesh-import-conventions.md` | Принято 30.12.2026; mesh_import.rs (4 системы координат, GA, winding/UV/scale), 16 тестов, 646 lib-тестов |
-| T-062 | Импорт FBX (бинарный/ASCII подмножество) → MeshAsset v3/TextureAsset с конвертацией осей/единиц | P1 | in-progress | `docs/tasks/T-062a-fbx-importer.md` | T-062a (бинарный FBX 7.x geometry subset) принят 30.12.2026: реальный cat.fbx 7400/202MB → 1 меш/1.47M вершин/нормали/UV; T-062b материалы/текстуры — todo |
+| T-062 | Импорт FBX (бинарный/ASCII подмножество) → MeshAsset v3/TextureAsset с конвертацией осей/единиц | P1 | in-progress | `docs/tasks/T-062a-fbx-importer.md`, `docs/ANIMATION_RESEARCH.md` | T-062a принят 30.12.2026 (cat.fbx: 7400/202MB/1 меш/1.47M вершин/нормали/UV); T-062b материалы/текстуры, T-062c..g скелет/анимации/профилирование — todo (см. ниже); cat.fbx — статический меш без Skin/Animation |
 | T-063 | Система частиц: детерминированная CPU-симуляция + рендер/интеграция | P1 | todo | — | Feedback DEMO-002; до DEMO-003 |
 | T-064 | Динамический свет: несколько источников point/directional в GPU/CPU, лимиты/fallback | P1 | todo | — | Feedback DEMO-002; T-032/T-049 база |
 | T-065 | Диалоговая система: JSON-схема, state machine, условия/эффекты, UI-диалог, headless-тесты | P1 | todo | — | DEMO-003 |
 | T-066 | Изометрическая камера/мир, персонажи, коллизии/взаимодействие | P1 | todo | — | DEMO-003 |
 | DEMO-003 | Маленький изометрический RPG-проект: персонажи, диалоги, квест, звук/свет/частицы | P1 | todo | `docs/DEMOS.md` | Следующая демо-цель после T-060..T-066 |
+
+## Анимация и риг на PGA3D (исследование 30.12.2026)
+
+Основание: `docs/ANIMATION_RESEARCH.md`, `docs/ADR/ADR-014-animation-rig-pga.md`.
+Источники: DeepSeek web «PGA3D анимация», ChatGPT web «Исследование рига и
+анимации», Arena Agent PR (`arena/8fc8073b-frangine`, `d5fc22e`), собственный
+разбор `cat.fbx` (7400, 202 МБ: статический меш без Deformer/Skin/Cluster/
+LimbNode/AnimationStack; `Lcl Scaling=100` × `UnitScaleFactor=1.0/100`; 4
+embedded PNG; 382 588 CP / 1 470 774 polygon vertex).
+
+| ID | Задача | Приоритет | Статус | ТЗ | Примечание |
+| --- | --- | --- | --- | --- | --- |
+| T-062b | FBX материалы/встроенные текстуры `cat.fbx` (`Material`/`Texture`/`Video`/`Content` → `TextureAsset`/`MaterialDesc`, PBR-слоты, лимиты/без копий R-блобов) | P1 | todo | `docs/ANIMATION_RESEARCH.md` §7.4 | Первый практический шаг по `cat.fbx` |
+| T-062c | FBX Model hierarchy + `GlobalSettings` (units/axes/time) + Model transforms/RotationOrder/PrePost/Pivots/Inherit; двухстадийный импорт | P1 | todo | `docs/ANIMATION_RESEARCH.md` §2.1, §7.1 | Фикстуры: иерархия 3+ уровней, 6 порядков Euler |
+| T-062d | FBX Deformer/Skin/Cluster: `Indexes/Weights/Transform/TransformLink/LinkMode`, CP→vertex mapping (UV-швы), top-4+перенорм, `ImportReport`, `SkeletonAsset`-данные | P1 | todo | `docs/ANIMATION_RESEARCH.md` §2.1, §7.1 | Bind-check: `W_rest·inv_bind≈I`; Additive — отложено |
+| T-062e | FBX AnimationStack/Layer/CurveNode/Curve: KTime i64, `KeyValueFloat`/`KeyAttrFlags`/`Default`, Euler per RotationOrder + unwrap, sparse union | P1 | todo | `docs/ANIMATION_RESEARCH.md` §2.1, §7.1 | Зависит от T-062c/T-073-контракта |
+| T-062f | FBX BlendShape/Morph (`BlendShape`/`BlendShapeChannel`/`Geometry Shape`) | P2 | todo | `docs/ANIMATION_RESEARCH.md` §7.1 | После T-062d/T-077 |
+| T-062g | FBX importer memory/perf profiling на `cat.fbx` (202 МБ, 1.47M polygon vertex) | P1 | todo | `docs/ANIMATION_RESEARCH.md` §7.1 | Замеры/без избыточных копий |
+| T-070 | ADR-014 + математический контракт; `ga.rs`: `Motor::normalize_unit`/blend (DQS: sign alignment + Study condition) + `nlerp`, решение по `sclerp`/`slerp` | P1 | todo | `docs/ANIMATION_RESEARCH.md` §1.3, §8 | Центральный gate; тесты против dual-quaternion oracle |
+| T-071 | `skeleton.rs`: `SkeletonAsset` (topological joints, rest/bind/inv_bind `Motor`, flags/limits, version) + `Pose` (preallocated, FK без аллокаций) + валидация/JSON | P1 | todo | `docs/ANIMATION_RESEARCH.md` §3.1-3.2, §7.2 | После T-070 |
+| T-072 | `skinning.rs`: CPU-эталон PGA-LBS + PGA-DQS (top-4, нормали/касательные, zero-weight fallback, `SkinningMode`) | P1 | todo | `docs/ANIMATION_RESEARCH.md` §1.3, §3.3, §7.2 | Analytic oracle candy-wrapper |
+| T-073 | `animation.rs` (расширение `ga_animation.rs`): `AnimationClip`/треки/keys/sampler (step/linear/slerp/nlerp), loop modes, `AnimationPlayer` (тики/сек, pause/speed), cursor cache | P1 | todo | `docs/ANIMATION_RESEARCH.md` §4, §7.2 | Без аллокаций в sample |
+| T-074 | GPU LBS palette (GLSL 120/330): `a_joints`/`a_weights`, `u_bone[N]`, capacity discovery, model-space skinning, `Renderer`/`DrawCommand`, CPU fallback | P1 | todo | `docs/ANIMATION_RESEARCH.md` §3.3, §7.2 | CPU==GPU 1e-4; native-render-check |
+| T-075 | `AnimationController`/state machine: transitions/crossfade/blend 1D/слои/маски/additive, events ring buffer, root motion, sockets | P1 | todo | `docs/ANIMATION_RESEARCH.md` §4.3-4.9, §7.2 | Idle↔Walk↔Attack, hit/footstep |
+| T-076 | GPU Motor/DQ palette (PGA-DQS): упаковка `Motor`→real/dual vec4, GLSL 120/330 UBO/arrays, sign alignment/Study projection, CPU/GPU parity | P1 | todo | `docs/ANIMATION_RESEARCH.md` §3.3, §7.2 | Предпочтительный путь персонажей |
+| T-077 | Morph targets (CPU+GPU): `MorphAsset` sparse/dense, веса в `Pose`, morph до skinning | P2 | todo | `docs/ANIMATION_RESEARCH.md` §1.4, §7.2 | Не блокирует DEMO-003 |
+| T-078 | IK/процедурно на PGA3D: two-bone analytic + pole/soft IK, joint limits (swing-twist), look-at/aim clamp, spring, override/blend с keyframe | P1 | todo | `docs/ANIMATION_RESEARCH.md` §5, §7.2 | Для DEMO-003: ноги/голова |
+| T-079 | FABRIK/CCD с лимитами и фиксированным бюджетом итераций | P2 | todo | `docs/ANIMATION_RESEARCH.md` §5.2-5.3, §7.2 | Хвосты/цепи/пальцы |
+| T-080 | Retargeting (socket/имя-маппинг) + сжатие клипов (offline квантование/keyframe reduction) | P2 | todo | `docs/ANIMATION_RESEARCH.md` §4.7-4.8, §7.2 | Production |
+| T-081 | Animation production hardening: profiler-гейты 0 аллокаций, memory budgets, stress 100+ NPC, LOD/crowd, resource lifecycle | P2 | todo | `docs/ANIMATION_RESEARCH.md` §7.2 | После базового рига |
+| T-082 | `ga_animation.rs` эволюция: явные `Motor::nlerp`/`sclerp`/`Rotor` slerp, семантика `Motor::slerp` (OQ-02), совместимость `MotorTrack` | P1 | todo | `docs/ANIMATION_RESEARCH.md` §4.2, §8 | После T-070 |
+| DEMO-003a | Изометрическая RPG-анимация: герой/NPC (один скелет), idle/walk/attack, look-at в диалогах, footstep/hit события, root motion in-place | P1 | todo | `docs/DEMOS.md`, `docs/ANIMATION_RESEARCH.md` §7.3 | Минимум: T-070..T-076 + T-078 |

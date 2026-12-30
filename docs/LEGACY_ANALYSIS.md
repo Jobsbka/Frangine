@@ -269,3 +269,12 @@
    закрывает базовые потребности редактора/HUD/меню; осталось UI-053b
    (отрисовка dock/drag), интеграция `ui_ga` в `ui_core` (T-053b), звук в
    DEMO-002 (опционально).
+8. **Скелетная анимация/риг в легаси (30.12.2026)**: в `gres/3tone/src` и
+   `3tone/src` (C++/Python) собственной skeletal animation/skinning подсистемы
+   **нет** (найдены только упоминания `spline`/`player`/`meshanim` в схеме
+   GenThree/Werkkzeug4 — идеи параметрической анимации, не риг). Реализация
+   скелета/скиннинга/клипов/IK в Rust — новая подсистема, не порт; проект —
+   `docs/ANIMATION_RESEARCH.md` + `docs/ADR/ADR-014-animation-rig-pga.md`
+   (PGA3D-моторы, CPU LBS+DQS эталон, GPU палитры, FBX semantic extraction).
+   Реальный `cat.fbx` (assets пользователя) — статический меш без рига;
+   скелетные данные — только на новых фикстурах (T-062c..e).
