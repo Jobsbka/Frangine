@@ -35,6 +35,7 @@ pub mod audio_nodes;
 pub mod baking;
 pub mod cga;
 pub mod cga_deform;
+pub mod collision3d;
 pub mod compress;
 pub mod dialogue;
 pub mod dsp;
@@ -64,6 +65,7 @@ pub mod mesh_edit;
 pub mod mesh_import;
 pub mod native;
 pub mod native_asset;
+pub mod net;
 pub mod nodes;
 pub mod pack;
 pub mod particles;
@@ -72,6 +74,7 @@ pub mod platform;
 pub mod platform_alsa;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod platform_gl;
+pub mod platform_net;
 #[cfg(target_os = "windows")]
 pub mod platform_wasapi;
 #[cfg(target_os = "windows")]
@@ -86,6 +89,7 @@ pub mod shader;
 pub mod skeleton;
 pub mod skinning;
 pub mod spatial;
+pub mod third_person_camera;
 pub mod types;
 pub mod ui;
 pub mod ui_core;
