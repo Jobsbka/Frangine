@@ -5,10 +5,124 @@ use std::fmt;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::{GaError, Motor};
+use crate::particles::ParticleInstance;
 use crate::resource::ResourceHandle;
 use crate::shader::SKINNED_MAX_JOINTS;
 use crate::skinning::SkinWeights;
 use crate::ui_core::UiDrawList;
+
+/// Maximum particle instances accepted by a single particle batch.
+///
+/// This matches the CPU pool ceiling (`particles::MAX_PARTICLES`) but is owned by the
+/// render contract so backends can validate without depending on simulation internals.
+pub const MAX_PARTICLE_BATCH_CAPACITY: usize = 65_536;
+
+/// Number of `f32` values per expanded particle vertex:
+/// center(3) + corner(2) + color(4) + params(3) = 12.
+pub(crate) const PARTICLE_VERTEX_FLOATS: usize = 12;
+/// Two triangles per billboard quad.
+pub(crate) const PARTICLE_VERTICES_PER_INSTANCE: usize = 6;
+/// Floats per particle instance in the expanded vertex buffer.
+pub(crate) const PARTICLE_INSTANCE_FLOATS: usize =
+    PARTICLE_VERTEX_FLOATS * PARTICLE_VERTICES_PER_INSTANCE;
+/// Quad corners in local billboard space, two triangles.
+pub(crate) const PARTICLE_CORNERS: [[f32; 2]; 6] = [
+    [-1.0, -1.0],
+    [1.0, -1.0],
+    [1.0, 1.0],
+    [-1.0, -1.0],
+    [1.0, 1.0],
+    [-1.0, 1.0],
+];
+
+/// Validate a particle batch capacity (`1..=MAX_PARTICLE_BATCH_CAPACITY`).
+pub(crate) fn validate_particle_batch_capacity(capacity: usize) -> Result<(), String> {
+    if capacity == 0 || capacity > MAX_PARTICLE_BATCH_CAPACITY {
+        return Err(format!(
+            "particle batch capacity must be in 1..={MAX_PARTICLE_BATCH_CAPACITY}, got {capacity}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one particle instance and return a normalized copy.
+///
+/// Position, size, rotation and color must be finite; size must be >= 0.
+/// Color components are clamped to `0..=1`.
+pub(crate) fn normalize_particle_instance(
+    instance: &ParticleInstance,
+    index: usize,
+) -> Result<ParticleInstance, String> {
+    if !instance.position.iter().all(|value| value.is_finite()) {
+        return Err(format!("particle {index} has a non-finite position"));
+    }
+    if !instance.size.is_finite() || instance.size < 0.0 {
+        return Err(format!("particle {index} has an invalid size"));
+    }
+    if !instance.rotation.is_finite() {
+        return Err(format!("particle {index} has a non-finite rotation"));
+    }
+    if !instance.color.iter().all(|value| value.is_finite()) {
+        return Err(format!("particle {index} has a non-finite color"));
+    }
+    let mut color = instance.color;
+    for channel in &mut color {
+        *channel = channel.clamp(0.0, 1.0);
+    }
+    Ok(ParticleInstance {
+        position: instance.position,
+        size: instance.size,
+        rotation: instance.rotation,
+        color,
+    })
+}
+
+/// Expand particle instances into an interleaved billboard vertex buffer.
+///
+/// Layout per vertex: `[center.xyz, corner.xy, color.rgba, params(size, rotation, 0)]`.
+/// `out` must have length `particles.len() * PARTICLE_INSTANCE_FLOATS`. Validation is
+/// performed before any write so callers can keep the previous buffer on error.
+pub(crate) fn fill_particle_vertices(
+    out: &mut [f32],
+    particles: &[ParticleInstance],
+) -> Result<(), String> {
+    let required = particles
+        .len()
+        .checked_mul(PARTICLE_INSTANCE_FLOATS)
+        .ok_or_else(|| "particle vertex buffer size overflow".to_string())?;
+    if out.len() < required {
+        return Err(format!(
+            "particle vertex buffer is too small: need {required} floats, got {}",
+            out.len()
+        ));
+    }
+    // Validate first (transactional).
+    // We avoid allocating a second Vec; validate per element then write.
+    // But we must not partially write on error: do a validation pass first.
+    for (index, instance) in particles.iter().enumerate() {
+        let _ = normalize_particle_instance(instance, index)?;
+    }
+    let mut cursor = 0usize;
+    for (index, instance) in particles.iter().enumerate() {
+        let normalized = normalize_particle_instance(instance, index)?;
+        for corner in PARTICLE_CORNERS {
+            out[cursor] = normalized.position[0];
+            out[cursor + 1] = normalized.position[1];
+            out[cursor + 2] = normalized.position[2];
+            out[cursor + 3] = corner[0];
+            out[cursor + 4] = corner[1];
+            out[cursor + 5] = normalized.color[0];
+            out[cursor + 6] = normalized.color[1];
+            out[cursor + 7] = normalized.color[2];
+            out[cursor + 8] = normalized.color[3];
+            out[cursor + 9] = normalized.size;
+            out[cursor + 10] = normalized.rotation;
+            out[cursor + 11] = 0.0;
+            cursor += PARTICLE_VERTEX_FLOATS;
+        }
+    }
+    Ok(())
+}
 
 pub type Mat4 = [f32; 16];
 pub type Vec3 = [f32; 3];
@@ -452,6 +566,34 @@ pub trait Renderer: Send {
         Err("renderer does not support offscreen render targets".into())
     }
 
+    /// Allocate a fixed-capacity particle batch for [`DrawCommand::DrawParticles`].
+    ///
+    /// `capacity` must be in `1..=MAX_PARTICLE_BATCH_CAPACITY`. Implementations allocate
+    /// CPU/GPU storage here (never in draw/update hot paths), reject duplicate handles,
+    /// and leave no partial state on failure.
+    fn upload_particle_batch(
+        &mut self,
+        _handle: ResourceHandle,
+        _capacity: usize,
+    ) -> Result<(), String> {
+        Err("renderer does not support particle batches".into())
+    }
+
+    /// Update the active particles in a previously uploaded particle batch.
+    ///
+    /// `particles.len()` must be <= the batch capacity. Each instance is validated:
+    /// position/size/rotation/color must be finite, size must be >= 0, and color
+    /// components are clamped to `0..=1` before upload. Validation is transactional:
+    /// an error leaves the previous batch contents/count unchanged. Implementations must
+    /// not allocate.
+    fn update_particle_batch(
+        &mut self,
+        _handle: ResourceHandle,
+        _particles: &[ParticleInstance],
+    ) -> Result<(), String> {
+        Err("renderer does not support particle batches".into())
+    }
+
     fn release_resource(&mut self, _handle: ResourceHandle) -> Result<(), String> {
         Err("renderer does not support resource release".into())
     }
@@ -540,6 +682,22 @@ impl<T: Renderer + ?Sized> Renderer for Box<T> {
         height: u32,
     ) -> Result<(), String> {
         (**self).upload_render_target(handle, width, height)
+    }
+
+    fn upload_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        capacity: usize,
+    ) -> Result<(), String> {
+        (**self).upload_particle_batch(handle, capacity)
+    }
+
+    fn update_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        particles: &[ParticleInstance],
+    ) -> Result<(), String> {
+        (**self).update_particle_batch(handle, particles)
     }
 
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
@@ -923,6 +1081,23 @@ pub enum DrawCommand {
         index_count: u32,
         palette: ResourceHandle,
     },
+    /// Draw instanced billboard particles from a preallocated particle batch.
+    ///
+    /// `buffer` is a particle batch uploaded with [`Renderer::upload_particle_batch`]
+    /// and updated with [`Renderer::update_particle_batch`]. `material` supplies albedo
+    /// and an optional texture. `model` is applied once to particle centers (emitter
+    /// transform) before view-space billboarding. `count` is the number of particles to
+    /// draw from the start of the batch and must be <= the batch's current count;
+    /// `count == 0` is accepted as an explicit no-op draw for ergonomic command
+    /// recording (the renderer must also treat it as a no-op). `additive` selects
+    /// blending: `true` uses `SRC_ALPHA, ONE`, `false` uses standard alpha blending.
+    DrawParticles {
+        buffer: ResourceHandle,
+        material: ResourceHandle,
+        model: Mat4,
+        count: u32,
+        additive: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -997,6 +1172,14 @@ impl CommandBuffer {
                 if *index_count == 0 {
                     return Err(CommandBufferError::InvalidIndexCount);
                 }
+            }
+            DrawCommand::DrawParticles { model, .. } => {
+                if !model.iter().all(|value| value.is_finite()) {
+                    return Err(CommandBufferError::NonFiniteMatrix);
+                }
+                // `count == 0` is intentionally accepted and recorded as a no-op draw.
+                // Backends must also treat it as a no-op so callers can emit fixed
+                // command streams without special-casing empty frames.
             }
             DrawCommand::Clear { color, depth } => {
                 if !color.iter().all(|value| value.is_finite()) {
@@ -2019,5 +2202,251 @@ mod tests {
         assert!(buffer.push(valid).is_ok());
         assert_eq!(buffer.commands().len(), 1);
         assert!(matches!(buffer.commands()[0], DrawCommand::SetLighting(_)));
+    }
+
+    #[test]
+    fn command_buffer_accepts_draw_particles_and_rejects_invalid_model() {
+        let mut arena = ResourceArena::<()>::new();
+        let buffer_handle = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let mut buffer = CommandBuffer::default();
+        buffer.begin().unwrap();
+        buffer
+            .push(DrawCommand::DrawParticles {
+                buffer: buffer_handle,
+                material,
+                model: identity(),
+                count: 4,
+                additive: false,
+            })
+            .unwrap();
+        // count == 0 is an explicit no-op draw and must be recordable.
+        buffer
+            .push(DrawCommand::DrawParticles {
+                buffer: buffer_handle,
+                material,
+                model: identity(),
+                count: 0,
+                additive: true,
+            })
+            .unwrap();
+        assert_eq!(buffer.commands().len(), 2);
+
+        let mut bad = identity();
+        bad[5] = f32::NAN;
+        let err = buffer
+            .push(DrawCommand::DrawParticles {
+                buffer: buffer_handle,
+                material,
+                model: bad,
+                count: 1,
+                additive: false,
+            })
+            .unwrap_err();
+        assert_eq!(err, CommandBufferError::NonFiniteMatrix);
+        assert_eq!(buffer.commands().len(), 2);
+    }
+
+    #[test]
+    fn renderer_trait_default_particle_methods_return_explicit_errors() {
+        struct Minimal;
+        impl Renderer for Minimal {
+            fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
+                Ok(())
+            }
+            fn submit(&mut self, _commands: &[DrawCommand]) -> Result<(), String> {
+                Ok(())
+            }
+            fn end_frame(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut renderer = Minimal;
+        let mut arena = ResourceArena::<()>::new();
+        let handle = arena.insert(()).unwrap();
+        assert_eq!(
+            renderer.upload_particle_batch(handle, 16).unwrap_err(),
+            "renderer does not support particle batches"
+        );
+        assert_eq!(
+            renderer.update_particle_batch(handle, &[]).unwrap_err(),
+            "renderer does not support particle batches"
+        );
+    }
+
+    #[test]
+    fn boxed_renderer_forwards_particle_methods() {
+        struct Recording {
+            uploaded: Option<(ResourceHandle, usize)>,
+            updated: Option<(ResourceHandle, usize)>,
+            released: Option<ResourceHandle>,
+            released_all: bool,
+        }
+        impl Renderer for Recording {
+            fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
+                Ok(())
+            }
+            fn submit(&mut self, _commands: &[DrawCommand]) -> Result<(), String> {
+                Ok(())
+            }
+            fn end_frame(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn upload_particle_batch(
+                &mut self,
+                handle: ResourceHandle,
+                capacity: usize,
+            ) -> Result<(), String> {
+                self.uploaded = Some((handle, capacity));
+                Ok(())
+            }
+            fn update_particle_batch(
+                &mut self,
+                handle: ResourceHandle,
+                particles: &[ParticleInstance],
+            ) -> Result<(), String> {
+                self.updated = Some((handle, particles.len()));
+                Ok(())
+            }
+            fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
+                self.released = Some(handle);
+                Ok(())
+            }
+            fn release_all(&mut self) -> Result<(), String> {
+                self.released_all = true;
+                Ok(())
+            }
+        }
+        let mut arena = ResourceArena::<()>::new();
+        let handle = arena.insert(()).unwrap();
+        let mut boxed: Box<dyn Renderer> = Box::new(Recording {
+            uploaded: None,
+            updated: None,
+            released: None,
+            released_all: false,
+        });
+        boxed.upload_particle_batch(handle, 8).unwrap();
+        let particle = ParticleInstance {
+            position: [1.0, 2.0, 3.0],
+            size: 0.5,
+            rotation: 0.25,
+            color: [1.0, 0.5, 0.25, 0.75],
+        };
+        boxed.update_particle_batch(handle, &[particle]).unwrap();
+        boxed.release_resource(handle).unwrap();
+        boxed.release_all().unwrap();
+    }
+
+    #[test]
+    fn particle_helpers_validate_capacity_and_normalize_instances() {
+        assert!(validate_particle_batch_capacity(0).is_err());
+        assert!(validate_particle_batch_capacity(MAX_PARTICLE_BATCH_CAPACITY + 1).is_err());
+        validate_particle_batch_capacity(1).unwrap();
+        validate_particle_batch_capacity(MAX_PARTICLE_BATCH_CAPACITY).unwrap();
+
+        let ok = ParticleInstance {
+            position: [1.0, -2.0, 3.0],
+            size: 0.25,
+            rotation: 1.5,
+            color: [2.0, -1.0, 0.5, 1.2],
+        };
+        let normalized = normalize_particle_instance(&ok, 0).unwrap();
+        assert_eq!(normalized.position, ok.position);
+        assert_eq!(normalized.size, 0.25);
+        assert_eq!(normalized.rotation, 1.5);
+        assert_eq!(normalized.color, [1.0, 0.0, 0.5, 1.0]);
+
+        let bads = [
+            ParticleInstance {
+                position: [f32::NAN, 0.0, 0.0],
+                size: 1.0,
+                rotation: 0.0,
+                color: [1.0; 4],
+            },
+            ParticleInstance {
+                position: [0.0; 3],
+                size: -0.1,
+                rotation: 0.0,
+                color: [1.0; 4],
+            },
+            ParticleInstance {
+                position: [0.0; 3],
+                size: f32::INFINITY,
+                rotation: 0.0,
+                color: [1.0; 4],
+            },
+            ParticleInstance {
+                position: [0.0; 3],
+                size: 1.0,
+                rotation: f32::NAN,
+                color: [1.0; 4],
+            },
+            ParticleInstance {
+                position: [0.0; 3],
+                size: 1.0,
+                rotation: 0.0,
+                color: [1.0, f32::NAN, 0.0, 1.0],
+            },
+        ];
+        for (index, bad) in bads.iter().enumerate() {
+            assert!(
+                normalize_particle_instance(bad, index).is_err(),
+                "bad case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn fill_particle_vertices_writes_quads_and_is_transactional() {
+        let p0 = ParticleInstance {
+            position: [10.0, 20.0, 30.0],
+            size: 2.0,
+            rotation: 0.5,
+            color: [0.1, 0.2, 0.3, 0.4],
+        };
+        let p1 = ParticleInstance {
+            position: [1.0, 2.0, 3.0],
+            size: 0.0,
+            rotation: -1.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        };
+        let mut out = vec![f32::NAN; PARTICLE_INSTANCE_FLOATS * 2];
+        fill_particle_vertices(&mut out, &[p0, p1]).unwrap();
+        // First vertex of first particle: center, corner (-1,-1), color, params.
+        assert_eq!(&out[0..3], &[10.0, 20.0, 30.0]);
+        assert_eq!(&out[3..5], &[-1.0, -1.0]);
+        assert_eq!(&out[5..9], &[0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(&out[9..12], &[2.0, 0.5, 0.0]);
+        // Corners for first particle are the 6 quad corners.
+        for (i, corner) in PARTICLE_CORNERS.iter().enumerate() {
+            let base = i * PARTICLE_VERTEX_FLOATS;
+            assert_eq!(&out[base..base + 3], &[10.0, 20.0, 30.0]);
+            assert_eq!(&out[base + 3..base + 5], corner);
+            assert_eq!(&out[base + 9..base + 12], &[2.0, 0.5, 0.0]);
+        }
+        // Second particle starts at offset.
+        let base = PARTICLE_INSTANCE_FLOATS;
+        assert_eq!(&out[base..base + 3], &[1.0, 2.0, 3.0]);
+        assert_eq!(&out[base + 9..base + 12], &[0.0, -1.0, 0.0]);
+
+        // Buffer too small is rejected.
+        let mut small = vec![0.0f32; PARTICLE_INSTANCE_FLOATS - 1];
+        assert!(fill_particle_vertices(&mut small, &[p0]).is_err());
+
+        // Invalid particle does not partially write (transactional): validate-only first pass means
+        // we never write if any instance is bad.
+        let mut untouched = vec![9.0f32; PARTICLE_INSTANCE_FLOATS * 2];
+        let bad = ParticleInstance {
+            position: [f32::NAN, 0.0, 0.0],
+            size: 1.0,
+            rotation: 0.0,
+            color: [1.0; 4],
+        };
+        assert!(fill_particle_vertices(&mut untouched, &[p0, bad]).is_err());
+        assert!(untouched.iter().all(|v| *v == 9.0));
+
+        // Empty is ok.
+        let mut empty: [f32; 0] = [];
+        fill_particle_vertices(&mut empty, &[]).unwrap();
     }
 }

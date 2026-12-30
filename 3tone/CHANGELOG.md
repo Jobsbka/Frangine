@@ -83,6 +83,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   Russian by default (EN toggle, project language field), Russian 5x7
   Cyrillic fallback glyphs, localized arena demo UI, Cyrillic TTF shaping/
   kerning/layout tests, Cyrillic UTF-8 path save/load/content tests.
+- Particle rendering (`shader.rs`, `render.rs`, `platform_gl.rs`, `headless.rs`,
+  T-063b): `particle_billboard_shader` (textured soft sprite / untextured
+  soft disc), `DrawCommand::DrawParticles`, preallocated particle batch
+  upload/update, additive/alpha blending with depth-test/no-write, GL and
+  headless validation and tests.
 - Isometric RPG world core (`iso_world.rs`, T-066a, Arena Agent + fixes):
   `TileMap`/doors, grid/world and isometric projection, deterministic A*
   pathfinding, `IsoWorld`/entities, character movement with radius

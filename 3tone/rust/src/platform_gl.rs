@@ -1,4 +1,4 @@
-//! Shared OpenGL renderer used by native window-system backends.
+﻿//! Shared OpenGL renderer used by native window-system backends.
 //!
 //! The module owns the OpenGL command translation and resource lifetime. Draws use the
 //! GLSL 120 standard material shader programs when the context provides the required
@@ -20,15 +20,17 @@ use std::ptr;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::Motor;
+use crate::particles::ParticleInstance;
 use crate::render::{
-    identity, motor_to_palette_matrix, normalize_direction, skinned_max_joint_used,
-    validate_skinned_mesh, DrawCommand, Mat4, Material, RenderLighting, Renderer,
-    MAX_RENDER_POINT_LIGHTS,
+    fill_particle_vertices, identity, motor_to_palette_matrix, normalize_direction,
+    skinned_max_joint_used, validate_particle_batch_capacity, validate_skinned_mesh, DrawCommand,
+    Mat4, Material, RenderLighting, Renderer, MAX_RENDER_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS,
+    PARTICLE_VERTEX_FLOATS, PARTICLE_VERTICES_PER_INSTANCE,
 };
 use crate::resource::ResourceHandle;
 use crate::shader::{
-    standard_material_shader, standard_material_shader_lit, standard_material_shader_skinned_lit,
-    ShaderProgram, SKINNED_MAX_JOINTS,
+    particle_billboard_shader, standard_material_shader, standard_material_shader_lit,
+    standard_material_shader_skinned_lit, ShaderProgram, SKINNED_MAX_JOINTS,
 };
 use crate::skinning::SkinWeights;
 use crate::ui_core::{ClipRect, Color, UiBatch, UiDrawList, UiShader, UiVertex};
@@ -40,6 +42,7 @@ const GL_CULL_FACE: u32 = 0x0B44;
 const GL_BLEND: u32 = 0x0BE2;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_ONE: u32 = 1;
+const GL_SRC_ALPHA: u32 = 0x0302;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_MODELVIEW: u32 = 0x1700;
 const GL_PROJECTION: u32 = 0x1701;
@@ -110,6 +113,8 @@ extern "system" {
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
+    fn glDepthMask(flag: u8);
+    fn glDrawArrays(mode: u32, first: c_int, count: c_int);
     fn glReadPixels(
         x: c_int,
         y: c_int,
@@ -158,6 +163,8 @@ extern "C" {
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
+    fn glDepthMask(flag: u8);
+    fn glDrawArrays(mode: u32, first: c_int, count: c_int);
     fn glReadPixels(
         x: c_int,
         y: c_int,
@@ -399,6 +406,21 @@ struct GlShaderProgram {
 /// loaded only when the context advertises enough vertex uniform components for the
 /// 64-joint palette; otherwise `skinned_error` records a typed reason surfaced by
 /// `DrawSkinned`.
+#[derive(Clone, Copy)]
+struct GlParticleShaderProgram {
+    program: u32,
+    u_projection: c_int,
+    u_view: c_int,
+    u_model: c_int,
+    u_albedo: c_int,
+    u_texture: c_int,
+    u_use_texture: c_int,
+    a_center: c_int,
+    a_corner: c_int,
+    a_color: c_int,
+    a_params: c_int,
+}
+
 struct ShaderState {
     api: ShaderApi,
     untextured: GlShaderProgram,
@@ -408,6 +430,8 @@ struct ShaderState {
     skinned_untextured: Option<GlShaderProgram>,
     skinned_textured: Option<GlShaderProgram>,
     skinned_error: Option<String>,
+    particle_untextured: Option<GlParticleShaderProgram>,
+    particle_textured: Option<GlParticleShaderProgram>,
 }
 
 fn shader_log_message(log: &[u8], length: c_int) -> String {
@@ -458,6 +482,100 @@ fn compile_shader_stage_report(api: &ShaderApi, stage: u32, source: &str) -> Res
             });
         }
         Ok(shader)
+    }
+}
+
+fn build_particle_shader_program_report(
+    api: &ShaderApi,
+    source: &ShaderProgram,
+    textured: bool,
+) -> Result<GlParticleShaderProgram, String> {
+    let vertex = compile_shader_stage_report(api, GL_VERTEX_SHADER, &source.vertex)?;
+    let fragment = match compile_shader_stage_report(api, GL_FRAGMENT_SHADER, &source.fragment) {
+        Ok(fragment) => fragment,
+        Err(error) => {
+            unsafe {
+                (api.delete_shader)(vertex);
+            }
+            return Err(error);
+        }
+    };
+    unsafe {
+        let program = (api.create_program)();
+        if program == 0 {
+            (api.delete_shader)(vertex);
+            (api.delete_shader)(fragment);
+            return Err("glCreateProgram returned 0".into());
+        }
+        (api.attach_shader)(program, vertex);
+        (api.attach_shader)(program, fragment);
+        (api.link_program)(program);
+        (api.delete_shader)(vertex);
+        (api.delete_shader)(fragment);
+        let mut status: c_int = 0;
+        (api.get_program_iv)(program, GL_LINK_STATUS, &mut status);
+        if status == 0 {
+            let mut log = [0_u8; 512];
+            let mut log_length: c_int = 0;
+            (api.get_program_info_log)(
+                program,
+                c_int::try_from(log.len()).unwrap_or(c_int::MAX),
+                &mut log_length,
+                log.as_mut_ptr().cast::<c_char>(),
+            );
+            let message = shader_log_message(&log, log_length);
+            (api.delete_program)(program);
+            return Err(if message.is_empty() {
+                format!("GLSL program '{}' link failed", source.name)
+            } else {
+                format!("GLSL program '{}' link failed: {message}", source.name)
+            });
+        }
+        let u_projection = (api.get_uniform_location)(program, b"u_projection\0".as_ptr().cast());
+        let u_view = (api.get_uniform_location)(program, b"u_view\0".as_ptr().cast());
+        let u_model = (api.get_uniform_location)(program, b"u_model\0".as_ptr().cast());
+        let u_albedo = (api.get_uniform_location)(program, b"u_albedo\0".as_ptr().cast());
+        let (u_texture, u_use_texture) = if textured {
+            (
+                (api.get_uniform_location)(program, b"u_texture\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_use_texture\0".as_ptr().cast()),
+            )
+        } else {
+            (-1, -1)
+        };
+        let a_center = (api.get_attrib_location)(program, b"a_center\0".as_ptr().cast());
+        let a_corner = (api.get_attrib_location)(program, b"a_corner\0".as_ptr().cast());
+        let a_color = (api.get_attrib_location)(program, b"a_color\0".as_ptr().cast());
+        let a_params = (api.get_attrib_location)(program, b"a_params\0".as_ptr().cast());
+        let valid = u_projection >= 0
+            && u_view >= 0
+            && u_model >= 0
+            && u_albedo >= 0
+            && a_center >= 0
+            && a_corner >= 0
+            && a_color >= 0
+            && a_params >= 0
+            && (!textured || (u_texture >= 0 && u_use_texture >= 0));
+        if !valid {
+            (api.delete_program)(program);
+            return Err(format!(
+                "GLSL program '{}' is missing required uniforms or attributes",
+                source.name
+            ));
+        }
+        Ok(GlParticleShaderProgram {
+            program,
+            u_projection,
+            u_view,
+            u_model,
+            u_albedo,
+            u_texture,
+            u_use_texture,
+            a_center,
+            a_corner,
+            a_color,
+            a_params,
+        })
     }
 }
 
@@ -709,6 +827,11 @@ impl ShaderState {
                 Err(error) => skinned_error = Some(error),
             }
         }
+        let particle_untextured =
+            build_particle_shader_program_report(&api, &particle_billboard_shader(false), false)
+                .ok();
+        let particle_textured =
+            build_particle_shader_program_report(&api, &particle_billboard_shader(true), true).ok();
         Some(Self {
             api,
             untextured,
@@ -718,6 +841,8 @@ impl ShaderState {
             skinned_untextured,
             skinned_textured,
             skinned_error,
+            particle_untextured,
+            particle_textured,
         })
     }
 
@@ -739,6 +864,12 @@ impl ShaderState {
                 (self.api.delete_program)(program.program);
             }
             if let Some(program) = self.skinned_textured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.particle_untextured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.particle_textured.as_ref() {
                 (self.api.delete_program)(program.program);
             }
         }
@@ -1576,6 +1707,12 @@ pub(crate) fn pack_lighting(lighting: &RenderLighting) -> PackedLighting {
     }
 }
 
+struct GlParticleBatch {
+    capacity: usize,
+    count: usize,
+    vertices: Vec<f32>,
+}
+
 /// Renderer state shared by WGL and GLX contexts. Native context objects stay in the
 /// platform modules; the `unsafe` calls inside this type are valid while that context is
 /// current on the calling thread.
@@ -1584,6 +1721,7 @@ pub struct GlRenderer {
     meshes: BTreeMap<ResourceHandle, MeshAsset>,
     skinned_meshes: BTreeMap<ResourceHandle, SkinnedMeshData>,
     palettes: BTreeMap<ResourceHandle, PaletteData>,
+    particle_batches: BTreeMap<ResourceHandle, GlParticleBatch>,
     textures: BTreeMap<ResourceHandle, u32>,
     materials: BTreeMap<ResourceHandle, Material>,
     render_targets: BTreeMap<ResourceHandle, GlRenderTarget>,
@@ -1617,6 +1755,7 @@ impl GlRenderer {
             meshes: BTreeMap::new(),
             skinned_meshes: BTreeMap::new(),
             palettes: BTreeMap::new(),
+            particle_batches: BTreeMap::new(),
             textures: BTreeMap::new(),
             materials: BTreeMap::new(),
             render_targets: BTreeMap::new(),
@@ -1928,6 +2067,7 @@ impl GlRenderer {
         self.meshes.clear();
         self.skinned_meshes.clear();
         self.palettes.clear();
+        self.particle_batches.clear();
         self.textures.clear();
         self.materials.clear();
         self.render_targets.clear();
@@ -2211,6 +2351,149 @@ impl Renderer for GlRenderer {
                         }
                         (api.use_program)(0);
                     }
+                    DrawCommand::DrawParticles {
+                        buffer,
+                        material,
+                        model,
+                        count,
+                        additive,
+                    } => {
+                        let batch = self
+                            .particle_batches
+                            .get(&buffer)
+                            .ok_or_else(|| format!("unknown particle batch handle {buffer:?}"))?;
+                        let material_data = self
+                            .materials
+                            .get(&material)
+                            .ok_or_else(|| format!("unknown material handle {material:?}"))?;
+                        let requested = count as usize;
+                        if requested > batch.count {
+                            return Err(format!(
+                                "particle draw count {requested} exceeds uploaded particle count {}",
+                                batch.count
+                            ));
+                        }
+                        if requested == 0 {
+                            // Explicit no-op draw: accepted by command buffer, no GL state changes.
+                        } else {
+                            let texture = match material_data.texture {
+                                Some(handle) => {
+                                    Some(*self.textures.get(&handle).ok_or_else(|| {
+                                        format!("unknown texture handle {handle:?}")
+                                    })?)
+                                }
+                                None => None,
+                            };
+                            let shaders = self
+                                .shaders
+                                .as_ref()
+                                .ok_or_else(|| "shader pipeline is unavailable".to_string())?;
+                            let program = if texture.is_some() {
+                                shaders.particle_textured
+                            } else {
+                                shaders.particle_untextured
+                            };
+                            let program = program.ok_or_else(|| {
+                                "particle shader programs are unavailable".to_string()
+                            })?;
+                            let api = &shaders.api;
+                            let vertex_count = requested * PARTICLE_VERTICES_PER_INSTANCE;
+                            let draw_count = c_int::try_from(vertex_count).map_err(|_| {
+                                "particle draw vertex count is too large".to_string()
+                            })?;
+
+                            (api.use_program)(program.program);
+                            (api.uniform_matrix_4fv)(
+                                program.u_projection,
+                                1,
+                                0,
+                                self.projection.as_ptr(),
+                            );
+                            (api.uniform_matrix_4fv)(program.u_view, 1, 0, self.view.as_ptr());
+                            (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
+                            (api.uniform_4f)(
+                                program.u_albedo,
+                                material_data.albedo[0],
+                                material_data.albedo[1],
+                                material_data.albedo[2],
+                                material_data.albedo[3],
+                            );
+                            if let Some(texture_id) = texture {
+                                glBindTexture(GL_TEXTURE_2D, texture_id);
+                                (api.uniform_1i)(program.u_texture, 0);
+                                (api.uniform_1i)(program.u_use_texture, 1);
+                            } else {
+                                glBindTexture(GL_TEXTURE_2D, 0);
+                                if program.u_texture >= 0 {
+                                    (api.uniform_1i)(program.u_texture, 0);
+                                    (api.uniform_1i)(program.u_use_texture, 0);
+                                }
+                            }
+
+                            glEnable(GL_BLEND);
+                            glBlendFunc(
+                                GL_SRC_ALPHA,
+                                if additive {
+                                    GL_ONE
+                                } else {
+                                    GL_ONE_MINUS_SRC_ALPHA
+                                },
+                            );
+                            glDepthMask(0); // GL_FALSE: keep depth test, no depth writes.
+
+                            let stride =
+                                (PARTICLE_VERTEX_FLOATS * std::mem::size_of::<f32>()) as c_int;
+                            let base = batch.vertices.as_ptr().cast::<c_void>();
+                            let center_loc = program.a_center as u32;
+                            let corner_loc = program.a_corner as u32;
+                            let color_loc = program.a_color as u32;
+                            let params_loc = program.a_params as u32;
+                            (api.enable_vertex_attrib_array)(center_loc);
+                            (api.vertex_attrib_pointer)(center_loc, 3, GL_FLOAT, 0, stride, base);
+                            (api.enable_vertex_attrib_array)(corner_loc);
+                            (api.vertex_attrib_pointer)(
+                                corner_loc,
+                                2,
+                                GL_FLOAT,
+                                0,
+                                stride,
+                                base.add(3 * std::mem::size_of::<f32>()),
+                            );
+                            (api.enable_vertex_attrib_array)(color_loc);
+                            (api.vertex_attrib_pointer)(
+                                color_loc,
+                                4,
+                                GL_FLOAT,
+                                0,
+                                stride,
+                                base.add(5 * std::mem::size_of::<f32>()),
+                            );
+                            (api.enable_vertex_attrib_array)(params_loc);
+                            (api.vertex_attrib_pointer)(
+                                params_loc,
+                                3,
+                                GL_FLOAT,
+                                0,
+                                stride,
+                                base.add(9 * std::mem::size_of::<f32>()),
+                            );
+
+                            glDrawArrays(GL_TRIANGLES, 0, draw_count);
+
+                            (api.disable_vertex_attrib_array)(params_loc);
+                            (api.disable_vertex_attrib_array)(color_loc);
+                            (api.disable_vertex_attrib_array)(corner_loc);
+                            (api.disable_vertex_attrib_array)(center_loc);
+
+                            glDepthMask(1); // GL_TRUE
+                            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                            glDisable(GL_BLEND);
+                            if texture.is_some() {
+                                glBindTexture(GL_TEXTURE_2D, 0);
+                            }
+                            (api.use_program)(0);
+                        }
+                    }
                 }
             }
         }
@@ -2444,10 +2727,58 @@ impl Renderer for GlRenderer {
         Ok(())
     }
 
+    fn upload_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        capacity: usize,
+    ) -> Result<(), String> {
+        validate_particle_batch_capacity(capacity)?;
+        if self.particle_batches.contains_key(&handle) {
+            return Err("particle batch handle is already uploaded".into());
+        }
+        let vertices = vec![0.0_f32; capacity * PARTICLE_INSTANCE_FLOATS];
+        self.particle_batches.insert(
+            handle,
+            GlParticleBatch {
+                capacity,
+                count: 0,
+                vertices,
+            },
+        );
+        Ok(())
+    }
+
+    fn update_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        particles: &[ParticleInstance],
+    ) -> Result<(), String> {
+        let batch = self
+            .particle_batches
+            .get_mut(&handle)
+            .ok_or_else(|| format!("unknown particle batch handle {handle:?}"))?;
+        if particles.len() > batch.capacity {
+            return Err(format!(
+                "particle batch update has {} particles but capacity is {}",
+                particles.len(),
+                batch.capacity
+            ));
+        }
+        let used_floats = particles.len() * PARTICLE_INSTANCE_FLOATS;
+        // Validate+fill transactionally into the existing buffer prefix.
+        // fill_particle_vertices validates before any write.
+        fill_particle_vertices(&mut batch.vertices[..used_floats], particles)?;
+        // Zero the stale tail only when shrinking? Not required; count gates draw range.
+        // Keeping tail untouched avoids unnecessary work and no allocation.
+        batch.count = particles.len();
+        Ok(())
+    }
+
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         let mesh = self.meshes.remove(&handle).is_some();
         let skinned_mesh = self.skinned_meshes.remove(&handle).is_some();
         let palette = self.palettes.remove(&handle).is_some();
+        let particle_batch = self.particle_batches.remove(&handle).is_some();
         let material = self.materials.remove(&handle).is_some();
         let texture = self.textures.remove(&handle);
         if let Some(id) = texture {
@@ -2466,6 +2797,7 @@ impl Renderer for GlRenderer {
         if mesh
             || skinned_mesh
             || palette
+            || particle_batch
             || material
             || texture.is_some()
             || render_target.is_some()
@@ -2891,10 +3223,7 @@ mod tests {
 
         lighting.point_light_count = MAX_RENDER_POINT_LIGHTS as u8;
         let packed = pack_lighting(&lighting);
-        assert_eq!(
-            packed.point_light_count,
-            MAX_RENDER_POINT_LIGHTS as c_int
-        );
+        assert_eq!(packed.point_light_count, MAX_RENDER_POINT_LIGHTS as c_int);
         assert_eq!(&packed.point_positions[0..4], &[9.0, 9.0, 9.0, 2.0]);
     }
 }

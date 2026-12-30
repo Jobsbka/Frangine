@@ -14,13 +14,15 @@ use crate::audio_nodes::AudioProcessor;
 use crate::ga::Motor;
 use crate::game::{GameApplication, GameHost, GameLoop};
 use crate::input::{InputBackend, InputEvent};
+use crate::particles::ParticleInstance;
 use crate::platform::{
     AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
 };
 use crate::profile::AudioStatsCell;
 use crate::render::{
-    skinned_max_joint_used, validate_skinned_mesh, validate_skinned_palette, CommandBuffer,
-    DrawCommand, Material, RenderLighting, RenderScene, Renderer,
+    normalize_particle_instance, skinned_max_joint_used, validate_particle_batch_capacity,
+    validate_skinned_mesh, validate_skinned_palette, CommandBuffer, DrawCommand, Material,
+    RenderLighting, RenderScene, Renderer,
 };
 use crate::resource::ResourceHandle;
 use crate::skinning::SkinWeights;
@@ -36,6 +38,12 @@ struct HeadlessPalette {
     joint_count: usize,
 }
 
+#[derive(Clone, Debug)]
+struct HeadlessParticleBatch {
+    capacity: usize,
+    count: usize,
+}
+
 /// Records every renderer call in submission order so tests can assert on frame structure.
 #[derive(Clone, Debug, Default)]
 pub struct HeadlessRenderer {
@@ -49,6 +57,7 @@ pub struct HeadlessRenderer {
     render_targets: BTreeMap<ResourceHandle, [u32; 2]>,
     skinned_meshes: BTreeMap<ResourceHandle, HeadlessSkinnedMesh>,
     palettes: BTreeMap<ResourceHandle, HeadlessPalette>,
+    particle_batches: BTreeMap<ResourceHandle, HeadlessParticleBatch>,
     lighting: RenderLighting,
 }
 
@@ -77,6 +86,40 @@ impl HeadlessRenderer {
     pub fn lighting(&self) -> &RenderLighting {
         &self.lighting
     }
+    fn validate_draw_particles(
+        &self,
+        buffer: ResourceHandle,
+        material: ResourceHandle,
+        model: &crate::render::Mat4,
+        count: u32,
+    ) -> Result<(), String> {
+        let batch = self
+            .particle_batches
+            .get(&buffer)
+            .ok_or_else(|| format!("particle batch handle {buffer:?} was never uploaded"))?;
+        let material_data = self
+            .materials
+            .get(&material)
+            .ok_or_else(|| format!("material handle {material:?} was never uploaded"))?;
+        if let Some(texture) = material_data.texture {
+            if !self.uploaded.contains(&texture) {
+                return Err(format!("texture handle {texture:?} was never uploaded"));
+            }
+        }
+        if !model.iter().all(|value| value.is_finite()) {
+            return Err("particle draw model matrix contains non-finite values".into());
+        }
+        let requested = usize::try_from(count)
+            .map_err(|_| "particle draw count does not fit usize".to_string())?;
+        if requested > batch.count {
+            return Err(format!(
+                "particle draw count {requested} exceeds uploaded particle count {}",
+                batch.count
+            ));
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         self.frames = 0;
         self.commands.clear();
@@ -87,6 +130,7 @@ impl HeadlessRenderer {
         self.render_targets.clear();
         self.skinned_meshes.clear();
         self.palettes.clear();
+        self.particle_batches.clear();
         self.lighting = RenderLighting::default();
     }
 
@@ -183,6 +227,15 @@ impl Renderer for HeadlessRenderer {
                             palette_data.joint_count, mesh_data.max_joint_used
                         ));
                     }
+                }
+                DrawCommand::DrawParticles {
+                    buffer,
+                    material,
+                    model,
+                    count,
+                    ..
+                } => {
+                    self.validate_draw_particles(*buffer, *material, model, *count)?;
                 }
                 DrawCommand::SetLighting(lighting) => {
                     self.lighting = *lighting;
@@ -340,6 +393,46 @@ impl Renderer for HeadlessRenderer {
         Ok(())
     }
 
+    fn upload_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        capacity: usize,
+    ) -> Result<(), String> {
+        validate_particle_batch_capacity(capacity)?;
+        if self.particle_batches.contains_key(&handle) {
+            return Err("particle batch handle is already uploaded".into());
+        }
+        self.particle_batches
+            .insert(handle, HeadlessParticleBatch { capacity, count: 0 });
+        self.uploaded.insert(handle);
+        self.released.remove(&handle);
+        Ok(())
+    }
+
+    fn update_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        particles: &[ParticleInstance],
+    ) -> Result<(), String> {
+        let batch = self
+            .particle_batches
+            .get_mut(&handle)
+            .ok_or_else(|| format!("unknown particle batch handle {handle:?}"))?;
+        if particles.len() > batch.capacity {
+            return Err(format!(
+                "particle batch update has {} particles but capacity is {}",
+                particles.len(),
+                batch.capacity
+            ));
+        }
+        // Validate transactionally before mutating count.
+        for (index, instance) in particles.iter().enumerate() {
+            let _ = normalize_particle_instance(instance, index)?;
+        }
+        batch.count = particles.len();
+        Ok(())
+    }
+
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         if !self.uploaded.remove(&handle) {
             return Err(format!("cannot release unknown resource {handle:?}"));
@@ -348,6 +441,7 @@ impl Renderer for HeadlessRenderer {
         self.render_targets.remove(&handle);
         self.skinned_meshes.remove(&handle);
         self.palettes.remove(&handle);
+        self.particle_batches.remove(&handle);
         self.released.insert(handle);
         Ok(())
     }
@@ -359,6 +453,7 @@ impl Renderer for HeadlessRenderer {
         self.render_targets.clear();
         self.skinned_meshes.clear();
         self.palettes.clear();
+        self.particle_batches.clear();
         Ok(())
     }
 }
@@ -1470,5 +1565,179 @@ mod tests {
         assert_eq!(*renderer.lighting(), second);
         assert_eq!(renderer.commands().len(), 3);
         renderer.end_frame().unwrap();
+    }
+
+    fn particle_instance() -> ParticleInstance {
+        ParticleInstance {
+            position: [1.0, 2.0, 3.0],
+            size: 0.5,
+            rotation: 0.25,
+            color: [0.1, 0.2, 0.3, 0.8],
+        }
+    }
+
+    #[test]
+    fn headless_particle_batch_upload_update_draw_and_release() {
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let batch = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        renderer
+            .upload_material(material, &Material::new([1.0; 4]).unwrap())
+            .unwrap();
+        renderer.upload_particle_batch(batch, 4).unwrap();
+        assert!(renderer.is_uploaded(batch));
+        assert!(renderer.upload_particle_batch(batch, 4).is_err());
+
+        renderer
+            .update_particle_batch(batch, &[particle_instance(), particle_instance()])
+            .unwrap();
+        // Empty update is valid (clears count).
+        renderer.update_particle_batch(batch, &[]).unwrap();
+        renderer
+            .update_particle_batch(batch, &[particle_instance(); 3])
+            .unwrap();
+
+        renderer.begin_frame([64, 64]).unwrap();
+        renderer
+            .submit(&[DrawCommand::DrawParticles {
+                buffer: batch,
+                material,
+                model: crate::render::identity(),
+                count: 2,
+                additive: true,
+            }])
+            .unwrap();
+        // count == 0 is a no-op draw but must be accepted.
+        renderer
+            .submit(&[DrawCommand::DrawParticles {
+                buffer: batch,
+                material,
+                model: crate::render::identity(),
+                count: 0,
+                additive: false,
+            }])
+            .unwrap();
+        assert_eq!(renderer.commands().len(), 2);
+        assert!(matches!(
+            renderer.commands()[0],
+            DrawCommand::DrawParticles {
+                count: 2,
+                additive: true,
+                ..
+            }
+        ));
+        renderer.end_frame().unwrap();
+
+        renderer.release_resource(batch).unwrap();
+        assert!(renderer.is_released(batch));
+        assert!(!renderer.particle_batches.contains_key(&batch));
+    }
+
+    #[test]
+    fn headless_particle_batch_rejects_invalid_cases_transactionally() {
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let batch = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let missing = arena.insert(()).unwrap();
+        renderer
+            .upload_material(material, &Material::new([1.0; 4]).unwrap())
+            .unwrap();
+
+        assert!(renderer.upload_particle_batch(batch, 0).is_err());
+        assert!(renderer
+            .upload_particle_batch(batch, crate::render::MAX_PARTICLE_BATCH_CAPACITY + 1)
+            .is_err());
+        renderer.upload_particle_batch(batch, 2).unwrap();
+        renderer
+            .update_particle_batch(batch, &[particle_instance(); 2])
+            .unwrap();
+
+        // Too many particles.
+        assert!(renderer
+            .update_particle_batch(batch, &[particle_instance(); 3])
+            .is_err());
+        // Bad values.
+        let bad = ParticleInstance {
+            position: [f32::NAN, 0.0, 0.0],
+            size: 1.0,
+            rotation: 0.0,
+            color: [1.0; 4],
+        };
+        assert!(renderer.update_particle_batch(batch, &[bad]).is_err());
+        let bad_size = ParticleInstance {
+            position: [0.0; 3],
+            size: -1.0,
+            rotation: 0.0,
+            color: [1.0; 4],
+        };
+        assert!(renderer.update_particle_batch(batch, &[bad_size]).is_err());
+        let bad_color = ParticleInstance {
+            position: [0.0; 3],
+            size: 1.0,
+            rotation: 0.0,
+            color: [f32::INFINITY, 0.0, 0.0, 1.0],
+        };
+        assert!(renderer.update_particle_batch(batch, &[bad_color]).is_err());
+        // Unknown handle.
+        assert!(renderer.update_particle_batch(missing, &[]).is_err());
+
+        // Previous count remains usable after failed updates.
+        renderer.begin_frame([8, 8]).unwrap();
+        renderer
+            .submit(&[DrawCommand::DrawParticles {
+                buffer: batch,
+                material,
+                model: crate::render::identity(),
+                count: 2,
+                additive: false,
+            }])
+            .unwrap();
+        // Count above uploaded count is rejected.
+        assert!(renderer
+            .submit(&[DrawCommand::DrawParticles {
+                buffer: batch,
+                material,
+                model: crate::render::identity(),
+                count: 3,
+                additive: false,
+            }])
+            .is_err());
+        // Unknown/missing handles rejected.
+        assert!(renderer
+            .submit(&[DrawCommand::DrawParticles {
+                buffer: missing,
+                material,
+                model: crate::render::identity(),
+                count: 0,
+                additive: false,
+            }])
+            .is_err());
+        assert!(renderer
+            .submit(&[DrawCommand::DrawParticles {
+                buffer: batch,
+                material: missing,
+                model: crate::render::identity(),
+                count: 0,
+                additive: false,
+            }])
+            .is_err());
+        // Non-finite model is rejected defensively.
+        let mut bad_model = crate::render::identity();
+        bad_model[0] = f32::NAN;
+        assert!(renderer
+            .submit(&[DrawCommand::DrawParticles {
+                buffer: batch,
+                material,
+                model: bad_model,
+                count: 1,
+                additive: false,
+            }])
+            .is_err());
+        renderer.end_frame().unwrap();
+
+        renderer.release_all().unwrap();
+        assert!(renderer.is_released(batch));
     }
 }

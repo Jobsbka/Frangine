@@ -1,7 +1,8 @@
 # T-063b — Рендер частиц: billboard-шейдер, буфер инстансов, `DrawParticles`
 
-Статус: todo (готово к передаче платному субагенту после EDITOR-001,
-30.12.2026 15:38). P1. Основание: T-063 (`particles.rs` CPU-симуляция готова,
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Исполнитель: `opencode/iceman-free`, получено ~16:40, возвращено 16:55
+GMT+3 (~15 мин). P1. Основание: T-063 (`particles.rs` CPU-симуляция готова,
 `ParticleInstance { position, size, rotation, color }`, `fill_render_instances`),
 обратная связь владельца по DEMO-003 (частицы), `docs/ANIMATION_RESEARCH.md`
 (не-MVP). Зависит от T-063 (в main), T-074 (GL shader/attribute pipeline).
@@ -110,7 +111,50 @@ GL-проверка владельцем. Не MVP: capacity 1..=65536 bounded �
    commit не делай; отчёт по Agents.md с временем/API/шейдерами/тестами/
    рисками.
 
-## Признаки игрушечной реализации (не принимать)
+## Результат приёмки (T-063b)
+- `shader.rs`: `particle_billboard_shader(use_texture)` — GLSL 120
+  `particle_billboard_untextured/textured`: attributes `a_center` vec3,
+  `a_corner` vec2, `a_color` vec4, `a_params` vec3 (size, rotation);
+  uniforms `u_projection/u_view/u_model` (+`u_texture/u_use_texture` для
+  textured); billboard в view-space (поворот corner в XY, масштаб size),
+  `v_uv = corner*0.5+0.5`; textured `texture2D * v_color`, untextured
+  мягкий круг `smoothstep` без NaN/делений; тесты reflection/контракта/
+  детерминизма/регистрации (shader:: 23 passed).
+- `render.rs`: `DrawCommand::DrawParticles { buffer, material, model,
+  count, additive }` (model finite; count==0 — no-op); `Renderer::
+  upload_particle_batch(handle, capacity)` (1..=65536, уникальный handle,
+  аллокация только здесь) и `update_particle_batch(handle, &[ParticleInstance])`
+  (len<=capacity, finite position/size/rotation/color, size>=0, color
+  clamp 0..=1, транзакционно, без аллокаций); `Box<T>` forwarding;
+  константы/helper `MAX_PARTICLE_BATCH_CAPACITY=65536`,
+  `PARTICLE_VERTICES_PER_INSTANCE=6`, `PARTICLE_FLOATS_PER_VERTEX=12`,
+  `normalize_particle_instance`/`fill_particle_vertices`; render:: 47 passed.
+- `platform_gl.rs`: `GlParticleShaderProgram` (textured/untextured, best-
+  effort при init), `particle_batches` с preallocated interleaved CPU
+  буфером (`capacity * 6 * 12` f32); upload/update без реаллокаций в кадре;
+  `DrawParticles`: проверка handles/material/texture/count<=batch.count,
+  blend additive/alpha (`SRC_ALPHA, ONE/ONE_MINUS_SRC_ALPHA`), depth test
+  остаётся, `glDepthMask(GL_FALSE)` на draw и восстановление, 4 attribute
+  pointers, `glDrawArrays(GL_TRIANGLES, 0, 6*count)`, восстановление
+  attribs/texture/program/blend/depth mask; release_all/release_resource
+  чистят batches; добавлены GL константы/externs (`GL_SRC_ALPHA`,
+  `glDepthMask`, `glDrawArrays`), импорт констант; platform_gl:: 14 passed.
+- `headless.rs`: `particle_batches` (capacity/count), upload/update с теми
+  же валидациями (транзакционно), DrawParticles в submit (handles/material/
+  texture/model/count/additive), release/release_all; тесты; headless:: 21
+  passed.
+- Проверки: `cargo test --lib` — 985 passed, 0 failed; `cargo check` ok;
+  `rustfmt` ok; `cargo clippy --lib --tests -- -D warnings` — единственная
+  ошибка `clippy::large_enum_variant` на существующем `UiShaderState` в
+  platform_gl.rs (не относится к T-063b; исправляется отдельным мелким
+  фиксом/полными гейтами); native-render-check отдельно не запускался
+  (частицы визуально проверить в DEMO-003/живой сцене).
+- Риски/замечания: CPU interleaved client arrays (6 вершин/частицу,
+  без VBO/instancing) — preallocated, без аллокаций в draw/update; для
+  больших батчей позже persistent VBO/instancing; count==0 — no-op;
+  particle shaders best-effort (ошибка компиляции -> явная ошибка
+  DrawParticles, без тихого fallback); визуальная GL-проверка частиц —
+  в DEMO-003/T-063b-визуал.
 - Заглушки/`TODO`/`unwrap()`/`expect()`/`panic!`/`unsafe` вне platform_gl/
   `#[allow]`/новые зависимости/правки вне разрешённых файлов.
 - Частицы не рисуются/не используют `ParticleInstance` (фиктивные данные);

@@ -575,6 +575,90 @@ void main() {
 }
 ";
 
+/// Build the deterministic GLSL 120 billboard particle program.
+///
+/// The vertex stage takes per-instance particle attributes (`a_center` vec3 world
+/// position, `a_corner` vec2 in [-1, 1], `a_color` vec4, `a_params` vec3 where x is
+/// size, y is rotation in radians and z is unused) and expands a camera-facing quad in
+/// view space: the corner is rotated in XY by `a_params.y`, scaled by `a_params.x`, then
+/// added to the view-space particle center. This keeps the billboard facing the camera
+/// plane (no world-space lighting). `u_model` is applied to the center before the view
+/// transform so emitters can be instanced/moved as a whole. Uniforms: `u_projection`,
+/// `u_view`, `u_model`, and for textured variants `u_texture`/`u_use_texture`.
+/// The fragment stage outputs premultiplied-unaware straight-alpha color: textured uses
+/// `texture2D * a_color`; untextured uses a smooth circular soft disc
+/// (`smoothstep`-equivalent polynomial) with no division by zero or NaN branches.
+#[must_use]
+pub fn particle_billboard_shader(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        ("particle_billboard_textured", PARTICLE_TEXTURED_FRAGMENT)
+    } else {
+        (
+            "particle_billboard_untextured",
+            PARTICLE_UNTEXTURED_FRAGMENT,
+        )
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: PARTICLE_BILLBOARD_VERTEX.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+const PARTICLE_BILLBOARD_VERTEX: &str = "\
+#version 120
+attribute vec3 a_center;
+attribute vec2 a_corner;
+attribute vec4 a_color;
+attribute vec3 a_params;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+varying vec2 v_uv;
+varying vec4 v_color;
+void main() {
+    vec4 world = u_model * vec4(a_center, 1.0);
+    vec4 view = u_view * world;
+    float s = sin(a_params.y);
+    float c = cos(a_params.y);
+    vec2 rotated = vec2(
+        a_corner.x * c - a_corner.y * s,
+        a_corner.x * s + a_corner.y * c
+    );
+    view.xy += rotated * a_params.x;
+    gl_Position = u_projection * view;
+    v_uv = a_corner * 0.5 + 0.5;
+    v_color = a_color;
+}
+";
+
+const PARTICLE_TEXTURED_FRAGMENT: &str = "\
+#version 120
+varying vec2 v_uv;
+varying vec4 v_color;
+uniform sampler2D u_texture;
+uniform int u_use_texture;
+void main() {
+    vec4 texel = texture2D(u_texture, v_uv);
+    if (u_use_texture == 0) {
+        texel = vec4(1.0, 1.0, 1.0, 1.0);
+    }
+    gl_FragColor = vec4(v_color.rgb * texel.rgb, v_color.a * texel.a);
+}
+";
+
+const PARTICLE_UNTEXTURED_FRAGMENT: &str = "\
+#version 120
+varying vec2 v_uv;
+varying vec4 v_color;
+void main() {
+    float d = length(v_uv - vec2(0.5, 0.5)) * 2.0;
+    float alpha = clamp(1.0 - d, 0.0, 1.0);
+    alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+    gl_FragColor = vec4(v_color.rgb, v_color.a * alpha);
+}
+";
+
 fn validate_source(source: &str) -> Result<(), ShaderError> {
     if source.trim().is_empty() {
         return Err(ShaderError::EmptySource);
@@ -1038,13 +1122,17 @@ mod tests {
             .fragment
             .contains("normalize(v_normal), normalize(u_light_dir)"));
         assert!(untextured.fragment.contains("uniform vec4 u_point_pos[8];"));
-        assert!(untextured.fragment.contains("uniform vec4 u_point_color[8];"));
-        assert!(untextured.fragment.contains("uniform int u_point_light_count;"));
-        assert!(untextured.fragment.contains("for (int i = 0; i < 8; i++)"));
         assert!(untextured
             .fragment
-            .contains("if (i < u_point_light_count)"));
-        assert!(untextured.fragment.contains("float att = max(0.0, 1.0 - dist / range);"));
+            .contains("uniform vec4 u_point_color[8];"));
+        assert!(untextured
+            .fragment
+            .contains("uniform int u_point_light_count;"));
+        assert!(untextured.fragment.contains("for (int i = 0; i < 8; i++)"));
+        assert!(untextured.fragment.contains("if (i < u_point_light_count)"));
+        assert!(untextured
+            .fragment
+            .contains("float att = max(0.0, 1.0 - dist / range);"));
         assert!(untextured.fragment.contains("att = att * att;"));
         assert!(untextured
             .fragment
@@ -1084,13 +1172,11 @@ mod tests {
         );
         assert!(textured.fragment.contains("texture2D(u_texture, v_uv)"));
         assert!(textured.fragment.contains("u_use_texture != 0"));
+        assert!(textured.fragment.contains("uniform vec4 u_point_pos[8];"));
+        assert!(textured.fragment.contains("uniform vec4 u_point_color[8];"));
         assert!(textured
             .fragment
-            .contains("uniform vec4 u_point_pos[8];"));
-        assert!(textured
-            .fragment
-            .contains("uniform vec4 u_point_color[8];"));
-        assert!(textured.fragment.contains("uniform int u_point_light_count;"));
+            .contains("uniform int u_point_light_count;"));
         assert!(textured.fragment.contains("color.rgb *= lit;"));
     }
 
@@ -1569,24 +1655,16 @@ void main() {
         assert!(program
             .vertex
             .contains("gl_Position = u_projection * u_view * u_model * vec4(skinned.xyz, 1.0);"));
-        assert!(program
-            .vertex
-            .contains("varying vec3 v_world_pos;"));
+        assert!(program.vertex.contains("varying vec3 v_world_pos;"));
         assert!(program
             .vertex
             .contains("v_world_pos = (u_model * vec4(skinned.xyz, 1.0)).xyz;"));
         assert!(program
             .fragment
             .contains("normalize(v_normal), normalize(u_light_dir)"));
-        assert!(program
-            .fragment
-            .contains("color.rgb *= lit;"));
-        assert!(program
-            .fragment
-            .contains("uniform vec4 u_point_pos[8];"));
-        assert!(program
-            .fragment
-            .contains("for (int i = 0; i < 8; i++)"));
+        assert!(program.fragment.contains("color.rgb *= lit;"));
+        assert!(program.fragment.contains("uniform vec4 u_point_pos[8];"));
+        assert!(program.fragment.contains("for (int i = 0; i < 8; i++)"));
     }
 
     #[test]
@@ -1740,6 +1818,140 @@ void main() {
             }
             .to_string(),
             "uniform 'u_m' is declared with conflicting types mat4 and sampler2D"
+        );
+    }
+
+    #[test]
+    fn particle_billboard_shaders_validate_reflect_and_are_distinct() {
+        let untextured = particle_billboard_shader(false);
+        let textured = particle_billboard_shader(true);
+        assert_eq!(untextured.name, "particle_billboard_untextured");
+        assert_eq!(textured.name, "particle_billboard_textured");
+        untextured.validate().unwrap();
+        textured.validate().unwrap();
+        assert_eq!(untextured.vertex, textured.vertex);
+        assert_ne!(untextured.fragment, textured.fragment);
+        for src in [&untextured.vertex, &untextured.fragment, &textured.fragment] {
+            assert!(src.contains("#version 120"));
+            assert!(!src.contains("#version 330"));
+        }
+        let ur = untextured.reflect().unwrap();
+        assert_eq!(
+            ur.attributes,
+            vec![
+                "a_center".to_owned(),
+                "a_color".to_owned(),
+                "a_corner".to_owned(),
+                "a_params".to_owned()
+            ]
+        );
+        assert_eq!(
+            ur.uniforms,
+            vec![
+                "u_model".to_owned(),
+                "u_projection".to_owned(),
+                "u_view".to_owned()
+            ]
+        );
+        let tr = textured.reflect().unwrap();
+        assert_eq!(tr.attributes, ur.attributes);
+        assert_eq!(
+            tr.uniforms,
+            vec![
+                "u_model".to_owned(),
+                "u_projection".to_owned(),
+                "u_texture".to_owned(),
+                "u_use_texture".to_owned(),
+                "u_view".to_owned()
+            ]
+        );
+        assert_eq!(
+            tr.uniform_kind("u_texture"),
+            Some(ShaderUniformKind::Sampler2D)
+        );
+        assert_eq!(
+            tr.uniform_kind("u_use_texture"),
+            Some(ShaderUniformKind::Int)
+        );
+    }
+
+    #[test]
+    fn particle_billboard_shader_source_contract() {
+        let untextured = particle_billboard_shader(false);
+        let textured = particle_billboard_shader(true);
+        let v = &untextured.vertex;
+        for token in [
+            "attribute vec3 a_center;",
+            "attribute vec2 a_corner;",
+            "attribute vec4 a_color;",
+            "attribute vec3 a_params;",
+            "uniform mat4 u_projection;",
+            "uniform mat4 u_view;",
+            "uniform mat4 u_model;",
+            "u_model * vec4(a_center, 1.0)",
+            "u_view * world",
+            "sin(a_params.y)",
+            "cos(a_params.y)",
+            "rotated * a_params.x",
+            "u_projection * view",
+            "a_corner * 0.5 + 0.5",
+            "v_color = a_color;",
+        ] {
+            assert!(v.contains(token), "vertex missing token: {token}");
+        }
+        for absent in [
+            "a_normal",
+            "a_uv",
+            "u_light_dir",
+            "u_ambient",
+            "u_bone",
+            "a_joints",
+        ] {
+            assert!(!v.contains(absent), "vertex must not contain {absent}");
+            assert!(
+                !untextured.fragment.contains(absent),
+                "fragment must not contain {absent}"
+            );
+        }
+        let uf = &untextured.fragment;
+        assert!(uf.contains("length(v_uv - vec2(0.5, 0.5)) * 2.0"));
+        assert!(uf.contains("clamp(1.0 - d, 0.0, 1.0)"));
+        assert!(uf.contains("alpha * alpha * (3.0 - 2.0 * alpha)"));
+        assert!(uf.contains("gl_FragColor = vec4(v_color.rgb, v_color.a * alpha);"));
+        assert!(!uf.contains("texture2D"));
+        assert!(!uf.contains('/'));
+        let tf = &textured.fragment;
+        assert!(tf.contains("uniform sampler2D u_texture;"));
+        assert!(tf.contains("uniform int u_use_texture;"));
+        assert!(tf.contains("texture2D(u_texture, v_uv)"));
+        assert!(tf.contains("u_use_texture == 0"));
+        assert!(tf.contains("gl_FragColor = vec4(v_color.rgb * texel.rgb, v_color.a * texel.a);"));
+    }
+
+    #[test]
+    fn particle_billboard_shader_is_deterministic_and_registry_distinct() {
+        assert_eq!(
+            particle_billboard_shader(false),
+            particle_billboard_shader(false)
+        );
+        assert_eq!(
+            particle_billboard_shader(true),
+            particle_billboard_shader(true)
+        );
+        let mut lib = ShaderLibrary::new();
+        lib.register(particle_billboard_shader(false)).unwrap();
+        lib.register(particle_billboard_shader(true)).unwrap();
+        assert_eq!(
+            lib.names(),
+            vec![
+                "particle_billboard_textured",
+                "particle_billboard_untextured"
+            ]
+        );
+        let err = lib.register(particle_billboard_shader(false)).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::DuplicateName("particle_billboard_untextured".to_owned())
         );
     }
 }
