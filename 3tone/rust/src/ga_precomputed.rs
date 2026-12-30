@@ -2274,11 +2274,126 @@ mod tests {
         }
     }
 
+    macro_rules! fuzz_parity_helpers {
+        ($linear:ident, $products:ident, $new:ident, $old:path, $dim:literal) => {
+            fn $linear(new_a: &$new, new_b: &$new, old_a: &$old, old_b: &$old) {
+                assert_eq!(new_a.coefficients(), old_a.coefficients());
+                assert_eq!(new_a.scalar_part(), old_a.scalar_part());
+                assert_eq!(
+                    new_a.vector_part().coefficients(),
+                    old_a.vector_part().coefficients()
+                );
+                assert_eq!(
+                    new_a.reverse().coefficients(),
+                    old_a.reverse().coefficients()
+                );
+                assert_eq!(
+                    new_a.involution().coefficients(),
+                    old_a.involute().coefficients()
+                );
+                assert_eq!(
+                    new_a.conjugate().coefficients(),
+                    old_a.conjugate().coefficients()
+                );
+                assert_eq!(
+                    new_a.add(new_b).expect("add").coefficients(),
+                    old_a.add(old_b).expect("add").coefficients()
+                );
+                assert_eq!(
+                    new_a.sub(new_b).expect("sub").coefficients(),
+                    old_a.sub(old_b).expect("sub").coefficients()
+                );
+                assert_eq!(new_a.neg().coefficients(), old_a.neg().coefficients());
+                assert_eq!(
+                    new_a.scale(-1.5).expect("scale").coefficients(),
+                    old_a.scale(-1.5).expect("scale").coefficients()
+                );
+            }
+
+            fn $products(new_a: &$new, new_b: &$new, old_a: &$old, old_b: &$old) {
+                let new_gp = new_a.geometric_product(new_b).expect("gp");
+                let old_gp = old_a.geometric_product(old_b).expect("gp");
+                assert_arrays_close(
+                    new_gp.coefficients(),
+                    old_gp.coefficients(),
+                    1.0e-4,
+                    "geometric_product",
+                );
+
+                let new_wedge = new_a.wedge(new_b).expect("wedge");
+                let old_wedge = old_a.wedge(old_b).expect("wedge");
+                assert_arrays_close(
+                    new_wedge.coefficients(),
+                    old_wedge.coefficients(),
+                    1.0e-4,
+                    "wedge",
+                );
+
+                let new_contract = new_a.left_contraction(new_b).expect("contract");
+                let old_contract = old_a.left_contraction(old_b).expect("contract");
+                assert_arrays_close(
+                    new_contract.coefficients(),
+                    old_contract.coefficients(),
+                    1.0e-4,
+                    "left_contraction",
+                );
+
+                let mut grade: usize = 0;
+                while grade <= $dim {
+                    let new_g = new_a.grade(grade).expect("grade");
+                    let old_g = old_a.grade(grade).expect("grade");
+                    assert_eq!(new_g.coefficients(), old_g.coefficients());
+                    grade += 1;
+                }
+
+                let new_norm_sq = new_a.norm_squared();
+                let old_norm_sq = old_a.norm_squared();
+                assert!(
+                    (new_norm_sq - old_norm_sq).abs() <= 1.0e-4,
+                    "norm_squared mismatch: {new_norm_sq} vs {old_norm_sq}"
+                );
+                match (new_a.norm(), old_a.norm()) {
+                    (Ok(n), Ok(o)) => {
+                        assert!((n - o).abs() <= 1.0e-5, "norm mismatch: {n} vs {o}")
+                    }
+                    (Err(ne), Err(oe)) => assert_eq!(format!("{ne:?}"), format!("{oe:?}")),
+                    (n, o) => panic!("norm parity mismatch: {n:?} vs {o:?}"),
+                }
+
+                match (new_a.normalize(), old_a.normalize()) {
+                    (Ok(n), Ok(o)) => {
+                        assert_arrays_close(n.coefficients(), o.coefficients(), 1.0e-5, "normalize")
+                    }
+                    (Err(ne), Err(oe)) => assert_eq!(format!("{ne:?}"), format!("{oe:?}")),
+                    (n, o) => panic!("normalize parity mismatch: {n:?} vs {o:?}"),
+                }
+
+                for tol in [0.0f32, 1.0e-6, 1.0e-4] {
+                    assert_eq!(
+                        new_a.approx_eq(new_a, tol),
+                        old_a.approx_eq(old_a, tol),
+                        "approx_eq self tol={tol}"
+                    );
+                    assert_eq!(
+                        new_a.approx_eq(new_b, tol),
+                        old_a.approx_eq(old_b, tol),
+                        "approx_eq other tol={tol}"
+                    );
+                }
+                assert_eq!(new_a.approx_eq(new_a, -1.0), old_a.approx_eq(old_a, -1.0));
+                assert_eq!(
+                    new_a.approx_eq(new_a, f32::NAN),
+                    old_a.approx_eq(old_a, f32::NAN)
+                );
+            }
+        };
+    }
+
     macro_rules! fuzz_parity_test {
-        ($test_name:ident, $new:ident, $old:path, $dim:literal, $n:literal, $seed:expr) => {
+        ($test_name:ident, $linear:ident, $products:ident, $new:ident, $old:path, $dim:literal, $n:literal, $seed:expr) => {
+            fuzz_parity_helpers!($linear, $products, $new, $old, $dim);
             #[test]
             fn $test_name() {
-                type Old = $old;
                 let mut state: u32 = $seed;
                 let mut iter: usize = 0;
                 while iter < 300 {
@@ -2286,119 +2401,10 @@ mod tests {
                     let b = fuzz_coeffs::<$n>(&mut state);
                     let new_a = $new::from_coefficients(a).expect("new a");
                     let new_b = $new::from_coefficients(b).expect("new b");
-                    let old_a = Old::from_coefficients(a).expect("old a");
-                    let old_b = Old::from_coefficients(b).expect("old b");
-
-                    assert_eq!(new_a.coefficients(), old_a.coefficients());
-                    assert_eq!(new_a.scalar_part(), old_a.scalar_part());
-                    assert_eq!(
-                        new_a.vector_part().coefficients(),
-                        old_a.vector_part().coefficients()
-                    );
-                    assert_eq!(
-                        new_a.reverse().coefficients(),
-                        old_a.reverse().coefficients()
-                    );
-                    assert_eq!(
-                        new_a.involution().coefficients(),
-                        old_a.involute().coefficients()
-                    );
-                    assert_eq!(
-                        new_a.conjugate().coefficients(),
-                        old_a.conjugate().coefficients()
-                    );
-                    assert_eq!(
-                        new_a.add(&new_b).expect("add").coefficients(),
-                        old_a.add(&old_b).expect("add").coefficients()
-                    );
-                    assert_eq!(
-                        new_a.sub(&new_b).expect("sub").coefficients(),
-                        old_a.sub(&old_b).expect("sub").coefficients()
-                    );
-                    assert_eq!(new_a.neg().coefficients(), old_a.neg().coefficients());
-                    assert_eq!(
-                        new_a.scale(-1.5).expect("scale").coefficients(),
-                        old_a.scale(-1.5).expect("scale").coefficients()
-                    );
-
-                    let new_gp = new_a.geometric_product(&new_b).expect("gp");
-                    let old_gp = old_a.geometric_product(&old_b).expect("gp");
-                    assert_arrays_close(
-                        new_gp.coefficients(),
-                        old_gp.coefficients(),
-                        1.0e-4,
-                        "geometric_product",
-                    );
-
-                    let new_wedge = new_a.wedge(&new_b).expect("wedge");
-                    let old_wedge = old_a.wedge(&old_b).expect("wedge");
-                    assert_arrays_close(
-                        new_wedge.coefficients(),
-                        old_wedge.coefficients(),
-                        1.0e-4,
-                        "wedge",
-                    );
-
-                    let new_contract = new_a.left_contraction(&new_b).expect("contract");
-                    let old_contract = old_a.left_contraction(&old_b).expect("contract");
-                    assert_arrays_close(
-                        new_contract.coefficients(),
-                        old_contract.coefficients(),
-                        1.0e-4,
-                        "left_contraction",
-                    );
-
-                    let mut grade: usize = 0;
-                    while grade <= $dim {
-                        let new_g = new_a.grade(grade).expect("grade");
-                        let old_g = old_a.grade(grade).expect("grade");
-                        assert_eq!(new_g.coefficients(), old_g.coefficients());
-                        grade += 1;
-                    }
-
-                    let new_norm_sq = new_a.norm_squared();
-                    let old_norm_sq = old_a.norm_squared();
-                    assert!(
-                        (new_norm_sq - old_norm_sq).abs() <= 1.0e-4,
-                        "norm_squared mismatch: {new_norm_sq} vs {old_norm_sq}"
-                    );
-                    match (new_a.norm(), old_a.norm()) {
-                        (Ok(n), Ok(o)) => {
-                            assert!((n - o).abs() <= 1.0e-5, "norm mismatch: {n} vs {o}")
-                        }
-                        (Err(ne), Err(oe)) => assert_eq!(format!("{ne:?}"), format!("{oe:?}")),
-                        (n, o) => panic!("norm parity mismatch: {n:?} vs {o:?}"),
-                    }
-
-                    match (new_a.normalize(), old_a.normalize()) {
-                        (Ok(n), Ok(o)) => assert_arrays_close(
-                            n.coefficients(),
-                            o.coefficients(),
-                            1.0e-5,
-                            "normalize",
-                        ),
-                        (Err(ne), Err(oe)) => assert_eq!(format!("{ne:?}"), format!("{oe:?}")),
-                        (n, o) => panic!("normalize parity mismatch: {n:?} vs {o:?}"),
-                    }
-
-                    for tol in [0.0f32, 1.0e-6, 1.0e-4] {
-                        assert_eq!(
-                            new_a.approx_eq(&new_a, tol),
-                            old_a.approx_eq(&old_a, tol),
-                            "approx_eq self tol={tol}"
-                        );
-                        assert_eq!(
-                            new_a.approx_eq(&new_b, tol),
-                            old_a.approx_eq(&old_b, tol),
-                            "approx_eq other tol={tol}"
-                        );
-                    }
-                    assert_eq!(new_a.approx_eq(&new_a, -1.0), old_a.approx_eq(&old_a, -1.0));
-                    assert_eq!(
-                        new_a.approx_eq(&new_a, f32::NAN),
-                        old_a.approx_eq(&old_a, f32::NAN)
-                    );
-
+                    let old_a = <$old>::from_coefficients(a).expect("old a");
+                    let old_b = <$old>::from_coefficients(b).expect("old b");
+                    $linear(&new_a, &new_b, &old_a, &old_b);
+                    $products(&new_a, &new_b, &old_a, &old_b);
                     iter += 1;
                 }
             }
@@ -2407,6 +2413,8 @@ mod tests {
 
     fuzz_parity_test!(
         pga3d_fuzz_parity_with_legacy_ga,
+        check_pga3d_linear,
+        check_pga3d_products,
         Pga3d,
         legacy::Pga3d,
         4,
@@ -2415,6 +2423,8 @@ mod tests {
     );
     fuzz_parity_test!(
         cga3d_fuzz_parity_with_legacy_ga,
+        check_cga3d_linear,
+        check_cga3d_products,
         Cga3d,
         legacy::Cga3d,
         5,
@@ -2423,6 +2433,8 @@ mod tests {
     );
     fuzz_parity_test!(
         ga11_fuzz_parity_with_legacy_ga,
+        check_ga11_linear,
+        check_ga11_products,
         Ga11,
         legacy::Ga11,
         2,
@@ -2431,6 +2443,8 @@ mod tests {
     );
     fuzz_parity_test!(
         ga10_fuzz_parity_with_legacy_ga,
+        check_ga10_linear,
+        check_ga10_products,
         Ga10,
         legacy::Ga10,
         1,
