@@ -80,6 +80,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::ga_animation::Easing;
 use crate::ui_core::{Rect, UiError, Vec2};
@@ -509,7 +510,7 @@ struct SequenceStep {
 
 #[derive(Clone, Debug, PartialEq)]
 struct SequenceState {
-    steps: Vec<SequenceStep>,
+    steps: Arc<[SequenceStep]>,
     index: usize,
     from: f32,
     elapsed: f32,
@@ -532,9 +533,14 @@ enum Track {
     Spring(SpringState),
 }
 
+#[derive(Clone, Debug)]
 struct TrackOutcome {
     value: f32,
     track: Option<Track>,
+}
+
+fn node_has_tracks(tracks: &BTreeMap<(HudNodeId, HudProperty), Track>, node: HudNodeId) -> bool {
+    tracks.keys().any(|(id, _)| *id == node)
 }
 
 fn sample_segment(
@@ -624,8 +630,25 @@ fn step_sequence(
             continue;
         }
         let room = step.duration - state.elapsed;
-        if !room.is_finite() || room <= 0.0 {
+        if !room.is_finite() {
             return Err(HudAnimError::NumericOverflow);
+        }
+        if room <= 0.0 {
+            // Float boundary: elapsed reached/exceeded duration; treat as segment completion.
+            value = normalize_property_value(property, step.target)?;
+            state.index = state.index.saturating_add(1);
+            state.from = value;
+            state.elapsed = 0.0;
+            if state.index >= state.steps.len() {
+                return Ok(TrackOutcome { value, track: None });
+            }
+            if remaining <= 0.0 {
+                return Ok(TrackOutcome {
+                    value,
+                    track: Some(Track::Sequence(state)),
+                });
+            }
+            continue;
         }
         if remaining < room {
             let elapsed = state.elapsed + remaining;
@@ -641,7 +664,7 @@ fn step_sequence(
                 track: Some(Track::Sequence(state)),
             });
         }
-        value = step.target;
+        value = normalize_property_value(property, step.target)?;
         remaining -= room;
         if remaining < 0.0 {
             remaining = 0.0;
@@ -722,11 +745,25 @@ fn step_spring(
 // ---------------------------------------------------------------------------
 
 /// Deterministic animator storing scalar motion per [`HudNodeId`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct HudAnimator {
     tracks: BTreeMap<(HudNodeId, HudProperty), Track>,
     motions: BTreeMap<HudNodeId, HudMotion>,
     paused: bool,
+    // Reused scratch buffer for update() staging (cleared, capacity kept).
+    staging: Vec<((HudNodeId, HudProperty), TrackOutcome)>,
+}
+
+impl Default for HudAnimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for HudAnimator {
+    fn eq(&self, other: &Self) -> bool {
+        self.tracks == other.tracks && self.motions == other.motions && self.paused == other.paused
+    }
 }
 
 impl HudAnimator {
@@ -737,16 +774,11 @@ impl HudAnimator {
             tracks: BTreeMap::new(),
             motions: BTreeMap::new(),
             paused: false,
+            staging: Vec::with_capacity(MAX_ACTIVE_TRACKS),
         }
     }
 
     fn check_capacity(&self, node: HudNodeId, property: HudProperty) -> Result<(), HudAnimError> {
-        if !self.motions.contains_key(&node) && self.motions.len() >= MAX_ANIMATED_NODES {
-            return Err(HudAnimError::TooManyAnimations {
-                count: self.motions.len().saturating_add(1),
-                limit: MAX_ANIMATED_NODES,
-            });
-        }
         let key = (node, property);
         if !self.tracks.contains_key(&key) && self.tracks.len() >= MAX_ACTIVE_TRACKS {
             return Err(HudAnimError::TooManyAnimations {
@@ -754,7 +786,21 @@ impl HudAnimator {
                 limit: MAX_ACTIVE_TRACKS,
             });
         }
+        if !self.motions.contains_key(&node) && self.motions.len() >= MAX_ANIMATED_NODES {
+            return Err(HudAnimError::TooManyAnimations {
+                count: self.motions.len().saturating_add(1),
+                limit: MAX_ANIMATED_NODES,
+            });
+        }
         Ok(())
+    }
+
+    fn prune_idle_default_motion(&mut self, node: HudNodeId) {
+        if !node_has_tracks(&self.tracks, node) {
+            if self.motions.get(&node).is_some_and(HudMotion::is_default) {
+                self.motions.remove(&node);
+            }
+        }
     }
 
     /// Start or replace a tween on `node`/`property`.
@@ -788,6 +834,7 @@ impl HudAnimator {
         }
         if duration == 0.0 {
             self.tracks.remove(&key);
+            self.prune_idle_default_motion(node);
             return Ok(());
         }
         let tween = HudTween {
@@ -854,10 +901,11 @@ impl HudAnimator {
         }
         self.tracks.remove(&key);
         if index >= validated.len() {
+            self.prune_idle_default_motion(node);
             return Ok(());
         }
         let state = SequenceState {
-            steps: validated,
+            steps: Arc::from(validated),
             index,
             from,
             elapsed: 0.0,
@@ -906,6 +954,7 @@ impl HudAnimator {
         }
         self.tracks.remove(&key);
         if (f64::from(start) - f64::from(target)).abs() < f64::from(SPRING_POSITION_EPSILON) {
+            self.prune_idle_default_motion(node);
             return Ok(());
         }
         let state = SpringState {
@@ -931,32 +980,50 @@ impl HudAnimator {
         if self.paused || dt == 0.0 {
             return Ok(());
         }
-        let mut outcomes = Vec::with_capacity(self.tracks.len());
-        for (&(node, property), track) in &self.tracks {
-            let current = self
-                .motions
-                .get(&node)
-                .map_or_else(|| property.default_value(), |motion| motion.get(property));
-            let outcome = match track {
-                Track::Tween(tween) => step_tween(tween, property, dt)?,
-                Track::Sequence(sequence) => step_sequence(sequence, property, current, dt)?,
-                Track::Spring(spring) => step_spring(spring, property, dt)?,
-            };
-            outcomes.push(((node, property), outcome));
-        }
-        for ((node, property), outcome) in outcomes {
-            if let Some(motion) = self.motions.get_mut(&node) {
-                write_property(motion, property, outcome.value);
+        self.staging.clear();
+        {
+            let tracks = &self.tracks;
+            let motions = &self.motions;
+            let staging = &mut self.staging;
+            for (&(node, property), track) in tracks {
+                let current = motions
+                    .get(&node)
+                    .map_or_else(|| property.default_value(), |motion| motion.get(property));
+                let outcome = match track {
+                    Track::Tween(tween) => step_tween(tween, property, dt)?,
+                    Track::Sequence(sequence) => step_sequence(sequence, property, current, dt)?,
+                    Track::Spring(spring) => step_spring(spring, property, dt)?,
+                };
+                debug_assert!(staging.len() < staging.capacity());
+                staging.push(((node, property), outcome));
             }
-            match outcome.track {
+        }
+        for index in 0..self.staging.len() {
+            let ((node, property), value, next_track) = {
+                let (key, outcome) = &mut self.staging[index];
+                (*key, outcome.value, outcome.track.take())
+            };
+            debug_assert!(
+                self.motions.contains_key(&node),
+                "active track must have motion state for node"
+            );
+            let motion = self.motions.entry(node).or_default();
+            write_property(motion, property, value);
+            match next_track {
                 Some(track) => {
                     self.tracks.insert((node, property), track);
                 }
                 None => {
                     self.tracks.remove(&(node, property));
+                    if !node_has_tracks(&self.tracks, node) {
+                        if self.motions.get(&node).is_some_and(HudMotion::is_default) {
+                            self.motions.remove(&node);
+                        }
+                    }
                 }
             }
         }
+        self.staging.clear();
         Ok(())
     }
 
@@ -2551,6 +2618,82 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.motion(node_a).opacity, 0.0);
         assert_eq!(first.motion(node_a).offset[0], 20.0);
+    }
+
+    #[test]
+    fn zero_duration_non_default_tweens_respect_motion_node_limit() {
+        let (_, ids) = tree_with_nodes(MAX_ANIMATED_NODES + 2);
+        let mut animator = HudAnimator::new();
+        for node in ids.iter().take(MAX_ANIMATED_NODES).copied() {
+            animator
+                .tween(node, HudProperty::Opacity, 0.5, 0.0, Easing::Linear)
+                .unwrap();
+        }
+        assert_eq!(animator.active_count(), 0);
+
+        let before = animator.clone();
+        let extra = ids[MAX_ANIMATED_NODES];
+        let err = animator
+            .tween(extra, HudProperty::OffsetX, 10.0, 0.0, Easing::Linear)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HudAnimError::TooManyAnimations {
+                limit: MAX_ANIMATED_NODES,
+                ..
+            }
+        ));
+        // Failed call must not partially mutate state.
+        assert_eq!(animator, before);
+        assert_eq!(animator.motion(extra), HudMotion::default());
+        assert_eq!(animator.motion(ids[0]).opacity, 0.5);
+    }
+
+    #[test]
+    fn sequence_boundary_keeps_normalized_target() {
+        let node = single_node();
+        let mut animator = HudAnimator::new();
+        animator
+            .sequence(
+                node,
+                HudProperty::Opacity,
+                &[(2.0, 0.1, Easing::Linear), (0.5, 0.1, Easing::Linear)],
+            )
+            .unwrap();
+        // Crossing first segment boundary should keep normalized opacity (clamped to 1.0).
+        animator.update(0.1).unwrap();
+        let motion = animator.motion(node);
+        assert_eq!(motion.opacity, 1.0);
+        animator.update(0.1).unwrap();
+        assert_eq!(animator.motion(node).opacity, 0.5);
+    }
+
+    #[test]
+    fn sequence_float_boundary_does_not_overflow() {
+        let node = single_node();
+        let mut animator = HudAnimator::new();
+        animator
+            .sequence(
+                node,
+                HudProperty::OffsetX,
+                &[
+                    (1.0, 0.1, Easing::Linear),
+                    (2.0, 0.1, Easing::Linear),
+                    (3.0, 0.1, Easing::Linear),
+                ],
+            )
+            .unwrap();
+        // Accumulate float steps around a segment boundary.
+        for _ in 0..3 {
+            animator.update(0.1).unwrap();
+        }
+        // At/after first boundary this must continue deterministically (no NumericOverflow).
+        assert!(animator.motion(node).offset[0].is_finite());
+        animator.update(0.1).unwrap();
+        animator.update(0.1).unwrap();
+        animator.update(0.1).unwrap();
+        assert_eq!(animator.motion(node).offset[0], 3.0);
+        assert_eq!(animator.active_count(), 0);
     }
 
     #[test]

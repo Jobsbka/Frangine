@@ -162,8 +162,20 @@ pub fn layout_linear(
     for size in sizes {
         positions.push(cursor);
         match direction {
-            LayoutDirection::Horizontal => cursor[0] += size[0] + spacing,
-            LayoutDirection::Vertical => cursor[1] += size[1] + spacing,
+            LayoutDirection::Horizontal => {
+                let next = cursor[0] + size[0] + spacing;
+                if !next.is_finite() {
+                    return Err(UiError::InvalidGeometry);
+                }
+                cursor[0] = next;
+            }
+            LayoutDirection::Vertical => {
+                let next = cursor[1] + size[1] + spacing;
+                if !next.is_finite() {
+                    return Err(UiError::InvalidGeometry);
+                }
+                cursor[1] = next;
+            }
         }
     }
     Ok(positions)
@@ -572,5 +584,17 @@ mod tests {
 
         let repeated = layout_text(&font, "A AVV", 100.0, Some(170.0)).unwrap();
         assert_eq!(tail, repeated);
+    }
+
+    #[test]
+    fn layout_linear_rejects_cursor_overflow() {
+        let err = layout_linear(
+            [f32::MAX, 0.0],
+            &[[f32::MAX, 1.0]],
+            1.0,
+            LayoutDirection::Horizontal,
+        )
+        .unwrap_err();
+        assert_eq!(err, UiError::InvalidGeometry);
     }
 }

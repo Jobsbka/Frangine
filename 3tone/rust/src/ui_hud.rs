@@ -799,21 +799,24 @@ impl HudTree {
     }
 
     fn free_subtree(&mut self, index: u32) {
-        let children = {
-            let Some(slot) = self.slots.get_mut(index as usize) else {
-                return;
+        let mut stack = vec![index];
+        while let Some(current) = stack.pop() {
+            let children = {
+                let Some(slot) = self.slots.get_mut(current as usize) else {
+                    continue;
+                };
+                let Some(node) = slot.node.take() else {
+                    continue;
+                };
+                slot.generation = next_generation(slot.generation);
+                slot.next_free = self.free_head;
+                self.free_head = Some(current);
+                node.children
             };
-            let Some(node) = slot.node.take() else {
-                return;
-            };
-            slot.generation = next_generation(slot.generation);
-            slot.next_free = self.free_head;
-            self.free_head = Some(index);
-            node.children
-        };
-        self.live = self.live.saturating_sub(1);
-        for child in children {
-            self.free_subtree(child.index);
+            self.live = self.live.saturating_sub(1);
+            for child in children {
+                stack.push(child.index);
+            }
         }
     }
 
@@ -1512,13 +1515,25 @@ fn build_parsed_subtree(
     let record = parsed
         .get(index)
         .ok_or_else(|| invalid_json("internal parsed node index out of range"))?;
-    let id = tree.add_node(parent, record.spec.clone())?;
+    let root_id = tree.add_node(parent, record.spec.clone())?;
+    let mut stack: Vec<(HudNodeId, usize)> = Vec::new();
     if let Some(list) = children.get(index) {
-        for &child_index in list {
-            build_parsed_subtree(tree, child_index, Some(id), parsed, children)?;
+        for &child_index in list.iter().rev() {
+            stack.push((root_id, child_index));
         }
     }
-    Ok(id)
+    while let Some((parent_id, child_index)) = stack.pop() {
+        let record = parsed
+            .get(child_index)
+            .ok_or_else(|| invalid_json("internal parsed node index out of range"))?;
+        let id = tree.add_node(Some(parent_id), record.spec.clone())?;
+        if let Some(list) = children.get(child_index) {
+            for &grandchild in list.iter().rev() {
+                stack.push((id, grandchild));
+            }
+        }
+    }
+    Ok(root_id)
 }
 
 fn align_to_json(align: HudAlign) -> JsonValue {
