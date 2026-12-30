@@ -4,6 +4,12 @@
 //! material); animated props (banners, lever, gate, portal disc/ring, bridge, cat flap,
 //! bell, rune plaques, characters) are individual indexed draws. All meshes and
 //! textures are generated in code — no external assets are required.
+//!
+//! The mirror pool is rendered with a real planar reflection pass (REND-008): a
+//! half-resolution offscreen target is filled from the reflected camera, then the
+//! water disc samples it projectively with time/pulse-driven distortion and fresnel.
+//! If the backend cannot create the target or execute the reflection shader, the
+//! renderer falls back to the stylised procedural mirror texture without failing.
 
 use std::f32::consts::PI;
 
@@ -12,17 +18,19 @@ use threetone::ga::Motor;
 use threetone::net::PlayerState;
 use threetone::particles::ParticleInstance;
 use threetone::render::{
-    identity, Camera, CommandBuffer, DrawCommand, Mat4, Material, RenderLighting, Renderer,
+    identity, reflected_view_matrix, reflected_view_projection, Camera, CommandBuffer, DrawCommand,
+    Mat4, Material, ReflectionPlane, ReflectionSurfaceParams, RenderLighting, Renderer,
 };
 use threetone::resource::{ResourceArena, ResourceHandle};
 
 use crate::gfx::{hex_rgb, motor_pose, normalize3, MeshBuilder, V3};
+use crate::hud::{WINDOW_HEIGHT, WINDOW_WIDTH};
 use crate::location::{
     bridge_lift, gate_lift, lever_angle, WorldState, BELL_POS, BOOST_ZONE, BRAZIERS, BRIDGE_CENTER,
     CAT_FLAP_HINGE, CAT_FLAP_Z, CRYSTAL_CENTER, FLOOR_HALF, GATE_X, GATE_Z, LEVER_PIVOT, LEVER_POS,
-    NORTH_WALL_HEIGHT, POOL_CENTER, POOL_RADIUS, POOL_RUNE_RING_Y, PORTAL_APERTURE_CENTER,
-    PORTAL_APERTURE_R, PORTAL_INNER_R, PORTAL_OUTER_R, PORTAL_RING_Z, PORTAL_SPRING_Y, PORTAL_Z,
-    RUNE_POS, TORCHES, WALL_CENTER, WALL_HEIGHT,
+    NORTH_WALL_HEIGHT, POOL_CENTER, POOL_RADIUS, POOL_RUNE_RING_Y, POOL_SURFACE_Y,
+    PORTAL_APERTURE_CENTER, PORTAL_APERTURE_R, PORTAL_INNER_R, PORTAL_OUTER_R, PORTAL_RING_Z,
+    PORTAL_SPRING_Y, PORTAL_Z, RUNE_POS, TORCHES, WALL_CENTER, WALL_HEIGHT,
 };
 use crate::textures::{
     ProceduralTextures, ATLAS_CLOTH, ATLAS_DARK, ATLAS_GOLD, ATLAS_STEEL, KITTEN_DARK, KITTEN_FUR,
@@ -65,8 +73,22 @@ const MAT_PARTICLE: usize = 15;
 const MAT_COALS: usize = 16;
 const MAT_NEON: usize = 17;
 const MAT_TEAL_GLOW: usize = 18;
+/// Deep-teal water body mixed in by fresnel on the planar reflection surface.
+const MAT_REFLECTION: usize = 19;
+/// Soft emissive rune band drawn on the water rim (not blown out like `MAT_RUNE`).
+const MAT_POOL_RUNE: usize = 20;
 
 const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// Offscreen target for the mirror-pool reflection pass (below the 1100×720 window,
+/// near the upper end of the 512–960 half-resolution budget for a crisp mirror).
+const REFLECTION_WIDTH: u32 = 960;
+const REFLECTION_HEIGHT: u32 = 630;
+const MAIN_CLEAR_COLOR: [f32; 4] = [0.035, 0.045, 0.085, 1.0];
+/// Small bias that keeps every water-surface fragment safely above the shader clip
+/// plane (geometry lies exactly on the reflection plane; exact-boundary interpolation
+/// can flip the sign per pixel and punch speckled holes through the mirror).
+const REFLECTION_CLIP_BIAS: f32 = 0.0015;
 
 fn texture_assets() -> Result<Vec<TextureAsset>, String> {
     let t = ProceduralTextures::build()?;
@@ -175,6 +197,14 @@ fn material_defs() -> Vec<MaterialDef> {
             albedo: [0.30, 0.95, 0.84, 1.0],
             texture: None,
         },
+        MaterialDef {
+            albedo: [0.055, 0.165, 0.215, 1.0],
+            texture: None,
+        },
+        MaterialDef {
+            albedo: [1.12, 1.24, 1.22, 1.0],
+            texture: Some(TEX_RUNE_RING),
+        },
     ]
 }
 
@@ -190,6 +220,9 @@ struct StaticBatch {
     mesh: ResourceHandle,
     material: ResourceHandle,
     indices: u32,
+    /// The paving batch contains the below-water floor slab, so it is omitted from
+    /// the reflected pass instead of occluding the underground reflection camera.
+    include_in_reflection: bool,
 }
 
 struct DynamicMesh {
@@ -208,7 +241,10 @@ struct DynamicHandles {
     gate_metal: DynamicMesh,
     portal_disc: DynamicMesh,
     portal_ring: DynamicMesh,
+    pool_surface: DynamicMesh,
+    pool_rune_rim: DynamicMesh,
     pool_ring: DynamicMesh,
+    spirit_crystal: DynamicMesh,
     rune_overlay: DynamicMesh,
     bridge: DynamicMesh,
     bridge_glow: DynamicMesh,
@@ -229,6 +265,10 @@ struct DynamicMaterials {
     portal_idle: ResourceHandle,
     portal_active: ResourceHandle,
     rune: ResourceHandle,
+    pool_rune: ResourceHandle,
+    crystal: ResourceHandle,
+    mirror: ResourceHandle,
+    reflection: ResourceHandle,
     neon: ResourceHandle,
     particle: ResourceHandle,
 }
@@ -246,6 +286,8 @@ pub struct SceneResources {
     dynamic_materials: DynamicMaterials,
     particle_batch: ResourceHandle,
     particle_support: bool,
+    reflection_target: ResourceHandle,
+    reflection_enabled: bool,
 }
 
 fn push_mesh(
@@ -296,7 +338,7 @@ impl SceneResources {
         let mut batches = StaticBatches::new();
         build_courtyard(&mut batches)?;
         let mut static_batches = Vec::new();
-        for (builder, mat_index, label) in batches.take() {
+        for (builder, mat_index, label, include_in_reflection) in batches.take() {
             if builder.vertex_count() == 0 {
                 continue;
             }
@@ -312,6 +354,7 @@ impl SceneResources {
                 mesh: mesh_handle,
                 material,
                 indices,
+                include_in_reflection,
             });
         }
 
@@ -372,11 +415,29 @@ impl SceneResources {
                 &mut mesh_handles,
                 build_portal_ring_mesh()?,
             )?,
+            pool_surface: make_dyn(
+                &mut arena,
+                &mut meshes,
+                &mut mesh_handles,
+                build_pool_surface_mesh()?,
+            )?,
+            pool_rune_rim: make_dyn(
+                &mut arena,
+                &mut meshes,
+                &mut mesh_handles,
+                build_pool_rune_rim_mesh()?,
+            )?,
             pool_ring: make_dyn(
                 &mut arena,
                 &mut meshes,
                 &mut mesh_handles,
                 build_pool_ring_mesh()?,
+            )?,
+            spirit_crystal: make_dyn(
+                &mut arena,
+                &mut meshes,
+                &mut mesh_handles,
+                build_spirit_crystal_mesh()?,
             )?,
             rune_overlay: make_dyn(
                 &mut arena,
@@ -408,10 +469,15 @@ impl SceneResources {
             portal_idle: m[MAT_PORTAL_IDLE],
             portal_active: m[MAT_PORTAL_ACTIVE],
             rune: m[MAT_RUNE],
+            pool_rune: m[MAT_POOL_RUNE],
+            crystal: m[MAT_CRYSTAL],
+            mirror: m[MAT_MIRROR],
+            reflection: m[MAT_REFLECTION],
             neon: m[MAT_NEON],
             particle: m[MAT_PARTICLE],
         };
         let particle_batch = insert_handle(&mut arena)?;
+        let reflection_target = insert_handle(&mut arena)?;
 
         Ok(Self {
             uploaded: false,
@@ -426,7 +492,21 @@ impl SceneResources {
             dynamic_materials,
             particle_batch,
             particle_support: false,
+            reflection_target,
+            reflection_enabled: false,
         })
+    }
+
+    /// Whether the live planar reflection pass is active (false = stylised fallback).
+    #[must_use]
+    pub fn reflection_active(&self) -> bool {
+        self.reflection_enabled
+    }
+
+    /// Pixel size of the offscreen reflection target.
+    #[must_use]
+    pub const fn reflection_size() -> (u32, u32) {
+        (REFLECTION_WIDTH, REFLECTION_HEIGHT)
     }
 
     fn upload(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
@@ -473,6 +553,19 @@ impl SceneResources {
             }
             Err(error) => return Err(format!("загрузка партикл-батча: {error}")),
         };
+        self.reflection_enabled = match renderer.upload_render_target(
+            self.reflection_target,
+            REFLECTION_WIDTH,
+            REFLECTION_HEIGHT,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "lan_demo: planar reflection недоступен ({error}); используется стилизованный бассейн"
+                );
+                false
+            }
+        };
         self.uploaded = true;
         Ok(())
     }
@@ -516,44 +609,45 @@ impl SceneResources {
             particle_count,
             commands,
         )?;
-        renderer
-            .submit(commands.commands())
-            .map_err(|error| format!("отрисовка сцены: {error}"))
+        match renderer.submit(commands.commands()) {
+            Ok(()) => Ok(()),
+            Err(error) if self.reflection_enabled => {
+                // Runtime fallback: e.g. the planar reflection shader is unavailable or
+                // the render target cannot be bound. Re-record the frame without the
+                // reflection pass using the original procedural mirror texture.
+                eprintln!(
+                    "lan_demo: planar reflection pass не выполнился ({error}); fallback на стилизованный бассейн"
+                );
+                self.reflection_enabled = false;
+                self.record_frame(
+                    world,
+                    time,
+                    knight,
+                    kitten,
+                    local_slot,
+                    hide_local_knight,
+                    camera,
+                    lighting,
+                    particle_count,
+                    commands,
+                )?;
+                renderer
+                    .submit(commands.commands())
+                    .map_err(|error| format!("отрисовка сцены: {error}"))
+            }
+            Err(error) => Err(format!("отрисовка сцены: {error}")),
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_frame(
+    fn draw_static(
         &self,
-        world: &WorldState,
-        time: f32,
-        knight: &PlayerState,
-        kitten: &PlayerState,
-        local_slot: u8,
-        hide_local_knight: bool,
-        camera: &Camera,
-        lighting: &RenderLighting,
-        particle_count: u32,
         commands: &mut CommandBuffer,
+        reflection_pass: bool,
     ) -> Result<(), String> {
-        let t = if time.is_finite() { time.max(0.0) } else { 0.0 };
-        commands.begin().map_err(|error| error.to_string())?;
-        push_command(
-            commands,
-            DrawCommand::Clear {
-                color: [0.035, 0.045, 0.085, 1.0],
-                depth: 1.0,
-            },
-        )?;
-        push_command(
-            commands,
-            DrawCommand::SetCamera {
-                view: *camera.view(),
-                projection: *camera.projection(),
-            },
-        )?;
-        push_command(commands, DrawCommand::SetLighting(*lighting))?;
-
         for batch in &self.static_batches {
+            if reflection_pass && !batch.include_in_reflection {
+                continue;
+            }
             push_command(
                 commands,
                 DrawCommand::DrawIndexed {
@@ -564,7 +658,27 @@ impl SceneResources {
                 },
             )?;
         }
+        Ok(())
+    }
 
+    /// Draw the animated world. In the reflection pass the water surface, its rune ring
+    /// and the low bridge are skipped (they sit on/below the reflection plane and would
+    /// occlude the reflected camera), while the reflection-only "spirit layer" (rune
+    /// circles + Lior crystal) is added so the mirror shows a hidden second layer.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_world(
+        &self,
+        commands: &mut CommandBuffer,
+        world: &WorldState,
+        t: f32,
+        knight: &PlayerState,
+        kitten: &PlayerState,
+        local_slot: u8,
+        hide_local_knight: bool,
+        reflection_pass: bool,
+        reflection_draw: Option<&ReflectionDraw>,
+        particle_count: u32,
+    ) -> Result<(), String> {
         let dh = &self.dynamic_handles;
         let dm = &self.dynamic_materials;
 
@@ -637,14 +751,72 @@ impl SceneResources {
             )?;
             draw_mesh(commands, &dh.portal_ring, dm.rune, &ring_pose)?;
         }
-        if world.energy > 0.01 || world.portal_t > 0.01 {
-            let pool_pose = pivot_pose(
-                [POOL_CENTER[0], POOL_RUNE_RING_Y, POOL_CENTER[2]],
-                0.0,
-                [0.0, 1.0, 0.0],
-                t * 0.22,
-            )?;
-            draw_mesh(commands, &dh.pool_ring, dm.rune, &pool_pose)?;
+
+        if reflection_pass {
+            // Reflection-only spirit layer: concentric rune circles and a Lior crystal
+            // hovering over the basin. Only the mirrored camera sees them, so they show
+            // up as a glowing "second layer" inside the water.
+            if world.energy > 0.01 || world.portal_t > 0.01 || !world.pulses.is_empty() {
+                for (height, spin) in [(1.12_f32, t * 0.35), (1.95_f32, -t * 0.22)] {
+                    let spirit_pose = pivot_pose(
+                        [POOL_CENTER[0], height, POOL_CENTER[2]],
+                        0.0,
+                        [0.0, 1.0, 0.0],
+                        spin,
+                    )?;
+                    draw_mesh(commands, &dh.pool_ring, dm.rune, &spirit_pose)?;
+                }
+                let crystal_pose = pivot_pose(
+                    [
+                        POOL_CENTER[0],
+                        1.18 + 0.04 * (t * 1.9).sin(),
+                        POOL_CENTER[2],
+                    ],
+                    0.0,
+                    [0.0, 1.0, 0.0],
+                    t * 0.65,
+                )?;
+                draw_mesh(commands, &dh.spirit_crystal, dm.crystal, &crystal_pose)?;
+            }
+        } else {
+            // Mirror-pool water: planar reflection (REND-008) or the old procedural
+            // mirror texture as fallback.
+            if let Some(reflection) = reflection_draw {
+                push_command(
+                    commands,
+                    DrawCommand::DrawPlanarReflection {
+                        mesh: dh.pool_surface.mesh,
+                        material: dm.reflection,
+                        model: identity(),
+                        index_count: dh.pool_surface.indices,
+                        reflection_texture: reflection.target,
+                        reflection_view_projection: reflection.view_projection,
+                        clip_plane: reflection.clip_plane,
+                        params: reflection.params,
+                    },
+                )?;
+            } else {
+                push_command(
+                    commands,
+                    DrawCommand::DrawIndexed {
+                        mesh: dh.pool_surface.mesh,
+                        material: dm.mirror,
+                        model: identity(),
+                        index_count: dh.pool_surface.indices,
+                    },
+                )?;
+            }
+            if world.energy > 0.01 || world.portal_t > 0.01 {
+                // Thin soft rune band near the basin rim: keeps the mirror centre clear
+                // for the reflection while still showing resonance progress on the water.
+                let pool_pose = pivot_pose(
+                    [POOL_CENTER[0], POOL_RUNE_RING_Y, POOL_CENTER[2]],
+                    0.0,
+                    [0.0, 1.0, 0.0],
+                    t * 0.22,
+                )?;
+                draw_mesh(commands, &dh.pool_rune_rim, dm.pool_rune, &pool_pose)?;
+            }
         }
 
         // Rune stone plaques + crystals light up when the resonance wave reaches them.
@@ -659,15 +831,18 @@ impl SceneResources {
             draw_mesh(commands, &dh.rune_overlay, dm.rune, &pose)?;
         }
 
-        // Runic bridge rising from below the floor.
-        let bridge_pose = translation_pose([
-            BRIDGE_CENTER[0],
-            bridge_lift(world.bridge_t),
-            BRIDGE_CENTER[2],
-        ])?;
-        draw_mesh(commands, &dh.bridge, dm.basalt, &bridge_pose)?;
-        if world.bridge_t > 0.04 {
-            draw_mesh(commands, &dh.bridge_glow, dm.neon, &bridge_pose)?;
+        if !reflection_pass {
+            // Runic bridge rising from below the floor (skipped in the reflected pass:
+            // its rest height is below the water plane).
+            let bridge_pose = translation_pose([
+                BRIDGE_CENTER[0],
+                bridge_lift(world.bridge_t),
+                BRIDGE_CENTER[2],
+            ])?;
+            draw_mesh(commands, &dh.bridge, dm.basalt, &bridge_pose)?;
+            if world.bridge_t > 0.04 {
+                draw_mesh(commands, &dh.bridge_glow, dm.neon, &bridge_pose)?;
+            }
         }
 
         // Cat flap door (hinged on the west wall).
@@ -713,9 +888,208 @@ impl SceneResources {
                 },
             )?;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame(
+        &self,
+        world: &WorldState,
+        time: f32,
+        knight: &PlayerState,
+        kitten: &PlayerState,
+        local_slot: u8,
+        hide_local_knight: bool,
+        camera: &Camera,
+        lighting: &RenderLighting,
+        particle_count: u32,
+        commands: &mut CommandBuffer,
+    ) -> Result<(), String> {
+        let t = sanitize_time(time);
+        let main_view = *camera.view();
+        let main_projection = *camera.projection();
+
+        // Reflection matrices/parameters are computed once per frame with no heap use.
+        let (reflection_view, reflection_draw) = if self.reflection_enabled {
+            let plane = pool_reflection_plane()?;
+            let reflected_view = reflected_view_matrix(&main_view, &plane)?;
+            let reflected_vp = reflected_view_projection(&main_view, &main_projection, &plane)?;
+            let params = reflection_params(world, t)?;
+            (
+                Some(reflected_view),
+                Some(ReflectionDraw {
+                    target: self.reflection_target,
+                    view_projection: reflected_vp,
+                    clip_plane: pool_clip_plane(&plane),
+                    params,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+
+        commands.begin().map_err(|error| error.to_string())?;
+
+        if let Some(reflected_view) = reflection_view {
+            // --- Reflection pass into the offscreen target (half resolution) ---
+            push_command(
+                commands,
+                DrawCommand::SetRenderTarget(Some(self.reflection_target)),
+            )?;
+            push_command(
+                commands,
+                DrawCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: REFLECTION_WIDTH,
+                    height: REFLECTION_HEIGHT,
+                },
+            )?;
+            push_command(
+                commands,
+                DrawCommand::SetCamera {
+                    view: reflected_view,
+                    projection: main_projection,
+                },
+            )?;
+            push_command(
+                commands,
+                DrawCommand::Clear {
+                    color: MAIN_CLEAR_COLOR,
+                    depth: 1.0,
+                },
+            )?;
+            push_command(commands, DrawCommand::SetLighting(*lighting))?;
+            self.draw_static(commands, true)?;
+            self.draw_world(
+                commands,
+                world,
+                t,
+                knight,
+                kitten,
+                local_slot,
+                hide_local_knight,
+                true,
+                None,
+                particle_count,
+            )?;
+        }
+
+        // --- Main pass: always bind the default target and restore the full viewport
+        // so a failed reflection submit can never leak FBO/viewport state into the
+        // fallback pass. ---
+        push_command(commands, DrawCommand::SetRenderTarget(None))?;
+        push_command(
+            commands,
+            DrawCommand::SetViewport {
+                x: 0,
+                y: 0,
+                width: WINDOW_WIDTH,
+                height: WINDOW_HEIGHT,
+            },
+        )?;
+        push_command(
+            commands,
+            DrawCommand::SetCamera {
+                view: main_view,
+                projection: main_projection,
+            },
+        )?;
+        push_command(
+            commands,
+            DrawCommand::Clear {
+                color: MAIN_CLEAR_COLOR,
+                depth: 1.0,
+            },
+        )?;
+        push_command(commands, DrawCommand::SetLighting(*lighting))?;
+        self.draw_static(commands, false)?;
+        self.draw_world(
+            commands,
+            world,
+            t,
+            knight,
+            kitten,
+            local_slot,
+            hide_local_knight,
+            false,
+            reflection_draw.as_ref(),
+            particle_count,
+        )?;
         commands.end().map_err(|error| error.to_string())?;
         Ok(())
     }
+}
+
+/// Coplanar data for drawing the mirror-pool surface with the reflection target.
+#[derive(Clone, Copy)]
+struct ReflectionDraw {
+    target: ResourceHandle,
+    view_projection: Mat4,
+    clip_plane: [f32; 4],
+    params: ReflectionSurfaceParams,
+}
+
+fn sanitize_time(time: f32) -> f32 {
+    if time.is_finite() {
+        time.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn pool_reflection_plane() -> Result<ReflectionPlane, String> {
+    ReflectionPlane::from_normal_point(
+        [0.0, 1.0, 0.0],
+        [POOL_CENTER[0], POOL_SURFACE_Y, POOL_CENTER[2]],
+    )
+    .map_err(|error| format!("плоскость отражения бассейна: {error}"))
+}
+
+/// Clip plane handed to `DrawPlanarReflection`: the pool plane biased slightly below
+/// the water disc so surface fragments are never discarded by rounding noise.
+fn pool_clip_plane(plane: &ReflectionPlane) -> [f32; 4] {
+    let mut clip = plane.as_vec4();
+    clip[3] += REFLECTION_CLIP_BIAS;
+    clip
+}
+
+/// Time-, resonance- and portal-driven water surface parameters.
+fn reflection_params(world: &WorldState, time: f32) -> Result<ReflectionSurfaceParams, String> {
+    let t = sanitize_time(time);
+    let energy = if world.energy.is_finite() {
+        world.energy.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let portal = if world.portal_t.is_finite() {
+        world.portal_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pulse_boost = world
+        .pulses
+        .iter()
+        .map(|pulse| (1.0 - pulse.fade()).clamp(0.0, 1.0).powf(1.3))
+        .fold(0.0_f32, f32::max);
+    let params = ReflectionSurfaceParams {
+        tint: [
+            (0.95 + 0.06 * portal).clamp(0.0, 1.5),
+            (1.08 + 0.04 * energy).clamp(0.0, 1.5),
+            1.18,
+            1.0,
+        ],
+        // Gentle baseline ripple keeps the geometrically sampled reflection readable
+        // under nearest filtering; resonance and the open Passage amplify the waves.
+        distortion: (0.0022 + 0.0040 * energy + 0.0050 * portal + 0.010 * pulse_boost)
+            .clamp(0.0, 0.02),
+        distortion_phase: t * (0.5 + 0.4 * portal),
+        fresnel: (0.30 + 0.08 * energy + 0.07 * portal).clamp(0.0, 0.75),
+    };
+    params
+        .validate()
+        .map_err(|error| format!("параметры отражения бассейна: {error}"))?;
+    Ok(params)
 }
 
 fn translation_pose(pos: V3) -> Result<Motor, String> {
@@ -770,13 +1144,13 @@ fn draw_mesh(
 
 struct StaticBatches {
     paving: MeshBuilder,
+    pool_rim: MeshBuilder,
     wall: MeshBuilder,
     basalt: MeshBuilder,
     wood: MeshBuilder,
     metal: MeshBuilder,
     gold: MeshBuilder,
     crystal: MeshBuilder,
-    mirror: MeshBuilder,
     coals: MeshBuilder,
     neon: MeshBuilder,
     teal_glow: MeshBuilder,
@@ -786,32 +1160,34 @@ impl StaticBatches {
     fn new() -> Self {
         Self {
             paving: MeshBuilder::new(),
+            pool_rim: MeshBuilder::new(),
             wall: MeshBuilder::new(),
             basalt: MeshBuilder::new(),
             wood: MeshBuilder::new(),
             metal: MeshBuilder::new(),
             gold: MeshBuilder::new(),
             crystal: MeshBuilder::new(),
-            mirror: MeshBuilder::new(),
             coals: MeshBuilder::new(),
             neon: MeshBuilder::new(),
             teal_glow: MeshBuilder::new(),
         }
     }
 
-    fn take(self) -> Vec<(MeshBuilder, usize, &'static str)> {
+    fn take(self) -> Vec<(MeshBuilder, usize, &'static str, bool)> {
         vec![
-            (self.paving, MAT_PAVING, "мощение"),
-            (self.wall, MAT_STONE_WALL, "стены"),
-            (self.basalt, MAT_BASALT, "базальт"),
-            (self.wood, MAT_WOOD, "дерево"),
-            (self.metal, MAT_METAL, "металл"),
-            (self.gold, MAT_GOLD, "золото"),
-            (self.crystal, MAT_CRYSTAL, "кристаллы"),
-            (self.mirror, MAT_MIRROR, "зеркало"),
-            (self.coals, MAT_COALS, "угли"),
-            (self.neon, MAT_NEON, "неон"),
-            (self.teal_glow, MAT_TEAL_GLOW, "бирюзовое свечение"),
+            // The floor slab and the pool rim sit on/below the water plane, so they are
+            // skipped while rendering the reflected-camera image.
+            (self.paving, MAT_PAVING, "мощение", false),
+            (self.pool_rim, MAT_BASALT, "обод бассейна", false),
+            (self.wall, MAT_STONE_WALL, "стены", true),
+            (self.basalt, MAT_BASALT, "базальт", true),
+            (self.wood, MAT_WOOD, "дерево", true),
+            (self.metal, MAT_METAL, "металл", true),
+            (self.gold, MAT_GOLD, "золото", true),
+            (self.crystal, MAT_CRYSTAL, "кристаллы", true),
+            (self.coals, MAT_COALS, "угли", true),
+            (self.neon, MAT_NEON, "неон", true),
+            (self.teal_glow, MAT_TEAL_GLOW, "бирюзовое свечение", true),
         ]
     }
 }
@@ -983,8 +1359,9 @@ fn build_courtyard(b: &mut StaticBatches) -> Result<(), String> {
     b.metal
         .push_box([8.24, 2.84, 1.7], [0.08, 0.08, 2.0], None, FULL_UV)?;
 
-    // Mirror pool rim + gold studs.
-    b.basalt.push_ring(
+    // Mirror pool rim + gold studs. The rim is its own batch so the reflection pass can
+    // skip it together with the floor (both lie at/under the reflection plane).
+    b.pool_rim.push_ring(
         [POOL_CENTER[0], 0.035, POOL_CENTER[2]],
         [0.0, 1.0, 0.0],
         POOL_RADIUS,
@@ -1001,15 +1378,6 @@ fn build_courtyard(b: &mut StaticBatches) -> Result<(), String> {
         b.gold
             .push_box([x, 0.055, z], [0.13, 0.045, 0.13], None, FULL_UV)?;
     }
-    // Mirror disc itself.
-    b.mirror.push_disc(
-        [POOL_CENTER[0], 0.022, POOL_CENTER[2]],
-        [0.0, 1.0, 0.0],
-        POOL_RADIUS,
-        40,
-        FULL_UV,
-    )?;
-
     // --- Portal (north wall): basalt arch, jambs, keystone --------------
     b.basalt.push_arch(
         0.0,
@@ -1516,16 +1884,71 @@ fn build_portal_ring_mesh() -> Result<MeshAsset, String> {
     b.finish()
 }
 
+/// Reflection-only inner rune sigil ring (spirit layer above the water).
 fn build_pool_ring_mesh() -> Result<MeshAsset, String> {
     let mut b = MeshBuilder::new();
     b.push_ring(
         [0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
-        0.92,
-        1.34,
+        0.46,
+        0.82,
         40,
         true,
-        1.34 * 0.5 / 0.44,
+        0.82 * 0.5 / 0.44,
+        FULL_UV,
+    )?;
+    b.finish()
+}
+
+/// Thin rune band near the pool rim drawn in the main pass over the water surface.
+fn build_pool_rune_rim_mesh() -> Result<MeshAsset, String> {
+    let mut b = MeshBuilder::new();
+    b.push_ring(
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        1.08,
+        1.36,
+        48,
+        true,
+        1.36 * 0.5 / 0.45,
+        FULL_UV,
+    )?;
+    b.finish()
+}
+
+/// Water / mirror surface disc (world-space geometry on the reflection plane).
+fn build_pool_surface_mesh() -> Result<MeshAsset, String> {
+    let mut b = MeshBuilder::new();
+    b.push_disc(
+        [POOL_CENTER[0], POOL_SURFACE_Y, POOL_CENTER[2]],
+        [0.0, 1.0, 0.0],
+        POOL_RADIUS,
+        48,
+        FULL_UV,
+    )?;
+    b.finish()
+}
+
+/// Floating Lior crystal that exists only in the reflection pass ("second layer").
+fn build_spirit_crystal_mesh() -> Result<MeshAsset, String> {
+    let mut b = MeshBuilder::new();
+    b.push_crystal([0.0, 0.0, 0.0], 0.16, 0.52, 6, 0.35, [0.02, 0.0], FULL_UV)?;
+    b.push_crystal(
+        [0.14, 0.0, 0.06],
+        0.07,
+        0.26,
+        5,
+        1.1,
+        [-0.03, 0.02],
+        FULL_UV,
+    )?;
+    b.push_crystal(
+        [-0.13, 0.0, -0.05],
+        0.06,
+        0.22,
+        5,
+        2.0,
+        [0.02, -0.02],
         FULL_UV,
     )?;
     b.finish()
@@ -1591,11 +2014,180 @@ fn build_bell_meshes() -> Result<(MeshAsset, MeshAsset), String> {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct MockRenderer {
+        allow_target: bool,
+        fail_planar_once: bool,
+        uploaded_target: Option<(ResourceHandle, u32, u32)>,
+        mirror_material: Option<ResourceHandle>,
+        reflection_target_submissions: usize,
+        planar_draws: usize,
+        mirror_draws: usize,
+        default_target_binds: usize,
+        viewports: Vec<(u32, u32)>,
+        submitted_frames: usize,
+    }
+
+    impl Renderer for MockRenderer {
+        fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String> {
+            if self.fail_planar_once
+                && commands
+                    .iter()
+                    .any(|c| matches!(c, DrawCommand::DrawPlanarReflection { .. }))
+            {
+                self.fail_planar_once = false;
+                return Err("simulated planar reflection shader failure".into());
+            }
+            self.submitted_frames += 1;
+            for command in commands {
+                match command {
+                    DrawCommand::SetRenderTarget(Some(handle))
+                        if self.uploaded_target.map(|(h, _, _)| h) == Some(*handle) =>
+                    {
+                        self.reflection_target_submissions += 1;
+                    }
+                    DrawCommand::SetRenderTarget(None) => self.default_target_binds += 1,
+                    DrawCommand::SetViewport { width, height, .. } => {
+                        self.viewports.push((*width, *height));
+                    }
+                    DrawCommand::DrawPlanarReflection { .. } => self.planar_draws += 1,
+                    DrawCommand::DrawIndexed { material, .. }
+                        if Some(*material) == self.mirror_material =>
+                    {
+                        self.mirror_draws += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        fn end_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_texture(
+            &mut self,
+            _handle: ResourceHandle,
+            _texture: &TextureAsset,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_mesh(
+            &mut self,
+            _handle: ResourceHandle,
+            _mesh: &MeshAsset,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_material(
+            &mut self,
+            _handle: ResourceHandle,
+            _material: &Material,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_particle_batch(
+            &mut self,
+            _handle: ResourceHandle,
+            _capacity: usize,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_render_target(
+            &mut self,
+            handle: ResourceHandle,
+            width: u32,
+            height: u32,
+        ) -> Result<(), String> {
+            if self.allow_target {
+                self.uploaded_target = Some((handle, width, height));
+                Ok(())
+            } else {
+                Err("renderer does not support offscreen render targets".into())
+            }
+        }
+    }
+
+    fn test_camera() -> Camera {
+        let mut camera = Camera::default();
+        camera
+            .set_perspective(
+                75.0_f32.to_radians(),
+                WINDOW_WIDTH as f32 / WINDOW_HEIGHT as f32,
+                0.1,
+                120.0,
+            )
+            .expect("perspective");
+        camera
+            .look_at([0.0, 1.8, 3.0], [0.0, 0.6, -2.4], [0.0, 1.0, 0.0])
+            .expect("look_at");
+        camera
+    }
+
+    fn test_players() -> (PlayerState, PlayerState) {
+        (
+            PlayerState {
+                slot: 0,
+                position: [-1.5, 0.0, 0.0],
+                velocity_y: 0.0,
+                yaw: 0.0,
+                grounded: true,
+            },
+            PlayerState {
+                slot: 1,
+                position: [1.5, 0.0, 0.0],
+                velocity_y: 0.0,
+                yaw: 0.0,
+                grounded: true,
+            },
+        )
+    }
+
+    fn run_mock_render(allow_target: bool, fail_planar: bool) -> (MockRenderer, SceneResources) {
+        let mut resources = SceneResources::new().expect("resources");
+        let mut mock = MockRenderer {
+            allow_target,
+            fail_planar_once: fail_planar,
+            mirror_material: Some(resources.dynamic_materials.mirror),
+            ..MockRenderer::default()
+        };
+        let (knight, kitten) = test_players();
+        let world = WorldState::new();
+        let lighting = crate::fx::build_lighting(&world, 0.5).expect("lighting");
+        let camera = test_camera();
+        let mut commands = CommandBuffer::default();
+        resources
+            .render(
+                &mut mock,
+                &world,
+                0.5,
+                &knight,
+                &kitten,
+                0,
+                false,
+                &camera,
+                &[],
+                &lighting,
+                &mut commands,
+            )
+            .expect("render");
+        (mock, resources)
+    }
+
     #[test]
     fn scene_resources_build_all_procedural_assets() {
         let resources = SceneResources::new().expect("resources");
         assert_eq!(resources.textures.len(), 14);
-        assert_eq!(resources.materials.len(), 19);
+        assert_eq!(resources.materials.len(), 21);
         assert!(!resources.static_batches.is_empty());
         assert!(resources.static_batches.len() <= 12);
         assert!(resources.pending_meshes.len() >= 17);
@@ -1620,6 +2212,262 @@ mod tests {
                     .all(|n| (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.0).abs() < 1e-3));
             }
         }
+        // Paving (floor slab) and the pool rim are excluded from the reflected pass.
+        assert_eq!(
+            resources
+                .static_batches
+                .iter()
+                .filter(|batch| !batch.include_in_reflection)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn reflection_plane_params_and_water_mesh_are_valid() {
+        let plane = pool_reflection_plane().expect("plane");
+        assert!((plane.normal[0]).abs() < 1e-6);
+        assert!((plane.normal[1] - 1.0).abs() < 1e-6);
+        assert!((plane.normal[2]).abs() < 1e-6);
+        let pool_point = [POOL_CENTER[0], POOL_SURFACE_Y, POOL_CENTER[2]];
+        assert!(plane.signed_distance(pool_point).abs() < 1e-5);
+        let clip = pool_clip_plane(&plane);
+        assert!((clip[1] - 1.0).abs() < 1e-6);
+        assert!((clip[3] + POOL_SURFACE_Y - REFLECTION_CLIP_BIAS).abs() < 1e-5);
+        // Water fragments lie exactly on the plane; with the bias they pass the clip.
+        let water_d = clip[1] * POOL_SURFACE_Y + clip[3];
+        assert!(water_d >= REFLECTION_CLIP_BIAS * 0.5);
+        // Fragments clearly below the water are still clipped.
+        assert!(clip[1] * (POOL_SURFACE_Y - 0.01) + clip[3] < 0.0);
+        let mirrored = plane.reflect_point([POOL_CENTER[0], 1.0, POOL_CENTER[2]]);
+        assert!((mirrored[1] - (2.0 * POOL_SURFACE_Y - 1.0)).abs() < 1e-5);
+
+        let surface = build_pool_surface_mesh().expect("surface");
+        assert!(surface
+            .vertices
+            .iter()
+            .all(|v| (v.position[1] - POOL_SURFACE_Y).abs() < 1e-6));
+        assert!(surface
+            .normals()
+            .expect("normals")
+            .iter()
+            .all(|n| n[1] > 0.999));
+
+        let calm = reflection_params(&WorldState::new(), 1.0).expect("calm");
+        calm.validate().expect("calm valid");
+        assert!(calm.distortion > 0.0 && calm.distortion < 0.02);
+        assert!(calm.fresnel > 0.0 && calm.fresnel <= 1.0);
+
+        let mut storm = WorldState::new();
+        storm.energy = 1.0;
+        storm.portal_t = 1.0;
+        storm
+            .trigger_resonance(1, [0.0, 0.5, POOL_CENTER[2]])
+            .expect("pulse");
+        let rough = reflection_params(&storm, 2.0).expect("rough");
+        rough.validate().expect("rough valid");
+        assert!(rough.distortion > calm.distortion);
+        assert!(rough.fresnel > calm.fresnel);
+        assert!(rough.distortion <= 0.03);
+        assert_ne!(
+            rough.distortion_phase.to_bits(),
+            calm.distortion_phase.to_bits()
+        );
+        // Bad time must sanitize instead of producing non-finite shader params.
+        let sanitized = reflection_params(&WorldState::new(), f32::NAN).expect("sanitized");
+        sanitized.validate().expect("sanitized valid");
+        assert!(sanitized.distortion_phase.is_finite());
+    }
+
+    #[test]
+    fn reflection_pass_command_order_and_clip_plane() {
+        let mut resources = SceneResources::new().expect("resources");
+        resources.reflection_enabled = true;
+        let (knight, kitten) = test_players();
+        let mut world = WorldState::new();
+        world.energy = 1.0;
+        world.portal_t = 1.0;
+        let lighting = crate::fx::build_lighting(&world, 0.5).expect("lighting");
+        let camera = test_camera();
+        let plane = pool_reflection_plane().expect("plane");
+        let expected_view = reflected_view_matrix(camera.view(), &plane).expect("reflected view");
+        let expected_vp = reflected_view_projection(camera.view(), camera.projection(), &plane)
+            .expect("reflected view projection");
+        let mut commands = CommandBuffer::default();
+        resources
+            .record_frame(
+                &world,
+                0.5,
+                &knight,
+                &kitten,
+                0,
+                false,
+                &camera,
+                &lighting,
+                0,
+                &mut commands,
+            )
+            .expect("record");
+        let commands = commands.commands();
+        let idx_some = commands
+            .iter()
+            .position(|c| {
+                matches!(c, DrawCommand::SetRenderTarget(Some(h)) if *h == resources.reflection_target)
+            })
+            .expect("reflection target bind");
+        let idx_none = commands
+            .iter()
+            .position(|c| matches!(c, DrawCommand::SetRenderTarget(None)))
+            .expect("default target bind");
+        assert!(idx_some < idx_none, "reflection pass precedes main pass");
+
+        let refl_viewport = commands[idx_some + 1..]
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                } => Some((*width, *height)),
+                _ => None,
+            })
+            .expect("reflection viewport");
+        assert_eq!(refl_viewport, (REFLECTION_WIDTH, REFLECTION_HEIGHT));
+        let refl_camera = commands[idx_some + 1..]
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::SetCamera { view, projection } => Some((*view, *projection)),
+                _ => None,
+            })
+            .expect("reflection camera");
+        assert_eq!(refl_camera.0, expected_view);
+        assert_eq!(refl_camera.1, *camera.projection());
+
+        let main_viewport = commands[idx_none + 1..]
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                } => Some((*width, *height)),
+                _ => None,
+            })
+            .expect("main viewport restore");
+        assert_eq!(main_viewport, (WINDOW_WIDTH, WINDOW_HEIGHT));
+        let main_camera = commands[idx_none + 1..]
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::SetCamera { view, projection } => Some((*view, *projection)),
+                _ => None,
+            })
+            .expect("main camera restore");
+        assert_eq!(main_camera.0, *camera.view());
+        assert_eq!(main_camera.1, *camera.projection());
+
+        let idx_planar = commands
+            .iter()
+            .position(|c| matches!(c, DrawCommand::DrawPlanarReflection { .. }))
+            .expect("planar reflection draw");
+        assert!(
+            idx_none < idx_planar,
+            "surface samples after target is unbound"
+        );
+        match &commands[idx_planar] {
+            DrawCommand::DrawPlanarReflection {
+                material,
+                reflection_texture,
+                reflection_view_projection,
+                clip_plane,
+                params,
+                ..
+            } => {
+                assert_eq!(*material, resources.dynamic_materials.reflection);
+                assert_eq!(*reflection_texture, resources.reflection_target);
+                assert_eq!(*reflection_view_projection, expected_vp);
+                assert_eq!(*clip_plane, pool_clip_plane(&plane));
+                params.validate().expect("reflection params valid");
+            }
+            _ => unreachable!("matched DrawPlanarReflection"),
+        }
+
+        // The below-water paving slab must not be drawn in the reflected pass.
+        let paving = resources
+            .static_batches
+            .iter()
+            .find(|batch| !batch.include_in_reflection)
+            .expect("paving batch");
+        assert!(!commands[..idx_none]
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawIndexed { mesh, .. } if *mesh == paving.mesh)));
+
+        // Spirit sigil rings belong to the reflected pass only; the main pass draws the
+        // thin soft rune rim after the planar reflection surface.
+        let spirit_ring = resources.dynamic_handles.pool_ring.mesh;
+        let rune_rim = resources.dynamic_handles.pool_rune_rim.mesh;
+        assert!(commands[..idx_none]
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawIndexed { mesh, .. } if *mesh == spirit_ring)));
+        assert!(!commands[idx_none..]
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawIndexed { mesh, .. } if *mesh == spirit_ring)));
+        let idx_rim = commands
+            .iter()
+            .position(|c| matches!(c, DrawCommand::DrawIndexed { mesh, .. } if *mesh == rune_rim))
+            .expect("pool rune rim draw");
+        assert!(idx_planar < idx_rim);
+    }
+
+    #[test]
+    fn mock_render_uses_reflection_then_falls_back_cleanly() {
+        // 1) Full support: reflection target uploaded at half resolution, planar draw
+        // once, no fallback mirror draw, both viewports and default target restored.
+        let (mock, resources) = run_mock_render(true, false);
+        assert!(resources.reflection_active());
+        let (target_w, target_h) = SceneResources::reflection_size();
+        assert_eq!((target_w, target_h), (REFLECTION_WIDTH, REFLECTION_HEIGHT));
+        assert!((512..=960).contains(&target_w));
+        let screen_aspect = WINDOW_WIDTH as f32 / WINDOW_HEIGHT as f32;
+        let target_aspect = target_w as f32 / target_h as f32;
+        assert!((screen_aspect - target_aspect).abs() < 0.02);
+        assert_eq!(
+            mock.uploaded_target,
+            Some((resources.reflection_target, target_w, target_h))
+        );
+        assert_eq!(mock.planar_draws, 1);
+        assert_eq!(mock.mirror_draws, 0);
+        assert_eq!(mock.reflection_target_submissions, 1);
+        assert!(mock.default_target_binds >= 1);
+        assert!(mock
+            .viewports
+            .contains(&(REFLECTION_WIDTH, REFLECTION_HEIGHT)));
+        assert!(mock.viewports.contains(&(WINDOW_WIDTH, WINDOW_HEIGHT)));
+        assert_eq!(mock.submitted_frames, 1);
+
+        // 2) Backend rejects render targets: upload falls back to the stylised mirror,
+        // render succeeds, no reflection pass commands are issued.
+        let (mock, resources) = run_mock_render(false, false);
+        assert!(!resources.reflection_active());
+        assert_eq!(mock.uploaded_target, None);
+        assert_eq!(mock.planar_draws, 0);
+        assert_eq!(mock.mirror_draws, 1);
+        assert_eq!(mock.reflection_target_submissions, 0);
+        assert!(mock.default_target_binds >= 1);
+        assert!(mock.viewports.contains(&(WINDOW_WIDTH, WINDOW_HEIGHT)));
+        assert_eq!(mock.submitted_frames, 1);
+
+        // 3) Runtime failure of the planar draw: frame is re-recorded with fallback
+        // mirror and submitted successfully without failing the app.
+        let (mock, resources) = run_mock_render(true, true);
+        assert!(!resources.reflection_active());
+        assert!(mock.uploaded_target.is_some());
+        assert_eq!(mock.planar_draws, 0);
+        assert_eq!(mock.mirror_draws, 1);
+        assert_eq!(mock.reflection_target_submissions, 0);
+        assert_eq!(mock.submitted_frames, 1);
+        assert!(mock.viewports.contains(&(WINDOW_WIDTH, WINDOW_HEIGHT)));
     }
 
     #[test]

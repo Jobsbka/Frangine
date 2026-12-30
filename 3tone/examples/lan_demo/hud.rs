@@ -37,9 +37,9 @@ pub const SLOT_LABEL_RUNE_1: usize = 18;
 pub const SLOT_LABEL_RUNE_2: usize = 19;
 pub const SLOT_LABEL_CRYSTALS: usize = 20;
 pub const SLOT_LABEL_BOUNDARY: usize = 21;
-/// Base slot for the seven rotating lines of the right GA panel (24..=30).
+/// Base slot for the eight rotating lines of the right GA panel (24..=31).
 pub const SLOT_RIGHT_BASE: usize = 24;
-pub const SLOT_COUNT: usize = 31;
+pub const SLOT_COUNT: usize = 32;
 
 pub const COLOR_TITLE: [u8; 4] = [255, 226, 128, 255];
 pub const COLOR_TEXT: [u8; 4] = [232, 242, 255, 255];

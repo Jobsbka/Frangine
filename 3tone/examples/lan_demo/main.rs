@@ -1151,7 +1151,7 @@ impl GameApplication for LanDemoApp {
         // --- Text ------------------------------------------------------------
         let ga_state = if self.ga_vision { "ВКЛ" } else { "ВЫКЛ" };
         let camera_line = format!("{} • GA Vision: {} (F1/F2)", self.camera_label(), ga_state);
-        let right_lines: [String; 7] = [
+        let right_lines: [String; 8] = [
             format!(
                 "Резонанс: {}/3 • импульсов: {}",
                 self.world.runes_count(),
@@ -1211,6 +1211,14 @@ impl GameApplication for LanDemoApp {
                 },
                 (self.world.crystal_boost * 100.0).round() as u32
             ),
+            {
+                let (refl_w, refl_h) = render_scene::SceneResources::reflection_size();
+                if self.resources.reflection_active() {
+                    format!("Отражение: planar {refl_w}×{refl_h}")
+                } else {
+                    "Отражение: fallback стиль".to_string()
+                }
+            },
         ];
         let hint = self.world.hint_for(self.local_slot, &knight, &kitten);
         let hint_color = if self.local_slot == 0 {
@@ -1274,6 +1282,13 @@ impl GameApplication for LanDemoApp {
                 3 => COLOR_GOLD,
                 5 => {
                     if self.world.portal_active {
+                        COLOR_TEAL
+                    } else {
+                        COLOR_DIM
+                    }
+                }
+                7 => {
+                    if self.resources.reflection_active() {
                         COLOR_TEAL
                     } else {
                         COLOR_DIM

@@ -69,6 +69,8 @@ pub const BRAZIER_FIRE_Y: f32 = 1.12;
 pub const TORCHES: [V3; 2] = [[-3.8, 2.45, -7.74], [3.8, 2.45, -7.74]];
 
 pub const CRYSTAL_CENTER: V3 = [-6.4, 0.0, -4.6];
+/// Height of the mirror-pool water surface (also the planar reflection plane).
+pub const POOL_SURFACE_Y: f32 = 0.024;
 pub const POOL_RUNE_RING_Y: f32 = 0.045;
 pub const ARENA_LIMIT: f32 = 7.9;
 
