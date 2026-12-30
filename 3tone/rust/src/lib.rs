@@ -71,6 +71,7 @@ pub mod resource;
 pub mod runtime;
 pub mod shader;
 pub mod skeleton;
+pub mod skinning;
 pub mod spatial;
 pub mod types;
 pub mod ui;

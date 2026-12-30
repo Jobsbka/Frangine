@@ -1,6 +1,55 @@
 # T-072 — `skinning.rs`: CPU-эталон PGA-LBS + PGA-DQS, веса, нормали/касательные
 
-Статус: todo (готово к передаче субагенту после приёмки T-071). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 14:14 GMT+3. Возвращено: 2026-12-30 14:19 GMT+3.
+Длительность (факт): 5 мин.
+
+## Результат приёмки (T-072)
+- `skinning.rs` (новый модуль, `pub mod skinning;` в `lib.rs`):
+  `MAX_INFLUENCES=4`, `SkinningMode::{Lbs, DualQuaternion}` (Default=Lbs),
+  `SkinWeights{joints:[u16;4], weights:[f32;4]}` с
+  `canonicalize`/`from_influences` (finite/≥0, отброс ≤ EPS, слияние
+  дубликатов суставов, сортировка по весу/индексу, top-4, Σ>EPS,
+  нормализация, пустые слоты 0), `validate(joint_count)`, `rigid`, `sum`,
+  `is_empty`; `SkinningError` (LengthMismatch/InvalidWeight/
+  DegenerateWeights/InvalidJoint/DegenerateNormal/OutputTooSmall/
+  Skeleton(SkeletonError)/Ga(GaError), Display+Error+source+From,
+  Debug/Clone/PartialEq).
+- `SkinnedVertex`/`skin_vertex` (бесплатная функция-вершина) и
+  `SkinInstance`: preallocated palette/positions/normals/tangents +
+  work-буферы (транзакционность), `new`, `update_palette` (стековый staging
+  `[Motor; MAX_JOINTS]`, `palette[j]=world[j]*inv_bind[j]`, без аллокаций),
+  `skin`, `skin_with_tangents`, getters palette/positions/normals/tangents/
+  vertex_count/capacity/joint_count; в цикле по вершинам нет аллокаций/
+  Vec::push/String/HashMap/форматирования; предвалидация длин/всех весов/
+  буфера/конечности входов; ошибки не оставляют частичных мутаций.
+- PGA-LBS: позиции f64-аккумулятор Σ w·apply_point + checked f32; нормали
+  Σ w·transform_direction + normalize с детерминированным fallback на первое
+  влияние (weight>0) при вырождении (twist 180°), затем DegenerateNormal;
+  касательные — transform_direction + ортогонализация Грама–Шмидта +
+  normalize. PGA-DQS: влияния weight>0 -> `Motor::blend` (T-070 sign
+  alignment/Study projection), затем apply_point/transform_direction;
+  касательные ортогонализуются; ошибки Ga -> SkinningError::Ga.
+- Меш без нормалей: позиции обновляются, normals()/tangents() пустые,
+  буферы переиспользуются для последующих мешей с нормалями.
+- 20 тестов `skinning::` (canonicalize/tie/top-4/микровеса/дубликаты/
+  ошибки/validate/rigid; candy-wrapper oracle: LBS 90°≈0.7071r, 180°≈0;
+  DQS 90°/180°≈r; fallback нормали twist 180°; identity/bind; 1 влияние vs
+  apply_point/transform_direction; 2/3/4 влияния vs независимый эталон;
+  antipodal 2π/>180°; translation/rotation/composed; нормали/касательные
+  unit/ортогональность/degenerate; меш без нормалей; 1000 поз finite/
+  детерминизм/переиспользование буферов; LengthMismatch/InvalidJoint/
+  OutputTooSmall/InvalidWeight/DegenerateWeights/DegenerateNormal/Ga/
+  Skeleton, Display+Error+source, транзакционность);
+  `cargo test --lib skinning::` — 20 passed; `cargo test --lib` — 717
+  passed; `cargo clippy --lib --tests -- -D warnings` — 0.
+- Риски/замечания: ошибки canonicalize/validate вне контекста вершины
+  сообщают vertex=0 (как JointLimits::validate; в skin — реальный индекс);
+  касательные через отдельный skin_with_tangents (в MeshAsset касательных
+  пока нет), при отсутствии нормалей только трансформируются/нормируются;
+  `SkinInstance::new` держит work-буферы ради транзакционности (память 2×;
+  оптимизация/стриминг — позже); `MAX_INFLUENCES=4` — начальный layout,
+  расширение JOINTS_1/WEIGHTS_1 отдельно.
 Основание: `docs/ANIMATION_RESEARCH.md` §1.3–1.5, §3.3, §3.5, §7.2;
 ADR-014; T-070 (`Motor::blend`/`nlerp` в `ga.rs`, принят `93975dd`);
 T-071 (`skeleton.rs`: `SkeletonAsset`/`Pose`). Зависит от T-070/T-071.

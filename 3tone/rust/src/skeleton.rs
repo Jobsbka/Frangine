@@ -29,8 +29,10 @@ use crate::ga::{GaError, Motor};
 
 /// Maximum number of joints supported by a skeleton.
 ///
-/// The limit matches the MVP linear-blend skinning GPU palette size and keeps
-/// [`Pose::update_world`] stack usage bounded.
+/// This is the initial bounded limit matching the linear-blend skinning GPU
+/// palette size and keeping [`Pose::update_world`] stack usage bounded; it is
+/// not an architectural ceiling (larger skeletons can be supported by raising
+/// this limit together with a UBO/texture palette backend).
 pub const MAX_JOINTS: usize = 64;
 
 /// Maximum joint name length in Unicode scalar values.

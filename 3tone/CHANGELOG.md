@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- CPU skinning (`skinning.rs`, T-072): canonical top-4 `SkinWeights`,
+  `SkinInstance` with preallocated palette/position/normal/tangent buffers,
+  deterministic PGA-LBS and PGA-DQS (`Motor::blend`) kernels, tangent
+  orthogonalisation, transactional validation and candy-wrapper oracle tests.
 - PGA3D skeleton/Pose (`skeleton.rs`, T-071): immutable `SkeletonAsset`
   (topological joints, rest/bind/inverse-bind motors, limits/flags,
   validation), `RestJoint`/`from_rest_pose`, allocation-free `Pose` FK
