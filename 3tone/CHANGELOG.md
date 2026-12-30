@@ -83,6 +83,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   Russian by default (EN toggle, project language field), Russian 5x7
   Cyrillic fallback glyphs, localized arena demo UI, Cyrillic TTF shaping/
   kerning/layout tests, Cyrillic UTF-8 path save/load/content tests.
+- Russian localization layer (`locale.rs`, `ui_dialogue.rs`, `main.rs`,
+  LOC-001b): `Locale` (`Ru` default, optional `En`), `DialogueStrings`,
+  `DialogueUiConfig::for_locale`, Russian dialogue hints/errors and Russian
+  CLI help/usage/messages including `--help`.
 - Particle rendering (`shader.rs`, `render.rs`, `platform_gl.rs`, `headless.rs`,
   T-063b): `particle_billboard_shader` (textured soft sprite / untextured
   soft disc), `DrawCommand::DrawParticles`, preallocated particle batch

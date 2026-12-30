@@ -25,14 +25,48 @@ fn main() -> ExitCode {
     match run(&env::args().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("threetone: {message}");
+            eprintln!("3Tone: {message}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn help_text() -> String {
+    format!(
+        r#"3Tone — консольный инструмент движка (версия {})
+
+Использование: threetone <команда> [аргументы]
+
+Команды:
+  --help, -h                                     показать эту справку
+  --version                                      показать версию
+  validate-graph <file.json>                     проверить граф узлов
+  run-graph <file.json>                          выполнить граф узлов
+  native-smoke <frames>                          запустить окно и звук на заданном числе кадров
+  native-smoke-no-audio <frames>                 то же без звука
+  native-profile <frames>                        запустить и вывести профиль кадров
+  headless-smoke <frames>                        headless-запуск со звуком
+  headless-smoke-no-audio <frames>               headless-запуск без звука
+  headless-profile <frames>                      headless-запуск с профилем кадров
+  native-render-check                            проверить рендер в окне и закадровом буфере
+  import-texture <image> <out.3tex>              импортировать PNG/BMP/TGA в .3tex
+  export-texture <in.3tex> <out.png>             экспортировать .3tex в PNG
+  import-mesh <mesh.obj> <out.3msh>              импортировать OBJ в .3msh
+  pack <out.3pak> [name=path ...]                упаковать ассеты в .3pak
+  inspect-pack <pack.3pak>                       показать содержимое .3pak
+  unpack <pack.3pak> <dir>                       распаковать .3pak в каталог
+  render-audio <preset.json> <out.wav> <seconds> отрендерить аудиопресет в WAV
+  validate-audio-preset <preset.json>            проверить аудиопресет"#,
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{}", help_text());
+            Ok(())
+        }
         [flag] if flag == "--version" => {
             println!("threetone {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -40,7 +74,7 @@ fn run(args: &[String]) -> Result<(), String> {
         [command, path] if command == "validate-graph" => {
             let graph = load_graph(path)?;
             println!(
-                "valid graph: {} nodes, {} connections",
+                "граф корректен: узлов — {}, связей — {}",
                 graph.nodes().count(),
                 graph.connections().count()
             );
@@ -51,7 +85,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut executor = Executor::new(&graph);
             register_core_kernels(&mut executor);
             for (id, outputs) in executor.run().map_err(|error| error.to_string())? {
-                println!("node {}: {outputs:?}", id.get());
+                println!("узел {}: {outputs:?}", id.get());
             }
             Ok(())
         }
@@ -97,36 +131,37 @@ fn run(args: &[String]) -> Result<(), String> {
             run_render_audio(preset, output, duration)
         }
         [command, path] if command == "validate-audio-preset" => run_validate_audio_preset(path),
-        _ => Err(
-            "usage: threetone --version | validate-graph <file.json> | run-graph <file.json> | native-smoke <frames> | native-smoke-no-audio <frames> | native-profile <frames> | headless-smoke <frames> | headless-smoke-no-audio <frames> | headless-profile <frames> | native-render-check | import-texture <image> <out.3tex> | export-texture <in.3tex> <out.png> | import-mesh <mesh.obj> <out.3msh> | pack <out.3pak> [name=path ...] | inspect-pack <pack.3pak> | unpack <pack.3pak> <dir> | render-audio <preset.json> <out.wav> <seconds> | validate-audio-preset <preset.json>"
-                .into(),
-        ),
+        _ => Err(format!(
+            "неизвестная команда или неверные аргументы\n\n{}",
+            help_text()
+        )),
     }
 }
 
 fn run_import_texture(input: &str, output: &str) -> Result<(), String> {
     let texture = image::load_image(input)
-        .map_err(|error| format!("cannot import texture {input}: {error}"))?;
+        .map_err(|error| format!("не удалось импортировать текстуру {input}: {error}"))?;
     fs::write(output, texture.to_bytes())
-        .map_err(|error| format!("cannot write texture {output}: {error}"))?;
+        .map_err(|error| format!("не удалось записать текстуру {output}: {error}"))?;
     println!(
-        "imported texture: {}x{} -> {output}",
+        "текстура импортирована: {}x{} -> {output}",
         texture.width, texture.height
     );
     Ok(())
 }
 
 fn run_import_mesh(input: &str, output: &str) -> Result<(), String> {
-    let text =
-        fs::read_to_string(input).map_err(|error| format!("cannot read mesh {input}: {error}"))?;
+    let text = fs::read_to_string(input)
+        .map_err(|error| format!("не удалось прочитать меш {input}: {error}"))?;
     let mesh = MeshAsset::from_obj(&text)
-        .map_err(|error| format!("cannot import mesh {input}: {error}"))?;
+        .map_err(|error| format!("не удалось импортировать меш {input}: {error}"))?;
     let bytes = mesh
         .to_bytes()
-        .map_err(|error| format!("cannot encode mesh: {error}"))?;
-    fs::write(output, bytes).map_err(|error| format!("cannot write mesh {output}: {error}"))?;
+        .map_err(|error| format!("не удалось закодировать меш: {error}"))?;
+    fs::write(output, bytes)
+        .map_err(|error| format!("не удалось записать меш {output}: {error}"))?;
     println!(
-        "imported mesh: {} vertices, {} indices -> {output}",
+        "меш импортирован: {} вершин, {} индексов -> {output}",
         mesh.vertices.len(),
         mesh.indices.len()
     );
@@ -134,13 +169,14 @@ fn run_import_mesh(input: &str, output: &str) -> Result<(), String> {
 }
 
 fn run_export_texture(input: &str, output: &str) -> Result<(), String> {
-    let bytes = fs::read(input).map_err(|error| format!("cannot read texture {input}: {error}"))?;
+    let bytes = fs::read(input)
+        .map_err(|error| format!("не удалось прочитать текстуру {input}: {error}"))?;
     let texture = threetone::assets::TextureAsset::from_bytes(&bytes)
-        .map_err(|error| format!("cannot decode texture {input}: {error}"))?;
+        .map_err(|error| format!("не удалось декодировать текстуру {input}: {error}"))?;
     image::save_png(output, &texture)
-        .map_err(|error| format!("cannot write PNG {output}: {error}"))?;
+        .map_err(|error| format!("не удалось записать PNG {output}: {error}"))?;
     println!(
-        "exported texture: {}x{} -> {output}",
+        "текстура экспортирована: {}x{} -> {output}",
         texture.width, texture.height
     );
     Ok(())
@@ -148,28 +184,28 @@ fn run_export_texture(input: &str, output: &str) -> Result<(), String> {
 
 fn run_render_audio(preset: &str, output: &str, duration: &str) -> Result<(), String> {
     let preset = AudioPreset::from_file(preset)
-        .map_err(|error| format!("cannot load audio preset {preset}: {error}"))?;
+        .map_err(|error| format!("не удалось загрузить аудиопресет {preset}: {error}"))?;
     let seconds: f64 = duration
         .parse()
-        .map_err(|error| format!("invalid duration {duration}: {error}"))?;
+        .map_err(|error| format!("некорректная длительность «{duration}»: {error}"))?;
     let mut graph = preset
         .build()
-        .map_err(|error| format!("cannot build audio preset: {error}"))?;
+        .map_err(|error| format!("не удалось собрать аудиопресет: {error}"))?;
     graph
         .render_to_wav(output, seconds)
-        .map_err(|error| format!("cannot render audio {output}: {error}"))?;
-    println!("rendered {seconds}s audio -> {output}");
+        .map_err(|error| format!("не удалось отрендерить аудио {output}: {error}"))?;
+    println!("аудио отрендерено: {seconds} с -> {output}");
     Ok(())
 }
 
 fn run_validate_audio_preset(path: &str) -> Result<(), String> {
     let preset = AudioPreset::from_file(path)
-        .map_err(|error| format!("invalid audio preset {path}: {error}"))?;
+        .map_err(|error| format!("некорректный аудиопресет {path}: {error}"))?;
     let graph = preset
         .build()
-        .map_err(|error| format!("cannot build audio preset {path}: {error}"))?;
+        .map_err(|error| format!("не удалось собрать аудиопресет {path}: {error}"))?;
     println!(
-        "valid audio preset: {} stages, {} Hz, {} channels -> {} prepared stages",
+        "аудиопресет корректен: {} стадий, {} Гц, {} каналов -> {} подготовленных стадий",
         preset.stages.len(),
         preset.spec.sample_rate,
         preset.spec.channels,
@@ -186,7 +222,7 @@ enum SmokeAudio {
 
 fn parse_frames(text: &str) -> Result<usize, String> {
     text.parse::<usize>()
-        .map_err(|error| format!("invalid frame count: {error}"))
+        .map_err(|error| format!("некорректное число кадров «{text}»: {error}"))
 }
 
 /// Runs the full host stack for a bounded number of frames. The same code path works for
@@ -199,7 +235,7 @@ fn run_smoke<P: Platform>(
     profile: bool,
 ) -> Result<(), String> {
     let (window, graphics) = platform
-        .create_render_target("3Tone smoke", 640, 480)
+        .create_render_target("3Tone — smoke-проверка", 640, 480)
         .map_err(|error| error.to_string())?;
 
     let mut audio = match audio_mode {
@@ -244,18 +280,22 @@ fn run_smoke<P: Platform>(
         return Err(error);
     }
     if let Some(message) = device_error {
-        return Err(format!("audio device reported an error: {message}"));
+        return Err(format!("аудиоустройство сообщило об ошибке: {message}"));
     }
 
-    let audio_status = if audio.is_some() { "audio" } else { "no-audio" };
+    let audio_status = if audio.is_some() {
+        "со звуком"
+    } else {
+        "без звука"
+    };
     println!(
-        "smoke: presented {frames} frames on {} ({audio_status})",
+        "smoke-проверка: представлено {frames} кадров на платформе {} ({audio_status})",
         platform.name()
     );
     if let Some(profiler) = profiler.as_ref() {
         let summary = profiler.summary();
         println!(
-            "profile: {} samples, avg {:.3} ms (input {:.3}, update {:.3}, render {:.3}, present {:.3}), max {:.3} ms",
+            "профиль: {} выборок, среднее {:.3} мс (ввод {:.3}, обновление {:.3}, отрисовка {:.3}, показ {:.3}), максимум {:.3} мс",
             summary.samples,
             summary.total.average_milliseconds(),
             summary.input.average_milliseconds(),
@@ -266,7 +306,7 @@ fn run_smoke<P: Platform>(
         );
         if let Some(stats) = callback_stats {
             println!(
-                "audio profile: {} callbacks, {} frames, avg {:.1} us, max {:.3} ms",
+                "профиль звука: {} обратных вызовов, {} кадров, среднее {:.1} мкс, максимум {:.3} мс",
                 stats.callbacks,
                 stats.rendered_frames,
                 stats.average_callback_microseconds(),
@@ -284,24 +324,28 @@ fn check_scene_pixels(
     width: u32,
     height: u32,
 ) -> Result<([u8; 4], [u8; 4]), String> {
-    let width_usize = usize::try_from(width).map_err(|_| "render check width overflow")?;
-    let height_usize = usize::try_from(height).map_err(|_| "render check height overflow")?;
+    let width_usize =
+        usize::try_from(width).map_err(|_| "переполнение ширины при проверке рендера")?;
+    let height_usize =
+        usize::try_from(height).map_err(|_| "переполнение высоты при проверке рендера")?;
     let row_stride = width_usize
         .checked_mul(4)
-        .ok_or("render check row stride overflow")?;
+        .ok_or("переполнение шага строки при проверке рендера")?;
     let center_x = width_usize / 2;
     let center_y = height_usize / 2;
     let center_index = center_y
         .checked_mul(row_stride)
         .and_then(|offset| offset.checked_add(center_x.checked_mul(4)?))
-        .ok_or("render check center offset overflow")?;
+        .ok_or("переполнение смещения центра при проверке рендера")?;
     let center_end = center_index
         .checked_add(4)
-        .ok_or("render check center offset overflow")?;
+        .ok_or("переполнение конца центра при проверке рендера")?;
     let center_slice = pixels
         .get(center_index..center_end)
-        .ok_or("render check readback is too small")?;
-    let corner_slice = pixels.get(0..4).ok_or("render check readback is empty")?;
+        .ok_or("буфер чтения кадров слишком мал для проверки рендера")?;
+    let corner_slice = pixels
+        .get(0..4)
+        .ok_or("буфер чтения кадров пуст при проверке рендера")?;
     let center = [
         center_slice[0],
         center_slice[1],
@@ -319,7 +363,7 @@ fn check_scene_pixels(
     let corner_max = corner[0].max(corner[1]).max(corner[2]);
     if center_max < 200 || center_min > 160 || corner_max > 32 {
         return Err(format!(
-            "render check failed: center rgba={center:?} corner rgba={corner:?}"
+            "проверка рендера не пройдена: центр rgba={center:?}, угол rgba={corner:?}"
         ));
     }
     Ok((center, corner))
@@ -333,7 +377,7 @@ fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     const OFF_WIDTH: u32 = 128;
     const OFF_HEIGHT: u32 = 96;
     let (mut window, mut graphics) = platform
-        .create_render_target("3Tone render check", WIDTH, HEIGHT)
+        .create_render_target("3Tone — проверка рендера", WIDTH, HEIGHT)
         .map_err(|error| error.to_string())?;
     window.poll_events().map_err(|error| error.to_string())?;
     let size = window.size();
@@ -361,7 +405,7 @@ fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     let (center, corner) = check_scene_pixels(&pixels, size[0], size[1])?;
     let (off_center, off_corner) = check_scene_pixels(&off_pixels, OFF_WIDTH, OFF_HEIGHT)?;
     println!(
-        "render-check: {} default center=rgba({},{},{},{}) corner=rgba({},{},{},{}) offscreen center=rgba({},{},{},{}) corner=rgba({},{},{},{})",
+        "проверка рендера: {} основной центр=rgba({},{},{},{}) угол=rgba({},{},{},{}) закадровый центр=rgba({},{},{},{}) угол=rgba({},{},{},{})",
         platform.name(),
         center[0],
         center[1],
@@ -388,50 +432,55 @@ fn run_pack(output: &str, entries: &[String]) -> Result<(), String> {
     for entry in entries {
         let (name, path) = entry
             .split_once('=')
-            .ok_or_else(|| format!("pack entry must be name=path: {entry}"))?;
+            .ok_or_else(|| format!("элемент архива должен быть в формате имя=путь: {entry}"))?;
         let extension = Path::new(path)
             .extension()
             .and_then(|value| value.to_str())
             .map(str::to_ascii_lowercase);
         match extension.as_deref() {
             Some("png" | "bmp" | "tga") => {
-                let texture = image::load_image(path)
-                    .map_err(|error| format!("cannot import texture {path}: {error}"))?;
+                let texture = image::load_image(path).map_err(|error| {
+                    format!("не удалось импортировать текстуру {path}: {error}")
+                })?;
                 writer
                     .add_texture(name, &texture)
-                    .map_err(|error| format!("cannot pack texture {name}: {error}"))?;
+                    .map_err(|error| format!("не удалось упаковать текстуру {name}: {error}"))?;
             }
             Some("obj") => {
                 let text = fs::read_to_string(path)
-                    .map_err(|error| format!("cannot read mesh {path}: {error}"))?;
+                    .map_err(|error| format!("не удалось прочитать меш {path}: {error}"))?;
                 let mesh = MeshAsset::from_obj(&text)
-                    .map_err(|error| format!("cannot import mesh {path}: {error}"))?;
+                    .map_err(|error| format!("не удалось импортировать меш {path}: {error}"))?;
                 writer
                     .add_mesh(name, &mesh)
-                    .map_err(|error| format!("cannot pack mesh {name}: {error}"))?;
+                    .map_err(|error| format!("не удалось упаковать меш {name}: {error}"))?;
             }
             _ => {
-                let data =
-                    fs::read(path).map_err(|error| format!("cannot read blob {path}: {error}"))?;
+                let data = fs::read(path)
+                    .map_err(|error| format!("не удалось прочитать данные {path}: {error}"))?;
                 writer
                     .add_blob(name, data)
-                    .map_err(|error| format!("cannot pack blob {name}: {error}"))?;
+                    .map_err(|error| format!("не удалось упаковать данные {name}: {error}"))?;
             }
         }
     }
     let count = writer.len();
     let bytes = writer
         .build()
-        .map_err(|error| format!("cannot build pack: {error}"))?;
-    fs::write(output, &bytes).map_err(|error| format!("cannot write pack {output}: {error}"))?;
-    println!("packed {count} entries, {} bytes -> {output}", bytes.len());
+        .map_err(|error| format!("не удалось собрать архив: {error}"))?;
+    fs::write(output, &bytes)
+        .map_err(|error| format!("не удалось записать архив {output}: {error}"))?;
+    println!(
+        "упаковано записей: {count}, {} байт -> {output}",
+        bytes.len()
+    );
     Ok(())
 }
 
 fn run_inspect_pack(path: &str) -> Result<(), String> {
     let reader = PackReader::load_from_file(path)
-        .map_err(|error| format!("cannot read pack {path}: {error}"))?;
-    println!("pack: {} entries", reader.len());
+        .map_err(|error| format!("не удалось прочитать архив {path}: {error}"))?;
+    println!("архив: записей — {}", reader.len());
     for name in reader.names() {
         let kind = reader.kind(name).unwrap_or(PackKind::Blob);
         let size = reader.size(name).unwrap_or(0);
@@ -442,7 +491,7 @@ fn run_inspect_pack(path: &str) -> Result<(), String> {
 
 fn run_unpack(pack: &str, directory: &str) -> Result<(), String> {
     let reader = PackReader::load_from_file(pack)
-        .map_err(|error| format!("cannot read pack {pack}: {error}"))?;
+        .map_err(|error| format!("не удалось прочитать архив {pack}: {error}"))?;
     let root = Path::new(directory);
     let mut written = 0;
     for name in reader.names() {
@@ -455,28 +504,34 @@ fn run_unpack(pack: &str, directory: &str) -> Result<(), String> {
         };
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+                .map_err(|error| format!("не удалось создать {}: {error}", parent.display()))?;
         }
         let bytes: Vec<u8> = match kind {
             PackKind::Blob => reader
                 .read_blob(name)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| {
+                    format!("не удалось прочитать запись «{name}» из архива: {error}")
+                })?
                 .to_vec(),
             PackKind::Texture => reader
                 .read_texture(name)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| {
+                    format!("не удалось прочитать запись «{name}» из архива: {error}")
+                })?
                 .to_bytes(),
             PackKind::Mesh => reader
                 .read_mesh(name)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| {
+                    format!("не удалось прочитать запись «{name}» из архива: {error}")
+                })?
                 .to_bytes()
-                .map_err(|error| error.to_string())?,
+                .map_err(|error| format!("не удалось закодировать меш «{name}»: {error}"))?,
         };
         fs::write(&destination, bytes)
-            .map_err(|error| format!("cannot write {}: {error}", destination.display()))?;
+            .map_err(|error| format!("не удалось записать {}: {error}", destination.display()))?;
         written += 1;
     }
-    println!("unpacked {written} entries -> {directory}");
+    println!("распаковано записей: {written} -> {directory}");
     Ok(())
 }
 
@@ -484,17 +539,17 @@ fn safe_relative_path(name: &str) -> Result<std::path::PathBuf, String> {
     use std::path::Component;
     let path = Path::new(name);
     if path.is_absolute() || name.is_empty() {
-        return Err(format!("unsafe pack entry path: {name}"));
+        return Err(format!("небезопасный путь записи архива: {name}"));
     }
     let mut safe = std::path::PathBuf::new();
     for component in path.components() {
         match component {
             Component::Normal(part) => safe.push(part),
-            _ => return Err(format!("unsafe pack entry path: {name}")),
+            _ => return Err(format!("небезопасный путь записи архива: {name}")),
         }
     }
     if safe.as_os_str().is_empty() {
-        return Err(format!("unsafe pack entry path: {name}"));
+        return Err(format!("небезопасный путь записи архива: {name}"));
     }
     Ok(safe)
 }
@@ -508,19 +563,94 @@ fn kind_name(kind: PackKind) -> &'static str {
 }
 
 fn load_graph(path: &str) -> Result<Graph, String> {
-    let contents =
-        fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
-    Graph::from_json(&contents).map_err(|error| format!("invalid graph {path}: {error}"))
+    let contents = fs::read_to_string(path)
+        .map_err(|error| format!("не удалось прочитать {path}: {error}"))?;
+    Graph::from_json(&contents).map_err(|error| format!("некорректный граф {path}: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contains_cyrillic(text: &str) -> bool {
+        text.chars()
+            .any(|ch| matches!(ch, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'))
+    }
+
     #[test]
-    fn unknown_cli_command_returns_usage_error() {
-        assert!(run(&["nonsense".to_string()])
-            .unwrap_err()
-            .contains("usage:"));
+    fn unknown_cli_command_returns_russian_usage_error() {
+        let error = run(&["nonsense".to_string()]).unwrap_err();
+        assert!(error.contains("неизвестная команда"));
+        assert!(error.contains("Использование:"));
+        assert!(error.contains("--help"));
+        assert!(error.contains(&help_text()));
+        assert!(contains_cyrillic(&error));
+    }
+
+    #[test]
+    fn help_flag_prints_russian_help_for_all_commands() {
+        assert!(run(&["--help".to_string()]).is_ok());
+        assert!(run(&["-h".to_string()]).is_ok());
+        let help = help_text();
+        assert!(help.contains("Использование: threetone <команда>"));
+        assert!(help.contains("Команды:"));
+        assert!(contains_cyrillic(&help));
+        for command in [
+            "--help",
+            "-h",
+            "--version",
+            "validate-graph",
+            "run-graph",
+            "native-smoke",
+            "native-smoke-no-audio",
+            "native-profile",
+            "headless-smoke",
+            "headless-smoke-no-audio",
+            "headless-profile",
+            "native-render-check",
+            "import-texture",
+            "export-texture",
+            "import-mesh",
+            "pack",
+            "inspect-pack",
+            "unpack",
+            "render-audio",
+            "validate-audio-preset",
+        ] {
+            assert!(help.contains(command), "help missing command {command}");
+        }
+    }
+
+    #[test]
+    fn cli_argument_and_file_errors_are_russian() {
+        let frames = parse_frames("abc").unwrap_err();
+        assert!(frames.contains("некорректное число кадров"));
+        assert!(frames.contains("abc"));
+        assert!(contains_cyrillic(&frames));
+
+        let missing = temp_path("missing.json");
+        let error = run(&["validate-graph".to_string(), missing]).unwrap_err();
+        assert!(error.contains("не удалось прочитать"));
+        assert!(contains_cyrillic(&error));
+
+        let error = safe_relative_path("../evil").unwrap_err();
+        assert!(error.contains("небезопасный путь записи архива"));
+        assert!(contains_cyrillic(&error));
+
+        let error = run(&[
+            "render-audio".to_string(),
+            temp_path("p.json"),
+            temp_path("o.wav"),
+            "bad".to_string(),
+        ])
+        .unwrap_err();
+        assert!(contains_cyrillic(&error));
+        assert!(error.contains("аудиопресет"));
+    }
+
+    #[test]
+    fn version_flag_is_stable() {
+        assert!(run(&["--version".to_string()]).is_ok());
     }
 
     #[test]

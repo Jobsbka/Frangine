@@ -51,6 +51,7 @@ pub mod image;
 pub mod input;
 pub mod iso_world;
 pub mod json;
+pub mod locale;
 pub mod material;
 pub mod math;
 pub mod mesh_import;

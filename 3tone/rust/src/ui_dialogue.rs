@@ -61,6 +61,7 @@ use crate::dialogue::{
     MAX_DIALOGUE_CHOICES, MAX_DIALOGUE_TEXT_CHARS,
 };
 use crate::font::Font;
+use crate::locale::{DialogueStrings, Locale};
 use crate::ui_core::{
     ClipRect, Color, KeyCode, PointerButton, PointerId, Rect, TextureFormat, UiDrawList, UiError,
     UiQuad, UiShader, UiVertex, Vec2,
@@ -78,12 +79,12 @@ pub const DIALOGUE_ATLAS_ID_BASE: u32 = 0x0001_0000;
 pub const MAX_DIALOGUE_UI_TEXT_LINES: usize = 16;
 /// Maximum number of Unicode scalar values in one wrapped text operation.
 pub const MAX_DIALOGUE_UI_TEXT_CHARS: usize = 16_384;
-/// Label of the advance/next button.
-pub const NEXT_BUTTON_LABEL: &str = "Next";
-/// Footer hint shown while pages are being advanced.
-pub const ADVANCE_HINT: &str = "Enter / Space: next    Esc: close";
-/// Footer hint shown while choices are awaiting selection.
-pub const CHOICE_HINT: &str = "1-9: choose   Up/Down: move   Enter: confirm   Esc: close";
+/// Label of the advance/next button (Russian default, see [`DialogueStrings`]).
+pub const NEXT_BUTTON_LABEL: &str = DialogueStrings::RU.next_button_label;
+/// Footer hint shown while pages are being advanced (Russian default).
+pub const ADVANCE_HINT: &str = DialogueStrings::RU.advance_hint;
+/// Footer hint shown while choices are awaiting selection (Russian default).
+pub const CHOICE_HINT: &str = DialogueStrings::RU.choice_hint;
 
 const SLOT_SPEAKER: usize = 0;
 const SLOT_INDICATOR: usize = 1;
@@ -124,7 +125,7 @@ impl DialogueTextError {
 
 impl fmt::Display for DialogueTextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "ошибка текста диалога: {}", self.0)
     }
 }
 
@@ -190,23 +191,30 @@ pub enum DialogueUiError {
 impl fmt::Display for DialogueUiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidConfig { field, reason } => {
-                write!(f, "invalid dialogue UI config field '{field}': {reason}")
-            }
+            Self::InvalidConfig { field, reason } => write!(
+                f,
+                "недопустимое значение поля настроек диалогового UI «{field}»: {reason}"
+            ),
             Self::NonFinite { field } => {
-                write!(f, "dialogue UI value '{field}' must be finite")
+                write!(
+                    f,
+                    "значение «{field}» диалогового UI должно быть конечным числом"
+                )
             }
-            Self::ZeroViewport => f.write_str("dialogue UI viewport has no usable area"),
+            Self::ZeroViewport => {
+                f.write_str("область отображения диалогового UI не имеет полезной площади")
+            }
             Self::TextTooLong { chars, limit } => write!(
                 f,
-                "dialogue UI page text has {chars} characters, exceeding limit {limit}"
+                "текст страницы диалогового UI содержит {chars} символов при ограничении {limit}"
             ),
-            Self::TooManyChoices { count, limit } => {
-                write!(f, "dialogue UI choice count {count} exceeds limit {limit}")
-            }
-            Self::Dialogue(error) => write!(f, "dialogue session error: {error}"),
-            Self::Ui(error) => write!(f, "dialogue UI draw-list error: {error}"),
-            Self::Text(error) => write!(f, "dialogue UI text error: {error}"),
+            Self::TooManyChoices { count, limit } => write!(
+                f,
+                "число вариантов ответа диалогового UI ({count}) превышает ограничение {limit}"
+            ),
+            Self::Dialogue(error) => write!(f, "ошибка диалоговой сессии: {error}"),
+            Self::Ui(error) => write!(f, "ошибка отрисовки диалогового UI: {error}"),
+            Self::Text(error) => write!(f, "ошибка текста диалогового UI: {error}"),
         }
     }
 }
@@ -325,6 +333,8 @@ pub struct DialogueUiConfig {
     /// Base atlas id; slot `n` uses `atlas_id_base + n`. Must be non-zero and
     /// leave room for all slots.
     pub atlas_id_base: u32,
+    /// Localized user-facing strings (Russian default; see [`DialogueStrings`]).
+    pub strings: DialogueStrings,
     /// Panel background color.
     pub background: Color,
     /// Border, portrait border, and generic outline color.
@@ -403,6 +413,7 @@ impl Default for DialogueUiConfig {
             max_text_chars: MAX_DIALOGUE_TEXT_CHARS,
             max_visible_choices: 6,
             atlas_id_base: DIALOGUE_ATLAS_ID_BASE,
+            strings: DialogueStrings::RU,
             background: Color::new(18, 20, 28, 238),
             border: Color::new(116, 136, 168, 255),
             text: Color::new(238, 241, 248, 255),
@@ -432,6 +443,18 @@ impl Default for DialogueUiConfig {
 }
 
 impl DialogueUiConfig {
+    /// Default configuration with user-facing strings for `locale`.
+    ///
+    /// Equivalent to `DialogueUiConfig { strings:
+    /// DialogueStrings::for_locale(locale), ..DialogueUiConfig::default() }`.
+    #[must_use]
+    pub fn for_locale(locale: Locale) -> Self {
+        Self {
+            strings: DialogueStrings::for_locale(locale),
+            ..Self::default()
+        }
+    }
+
     /// Validate all fields, returning a typed error without mutating anything.
     ///
     /// Checks finiteness first ([`DialogueUiError::NonFinite`]), then ranges
@@ -495,7 +518,7 @@ impl DialogueUiConfig {
             if value <= 0.0 {
                 return Err(DialogueUiError::InvalidConfig {
                     field,
-                    reason: "must be greater than zero",
+                    reason: "должно быть больше нуля",
                 });
             }
         }
@@ -510,14 +533,14 @@ impl DialogueUiConfig {
             if value > 1024.0 {
                 return Err(DialogueUiError::InvalidConfig {
                     field,
-                    reason: "must not exceed 1024 logical pixels",
+                    reason: "не должно превышать 1024 логических пикселя",
                 });
             }
         }
         if self.width_ratio <= 0.0 || self.width_ratio > 1.0 {
             return Err(DialogueUiError::InvalidConfig {
                 field: "width_ratio",
-                reason: "must be in (0, 1]",
+                reason: "должно быть в диапазоне (0, 1]",
             });
         }
         let non_negative = [
@@ -534,7 +557,7 @@ impl DialogueUiConfig {
             if value < 0.0 {
                 return Err(DialogueUiError::InvalidConfig {
                     field,
-                    reason: "must not be negative",
+                    reason: "не должно быть отрицательным",
                 });
             }
         }
@@ -545,19 +568,19 @@ impl DialogueUiConfig {
         if self.max_text_lines == 0 || self.max_text_lines > MAX_DIALOGUE_UI_TEXT_LINES {
             return Err(DialogueUiError::InvalidConfig {
                 field: "max_text_lines",
-                reason: "must be in 1..=16",
+                reason: "должно быть в диапазоне 1..=16",
             });
         }
         if self.max_text_chars == 0 || self.max_text_chars > MAX_DIALOGUE_UI_TEXT_CHARS {
             return Err(DialogueUiError::InvalidConfig {
                 field: "max_text_chars",
-                reason: "must be in 1..=16384",
+                reason: "должно быть в диапазоне 1..=16384",
             });
         }
         if self.max_visible_choices == 0 {
             return Err(DialogueUiError::InvalidConfig {
                 field: "max_visible_choices",
-                reason: "must be at least 1",
+                reason: "должно быть не меньше 1",
             });
         }
         if self.max_visible_choices > MAX_DIALOGUE_CHOICES {
@@ -569,20 +592,20 @@ impl DialogueUiConfig {
         if self.atlas_id_base == 0 {
             return Err(DialogueUiError::InvalidConfig {
                 field: "atlas_id_base",
-                reason: "must be non-zero (atlas id 0 is reserved for solid rects)",
+                reason: "должно быть ненулевым (идентификатор атласа 0 зарезервирован за сплошными прямоугольниками)",
             });
         }
         let slot_count = self.slot_count();
         let last_offset = u32::try_from(slot_count.saturating_sub(1)).map_err(|_| {
             DialogueUiError::InvalidConfig {
                 field: "atlas_id_base",
-                reason: "slot count exceeds the u32 atlas id space",
+                reason: "число слотов превышает адресное пространство идентификаторов атласов u32",
             }
         })?;
         if self.atlas_id_base.checked_add(last_offset).is_none() {
             return Err(DialogueUiError::InvalidConfig {
                 field: "atlas_id_base",
-                reason: "atlas id range overflows u32",
+                reason: "диапазон идентификаторов атласов переполняет u32",
             });
         }
         Ok(())
@@ -696,19 +719,19 @@ pub fn wrap_text(
     if font_size <= 0.0 || font_size > 1024.0 {
         return Err(DialogueUiError::InvalidConfig {
             field: "font_size",
-            reason: "must be in (0, 1024]",
+            reason: "должно быть в диапазоне (0, 1024]",
         });
     }
     if max_width <= 0.0 {
         return Err(DialogueUiError::InvalidConfig {
             field: "max_width",
-            reason: "must be greater than zero",
+            reason: "должно быть больше нуля",
         });
     }
     if max_lines == 0 || max_lines > MAX_DIALOGUE_UI_TEXT_LINES {
         return Err(DialogueUiError::InvalidConfig {
             field: "max_lines",
-            reason: "must be in 1..=16",
+            reason: "должно быть в диапазоне 1..=16",
         });
     }
     let char_count = text.chars().count();
@@ -1554,19 +1577,19 @@ fn slot_atlas_id(config: &DialogueUiConfig, slot: usize) -> Result<u32, Dialogue
     if slot >= slot_count {
         return Err(DialogueUiError::InvalidConfig {
             field: "atlas_id_base",
-            reason: "text slot index is out of range",
+            reason: "индекс текстового слота вне допустимого диапазона",
         });
     }
     let offset = u32::try_from(slot).map_err(|_| DialogueUiError::InvalidConfig {
         field: "atlas_id_base",
-        reason: "text slot index exceeds the u32 atlas id space",
+        reason: "индекс текстового слота превышает адресное пространство идентификаторов u32",
     })?;
     config
         .atlas_id_base
         .checked_add(offset)
         .ok_or(DialogueUiError::InvalidConfig {
             field: "atlas_id_base",
-            reason: "atlas id range overflows u32",
+            reason: "диапазон идентификаторов атласов переполняет u32",
         })
 }
 
@@ -2299,9 +2322,9 @@ fn build_text_content(
     let (next_button, hint_rect) = footer;
     let (speaker_line, indicator_line) = build_speaker_lines(config, view, metrics, font)?;
     let hint_text = if view.is_last_page && !view.choices.is_empty() {
-        CHOICE_HINT
+        config.strings.choice_hint
     } else {
-        ADVANCE_HINT
+        config.strings.advance_hint
     };
     let hint_line = if hint_rect.width() > 0.0 {
         wrap_single_line(font, hint_text, config.hint_font_size, hint_rect.width())?
@@ -2311,7 +2334,7 @@ fn build_text_content(
     let next_label_width = (next_button.width() - 2.0 * config.choice_padding).max(1.0);
     let next_label = wrap_single_line(
         font,
-        NEXT_BUTTON_LABEL,
+        config.strings.next_button_label,
         config.choice_font_size,
         next_label_width,
     )?;
@@ -3118,36 +3141,200 @@ mod tests {
 
         let invalid = DialogueUiError::InvalidConfig {
             field: "panel_height",
-            reason: "must be greater than zero",
+            reason: "должно быть больше нуля",
         };
         assert!(invalid.to_string().contains("panel_height"));
+        assert!(invalid.to_string().contains("недопустимое"));
+        assert!(invalid.to_string().contains("должно быть больше нуля"));
         assert!(invalid.source().is_none());
 
         let dialogue_error = DialogueUiError::Dialogue(DialogueError::DialogueEnded);
-        assert!(dialogue_error.to_string().contains("dialogue session"));
+        assert!(dialogue_error
+            .to_string()
+            .contains("ошибка диалоговой сессии"));
         assert!(dialogue_error.source().is_some());
         assert_eq!(dialogue_error.clone(), dialogue_error);
 
         let ui_error = DialogueUiError::from(UiError::IdStackEmpty);
+        assert!(ui_error.to_string().contains("ошибка отрисовки"));
         assert!(ui_error.source().is_some());
         assert_eq!(ui_error.clone(), ui_error);
 
         let text_error = DialogueUiError::from(UiTextError::Ui(UiError::IdStackEmpty));
-        assert!(text_error.to_string().contains("text error"));
+        assert!(text_error
+            .to_string()
+            .contains("ошибка текста диалогового UI"));
         assert_eq!(text_error.clone(), text_error);
         let source = text_error.source().unwrap();
         assert!(source.source().is_some());
-        assert!(
-            DialogueUiError::from(DialogueTextError::from(UiTextError::InvalidSize))
-                .source()
-                .is_some()
-        );
+        let wrapped_text_error = DialogueTextError::from(UiTextError::InvalidSize);
+        assert!(wrapped_text_error
+            .to_string()
+            .contains("ошибка текста диалога"));
+        assert!(DialogueUiError::from(wrapped_text_error).source().is_some());
         let plain = DialogueUiError::TextTooLong {
             chars: 10,
             limit: 5,
         };
         assert!(plain.source().is_none());
         assert!(plain.to_string().contains("10"));
+        assert!(plain.to_string().contains("символов"));
+    }
+
+    fn contains_cyrillic(text: &str) -> bool {
+        text.chars()
+            .any(|ch| matches!(ch, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'))
+    }
+
+    #[test]
+    fn russian_error_messages_cover_all_variants() {
+        let cases: Vec<(DialogueUiError, &str)> = vec![
+            (
+                DialogueUiError::InvalidConfig {
+                    field: "width_ratio",
+                    reason: "должно быть в диапазоне (0, 1]",
+                },
+                "недопустимое",
+            ),
+            (DialogueUiError::NonFinite { field: "viewport" }, "конечным"),
+            (DialogueUiError::ZeroViewport, "площади"),
+            (
+                DialogueUiError::TextTooLong { chars: 7, limit: 5 },
+                "символов",
+            ),
+            (
+                DialogueUiError::TooManyChoices {
+                    count: 99,
+                    limit: 9,
+                },
+                "вариантов",
+            ),
+            (
+                DialogueUiError::Dialogue(DialogueError::DialogueEnded),
+                "диалоговой сессии",
+            ),
+            (DialogueUiError::Ui(UiError::IdStackEmpty), "отрисовки"),
+            (
+                DialogueUiError::Text(DialogueTextError::from(UiTextError::InvalidSize)),
+                "текста диалогового UI",
+            ),
+        ];
+        for (error, needle) in cases {
+            let message = error.to_string();
+            assert!(message.contains(needle), "{message:?} missing {needle:?}");
+            assert!(contains_cyrillic(&message), "{message:?} has no Cyrillic");
+        }
+    }
+
+    fn build_content_for(
+        view: &DialogueView,
+        config: &DialogueUiConfig,
+        font: &Font,
+    ) -> TextContent {
+        let viewport = Rect::new(Vec2::ZERO, Vec2::new(4000.0, 600.0)).unwrap();
+        let metrics = compute_panel_metrics(config, viewport).unwrap();
+        let wrapped = wrap_text(
+            font,
+            &view.text,
+            config.text_font_size,
+            metrics.content_width,
+            config.max_text_lines,
+        )
+        .unwrap();
+        let vertical =
+            compute_panel_vertical(config, view, viewport, &metrics, wrapped.lines.len()).unwrap();
+        let footer = compute_footer(config, &metrics, vertical.panel).unwrap();
+        build_text_content(
+            config,
+            view,
+            &metrics,
+            &vertical,
+            footer,
+            wrapped.lines,
+            font,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn default_ui_strings_are_russian_and_switched_by_locale() {
+        let font = test_font();
+        let default_config = DialogueUiConfig::default();
+        assert_eq!(default_config.strings, DialogueStrings::RU);
+        assert_eq!(default_config.strings, DialogueStrings::default());
+        assert_eq!(default_config.strings.next_button_label, NEXT_BUTTON_LABEL);
+        assert_eq!(default_config.strings.advance_hint, ADVANCE_HINT);
+        assert_eq!(default_config.strings.choice_hint, CHOICE_HINT);
+        assert!(contains_cyrillic(NEXT_BUTTON_LABEL));
+        assert!(contains_cyrillic(ADVANCE_HINT));
+        assert!(contains_cyrillic(CHOICE_HINT));
+
+        let linear = session_from_nodes(linear_nodes());
+        let linear_view = linear.view().unwrap();
+        let ru_advance = build_content_for(linear_view, &default_config, &font);
+        assert_eq!(ru_advance.next_label, NEXT_BUTTON_LABEL);
+        assert_eq!(ru_advance.hint_line, ADVANCE_HINT);
+        assert!(contains_cyrillic(&ru_advance.next_label));
+        assert!(contains_cyrillic(&ru_advance.hint_line));
+
+        let choices = choice_session();
+        let choice_view = choices.view().unwrap();
+        let ru_choice = build_content_for(choice_view, &default_config, &font);
+        assert_eq!(ru_choice.next_label, NEXT_BUTTON_LABEL);
+        assert_eq!(ru_choice.hint_line, CHOICE_HINT);
+        assert!(contains_cyrillic(&ru_choice.hint_line));
+
+        let en_config = DialogueUiConfig::for_locale(Locale::En);
+        assert_eq!(en_config.strings, DialogueStrings::EN);
+        let en_advance = build_content_for(linear_view, &en_config, &font);
+        assert_eq!(en_advance.next_label, "Next");
+        assert_eq!(en_advance.hint_line, DialogueStrings::EN.advance_hint);
+        assert!(!contains_cyrillic(&en_advance.next_label));
+        let en_choice = build_content_for(choice_view, &en_config, &font);
+        assert_eq!(en_choice.next_label, "Next");
+        assert_eq!(en_choice.hint_line, DialogueStrings::EN.choice_hint);
+        assert!(!contains_cyrillic(&en_choice.hint_line));
+
+        // for_locale changes only the strings; validation and other defaults hold.
+        assert_eq!(en_config.validate(), Ok(()));
+        assert_eq!(
+            en_config.next_button_width,
+            default_config.next_button_width
+        );
+    }
+
+    #[test]
+    fn switching_locale_rebuilds_cached_layout_and_preserves_state() {
+        let font = test_font();
+        let mut panel = DialogueUi::new(DialogueUiConfig::default()).unwrap();
+        let mut ui = Ui::with_default_theme();
+        let mut session = session_from_nodes(linear_nodes());
+        run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+        assert_eq!(panel.layout_rebuilds(), 1);
+        let ru_list = ui.draw_list().clone();
+        assert_eq!(panel.config().strings, DialogueStrings::RU);
+
+        let en_config = DialogueUiConfig::for_locale(Locale::En);
+        panel.set_config(en_config).unwrap();
+        assert_eq!(panel.layout_rebuilds(), 1);
+        assert_eq!(panel.config().strings, DialogueStrings::EN);
+
+        run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+        assert_eq!(panel.layout_rebuilds(), 2);
+
+        // Setting the same locale again does not invalidate the cache.
+        panel.set_config(en_config).unwrap();
+        run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+        assert_eq!(panel.layout_rebuilds(), 2);
+
+        // Switching back to Russian rebuilds as well.
+        panel
+            .set_config(DialogueUiConfig::for_locale(Locale::Ru))
+            .unwrap();
+        run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+        assert_eq!(panel.layout_rebuilds(), 3);
+        assert_eq!(panel.config().strings, DialogueStrings::RU);
+        assert_eq!(*ui.draw_list(), ru_list);
     }
 
     #[test]
@@ -4208,6 +4395,13 @@ mod tests {
         assert!(!panel.cached_lines().is_empty());
         assert!(text_vertices(ui.draw_list()) > 0);
         assert!(panel.atlases().len() >= 2);
+        // Russian default hints and next-button label are shaped with real glyphs.
+        assert!(panel
+            .atlases()
+            .contains_key(&(DIALOGUE_ATLAS_ID_BASE + SLOT_HINT as u32)));
+        assert!(panel
+            .atlases()
+            .contains_key(&(DIALOGUE_ATLAS_ID_BASE + SLOT_NEXT as u32)));
         ui.draw_list().validate().unwrap();
 
         let next = run_frame(
@@ -4234,6 +4428,58 @@ mod tests {
         .unwrap();
         assert_eq!(selected.action, Some(DialogueUiAction::Select(0)));
         assert!(selected.finished);
+    }
+
+    #[test]
+    fn real_font_russian_and_english_strings_render_differently_graceful_skip() {
+        let Some(font) = load_system_font() else {
+            return;
+        };
+        let nodes = r#"
+            {"id":"start","speaker":"Страж","lines":["Привет"],"next":null,"choices":[],"on_enter":[]}
+        "#;
+        let mut ui = Ui::with_default_theme();
+
+        let mut ru_panel = DialogueUi::new(DialogueUiConfig::default()).unwrap();
+        let mut ru_session = session_from_nodes(nodes);
+        run_frame(
+            &mut ru_panel,
+            &mut ui,
+            &input(),
+            vp(),
+            &font,
+            &mut ru_session,
+        )
+        .unwrap();
+        let ru_list = ui.draw_list().clone();
+        assert!(ru_panel
+            .atlases()
+            .contains_key(&(DIALOGUE_ATLAS_ID_BASE + SLOT_HINT as u32)));
+        assert!(ru_panel
+            .atlases()
+            .contains_key(&(DIALOGUE_ATLAS_ID_BASE + SLOT_NEXT as u32)));
+
+        let mut en_panel = DialogueUi::new(DialogueUiConfig::for_locale(Locale::En)).unwrap();
+        let mut en_session = session_from_nodes(nodes);
+        run_frame(
+            &mut en_panel,
+            &mut ui,
+            &input(),
+            vp(),
+            &font,
+            &mut en_session,
+        )
+        .unwrap();
+        let en_list = ui.draw_list().clone();
+        assert!(en_panel
+            .atlases()
+            .contains_key(&(DIALOGUE_ATLAS_ID_BASE + SLOT_HINT as u32)));
+        assert!(en_panel
+            .atlases()
+            .contains_key(&(DIALOGUE_ATLAS_ID_BASE + SLOT_NEXT as u32)));
+        assert_ne!(ru_list, en_list);
+        ru_list.validate().unwrap();
+        en_list.validate().unwrap();
     }
 
     fn load_system_font() -> Option<Font> {
