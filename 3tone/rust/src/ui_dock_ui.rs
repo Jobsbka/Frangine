@@ -487,6 +487,17 @@ impl DockUiState {
         &self.layout
     }
 
+    /// Mutably borrow the underlying layout for external commands such as opening,
+    /// closing, or focusing a panel from a menu.
+    ///
+    /// The caller must keep the layout valid (use the checked [`DockLayout`] mutators)
+    /// and should not mutate it while `is_dragging()` is true; call [`Self::cancel_drag`]
+    /// first. Mutations that invalidate the active drag geometry are rejected by the
+    /// next pointer update with a typed [`DockUiError`].
+    pub fn layout_mut(&mut self) -> &mut DockLayout {
+        &mut self.layout
+    }
+
     /// Consume the state and return the underlying layout, dropping any active drag.
     #[must_use]
     pub fn into_layout(self) -> DockLayout {

@@ -97,7 +97,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::ui_core::{Rect, Vec2};
+use crate::ui_core::{ClipRect, Color, Rect, UiDrawList, UiError, UiShader, UiVertex, Vec2};
 use crate::ui_ga::{GaUiPoint, GaUiTransform, UiGaError};
 
 // ---------------------------------------------------------------------------
@@ -1723,6 +1723,418 @@ impl NodeEditor {
         }
         Ok(result)
     }
+
+    /// Build a deterministic draw list for the whole node-graph canvas.
+    ///
+    /// `viewport` is the canvas rectangle in logical screen pixels; the camera maps
+    /// world coordinates to local screen coordinates that are translated by
+    /// `viewport.min`. Every primitive is emitted as a solid [`UiShader::Rect`] quad
+    /// (atlas id `0`) clipped to `viewport` and scaled by `pixels_per_point` (`ppp`).
+    ///
+    /// The list contains, in draw order: canvas grid lines, link curves colored by
+    /// source port type, node bodies with title bars and typed port markers, the
+    /// marquee rectangle, the active link-drag preview, and a bottom-right minimap
+    /// when the viewport is large enough. Text labels are not rasterized; callers
+    /// draw titles and port names over this list using [`NodeEditor::node_screen_rect`]
+    /// and [`NodeEditor::port_screen_position`].
+    ///
+    /// # Errors
+    /// Returns [`EditorError::NonFinite`] or [`EditorError::InvalidSize`] for an
+    /// invalid viewport or `ppp`, and geometry errors if a mapped primitive cannot be
+    /// represented without overflow.
+    pub fn build_draw_list(
+        &self,
+        viewport: Rect,
+        pixels_per_point: f32,
+    ) -> Result<UiDrawList, EditorError> {
+        viewport.validate().map_err(map_ui_error)?;
+        if !viewport.min.is_finite() || !viewport.max.is_finite() {
+            return Err(EditorError::NonFinite);
+        }
+        if !pixels_per_point.is_finite() {
+            return Err(EditorError::NonFinite);
+        }
+        if pixels_per_point <= 0.0 {
+            return Err(EditorError::InvalidSize);
+        }
+        let mut list = UiDrawList::new();
+        if viewport.is_empty() {
+            return Ok(list);
+        }
+        let clip = ClipRect::from_logical(viewport, pixels_per_point).map_err(map_ui_error)?;
+        let offset = viewport.min;
+        list.push_clip(clip).map_err(map_ui_error)?;
+        let result = self.draw_canvas(&mut list, viewport, offset, pixels_per_point);
+        let _ = list.pop_clip();
+        result?;
+        Ok(list)
+    }
+
+    fn draw_canvas(
+        &self,
+        list: &mut UiDrawList,
+        viewport: Rect,
+        offset: Vec2,
+        ppp: f32,
+    ) -> Result<(), EditorError> {
+        self.draw_grid(list, viewport, ppp)?;
+        self.draw_links(list, offset, ppp)?;
+        self.draw_nodes(list, offset, ppp)?;
+        self.draw_overlays(list, viewport, offset, ppp)
+    }
+
+    fn draw_links(&self, list: &mut UiDrawList, offset: Vec2, ppp: f32) -> Result<(), EditorError> {
+        let selected_link_color = Color::new(140, 200, 255, 255);
+        for link in self.links.values() {
+            let from = port_decorated_position(self, link.from, offset)?;
+            let to = port_decorated_position(self, link.to, offset)?;
+            let data_type = self
+                .node(link.from.node)
+                .ok()
+                .and_then(|node| node.outputs().get(link.from.port as usize))
+                .map_or("", |port| port.data_type.as_str());
+            let selected = self.selected_links.contains(&link.id);
+            let color = if selected {
+                selected_link_color
+            } else {
+                port_type_color(data_type)
+            };
+            let thickness = if selected { 2.6 } else { 1.8 };
+            push_bezier(list, from, to, thickness, ppp, color)?;
+        }
+        Ok(())
+    }
+
+    fn draw_nodes(&self, list: &mut UiDrawList, offset: Vec2, ppp: f32) -> Result<(), EditorError> {
+        let zoom = self.camera.zoom();
+        for node in self.nodes.values() {
+            let local = self.node_screen_rect(node.id())?;
+            let rect = translate_rect(local, offset)?;
+            let selected = self.selected_nodes.contains(&node.id());
+            let header_height = (rect.height() * 0.28).clamp(4.0, 26.0);
+            let header_max_y = (rect.min.y + header_height).min(rect.max.y);
+            let header =
+                Rect::new(rect.min, Vec2::new(rect.max.x, header_max_y)).map_err(map_ui_error)?;
+            let header_color = if selected {
+                Color::new(54, 86, 132, 255)
+            } else {
+                Color::new(54, 60, 72, 255)
+            };
+            push_rect(list, rect, ppp, Color::new(30, 34, 42, 255))?;
+            push_rect(list, header, ppp, header_color)?;
+            if selected {
+                push_outline(list, rect, 2.0, ppp, Color::new(76, 141, 255, 255))?;
+            } else {
+                push_outline(list, rect, 1.0, ppp, Color::new(78, 88, 102, 255))?;
+            }
+
+            let half = (4.5 * zoom).clamp(2.0, 6.0);
+            for (index, spec) in node.inputs().iter().enumerate() {
+                if let Ok(port) = u32::try_from(index) {
+                    let port_ref = PortRef {
+                        node: node.id(),
+                        port,
+                        direction: PortDirection::Input,
+                    };
+                    draw_port_marker(self, list, port_ref, offset, half, ppp, &spec.data_type)?;
+                }
+            }
+            for (index, spec) in node.outputs().iter().enumerate() {
+                if let Ok(port) = u32::try_from(index) {
+                    let port_ref = PortRef {
+                        node: node.id(),
+                        port,
+                        direction: PortDirection::Output,
+                    };
+                    draw_port_marker(self, list, port_ref, offset, half, ppp, &spec.data_type)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_overlays(
+        &self,
+        list: &mut UiDrawList,
+        viewport: Rect,
+        offset: Vec2,
+        ppp: f32,
+    ) -> Result<(), EditorError> {
+        if let Some(local_marquee) = self.marquee_rect() {
+            let marquee = translate_rect(local_marquee, offset)?;
+            push_rect(list, marquee, ppp, Color::new(76, 141, 255, 56))?;
+            push_outline(list, marquee, 1.5, ppp, Color::new(140, 196, 255, 255))?;
+        }
+
+        if let Some((port, pointer_world)) = self.link_drag_preview() {
+            if let (Ok(from_local), Ok(pointer_local)) = (
+                self.port_screen_position(port),
+                self.camera.world_to_screen(pointer_world),
+            ) {
+                let from = Vec2::new(offset.x + from_local[0], offset.y + from_local[1]);
+                let to = Vec2::new(offset.x + pointer_local[0], offset.y + pointer_local[1]);
+                let data_type = self
+                    .node(port.node)
+                    .ok()
+                    .and_then(|node| node.outputs().get(port.port as usize))
+                    .map_or("", |spec| spec.data_type.as_str());
+                push_bezier(
+                    list,
+                    [from.x, from.y],
+                    [to.x, to.y],
+                    2.2,
+                    ppp,
+                    port_type_color(data_type),
+                )?;
+            }
+        }
+
+        let minimap_width = (viewport.width() * 0.22).clamp(90.0, 160.0);
+        let minimap_height = minimap_width * 0.62;
+        if viewport.width() >= 220.0 && viewport.height() >= 160.0 {
+            let margin = 10.0;
+            let mapping = Rect::new(
+                Vec2::new(
+                    viewport.max.x - margin - minimap_width,
+                    viewport.max.y - margin - minimap_height,
+                ),
+                Vec2::new(viewport.max.x - margin, viewport.max.y - margin),
+            )
+            .map_err(map_ui_error)?;
+            push_rect(list, mapping, ppp, Color::new(14, 18, 24, 214))?;
+            push_outline(list, mapping, 1.0, ppp, Color::new(72, 82, 98, 255))?;
+            if let Ok(nodes) = self.minimap(mapping) {
+                for projected in nodes {
+                    let color = if self.selected_nodes.contains(&projected.node) {
+                        Color::new(110, 176, 255, 255)
+                    } else {
+                        Color::new(132, 148, 170, 255)
+                    };
+                    push_rect(list, projected.rect, ppp, color)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_grid(
+        &self,
+        list: &mut UiDrawList,
+        viewport: Rect,
+        ppp: f32,
+    ) -> Result<(), EditorError> {
+        let zoom = self.camera.zoom();
+        let pan = self.camera.pan();
+        let step_world = 40.0_f32;
+        let world_min = self
+            .camera
+            .screen_to_world([0.0, 0.0])
+            .map_err(|_| EditorError::NonFinite)?;
+        let world_max = self
+            .camera
+            .screen_to_world([viewport.width(), viewport.height()])
+            .map_err(|_| EditorError::NonFinite)?;
+        if !world_min[0].is_finite()
+            || !world_min[1].is_finite()
+            || !world_max[0].is_finite()
+            || !world_max[1].is_finite()
+        {
+            return Err(EditorError::NonFinite);
+        }
+        let color = Color::new(34, 40, 50, 255);
+        let major = Color::new(44, 52, 66, 255);
+        let max_lines = 400_i64;
+
+        let kx_min = (f64::from(world_min[0]) / f64::from(step_world)).floor() as i64;
+        let kx_max = (f64::from(world_max[0]) / f64::from(step_world)).ceil() as i64;
+        if kx_max.saturating_sub(kx_min) <= max_lines {
+            for k in kx_min..=kx_max {
+                let world_x = k as f32 * step_world;
+                let local_x = pan[0] + zoom * world_x;
+                let x = viewport.min.x + local_x;
+                if !x.is_finite() || x < viewport.min.x || x > viewport.max.x {
+                    continue;
+                }
+                let line_color = if k % 5 == 0 { major } else { color };
+                let line = Rect::new(
+                    Vec2::new(x, viewport.min.y),
+                    Vec2::new((x + 1.0).min(viewport.max.x), viewport.max.y),
+                )
+                .map_err(map_ui_error)?;
+                push_rect(list, line, ppp, line_color)?;
+            }
+        }
+        let ky_min = (f64::from(world_min[1]) / f64::from(step_world)).floor() as i64;
+        let ky_max = (f64::from(world_max[1]) / f64::from(step_world)).ceil() as i64;
+        if ky_max.saturating_sub(ky_min) <= max_lines {
+            for k in ky_min..=ky_max {
+                let world_y = k as f32 * step_world;
+                let local_y = pan[1] + zoom * world_y;
+                let y = viewport.min.y + local_y;
+                if !y.is_finite() || y < viewport.min.y || y > viewport.max.y {
+                    continue;
+                }
+                let line_color = if k % 5 == 0 { major } else { color };
+                let line = Rect::new(
+                    Vec2::new(viewport.min.x, y),
+                    Vec2::new(viewport.max.x, (y + 1.0).min(viewport.max.y)),
+                )
+                .map_err(map_ui_error)?;
+                push_rect(list, line, ppp, line_color)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn map_ui_error(error: UiError) -> EditorError {
+    match error {
+        UiError::NonFiniteValue { .. } => EditorError::NonFinite,
+        UiError::InvalidRange { .. } | UiError::InvalidGeometry { .. } => EditorError::InvalidSize,
+        _ => EditorError::NumericOverflow,
+    }
+}
+
+fn port_type_color(data_type: &str) -> Color {
+    match data_type {
+        "number" | "integer" => Color::new(96, 170, 255, 255),
+        "texture" => Color::new(255, 170, 80, 255),
+        "vec3" => Color::new(196, 120, 255, 255),
+        "bool" => Color::new(120, 210, 140, 255),
+        _ => Color::new(170, 180, 192, 255),
+    }
+}
+
+fn translate_rect(rect: Rect, offset: Vec2) -> Result<Rect, EditorError> {
+    let min_x = rect.min.x + offset.x;
+    let min_y = rect.min.y + offset.y;
+    let max_x = rect.max.x + offset.x;
+    let max_y = rect.max.y + offset.y;
+    if ![min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite()) {
+        return Err(EditorError::NonFinite);
+    }
+    Rect::new(Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)).map_err(map_ui_error)
+}
+
+fn port_decorated_position(
+    editor: &NodeEditor,
+    port: PortRef,
+    offset: Vec2,
+) -> Result<[f32; 2], EditorError> {
+    let local = editor.port_screen_position(port)?;
+    let x = local[0] + offset.x;
+    let y = local[1] + offset.y;
+    if x.is_finite() && y.is_finite() {
+        Ok([x, y])
+    } else {
+        Err(EditorError::NonFinite)
+    }
+}
+
+fn draw_port_marker(
+    editor: &NodeEditor,
+    list: &mut UiDrawList,
+    port: PortRef,
+    offset: Vec2,
+    half: f32,
+    ppp: f32,
+    data_type: &str,
+) -> Result<(), EditorError> {
+    let position = port_decorated_position(editor, port, offset)?;
+    let rect = Rect::new(
+        Vec2::new(position[0] - half, position[1] - half),
+        Vec2::new(position[0] + half, position[1] + half),
+    )
+    .map_err(map_ui_error)?;
+    push_rect(list, rect, ppp, port_type_color(data_type))?;
+    push_outline(list, rect, 1.0, ppp, Color::new(18, 22, 28, 255))
+}
+
+fn push_rect(list: &mut UiDrawList, rect: Rect, ppp: f32, color: Color) -> Result<(), EditorError> {
+    let physical = rect.to_physical(ppp).map_err(map_ui_error)?;
+    list.rect(physical, color, 0, UiShader::Rect)
+        .map_err(map_ui_error)
+}
+
+fn push_outline(
+    list: &mut UiDrawList,
+    rect: Rect,
+    thickness: f32,
+    ppp: f32,
+    color: Color,
+) -> Result<(), EditorError> {
+    let physical = rect.to_physical(ppp).map_err(map_ui_error)?;
+    list.rect_outline(physical, thickness * ppp, color, 0, UiShader::Rect)
+        .map_err(map_ui_error)
+}
+
+fn push_segment(
+    list: &mut UiDrawList,
+    a: [f32; 2],
+    b: [f32; 2],
+    thickness: f32,
+    ppp: f32,
+    color: Color,
+) -> Result<(), EditorError> {
+    let dx = f64::from(b[0]) - f64::from(a[0]);
+    let dy = f64::from(b[1]) - f64::from(a[1]);
+    let length = (dx * dx + dy * dy).sqrt();
+    if !length.is_finite() || length <= 1.0e-6 {
+        return Ok(());
+    }
+    let half = f64::from(thickness) * 0.5;
+    let nx = (-dy / length * half) as f32;
+    let ny = (dx / length * half) as f32;
+    let scale = |x: f32, y: f32| -> Result<Vec2, EditorError> {
+        let px = x * ppp;
+        let py = y * ppp;
+        if px.is_finite() && py.is_finite() {
+            Ok(Vec2::new(px, py))
+        } else {
+            Err(EditorError::NonFinite)
+        }
+    };
+    let zero = Vec2::ZERO;
+    let vertices = [
+        UiVertex::new(scale(a[0] + nx, a[1] + ny)?, zero, color, 0),
+        UiVertex::new(scale(b[0] + nx, b[1] + ny)?, zero, color, 0),
+        UiVertex::new(scale(b[0] - nx, b[1] - ny)?, zero, color, 0),
+        UiVertex::new(scale(a[0] - nx, a[1] - ny)?, zero, color, 0),
+    ];
+    list.quad(0, UiShader::Rect, vertices, [0, 1, 2, 0, 2, 3])
+        .map_err(map_ui_error)
+}
+
+fn push_bezier(
+    list: &mut UiDrawList,
+    p0: [f32; 2],
+    p3: [f32; 2],
+    thickness: f32,
+    ppp: f32,
+    color: Color,
+) -> Result<(), EditorError> {
+    let offset = LINK_CURVE_MIN_OFFSET.max((p3[0] - p0[0]).abs() * 0.5);
+    let c1 = [p0[0] + offset, p0[1]];
+    let c2 = [p3[0] - offset, p3[1]];
+    let mut previous = p0;
+    for step in 1..=LINK_CURVE_SEGMENTS {
+        let t = step as f32 / LINK_CURVE_SEGMENTS as f32;
+        let inverse = 1.0 - t;
+        let w0 = inverse * inverse * inverse;
+        let w1 = 3.0 * inverse * inverse * t;
+        let w2 = 3.0 * inverse * t * t;
+        let w3 = t * t * t;
+        let point = [
+            w0 * p0[0] + w1 * c1[0] + w2 * c2[0] + w3 * p3[0],
+            w0 * p0[1] + w1 * c1[1] + w2 * c2[1] + w3 * p3[1],
+        ];
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return Err(EditorError::NonFinite);
+        }
+        push_segment(list, previous, point, thickness, ppp, color)?;
+        previous = point;
+    }
+    Ok(())
 }
 
 impl Default for NodeEditor {
@@ -3161,5 +3573,146 @@ mod tests {
                 "forbidden pattern {pattern} in library code"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod draw_list_tests {
+    use super::*;
+
+    fn sample_editor() -> NodeEditor {
+        let mut editor = NodeEditor::new();
+        let number = editor
+            .add_node(NodeSpec::new(
+                "Number",
+                [20.0, 20.0],
+                [160.0, 80.0],
+                vec![],
+                vec![PortSpec::new("value", "number")],
+            ))
+            .unwrap();
+        let gain = editor
+            .add_node(NodeSpec::new(
+                "Gain",
+                [240.0, 20.0],
+                [160.0, 90.0],
+                vec![PortSpec::new("input", "number")],
+                vec![PortSpec::new("output", "number")],
+            ))
+            .unwrap();
+        let from = PortRef {
+            node: number,
+            port: 0,
+            direction: PortDirection::Output,
+        };
+        let to = PortRef {
+            node: gain,
+            port: 0,
+            direction: PortDirection::Input,
+        };
+        editor.connect(from, to).unwrap();
+        editor
+    }
+
+    #[test]
+    fn build_draw_list_emits_batches_and_validates_inputs() {
+        let editor = sample_editor();
+        let viewport = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(640.0, 420.0)).unwrap();
+        let list = editor.build_draw_list(viewport, 1.0).unwrap();
+        assert!(!list.is_empty());
+        assert!(list.validate().is_ok());
+        assert!(list.batches.iter().all(|batch| batch.atlas_id == 0));
+        assert!(list
+            .batches
+            .iter()
+            .all(|batch| batch.shader == UiShader::Rect));
+        assert!(list.textures.is_empty());
+
+        let zero = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0)).unwrap();
+        assert!(editor.build_draw_list(zero, 1.0).unwrap().is_empty());
+        assert_eq!(
+            editor.build_draw_list(viewport, 0.0).unwrap_err(),
+            EditorError::InvalidSize
+        );
+        assert_eq!(
+            editor.build_draw_list(viewport, f32::NAN).unwrap_err(),
+            EditorError::NonFinite
+        );
+    }
+
+    #[test]
+    fn build_draw_list_offsets_geometry_by_viewport_origin_and_scales_ppp() {
+        let editor = sample_editor();
+        let origin = Rect::new(Vec2::new(100.0, 50.0), Vec2::new(740.0, 470.0)).unwrap();
+        let shifted = editor.build_draw_list(origin, 1.0).unwrap();
+        let local = editor
+            .build_draw_list(
+                Rect::new(Vec2::new(0.0, 0.0), Vec2::new(640.0, 420.0)).unwrap(),
+                1.0,
+            )
+            .unwrap();
+        let min_shifted = shifted
+            .batches
+            .iter()
+            .flat_map(|batch| batch.vertices.iter())
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!(min_shifted >= 100.0);
+
+        let scaled = editor
+            .build_draw_list(
+                Rect::new(Vec2::new(0.0, 0.0), Vec2::new(640.0, 420.0)).unwrap(),
+                2.0,
+            )
+            .unwrap();
+        let max_local = local
+            .batches
+            .iter()
+            .flat_map(|batch| batch.vertices.iter())
+            .map(|vertex| vertex.pos.x)
+            .fold(0.0_f32, f32::max);
+        let max_scaled = scaled
+            .batches
+            .iter()
+            .flat_map(|batch| batch.vertices.iter())
+            .map(|vertex| vertex.pos.x)
+            .fold(0.0_f32, f32::max);
+        assert!((max_scaled - max_local * 2.0).abs() <= 2.0);
+        for batch in &scaled.batches {
+            if let Some(scissor) = batch.scissor {
+                let rect = scissor.rect();
+                assert!(rect.max.x <= 1280.0 + 1e-3);
+                assert!(rect.max.y <= 840.0 + 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn build_draw_list_renders_marquee_link_drag_and_minimap_without_panicking() {
+        let mut editor = sample_editor();
+        let viewport = Rect::new(Vec2::new(10.0, 20.0), Vec2::new(650.0, 440.0)).unwrap();
+        let baseline = editor.build_draw_list(viewport, 1.0).unwrap();
+        let baseline_vertices = baseline.total_vertices();
+
+        editor.begin_marquee([30.0, 30.0]).unwrap();
+        editor.update_marquee([500.0, 300.0]).unwrap();
+        let with_marquee = editor.build_draw_list(viewport, 1.0).unwrap();
+        assert!(with_marquee.total_vertices() > baseline_vertices);
+        editor.end_marquee().unwrap();
+
+        let output = PortRef {
+            node: EditorNodeId::new(1),
+            port: 0,
+            direction: PortDirection::Output,
+        };
+        editor.begin_link_drag(output, [40.0, 40.0]).unwrap();
+        editor.update_link_drag([200.0, 160.0]).unwrap();
+        let with_link = editor.build_draw_list(viewport, 1.0).unwrap();
+        assert!(with_link.total_vertices() > baseline_vertices);
+        editor.cancel_link_drag();
+
+        let empty = NodeEditor::new();
+        let empty_list = empty.build_draw_list(viewport, 1.0).unwrap();
+        assert!(!empty_list.is_empty());
     }
 }

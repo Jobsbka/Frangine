@@ -1,6 +1,68 @@
 # EDITOR-001 — Универсальный GUI-редактор 3Tone с инструментарием разработчика
 
-Статус: todo (готово к передаче платному субагенту 30.12.2026 15:33). P0.
+Статус: done (принято 30.12.2026 после ревью и живого запуска; полные гейты —
+в конце смены). Получено: 2026-12-30 15:31 GMT+3. Возвращено: 2026-12-30
+15:51 GMT+3. Длительность (факт): 20 мин (платный субагент).
+
+## Результат приёмки (EDITOR-001)
+- `3tone/examples/editor/{main,app,model,scene,text}.rs`: запускаемый GUI
+  `cargo run --example editor` (1280×800; `THREETONE_EDITOR_MAX_FRAMES` для
+  smoke; нативный цикл, штатный выход окно/Esc/Quit; тёмная/светлая тема).
+  - Toolbar: New/Open/Save, Validate, Run/Stop, Pause/Step, Theme, Quit,
+    переключатели панелей; статус-бар: FPS/ms, выбранный узел/связь/ассет,
+    zoom, тема, статус, имя проекта/dirty.
+  - Dock-панели (`ui_dock`/`ui_dock_ui`): Viewport, Node Graph, Inspector,
+    Console, Content, Profiler — табы, drag-to-move/float, splitter-resize,
+    закрытие `x`, открытие из toolbar/1..6/Tab; добавлен
+    `DockUiState::layout_mut()` (с сохранением инвариантов).
+  - Viewport: реальный 3D-рендер (процедурные cube/sphere/plane с нормалями,
+    TextureAsset из выхода графа/чекер-фолбэк, Material upload/release при
+    изменении tint/brightness, `Camera::set_perspective/look_at`,
+    SetViewport/Clear/DrawIndexed, восстановление viewport; орбита ЛКМ,
+    pan ПКМ/СКМ, zoom колесом, WASD/стрелки, Home; параметры графа влияют на
+    скорость/яркость/цвет/видимость/текстуру/меш live; ошибки GL/upload — в
+    Console, не паника).
+  - Node Graph: `NodeEditor::build_draw_list` (+3 теста в `ui_node_editor.rs`:
+    сетка, Bezier-связи по типам, узлы/порты/заголовки, выделение, marquee,
+    link-drag preview, minimap, clip); sample-граф 8 узлов / 6 связей
+    (ConstantFloat/ConstantVec3/Gain/CheckerTexture/NoiseTexture/SceneOutput;
+    типы number/vec3/texture); select/drag/marquee/link-drag connect/
+    disconnect/delete/Add Node/Auto Layout/Reset Graph; Validate/Run через
+    реальные `Graph`/`Executor`/`Value`/`register_core_kernels` + свой
+    SceneOutput kernel; ошибки типов/циклов/self — в Console.
+  - Inspector (свойства узла/связи/ассета, слайдеры/чекбоксы/цикл текста,
+    Reset Params/Delete/Add Node/Apply/Refresh, Last result), Console
+    (реальные события, Info/Warn/Error, Clear, прокрутка, cap 400), Content
+    Browser (builtins: CheckerTexture/NoiseTexture/Cube/Sphere/Quad/
+    DefaultMaterial/ExampleGraph/DefaultDockLayout + реальный скан
+    `examples/3d`, Refresh, честные метаданные без выдуманного превью),
+    Profiler (`FrameProfiler` summary + спарклайн без аллокаций в кадре).
+  - Save/Load проекта (свой `json.rs`, schema 1: dock layout JSON + граф/
+    параметры/позиции + viewport) в `%TEMP%/opencode/3tone_editor_project.json`,
+    Ctrl+S/L/N, ошибки — в Console; round-trip побайтово; New/Reset.
+  - Встроенный 5x7 fallback-шрифт + кэш shaping'а `ui_text` с LRU/atlas.
+- Тесты: 29 в `cargo test --example editor` (модель/граф/параметры/
+  инспектор/консоль/контент/профайлер/UI-ввод/мышь/док/save-load/ошибки/
+  рендер без GL), 3 новых в `ui_node_editor`, всего lib 860 (на момент
+  приёмки; `cargo test --lib ui_node_editor::` 24, `ui_dock_ui::` 15).
+- Живая проверка владельцем: `cargo build --example editor` +
+  запуск `THREETONE_EDITOR_MAX_FRAMES=100000` — окно «3Tone Editor —
+  EDITOR-001» открылось и работает (скриншот: 3D-viewport с шахматным полом/
+  кубом, Node Graph с узлами/связями/minimap, Content Browser, Console,
+  Profiler, статус FPS 44.3/24.34 ms); штатный выход/закрытие процесса.
+- Замечание по clippy: на момент приёмки `cargo clippy --example editor`
+  блокировался чужими незакоммиченными правками `fbx.rs` (T-062d partial:
+  `derivable_impls`/`unused_imports`); в temp-копии с патчем только этих
+  fbx-линтов clippy примера/tests — 0; после завершения T-062d проверить
+  repo-wide clippy в полных гейтах.
+- Риски/замечания: `ppp=1.0` (Window не отдаёт DPI-масштаб; вёрстка
+  логическая); аудио-статистика в Profiler не подключена; Viewport рисуется
+  под прозрачные dock-leaf'ы (перекрытие плавающими панелями работает, т.к.
+  контент остальных панелей непрозрачен); файловые ассеты `examples/3d`
+  показываются метаданными без превью (честно); crate-level allow в
+  `examples/editor/main.rs` (cast_*/too_many_lines/too_many_arguments/
+  struct_excessive_bools) зеркалит `rust/src/lib.rs`, в библиотечных
+  изменениях новых allow нет.
 Основание: требование владельца («всё ещё не видел GUI универсального
 редактора с инструментарием разработчика»), `gres/3tone/docs/Constant.txt`
 (редактор графа/инспектор/консоль/профайлер/контент-браузер/запечка),

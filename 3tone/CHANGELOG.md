@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Universal editor (`examples/editor`, EDITOR-001): runnable native GUI
+  (`cargo run --example editor`) with dock panels (3D Viewport, Node Graph,
+  Inspector, Console, Content Browser, Profiler), real graph execution,
+  node graph drawing helpers (`NodeEditor::build_draw_list`) and JSON
+  project save/load.
 - Particle system (`particles.rs`, T-063, Arena Agent): deterministic
   SplitMix64 RNG, preallocated `ParticleSystem` with allocation-free
   `update`, GA emitter pose (`Motor::apply_point`/`transform_direction`),
