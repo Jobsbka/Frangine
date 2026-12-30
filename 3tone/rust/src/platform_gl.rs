@@ -120,6 +120,7 @@ extern "system" {
     fn glBlendFunc(source: u32, destination: u32);
     fn glDepthMask(flag: u8);
     fn glDrawArrays(mode: u32, first: c_int, count: c_int);
+    fn glDrawElements(mode: u32, count: c_int, element_type: u32, indices: *const c_void);
     fn glReadPixels(
         x: c_int,
         y: c_int,
@@ -171,6 +172,7 @@ extern "C" {
     fn glBlendFunc(source: u32, destination: u32);
     fn glDepthMask(flag: u8);
     fn glDrawArrays(mode: u32, first: c_int, count: c_int);
+    fn glDrawElements(mode: u32, count: c_int, element_type: u32, indices: *const c_void);
     fn glReadPixels(
         x: c_int,
         y: c_int,
@@ -319,7 +321,6 @@ struct ShaderApi {
     vertex_attrib_pointer: unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void),
     enable_vertex_attrib_array: unsafe extern "system" fn(u32),
     disable_vertex_attrib_array: unsafe extern "system" fn(u32),
-    draw_elements: unsafe extern "system" fn(u32, c_int, u32, *const c_void),
 }
 
 impl ShaderApi {
@@ -390,10 +391,6 @@ impl ShaderApi {
             disable_vertex_attrib_array: load_proc!(
                 "glDisableVertexAttribArray",
                 unsafe extern "system" fn(u32)
-            ),
-            draw_elements: load_proc!(
-                "glDrawElements",
-                unsafe extern "system" fn(u32, c_int, u32, *const c_void)
             ),
         })
     }
@@ -1677,7 +1674,7 @@ fn draw_ui_batch(
             UI_VERTEX_STRIDE,
             base.add(UI_COLOR_OFFSET).cast::<c_void>(),
         );
-        (api.draw_elements)(
+        glDrawElements(
             GL_TRIANGLES,
             index_count,
             GL_UNSIGNED_INT,
@@ -2187,7 +2184,7 @@ impl GlRenderer {
             } else {
                 None
             };
-            (api.draw_elements)(
+            glDrawElements(
                 GL_TRIANGLES,
                 count,
                 GL_UNSIGNED_INT,
@@ -2654,7 +2651,7 @@ impl Renderer for GlRenderer {
                         } else {
                             None
                         };
-                        (api.draw_elements)(
+                        glDrawElements(
                             GL_TRIANGLES,
                             draw_count,
                             GL_UNSIGNED_INT,
@@ -2847,7 +2844,7 @@ impl Renderer for GlRenderer {
                             0,
                             normals.as_ptr().cast(),
                         );
-                        (api.draw_elements)(
+                        glDrawElements(
                             GL_TRIANGLES,
                             draw_count,
                             GL_UNSIGNED_INT,
