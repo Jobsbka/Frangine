@@ -1,6 +1,61 @@
 # T-073 — `animation.rs`: `AnimationClip`, типизированные треки/ключи, сэмплер и `AnimationPlayer`
 
-Статус: todo (готово к передаче субагенту 30.12.2026 14:21). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 14:20 GMT+3. Возвращено: 2026-12-30 14:25 GMT+3.
+Длительность (факт): 5 мин.
+
+## Результат приёмки (T-073)
+- `animation.rs` (новый модуль, `pub mod animation;` в `lib.rs`):
+  `ANIMATION_VERSION=1`, `MAX_TRACKS=1024`, `MAX_KEYS_PER_TRACK=65536`,
+  `MAX_CLIP_NAME_LEN=128`; `Interpolation::{Linear(default), Step, Slerp,
+  Nlerp}`; `MotorKey`, `ScalarKey`, `Track::{Motor{joint,keys}, Scalar{
+  target,keys}}` (+TrackKind/target/key_count); `EventMarker{time,id}`;
+  `LoopMode::{Clamp(default), Loop, PingPong}`.
+- `AnimationClip::new` — строгая валидация: имя непустое ≤128 без control,
+  duration finite >0, tracks 1..=MAX_TRACKS, keys 1..=MAX_KEYS_PER_TRACK
+  (пустые -> EmptyKeys), time finite ∈[0,duration] строго возрастают,
+  значения finite, допустимая интерполяция (Motor: Step/Nlerp/Slerp;
+  Scalar: Step/Linear; иное -> UnsupportedInterpolation), уникальные
+  каналы (DuplicateTrack), events finite ∈[0,duration] неубывающие;
+  `name/version/duration/tracks/events/sample_time/validate_skeleton/
+  sample_pose_stateless/sample_scalars_into`.
+- `AnimationError` (Debug/Clone/PartialEq/Display+Error+source; все
+  требуемые варианты + EmptyKeys + From<SkeletonError>/From<GaError>).
+- Loop-нормализация: Clamp [0,duration], Loop rem_euclid (граница duration
+  ->0), PingPong период 2*duration отражение; отрицательные/большие t
+  корректны; non-finite -> NonFiniteInput.
+- Выборка: до первого — первый, после последнего — последний, точное
+  совпадение — значение ключа; сегмент по интерполяции левого ключа;
+  Step держит левое значение; scalar Linear — f64 + checked f32; Motor
+  Nlerp/Slerp через `Motor::nlerp`/`Motor::slerp`; только целевые слоты,
+  без update_world, без частичных мутаций (стековые staging-массивы),
+  zero-alloc.
+- `AnimationPlayer`: new (prealloc cursors), rebind, reset/restart,
+  time/duration/speed/paused/loop_mode/finished, set_time, advance
+  (fixed-step, pause, speed 0.5/2.0/negative/zero, overflow ->
+  NonFiniteInput, Clamp finished по границе в направлении движения,
+  Loop/PingPong не finished), play/pause/set_paused/set_speed/
+  set_loop_mode, sample_pose, sample_scalars; cursor cache (локальный
+  сдвиг вперёд/на шаг назад, binary-search fallback на seek/больших
+  скачках), результат бит-в-бит совпадает со stateless; внутри advance/
+  set_time/sample_* нет аллокаций/Quaternion/Matrix4/Instant.
+- 16 новых тестов `animation::` (всего с `ga_animation` фильтр `animation::`
+  — 39 passed): валидация/лимиты/дубликаты/события/validate_skeleton,
+  транзакционность, Motor Step/Nlerp/Slerp/Linear-error, scalar Linear/
+  Step, точные ключи/середина/до/после, все loop-режимы с отрицательными/
+  большими t, stateless vs player (вперёд/seek назад/wrap/pingpong/
+  несколько треков/суставов, бит-в-бит), только целевые суставы, golden
+  reset_to_rest+sample+update_world, 1000 fixed-step тиков (0.5/2.0/-1.0/
+  PingPong), pause/resume/restart/set_time/finished/NonFiniteInput,
+  rebind, Display/Error/source; `cargo test --lib` — 733 passed;
+  `cargo clippy --lib --tests -- -D warnings` — 0.
+- Риски/замечания: `Interpolation::Linear` для Motor отклоняется на
+  валидации (не алиас nlerp; при необходимости легко добавить); `finished`
+  у Clamp с отрицательным speed ставится и при достижении 0 (симметрично
+  duration, задокументировано), seek в конец сбрасывает finished до
+  следующего advance; sample_pose/sample_scalars требуют cursors длины
+  tracks клипа (смена клипа с другим числом треков -> rebind, иначе
+  LengthMismatch).
 Основание: `docs/ANIMATION_RESEARCH.md` §4.1–4.2, §4.9, §7.2; ADR-014;
 T-070 (`Motor::nlerp`), T-071 (`SkeletonAsset`/`Pose`), существующий
 `ga_animation.rs` (`MotorTrack`/`MotorKeyframe`/`Easing` — не ломать).

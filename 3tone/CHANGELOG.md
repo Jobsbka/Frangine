@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Animation clips and playback (`animation.rs`, T-073): validated
+  `AnimationClip` with Motor/Scalar tracks and event markers, Step/Linear/
+  Slerp/Nlerp sampling, Clamp/Loop/PingPong time normalization, stateless
+  sampling and cursor-cached `AnimationPlayer` (fixed-step, pause, speed,
+  seek, no allocations in sampling).
 - CPU skinning (`skinning.rs`, T-072): canonical top-4 `SkinWeights`,
   `SkinInstance` with preallocated palette/position/normal/tangent buffers,
   deterministic PGA-LBS and PGA-DQS (`Motor::blend`) kernels, tangent
