@@ -416,7 +416,7 @@ pub fn draw_ga_vision(
 }
 
 /// Place a GA label anchor, skipping anchors that fall under HUD panels or collide
-/// with an already placed label (keeps the overlay readable on a 1100×720 window).
+/// with an already placed label (keeps the overlay readable on a 1920×1080 window).
 fn try_push_label(
     labels: &mut Vec<LabelAnchor>,
     slot: usize,
@@ -430,15 +430,15 @@ fn try_push_label(
     else {
         return;
     };
-    let x = sx + 12.0;
-    let y = sy - 26.0;
-    // Keep labels clear of the top panels (height 218) and the bottom hint panel.
-    if x < 8.0 || x > width - 150.0 || y < 234.0 || y > height - 112.0 {
+    let x = sx + 14.0;
+    let y = sy - 30.0;
+    // Keep labels clear of the top panels (~33% of height) and the bottom hint panel.
+    if x < 12.0 || x > width - 240.0 || y < height * 0.33 || y > height * 0.88 {
         return;
     }
     let overlaps = labels
         .iter()
-        .any(|(_, (lx, ly))| (lx - x).abs() < 130.0 && (ly - y).abs() < 16.0);
+        .any(|(_, (lx, ly))| (lx - x).abs() < 170.0 && (ly - y).abs() < 22.0);
     if overlaps {
         return;
     }
@@ -470,7 +470,7 @@ mod tests {
     fn test_camera() -> Camera {
         let mut camera = Camera::default();
         camera
-            .set_perspective(75.0_f32.to_radians(), 1100.0 / 720.0, 0.1, 80.0)
+            .set_perspective(75.0_f32.to_radians(), 1920.0 / 1080.0, 0.1, 80.0)
             .expect("perspective");
         camera
             .look_at([0.0, 1.8, 3.5], [0.0, 1.5, -5.0], [0.0, 1.0, 0.0])
@@ -492,8 +492,8 @@ mod tests {
             world: &world,
             hover: None,
             ray: None,
-            width: 1100.0,
-            height: 720.0,
+            width: 1920.0,
+            height: 1080.0,
         };
         let (stats, labels) = draw_ga_vision(&mut list, &input).expect("overlay");
         assert!(stats.spheres >= 10);
@@ -531,8 +531,8 @@ mod tests {
             world: &world,
             hover: hit,
             ray: Some(ray),
-            width: 1100.0,
-            height: 720.0,
+            width: 1920.0,
+            height: 1080.0,
         };
         let (stats, _) = draw_ga_vision(&mut list, &input).expect("overlay");
         assert!(stats.lines > 50);

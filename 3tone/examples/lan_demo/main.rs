@@ -15,7 +15,8 @@
 //! cargo run --example lan_demo -- guest 192.168.1.50 --port 34567
 //! ```
 //!
-//! Controls: `WASD` / arrows move relative to the camera, mouse looks around, `Space`
+//! Controls: `WASD` / arrows move relative to the camera, mouse looks around (relative
+//! cursor capture), `Space`
 //! jumps, `E` / `R` interacts (Knight) or fires the Kitten's resonance pulse, `F1`/`F2`
 //! toggle GA Vision, `F3` toggles the Knight's first/third person camera, `Esc` exits.
 //! `THREETONE_LAN_DEMO_MAX_FRAMES=<n>` bounds the render loop for smoke runs.
@@ -35,6 +36,7 @@
     clippy::many_single_char_names
 )]
 
+mod characters;
 mod fx;
 mod ga_vision;
 mod gfx;
@@ -64,6 +66,7 @@ use threetone::third_person_camera::{
 };
 use threetone::ui_core::UiDrawList;
 
+use characters::{CharacterMotion, CharacterMotionTracker};
 use fx::{build_lighting, ParticleField, PARTICLE_CAPACITY};
 use ga_vision::{draw_ga_vision, GaVisionInput, OverlayStats};
 use hud::{
@@ -104,7 +107,7 @@ const KEY_F1: i32 = 290;
 const KEY_F2: i32 = 291;
 const KEY_F3: i32 = 292;
 
-const CONTROLS_HINT: &str = "WASD/стрелки — ход (от камеры) • Мышь — обзор • Пробел — прыжок • E/R — действие/резонанс • F1/F2 — GA Vision • F3 — вид • Esc — выход";
+const CONTROLS_HINT: &str = "WASD/стрелки — ход (от камеры) • Мышь — обзор (захват) • Пробел — прыжок • E/R — действие/резонанс • F1/F2 — GA Vision • F3 — вид • Esc — выход";
 
 // ---------------------------------------------------------------------------
 // Command line
@@ -125,8 +128,8 @@ fn usage() -> String {
     format!(
         "Использование:\n  lan_demo host [--port N]\n  lan_demo guest [IP|IP:PORT] [--port N]\n\n\
          Локация «Двор у Прохода»: Рыцарь (хост) и Котёнок (гость).\n\
-         Управление: WASD/стрелки — движение от камеры, мышь — обзор, Пробел — прыжок,\n\
-         E/R — действие/резонанс, F1/F2 — GA Vision, F3 — вид Рыцаря, Esc — выход.\n\
+         Управление: WASD/стрелки — движение от камеры, мышь — обзор (захват курсора),\n\
+         Пробел — прыжок, E/R — действие/резонанс, F1/F2 — GA Vision, F3 — вид Рыцаря, Esc — выход.\n\
          Без IP гость ищет хост в локальной сети широковещательным запросом.\n\
          Порт по умолчанию: {DEFAULT_PORT} (или переменная THREETONE_NET_PORT)."
     )
@@ -411,10 +414,16 @@ struct LanDemoApp {
     cached_net: String,
     cached_stats: String,
     particles_overflow_logged: bool,
+    motion_tracker: CharacterMotionTracker,
+    motion: CharacterMotion,
 }
 
 impl LanDemoApp {
-    fn new(role: Role, port: u16) -> Result<Self, String> {
+    fn new(mode: Mode) -> Result<Self, String> {
+        // Load scenes/assets before opening the network session: native asset
+        // validation can take a noticeable time on first load, and a guest that
+        // sent JoinRequest before its game loop starts would be timed out by the
+        // host during the load.
         let resources = SceneResources::new()?;
         let scene = GameplayScene::build()?;
         let mut camera = Camera::default();
@@ -426,6 +435,7 @@ impl LanDemoApp {
                 CAMERA_FAR,
             )
             .map_err(|error| format!("камера: {error}"))?;
+        let (role, port) = create_session(mode)?;
         let local_slot = match &role {
             Role::Host(_) => 0,
             Role::Guest(_) => 1,
@@ -477,6 +487,8 @@ impl LanDemoApp {
             cached_net: String::new(),
             cached_stats: String::new(),
             particles_overflow_logged: false,
+            motion_tracker: CharacterMotionTracker::new(),
+            motion: CharacterMotion::default(),
         };
         app.print_initial_status();
         Ok(app)
@@ -848,11 +860,13 @@ impl LanDemoApp {
             // delta is human-sized; focus changes / cursor warps must not spin the camera.
             if self.was_focused {
                 if let Some((last_x, last_y)) = self.last_cursor {
+                    // Relative capture feeds an unbounded virtual cursor; keep the
+                    // per-frame delta bounded so a focus glitch cannot snap the camera.
                     let raw_dx = input.cursor.0 - last_x;
                     let raw_dy = input.cursor.1 - last_y;
-                    if raw_dx.abs() <= 240.0 && raw_dy.abs() <= 240.0 {
-                        let dx = raw_dx.clamp(-48.0, 48.0) as f32;
-                        let dy = raw_dy.clamp(-48.0, 48.0) as f32;
+                    if raw_dx.abs() <= 1024.0 && raw_dy.abs() <= 1024.0 {
+                        let dx = raw_dx.clamp(-96.0, 96.0) as f32;
+                        let dy = raw_dy.clamp(-96.0, 96.0) as f32;
                         yaw_delta = -dx * MOUSE_SENSITIVITY_X;
                         pitch_delta = -dy * MOUSE_SENSITIVITY_Y;
                     }
@@ -895,10 +909,15 @@ impl LanDemoApp {
         self.camera_state = Some(state);
         self.first_camera_update = false;
 
-        // CGA cursor selection ray + hover hit via SceneQuery (T-090).
+        // CGA aim ray + hover hit via SceneQuery (T-090). The captured cursor is
+        // virtual/unbounded, so selection always uses the crosshair screen centre.
+        let aim = (
+            f64::from(WINDOW_WIDTH) * 0.5,
+            f64::from(WINDOW_HEIGHT) * 0.5,
+        );
         if let Ok(ray) = cursor_ray(
             &state,
-            input.cursor,
+            aim,
             f64::from(WINDOW_WIDTH),
             f64::from(WINDOW_HEIGHT),
         ) {
@@ -978,6 +997,10 @@ impl GameApplication for LanDemoApp {
         println!(
             "  Рыцарь: держи рычаг у восточных ворот и подбрасывай Котёнка на уступ; Котёнок: E — Резонанс у Колокольчика, лаз в западной стене."
         );
+        println!(
+            "  Модели персонажей: {}",
+            self.resources.character_summary()
+        );
         Ok(())
     }
 
@@ -1013,6 +1036,7 @@ impl GameApplication for LanDemoApp {
 
         let yaw = self.camera_rig.yaw();
         let movement = movement_from_snapshot(input, yaw);
+        let local_moving_input = movement.move_x() != 0.0 || movement.move_z() != 0.0;
         let events = match &mut self.role {
             Role::Host(host) => {
                 host.set_host_input(movement);
@@ -1029,6 +1053,15 @@ impl GameApplication for LanDemoApp {
         self.handle_events(events);
 
         let (knight, kitten) = self.player_views();
+        // Idle/Walk selection: local input for the local character, snapshot
+        // delta speed with a short hold for the remote character.
+        self.motion = self.motion_tracker.update(
+            dt,
+            &knight,
+            &kitten,
+            self.local_slot,
+            Some(local_moving_input),
+        );
         // Host-side echo so the Knight sees the Kitten's resonance wave and runes
         // without changing the NET-001 wire protocol.
         if self.local_slot == 0 {
@@ -1078,6 +1111,7 @@ impl GameApplication for LanDemoApp {
             &kitten,
             self.local_slot,
             hide_local_knight,
+            self.motion,
             &self.camera,
             particles,
             &lighting,
@@ -1112,28 +1146,28 @@ impl GameApplication for LanDemoApp {
 
         panel(
             &mut list,
-            12.0,
-            10.0,
-            648.0,
-            128.0,
+            20.0,
+            16.0,
+            1050.0,
+            176.0,
             PANEL_BG,
             Some(PANEL_BORDER),
         )?;
         panel(
             &mut list,
-            782.0,
-            10.0,
-            306.0,
-            208.0,
+            1400.0,
+            16.0,
+            500.0,
+            336.0,
             PANEL_BG,
             Some(PANEL_BORDER),
         )?;
         panel(
             &mut list,
-            12.0,
-            f32::from(WINDOW_HEIGHT as u16) - 96.0,
-            1076.0,
-            86.0,
+            20.0,
+            WINDOW_HEIGHT as f32 - 124.0,
+            1880.0,
+            108.0,
             PANEL_BG,
             Some(PANEL_BORDER),
         )?;
@@ -1142,8 +1176,8 @@ impl GameApplication for LanDemoApp {
             screen_cross(
                 &mut list,
                 (WINDOW_WIDTH as f32 * 0.5, WINDOW_HEIGHT as f32 * 0.5),
-                6.0,
-                1.4,
+                8.0,
+                1.8,
                 rgba(240, 248, 255, 175),
             )?;
         }
@@ -1151,7 +1185,7 @@ impl GameApplication for LanDemoApp {
         // --- Text ------------------------------------------------------------
         let ga_state = if self.ga_vision { "ВКЛ" } else { "ВЫКЛ" };
         let camera_line = format!("{} • GA Vision: {} (F1/F2)", self.camera_label(), ga_state);
-        let right_lines: [String; 8] = [
+        let right_lines: [String; 9] = [
             format!(
                 "Резонанс: {}/3 • импульсов: {}",
                 self.world.runes_count(),
@@ -1219,6 +1253,7 @@ impl GameApplication for LanDemoApp {
                     "Отражение: fallback стиль".to_string()
                 }
             },
+            format!("Модели: {}", self.resources.character_summary()),
         ];
         let hint = self.world.hint_for(self.local_slot, &knight, &kitten);
         let hint_color = if self.local_slot == 0 {
@@ -1231,50 +1266,50 @@ impl GameApplication for LanDemoApp {
             &mut list,
             SLOT_TITLE,
             "3TONE • ДВОР У ПРОХОДА",
-            20.0,
+            28.0,
             COLOR_TITLE,
-            (26.0, 16.0),
+            (40.0, 26.0),
         )?;
         self.hud.draw_text(
             &mut list,
             SLOT_NET,
             &self.cached_net,
-            13.0,
+            17.0,
             COLOR_TEXT,
-            (26.0, 44.0),
+            (40.0, 70.0),
         )?;
         self.hud.draw_text(
             &mut list,
             SLOT_CAMERA,
             &camera_line,
-            13.0,
+            17.0,
             COLOR_HINT,
-            (26.0, 64.0),
+            (40.0, 100.0),
         )?;
         self.hud.draw_text(
             &mut list,
             SLOT_STATS,
             &self.cached_stats,
-            13.0,
+            16.0,
             COLOR_DIM,
-            (26.0, 84.0),
+            (40.0, 126.0),
         )?;
         self.hud.draw_text(
             &mut list,
             SLOT_STATUS,
             &self.world.status_summary(),
-            13.5,
+            17.0,
             COLOR_TEXT,
-            (26.0, 106.0),
+            (40.0, 152.0),
         )?;
 
         self.hud.draw_text(
             &mut list,
             SLOT_GA_HEADER,
             "GA-ПАНЕЛЬ",
-            15.0,
+            20.0,
             COLOR_GOLD,
-            (798.0, 16.0),
+            (1424.0, 24.0),
         )?;
         for (index, line) in right_lines.iter().enumerate() {
             let color = match index {
@@ -1294,37 +1329,46 @@ impl GameApplication for LanDemoApp {
                         COLOR_DIM
                     }
                 }
+                8 => {
+                    if self.resources.has_rigged_character(0)
+                        && self.resources.has_rigged_character(1)
+                    {
+                        COLOR_TEAL
+                    } else {
+                        COLOR_PINK
+                    }
+                }
                 _ => COLOR_HINT,
             };
             self.hud.draw_text(
                 &mut list,
                 SLOT_RIGHT_BASE + index,
                 line,
-                12.5,
+                16.0,
                 color,
-                (798.0, 42.0 + index as f32 * 21.0),
+                (1424.0, 60.0 + index as f32 * 28.0),
             )?;
         }
 
         self.hud
-            .draw_text(&mut list, SLOT_HINT, &hint, 15.0, hint_color, (26.0, 632.0))?;
+            .draw_text(&mut list, SLOT_HINT, &hint, 20.0, hint_color, (42.0, 974.0))?;
         self.hud.draw_text(
             &mut list,
             SLOT_CONTROLS,
             CONTROLS_HINT,
-            12.0,
+            14.5,
             COLOR_DIM,
-            (26.0, 662.0),
+            (42.0, 1014.0),
         )?;
         for (slot, (x, y)) in labels {
             let text = label_text(slot);
             if text.is_empty() {
                 continue;
             }
-            let cx = x.clamp(6.0, WINDOW_WIDTH as f32 - 190.0);
-            let cy = y.clamp(6.0, WINDOW_HEIGHT as f32 - 24.0);
+            let cx = x.clamp(12.0, WINDOW_WIDTH as f32 - 240.0);
+            let cy = y.clamp(12.0, WINDOW_HEIGHT as f32 - 34.0);
             self.hud
-                .draw_text(&mut list, slot, text, 12.5, label_color(slot), (cx, cy))?;
+                .draw_text(&mut list, slot, text, 16.0, label_color(slot), (cx, cy))?;
         }
 
         self.hud.submit(renderer, &list);
@@ -1413,12 +1457,14 @@ fn run_demo() -> Result<(), String> {
             return Err("некорректные аргументы командной строки".into());
         }
     };
-    let (role, port) = create_session(mode)?;
-    let mut app = LanDemoApp::new(role, port)?;
+    let mut app = LanDemoApp::new(mode)?;
     let native = platform();
-    let (window, graphics) = native
+    let (mut window, graphics) = native
         .create_render_target(WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT)
         .map_err(|error| format!("не удалось открыть окно/OpenGL: {error}"))?;
+    window
+        .set_cursor_captured(true)
+        .map_err(|error| format!("захват курсора: {error}"))?;
     let mut host = NativeHost::new(window, graphics).map_err(|error| error.to_string())?;
     if let Ok(value) = std::env::var("THREETONE_LAN_DEMO_MAX_FRAMES") {
         let trimmed = value.trim();
@@ -1479,6 +1525,8 @@ mod tests {
         );
         let help = parse_mode(["--help"].map(String::from)).expect_err("help");
         assert!(help.contains("Двор у Прохода"));
+        assert!(help.contains("захват курсора"));
+        assert!(CONTROLS_HINT.contains("обзор (захват)"));
         assert!(parse_mode(["host", "extra"].map(String::from)).is_err());
         assert!(parse_mode(["guest", "0.0.0.0"].map(String::from)).is_err());
         assert!(parse_mode(["guest", "--port", "0"].map(String::from)).is_err());

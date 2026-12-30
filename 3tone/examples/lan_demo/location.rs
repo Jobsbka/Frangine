@@ -80,7 +80,7 @@ pub const PULSE_SPEED: f32 = 5.0;
 /// rune is ~11.5 m from the bell zone; overlap begins at ~10.6 m). At 5 m/s the wave
 /// takes ~2.1 s to cross the courtyard, which reads clearly in third person.
 pub const PULSE_MAX_RADIUS: f32 = 12.0;
-pub const PULSE_Y_OFFSET: f32 = 0.35;
+pub const PULSE_Y_OFFSET: f32 = 0.30;
 
 // Geometry ids (stable, deterministic order).
 pub const GEO_FLOOR: u32 = 0;
@@ -271,7 +271,7 @@ impl GameplayScene {
             GEO_KITTEN,
             TargetKind::Kitten,
             "КОТЁНОК",
-            [1.5, 0.22, 0.0],
+            [1.5, 0.25, 0.0],
             0.30,
             pink,
             true,
@@ -596,7 +596,7 @@ impl GameplayScene {
         )?;
         self.update_pose(
             GeometryId(GEO_KITTEN),
-            [kitten_pos[0], kitten_pos[1] + 0.22, kitten_pos[2]],
+            [kitten_pos[0], kitten_pos[1] + 0.25, kitten_pos[2]],
         )?;
         let angle = lever_angle(lever_t);
         let arm = 0.92_f32;
@@ -619,7 +619,7 @@ impl GameplayScene {
             .iter_mut()
             .find(|t| t.id == GeometryId(GEO_KITTEN))
         {
-            target.anchor = [kitten_pos[0], kitten_pos[1] + 0.22, kitten_pos[2]];
+            target.anchor = [kitten_pos[0], kitten_pos[1] + 0.25, kitten_pos[2]];
         }
         if let Some(target) = self
             .targets

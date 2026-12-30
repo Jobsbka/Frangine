@@ -3,7 +3,8 @@
 //! Static masonry is merged into a handful of material batches (one draw call per
 //! material); animated props (banners, lever, gate, portal disc/ring, bridge, cat flap,
 //! bell, rune plaques, characters) are individual indexed draws. All meshes and
-//! textures are generated in code — no external assets are required.
+//! textures are generated in code; canonical characters are loaded from optional
+//! native assets (`examples/3d/*.native.*`) with these procedural meshes as fallback.
 //!
 //! The mirror pool is rendered with a real planar reflection pass (REND-008): a
 //! half-resolution offscreen target is filled from the reflected camera, then the
@@ -23,6 +24,9 @@ use threetone::render::{
 };
 use threetone::resource::{ResourceArena, ResourceHandle};
 
+use crate::characters::{
+    CharacterAsset, CharacterMotion, CharacterSet, CHARACTER_KITTEN, CHARACTER_KNIGHT,
+};
 use crate::gfx::{hex_rgb, motor_pose, normalize3, MeshBuilder, V3};
 use crate::hud::{WINDOW_HEIGHT, WINDOW_WIDTH};
 use crate::location::{
@@ -80,10 +84,10 @@ const MAT_POOL_RUNE: usize = 20;
 
 const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
-/// Offscreen target for the mirror-pool reflection pass (below the 1100×720 window,
-/// near the upper end of the 512–960 half-resolution budget for a crisp mirror).
-const REFLECTION_WIDTH: u32 = 960;
-const REFLECTION_HEIGHT: u32 = 630;
+/// Offscreen target for the mirror-pool reflection pass (2/3 of the 1920×1080 window,
+/// exact 16:9 aspect for a crisp mirror without matching full-resolution cost).
+const REFLECTION_WIDTH: u32 = 1280;
+const REFLECTION_HEIGHT: u32 = 720;
 const MAIN_CLEAR_COLOR: [f32; 4] = [0.035, 0.045, 0.085, 1.0];
 /// Small bias that keeps every water-surface fragment safely above the shader clip
 /// plane (geometry lies exactly on the reflection plane; exact-boundary interpolation
@@ -232,6 +236,8 @@ struct DynamicMesh {
 
 struct DynamicHandles {
     knight: DynamicMesh,
+    /// Procedural fallback body without helmet/head (first-person main pass).
+    knight_body: DynamicMesh,
     kitten: DynamicMesh,
     banner_arden: DynamicMesh,
     banner_lior: DynamicMesh,
@@ -288,6 +294,7 @@ pub struct SceneResources {
     particle_support: bool,
     reflection_target: ResourceHandle,
     reflection_enabled: bool,
+    characters: CharacterSet,
 }
 
 fn push_mesh(
@@ -380,6 +387,12 @@ impl SceneResources {
                 &mut meshes,
                 &mut mesh_handles,
                 build_knight_mesh()?,
+            )?,
+            knight_body: make_dyn(
+                &mut arena,
+                &mut meshes,
+                &mut mesh_handles,
+                build_knight_body_mesh()?,
             )?,
             kitten: make_dyn(
                 &mut arena,
@@ -478,6 +491,9 @@ impl SceneResources {
         };
         let particle_batch = insert_handle(&mut arena)?;
         let reflection_target = insert_handle(&mut arena)?;
+        // Canonical FBX rigs (optional untracked assets) are preloaded once at
+        // startup; missing/corrupt files fall back to the procedural meshes above.
+        let characters = CharacterSet::load(&mut arena);
 
         Ok(Self {
             uploaded: false,
@@ -494,6 +510,7 @@ impl SceneResources {
             particle_support: false,
             reflection_target,
             reflection_enabled: false,
+            characters,
         })
     }
 
@@ -507,6 +524,18 @@ impl SceneResources {
     #[must_use]
     pub const fn reflection_size() -> (u32, u32) {
         (REFLECTION_WIDTH, REFLECTION_HEIGHT)
+    }
+
+    /// Model source summary for the HUD ("рыцарь: FBX • котёнок: FBX" or placeholder).
+    #[must_use]
+    pub fn character_summary(&self) -> String {
+        self.characters.summary()
+    }
+
+    /// Whether a loaded FBX rig is active for `slot` (false = procedural placeholder).
+    #[must_use]
+    pub fn has_rigged_character(&self, slot: usize) -> bool {
+        self.characters.get(slot).is_some()
     }
 
     fn upload(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
@@ -566,6 +595,7 @@ impl SceneResources {
                 false
             }
         };
+        self.characters.upload(renderer);
         self.uploaded = true;
         Ok(())
     }
@@ -581,12 +611,17 @@ impl SceneResources {
         kitten: &PlayerState,
         local_slot: u8,
         hide_local_knight: bool,
+        motion: CharacterMotion,
         camera: &Camera,
         particles: &[ParticleInstance],
         lighting: &RenderLighting,
         commands: &mut CommandBuffer,
     ) -> Result<(), String> {
         self.upload(renderer)?;
+        // Sample Idle/Walk takes and push updated joint palettes once per frame
+        // (before both the reflection and main passes record DrawSkinned).
+        self.characters
+            .update_animation(Some(renderer), sanitize_time(time), motion);
         let mut particle_count = 0u32;
         if self.particle_support {
             if !particles.is_empty() {
@@ -859,21 +894,41 @@ impl SceneResources {
         draw_mesh(commands, &dh.bell, dm.metal, &bell_pose)?;
         draw_mesh(commands, &dh.bell_accent, dm.gold, &bell_pose)?;
 
-        // Characters.
-        let knight_pose = motor_pose(knight.position, knight.yaw, 0.0)?;
-        let kitten_pose = motor_pose(
-            [
-                kitten.position[0],
-                kitten.position[1] + 0.006 * (t * 3.0).sin(),
-                kitten.position[2],
-            ],
-            kitten.yaw,
-            (-kitten.velocity_y * 0.015).clamp(-0.18, 0.18),
-        )?;
-        if !(hide_local_knight && local_slot == 0) {
+        // Characters: canonical native skinned rigs when loaded, procedural
+        // placeholders otherwise. The local Knight in first person uses a
+        // body-only subset in the main pass (torso/arms/legs/shield/sword, no
+        // head/helmet blocking the camera), while the reflection pass always
+        // draws the full Knight so the pool mirror shows the complete armor.
+        let knight_fp_local = hide_local_knight && local_slot == 0;
+        if knight_fp_local && !reflection_pass {
+            if let Some(asset) = self.characters.get(CHARACTER_KNIGHT) {
+                draw_skinned_character(commands, asset, knight.position, knight.yaw, 0.0, true)?;
+            } else {
+                let knight_pose = motor_pose(knight.position, knight.yaw, 0.0)?;
+                draw_mesh(commands, &dh.knight_body, dm.knight, &knight_pose)?;
+            }
+        } else if let Some(asset) = self.characters.get(CHARACTER_KNIGHT) {
+            draw_skinned_character(commands, asset, knight.position, knight.yaw, 0.0, false)?;
+        } else {
+            let knight_pose = motor_pose(knight.position, knight.yaw, 0.0)?;
             draw_mesh(commands, &dh.knight, dm.knight, &knight_pose)?;
         }
-        draw_mesh(commands, &dh.kitten, dm.kitten, &kitten_pose)?;
+        if let Some(asset) = self.characters.get(CHARACTER_KITTEN) {
+            // Canonical rig: the clip itself animates the body; feet stay on the
+            // player's ground plane (jump height is already in `position.y`).
+            draw_skinned_character(commands, asset, kitten.position, kitten.yaw, 0.0, false)?;
+        } else {
+            let kitten_pose = motor_pose(
+                [
+                    kitten.position[0],
+                    kitten.position[1] + 0.006 * (t * 3.0).sin(),
+                    kitten.position[2],
+                ],
+                kitten.yaw,
+                (-kitten.velocity_y * 0.015).clamp(-0.18, 0.18),
+            )?;
+            draw_mesh(commands, &dh.kitten, dm.kitten, &kitten_pose)?;
+        }
 
         // Particles last (additive billboards, depth-tested without depth writes).
         if self.particle_support {
@@ -1134,6 +1189,37 @@ fn draw_mesh(
             material,
             model,
             index_count: mesh.indices,
+        },
+    )
+}
+
+/// Submit one `DrawSkinned` for a loaded native character.
+///
+/// The model matrix carries the actor translation/yaw and the native mesh bind
+/// motor; the joint palette was refreshed this frame. `fp_body = true` submits
+/// only the body-only prefix of the index buffer (head/helmet omitted).
+fn draw_skinned_character(
+    commands: &mut CommandBuffer,
+    asset: &CharacterAsset,
+    position: V3,
+    yaw: f32,
+    pitch: f32,
+    fp_body: bool,
+) -> Result<(), String> {
+    let model = asset.model_matrix(position, yaw, pitch)?;
+    let indices = if fp_body {
+        asset.fp_index_count()
+    } else {
+        asset.full_index_count()?
+    };
+    push_command(
+        commands,
+        DrawCommand::DrawSkinned {
+            mesh: asset.handles.mesh,
+            material: asset.handles.material,
+            model,
+            index_count: indices,
+            palette: asset.handles.palette,
         },
     )
 }
@@ -1681,6 +1767,15 @@ fn part(builder: &mut MeshBuilder, center: V3, size: V3, uv: [f32; 4]) -> Result
 }
 
 fn build_knight_mesh() -> Result<MeshAsset, String> {
+    build_knight_mesh_parts(true)
+}
+
+/// Procedural fallback Knight without helmet/visor/crest (first-person body).
+fn build_knight_body_mesh() -> Result<MeshAsset, String> {
+    build_knight_mesh_parts(false)
+}
+
+fn build_knight_mesh_parts(include_head: bool) -> Result<MeshAsset, String> {
     let mut b = MeshBuilder::new();
     // Legs and boots.
     part(&mut b, [-0.17, 0.36, 0.0], [0.22, 0.72, 0.28], ATLAS_DARK)?;
@@ -1721,10 +1816,12 @@ fn build_knight_mesh() -> Result<MeshAsset, String> {
     }
     // Collar, helmet, visor, crest.
     part(&mut b, [0.0, 1.48, 0.0], [0.42, 0.09, 0.36], ATLAS_GOLD)?;
-    part(&mut b, [0.0, 1.72, 0.0], [0.36, 0.36, 0.36], ATLAS_STEEL)?;
-    part(&mut b, [0.0, 1.74, 0.185], [0.28, 0.08, 0.03], ATLAS_DARK)?;
-    part(&mut b, [0.0, 1.94, 0.0], [0.12, 0.10, 0.40], ATLAS_GOLD)?;
-    part(&mut b, [0.0, 2.02, -0.06], [0.12, 0.14, 0.32], ATLAS_CLOTH)?;
+    if include_head {
+        part(&mut b, [0.0, 1.72, 0.0], [0.36, 0.36, 0.36], ATLAS_STEEL)?;
+        part(&mut b, [0.0, 1.74, 0.185], [0.28, 0.08, 0.03], ATLAS_DARK)?;
+        part(&mut b, [0.0, 1.94, 0.0], [0.12, 0.10, 0.40], ATLAS_GOLD)?;
+        part(&mut b, [0.0, 2.02, -0.06], [0.12, 0.14, 0.32], ATLAS_CLOTH)?;
+    }
     // Shield on the left arm.
     part(&mut b, [-0.60, 1.08, 0.10], [0.10, 0.78, 0.56], ATLAS_CLOTH)?;
     part(&mut b, [-0.66, 1.08, 0.10], [0.035, 0.18, 0.18], ATLAS_GOLD)?;
@@ -2014,6 +2111,22 @@ fn build_bell_meshes() -> Result<(MeshAsset, MeshAsset), String> {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Debug)]
+    struct SkinnedDraw {
+        reflection: bool,
+        mesh: ResourceHandle,
+        material: ResourceHandle,
+        palette: ResourceHandle,
+        model: Mat4,
+        index_count: u32,
+    }
+
+    #[derive(Clone, Debug)]
+    struct IndexedDraw {
+        reflection: bool,
+        mesh: ResourceHandle,
+    }
+
     #[derive(Default)]
     struct MockRenderer {
         allow_target: bool,
@@ -2026,6 +2139,9 @@ mod tests {
         default_target_binds: usize,
         viewports: Vec<(u32, u32)>,
         submitted_frames: usize,
+        skinned_draws: Vec<SkinnedDraw>,
+        indexed_draws: Vec<IndexedDraw>,
+        palette_updates: usize,
     }
 
     impl Renderer for MockRenderer {
@@ -2043,14 +2159,19 @@ mod tests {
                 return Err("simulated planar reflection shader failure".into());
             }
             self.submitted_frames += 1;
+            let mut in_reflection = false;
             for command in commands {
                 match command {
                     DrawCommand::SetRenderTarget(Some(handle))
                         if self.uploaded_target.map(|(h, _, _)| h) == Some(*handle) =>
                     {
                         self.reflection_target_submissions += 1;
+                        in_reflection = true;
                     }
-                    DrawCommand::SetRenderTarget(None) => self.default_target_binds += 1,
+                    DrawCommand::SetRenderTarget(None) => {
+                        self.default_target_binds += 1;
+                        in_reflection = false;
+                    }
                     DrawCommand::SetViewport { width, height, .. } => {
                         self.viewports.push((*width, *height));
                     }
@@ -2059,6 +2180,28 @@ mod tests {
                         if Some(*material) == self.mirror_material =>
                     {
                         self.mirror_draws += 1;
+                    }
+                    DrawCommand::DrawIndexed { mesh, .. } => {
+                        self.indexed_draws.push(IndexedDraw {
+                            reflection: in_reflection,
+                            mesh: *mesh,
+                        });
+                    }
+                    DrawCommand::DrawSkinned {
+                        mesh,
+                        material,
+                        palette,
+                        model,
+                        index_count,
+                    } => {
+                        self.skinned_draws.push(SkinnedDraw {
+                            reflection: in_reflection,
+                            mesh: *mesh,
+                            material: *material,
+                            palette: *palette,
+                            model: *model,
+                            index_count: *index_count,
+                        });
                     }
                     _ => {}
                 }
@@ -2114,6 +2257,32 @@ mod tests {
             } else {
                 Err("renderer does not support offscreen render targets".into())
             }
+        }
+
+        fn upload_skinned_mesh(
+            &mut self,
+            _handle: ResourceHandle,
+            _mesh: &MeshAsset,
+            _weights: &[threetone::skinning::SkinWeights],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_skinned_palette(
+            &mut self,
+            _handle: ResourceHandle,
+            _palette: &[Motor],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn update_skinned_palette(
+            &mut self,
+            _handle: ResourceHandle,
+            _palette: &[Motor],
+        ) -> Result<(), String> {
+            self.palette_updates += 1;
+            Ok(())
         }
     }
 
@@ -2174,6 +2343,7 @@ mod tests {
                 &kitten,
                 0,
                 false,
+                CharacterMotion::default(),
                 &camera,
                 &[],
                 &lighting,
@@ -2428,7 +2598,8 @@ mod tests {
         assert!(resources.reflection_active());
         let (target_w, target_h) = SceneResources::reflection_size();
         assert_eq!((target_w, target_h), (REFLECTION_WIDTH, REFLECTION_HEIGHT));
-        assert!((512..=960).contains(&target_w));
+        assert!((640..=1280).contains(&target_w));
+        assert_eq!((target_w, target_h), (1280, 720));
         let screen_aspect = WINDOW_WIDTH as f32 / WINDOW_HEIGHT as f32;
         let target_aspect = target_w as f32 / target_h as f32;
         assert!((screen_aspect - target_aspect).abs() < 0.02);
@@ -2468,6 +2639,216 @@ mod tests {
         assert_eq!(mock.reflection_target_submissions, 0);
         assert_eq!(mock.submitted_frames, 1);
         assert!(mock.viewports.contains(&(WINDOW_WIDTH, WINDOW_HEIGHT)));
+    }
+
+    fn render_with_mock(
+        resources: &mut SceneResources,
+        mock: &mut MockRenderer,
+        local_slot: u8,
+        hide_local_knight: bool,
+    ) {
+        let (knight, kitten) = test_players();
+        let world = WorldState::new();
+        let lighting = crate::fx::build_lighting(&world, 0.5).expect("lighting");
+        let camera = test_camera();
+        let mut commands = CommandBuffer::default();
+        resources
+            .render(
+                mock,
+                &world,
+                0.5,
+                &knight,
+                &kitten,
+                local_slot,
+                hide_local_knight,
+                CharacterMotion::default(),
+                &camera,
+                &[],
+                &lighting,
+                &mut commands,
+            )
+            .expect("render with mock");
+    }
+
+    #[test]
+    fn character_summary_reflects_loaded_rigs_and_placeholders() {
+        let resources = SceneResources::new().expect("resources");
+        let summary = resources.character_summary();
+        let knight_loaded = resources.has_rigged_character(CHARACTER_KNIGHT);
+        let kitten_loaded = resources.has_rigged_character(CHARACTER_KITTEN);
+        assert_eq!(
+            summary.contains("рыцарь: native"),
+            knight_loaded,
+            "summary: {summary}"
+        );
+        assert_eq!(
+            summary.contains("рыцарь: placeholder"),
+            !knight_loaded,
+            "summary: {summary}"
+        );
+        assert_eq!(
+            summary.contains("котёнок: native"),
+            kitten_loaded,
+            "summary: {summary}"
+        );
+        assert_eq!(
+            summary.contains("котёнок: placeholder"),
+            !kitten_loaded,
+            "summary: {summary}"
+        );
+    }
+
+    #[test]
+    fn mock_render_draws_fp_body_in_main_and_full_knight_in_reflection() {
+        let mut resources = SceneResources::new().expect("resources");
+        let mut mock = MockRenderer {
+            allow_target: true,
+            mirror_material: Some(resources.dynamic_materials.mirror),
+            ..MockRenderer::default()
+        };
+        let knight_mesh = resources.dynamic_handles.knight.mesh;
+        let knight_body_mesh = resources.dynamic_handles.knight_body.mesh;
+        let kitten_mesh = resources.dynamic_handles.kitten.mesh;
+
+        // 1) Host FP: main pass draws the headless body subset, while the
+        //    reflection pass draws the complete Knight. Kitten draws full in both.
+        render_with_mock(&mut resources, &mut mock, 0, true);
+        let loaded_slots = [CHARACTER_KNIGHT, CHARACTER_KITTEN]
+            .into_iter()
+            .filter(|slot| resources.has_rigged_character(*slot))
+            .count();
+        assert_eq!(
+            mock.palette_updates, loaded_slots,
+            "one palette update per loaded character per frame"
+        );
+        if resources.has_rigged_character(CHARACTER_KNIGHT) {
+            let knight = resources.characters.get(CHARACTER_KNIGHT).expect("knight");
+            let full = knight.full_index_count().expect("full indices");
+            let body = knight.fp_index_count();
+            assert!(body > 0 && body < full, "FP body {body} vs full {full}");
+            let main: Vec<&SkinnedDraw> = mock
+                .skinned_draws
+                .iter()
+                .filter(|draw| !draw.reflection && draw.mesh == knight.handles.mesh)
+                .collect();
+            assert_eq!(main.len(), 1, "FP main draw of the Knight body");
+            assert_eq!(main[0].index_count, body);
+            assert_eq!(main[0].material, knight.handles.material);
+            assert_eq!(main[0].palette, knight.handles.palette);
+            assert!(main[0].model.iter().all(|value| value.is_finite()));
+            let reflection: Vec<&SkinnedDraw> = mock
+                .skinned_draws
+                .iter()
+                .filter(|draw| draw.reflection && draw.mesh == knight.handles.mesh)
+                .collect();
+            assert_eq!(reflection.len(), 1, "reflection full Knight draw");
+            assert_eq!(reflection[0].index_count, full);
+        } else {
+            assert!(mock
+                .indexed_draws
+                .iter()
+                .any(|draw| !draw.reflection && draw.mesh == knight_body_mesh));
+            assert!(mock
+                .indexed_draws
+                .iter()
+                .any(|draw| draw.reflection && draw.mesh == knight_mesh));
+            assert!(!mock
+                .indexed_draws
+                .iter()
+                .any(|draw| !draw.reflection && draw.mesh == knight_mesh));
+        }
+        if resources.has_rigged_character(CHARACTER_KITTEN) {
+            let kitten = resources.characters.get(CHARACTER_KITTEN).expect("kitten");
+            let full = kitten.full_index_count().expect("kitten full");
+            for reflection in [true, false] {
+                let draws: Vec<&SkinnedDraw> = mock
+                    .skinned_draws
+                    .iter()
+                    .filter(|draw| {
+                        draw.reflection == reflection && draw.mesh == kitten.handles.mesh
+                    })
+                    .collect();
+                assert_eq!(draws.len(), 1, "Kitten full draw reflection={reflection}");
+                assert_eq!(draws[0].index_count, full);
+                assert_eq!(draws[0].material, kitten.handles.material);
+                assert_eq!(draws[0].palette, kitten.handles.palette);
+                assert!(draws[0].model.iter().all(|value| value.is_finite()));
+            }
+        } else {
+            assert_eq!(
+                mock.indexed_draws
+                    .iter()
+                    .filter(|draw| draw.mesh == kitten_mesh)
+                    .count(),
+                2,
+                "placeholder Kitten draws in reflection and main passes"
+            );
+        }
+
+        // 2) Local Knight switching to third person (F3): main pass full Knight.
+        mock.skinned_draws.clear();
+        mock.indexed_draws.clear();
+        render_with_mock(&mut resources, &mut mock, 0, false);
+        if resources.has_rigged_character(CHARACTER_KNIGHT) {
+            let knight = resources.characters.get(CHARACTER_KNIGHT).expect("knight");
+            let full = knight.full_index_count().expect("full indices");
+            let main: Vec<&SkinnedDraw> = mock
+                .skinned_draws
+                .iter()
+                .filter(|draw| !draw.reflection && draw.mesh == knight.handles.mesh)
+                .collect();
+            assert_eq!(main.len(), 1);
+            assert_eq!(main[0].index_count, full);
+        } else {
+            assert!(mock
+                .indexed_draws
+                .iter()
+                .any(|draw| !draw.reflection && draw.mesh == knight_mesh));
+        }
+
+        // 3) Guest (Kitten) client: remote Knight is drawn full in main even if
+        //    the hide flag is passed, because hiding only applies to local slot 0.
+        mock.skinned_draws.clear();
+        mock.indexed_draws.clear();
+        render_with_mock(&mut resources, &mut mock, 1, true);
+        if resources.has_rigged_character(CHARACTER_KNIGHT) {
+            let knight = resources.characters.get(CHARACTER_KNIGHT).expect("knight");
+            let full = knight.full_index_count().expect("full indices");
+            assert!(mock.skinned_draws.iter().any(|draw| {
+                !draw.reflection && draw.mesh == knight.handles.mesh && draw.index_count == full
+            }));
+        } else {
+            assert!(mock
+                .indexed_draws
+                .iter()
+                .any(|draw| !draw.reflection && draw.mesh == knight_mesh));
+        }
+
+        // 4) Forced placeholder fallback: FP main draws the body placeholder,
+        //    reflection draws the full placeholder, and no skinned draws occur.
+        resources.characters.force_placeholders();
+        mock.skinned_draws.clear();
+        mock.indexed_draws.clear();
+        let updates_before = mock.palette_updates;
+        render_with_mock(&mut resources, &mut mock, 0, true);
+        assert!(mock.skinned_draws.is_empty());
+        assert!(mock
+            .indexed_draws
+            .iter()
+            .any(|draw| !draw.reflection && draw.mesh == knight_body_mesh));
+        assert!(mock
+            .indexed_draws
+            .iter()
+            .any(|draw| draw.reflection && draw.mesh == knight_mesh));
+        assert!(mock
+            .indexed_draws
+            .iter()
+            .any(|draw| !draw.reflection && draw.mesh == kitten_mesh));
+        assert_eq!(mock.palette_updates, updates_before);
+        assert_eq!(
+            resources.character_summary(),
+            "рыцарь: placeholder • котёнок: placeholder"
+        );
     }
 
     #[test]

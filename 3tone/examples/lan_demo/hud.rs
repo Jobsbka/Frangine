@@ -11,11 +11,11 @@ use threetone::ui_text::{push_shaped_text, shape_text, ShapedText, TextShapeRequ
 
 use crate::gfx::V3;
 
-pub const WINDOW_WIDTH: u32 = 1100;
-pub const WINDOW_HEIGHT: u32 = 720;
+pub const WINDOW_WIDTH: u32 = 1920;
+pub const WINDOW_HEIGHT: u32 = 1080;
 pub const VIEWPORT_ASPECT: f32 = WINDOW_WIDTH as f32 / WINDOW_HEIGHT as f32;
 pub const UI_DPI_SCALE: f32 = 1.0;
-pub const TEXT_ATLAS_MAX_WIDTH: u32 = 1024;
+pub const TEXT_ATLAS_MAX_WIDTH: u32 = 2048;
 
 // HUD text slots (stable atlas ids).
 pub const SLOT_TITLE: usize = 0;
@@ -37,9 +37,9 @@ pub const SLOT_LABEL_RUNE_1: usize = 18;
 pub const SLOT_LABEL_RUNE_2: usize = 19;
 pub const SLOT_LABEL_CRYSTALS: usize = 20;
 pub const SLOT_LABEL_BOUNDARY: usize = 21;
-/// Base slot for the eight rotating lines of the right GA panel (24..=31).
+/// Base slot for the right GA panel lines (24..=31) plus the model-source line (32).
 pub const SLOT_RIGHT_BASE: usize = 24;
-pub const SLOT_COUNT: usize = 32;
+pub const SLOT_COUNT: usize = 33;
 
 pub const COLOR_TITLE: [u8; 4] = [255, 226, 128, 255];
 pub const COLOR_TEXT: [u8; 4] = [232, 242, 255, 255];
