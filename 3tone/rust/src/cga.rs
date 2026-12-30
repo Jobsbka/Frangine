@@ -34,7 +34,7 @@
 //! All constructors validate finiteness and geometric degeneracy and return
 //! [`CgaError`]. No `panic!`/`unwrap()`/`expect()` is used in library code.
 
-use crate::ga::{Cga3d, GaError};
+use crate::ga::{Cga3d, GaError, Motor};
 use std::fmt;
 
 /// Tolerance for geometric normalization/extraction checks.
@@ -1549,6 +1549,196 @@ pub fn transform_plane(versor: &Cga3d, pl: &Cga3d) -> Result<Cga3d, CgaError> {
     scale(&out, 1.0 / n_norm)
 }
 
+fn rotator_from_unit_quaternion(x: f32, y: f32, z: f32, w: f32) -> Result<Cga3d, CgaError> {
+    let (x, y, z, w) = (
+        ensure_finite(x, "quat.x")?,
+        ensure_finite(y, "quat.y")?,
+        ensure_finite(z, "quat.z")?,
+        ensure_finite(w, "quat.w")?,
+    );
+    let norm2 = f64::from(x) * f64::from(x)
+        + f64::from(y) * f64::from(y)
+        + f64::from(z) * f64::from(z)
+        + f64::from(w) * f64::from(w);
+    let norm = norm2.sqrt();
+    if !norm.is_finite() || norm <= f64::from(CGA_EPSILON) {
+        return Err(CgaError::DegenerateVersor("кватернион поворота вырожден"));
+    }
+    let inv = 1.0 / norm;
+    let (x, y, z, w) = (
+        (f64::from(x) * inv) as f32,
+        (f64::from(y) * inv) as f32,
+        (f64::from(z) * inv) as f32,
+        (f64::from(w) * inv) as f32,
+    );
+    // Rotor = w - (x*e23 + y*e31 + z*e12), same convention as rotator().
+    let e1 = basis(0b0_0001)?;
+    let e2 = basis(0b0_0010)?;
+    let e3 = basis(0b0_0100)?;
+    let e23 = gp(&e2, &e3)?;
+    let e31 = gp(&e3, &e1)?;
+    let e12 = gp(&e1, &e2)?;
+    let b = add(&add(&scale(&e23, x)?, &scale(&e31, y)?)?, &scale(&e12, z)?)?;
+    sub(&scalar(w)?, &b)
+}
+
+fn ensure_cga_versor_finite(versor: &Cga3d, ctx: &'static str) -> Result<(), CgaError> {
+    for i in 0..32 {
+        ensure_finite(coeff(versor, i)?, ctx)?;
+    }
+    Ok(())
+}
+
+fn is_cga_scalar_multivector(m: &Cga3d, eps: f32) -> Result<bool, CgaError> {
+    for i in 1..32 {
+        if coeff(m, i)?.abs() > eps {
+            return Ok(false);
+        }
+    }
+    Ok(coeff(m, 0)?.is_finite())
+}
+
+/// Embeds a rigid PGA motor as a CGA Euclidean motor versor (`T * R`).
+///
+/// The resulting CGA versor represents the same SE(3) transform as `motor`:
+/// translation is applied after rotation around the origin. No dilation/scale
+/// is introduced. The input motor is validated through its own SE(3) meaning
+/// (quaternion + point application); non-finite/degenerate motors return
+/// [`CgaError`].
+pub fn embed_motor(motor: &Motor) -> Result<Cga3d, CgaError> {
+    let q = motor.to_quaternion().map_err(CgaError::from)?;
+    let t = motor.apply_point([0.0, 0.0, 0.0]).map_err(CgaError::from)?;
+    let r = rotator_from_unit_quaternion(q.x, q.y, q.z, q.w)?;
+    let tr = translator(t[0], t[1], t[2])?;
+    compose_versor(&tr, &r)
+}
+
+/// Reconstructs a rigid PGA [`Motor`] from a CGA versor.
+///
+/// Only pure Euclidean isometries are accepted (translator/rotator
+/// composition). The versor must be finite, unit-like (`V * reverse(V)` is a
+/// positive scalar within tolerance), and must preserve the infinity null
+/// vector (`V * n_inf * rev(V) ~= n_inf`), which rejects dilators/uniform
+/// scale. Rigidity is verified by reconstructing a matrix from transformed
+/// basis points and validating it via [`Motor::from_matrix`] (rejects
+/// scale/shear/reflection/degenerate cases). Degenerate or non-isometric
+/// versors return [`CgaError::DegenerateVersor`]/[`CgaError::InvalidMotor`]
+/// mapped to [`CgaError`].
+pub fn motor_from_cga_versor(versor: &Cga3d) -> Result<Motor, CgaError> {
+    ensure_cga_versor_finite(versor, "versor")?;
+
+    let rev = versor.reverse();
+    let sq = gp(versor, &rev)?;
+    if !is_cga_scalar_multivector(&sq, 1e-3)? {
+        return Err(CgaError::DegenerateVersor(
+            "версор не является скалярно-нормализованным (V*rev(V) не скаляр)",
+        ));
+    }
+    let sq_scalar = coeff(&sq, 0)?;
+    if !sq_scalar.is_finite() || sq_scalar <= CGA_EPSILON {
+        return Err(CgaError::DegenerateVersor("норма версора вырождена"));
+    }
+    if (sq_scalar - 1.0).abs() > 1e-3 {
+        return Err(CgaError::DegenerateVersor(
+            "версор не единичный (ожидался V*reverse(V) ~= 1)",
+        ));
+    }
+    let scale_factor = sq_scalar.sqrt();
+    let v = scale(versor, 1.0 / scale_factor)?;
+
+    // Pure isometry must preserve n_inf (dilators scale n_inf).
+    let ni = null_infinity()?;
+    let ni_t = apply_versor(&v, &ni)?;
+    let ni_diff = sub(&ni_t, &ni)?;
+    let ni_err = ni_diff.norm()?;
+    if !ni_err.is_finite() || ni_err > 1e-3 {
+        return Err(CgaError::DegenerateVersor(
+            "версор не является чистой изометрией (n_inf не инвариантен)",
+        ));
+    }
+
+    let p0 = transform_point(&v, &point(0.0, 0.0, 0.0)?)?;
+    let px = transform_point(&v, &point(1.0, 0.0, 0.0)?)?;
+    let py = transform_point(&v, &point(0.0, 1.0, 0.0)?)?;
+    let pz = transform_point(&v, &point(0.0, 0.0, 1.0)?)?;
+    let o = extract_point(&p0)?;
+    let ex = extract_point(&px)?;
+    let ey = extract_point(&py)?;
+    let ez = extract_point(&pz)?;
+    let x_axis = [ex[0] - o[0], ex[1] - o[1], ex[2] - o[2]];
+    let y_axis = [ey[0] - o[0], ey[1] - o[1], ey[2] - o[2]];
+    let z_axis = [ez[0] - o[0], ez[1] - o[1], ez[2] - o[2]];
+
+    // Column-major rigid matrix with translation in last column.
+    let matrix = [
+        x_axis[0], x_axis[1], x_axis[2], 0.0, y_axis[0], y_axis[1], y_axis[2], 0.0, z_axis[0],
+        z_axis[1], z_axis[2], 0.0, o[0], o[1], o[2], 1.0,
+    ];
+    Motor::from_matrix(matrix).map_err(CgaError::from)
+}
+
+/// Embeds a local Euclidean point into CGA after applying a rigid pose.
+///
+/// Semantics: `point(pose.apply_point(local))` (same as canonical
+/// [`point`]/[`extract_point`] point representation; pose is the source of
+/// truth).
+pub fn embed_point(pose: &Motor, local: [f32; 3]) -> Result<Cga3d, CgaError> {
+    let local = ensure_finite3(local, "embed_point.local")?;
+    let world = pose.apply_point(local).map_err(CgaError::from)?;
+    point(world[0], world[1], world[2])
+}
+
+/// Embeds a local sphere (center in local coordinates, radius) into CGA after
+/// applying a rigid pose. Radius is preserved (rigid isometry).
+///
+/// Semantics: canonical [`sphere`]/[`extract_sphere`] representation.
+pub fn embed_sphere(pose: &Motor, local_center: [f32; 3], radius: f32) -> Result<Cga3d, CgaError> {
+    let local_center = ensure_finite3(local_center, "embed_sphere.center")?;
+    let radius = ensure_finite(radius, "embed_sphere.radius")?;
+    if radius < 0.0 {
+        return Err(CgaError::InvalidRadius(radius));
+    }
+    let world_center = pose.apply_point(local_center).map_err(CgaError::from)?;
+    sphere(world_center, radius)
+}
+
+/// Embeds a local plane into CGA after applying a rigid pose.
+///
+/// Local plane equation: `normal . x = offset` (normal need not be pre-normalized
+/// except non-zero). Pose transforms the normal as a direction and the offset as
+/// a point-on-plane displacement, preserving orientation and signed offset
+/// semantics of [`plane`]/[`extract_plane`].
+pub fn embed_plane(
+    pose: &Motor,
+    local_normal: [f32; 3],
+    local_offset: f32,
+) -> Result<Cga3d, CgaError> {
+    let local_normal = ensure_finite3(local_normal, "embed_plane.normal")?;
+    let local_offset = ensure_finite(local_offset, "embed_plane.offset")?;
+    let n_len = euclidean_norm(local_normal)?;
+    if n_len <= CGA_EPSILON {
+        return Err(CgaError::DegeneratePlane);
+    }
+    let n_unit = [
+        local_normal[0] / n_len,
+        local_normal[1] / n_len,
+        local_normal[2] / n_len,
+    ];
+    let local_point = [
+        n_unit[0] * local_offset,
+        n_unit[1] * local_offset,
+        n_unit[2] * local_offset,
+    ];
+    let world_point = pose.apply_point(local_point).map_err(CgaError::from)?;
+    let world_normal = pose.transform_direction(n_unit).map_err(CgaError::from)?;
+    let world_normal = normalize3(world_normal, CGA_EPSILON)?;
+    let world_offset = world_normal[0] * world_point[0]
+        + world_normal[1] * world_point[1]
+        + world_normal[2] * world_point[2];
+    let world_offset = ensure_finite(world_offset, "embed_plane.world_offset")?;
+    plane(world_normal, world_offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2158,5 +2348,129 @@ mod tests {
         let a = ray_sphere_intersection(&ray, &sphere_mv).expect("a");
         let b = ray_sphere_intersection(&ray, &sphere_mv).expect("b");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn embed_motor_round_trip_identity_translation_rotation_composition() {
+        let identity = Motor::identity();
+        let v_identity = embed_motor(&identity).expect("embed identity");
+        let m_identity = motor_from_cga_versor(&v_identity).expect("round-trip identity");
+        let p = [1.0f32, -2.0, 3.5];
+        assert_vec3_close(m_identity.apply_point(p).expect("apply"), p, 1e-5);
+
+        let translation = Motor::translation(3.0, -4.0, 5.0).expect("translation motor");
+        let v_tr = embed_motor(&translation).expect("embed translation");
+        let m_tr = motor_from_cga_versor(&v_tr).expect("round-trip translation");
+        assert_vec3_close(
+            m_tr.apply_point([1.0, 2.0, 3.0]).expect("apply"),
+            [4.0, -2.0, 8.0],
+            1e-5,
+        );
+
+        let rotation = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            core::f32::consts::FRAC_PI_2,
+            [0.0, 0.0, 0.0],
+        )
+        .expect("rotation motor");
+        let v_rot = embed_motor(&rotation).expect("embed rotation");
+        let m_rot = motor_from_cga_versor(&v_rot).expect("round-trip rotation");
+        assert_vec3_close(
+            m_rot.apply_point([1.0, 0.0, 0.0]).expect("apply"),
+            [0.0, 1.0, 0.0],
+            1e-4,
+        );
+
+        let composed = translation.compose(&rotation).expect("compose");
+        let v_comp = embed_motor(&composed).expect("embed composed");
+        let m_comp = motor_from_cga_versor(&v_comp).expect("round-trip composed");
+        let expected = composed.apply_point([1.0, 0.0, 0.0]).expect("expected");
+        let actual = m_comp.apply_point([1.0, 0.0, 0.0]).expect("actual");
+        assert_vec3_close(actual, expected, 1e-4);
+    }
+
+    #[test]
+    fn embed_motor_round_trip_blend_and_slerp() {
+        let a = Motor::from_axis_angle([0.0, 0.0, 1.0], 0.0, [0.0, 0.0, 0.0]).expect("a");
+        let b = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            core::f32::consts::FRAC_PI_2,
+            [2.0, 0.0, 0.0],
+        )
+        .expect("b");
+        let slerped = a.slerp(&b, 0.5).expect("slerp");
+        let v_s = embed_motor(&slerped).expect("embed slerp");
+        let m_s = motor_from_cga_versor(&v_s).expect("round-trip slerp");
+        let p = [1.0, 0.0, 0.0];
+        assert_vec3_close(
+            m_s.apply_point(p).expect("apply"),
+            slerped.apply_point(p).expect("expected"),
+            1e-4,
+        );
+
+        let blended = Motor::blend(&[(a, 0.25), (b, 0.75)]).expect("blend");
+        let v_b = embed_motor(&blended).expect("embed blend");
+        let m_b = motor_from_cga_versor(&v_b).expect("round-trip blend");
+        assert_vec3_close(
+            m_b.apply_point(p).expect("apply"),
+            blended.apply_point(p).expect("expected"),
+            1e-4,
+        );
+    }
+
+    #[test]
+    fn motor_from_cga_versor_rejects_non_isometry_and_degenerate() {
+        let non_scalar = Cga3d::from_coefficients({
+            let mut c = [0.0f32; 32];
+            c[0] = 1.0;
+            c[1] = 0.5; // e1 grade-1 noise
+            c
+        })
+        .expect("coeffs");
+        assert!(matches!(
+            motor_from_cga_versor(&non_scalar),
+            Err(CgaError::DegenerateVersor(_))
+        ));
+
+        let dil = dilator(2.0).expect("dilator");
+        assert!(matches!(
+            motor_from_cga_versor(&dil),
+            Err(CgaError::DegenerateVersor(_))
+        ));
+
+        let zero = Cga3d::zero();
+        assert!(motor_from_cga_versor(&zero).is_err());
+    }
+
+    #[test]
+    fn embed_point_plane_sphere_use_pose_and_existing_semantics() {
+        let pose = Motor::from_axis_angle(
+            [0.0, 0.0, 1.0],
+            core::f32::consts::FRAC_PI_2,
+            [10.0, 0.0, 0.0],
+        )
+        .expect("pose");
+        let p = embed_point(&pose, [1.0, 0.0, 0.0]).expect("embed point");
+        let pe = extract_point(&p).expect("extract point");
+        assert_vec3_close(pe, [10.0, 1.0, 0.0], 1e-4);
+
+        let s = embed_sphere(&pose, [1.0, 0.0, 0.0], 2.0).expect("embed sphere");
+        let se = extract_sphere(&s).expect("extract sphere");
+        assert_vec3_close(se.center, [10.0, 1.0, 0.0], 1e-4);
+        assert!((se.radius - 2.0).abs() <= 1e-4);
+
+        let pl = embed_plane(&pose, [1.0, 0.0, 0.0], 1.0).expect("embed plane");
+        let (n, d) = extract_plane(&pl).expect("extract plane");
+        assert_vec3_close(n, [0.0, 1.0, 0.0], 1e-4);
+        assert!((d - 1.0).abs() <= 1e-3);
+
+        assert!(matches!(
+            embed_sphere(&pose, [0.0, 0.0, 0.0], -1.0),
+            Err(CgaError::InvalidRadius(_))
+        ));
+        assert!(matches!(
+            embed_plane(&pose, [0.0, 0.0, 0.0], 0.0),
+            Err(CgaError::DegeneratePlane)
+        ));
     }
 }
