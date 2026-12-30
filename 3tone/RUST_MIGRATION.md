@@ -47,6 +47,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Animation clips (`animation.rs`, T-073): `AnimationClip`/`Track`/keys, f64 timeline, Step/Linear/Slerp/Nlerp sampling, loop modes, `AnimationPlayer` cursor cache and fixed-step playback.
 - GPU LBS skinning (T-074): `standard_material_shader_skinned_lit`, `DrawSkinned`, skinned mesh/palette resources, GL+headless backends and platform forwarding; live-verified on RTX 3060.
 - FBX materials/textures (`fbx.rs`, T-062b): `parse_fbx_materials`, `FbxMaterial`/`FbxMaterialTexture`/`FbxBlobRef`/`blob_bytes` (zero-copy embedded PNG blobs, PBR slot links, limits), verified on `cat.fbx`.
+- FBX hierarchy/settings (`fbx.rs`, T-062c): `FbxGlobalSettings`/`FbxAxisSystem`, `FbxRotationOrder`/`euler_degrees_to_motor`, `FbxTransform`/`FbxModel`/`FbxHierarchy`, `parse_fbx_global_settings`/`parse_fbx_hierarchy` with cycle detection and `local_rigid_motor`.
 - Dialogue system (`dialogue.rs`, T-065): strict JSON schema, conditions/effects, deterministic state and transactional `DialogueSession` with cached view.
 - Particle system (`particles.rs`, T-063, Arena Agent): deterministic CPU simulation on GA emitter motors, preallocated pool, allocation-free update, typed config/errors and render-instance extraction.
 - GA UI geometry adapter (`ui_ga.rs`): `GaUiPoint`/`GaUiRect`/`GaUiTransform`/`GaUiClip` with Motor-based rigid transforms, documented dilation for scale, hit-testing via inverse GA transform (T-053).

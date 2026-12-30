@@ -85,6 +85,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   conditions (`flag`/`not`/`all`/`any`/`var_compare`/`has_item`), effects
   (`set_flag`/`set_var`/`add_var`/`give_item`/`take_item`/`emit_event`),
   cached `DialogueView`, transactional transitions, events and headless tests.
+- FBX hierarchy and global settings (`fbx.rs`, T-062c): `FbxGlobalSettings`/
+  `FbxAxisSystem` (units, axes, time spans), `FbxRotationOrder` +
+  `euler_degrees_to_motor` (6 Euler orders on GA motors), `FbxTransform`/
+  `FbxModel`/`FbxHierarchy` with cycle detection and `local_rigid_motor`,
+  `parse_fbx_global_settings`/`parse_fbx_hierarchy`, typed errors.
 - FBX materials and embedded textures (`fbx.rs`, T-062b): `FbxMaterial`,
   `FbxMaterialTexture`, zero-copy `FbxBlobRef`/`blob_bytes`,
   `parse_fbx_materials` with Material/Texture/Video/Content parsing,

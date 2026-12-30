@@ -1,6 +1,52 @@
 # T-062c — FBX Model hierarchy, `GlobalSettings` и RotationOrder/transform helpers
 
-Статус: todo (готово к передаче бесплатному субагенту 30.12.2026 15:06). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 15:06 GMT+3. Возвращено: 2026-12-30 15:22 GMT+3.
+Длительность (факт): 16 мин (бесплатная модель
+`opencode/deepseek-v4.1-flash-free#max`).
+
+## Результат приёмки (T-062c)
+- `fbx.rs`: `FBX_KTIME_TICKS_PER_SECOND=46186158000`; `FbxRotationOrder`
+  (Xyz/Xzy/Yzx/Yxz/Zxy/Zyx/SphericXyz; from_code/code/as_str/Display;
+  разбор из P-записей/прямых узлов); `euler_degrees_to_motor` (6 порядков,
+  `R = Rc·Rb·Ra`, только `Motor::rotation`/`compose`, finite/NaN/
+  SphericXyz/Ga -> типизированные ошибки);
+  `FbxAxisSystem` (up/front/coord axis 0..=2, signs ±1, validate, new,
+  Default Y+/Z+/X+); `FbxGlobalSettings` (unit_scale_factor,
+  original_unit_scale_factor, axis_system, time_span_start/stop, validate,
+  canonical_unit_scale=unit/100, Default; `parse_fbx_global_settings` с
+  Properties70/60, Original* fallback, defaults);
+  `FbxTransform` (translation/rotation_degrees/scaling, rotation_order,
+  pre/post rotation, rotation/scaling offset/pivot, geometric T/R/S,
+  inheritance_type; Properties70/60 и прямые узлы; finite/InheritType 0..=2;
+  is_simple()), `FbxModel { id, name, subtype, parent: Option<i64>,
+  transform } + local_rigid_motor(unit_scale)` (T*unit_scale + R(order),
+  T.compose(R); advanced/scaling!=1/невалидный unit_scale ->
+  UnsupportedTransform/InvalidTransform),
+  `FbxHierarchy { global, models } + roots()/find_by_id()/find_by_name()` +
+  `parse_fbx_hierarchy` (все Objects/Model, порядок Objects, OO child→parent,
+  parent id 0 = scene root -> None, unknown parent/duplicate id/multiple
+  parents/cycles (self/2/3/длинные, итеративно) -> ошибки, MAX_FBX_MODELS=
+  4096, санитизация имён ≤128/fallback model_<i>); новые FbxError с
+  Display/Error::source; parse_fbx_meshes/materials не сломаны.
+- 29 новых тестов `fbx::` (всего 67): 6 RotationOrder golden/ошибки,
+  GlobalSettings синтетика/fallback/ошибки, hierarchy (LimbNode/Null/Mesh,
+  Properties70/прямые узлы, advanced transforms, local_rigid_motor,
+  multiple roots, unknown parent/duplicates/cycles, лимит, усечения),
+  cat.fbx gracefully-skip: UnitScaleFactor=1.0, Original=1.0, UpAxis=1/+1,
+  FrontAxis=2/+1, CoordAxis=0/+1, TimeSpanStart=0, Stop=46186158000,
+  canonical_unit_scale=0.01; 1 Model id 810690937 name "material" subtype
+  "Mesh" parent None translation [0,0,0] scaling [100,100,100]
+  rotation≈[-4.325711e-6,0,0] RotationOrder=XYZ, local_rigid_motor ->
+  UnsupportedTransform (scaling != 1); `cargo test --lib fbx::` — 67
+  passed; `cargo test --lib` — 857 passed; `cargo clippy --lib --tests -- -D
+  warnings` — 0; rustfmt ok.
+- Риски/замечания: два gracefully-skip теста на реальном `cat.fbx` в
+  локальной среде (файл присутствует) добавляют ~14 с к `cargo test --lib`
+  (на чистом CI без файла пропускаются); полное запекание FBX transform с
+  non-uniform scale/pivots/geometric в вершины/суставы — следующий этап
+  (T-062d/импортёр); parent id 0 трактуется как scene root (задокументировано
+  и покрыто тестом).
 Основание: `docs/ANIMATION_RESEARCH.md` §2.1/§2.5/§7.1 (T-062c),
 `docs/tasks/T-062a-fbx-importer.md`, T-062b (`fbx.rs` материалы/блобы).
 Зависит от T-062a/T-062b (в main). Файл: только `3tone/rust/src/fbx.rs`.

@@ -1,13 +1,16 @@
-//! Strict binary FBX 7.x mesh and material importer.
+//! Strict binary FBX 7.x mesh, material, hierarchy, and global-settings importer.
 //!
 //! This module parses a documented subset of the binary FBX container (magic
 //! `Kaydara FBX Binary  \x00\x1a\x00`, versions `7100..=7700`).
 //! [`parse_fbx_meshes`] extracts `Objects/Geometry` nodes whose subtype is
 //! `"Mesh"` into [`MeshAsset`]s. [`parse_fbx_materials`] extracts `Material`,
 //! `Texture`, and `Video` objects, their connections, and zero-copy references
-//! to embedded `Video/Content` blobs. ASCII FBX, FBX 6.x, skeletons, animations,
-//! skins, and embedded media other than `Video/Content` are intentionally
-//! unsupported.
+//! to embedded `Video/Content` blobs. [`parse_fbx_global_settings`] reads
+//! units, axes, and time span, and [`parse_fbx_hierarchy`] extracts every
+//! `Objects/Model` object with its parent link and transform metadata. ASCII
+//! FBX, FBX 6.x, skeletons, animations, skins, and embedded media other than
+//! `Video/Content` are intentionally unsupported (model transforms and the
+//! hierarchy are extracted as data, but not evaluated into vertex data).
 //!
 //! # Supported binary layout
 //!
@@ -85,17 +88,69 @@
 //! [`MAX_FBX_ARRAY_BYTES`] (128 MiB), mesh count [`MAX_FBX_MESHES`] (64),
 //! material/texture/video counts [`MAX_FBX_MATERIALS`] (256,
 //! [`FbxError::TooManyMaterials`]) and [`MAX_FBX_TEXTURES`] /
-//! [`MAX_FBX_VIDEOS`] (1024 each, [`FbxError::LimitExceeded`]), and the asset
-//! vertex/index limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`).
+//! [`MAX_FBX_VIDEOS`] (1024 each, [`FbxError::LimitExceeded`]), model count
+//! [`MAX_FBX_MODELS`] (4096, [`FbxError::TooManyModels`]), model/subtype name
+//! length [`MAX_FBX_MODEL_NAME_CHARS`] (128), and the asset vertex/index
+//! limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`).
 //! Raw `R` properties (embedded media such as `Video/Content`) are bounds-checked
 //! against the property region and represented by an [`FbxBlobRef`] offset and
 //! length in the original input without copying, so large blobs do not allocate
 //! memory or fail the string blob limit.
+//!
+//! # Global settings, model hierarchy, and transforms
+//!
+//! [`parse_fbx_global_settings`] reads `P` records from
+//! `GlobalSettings/Properties70` (or `Properties60`): `UnitScaleFactor`,
+//! `OriginalUnitScaleFactor`, `UpAxis`/`UpAxisSign`,
+//! `FrontAxis`/`FrontAxisSign`, `CoordAxis`/`CoordAxisSign`, and
+//! `TimeSpanStart`/`TimeSpanStop`. Missing `GlobalSettings`, a missing
+//! property container, or missing individual properties fall back to the FBX
+//! defaults ([`FbxGlobalSettings::default`]); when a primary axis, axis sign,
+//! or `UnitScaleFactor` is missing, the matching `Original*` property is used
+//! as a fallback. Axis indices must be `0..=2` (X/Y/Z), signs must be `+1` or
+//! `-1`, unit scales must be finite and positive, and `TimeSpanStart` must
+//! not exceed `TimeSpanStop`; violations return typed [`FbxError`] variants.
+//! [`FbxGlobalSettings::canonical_unit_scale`] converts `UnitScaleFactor` to
+//! metres per file unit (`unit_scale_factor / 100.0`); it is independent of
+//! each model's `Lcl Scaling`.
+//!
+//! [`parse_fbx_hierarchy`] collects every `Objects/Model` object (all
+//! subtypes such as `"Mesh"`, `"LimbNode"`, and `"Null"`) in `Objects` order.
+//! `Connections` `OO` records whose child id is a model link that model to its
+//! parent model (child -> parent); `OP` records and `OO` records whose child
+//! is not a model (for example `Geometry -> Model` or `NodeAttribute -> Model`)
+//! are ignored. Parent id `0` denotes the FBX scene root and leaves the model
+//! as a root (`parent = None`); any other parent link must reference an
+//! existing model ([`FbxError::UnknownParent`]). Model ids must be unique
+//! ([`FbxError::DuplicateModelId`]), each model may have at most one parent
+//! link ([`FbxError::MultipleParents`]), and cycles (self, mutual, or longer)
+//! return [`FbxError::HierarchyCycle`]. Multiple roots are valid. A file
+//! without `Objects` yields an empty model list.
+//!
+//! [`FbxTransform`] reads `Lcl Translation`, `Lcl Rotation`, `Lcl Scaling`,
+//! `RotationOrder`, `PreRotation`, `PostRotation`, `RotationOffset`,
+//! `RotationPivot`, `ScalingOffset`, `ScalingPivot`, `GeometricTranslation`,
+//! `GeometricRotation`, `GeometricScaling`, and `InheritType` from
+//! `Properties70`/`Properties60` `P` records or direct child nodes. Vector
+//! properties accept integer or floating components inside a `P` record (or a
+//! `double`/`float` array / three scalar numbers as a direct child);
+//! `RotationOrder` accepts an integer or integral floating code `0..=6` or an
+//! ASCII enum name (`"XYZ"`, ..., `"SphericXYZ"`), and `InheritType` accepts
+//! an integer or integral floating value. All numeric components must be
+//! finite and `InheritType` must be `0..=2`.
+//! [`FbxModel::local_rigid_motor`] converts only simple rigid TRS transforms
+//! (default pre/post rotations, offsets, pivots, and geometric properties,
+//! unit scaling, and `InheritType = 0`) into a GA [`Motor`]; advanced
+//! transforms and non-unit scaling return [`FbxError::UnsupportedTransform`]
+//! rather than being silently discarded. [`euler_degrees_to_motor`] converts
+//! Euler degrees for the six fixed-axis [`FbxRotationOrder`] orders;
+//! `SphericXyz` returns [`FbxError::UnsupportedRotationOrder`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::assets::{AssetError, MeshAsset, Vertex3, MAX_MESH_INDICES, MAX_MESH_VERTICES};
+use crate::ga::{GaError, Motor};
 use crate::image::{self, ImageError};
 use crate::mesh_import::MeshImportOptions;
 
@@ -140,6 +195,12 @@ pub const MAX_FBX_MATERIALS: usize = 256;
 pub const MAX_FBX_TEXTURES: usize = 1024;
 /// Maximum number of `Video` objects inspected by [`parse_fbx_materials`].
 pub const MAX_FBX_VIDEOS: usize = 1024;
+/// Maximum number of `Model` objects extracted by [`parse_fbx_hierarchy`].
+pub const MAX_FBX_MODELS: usize = 4096;
+/// Maximum sanitized model name and subtype length in Unicode scalar values.
+pub const MAX_FBX_MODEL_NAME_CHARS: usize = 128;
+/// FBX `KTime` ticks per second (`1 s = 46_186_158_000` ticks).
+pub const FBX_KTIME_TICKS_PER_SECOND: i64 = 46_186_158_000;
 
 /// One imported mesh with its FBX object name and local model transform.
 ///
@@ -247,6 +308,41 @@ pub enum FbxError {
     AllocationFailed,
     /// Mesh asset validation/conversion failed.
     Asset(AssetError),
+    /// A rotation order code is outside `0..=6`.
+    InvalidRotationOrder(i64),
+    /// The `SphericXyz` rotation order cannot be represented as fixed-axis
+    /// Euler angles.
+    UnsupportedRotationOrder,
+    /// A global-settings unit scale factor is zero or negative.
+    InvalidUnitScale,
+    /// A global-settings axis index is outside `0..=2` (X/Y/Z).
+    InvalidAxis(i64),
+    /// A global-settings axis sign is not `+1` or `-1`.
+    InvalidAxisSign(i64),
+    /// A global-settings time span has `TimeSpanStart > TimeSpanStop`.
+    InvalidTimeSpan,
+    /// A model transform field failed validation.
+    InvalidTransform,
+    /// A rigid local motor was requested for a transform with advanced
+    /// rotation/scaling components or non-unit scaling.
+    UnsupportedTransform,
+    /// A `Model` parent link references an id that is not a model.
+    UnknownParent {
+        /// Child model id.
+        model: i64,
+        /// Missing parent model id.
+        parent: i64,
+    },
+    /// Two `Model` objects share the same id.
+    DuplicateModelId(i64),
+    /// A `Model` has more than one `OO` parent link.
+    MultipleParents(i64),
+    /// Model parent links contain a cycle.
+    HierarchyCycle,
+    /// More than [`MAX_FBX_MODELS`] models were present.
+    TooManyModels,
+    /// A geometric-algebra conversion failed.
+    Ga(GaError),
 }
 
 impl fmt::Display for FbxError {
@@ -280,6 +376,35 @@ impl fmt::Display for FbxError {
             Self::NonFinite => f.write_str("FBX data contains a non-finite or out-of-range number"),
             Self::AllocationFailed => f.write_str("FBX allocation failed"),
             Self::Asset(error) => write!(f, "FBX mesh asset error: {error}"),
+            Self::InvalidRotationOrder(code) => {
+                write!(f, "invalid FBX rotation order code {code}: expected 0..=6")
+            }
+            Self::UnsupportedRotationOrder => {
+                f.write_str("unsupported FBX rotation order SphericXYZ")
+            }
+            Self::InvalidUnitScale => {
+                f.write_str("FBX unit scale factor must be finite and positive")
+            }
+            Self::InvalidAxis(axis) => {
+                write!(f, "invalid FBX axis {axis}: expected 0..=2")
+            }
+            Self::InvalidAxisSign(sign) => {
+                write!(f, "invalid FBX axis sign {sign}: expected +1 or -1")
+            }
+            Self::InvalidTimeSpan => f.write_str("FBX time span start exceeds time span stop"),
+            Self::InvalidTransform => f.write_str("invalid FBX model transform"),
+            Self::UnsupportedTransform => f.write_str(
+                "unsupported FBX model transform (advanced transforms or non-unit scaling)",
+            ),
+            Self::UnknownParent { model, parent } => write!(
+                f,
+                "FBX model {model} references unknown parent model {parent}"
+            ),
+            Self::DuplicateModelId(id) => write!(f, "duplicate FBX model id {id}"),
+            Self::MultipleParents(id) => write!(f, "FBX model {id} has multiple parent links"),
+            Self::HierarchyCycle => f.write_str("FBX model hierarchy contains a cycle"),
+            Self::TooManyModels => write!(f, "FBX file contains more than {MAX_FBX_MODELS} models"),
+            Self::Ga(error) => write!(f, "FBX geometric algebra error: {error}"),
         }
     }
 }
@@ -288,6 +413,7 @@ impl std::error::Error for FbxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Asset(error) => Some(error),
+            Self::Ga(error) => Some(error),
             _ => None,
         }
     }
@@ -299,10 +425,528 @@ impl From<AssetError> for FbxError {
     }
 }
 
+impl From<GaError> for FbxError {
+    fn from(value: GaError) -> Self {
+        Self::Ga(value)
+    }
+}
+
+/// FBX Euler rotation order (`RotationOrder` enum, codes `0..=6`).
+///
+/// The order name lists the axes in application order for a column vector:
+/// for an order `ABC`, rotation `A` is applied first, then `B`, then `C`, so
+/// the combined rotation matrix is `R = Rc * Rb * Ra`. In [`Motor`]
+/// multiplication order (`a.compose(&b)` applies `b` first), this is
+/// `rc.compose(&rb)?.compose(&ra)?`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbxRotationOrder {
+    /// Apply X, then Y, then Z: `R = Rz * Ry * Rx` (code `0`).
+    Xyz,
+    /// Apply X, then Z, then Y: `R = Ry * Rz * Rx` (code `1`).
+    Xzy,
+    /// Apply Y, then Z, then X: `R = Rx * Rz * Ry` (code `2`).
+    Yzx,
+    /// Apply Y, then X, then Z: `R = Rz * Rx * Ry` (code `3`).
+    Yxz,
+    /// Apply Z, then X, then Y: `R = Ry * Rx * Rz` (code `4`).
+    Zxy,
+    /// Apply Z, then Y, then X: `R = Rx * Ry * Rz` (code `5`).
+    Zyx,
+    /// FBX spherical XYZ order (code `6`); not representable as fixed-axis
+    /// Euler rotations and rejected by [`euler_degrees_to_motor`].
+    SphericXyz,
+}
+
+impl FbxRotationOrder {
+    /// Parse a numeric FBX `RotationOrder` code (`0..=6`).
+    ///
+    /// Codes outside `0..=6` return [`FbxError::InvalidRotationOrder`].
+    pub fn from_code(code: u32) -> Result<Self, FbxError> {
+        match code {
+            0 => Ok(Self::Xyz),
+            1 => Ok(Self::Xzy),
+            2 => Ok(Self::Yzx),
+            3 => Ok(Self::Yxz),
+            4 => Ok(Self::Zxy),
+            5 => Ok(Self::Zyx),
+            6 => Ok(Self::SphericXyz),
+            other => Err(FbxError::InvalidRotationOrder(i64::from(other))),
+        }
+    }
+
+    /// Numeric FBX `RotationOrder` code (`0..=6`).
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Xyz => 0,
+            Self::Xzy => 1,
+            Self::Yzx => 2,
+            Self::Yxz => 3,
+            Self::Zxy => 4,
+            Self::Zyx => 5,
+            Self::SphericXyz => 6,
+        }
+    }
+
+    /// Canonical FBX enum name (`"XYZ"`, ..., `"SphericXYZ"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xyz => "XYZ",
+            Self::Xzy => "XZY",
+            Self::Yzx => "YZX",
+            Self::Yxz => "YXZ",
+            Self::Zxy => "ZXY",
+            Self::Zyx => "ZYX",
+            Self::SphericXyz => "SphericXYZ",
+        }
+    }
+}
+
+impl fmt::Display for FbxRotationOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn rotation_order_from_name(text: &str) -> Option<FbxRotationOrder> {
+    const NAMES: [(&str, FbxRotationOrder); 7] = [
+        ("XYZ", FbxRotationOrder::Xyz),
+        ("XZY", FbxRotationOrder::Xzy),
+        ("YZX", FbxRotationOrder::Yzx),
+        ("YXZ", FbxRotationOrder::Yxz),
+        ("ZXY", FbxRotationOrder::Zxy),
+        ("ZYX", FbxRotationOrder::Zyx),
+        ("SphericXYZ", FbxRotationOrder::SphericXyz),
+    ];
+    let trimmed = text.trim();
+    for (name, order) in NAMES {
+        if trimmed.eq_ignore_ascii_case(name) {
+            return Some(order);
+        }
+    }
+    None
+}
+
+/// Convert FBX Euler rotation degrees into a GA rotation [`Motor`].
+///
+/// `rotation_degrees` is `[x, y, z]` in degrees around the positive X, Y, and Z
+/// axes (right-handed). `order` selects the FBX application order (see
+/// [`FbxRotationOrder`]); each rotation is built with [`Motor::rotation`] and
+/// composed with [`Motor::compose`] as `R = Rc * Rb * Ra` for an order `ABC`
+/// (for `XYZ`: `R = Rz * Ry * Rx`, i.e. X is applied first). All-zero angles
+/// return [`Motor::identity`].
+///
+/// # Errors
+///
+/// - [`FbxError::NonFinite`] if any angle is `NaN` or infinite.
+/// - [`FbxError::UnsupportedRotationOrder`] for
+///   [`FbxRotationOrder::SphericXyz`].
+/// - [`FbxError::Ga`] if a [`Motor`] operation fails.
+pub fn euler_degrees_to_motor(
+    rotation_degrees: [f32; 3],
+    order: FbxRotationOrder,
+) -> Result<Motor, FbxError> {
+    if rotation_degrees.iter().any(|value| !value.is_finite()) {
+        return Err(FbxError::NonFinite);
+    }
+    if order == FbxRotationOrder::SphericXyz {
+        return Err(FbxError::UnsupportedRotationOrder);
+    }
+    if rotation_degrees == [0.0, 0.0, 0.0] {
+        return Ok(Motor::identity());
+    }
+    let rx = Motor::rotation([1.0, 0.0, 0.0], rotation_degrees[0].to_radians())?;
+    let ry = Motor::rotation([0.0, 1.0, 0.0], rotation_degrees[1].to_radians())?;
+    let rz = Motor::rotation([0.0, 0.0, 1.0], rotation_degrees[2].to_radians())?;
+    let motor = match order {
+        FbxRotationOrder::Xyz => rz.compose(&ry)?.compose(&rx)?,
+        FbxRotationOrder::Xzy => ry.compose(&rz)?.compose(&rx)?,
+        FbxRotationOrder::Yzx => rx.compose(&rz)?.compose(&ry)?,
+        FbxRotationOrder::Yxz => rz.compose(&rx)?.compose(&ry)?,
+        FbxRotationOrder::Zxy => ry.compose(&rx)?.compose(&rz)?,
+        FbxRotationOrder::Zyx => rx.compose(&ry)?.compose(&rz)?,
+        FbxRotationOrder::SphericXyz => return Err(FbxError::UnsupportedRotationOrder),
+    };
+    Ok(motor)
+}
+
+/// FBX file coordinate-axis system (`GlobalSettings` axis properties).
+///
+/// Axis indices are `0` (X), `1` (Y), or `2` (Z); signs are `+1` or `-1`.
+/// The default FBX system is `+Y` up, `+Z` front, `+X` coord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbxAxisSystem {
+    /// Up axis index (`0..=2`).
+    pub up_axis: u8,
+    /// Up axis sign (`+1` or `-1`).
+    pub up_axis_sign: i8,
+    /// Front axis index (`0..=2`).
+    pub front_axis: u8,
+    /// Front axis sign (`+1` or `-1`).
+    pub front_axis_sign: i8,
+    /// Coord (right) axis index (`0..=2`).
+    pub coord_axis: u8,
+    /// Coord axis sign (`+1` or `-1`).
+    pub coord_axis_sign: i8,
+}
+
+impl FbxAxisSystem {
+    /// Construct and validate an axis system.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::InvalidAxis`] if any axis is outside `0..=2`, or
+    /// [`FbxError::InvalidAxisSign`] if any sign is not `+1` or `-1`.
+    pub fn new(
+        up_axis: u8,
+        up_axis_sign: i8,
+        front_axis: u8,
+        front_axis_sign: i8,
+        coord_axis: u8,
+        coord_axis_sign: i8,
+    ) -> Result<Self, FbxError> {
+        let system = Self {
+            up_axis,
+            up_axis_sign,
+            front_axis,
+            front_axis_sign,
+            coord_axis,
+            coord_axis_sign,
+        };
+        system.validate()?;
+        Ok(system)
+    }
+
+    /// Validate axis indices (`0..=2`) and signs (`+1`/`-1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::InvalidAxis`] or [`FbxError::InvalidAxisSign`].
+    pub fn validate(&self) -> Result<(), FbxError> {
+        validate_axis(self.up_axis)?;
+        validate_sign(self.up_axis_sign)?;
+        validate_axis(self.front_axis)?;
+        validate_sign(self.front_axis_sign)?;
+        validate_axis(self.coord_axis)?;
+        validate_sign(self.coord_axis_sign)?;
+        Ok(())
+    }
+}
+
+impl Default for FbxAxisSystem {
+    fn default() -> Self {
+        Self {
+            up_axis: 1,
+            up_axis_sign: 1,
+            front_axis: 2,
+            front_axis_sign: 1,
+            coord_axis: 0,
+            coord_axis_sign: 1,
+        }
+    }
+}
+
+fn validate_axis(axis: u8) -> Result<(), FbxError> {
+    if axis > 2 {
+        return Err(FbxError::InvalidAxis(i64::from(axis)));
+    }
+    Ok(())
+}
+
+fn validate_sign(sign: i8) -> Result<(), FbxError> {
+    if sign != 1 && sign != -1 {
+        return Err(FbxError::InvalidAxisSign(i64::from(sign)));
+    }
+    Ok(())
+}
+
+/// FBX `GlobalSettings` values: file units, coordinate axes, and time span.
+///
+/// Constructed by [`parse_fbx_global_settings`] and validated with
+/// [`FbxGlobalSettings::validate`]. [`FbxGlobalSettings::canonical_unit_scale`]
+/// returns metres per file unit (`unit_scale_factor / 100.0`); it is separate
+/// from each model's `Lcl Scaling` multiplier.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxGlobalSettings {
+    /// FBX `UnitScaleFactor` (default `1.0`, centimetres per file unit).
+    pub unit_scale_factor: f32,
+    /// FBX `OriginalUnitScaleFactor` (default `1.0`).
+    pub original_unit_scale_factor: f32,
+    /// Coordinate axes and signs (default `+Y` up, `+Z` front, `+X` coord).
+    pub axis_system: FbxAxisSystem,
+    /// Time span start in `KTime` ticks (default `0`).
+    pub time_span_start: i64,
+    /// Time span stop in `KTime` ticks (default [`FBX_KTIME_TICKS_PER_SECOND`]).
+    pub time_span_stop: i64,
+}
+
+impl Default for FbxGlobalSettings {
+    fn default() -> Self {
+        Self {
+            unit_scale_factor: 1.0,
+            original_unit_scale_factor: 1.0,
+            axis_system: FbxAxisSystem::default(),
+            time_span_start: 0,
+            time_span_stop: FBX_KTIME_TICKS_PER_SECOND,
+        }
+    }
+}
+
+impl FbxGlobalSettings {
+    /// Validate unit scales, axes, and time span.
+    ///
+    /// Both unit scale factors must be finite and strictly positive, the axis
+    /// system must pass [`FbxAxisSystem::validate`], and
+    /// `time_span_start <= time_span_stop`.
+    ///
+    /// # Errors
+    ///
+    /// - [`FbxError::NonFinite`] for non-finite unit scales.
+    /// - [`FbxError::InvalidUnitScale`] for zero or negative unit scales.
+    /// - [`FbxError::InvalidAxis`] / [`FbxError::InvalidAxisSign`] for invalid
+    ///   axis fields.
+    /// - [`FbxError::InvalidTimeSpan`] when `time_span_start > time_span_stop`.
+    pub fn validate(&self) -> Result<(), FbxError> {
+        if !self.unit_scale_factor.is_finite() || !self.original_unit_scale_factor.is_finite() {
+            return Err(FbxError::NonFinite);
+        }
+        if self.unit_scale_factor <= 0.0 || self.original_unit_scale_factor <= 0.0 {
+            return Err(FbxError::InvalidUnitScale);
+        }
+        self.axis_system.validate()?;
+        if self.time_span_start > self.time_span_stop {
+            return Err(FbxError::InvalidTimeSpan);
+        }
+        Ok(())
+    }
+
+    /// Canonical scale from file units to metres: `unit_scale_factor / 100.0`.
+    ///
+    /// This does not include a model's `Lcl Scaling`, which is a separate
+    /// per-model multiplier. The value is only meaningful for settings that
+    /// passed [`Self::validate`].
+    #[must_use]
+    pub fn canonical_unit_scale(&self) -> f32 {
+        self.unit_scale_factor / 100.0
+    }
+}
+
+/// Per-model FBX transform properties (`Lcl *`, pivots, offsets, geometric
+/// transforms, and inheritance mode).
+///
+/// Defaults match the FBX defaults: zero translation and rotation, unit
+/// scaling, `Xyz` rotation order, zero pre/post rotations, pivots, offsets,
+/// and geometric translation/rotation, unit geometric scaling, and
+/// `InheritType = 0`. Use [`FbxTransform::is_simple`] to test whether the
+/// transform is a plain `T * R` rigid transform accepted by
+/// [`FbxModel::local_rigid_motor`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxTransform {
+    /// `Lcl Translation`.
+    pub translation: [f32; 3],
+    /// `Lcl Rotation` in degrees.
+    pub rotation_degrees: [f32; 3],
+    /// `Lcl Scaling`.
+    pub scaling: [f32; 3],
+    /// `RotationOrder`.
+    pub rotation_order: FbxRotationOrder,
+    /// `PreRotation` in degrees.
+    pub pre_rotation_degrees: [f32; 3],
+    /// `PostRotation` in degrees.
+    pub post_rotation_degrees: [f32; 3],
+    /// `RotationOffset`.
+    pub rotation_offset: [f32; 3],
+    /// `RotationPivot`.
+    pub rotation_pivot: [f32; 3],
+    /// `ScalingOffset`.
+    pub scaling_offset: [f32; 3],
+    /// `ScalingPivot`.
+    pub scaling_pivot: [f32; 3],
+    /// `GeometricTranslation`.
+    pub geometric_translation: [f32; 3],
+    /// `GeometricRotation` in degrees.
+    pub geometric_rotation_degrees: [f32; 3],
+    /// `GeometricScaling`.
+    pub geometric_scaling: [f32; 3],
+    /// `InheritType` (`0` = `RrSs`, `1` = `RSrs`, `2` = `Rrs`).
+    pub inheritance_type: u32,
+}
+
+impl Default for FbxTransform {
+    fn default() -> Self {
+        Self {
+            translation: [0.0, 0.0, 0.0],
+            rotation_degrees: [0.0, 0.0, 0.0],
+            scaling: [1.0, 1.0, 1.0],
+            rotation_order: FbxRotationOrder::Xyz,
+            pre_rotation_degrees: [0.0, 0.0, 0.0],
+            post_rotation_degrees: [0.0, 0.0, 0.0],
+            rotation_offset: [0.0, 0.0, 0.0],
+            rotation_pivot: [0.0, 0.0, 0.0],
+            scaling_offset: [0.0, 0.0, 0.0],
+            scaling_pivot: [0.0, 0.0, 0.0],
+            geometric_translation: [0.0, 0.0, 0.0],
+            geometric_rotation_degrees: [0.0, 0.0, 0.0],
+            geometric_scaling: [1.0, 1.0, 1.0],
+            inheritance_type: 0,
+        }
+    }
+}
+
+impl FbxTransform {
+    /// Validate that all transform components are finite and
+    /// `inheritance_type <= 2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::NonFinite`] for any `NaN`/infinite component and
+    /// [`FbxError::InvalidTransform`] when `inheritance_type > 2`.
+    pub fn validate(&self) -> Result<(), FbxError> {
+        for vector in [
+            self.translation,
+            self.rotation_degrees,
+            self.scaling,
+            self.pre_rotation_degrees,
+            self.post_rotation_degrees,
+            self.rotation_offset,
+            self.rotation_pivot,
+            self.scaling_offset,
+            self.scaling_pivot,
+            self.geometric_translation,
+            self.geometric_rotation_degrees,
+            self.geometric_scaling,
+        ] {
+            if vector.iter().any(|value| !value.is_finite()) {
+                return Err(FbxError::NonFinite);
+            }
+        }
+        if self.inheritance_type > 2 {
+            return Err(FbxError::InvalidTransform);
+        }
+        Ok(())
+    }
+
+    /// Whether this is a simple rigid TRS transform: `Lcl Scaling` is exactly
+    /// `[1, 1, 1]`, `InheritType` is `0`, and every pre/post rotation, pivot,
+    /// offset, and geometric property equals its FBX default (zero, or unit
+    /// geometric scaling). Translation, local rotation, and `RotationOrder`
+    /// do not affect simplicity. Comparisons are exact.
+    #[must_use]
+    pub fn is_simple(&self) -> bool {
+        const ZERO: [f32; 3] = [0.0, 0.0, 0.0];
+        const ONE: [f32; 3] = [1.0, 1.0, 1.0];
+        self.scaling == ONE
+            && self.pre_rotation_degrees == ZERO
+            && self.post_rotation_degrees == ZERO
+            && self.rotation_offset == ZERO
+            && self.rotation_pivot == ZERO
+            && self.scaling_offset == ZERO
+            && self.scaling_pivot == ZERO
+            && self.geometric_translation == ZERO
+            && self.geometric_rotation_degrees == ZERO
+            && self.geometric_scaling == ONE
+            && self.inheritance_type == 0
+    }
+}
+
+/// One FBX `Objects/Model` entry with its parent link and transform metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxModel {
+    /// Object id.
+    pub id: i64,
+    /// Sanitized object name (`model_<index>` fallback when empty).
+    pub name: String,
+    /// Sanitized subtype (`"Mesh"`, `"LimbNode"`, `"Null"`, ...).
+    pub subtype: String,
+    /// Parent model id from the `Connections` `OO` child -> parent link, or
+    /// `None` for a hierarchy root (including links to scene root id `0`).
+    pub parent: Option<i64>,
+    /// Parsed transform properties.
+    pub transform: FbxTransform,
+}
+
+impl FbxModel {
+    /// Build the rigid local transform motor `T * R` for a simple TRS model.
+    ///
+    /// Only transforms passing [`FbxTransform::is_simple`] are accepted:
+    /// `Lcl Scaling` must be `[1, 1, 1]` and pre/post rotations, offsets,
+    /// pivots, geometric properties, and inheritance must be default.
+    /// `unit_scale` is typically [`FbxGlobalSettings::canonical_unit_scale`]
+    /// and is applied to `Lcl Translation` only (FBX file units -> metres).
+    /// Rotation is built with [`euler_degrees_to_motor`] and composed as
+    /// `translation.compose(&rotation)`, matching [`Motor::from_axis_angle`]:
+    /// `p' = R * p + T * unit_scale`. `Lcl Scaling` is not included because a
+    /// [`Motor`] is rigid; callers that need scale must handle it separately.
+    ///
+    /// # Errors
+    ///
+    /// - [`FbxError::InvalidTransform`] if `unit_scale` is not finite and
+    ///   positive, or if `inheritance_type > 2`.
+    /// - [`FbxError::NonFinite`] if a transform component or the scaled
+    ///   translation is non-finite.
+    /// - [`FbxError::UnsupportedTransform`] if the transform is not simple
+    ///   (advanced transforms or scaling other than `[1, 1, 1]`).
+    /// - [`FbxError::UnsupportedRotationOrder`] for `SphericXyz`.
+    /// - [`FbxError::Ga`] if a motor operation fails.
+    pub fn local_rigid_motor(&self, unit_scale: f32) -> Result<Motor, FbxError> {
+        if !unit_scale.is_finite() || unit_scale <= 0.0 {
+            return Err(FbxError::InvalidTransform);
+        }
+        self.transform.validate()?;
+        if !self.transform.is_simple() {
+            return Err(FbxError::UnsupportedTransform);
+        }
+        let translation = [
+            finite_f32(f64::from(self.transform.translation[0]) * f64::from(unit_scale))?,
+            finite_f32(f64::from(self.transform.translation[1]) * f64::from(unit_scale))?,
+            finite_f32(f64::from(self.transform.translation[2]) * f64::from(unit_scale))?,
+        ];
+        let rotation = euler_degrees_to_motor(
+            self.transform.rotation_degrees,
+            self.transform.rotation_order,
+        )?;
+        let translation = Motor::translation(translation[0], translation[1], translation[2])?;
+        Ok(translation.compose(&rotation)?)
+    }
+}
+
+/// Parsed FBX scene hierarchy: global settings and all `Objects/Model` nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxHierarchy {
+    /// Global settings from `GlobalSettings` (or defaults when absent).
+    pub global: FbxGlobalSettings,
+    /// All models in `Objects` order, with parent links resolved.
+    pub models: Vec<FbxModel>,
+}
+
+impl FbxHierarchy {
+    /// Models without a parent, in `models` order.
+    #[must_use]
+    pub fn roots(&self) -> Vec<&FbxModel> {
+        self.models
+            .iter()
+            .filter(|model| model.parent.is_none())
+            .collect()
+    }
+
+    /// First model with the given object id.
+    #[must_use]
+    pub fn find_by_id(&self, id: i64) -> Option<&FbxModel> {
+        self.models.iter().find(|model| model.id == id)
+    }
+
+    /// First model with the given sanitized name (in `models` order).
+    #[must_use]
+    pub fn find_by_name(&self, name: &str) -> Option<&FbxModel> {
+        self.models.iter().find(|model| model.name == name)
+    }
+}
+
 #[derive(Debug)]
 enum FbxProperty {
     Bool,
-    I16,
+    I16(i16),
     I32(i32),
     I64(i64),
     F32(f32),
@@ -328,6 +972,7 @@ impl FbxProperty {
         match self {
             Self::I64(value) => Some(*value),
             Self::I32(value) => Some(i64::from(*value)),
+            Self::I16(value) => Some(i64::from(*value)),
             _ => None,
         }
     }
@@ -338,6 +983,7 @@ impl FbxProperty {
             Self::F32(value) => Some(f64::from(*value)),
             Self::I64(value) => Some(*value as f64),
             Self::I32(value) => Some(f64::from(*value)),
+            Self::I16(value) => Some(f64::from(*value)),
             _ => None,
         }
     }
@@ -594,10 +1240,7 @@ impl FbxReader<'_> {
             .first()
             .ok_or(FbxError::Truncated)?;
         match type_byte {
-            b'Y' => {
-                let _ = read_i16(take(data, pos, 2, limit)?, 0)?;
-                Ok(FbxProperty::I16)
-            }
+            b'Y' => Ok(FbxProperty::I16(read_i16(take(data, pos, 2, limit)?, 0)?)),
             b'C' => {
                 let value = read_u8(take(data, pos, 1, limit)?, 0)?;
                 match value {
@@ -1281,19 +1924,26 @@ fn sanitize_mesh_name(raw: Option<&[u8]>, mesh_index: usize) -> Result<String, F
 }
 
 fn sanitize_optional_name(raw: &[u8]) -> Result<Option<String>, FbxError> {
+    sanitize_optional_name_limited(raw, MAX_FBX_NAME_CHARS)
+}
+
+fn sanitize_optional_name_limited(
+    raw: &[u8],
+    max_chars: usize,
+) -> Result<Option<String>, FbxError> {
     let cut = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
     let prefix = raw.get(..cut).ok_or(FbxError::InvalidFormat)?;
     let text = String::from_utf8_lossy(prefix);
     let mut cleaned = String::new();
     cleaned
-        .try_reserve(text.len().min(MAX_FBX_NAME_CHARS * 4))
+        .try_reserve(text.len().min(max_chars.saturating_mul(4)))
         .map_err(|_| FbxError::AllocationFailed)?;
     let mut count = 0_usize;
     for character in text.chars() {
         if character.is_control() {
             continue;
         }
-        if count >= MAX_FBX_NAME_CHARS {
+        if count >= max_chars {
             break;
         }
         cleaned.push(character);
@@ -1310,9 +1960,13 @@ fn sanitize_optional_name(raw: &[u8]) -> Result<Option<String>, FbxError> {
     Ok(Some(out))
 }
 
-fn sanitize_object_name(raw: Option<&[u8]>, fallback: &str) -> Result<String, FbxError> {
+fn sanitize_name_with_fallback(
+    raw: Option<&[u8]>,
+    fallback: &str,
+    max_chars: usize,
+) -> Result<String, FbxError> {
     if let Some(bytes) = raw {
-        if let Some(name) = sanitize_optional_name(bytes)? {
+        if let Some(name) = sanitize_optional_name_limited(bytes, max_chars)? {
             return Ok(name);
         }
     }
@@ -1321,6 +1975,14 @@ fn sanitize_object_name(raw: Option<&[u8]>, fallback: &str) -> Result<String, Fb
         .map_err(|_| FbxError::AllocationFailed)?;
     out.push_str(fallback);
     Ok(out)
+}
+
+fn sanitize_object_name(raw: Option<&[u8]>, fallback: &str) -> Result<String, FbxError> {
+    sanitize_name_with_fallback(raw, fallback, MAX_FBX_NAME_CHARS)
+}
+
+fn sanitize_model_name(raw: Option<&[u8]>, fallback: &str) -> Result<String, FbxError> {
+    sanitize_name_with_fallback(raw, fallback, MAX_FBX_MODEL_NAME_CHARS)
 }
 
 #[derive(Clone, Copy)]
@@ -1464,6 +2126,338 @@ fn parse_model_transform(model: &FbxNode) -> Result<ModelTransform, FbxError> {
         transform.scale = values;
     }
     Ok(transform)
+}
+
+fn single_numeric_property(properties: &[FbxProperty]) -> Result<&FbxProperty, FbxError> {
+    let mut found = None;
+    for property in properties {
+        if property.as_f64().is_some() {
+            if found.is_some() {
+                return Err(FbxError::InvalidFormat);
+            }
+            found = Some(property);
+        }
+    }
+    found.ok_or(FbxError::InvalidFormat)
+}
+
+fn f64_to_i64(value: f64) -> Result<i64, FbxError> {
+    // Exact bounds of `i64`: `2^63` is exactly representable in `f64` and is
+    // the first value above `i64::MAX`.
+    const MIN: f64 = -9_223_372_036_854_775_808.0;
+    const MAX_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
+    if !value.is_finite() {
+        return Err(FbxError::NonFinite);
+    }
+    if value.fract() != 0.0 {
+        return Err(FbxError::InvalidFormat);
+    }
+    if !(MIN..MAX_EXCLUSIVE).contains(&value) {
+        return Err(FbxError::InvalidFormat);
+    }
+    Ok(value as i64)
+}
+
+fn property_i64(property: &FbxProperty) -> Result<i64, FbxError> {
+    match property {
+        FbxProperty::I16(value) => Ok(i64::from(*value)),
+        FbxProperty::I32(value) => Ok(i64::from(*value)),
+        FbxProperty::I64(value) => Ok(*value),
+        FbxProperty::F32(value) => f64_to_i64(f64::from(*value)),
+        FbxProperty::F64(value) => f64_to_i64(*value),
+        _ => Err(FbxError::InvalidFormat),
+    }
+}
+
+fn p_record_i64(node: &FbxNode, name: &str) -> Result<Option<i64>, FbxError> {
+    let Some(record) = property70_record(node, name) else {
+        return Ok(None);
+    };
+    let property = single_numeric_property(&record.properties)?;
+    Ok(Some(property_i64(property)?))
+}
+
+fn p_record_f32(node: &FbxNode, name: &str) -> Result<Option<f32>, FbxError> {
+    let Some(record) = property70_record(node, name) else {
+        return Ok(None);
+    };
+    let property = single_numeric_property(&record.properties)?;
+    let value = property.as_f64().ok_or(FbxError::InvalidFormat)?;
+    Ok(Some(finite_f32(value)?))
+}
+
+/// Parse a `RotationOrder` value from raw property list.
+///
+/// Accepts a single integer (`Y`/`I`/`L`) or floating (`F`/`D`) code in
+/// `0..=6`; floating values must be finite and integral. If no numeric value
+/// is present, the last string property is interpreted as an FBX enum name
+/// (`"XYZ"`, `"XZY"`, `"YZX"`, `"YXZ"`, `"ZXY"`, `"ZYX"`, `"SphericXYZ"`,
+/// ASCII case-insensitive). P records carry the enum value after the
+/// type/label/flags strings, so the trailing string is the value when the
+/// record stores an enum name. Missing or extra numeric values, unknown enum
+/// names, and non-integral numeric codes return [`FbxError::InvalidFormat`];
+/// integral codes outside `0..=6` return [`FbxError::InvalidRotationOrder`].
+fn parse_rotation_order(properties: &[FbxProperty]) -> Result<FbxRotationOrder, FbxError> {
+    let mut numeric = None;
+    for property in properties {
+        if property.as_f64().is_some() {
+            if numeric.is_some() {
+                return Err(FbxError::InvalidFormat);
+            }
+            numeric = Some(property);
+        }
+    }
+    if let Some(property) = numeric {
+        let raw = property_i64(property)?;
+        if !(0..=6).contains(&raw) {
+            return Err(FbxError::InvalidRotationOrder(raw));
+        }
+        let code = u32::try_from(raw).map_err(|_| FbxError::InvalidRotationOrder(raw))?;
+        return FbxRotationOrder::from_code(code);
+    }
+    let Some(last) = properties.last() else {
+        return Err(FbxError::InvalidFormat);
+    };
+    let bytes = last.as_string_bytes().ok_or(FbxError::InvalidFormat)?;
+    let cut = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    let prefix = bytes.get(..cut).ok_or(FbxError::InvalidFormat)?;
+    let text = std::str::from_utf8(prefix).map_err(|_| FbxError::InvalidFormat)?;
+    rotation_order_from_name(text).ok_or(FbxError::InvalidFormat)
+}
+
+fn model_rotation_order(node: &FbxNode) -> Result<Option<FbxRotationOrder>, FbxError> {
+    if let Some(child) = node.child("RotationOrder") {
+        return Ok(Some(parse_rotation_order(&child.properties)?));
+    }
+    if let Some(record) = property70_record(node, "RotationOrder") {
+        return Ok(Some(parse_rotation_order(&record.properties)?));
+    }
+    Ok(None)
+}
+
+fn model_inheritance_type(node: &FbxNode) -> Result<Option<i64>, FbxError> {
+    if let Some(child) = node.child("InheritType") {
+        let property = single_numeric_property(&child.properties)?;
+        return Ok(Some(property_i64(property)?));
+    }
+    p_record_i64(node, "InheritType")
+}
+
+fn parse_fbx_transform(model: &FbxNode) -> Result<FbxTransform, FbxError> {
+    let mut transform = FbxTransform::default();
+    if let Some(values) = model_vec3(model, "Lcl Translation")? {
+        transform.translation = values;
+    }
+    if let Some(values) = model_vec3(model, "Lcl Rotation")? {
+        transform.rotation_degrees = values;
+    }
+    if let Some(values) = model_vec3(model, "Lcl Scaling")? {
+        transform.scaling = values;
+    }
+    if let Some(order) = model_rotation_order(model)? {
+        transform.rotation_order = order;
+    }
+    if let Some(values) = model_vec3(model, "PreRotation")? {
+        transform.pre_rotation_degrees = values;
+    }
+    if let Some(values) = model_vec3(model, "PostRotation")? {
+        transform.post_rotation_degrees = values;
+    }
+    if let Some(values) = model_vec3(model, "RotationOffset")? {
+        transform.rotation_offset = values;
+    }
+    if let Some(values) = model_vec3(model, "RotationPivot")? {
+        transform.rotation_pivot = values;
+    }
+    if let Some(values) = model_vec3(model, "ScalingOffset")? {
+        transform.scaling_offset = values;
+    }
+    if let Some(values) = model_vec3(model, "ScalingPivot")? {
+        transform.scaling_pivot = values;
+    }
+    if let Some(values) = model_vec3(model, "GeometricTranslation")? {
+        transform.geometric_translation = values;
+    }
+    if let Some(values) = model_vec3(model, "GeometricRotation")? {
+        transform.geometric_rotation_degrees = values;
+    }
+    if let Some(values) = model_vec3(model, "GeometricScaling")? {
+        transform.geometric_scaling = values;
+    }
+    if let Some(inherit) = model_inheritance_type(model)? {
+        if !(0..=2).contains(&inherit) {
+            return Err(FbxError::InvalidTransform);
+        }
+        transform.inheritance_type =
+            u32::try_from(inherit).map_err(|_| FbxError::InvalidTransform)?;
+    }
+    transform.validate()?;
+    Ok(transform)
+}
+
+fn parse_unit_scale_setting(node: &FbxNode, name: &str) -> Result<Option<f32>, FbxError> {
+    let Some(value) = p_record_f32(node, name)? else {
+        return Ok(None);
+    };
+    if value <= 0.0 {
+        return Err(FbxError::InvalidUnitScale);
+    }
+    Ok(Some(value))
+}
+
+fn setting_i64_with_fallback(
+    node: &FbxNode,
+    primary: &str,
+    fallback: &str,
+) -> Result<Option<i64>, FbxError> {
+    if let Some(value) = p_record_i64(node, primary)? {
+        return Ok(Some(value));
+    }
+    p_record_i64(node, fallback)
+}
+
+fn parse_axis_setting(
+    node: &FbxNode,
+    primary: &str,
+    fallback: &str,
+    default: u8,
+) -> Result<u8, FbxError> {
+    let Some(raw) = setting_i64_with_fallback(node, primary, fallback)? else {
+        return Ok(default);
+    };
+    if !(0..=2).contains(&raw) {
+        return Err(FbxError::InvalidAxis(raw));
+    }
+    u8::try_from(raw).map_err(|_| FbxError::InvalidAxis(raw))
+}
+
+fn parse_sign_setting(node: &FbxNode, primary: &str, fallback: &str) -> Result<i8, FbxError> {
+    let Some(raw) = setting_i64_with_fallback(node, primary, fallback)? else {
+        return Ok(1);
+    };
+    if raw != 1 && raw != -1 {
+        return Err(FbxError::InvalidAxisSign(raw));
+    }
+    i8::try_from(raw).map_err(|_| FbxError::InvalidAxisSign(raw))
+}
+
+fn parse_global_settings_from_roots(roots: &[FbxNode]) -> Result<FbxGlobalSettings, FbxError> {
+    let Some(node) = roots.iter().find(|node| node.name == "GlobalSettings") else {
+        return Ok(FbxGlobalSettings::default());
+    };
+    let mut settings = FbxGlobalSettings::default();
+    if let Some(original) = parse_unit_scale_setting(node, "OriginalUnitScaleFactor")? {
+        settings.original_unit_scale_factor = original;
+    }
+    if let Some(unit) = parse_unit_scale_setting(node, "UnitScaleFactor")? {
+        settings.unit_scale_factor = unit;
+    } else {
+        settings.unit_scale_factor = settings.original_unit_scale_factor;
+    }
+    settings.axis_system = FbxAxisSystem {
+        up_axis: parse_axis_setting(node, "UpAxis", "OriginalUpAxis", 1)?,
+        up_axis_sign: parse_sign_setting(node, "UpAxisSign", "OriginalUpAxisSign")?,
+        front_axis: parse_axis_setting(node, "FrontAxis", "OriginalFrontAxis", 2)?,
+        front_axis_sign: parse_sign_setting(node, "FrontAxisSign", "OriginalFrontAxisSign")?,
+        coord_axis: parse_axis_setting(node, "CoordAxis", "OriginalCoordAxis", 0)?,
+        coord_axis_sign: parse_sign_setting(node, "CoordAxisSign", "OriginalCoordAxisSign")?,
+    };
+    if let Some(start) = p_record_i64(node, "TimeSpanStart")? {
+        settings.time_span_start = start;
+    }
+    if let Some(stop) = p_record_i64(node, "TimeSpanStop")? {
+        settings.time_span_stop = stop;
+    }
+    settings.validate()?;
+    Ok(settings)
+}
+
+fn model_name_and_subtype(node: &FbxNode) -> Result<(&[u8], &[u8]), FbxError> {
+    let mut previous = None;
+    let mut last = None;
+    for property in &node.properties {
+        if let Some(bytes) = property.as_string_bytes() {
+            previous = last;
+            last = Some(bytes);
+        }
+    }
+    let subtype = last.ok_or(FbxError::InvalidFormat)?;
+    let name = previous.ok_or(FbxError::InvalidFormat)?;
+    Ok((name, subtype))
+}
+
+fn sanitize_model_subtype(raw: &[u8]) -> Result<String, FbxError> {
+    let cut = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+    let prefix = raw.get(..cut).ok_or(FbxError::InvalidFormat)?;
+    let text = std::str::from_utf8(prefix).map_err(|_| FbxError::InvalidFormat)?;
+    let mut cleaned = String::new();
+    cleaned
+        .try_reserve(text.len().min(MAX_FBX_MODEL_NAME_CHARS * 4))
+        .map_err(|_| FbxError::AllocationFailed)?;
+    let mut count = 0_usize;
+    for character in text.chars() {
+        if character.is_control() {
+            continue;
+        }
+        if count >= MAX_FBX_MODEL_NAME_CHARS {
+            break;
+        }
+        cleaned.push(character);
+        count += 1;
+    }
+    let trimmed = cleaned.trim();
+    let mut out = String::new();
+    out.try_reserve(trimmed.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    out.push_str(trimmed);
+    Ok(out)
+}
+
+fn detect_hierarchy_cycles(
+    parents: &[Option<i64>],
+    id_to_index: &BTreeMap<i64, usize>,
+) -> Result<(), FbxError> {
+    let mut state = Vec::new();
+    state
+        .try_reserve(parents.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    state.resize(parents.len(), 0_u8);
+    let mut path = Vec::new();
+    path.try_reserve(parents.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    for start in 0..parents.len() {
+        if state.get(start).copied().unwrap_or(2) != 0 {
+            continue;
+        }
+        path.clear();
+        let mut current = Some(start);
+        while let Some(index) = current {
+            match state.get(index).copied().unwrap_or(2) {
+                0 => {
+                    if let Some(slot) = state.get_mut(index) {
+                        *slot = 1;
+                    }
+                    path.push(index);
+                    current = parents
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .and_then(|parent| id_to_index.get(&parent).copied());
+                }
+                1 => return Err(FbxError::HierarchyCycle),
+                _ => break,
+            }
+        }
+        for index in &path {
+            if let Some(slot) = state.get_mut(*index) {
+                *slot = 2;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_connections(roots: &[FbxNode]) -> Result<BTreeMap<i64, i64>, FbxError> {
@@ -1874,15 +2868,167 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
     Ok(meshes)
 }
 
+/// Parse `GlobalSettings` from binary FBX `data`.
+///
+/// Reads `P` records from `GlobalSettings/Properties70` (or `Properties60`):
+/// `UnitScaleFactor`, `OriginalUnitScaleFactor`, `UpAxis`/`UpAxisSign`,
+/// `FrontAxis`/`FrontAxisSign`, `CoordAxis`/`CoordAxisSign`, and
+/// `TimeSpanStart`/`TimeSpanStop`. Missing `GlobalSettings`, a missing
+/// property container, or missing individual properties use the FBX defaults
+/// ([`FbxGlobalSettings::default`]). When `UnitScaleFactor`, an axis, or an
+/// axis sign is missing, the matching `Original*` property is used as a
+/// fallback before the default. Numeric values may be integer (`I`/`L`/`Y`)
+/// or floating-point (`F`/`D`) properties; floating-point values for integer
+/// settings must be finite and integral. A P record with more than one numeric
+/// value or a non-numeric value where a number is required returns
+/// [`FbxError::InvalidFormat`].
+///
+/// # Errors
+///
+/// Returns [`FbxError::InvalidMagic`], [`FbxError::Truncated`], or other
+/// structural errors from the binary container; [`FbxError::NonFinite`] for
+/// non-finite numbers; [`FbxError::InvalidUnitScale`] for zero or negative
+/// unit scales; [`FbxError::InvalidAxis`] / [`FbxError::InvalidAxisSign`] for
+/// invalid axes or signs; and [`FbxError::InvalidTimeSpan`] when
+/// `TimeSpanStart > TimeSpanStop`.
+pub fn parse_fbx_global_settings(data: &[u8]) -> Result<FbxGlobalSettings, FbxError> {
+    let roots = parse_fbx_roots(data)?;
+    parse_global_settings_from_roots(&roots)
+}
+
+/// Parse binary FBX `data` into global settings and the model hierarchy.
+///
+/// Collects every `Objects/Model` object (all subtypes such as `"Mesh"`,
+/// `"LimbNode"`, and `"Null"`) in `Objects` order. Parent links come from
+/// `Connections` `C` records with kind `"OO"` whose child id is a model and
+/// whose parent id must be another model; parent id `0` is the FBX scene root
+/// and means the model has no parent, `OP` records and `OO` records whose
+/// child is not a model are ignored. Multiple roots are allowed.
+///
+/// Model names are sanitized like mesh/material names: cut at the first NUL
+/// byte, decoded leniently as UTF-8, stripped of control characters, trimmed,
+/// limited to [`MAX_FBX_MODEL_NAME_CHARS`] scalar values, and falling back to
+/// `model_<index>` when empty. Subtypes are cut at NUL, decoded strictly as
+/// UTF-8, stripped of control characters, trimmed, and limited to
+/// [`MAX_FBX_MODEL_NAME_CHARS`] scalar values. Transforms parse `P` records
+/// from `Properties70`/`Properties60` or direct child nodes; see
+/// [`FbxTransform`] for the supported properties.
+///
+/// # Errors
+///
+/// Container errors ([`FbxError::InvalidMagic`], [`FbxError::Truncated`], ...),
+/// global-settings errors from [`parse_fbx_global_settings`], model/settings
+/// parse errors, [`FbxError::TooManyModels`] above [`MAX_FBX_MODELS`],
+/// [`FbxError::DuplicateModelId`], [`FbxError::UnknownParent`],
+/// [`FbxError::MultipleParents`], [`FbxError::HierarchyCycle`], and transform
+/// errors ([`FbxError::InvalidRotationOrder`], [`FbxError::InvalidTransform`],
+/// [`FbxError::NonFinite`], ...). A file without `Objects` yields an empty
+/// model list.
+pub fn parse_fbx_hierarchy(data: &[u8]) -> Result<FbxHierarchy, FbxError> {
+    let roots = parse_fbx_roots(data)?;
+    let global = parse_global_settings_from_roots(&roots)?;
+    let mut models = Vec::new();
+    if let Some(objects) = roots.iter().find(|node| node.name == "Objects") {
+        for child in &objects.children {
+            if child.name != "Model" {
+                continue;
+            }
+            if models.len() >= MAX_FBX_MODELS {
+                return Err(FbxError::TooManyModels);
+            }
+            let id = first_integer(child).ok_or(FbxError::InvalidFormat)?;
+            let (name_bytes, subtype_bytes) = model_name_and_subtype(child)?;
+            let index = models.len();
+            let fallback = format!("model_{index}");
+            let name = sanitize_model_name(Some(name_bytes), &fallback)?;
+            let subtype = sanitize_model_subtype(subtype_bytes)?;
+            let transform = parse_fbx_transform(child)?;
+            push_checked(
+                &mut models,
+                FbxModel {
+                    id,
+                    name,
+                    subtype,
+                    parent: None,
+                    transform,
+                },
+            )?;
+        }
+    }
+    let mut id_to_index = BTreeMap::new();
+    for (index, model) in models.iter().enumerate() {
+        if id_to_index.insert(model.id, index).is_some() {
+            return Err(FbxError::DuplicateModelId(model.id));
+        }
+    }
+    let mut parent_ids = Vec::new();
+    parent_ids
+        .try_reserve(models.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    parent_ids.resize(models.len(), None);
+    if let Some(connections) = roots.iter().find(|node| node.name == "Connections") {
+        for connection in &connections.children {
+            if connection.name != "C" {
+                continue;
+            }
+            let kind = connection
+                .first_string_bytes()
+                .ok_or(FbxError::InvalidFormat)?;
+            if kind != b"OO" {
+                continue;
+            }
+            let child = connection
+                .properties
+                .get(1)
+                .and_then(FbxProperty::as_i64)
+                .ok_or(FbxError::InvalidFormat)?;
+            let parent = connection
+                .properties
+                .get(2)
+                .and_then(FbxProperty::as_i64)
+                .ok_or(FbxError::InvalidFormat)?;
+            let Some(&child_index) = id_to_index.get(&child) else {
+                continue;
+            };
+            // Id 0 is the FBX scene root, not an object: a model linked to it
+            // is a hierarchy root with no parent model.
+            if parent == 0 {
+                continue;
+            }
+            if !id_to_index.contains_key(&parent) {
+                return Err(FbxError::UnknownParent {
+                    model: child,
+                    parent,
+                });
+            }
+            if parent_ids.get(child_index).copied().flatten().is_some() {
+                return Err(FbxError::MultipleParents(child));
+            }
+            if let Some(slot) = parent_ids.get_mut(child_index) {
+                *slot = Some(parent);
+            }
+        }
+    }
+    detect_hierarchy_cycles(&parent_ids, &id_to_index)?;
+    for (model, parent) in models.iter_mut().zip(parent_ids) {
+        model.parent = parent;
+    }
+    Ok(FbxHierarchy { global, models })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        blob_bytes, parse_fbx_materials, parse_fbx_meshes, FbxBlobRef, FbxError, FbxMaterial,
-        FbxMesh, FBX_BINARY_MAGIC, MAX_FBX_ARRAY_BYTES, MAX_FBX_BLOB_BYTES, MAX_FBX_DEPTH,
-        MAX_FBX_MATERIALS, MAX_FBX_MESHES, MAX_FBX_NAME_CHARS, MAX_FBX_NODES,
-        MAX_FBX_PROPERTIES_PER_NODE, MAX_FBX_TEXTURES, MAX_FBX_VIDEOS,
+        blob_bytes, euler_degrees_to_motor, parse_fbx_global_settings, parse_fbx_hierarchy,
+        parse_fbx_materials, parse_fbx_meshes, FbxAxisSystem, FbxBlobRef, FbxError,
+        FbxGlobalSettings, FbxHierarchy, FbxMaterial, FbxMesh, FbxModel, FbxRotationOrder,
+        FbxTransform, FBX_BINARY_MAGIC, FBX_KTIME_TICKS_PER_SECOND, MAX_FBX_ARRAY_BYTES,
+        MAX_FBX_BLOB_BYTES, MAX_FBX_DEPTH, MAX_FBX_MATERIALS, MAX_FBX_MESHES, MAX_FBX_MODELS,
+        MAX_FBX_MODEL_NAME_CHARS, MAX_FBX_NAME_CHARS, MAX_FBX_NODES, MAX_FBX_PROPERTIES_PER_NODE,
+        MAX_FBX_TEXTURES, MAX_FBX_VIDEOS,
     };
     use crate::assets::{AssetError, MeshAsset};
+    use crate::ga::{GaError, Motor};
     use crate::mesh_import::{CoordinateSystem, MeshImportError, MeshImportOptions};
 
     const TOL: f32 = 1e-5;
@@ -4479,6 +5625,1577 @@ mod tests {
             materials.len(),
             material.textures.len(),
             total_blob_bytes
+        );
+    }
+
+    fn assert_parse_error<T: std::fmt::Debug>(result: Result<T, FbxError>, expected: &FbxError) {
+        match result {
+            Err(error) => assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(expected),
+                "unexpected error {error}"
+            ),
+            Ok(value) => panic!("expected {expected:?}, got {value:?}"),
+        }
+    }
+
+    fn assert_close_vec(actual: [f32; 3], expected: [f32; 3], tolerance: f32) {
+        for index in 0..3 {
+            assert!(
+                (actual[index] - expected[index]).abs() <= tolerance,
+                "component {index}: actual {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    fn rotate_axis_degrees(axis: usize, degrees: f32, point: [f32; 3]) -> [f32; 3] {
+        let radians = degrees.to_radians();
+        let sin = radians.sin();
+        let cos = radians.cos();
+        let [x, y, z] = point;
+        match axis {
+            0 => [x, y * cos - z * sin, y * sin + z * cos],
+            1 => [x * cos + z * sin, y, -x * sin + z * cos],
+            _ => [x * cos - y * sin, x * sin + y * cos, z],
+        }
+    }
+
+    fn p_scalar(name: &str, type_name: &str, value: TestProperty) -> TestNode {
+        tnode(
+            "P",
+            vec![s(name), s(type_name), s(""), s("A"), value],
+            vec![],
+        )
+    }
+
+    fn p_vec3_record(name: &str, values: [f64; 3]) -> TestNode {
+        tnode(
+            "P",
+            vec![
+                s(name),
+                s("double3"),
+                s(""),
+                s("A"),
+                TestProperty::F64(values[0]),
+                TestProperty::F64(values[1]),
+                TestProperty::F64(values[2]),
+            ],
+            vec![],
+        )
+    }
+
+    fn p_number_record(name: &str, value: f64) -> TestNode {
+        p_scalar(name, "double", TestProperty::F64(value))
+    }
+
+    fn p_int_record(name: &str, value: i32) -> TestNode {
+        p_scalar(name, "enum", TestProperty::I32(value))
+    }
+
+    fn properties70(records: Vec<TestNode>) -> TestNode {
+        tnode("Properties70", vec![], records)
+    }
+
+    fn global_settings_node(container: &str, records: Vec<TestNode>) -> TestNode {
+        tnode(
+            "GlobalSettings",
+            vec![],
+            vec![tnode(container, vec![], records)],
+        )
+    }
+
+    fn settings_fbx(container: &str, records: Vec<TestNode>) -> Vec<u8> {
+        build_fbx(7400, &[global_settings_node(container, records)])
+    }
+
+    fn model_record(id: i64, name: &[u8], subtype: &[u8], children: Vec<TestNode>) -> TestNode {
+        tnode(
+            "Model",
+            vec![i64_prop(id), s_bytes(name), s_bytes(subtype)],
+            children,
+        )
+    }
+
+    fn hierarchy_fbx(objects: Vec<TestNode>, connections: Vec<TestNode>) -> Vec<u8> {
+        build_fbx(
+            7400,
+            &[
+                tnode("Objects", vec![], objects),
+                tnode("Connections", vec![], connections),
+            ],
+        )
+    }
+
+    fn connection(kind: &str, child: i64, parent: i64) -> TestNode {
+        tnode(
+            "C",
+            vec![s(kind), i64_prop(child), i64_prop(parent)],
+            vec![],
+        )
+    }
+
+    fn parse_single_model_transform(children: Vec<TestNode>) -> Result<FbxTransform, FbxError> {
+        let bytes = hierarchy_fbx(vec![model_record(1, b"m", b"Mesh", children)], vec![]);
+        let hierarchy = parse_fbx_hierarchy(&bytes)?;
+        let model = hierarchy.models.first().ok_or(FbxError::InvalidFormat)?;
+        Ok(model.transform.clone())
+    }
+
+    const ALL_FIXED_ORDERS: [FbxRotationOrder; 6] = [
+        FbxRotationOrder::Xyz,
+        FbxRotationOrder::Xzy,
+        FbxRotationOrder::Yzx,
+        FbxRotationOrder::Yxz,
+        FbxRotationOrder::Zxy,
+        FbxRotationOrder::Zyx,
+    ];
+
+    #[test]
+    fn rotation_order_codes_names_and_errors() {
+        let orders = [
+            (FbxRotationOrder::Xyz, 0_u32, "XYZ"),
+            (FbxRotationOrder::Xzy, 1, "XZY"),
+            (FbxRotationOrder::Yzx, 2, "YZX"),
+            (FbxRotationOrder::Yxz, 3, "YXZ"),
+            (FbxRotationOrder::Zxy, 4, "ZXY"),
+            (FbxRotationOrder::Zyx, 5, "ZYX"),
+            (FbxRotationOrder::SphericXyz, 6, "SphericXYZ"),
+        ];
+        for (order, code, name) in orders {
+            assert_eq!(FbxRotationOrder::from_code(code).unwrap(), order);
+            assert_eq!(order.code(), code);
+            assert_eq!(order.as_str(), name);
+            assert_eq!(format!("{order}"), name);
+        }
+        for code in [7_u32, 8, 1000, u32::MAX] {
+            match FbxRotationOrder::from_code(code) {
+                Err(FbxError::InvalidRotationOrder(value)) => {
+                    assert_eq!(value, i64::from(code));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn euler_degrees_follow_documented_order_for_all_six_orders() {
+        let cases = [
+            (FbxRotationOrder::Xyz, [0_usize, 1, 2]),
+            (FbxRotationOrder::Xzy, [0, 2, 1]),
+            (FbxRotationOrder::Yzx, [1, 2, 0]),
+            (FbxRotationOrder::Yxz, [1, 0, 2]),
+            (FbxRotationOrder::Zxy, [2, 0, 1]),
+            (FbxRotationOrder::Zyx, [2, 1, 0]),
+        ];
+        let angle_cases = [
+            [30.0_f32, 45.0, 60.0],
+            [90.0, 90.0, 0.0],
+            [90.0, 0.0, 90.0],
+            [-25.0, 70.0, -15.0],
+        ];
+        let points = [
+            [1.0_f32, 2.0, 3.0],
+            [-0.5, 4.0, -1.5],
+            [0.0, 1.0, 0.0],
+            [2.0, -3.0, 0.25],
+        ];
+        for (order, axes) in cases {
+            for angles in angle_cases {
+                let motor = euler_degrees_to_motor(angles, order).unwrap();
+                for point in points {
+                    let mut expected = point;
+                    for axis in axes {
+                        expected = rotate_axis_degrees(axis, angles[axis], expected);
+                    }
+                    let actual = motor.apply_point(point).unwrap();
+                    assert_close_vec(actual, expected, 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn euler_right_angle_golden_points() {
+        let x90 = euler_degrees_to_motor([90.0, 0.0, 0.0], FbxRotationOrder::Xyz).unwrap();
+        assert_close_vec(
+            x90.apply_point([0.0, 1.0, 0.0]).unwrap(),
+            [0.0, 0.0, 1.0],
+            1e-4,
+        );
+        let y90 = euler_degrees_to_motor([0.0, 90.0, 0.0], FbxRotationOrder::Xyz).unwrap();
+        assert_close_vec(
+            y90.apply_point([0.0, 0.0, 1.0]).unwrap(),
+            [1.0, 0.0, 0.0],
+            1e-4,
+        );
+        let z90 = euler_degrees_to_motor([0.0, 0.0, 90.0], FbxRotationOrder::Xyz).unwrap();
+        assert_close_vec(
+            z90.apply_point([1.0, 0.0, 0.0]).unwrap(),
+            [0.0, 1.0, 0.0],
+            1e-4,
+        );
+        let xyz = euler_degrees_to_motor([90.0, 90.0, 0.0], FbxRotationOrder::Xyz).unwrap();
+        assert_close_vec(
+            xyz.apply_point([0.0, 1.0, 0.0]).unwrap(),
+            [1.0, 0.0, 0.0],
+            1e-4,
+        );
+        let yxz = euler_degrees_to_motor([90.0, 90.0, 0.0], FbxRotationOrder::Yxz).unwrap();
+        assert_close_vec(
+            yxz.apply_point([0.0, 1.0, 0.0]).unwrap(),
+            [0.0, 0.0, 1.0],
+            1e-4,
+        );
+        let zyx = euler_degrees_to_motor([0.0, 90.0, 90.0], FbxRotationOrder::Zyx).unwrap();
+        assert_close_vec(
+            zyx.apply_point([1.0, 0.0, 0.0]).unwrap(),
+            [0.0, 1.0, 0.0],
+            1e-4,
+        );
+    }
+
+    #[test]
+    fn euler_zero_is_identity_and_invalid_orders_or_numbers_fail() {
+        for order in ALL_FIXED_ORDERS {
+            let motor = euler_degrees_to_motor([0.0, 0.0, 0.0], order).unwrap();
+            assert_eq!(motor, Motor::identity());
+        }
+        for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for position in 0..3 {
+                let mut angles = [10.0_f32, 20.0, 30.0];
+                angles[position] = angle;
+                assert_parse_error(
+                    euler_degrees_to_motor(angles, FbxRotationOrder::Xyz),
+                    &FbxError::NonFinite,
+                );
+            }
+        }
+        assert_parse_error(
+            euler_degrees_to_motor([10.0, 20.0, 30.0], FbxRotationOrder::SphericXyz),
+            &FbxError::UnsupportedRotationOrder,
+        );
+        assert_parse_error(
+            euler_degrees_to_motor([0.0, 0.0, 0.0], FbxRotationOrder::SphericXyz),
+            &FbxError::UnsupportedRotationOrder,
+        );
+        let ga = FbxError::from(GaError::DegenerateAxis);
+        assert!(matches!(ga, FbxError::Ga(GaError::DegenerateAxis)));
+        assert!(std::error::Error::source(&ga).is_some());
+        assert!(std::error::Error::source(&FbxError::InvalidTransform).is_none());
+    }
+
+    #[test]
+    fn global_settings_parse_all_fields_with_int_double_and_enum_types() {
+        let records = vec![
+            p_number_record("UnitScaleFactor", 2.5),
+            p_scalar("OriginalUnitScaleFactor", "float", TestProperty::F32(4.0)),
+            p_scalar("UpAxis", "int", TestProperty::I16(2)),
+            p_scalar("UpAxisSign", "int", TestProperty::I32(1)),
+            p_scalar("FrontAxis", "int", TestProperty::I32(1)),
+            p_scalar("FrontAxisSign", "int", TestProperty::I32(-1)),
+            p_scalar("CoordAxis", "enum", TestProperty::I32(0)),
+            p_scalar("CoordAxisSign", "int", TestProperty::I32(-1)),
+            p_scalar("TimeSpanStart", "KTime", TestProperty::I64(123)),
+            p_scalar("TimeSpanStop", "KTime", TestProperty::I64(987_654)),
+        ];
+        let bytes = settings_fbx("Properties70", records);
+        let settings = parse_fbx_global_settings(&bytes).unwrap();
+        let expected = FbxGlobalSettings {
+            unit_scale_factor: 2.5,
+            original_unit_scale_factor: 4.0,
+            axis_system: FbxAxisSystem {
+                up_axis: 2,
+                up_axis_sign: 1,
+                front_axis: 1,
+                front_axis_sign: -1,
+                coord_axis: 0,
+                coord_axis_sign: -1,
+            },
+            time_span_start: 123,
+            time_span_stop: 987_654,
+        };
+        assert_eq!(settings, expected);
+        assert_eq!(settings.canonical_unit_scale(), 0.025);
+        assert_eq!(
+            FbxAxisSystem::new(2, 1, 1, -1, 0, -1).unwrap(),
+            expected.axis_system
+        );
+        settings.validate().unwrap();
+    }
+
+    #[test]
+    fn global_settings_read_properties60_and_original_fallbacks() {
+        let records = vec![
+            p_number_record("OriginalUnitScaleFactor", 3.0),
+            p_int_record("OriginalUpAxis", 2),
+            p_int_record("OriginalUpAxisSign", 1),
+            p_int_record("OriginalFrontAxis", 1),
+            p_int_record("OriginalFrontAxisSign", -1),
+            p_int_record("OriginalCoordAxis", 0),
+            p_int_record("OriginalCoordAxisSign", -1),
+        ];
+        let settings = parse_fbx_global_settings(&settings_fbx("Properties60", records)).unwrap();
+        assert_eq!(settings.unit_scale_factor, 3.0);
+        assert_eq!(settings.original_unit_scale_factor, 3.0);
+        assert_eq!(
+            settings.axis_system,
+            FbxAxisSystem {
+                up_axis: 2,
+                up_axis_sign: 1,
+                front_axis: 1,
+                front_axis_sign: -1,
+                coord_axis: 0,
+                coord_axis_sign: -1,
+            }
+        );
+        assert_eq!(settings.time_span_start, 0);
+        assert_eq!(settings.time_span_stop, FBX_KTIME_TICKS_PER_SECOND);
+        assert_eq!(settings.canonical_unit_scale(), 0.03);
+    }
+
+    #[test]
+    fn global_settings_primary_properties_override_original_fallbacks() {
+        let records = vec![
+            p_number_record("UnitScaleFactor", 2.0),
+            p_number_record("OriginalUnitScaleFactor", 9.0),
+            p_int_record("UpAxis", 0),
+            p_int_record("OriginalUpAxis", 2),
+            p_int_record("UpAxisSign", -1),
+            p_int_record("OriginalUpAxisSign", 1),
+            p_int_record("FrontAxis", 2),
+            p_int_record("OriginalFrontAxis", 1),
+            p_int_record("FrontAxisSign", 1),
+            p_int_record("OriginalFrontAxisSign", -1),
+            p_int_record("CoordAxis", 1),
+            p_int_record("OriginalCoordAxis", 0),
+            p_int_record("CoordAxisSign", -1),
+            p_int_record("OriginalCoordAxisSign", 1),
+        ];
+        let settings = parse_fbx_global_settings(&settings_fbx("Properties70", records)).unwrap();
+        assert_eq!(settings.unit_scale_factor, 2.0);
+        assert_eq!(settings.original_unit_scale_factor, 9.0);
+        assert_eq!(
+            settings.axis_system,
+            FbxAxisSystem {
+                up_axis: 0,
+                up_axis_sign: -1,
+                front_axis: 2,
+                front_axis_sign: 1,
+                coord_axis: 1,
+                coord_axis_sign: -1,
+            }
+        );
+    }
+
+    #[test]
+    fn global_settings_default_when_missing_or_empty() {
+        let default = FbxGlobalSettings::default();
+        assert_eq!(default.unit_scale_factor, 1.0);
+        assert_eq!(default.original_unit_scale_factor, 1.0);
+        assert_eq!(default.axis_system, FbxAxisSystem::default());
+        assert_eq!(default.axis_system.up_axis, 1);
+        assert_eq!(default.axis_system.up_axis_sign, 1);
+        assert_eq!(default.axis_system.front_axis, 2);
+        assert_eq!(default.axis_system.front_axis_sign, 1);
+        assert_eq!(default.axis_system.coord_axis, 0);
+        assert_eq!(default.axis_system.coord_axis_sign, 1);
+        assert_eq!(default.time_span_start, 0);
+        assert_eq!(default.time_span_stop, FBX_KTIME_TICKS_PER_SECOND);
+        assert_eq!(default.canonical_unit_scale(), 0.01);
+        default.validate().unwrap();
+
+        let no_root = build_fbx(7400, &[tnode("Objects", vec![], vec![])]);
+        assert_eq!(parse_fbx_global_settings(&no_root).unwrap(), default);
+        let empty_root = build_fbx(7400, &[tnode("GlobalSettings", vec![], vec![])]);
+        assert_eq!(parse_fbx_global_settings(&empty_root).unwrap(), default);
+        let empty_props = settings_fbx("Properties70", vec![]);
+        assert_eq!(parse_fbx_global_settings(&empty_props).unwrap(), default);
+        let unrelated = settings_fbx("Properties70", vec![p_number_record("Other", 5.0)]);
+        assert_eq!(parse_fbx_global_settings(&unrelated).unwrap(), default);
+    }
+
+    fn settings_error_cases(cases: Vec<(Vec<TestNode>, FbxError)>) {
+        for (records, expected) in cases {
+            let bytes = settings_fbx("Properties70", records);
+            match parse_fbx_global_settings(&bytes) {
+                Err(error) => assert_eq!(
+                    std::mem::discriminant(&error),
+                    std::mem::discriminant(&expected),
+                    "unexpected error {error} for {expected:?}"
+                ),
+                Ok(settings) => panic!("expected {expected:?}, got {settings:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn global_settings_reject_invalid_unit_scales() {
+        settings_error_cases(vec![
+            (
+                vec![p_number_record("UnitScaleFactor", f64::NAN)],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![p_number_record("UnitScaleFactor", f64::INFINITY)],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![p_scalar(
+                    "UnitScaleFactor",
+                    "float",
+                    TestProperty::F32(f32::NAN),
+                )],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![p_number_record("UnitScaleFactor", 0.0)],
+                FbxError::InvalidUnitScale,
+            ),
+            (
+                vec![p_number_record("UnitScaleFactor", -2.0)],
+                FbxError::InvalidUnitScale,
+            ),
+            (
+                vec![p_number_record("OriginalUnitScaleFactor", 0.0)],
+                FbxError::InvalidUnitScale,
+            ),
+            (
+                vec![p_number_record("OriginalUnitScaleFactor", -1.0)],
+                FbxError::InvalidUnitScale,
+            ),
+            (
+                vec![p_number_record("OriginalUnitScaleFactor", f64::NAN)],
+                FbxError::NonFinite,
+            ),
+        ]);
+        let bad_settings = FbxGlobalSettings {
+            unit_scale_factor: 0.0,
+            ..FbxGlobalSettings::default()
+        };
+        assert_parse_error(bad_settings.validate(), &FbxError::InvalidUnitScale);
+    }
+
+    #[test]
+    fn global_settings_reject_invalid_axes_and_signs() {
+        settings_error_cases(vec![
+            (vec![p_int_record("UpAxis", 3)], FbxError::InvalidAxis(3)),
+            (vec![p_int_record("UpAxis", -1)], FbxError::InvalidAxis(-1)),
+            (vec![p_int_record("FrontAxis", 4)], FbxError::InvalidAxis(4)),
+            (vec![p_int_record("CoordAxis", 9)], FbxError::InvalidAxis(9)),
+            (
+                vec![p_int_record("UpAxisSign", 0)],
+                FbxError::InvalidAxisSign(0),
+            ),
+            (
+                vec![p_int_record("UpAxisSign", 2)],
+                FbxError::InvalidAxisSign(2),
+            ),
+            (
+                vec![p_int_record("FrontAxisSign", -2)],
+                FbxError::InvalidAxisSign(-2),
+            ),
+            (
+                vec![p_int_record("CoordAxisSign", 3)],
+                FbxError::InvalidAxisSign(3),
+            ),
+        ]);
+        assert!(matches!(
+            parse_fbx_global_settings(&settings_fbx(
+                "Properties70",
+                vec![p_int_record("UpAxis", 3)]
+            )),
+            Err(FbxError::InvalidAxis(3))
+        ));
+        assert!(matches!(
+            parse_fbx_global_settings(&settings_fbx(
+                "Properties70",
+                vec![p_int_record("UpAxisSign", 2)]
+            )),
+            Err(FbxError::InvalidAxisSign(2))
+        ));
+        let bad_axis_system = FbxAxisSystem {
+            up_axis: 3,
+            ..FbxAxisSystem::default()
+        };
+        assert_eq!(
+            bad_axis_system.validate().unwrap_err().to_string(),
+            "invalid FBX axis 3: expected 0..=2"
+        );
+    }
+
+    #[test]
+    fn global_settings_time_span_must_not_be_inverted() {
+        settings_error_cases(vec![
+            (
+                vec![
+                    p_int_record("TimeSpanStart", 10),
+                    p_int_record("TimeSpanStop", 5),
+                ],
+                FbxError::InvalidTimeSpan,
+            ),
+            (
+                vec![
+                    p_scalar("TimeSpanStart", "KTime", TestProperty::I64(10)),
+                    p_scalar("TimeSpanStop", "KTime", TestProperty::I64(5)),
+                ],
+                FbxError::InvalidTimeSpan,
+            ),
+        ]);
+        let equal_span = parse_fbx_global_settings(&settings_fbx(
+            "Properties70",
+            vec![
+                p_int_record("TimeSpanStart", 5),
+                p_int_record("TimeSpanStop", 5),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(equal_span.time_span_start, 5);
+        assert_eq!(equal_span.time_span_stop, 5);
+    }
+
+    #[test]
+    fn global_settings_reject_bad_types_and_malformed_records() {
+        let multi_value = tnode(
+            "P",
+            vec![
+                s("UnitScaleFactor"),
+                s("double"),
+                s(""),
+                s("A"),
+                TestProperty::F64(1.0),
+                TestProperty::F64(2.0),
+            ],
+            vec![],
+        );
+        let no_value = tnode(
+            "P",
+            vec![s("UnitScaleFactor"), s("double"), s(""), s("")],
+            vec![],
+        );
+        let cases: Vec<Vec<TestNode>> = vec![
+            vec![p_scalar(
+                "UnitScaleFactor",
+                "string",
+                TestProperty::String(b"1.0".to_vec()),
+            )],
+            vec![p_scalar(
+                "UpAxis",
+                "string",
+                TestProperty::String(b"1".to_vec()),
+            )],
+            vec![p_scalar(
+                "OriginalUpAxis",
+                "string",
+                TestProperty::String(b"Y".to_vec()),
+            )],
+            vec![p_scalar("TimeSpanStart", "double", TestProperty::F64(1.5))],
+            vec![p_scalar(
+                "TimeSpanStart",
+                "double",
+                TestProperty::F64(f64::NAN),
+            )],
+            vec![p_scalar(
+                "TimeSpanStop",
+                "double",
+                TestProperty::F64(f64::INFINITY),
+            )],
+            vec![p_scalar("UpAxis", "double", TestProperty::F64(1.5))],
+            vec![multi_value],
+            vec![no_value],
+        ];
+        for records in cases {
+            let bytes = settings_fbx("Properties70", records);
+            match parse_fbx_global_settings(&bytes) {
+                Err(error) => assert!(
+                    matches!(error, FbxError::InvalidFormat | FbxError::NonFinite),
+                    "unexpected error {error}"
+                ),
+                Ok(settings) => panic!("expected error, got {settings:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchy_parses_root_mid_child_and_ignores_non_model_links() {
+        let global = global_settings_node(
+            "Properties70",
+            vec![p_number_record("UnitScaleFactor", 2.0)],
+        );
+        let child = model_record(
+            3,
+            b"Child",
+            b"Mesh",
+            vec![properties70(vec![
+                p_vec3_record("Lcl Translation", [7.0, 8.0, 9.0]),
+                p_vec3_record("Lcl Rotation", [0.0, 0.0, 90.0]),
+            ])],
+        );
+        let root = model_record(
+            1,
+            b"Root",
+            b"Null",
+            vec![properties70(vec![
+                p_vec3_record("Lcl Translation", [1.0, 2.0, 3.0]),
+                p_int_record("RotationOrder", 1),
+            ])],
+        );
+        let other = model_record(4, b"Other", b"Mesh", vec![]);
+        let mid = model_record(
+            2,
+            b"Mid",
+            b"LimbNode",
+            vec![tnode(
+                "Lcl Translation",
+                vec![f64_arr(&[4.0, 5.0, 6.0], false)],
+                vec![],
+            )],
+        );
+        let connections = vec![
+            oo_connection(3, 2),
+            oo_connection(2, 1),
+            oo_connection(4, 0),
+            oo_connection(100, 3),
+            oo_connection(300, 1),
+            oo_connection(500, 12345),
+            op_connection(200, 3, "DiffuseColor"),
+        ];
+        let bytes = build_fbx(
+            7400,
+            &[
+                global,
+                tnode("Objects", vec![], vec![child, root, other, mid]),
+                tnode("Connections", vec![], connections),
+            ],
+        );
+        let hierarchy = parse_fbx_hierarchy(&bytes).unwrap();
+        assert_eq!(
+            hierarchy.global,
+            FbxGlobalSettings {
+                unit_scale_factor: 2.0,
+                ..FbxGlobalSettings::default()
+            }
+        );
+        assert_eq!(hierarchy.global, parse_fbx_global_settings(&bytes).unwrap());
+        let ids: Vec<i64> = hierarchy.models.iter().map(|model| model.id).collect();
+        assert_eq!(ids, vec![3, 1, 4, 2]);
+        let names: Vec<&str> = hierarchy
+            .models
+            .iter()
+            .map(|model| model.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Child", "Root", "Other", "Mid"]);
+        let subtypes: Vec<&str> = hierarchy
+            .models
+            .iter()
+            .map(|model| model.subtype.as_str())
+            .collect();
+        assert_eq!(subtypes, vec!["Mesh", "Null", "Mesh", "LimbNode"]);
+        let parents: Vec<Option<i64>> = hierarchy.models.iter().map(|model| model.parent).collect();
+        assert_eq!(parents, vec![Some(2), None, None, Some(1)]);
+        let root_ids: Vec<i64> = hierarchy.roots().iter().map(|model| model.id).collect();
+        assert_eq!(root_ids, vec![1, 4]);
+        assert_eq!(hierarchy.find_by_id(2).unwrap().name, "Mid");
+        assert!(hierarchy.find_by_id(99).is_none());
+        assert_eq!(hierarchy.find_by_name("Other").unwrap().id, 4);
+        assert!(hierarchy.find_by_name("other").is_none());
+        assert_root_mid_child_transforms(&hierarchy);
+    }
+
+    fn assert_root_mid_child_transforms(hierarchy: &FbxHierarchy) {
+        let child_model = hierarchy.find_by_id(3).unwrap();
+        assert_eq!(child_model.transform.translation, [7.0, 8.0, 9.0]);
+        assert_eq!(child_model.transform.rotation_degrees, [0.0, 0.0, 90.0]);
+        assert_eq!(child_model.transform.scaling, [1.0, 1.0, 1.0]);
+        assert!(child_model.transform.is_simple());
+        let root_model = hierarchy.find_by_id(1).unwrap();
+        assert_eq!(root_model.transform.translation, [1.0, 2.0, 3.0]);
+        assert_eq!(root_model.transform.rotation_order, FbxRotationOrder::Xzy);
+        assert!(root_model.transform.is_simple());
+        let mid_model = hierarchy.find_by_id(2).unwrap();
+        assert_eq!(mid_model.transform.translation, [4.0, 5.0, 6.0]);
+        assert_eq!(mid_model.transform.rotation_order, FbxRotationOrder::Xyz);
+        assert_eq!(
+            hierarchy.find_by_id(4).unwrap().transform,
+            FbxTransform::default()
+        );
+    }
+
+    #[test]
+    fn hierarchy_without_objects_or_models_is_empty() {
+        let empty_file = build_fbx(7400, &[]);
+        let hierarchy = parse_fbx_hierarchy(&empty_file).unwrap();
+        assert_eq!(hierarchy.global, FbxGlobalSettings::default());
+        assert!(hierarchy.models.is_empty());
+        assert!(hierarchy.roots().is_empty());
+        assert!(hierarchy.find_by_id(1).is_none());
+        assert!(hierarchy.find_by_name("x").is_none());
+        let objects_only = hierarchy_fbx(vec![], vec![]);
+        let hierarchy = parse_fbx_hierarchy(&objects_only).unwrap();
+        assert_eq!(hierarchy.models.len(), 0);
+        assert!(hierarchy.roots().is_empty());
+    }
+
+    #[test]
+    fn transform_properties70_parses_all_fields() {
+        let transform = parse_single_model_transform(vec![properties70(vec![
+            p_vec3_record("Lcl Translation", [1.0, 2.0, 3.0]),
+            p_vec3_record("Lcl Rotation", [10.0, 20.0, 30.0]),
+            p_vec3_record("Lcl Scaling", [2.0, 3.0, 4.0]),
+            p_int_record("RotationOrder", 4),
+            p_vec3_record("PreRotation", [4.0, 5.0, 6.0]),
+            p_vec3_record("PostRotation", [7.0, 8.0, 9.0]),
+            p_vec3_record("RotationOffset", [10.0, 11.0, 12.0]),
+            p_vec3_record("RotationPivot", [13.0, 14.0, 15.0]),
+            p_vec3_record("ScalingOffset", [16.0, 17.0, 18.0]),
+            p_vec3_record("ScalingPivot", [19.0, 20.0, 21.0]),
+            p_vec3_record("GeometricTranslation", [22.0, 23.0, 24.0]),
+            p_vec3_record("GeometricRotation", [25.0, 26.0, 27.0]),
+            p_vec3_record("GeometricScaling", [0.5, 0.75, 1.25]),
+            p_int_record("InheritType", 2),
+        ])])
+        .unwrap();
+        let expected = FbxTransform {
+            translation: [1.0, 2.0, 3.0],
+            rotation_degrees: [10.0, 20.0, 30.0],
+            scaling: [2.0, 3.0, 4.0],
+            rotation_order: FbxRotationOrder::Zxy,
+            pre_rotation_degrees: [4.0, 5.0, 6.0],
+            post_rotation_degrees: [7.0, 8.0, 9.0],
+            rotation_offset: [10.0, 11.0, 12.0],
+            rotation_pivot: [13.0, 14.0, 15.0],
+            scaling_offset: [16.0, 17.0, 18.0],
+            scaling_pivot: [19.0, 20.0, 21.0],
+            geometric_translation: [22.0, 23.0, 24.0],
+            geometric_rotation_degrees: [25.0, 26.0, 27.0],
+            geometric_scaling: [0.5, 0.75, 1.25],
+            inheritance_type: 2,
+        };
+        assert_eq!(transform, expected);
+        assert!(!transform.is_simple());
+        transform.validate().unwrap();
+    }
+
+    #[test]
+    fn transform_direct_children_and_properties60_parse_all_fields() {
+        let direct = tnode(
+            "Lcl Translation",
+            vec![
+                TestProperty::I32(1),
+                TestProperty::F64(2.0),
+                TestProperty::I16(3),
+            ],
+            vec![],
+        );
+        let rotation = direct_vec3_node("Lcl Rotation", [4.0, 5.0, 6.0]);
+        let scaling = tnode(
+            "Lcl Scaling",
+            vec![TestProperty::ArrayF32 {
+                values: vec![2.0, 2.0, 2.0],
+                compress: false,
+            }],
+            vec![],
+        );
+        let order = tnode("RotationOrder", vec![TestProperty::I16(5)], vec![]);
+        let pre = direct_vec3_node("PreRotation", [1.0, 2.0, 3.0]);
+        let post = direct_scalar_vec3_node("PostRotation", [4.0, 5.0, 6.0]);
+        let rotation_offset = direct_vec3_node("RotationOffset", [7.0, 8.0, 9.0]);
+        let rotation_pivot = direct_scalar_vec3_node("RotationPivot", [10.0, 11.0, 12.0]);
+        let scaling_offset = direct_vec3_node("ScalingOffset", [13.0, 14.0, 15.0]);
+        let scaling_pivot = direct_scalar_vec3_node("ScalingPivot", [16.0, 17.0, 18.0]);
+        let geometric_translation = direct_vec3_node("GeometricTranslation", [19.0, 20.0, 21.0]);
+        let geometric_rotation = direct_scalar_vec3_node("GeometricRotation", [22.0, 23.0, 24.0]);
+        let geometric_scaling = direct_vec3_node("GeometricScaling", [0.25, 0.5, 0.75]);
+        let inherit = tnode("InheritType", vec![TestProperty::I32(1)], vec![]);
+        let transform = parse_single_model_transform(vec![
+            direct,
+            rotation,
+            scaling,
+            order,
+            pre,
+            post,
+            rotation_offset,
+            rotation_pivot,
+            scaling_offset,
+            scaling_pivot,
+            geometric_translation,
+            geometric_rotation,
+            geometric_scaling,
+            inherit,
+        ])
+        .unwrap();
+        let expected = FbxTransform {
+            translation: [1.0, 2.0, 3.0],
+            rotation_degrees: [4.0, 5.0, 6.0],
+            scaling: [2.0, 2.0, 2.0],
+            rotation_order: FbxRotationOrder::Zyx,
+            pre_rotation_degrees: [1.0, 2.0, 3.0],
+            post_rotation_degrees: [4.0, 5.0, 6.0],
+            rotation_offset: [7.0, 8.0, 9.0],
+            rotation_pivot: [10.0, 11.0, 12.0],
+            scaling_offset: [13.0, 14.0, 15.0],
+            scaling_pivot: [16.0, 17.0, 18.0],
+            geometric_translation: [19.0, 20.0, 21.0],
+            geometric_rotation_degrees: [22.0, 23.0, 24.0],
+            geometric_scaling: [0.25, 0.5, 0.75],
+            inheritance_type: 1,
+        };
+        assert_eq!(transform, expected);
+        assert!(!transform.is_simple());
+    }
+
+    #[test]
+    fn transform_properties60_and_enum_order_names_parse() {
+        let props60 = tnode(
+            "Properties60",
+            vec![],
+            vec![
+                p_vec3_record("Lcl Translation", [9.0, 8.0, 7.0]),
+                p_int_record("RotationOrder", 2),
+                p_int_record("InheritType", 0),
+            ],
+        );
+        let transform = parse_single_model_transform(vec![props60]).unwrap();
+        assert_eq!(transform.translation, [9.0, 8.0, 7.0]);
+        assert_eq!(transform.rotation_order, FbxRotationOrder::Yzx);
+        assert!(transform.is_simple());
+
+        let enum_order = properties70(vec![
+            p_vec3_record("Lcl Translation", [1.0, 2.0, 3.0]),
+            p_scalar(
+                "RotationOrder",
+                "enum",
+                TestProperty::String(b"ZYX".to_vec()),
+            ),
+            p_scalar("InheritType", "int", TestProperty::F64(0.0)),
+        ]);
+        let transform = parse_single_model_transform(vec![enum_order]).unwrap();
+        assert_eq!(transform.rotation_order, FbxRotationOrder::Zyx);
+        assert!(transform.is_simple());
+    }
+
+    fn direct_vec3_node(name: &str, values: [f64; 3]) -> TestNode {
+        tnode(name, vec![f64_arr(&values, false)], vec![])
+    }
+
+    fn direct_scalar_vec3_node(name: &str, values: [f64; 3]) -> TestNode {
+        tnode(
+            name,
+            vec![
+                TestProperty::F64(values[0]),
+                TestProperty::F64(values[1]),
+                TestProperty::F64(values[2]),
+            ],
+            vec![],
+        )
+    }
+
+    fn p_two_scalars(name: &str, first: TestProperty, second: TestProperty) -> TestNode {
+        tnode(
+            "P",
+            vec![s(name), s("double"), s(""), s("A"), first, second],
+            vec![],
+        )
+    }
+
+    fn transform_error_cases(cases: Vec<(Vec<TestNode>, FbxError)>) {
+        for (children, expected) in cases {
+            match parse_single_model_transform(children) {
+                Err(error) => assert_eq!(
+                    std::mem::discriminant(&error),
+                    std::mem::discriminant(&expected),
+                    "unexpected error {error} for {expected:?}"
+                ),
+                Ok(transform) => panic!("expected {expected:?}, got {transform:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn transform_rejects_non_finite_and_wrong_length_vectors() {
+        let nan = f64::NAN;
+        let inf = f64::INFINITY;
+        let cases: Vec<(Vec<TestNode>, FbxError)> = vec![
+            (
+                vec![direct_vec3_node("Lcl Translation", [nan, 0.0, 0.0])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_vec3_node("Lcl Rotation", [0.0, inf, 0.0])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_vec3_node(
+                    "Lcl Scaling",
+                    [1.0, f64::NEG_INFINITY, 1.0],
+                )],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![tnode(
+                    "Lcl Scaling",
+                    vec![f64_arr(&[1.0, 1.0, 1.0, 1.0], false)],
+                    vec![],
+                )],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![tnode(
+                    "Lcl Translation",
+                    vec![TestProperty::F64(1.0), TestProperty::F64(2.0)],
+                    vec![],
+                )],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![direct_vec3_node("PreRotation", [nan, 0.0, 0.0])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_scalar_vec3_node("PostRotation", [0.0, inf, 0.0])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![tnode(
+                    "RotationOffset",
+                    vec![f64_arr(&[1.0, 2.0], false)],
+                    vec![],
+                )],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![direct_vec3_node("RotationPivot", [nan, 0.0, 0.0])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_vec3_node("ScalingOffset", [0.0, nan, 0.0])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_vec3_node("ScalingPivot", [0.0, 0.0, inf])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_vec3_node("GeometricTranslation", [nan, 0.0, 0.0])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_scalar_vec3_node(
+                    "GeometricRotation",
+                    [0.0, inf, 0.0],
+                )],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![direct_vec3_node("GeometricScaling", [nan, 1.0, 1.0])],
+                FbxError::NonFinite,
+            ),
+        ];
+        transform_error_cases(cases);
+    }
+
+    #[test]
+    fn transform_rejects_bad_rotation_order_and_inherit_type() {
+        let nan = f64::NAN;
+        let cases: Vec<(Vec<TestNode>, FbxError)> = vec![
+            (
+                vec![properties70(vec![p_scalar(
+                    "RotationOrder",
+                    "enum",
+                    TestProperty::I32(7),
+                )])],
+                FbxError::InvalidRotationOrder(7),
+            ),
+            (
+                vec![properties70(vec![p_scalar(
+                    "RotationOrder",
+                    "enum",
+                    TestProperty::I32(-1),
+                )])],
+                FbxError::InvalidRotationOrder(-1),
+            ),
+            (
+                vec![properties70(vec![p_scalar(
+                    "RotationOrder",
+                    "double",
+                    TestProperty::F64(2.5),
+                )])],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![properties70(vec![p_scalar(
+                    "RotationOrder",
+                    "enum",
+                    TestProperty::String(b"ABC".to_vec()),
+                )])],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![properties70(vec![p_scalar(
+                    "RotationOrder",
+                    "double",
+                    TestProperty::F64(nan),
+                )])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![properties70(vec![p_two_scalars(
+                    "RotationOrder",
+                    TestProperty::I32(0),
+                    TestProperty::I32(1),
+                )])],
+                FbxError::InvalidFormat,
+            ),
+        ];
+        transform_error_cases(cases);
+        assert!(matches!(
+            parse_single_model_transform(vec![properties70(vec![p_int_record(
+                "RotationOrder",
+                7
+            )])]),
+            Err(FbxError::InvalidRotationOrder(7))
+        ));
+        let direct_bad_order = tnode("RotationOrder", vec![TestProperty::I32(8)], vec![]);
+        assert!(matches!(
+            parse_single_model_transform(vec![direct_bad_order]),
+            Err(FbxError::InvalidRotationOrder(8))
+        ));
+    }
+
+    #[test]
+    fn transform_rejects_bad_inherit_type_and_p_record_lengths() {
+        let nan = f64::NAN;
+        let cases: Vec<(Vec<TestNode>, FbxError)> = vec![
+            (
+                vec![properties70(vec![p_int_record("InheritType", 3)])],
+                FbxError::InvalidTransform,
+            ),
+            (
+                vec![properties70(vec![p_int_record("InheritType", -1)])],
+                FbxError::InvalidTransform,
+            ),
+            (
+                vec![properties70(vec![p_scalar(
+                    "InheritType",
+                    "double",
+                    TestProperty::F64(1.5),
+                )])],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![properties70(vec![p_scalar(
+                    "InheritType",
+                    "double",
+                    TestProperty::F64(nan),
+                )])],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![properties70(vec![p_scalar(
+                    "InheritType",
+                    "string",
+                    TestProperty::String(b"1".to_vec()),
+                )])],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![properties70(vec![p_two_scalars(
+                    "Lcl Translation",
+                    TestProperty::F64(1.0),
+                    TestProperty::F64(2.0),
+                )])],
+                FbxError::InvalidFormat,
+            ),
+            (
+                vec![properties70(vec![tnode(
+                    "P",
+                    vec![
+                        s("Lcl Translation"),
+                        s("double3"),
+                        s(""),
+                        s("A"),
+                        TestProperty::F64(1.0),
+                        TestProperty::F64(2.0),
+                        TestProperty::F64(3.0),
+                        TestProperty::F64(4.0),
+                    ],
+                    vec![],
+                )])],
+                FbxError::InvalidFormat,
+            ),
+        ];
+        transform_error_cases(cases);
+    }
+
+    #[test]
+    fn transform_validate_rejects_non_finite_and_bad_inheritance() {
+        let nan_transform = FbxTransform {
+            geometric_scaling: [1.0, f32::NAN, 1.0],
+            ..FbxTransform::default()
+        };
+        assert_parse_error(nan_transform.validate(), &FbxError::NonFinite);
+        let invalid_inherit = FbxTransform {
+            inheritance_type: 3,
+            ..FbxTransform::default()
+        };
+        assert_parse_error(invalid_inherit.validate(), &FbxError::InvalidTransform);
+        FbxTransform::default().validate().unwrap();
+    }
+
+    fn model_with_transform(transform: FbxTransform) -> FbxModel {
+        FbxModel {
+            id: 1,
+            name: "m".to_owned(),
+            subtype: "Mesh".to_owned(),
+            parent: None,
+            transform,
+        }
+    }
+
+    #[test]
+    fn local_rigid_motor_applies_unit_scale_and_rotation_order() {
+        let model = model_with_transform(FbxTransform {
+            translation: [1.0, 2.0, 3.0],
+            rotation_degrees: [0.0, 0.0, 90.0],
+            rotation_order: FbxRotationOrder::Xyz,
+            ..FbxTransform::default()
+        });
+        let motor = model.local_rigid_motor(0.01).unwrap();
+        assert_close_vec(
+            motor.apply_point([0.0, 0.0, 0.0]).unwrap(),
+            [0.01, 0.02, 0.03],
+            1e-4,
+        );
+        assert_close_vec(
+            motor.apply_point([1.0, 0.0, 0.0]).unwrap(),
+            [0.01, 1.02, 0.03],
+            1e-4,
+        );
+        assert_close_vec(
+            motor.apply_point([0.0, 1.0, 0.0]).unwrap(),
+            [-0.99, 0.02, 0.03],
+            1e-4,
+        );
+        let xyz = model_with_transform(FbxTransform {
+            rotation_degrees: [90.0, 90.0, 0.0],
+            rotation_order: FbxRotationOrder::Xyz,
+            ..FbxTransform::default()
+        });
+        let yxz = model_with_transform(FbxTransform {
+            rotation_degrees: [90.0, 90.0, 0.0],
+            rotation_order: FbxRotationOrder::Yxz,
+            ..FbxTransform::default()
+        });
+        assert_close_vec(
+            xyz.local_rigid_motor(1.0)
+                .unwrap()
+                .apply_point([0.0, 1.0, 0.0])
+                .unwrap(),
+            [1.0, 0.0, 0.0],
+            1e-4,
+        );
+        assert_close_vec(
+            yxz.local_rigid_motor(1.0)
+                .unwrap()
+                .apply_point([0.0, 1.0, 0.0])
+                .unwrap(),
+            [0.0, 0.0, 1.0],
+            1e-4,
+        );
+        let identity = model_with_transform(FbxTransform::default());
+        assert_eq!(identity.local_rigid_motor(0.01).unwrap(), Motor::identity());
+    }
+
+    #[test]
+    fn local_rigid_motor_rejects_advanced_scaled_and_invalid_transforms() {
+        let base = FbxTransform::default();
+        let advanced = [
+            FbxTransform {
+                scaling: [2.0, 1.0, 1.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                pre_rotation_degrees: [1.0, 0.0, 0.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                post_rotation_degrees: [0.0, 1.0, 0.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                rotation_offset: [0.0, 0.0, 1.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                rotation_pivot: [1.0, 0.0, 0.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                scaling_offset: [0.0, 1.0, 0.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                scaling_pivot: [0.0, 0.0, 1.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                geometric_translation: [1.0, 0.0, 0.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                geometric_rotation_degrees: [0.0, 1.0, 0.0],
+                ..base.clone()
+            },
+            FbxTransform {
+                geometric_scaling: [1.0, 1.0, 0.5],
+                ..base.clone()
+            },
+            FbxTransform {
+                inheritance_type: 1,
+                ..base.clone()
+            },
+            FbxTransform {
+                inheritance_type: 2,
+                ..base.clone()
+            },
+        ];
+        for transform in advanced {
+            let model = model_with_transform(transform);
+            assert_parse_error(
+                model.local_rigid_motor(0.01),
+                &FbxError::UnsupportedTransform,
+            );
+        }
+        let default_model = model_with_transform(FbxTransform::default());
+        for unit_scale in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_parse_error(
+                default_model.local_rigid_motor(unit_scale),
+                &FbxError::InvalidTransform,
+            );
+        }
+        let nan_model = model_with_transform(FbxTransform {
+            scaling: [1.0, f32::NAN, 1.0],
+            ..FbxTransform::default()
+        });
+        assert_parse_error(nan_model.local_rigid_motor(1.0), &FbxError::NonFinite);
+        let invalid_inherit = model_with_transform(FbxTransform {
+            inheritance_type: 3,
+            ..FbxTransform::default()
+        });
+        assert_parse_error(
+            invalid_inherit.local_rigid_motor(1.0),
+            &FbxError::InvalidTransform,
+        );
+        let spheric = model_with_transform(FbxTransform {
+            rotation_order: FbxRotationOrder::SphericXyz,
+            ..FbxTransform::default()
+        });
+        assert_parse_error(
+            spheric.local_rigid_motor(1.0),
+            &FbxError::UnsupportedRotationOrder,
+        );
+        let huge_translation = model_with_transform(FbxTransform {
+            translation: [f32::MAX, 0.0, 0.0],
+            ..FbxTransform::default()
+        });
+        assert_parse_error(
+            huge_translation.local_rigid_motor(2.0),
+            &FbxError::NonFinite,
+        );
+    }
+
+    #[test]
+    fn hierarchy_sanitizes_model_names_subtypes_and_fallback() {
+        let long_name = vec![b'a'; MAX_FBX_MODEL_NAME_CHARS + 10];
+        let long_subtype = vec![b'S'; MAX_FBX_MODEL_NAME_CHARS + 10];
+        let unicode_name = "я".repeat(MAX_FBX_MODEL_NAME_CHARS + 5);
+        let models = vec![
+            model_record(1, b"  Good\x00ignored", b" Mesh \x00tail", vec![]),
+            model_record(2, b"\x00\x01  ", b"\x01 Null ", vec![]),
+            model_record(3, &long_name, &long_subtype, vec![]),
+            model_record(4, b"bad\xffname", b"LimbNode", vec![]),
+            model_record(5, unicode_name.as_bytes(), b"Mesh", vec![]),
+        ];
+        let hierarchy = parse_fbx_hierarchy(&hierarchy_fbx(models, vec![])).unwrap();
+        assert_eq!(hierarchy.models[0].name, "Good");
+        assert_eq!(hierarchy.models[0].subtype, "Mesh");
+        assert_eq!(hierarchy.models[1].name, "model_1");
+        assert_eq!(hierarchy.models[1].subtype, "Null");
+        assert_eq!(
+            hierarchy.models[2].name.chars().count(),
+            MAX_FBX_MODEL_NAME_CHARS
+        );
+        assert_eq!(
+            hierarchy.models[2].subtype.chars().count(),
+            MAX_FBX_MODEL_NAME_CHARS
+        );
+        assert_eq!(hierarchy.models[3].name, "bad\u{FFFD}name");
+        assert_eq!(hierarchy.models[3].subtype, "LimbNode");
+        assert_eq!(
+            hierarchy.models[4].name.chars().count(),
+            MAX_FBX_MODEL_NAME_CHARS
+        );
+        let bad_subtype = model_record(1, b"m", b"bad\xffsubtype", vec![]);
+        assert_parse_error(
+            parse_fbx_hierarchy(&hierarchy_fbx(vec![bad_subtype], vec![])),
+            &FbxError::InvalidFormat,
+        );
+        let missing_id = tnode("Model", vec![s("m"), s("Mesh")], vec![]);
+        assert_parse_error(
+            parse_fbx_hierarchy(&hierarchy_fbx(vec![missing_id], vec![])),
+            &FbxError::InvalidFormat,
+        );
+        let missing_subtype = tnode("Model", vec![i64_prop(1), s("m")], vec![]);
+        assert_parse_error(
+            parse_fbx_hierarchy(&hierarchy_fbx(vec![missing_subtype], vec![])),
+            &FbxError::InvalidFormat,
+        );
+    }
+
+    #[test]
+    fn hierarchy_reports_duplicate_multiple_parent_unknown_and_cycles() {
+        let model = |id: i64, name: &str| model_record(id, name.as_bytes(), b"Mesh", vec![]);
+        let bytes = hierarchy_fbx(vec![model(1, "a")], vec![oo_connection(1, 99)]);
+        match parse_fbx_hierarchy(&bytes) {
+            Err(FbxError::UnknownParent {
+                model: 1,
+                parent: 99,
+            }) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        let bytes = hierarchy_fbx(vec![model(5, "a"), model(5, "b")], vec![]);
+        match parse_fbx_hierarchy(&bytes) {
+            Err(FbxError::DuplicateModelId(5)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        let bytes = hierarchy_fbx(
+            vec![model(1, "a"), model(2, "b"), model(3, "c")],
+            vec![oo_connection(1, 2), oo_connection(1, 3)],
+        );
+        match parse_fbx_hierarchy(&bytes) {
+            Err(FbxError::MultipleParents(1)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        let bytes = hierarchy_fbx(
+            vec![model(1, "a"), model(2, "b")],
+            vec![oo_connection(1, 2), oo_connection(1, 2)],
+        );
+        match parse_fbx_hierarchy(&bytes) {
+            Err(FbxError::MultipleParents(1)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        let self_cycle = hierarchy_fbx(vec![model(1, "a")], vec![oo_connection(1, 1)]);
+        assert_parse_error(parse_fbx_hierarchy(&self_cycle), &FbxError::HierarchyCycle);
+        let two_cycle = hierarchy_fbx(
+            vec![model(1, "a"), model(2, "b")],
+            vec![oo_connection(1, 2), oo_connection(2, 1)],
+        );
+        assert_parse_error(parse_fbx_hierarchy(&two_cycle), &FbxError::HierarchyCycle);
+        let three_cycle = hierarchy_fbx(
+            vec![
+                model(1, "a"),
+                model(2, "b"),
+                model(3, "c"),
+                model(4, "root"),
+            ],
+            vec![
+                oo_connection(1, 2),
+                oo_connection(2, 3),
+                oo_connection(3, 1),
+            ],
+        );
+        assert_parse_error(parse_fbx_hierarchy(&three_cycle), &FbxError::HierarchyCycle);
+        let long_cycle = hierarchy_fbx(
+            vec![model(1, "a"), model(2, "b"), model(3, "c"), model(4, "d")],
+            vec![
+                oo_connection(1, 2),
+                oo_connection(2, 3),
+                oo_connection(3, 4),
+                oo_connection(4, 1),
+            ],
+        );
+        assert_parse_error(parse_fbx_hierarchy(&long_cycle), &FbxError::HierarchyCycle);
+    }
+
+    #[test]
+    fn hierarchy_rejects_malformed_connection_records() {
+        let model = model_record(1, b"a", b"Mesh", vec![]);
+        let cases = vec![
+            vec![tnode("C", vec![s("OO"), s("bad"), i64_prop(1)], vec![])],
+            vec![tnode("C", vec![s("OO"), i64_prop(1)], vec![])],
+            vec![tnode("C", vec![i64_prop(1), i64_prop(2)], vec![])],
+        ];
+        for connections in cases {
+            let bytes = hierarchy_fbx(vec![model.clone()], connections);
+            assert_parse_error(parse_fbx_hierarchy(&bytes), &FbxError::InvalidFormat);
+        }
+        let op_only = hierarchy_fbx(vec![model.clone()], vec![tnode("C", vec![s("OP")], vec![])]);
+        let hierarchy = parse_fbx_hierarchy(&op_only).unwrap();
+        assert_eq!(hierarchy.models.len(), 1);
+        assert_eq!(hierarchy.models[0].parent, None);
+        let non_model_unknown = hierarchy_fbx(
+            vec![model],
+            vec![oo_connection(999, 12345), connection("OO", 777, 888)],
+        );
+        let hierarchy = parse_fbx_hierarchy(&non_model_unknown).unwrap();
+        assert_eq!(hierarchy.models.len(), 1);
+        assert_eq!(hierarchy.models[0].parent, None);
+    }
+
+    #[test]
+    fn hierarchy_model_limit_and_deep_chain() {
+        let build = |count: usize| -> Vec<u8> {
+            let models: Vec<TestNode> = (0..count)
+                .map(|index| {
+                    let name = format!("m{index}");
+                    model_record(index as i64 + 1, name.as_bytes(), b"Null", vec![])
+                })
+                .collect();
+            hierarchy_fbx(models, vec![])
+        };
+        let ok = parse_fbx_hierarchy(&build(MAX_FBX_MODELS)).unwrap();
+        assert_eq!(ok.models.len(), MAX_FBX_MODELS);
+        assert_parse_error(
+            parse_fbx_hierarchy(&build(MAX_FBX_MODELS + 1)),
+            &FbxError::TooManyModels,
+        );
+
+        let count = 1024_usize;
+        let models: Vec<TestNode> = (0..count)
+            .map(|index| {
+                let name = format!("n{index}");
+                model_record(index as i64 + 1, name.as_bytes(), b"LimbNode", vec![])
+            })
+            .collect();
+        let connections: Vec<TestNode> = (1..count)
+            .map(|index| oo_connection(index as i64 + 1, index as i64))
+            .collect();
+        let hierarchy = parse_fbx_hierarchy(&hierarchy_fbx(models, connections)).unwrap();
+        assert_eq!(hierarchy.models.len(), count);
+        assert_eq!(hierarchy.roots().len(), 1);
+        assert_eq!(hierarchy.roots()[0].id, 1);
+        assert_eq!(hierarchy.models[count - 1].parent, Some((count - 1) as i64));
+        assert_eq!(hierarchy.models[count - 1].id, count as i64);
+    }
+
+    #[test]
+    fn hierarchy_and_settings_reject_truncated_or_mutated_input() {
+        assert_parse_error(parse_fbx_global_settings(&[]), &FbxError::InvalidMagic);
+        assert_parse_error(parse_fbx_hierarchy(&[]), &FbxError::InvalidMagic);
+        assert_parse_error(
+            parse_fbx_global_settings(FBX_BINARY_MAGIC),
+            &FbxError::Truncated,
+        );
+        assert_parse_error(parse_fbx_hierarchy(FBX_BINARY_MAGIC), &FbxError::Truncated);
+        let settings_bytes = settings_fbx(
+            "Properties70",
+            vec![p_number_record("UnitScaleFactor", 2.0)],
+        );
+        for length in 0..settings_bytes.len() {
+            assert!(
+                parse_fbx_global_settings(&settings_bytes[..length]).is_err(),
+                "settings truncation at {length} should fail"
+            );
+        }
+        let base = build_fbx(
+            7400,
+            &[
+                global_settings_node(
+                    "Properties70",
+                    vec![p_number_record("UnitScaleFactor", 2.0)],
+                ),
+                tnode(
+                    "Objects",
+                    vec![],
+                    vec![
+                        model_record(
+                            1,
+                            b"Root",
+                            b"Null",
+                            vec![properties70(vec![p_vec3_record(
+                                "Lcl Translation",
+                                [1.0, 2.0, 3.0],
+                            )])],
+                        ),
+                        model_record(
+                            2,
+                            b"Child",
+                            b"Mesh",
+                            vec![tnode(
+                                "Lcl Translation",
+                                vec![f64_arr(&[4.0, 5.0, 6.0], false)],
+                                vec![],
+                            )],
+                        ),
+                    ],
+                ),
+                tnode("Connections", vec![], vec![oo_connection(2, 1)]),
+            ],
+        );
+        assert!(parse_fbx_hierarchy(&base).is_ok());
+        for length in 0..base.len() {
+            assert!(
+                parse_fbx_hierarchy(&base[..length]).is_err(),
+                "hierarchy truncation at {length} should fail"
+            );
+        }
+        let mut seed = 0x9E37_79B9_u32;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let index = (seed as usize) % base.len();
+            let mut mutated = base.clone();
+            mutated[index] ^= (seed >> 16) as u8;
+            let _ = parse_fbx_hierarchy(&mutated);
+            let _ = parse_fbx_global_settings(&mutated);
+        }
+    }
+
+    #[test]
+    fn real_cat_fbx_global_settings_and_hierarchy_when_available() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            manifest.join("examples/3d/cat.fbx"),
+            manifest.join("../../examples/3d/cat.fbx"),
+        ];
+        let Some(path) = candidates.iter().find(|path| path.is_file()) else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read cat.fbx");
+        let settings = parse_fbx_global_settings(&data).expect("parse cat settings");
+        assert_eq!(settings.unit_scale_factor, 1.0);
+        assert_eq!(settings.original_unit_scale_factor, 1.0);
+        assert_eq!(settings.axis_system.up_axis, 1);
+        assert_eq!(settings.axis_system.up_axis_sign, 1);
+        assert_eq!(settings.axis_system.front_axis, 2);
+        assert_eq!(settings.axis_system.front_axis_sign, 1);
+        assert_eq!(settings.axis_system.coord_axis, 0);
+        assert_eq!(settings.axis_system.coord_axis_sign, 1);
+        assert_eq!(settings.time_span_start, 0);
+        assert_eq!(settings.time_span_stop, 46_186_158_000);
+        assert!((settings.canonical_unit_scale() - 0.01).abs() <= 1e-7);
+
+        let hierarchy = parse_fbx_hierarchy(&data).expect("parse cat hierarchy");
+        assert_eq!(hierarchy.global, settings);
+        assert_eq!(hierarchy.models.len(), 1);
+        let model = &hierarchy.models[0];
+        assert_eq!(model.id, 810_690_937);
+        assert_eq!(model.name, "material");
+        assert_eq!(model.subtype, "Mesh");
+        assert_eq!(model.parent, None);
+        assert_eq!(hierarchy.roots().len(), 1);
+        assert_eq!(hierarchy.roots()[0].id, model.id);
+        assert_eq!(hierarchy.find_by_id(810_690_937).unwrap().name, "material");
+        assert_eq!(hierarchy.find_by_name("material").unwrap().id, model.id);
+        assert_eq!(model.transform.translation, [0.0, 0.0, 0.0]);
+        assert_eq!(model.transform.scaling, [100.0, 100.0, 100.0]);
+        let rotation = model.transform.rotation_degrees;
+        assert!((rotation[0] - (-4.325_711e-6)).abs() <= 1e-10);
+        assert!(rotation[1].abs() <= 1e-10);
+        assert!(rotation[2].abs() <= 1e-10);
+        assert_eq!(model.transform.rotation_order, FbxRotationOrder::Xyz);
+        assert!(!model.transform.is_simple());
+        assert_parse_error(
+            model.local_rigid_motor(settings.canonical_unit_scale()),
+            &FbxError::UnsupportedTransform,
         );
     }
 }
