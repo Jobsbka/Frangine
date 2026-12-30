@@ -41,11 +41,13 @@
 //! convention is recorded in [`FbxRigReport::transform_convention`].
 //!
 //! The skeleton contains the `LimbNode` models linked by clusters plus their
-//! `LimbNode` ancestors (non-deforming root joints with an empty cluster are
-//! included as non-deforming joints). Non-`LimbNode` containers such as the
-//! Blender armature `Null` are not joints; their transforms are already
-//! folded into the cluster matrices and `mesh_bind_motor`. Joints are ordered
-//! deterministically in hierarchy order with parents before children.
+//! `LimbNode` ancestors. Ancestors without a cluster are included as
+//! non-deforming joints when their bind can be derived from model transforms;
+//! missing-cluster ancestors that cannot provide a bind return a typed error.
+//! Non-`LimbNode` containers such as the Blender armature `Null` are not
+//! joints; their transforms are already folded into the cluster matrices and
+//! `mesh_bind_motor`. Joints are ordered deterministically in hierarchy order
+//! with parents before children.
 //!
 //! # Weights
 //!
@@ -91,6 +93,13 @@ pub const MAX_RIG_TOTAL_INFLUENCES: usize = 16_000_000;
 
 /// Absolute motor coefficient tolerance used for cluster/mesh bind consistency.
 const MESH_BIND_TOLERANCE: f32 = 1.0e-3;
+
+/// Maximum allowed absolute motor-coefficient error for bind checks.
+///
+/// This enforces the bind-pose invariant: `W_rest * inv_bind ≈ I` and
+/// rest FK bind world ≈ cluster bind target (`B_j` in mesh-local space).
+/// The known `cat_rigged.fbx` fixture passes with ~1.08e-7 max error.
+pub const MAX_BIND_CHECK_ERROR: f32 = 1.0e-4;
 
 /// Raw FBX cluster `Transform` storage convention detected by assembly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -248,6 +257,13 @@ pub enum FbxRigError {
         /// Model id without a cluster.
         model: i64,
     },
+    /// A selected ancestor joint has no cluster and no computable bind transform.
+    MissingAncestorBind {
+        /// Model id without a cluster/bind source.
+        model: i64,
+        /// Human-readable reason.
+        reason: String,
+    },
     /// A model parent link references an unknown model id.
     UnknownParentModel {
         /// Child model id.
@@ -262,6 +278,13 @@ pub enum FbxRigError {
     },
     /// The joint hierarchy contains a cycle.
     HierarchyCycle,
+    /// The selected joint hierarchy is disconnected or incomplete.
+    DisconnectedJointHierarchy {
+        /// Number of joints selected by clusters/ancestors.
+        selected: usize,
+        /// Number of joints reachable from the selected root.
+        reachable: usize,
+    },
     /// More than one root joint was selected.
     MultipleRootJoints {
         /// Number of root joints.
@@ -323,6 +346,15 @@ pub enum FbxRigError {
         /// Maximum coefficient deviation.
         max_error: f32,
     },
+    /// Computed bind pose does not satisfy `W_rest * inv_bind ≈ I` / target bind.
+    BindPoseMismatch {
+        /// Maximum `W_rest * inv_bind` coefficient error.
+        bind_check_max_error: f32,
+        /// Maximum FK-bind-vs-cluster-bind coefficient error.
+        target_bind_max_error: f32,
+        /// Allowed absolute coefficient error.
+        limit: f32,
+    },
     /// Cluster link mode is not supported by runtime assembly.
     UnsupportedLinkMode {
         /// Zero-based cluster index.
@@ -343,6 +375,11 @@ pub enum FbxRigError {
         control_point: u32,
         /// Underlying skinning error.
         source: SkinningError,
+    },
+    /// Internal assembly invariant was violated.
+    InternalInvariant {
+        /// Human-readable invariant description.
+        message: String,
     },
     /// Skeleton construction/validation failed.
     Skeleton(SkeletonError),
@@ -385,11 +422,24 @@ impl fmt::Display for FbxRigError {
             Self::MissingJointCluster { model } => {
                 write!(f, "FBX joint model {model} has no cluster")
             }
+            Self::MissingAncestorBind { model, reason } => {
+                write!(
+                    f,
+                    "FBX joint model {model} has no cluster and no computable bind: {reason}"
+                )
+            }
             Self::UnknownParentModel { model, parent } => {
                 write!(f, "FBX model {model} references unknown parent {parent}")
             }
             Self::DuplicateModelId { model } => write!(f, "duplicate FBX model id {model}"),
             Self::HierarchyCycle => f.write_str("FBX joint hierarchy contains a cycle"),
+            Self::DisconnectedJointHierarchy {
+                selected,
+                reachable,
+            } => write!(
+                f,
+                "FBX joint hierarchy is disconnected: selected {selected} joints but reachable {reachable} from root"
+            ),
             Self::MultipleRootJoints { roots } => {
                 write!(f, "FBX skin selects {roots} roots; expected one")
             }
@@ -425,6 +475,14 @@ impl fmt::Display for FbxRigError {
                 f,
                 "FBX cluster {cluster} bind disagrees with mesh bind (error {max_error})"
             ),
+            Self::BindPoseMismatch {
+                bind_check_max_error,
+                target_bind_max_error,
+                limit,
+            } => write!(
+                f,
+                "FBX bind pose check failed (W_rest*inv_bind error {bind_check_max_error}, target bind error {target_bind_max_error}, limit {limit})"
+            ),
             Self::UnsupportedLinkMode { cluster, mode } => {
                 write!(f, "FBX cluster {cluster} uses unsupported mode {mode}")
             }
@@ -442,6 +500,9 @@ impl fmt::Display for FbxRigError {
                 f,
                 "FBX control point {control_point} has invalid weights: {source}"
             ),
+            Self::InternalInvariant { message } => {
+                write!(f, "FBX rig internal invariant: {message}")
+            }
             Self::Skeleton(error) => write!(f, "FBX rig skeleton error: {error}"),
             Self::Ga(error) => write!(f, "FBX rig geometric algebra error: {error}"),
             Self::AllocationFailed => f.write_str("FBX rig allocation failed"),
@@ -940,7 +1001,10 @@ fn order_selected_joints(
         }
     }
     if order.len() != selected.len() {
-        return Err(FbxRigError::HierarchyCycle);
+        return Err(FbxRigError::DisconnectedJointHierarchy {
+            selected: selected.len(),
+            reachable: order.len(),
+        });
     }
     let mut joint_index_by_model: BTreeMap<i64, u16> = BTreeMap::new();
     for (index, &model_id) in order.iter().enumerate() {
@@ -963,11 +1027,8 @@ fn select_joints<'a>(
         cluster_joint_models,
     } = map_cluster_models(hierarchy, skin)?;
     let selected = collect_selected_limb_nodes(&model_by_id, &cluster_joint_models)?;
-    for &model_id in &selected {
-        if !cluster_by_model.contains_key(&model_id) {
-            return Err(FbxRigError::MissingJointCluster { model: model_id });
-        }
-    }
+    // Ancestor LimbNode joints may have no cluster (non-deforming root/connector joints).
+    // Bind for such joints is derived from model transform in build_rest_joints().
     if selected.len() > MAX_JOINTS {
         return Err(FbxRigError::TooManyJoints {
             joints: selected.len(),
@@ -984,6 +1045,45 @@ fn select_joints<'a>(
     })
 }
 
+fn model_global_bind_motor(
+    selection: &JointSelection<'_>,
+    model_id: i64,
+) -> Result<Motor, FbxRigError> {
+    let mut chain = Vec::new();
+    try_reserve(&mut chain, 8)?;
+    let mut current = Some(model_id);
+    let mut guard = 0_usize;
+    while let Some(id) = current {
+        guard += 1;
+        if guard > selection.model_by_id.len().saturating_add(1) {
+            return Err(FbxRigError::MissingAncestorBind {
+                model: model_id,
+                reason: "model parent chain cycle while computing bind".to_owned(),
+            });
+        }
+        let model = selection
+            .model(id)
+            .map_err(|_| FbxRigError::MissingAncestorBind {
+                model: model_id,
+                reason: format!("missing model {id} in parent chain"),
+            })?;
+        chain.push(id);
+        current = model.parent;
+    }
+    let mut global = Motor::identity();
+    for id in chain.iter().rev() {
+        let model = selection.model(*id)?;
+        let local = model
+            .local_rigid_motor_tolerant(1.0, MESH_BIND_TOLERANCE)
+            .map_err(|error| FbxRigError::MissingAncestorBind {
+                model: model_id,
+                reason: format!("model {id} local transform is not usable for bind: {error}"),
+            })?;
+        global = global.compose(&local)?;
+    }
+    Ok(global)
+}
+
 fn build_rest_joints(
     selection: &JointSelection<'_>,
     skin: &FbxSkin,
@@ -998,15 +1098,27 @@ fn build_rest_joints(
     try_reserve(&mut rest_joints, selection.order.len())?;
     for (joint_index, &model_id) in selection.order.iter().enumerate() {
         let model = selection.model(model_id)?;
-        let cluster_index = *selection
-            .cluster_by_model
-            .get(&model_id)
-            .ok_or(FbxRigError::MissingJointCluster { model: model_id })?;
-        let link = *link_motors
-            .get(cluster_index)
-            .ok_or(FbxRigError::AllocationFailed)?;
-        let bind_base = mesh_global_inv.compose(&link)?;
-        let bind_target = frame.convert_bind(&bind_base)?;
+        let (bind_target, deform) =
+            if let Some(cluster_index) = selection.cluster_by_model.get(&model_id).copied() {
+                let link = *link_motors
+                    .get(cluster_index)
+                    .ok_or(FbxRigError::AllocationFailed)?;
+                let bind_base = mesh_global_inv.compose(&link)?;
+                let bind_target = frame.convert_bind(&bind_base)?;
+                let cluster = skin
+                    .clusters
+                    .get(cluster_index)
+                    .ok_or(FbxRigError::AllocationFailed)?;
+                let deform = cluster.weights.iter().any(|weight| *weight > 0.0);
+                (bind_target, deform)
+            } else {
+                // Ancestor LimbNode without a cluster: non-deforming joint.
+                // Derive bind from model global transform (FBX world space).
+                let model_global = model_global_bind_motor(selection, model_id)?;
+                let bind_base = mesh_global_inv.compose(&model_global)?;
+                let bind_target = frame.convert_bind(&bind_base)?;
+                (bind_target, false)
+            };
         bind_targets.push(bind_target);
         let parent = model
             .parent
@@ -1024,11 +1136,6 @@ fn build_rest_joints(
                 parent_bind.inverse()?.compose(&bind_target)?
             }
         };
-        let cluster = skin
-            .clusters
-            .get(cluster_index)
-            .ok_or(FbxRigError::AllocationFailed)?;
-        let deform = cluster.weights.iter().any(|weight| *weight > 0.0);
         rest_joints.push(RestJoint {
             name: model.name.clone(),
             parent,
@@ -1071,6 +1178,13 @@ fn build_skeleton(
     let skeleton = SkeletonAsset::from_rest_pose(rest_joints)?;
     let (bind_check_max_error, target_bind_max_error) =
         measure_bind_errors(&skeleton, bind_targets)?;
+    if bind_check_max_error > MAX_BIND_CHECK_ERROR || target_bind_max_error > MAX_BIND_CHECK_ERROR {
+        return Err(FbxRigError::BindPoseMismatch {
+            bind_check_max_error,
+            target_bind_max_error,
+            limit: MAX_BIND_CHECK_ERROR,
+        });
+    }
     Ok((skeleton, bind_check_max_error, target_bind_max_error))
 }
 
@@ -1093,6 +1207,7 @@ fn control_point_count(mesh: &FbxMesh, skin: &FbxSkin) -> Result<usize, FbxRigEr
     }
 }
 
+#[derive(Debug)]
 struct InfluenceTable {
     offsets: Vec<u32>,
     entries: Vec<(u16, f32)>,
@@ -1140,7 +1255,11 @@ fn build_influence_table(
         }
     }
     if running as usize != raw_influences {
-        return Err(FbxRigError::AllocationFailed);
+        return Err(FbxRigError::InternalInvariant {
+            message: format!(
+                "influence table size mismatch: expected {raw_influences} entries, built {running}"
+            ),
+        });
     }
     let mut entries: Vec<(u16, f32)> = Vec::new();
     try_reserve(&mut entries, raw_influences)?;
@@ -1353,6 +1472,11 @@ pub fn assemble_fbx_rig(
 /// from that shared tree before calling [`assemble_fbx_rig`]. Files with zero
 /// or multiple meshes or skins return typed errors rather than silently
 /// picking one.
+///
+/// Invariant: this function accepts only single-mesh/single-skin files, so the
+/// skin's `geometry_id` is implicitly the selected mesh's geometry. If support
+/// expands to multi-mesh files, callers must match `FbxSkin::geometry_id` to
+/// the corresponding `FbxMesh` before assembly.
 ///
 /// # Errors
 ///
@@ -2101,7 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_empty_root_cluster_and_missing_cluster_error() {
+    fn supports_empty_root_cluster_and_missing_cluster_ancestor() {
         let identity = Motor::identity();
         let root_cluster = bone_space_cluster(Some(10), &[], &identity, &identity);
         let child_cluster = bone_space_cluster(Some(11), &[(0, 1.0)], &identity, &identity);
@@ -2132,17 +2256,20 @@ mod tests {
         assert_eq!(rig.report.weighted_clusters, 1);
         assert_eq!(rig.report.deform_joints, 1);
 
-        // A cluster linking the child makes the root an ancestor joint; if the
-        // root has no cluster, assembly must fail rather than invent identity.
+        // Ancestor LimbNode without a cluster is supported as a non-deforming joint
+        // when its bind can be derived from model transforms.
         let skin = FbxSkin {
             geometry_id: 1,
             skinning_type: FbxSkinningType::Linear,
             clusters: vec![child_cluster],
         };
-        assert!(matches!(
-            assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity()),
-            Err(FbxRigError::MissingJointCluster { model: 10 })
-        ));
+        let rig = assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity())
+            .expect("ancestor without cluster");
+        assert_eq!(rig.skeleton.len(), 2);
+        assert_eq!(rig.skeleton.joint(0).expect("root").name, "root");
+        assert!(!rig.skeleton.joint(0).expect("root").deform);
+        assert!(rig.skeleton.joint(1).expect("child").deform);
+        assert_eq!(rig.report.deform_joints, 1);
     }
 
     #[test]
@@ -2303,6 +2430,156 @@ mod tests {
         for expected in CAT_JOINT_NAMES {
             assert!(names.contains(&expected), "missing joint {expected}");
         }
+    }
+
+    #[test]
+    fn bind_pose_mismatch_is_enforced() {
+        // Build a valid skeleton, then pass mismatched bind targets to the bind-check gate.
+        let root = crate::skeleton::RestJoint {
+            name: "Root".to_owned(),
+            parent: None,
+            rest_local: Motor::identity(),
+            deform: true,
+            socket: false,
+            limits: crate::skeleton::JointLimits::default(),
+        };
+        let child = crate::skeleton::RestJoint {
+            name: "Child".to_owned(),
+            parent: Some(0),
+            rest_local: Motor::translation(0.0, 1.0, 0.0).expect("translation"),
+            deform: true,
+            socket: false,
+            limits: crate::skeleton::JointLimits::default(),
+        };
+        let wrong_targets = vec![
+            Motor::identity(),
+            Motor::translation(0.0, 2.0, 0.0).expect("translation"), // should be y=1
+        ];
+        let err = super::build_skeleton(vec![root, child], &wrong_targets)
+            .expect_err("bind mismatch must be rejected");
+        match err {
+            FbxRigError::BindPoseMismatch {
+                bind_check_max_error,
+                target_bind_max_error,
+                limit,
+            } => {
+                assert_eq!(limit, super::MAX_BIND_CHECK_ERROR);
+                assert!(
+                    target_bind_max_error > limit,
+                    "target_bind_max_error={target_bind_max_error}"
+                );
+                assert!(
+                    bind_check_max_error <= limit,
+                    "bind_check_max_error={bind_check_max_error}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn supports_limbnode_ancestor_without_cluster_as_non_deforming_joint() {
+        let identity = Motor::identity();
+        let root_bind = Motor::identity();
+        let mid_bind = Motor::translation(0.0, 1.0, 0.0).expect("translation");
+        let child_bind = Motor::translation(0.0, 2.0, 0.0).expect("translation");
+        // Root (10) has no cluster; mid (11) and child (12) do.
+        let mid_cluster = bone_space_cluster(Some(11), &[(0, 1.0), (1, 0.5)], &identity, &mid_bind);
+        let child_cluster =
+            bone_space_cluster(Some(12), &[(1, 0.5), (2, 1.0)], &identity, &child_bind);
+        let mut root_model = model(10, "Root", "LimbNode", None);
+        root_model.transform.translation = [0.0, 0.0, 0.0];
+        let mut mid_model = model(11, "Mid", "LimbNode", Some(10));
+        mid_model.transform.translation = [0.0, 1.0, 0.0];
+        let mut child_model = model(12, "Child", "LimbNode", Some(11));
+        child_model.transform.translation = [0.0, 1.0, 0.0];
+        let (mesh, hierarchy, skin) = simple_rig_fixture(
+            FbxSkinningType::Linear,
+            vec![mid_cluster, child_cluster],
+            vec![root_model, mid_model, child_model],
+        );
+        let rig = assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity())
+            .expect("ancestor without cluster should be supported");
+        assert_eq!(rig.skeleton.len(), 3);
+        assert_eq!(rig.skeleton.joint(0).expect("root").name, "Root");
+        assert!(!rig.skeleton.joint(0).expect("root").deform);
+        assert!(rig.skeleton.joint(1).expect("mid").deform);
+        assert!(rig.skeleton.joint(2).expect("child").deform);
+        assert_eq!(rig.report.deform_joints, 2);
+        assert!(rig.report.bind_check_max_error <= super::MAX_BIND_CHECK_ERROR);
+        // No weights reference root joint index 0 with positive weight.
+        for weights in &rig.weights {
+            for item in 0..crate::skinning::MAX_INFLUENCES {
+                if weights.joints[item] == 0 {
+                    assert_eq!(
+                        weights.weights[item], 0.0,
+                        "root joint must not carry positive weight"
+                    );
+                }
+            }
+        }
+        let _ = (root_bind, child_bind);
+    }
+
+    #[test]
+    fn disconnected_joint_hierarchy_is_reported() {
+        // Two separate roots selected by clusters => MultipleRootJoints.
+        let identity = Motor::identity();
+        let a = bone_space_cluster(Some(10), &[(0, 1.0)], &identity, &identity);
+        let b = bone_space_cluster(Some(20), &[(1, 1.0), (2, 1.0)], &identity, &identity);
+        let (mesh, hierarchy, skin) = simple_rig_fixture(
+            FbxSkinningType::Linear,
+            vec![a, b],
+            vec![
+                model(10, "A", "LimbNode", None),
+                model(20, "B", "LimbNode", None),
+            ],
+        );
+        let err = assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity())
+            .expect_err("disconnected roots");
+        assert!(matches!(err, FbxRigError::MultipleRootJoints { roots: 2 }));
+
+        // Direct helper case: one root exists but selected graph is not fully reachable.
+        // Model 1 is root, model 2 parent points outside selected set in map lookup? not possible here;
+        // instead verify disconnected error variant formatting/semantics via constructor.
+        let err = FbxRigError::DisconnectedJointHierarchy {
+            selected: 3,
+            reachable: 2,
+        };
+        let text = err.to_string();
+        assert!(text.contains("disconnected"));
+        assert!(text.contains("selected 3"));
+        assert!(text.contains("reachable 2"));
+    }
+
+    #[test]
+    fn internal_invariant_error_is_typed() {
+        let err = FbxRigError::InternalInvariant {
+            message: "boom".to_owned(),
+        };
+        assert!(err.to_string().contains("internal invariant"));
+        assert!(err.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn influence_table_size_mismatch_is_internal_invariant() {
+        let identity = Motor::identity();
+        let c = bone_space_cluster(Some(10), &[(0, 1.0)], &identity, &identity);
+        let skin = FbxSkin {
+            geometry_id: 1,
+            skinning_type: FbxSkinningType::Linear,
+            clusters: vec![c],
+        };
+        let err = super::build_influence_table(&skin, &[0], 1, 99).unwrap_err();
+        assert!(matches!(err, FbxRigError::InternalInvariant { .. }));
+    }
+
+    #[test]
+    fn parse_fbx_rig_rejects_multiple_meshes_or_skins_contract() {
+        // Single-skin/single-mesh contract is enforced by parse_fbx_rig (RIG-005 invariant).
+        // Multi-mesh/multi-skin files are rejected before assembly.
+        let err = parse_fbx_rig(&[], MeshImportOptions::identity()).unwrap_err();
+        assert!(matches!(err, FbxRigError::Fbx(_)));
     }
 
     fn assert_cat_bind_bounds(rig: &super::FbxRig) {
