@@ -162,6 +162,12 @@ pub enum GaError {
     InvalidMatrix,
     /// An epsilon argument is negative or not finite.
     InvalidEpsilon,
+    /// A plane is degenerate (zero or near-zero normal).
+    DegeneratePlane,
+    /// A line is degenerate (zero or near-zero direction/moment).
+    DegenerateLine,
+    /// Objects do not define a unique finite intersection.
+    NoIntersection,
 }
 
 impl fmt::Display for GaError {
@@ -180,6 +186,11 @@ impl fmt::Display for GaError {
             Self::NonBivector => f.write_str("expected a pure bivector"),
             Self::InvalidMatrix => f.write_str("matrix is not a rigid transformation"),
             Self::InvalidEpsilon => f.write_str("epsilon must be finite and non-negative"),
+            Self::DegeneratePlane => f.write_str("plane is degenerate"),
+            Self::DegenerateLine => f.write_str("line is degenerate"),
+            Self::NoIntersection => {
+                f.write_str("objects do not define a unique finite intersection")
+            }
         }
     }
 }
@@ -950,6 +961,281 @@ impl Pga3d {
             self.coeffs[4],
             self.coeffs[8],
         ])
+    }
+
+    fn poincare_dual(&self) -> Self {
+        // Metric-free Poincare dual: D(e_A) = s(A) * e_{~A}, complement in 4D basis.
+        const SIGNS: [f32; 16] = [
+            1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+        ];
+        let mut out = [0.0_f32; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            let value = self.coeffs[i];
+            if value != 0.0 {
+                let comp = (i ^ 15) & 15;
+                out[comp] += SIGNS[i] * value;
+            }
+            i += 1;
+        }
+        Self { coeffs: out }
+    }
+
+    fn poincare_undual(&self) -> Self {
+        // Inverse of poincare_dual: undual(e_C) = s(~C) * e_{~C}.
+        const SIGNS: [f32; 16] = [
+            1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+        ];
+        let mut out = [0.0_f32; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            let value = self.coeffs[i];
+            if value != 0.0 {
+                let comp = (i ^ 15) & 15;
+                out[comp] += SIGNS[i] * value;
+            }
+            i += 1;
+        }
+        Self { coeffs: out }
+    }
+
+    /// Regressive product (join) in PGA3D: `join(a,b) = undual(dual(a) ^ dual(b))`.
+    ///
+    /// Join constructs the smallest containing object (point v point -> line,
+    /// line v point -> plane). Inputs/results are validated for finiteness.
+    pub fn join(&self, rhs: &Self) -> Result<Self, GaError> {
+        let left = self.poincare_dual();
+        let right = rhs.poincare_dual();
+        let meet = left.wedge(&right)?;
+        meet.poincare_undual().checked_finite()
+    }
+
+    /// Meet/intersection in PGA3D, equivalent to the outer product in this
+    /// plane-based convention (plane ^ plane -> line, plane ^ line -> point).
+    pub fn meet(&self, rhs: &Self) -> Result<Self, GaError> {
+        self.wedge(rhs)
+    }
+
+    fn checked_finite(self) -> Result<Self, GaError> {
+        let mut i = 0usize;
+        while i < 16 {
+            if !self.coeffs[i].is_finite() {
+                return Err(GaError::NonFinite);
+            }
+            i += 1;
+        }
+        Ok(self)
+    }
+
+    fn plane_normal(&self) -> [f32; 3] {
+        [self.coeffs[1], self.coeffs[2], self.coeffs[4]]
+    }
+
+    fn vector_norm3(v: [f64; 3]) -> f64 {
+        (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    }
+
+    fn normalize_plane_coeffs(coeffs: [f32; 4], epsilon: f32) -> Result<[f32; 4], GaError> {
+        validate_epsilon(epsilon)?;
+        let n = Self::vector_norm3([
+            f64::from(coeffs[0]),
+            f64::from(coeffs[1]),
+            f64::from(coeffs[2]),
+        ]);
+        if !n.is_finite() || n <= f64::from(epsilon) {
+            return Err(GaError::DegeneratePlane);
+        }
+        Ok([
+            checked_f32(f64::from(coeffs[0]) / n)?,
+            checked_f32(f64::from(coeffs[1]) / n)?,
+            checked_f32(f64::from(coeffs[2]) / n)?,
+            checked_f32(f64::from(coeffs[3]) / n)?,
+        ])
+    }
+
+    /// Build a canonical plane through three affine points.
+    ///
+    /// The plane is normalized by its Euclidean normal length. Degenerate
+    /// (collinear/coincident) point sets or invalid epsilon return typed errors.
+    pub fn plane_from_points(a: &Self, b: &Self, c: &Self, epsilon: f32) -> Result<Self, GaError> {
+        let pa = a.extract_point(epsilon)?;
+        let pb = b.extract_point(epsilon)?;
+        let pc = c.extract_point(epsilon)?;
+        let ab = [
+            f64::from(pb[0]) - f64::from(pa[0]),
+            f64::from(pb[1]) - f64::from(pa[1]),
+            f64::from(pb[2]) - f64::from(pa[2]),
+        ];
+        let ac = [
+            f64::from(pc[0]) - f64::from(pa[0]),
+            f64::from(pc[1]) - f64::from(pa[1]),
+            f64::from(pc[2]) - f64::from(pa[2]),
+        ];
+        let normal = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        let norm = Self::vector_norm3(normal);
+        if !norm.is_finite() || norm <= f64::from(epsilon) {
+            return Err(GaError::DegeneratePlane);
+        }
+        let nn = [
+            checked_f32(normal[0] / norm)?,
+            checked_f32(normal[1] / norm)?,
+            checked_f32(normal[2] / norm)?,
+        ];
+        let d = -f64::from(nn[0]) * f64::from(pa[0])
+            - f64::from(nn[1]) * f64::from(pa[1])
+            - f64::from(nn[2]) * f64::from(pa[2]);
+        Self::plane(nn[0], nn[1], nn[2], checked_f32(d)?)
+    }
+
+    /// Build a line through two affine points (join of points).
+    ///
+    /// The returned bivector is normalized by its direction norm. Coincident
+    /// points return [`GaError::DegenerateLine`].
+    pub fn line_from_points(a: &Self, b: &Self, epsilon: f32) -> Result<Self, GaError> {
+        validate_epsilon(epsilon)?;
+        let _ = a.extract_point(epsilon)?;
+        let _ = b.extract_point(epsilon)?;
+        let line = a.join(b)?;
+        line.normalize_line(epsilon)
+    }
+
+    /// Normalize a line bivector by its Euclidean direction norm.
+    pub fn normalize_line(&self, epsilon: f32) -> Result<Self, GaError> {
+        validate_epsilon(epsilon)?;
+        let direction = self.line_direction();
+        let norm = Self::vector_norm3([
+            f64::from(direction[0]),
+            f64::from(direction[1]),
+            f64::from(direction[2]),
+        ]);
+        if !norm.is_finite() || norm <= f64::from(epsilon) {
+            return Err(GaError::DegenerateLine);
+        }
+        let scale = checked_f32(1.0 / norm)?;
+        let mut out = [0.0_f32; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            out[i] = self.coeffs[i] * scale;
+            i += 1;
+        }
+        Self::from_coefficients(out)
+    }
+
+    /// Direction vector of a line bivector in Euclidean coordinates.
+    ///
+    /// For a line through points with direction `d = p2-p1`, this returns `d`
+    /// (or a scaled equivalent) using the PGA convention
+    /// `L = dx*e23 - dy*e13 + dz*e12 + ...`.
+    pub fn line_direction(&self) -> [f32; 3] {
+        [self.coeffs[6], -self.coeffs[5], self.coeffs[3]]
+    }
+
+    /// Moment vector of a line bivector (`m = p x d`) in Euclidean coordinates.
+    pub fn line_moment(&self) -> [f32; 3] {
+        [self.coeffs[9], self.coeffs[10], self.coeffs[12]]
+    }
+
+    /// Intersect two planes into a line (meet). Returns a normalized line.
+    pub fn plane_plane_intersection(&self, other: &Self, epsilon: f32) -> Result<Self, GaError> {
+        let line = self.meet(other)?;
+        line.normalize_line(epsilon)
+    }
+
+    /// Intersect a plane and a line into an affine point.
+    pub fn plane_line_intersection(&self, line: &Self, epsilon: f32) -> Result<Self, GaError> {
+        validate_epsilon(epsilon)?;
+        let point = self.meet(line)?;
+        match point.extract_point(epsilon) {
+            Ok(_) => Ok(point),
+            Err(GaError::DegeneratePoint) => Err(GaError::NoIntersection),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Intersect a line and a plane into an affine point.
+    pub fn line_plane_intersection(&self, plane: &Self, epsilon: f32) -> Result<Self, GaError> {
+        plane.plane_line_intersection(self, epsilon)
+    }
+
+    /// Intersect three planes into a point.
+    pub fn point_from_planes(a: &Self, b: &Self, c: &Self, epsilon: f32) -> Result<Self, GaError> {
+        let line = a.plane_plane_intersection(b, epsilon)?;
+        c.plane_line_intersection(&line, epsilon)
+    }
+
+    /// Signed distance from an affine point to a plane.
+    ///
+    /// The plane is interpreted as `a*x+b*y+c*z+d=0`. The result is signed by
+    /// the plane normal and scaled by the normal length (use normalized planes
+    /// for Euclidean distance).
+    pub fn point_plane_signed_distance(&self, plane: &Self, epsilon: f32) -> Result<f32, GaError> {
+        validate_epsilon(epsilon)?;
+        let point = self.extract_point(epsilon)?;
+        let [a, b, c, d] = plane.extract_plane()?;
+        let normal_norm = Self::vector_norm3([f64::from(a), f64::from(b), f64::from(c)]);
+        if !normal_norm.is_finite() || normal_norm <= f64::from(epsilon) {
+            return Err(GaError::DegeneratePlane);
+        }
+        let value = f64::from(a) * f64::from(point[0])
+            + f64::from(b) * f64::from(point[1])
+            + f64::from(c) * f64::from(point[2])
+            + f64::from(d);
+        checked_f32(value / normal_norm)
+    }
+
+    /// Euclidean distance from an affine point to a plane.
+    pub fn point_plane_distance(&self, plane: &Self, epsilon: f32) -> Result<f32, GaError> {
+        Ok(self.point_plane_signed_distance(plane, epsilon)?.abs())
+    }
+
+    /// Project an affine point orthogonally onto a plane.
+    pub fn project_point_to_plane(&self, plane: &Self, epsilon: f32) -> Result<Self, GaError> {
+        let point = self.extract_point(epsilon)?;
+        let [a, b, c, d] = Self::normalize_plane_coeffs(plane.extract_plane()?, epsilon)?;
+        let signed = f64::from(a) * f64::from(point[0])
+            + f64::from(b) * f64::from(point[1])
+            + f64::from(c) * f64::from(point[2])
+            + f64::from(d);
+        let x = checked_f32(f64::from(point[0]) - signed * f64::from(a))?;
+        let y = checked_f32(f64::from(point[1]) - signed * f64::from(b))?;
+        let z = checked_f32(f64::from(point[2]) - signed * f64::from(c))?;
+        Self::point(x, y, z)
+    }
+
+    /// Reflect an affine point across a plane.
+    pub fn reflect_point_across_plane(&self, plane: &Self, epsilon: f32) -> Result<Self, GaError> {
+        let point = self.extract_point(epsilon)?;
+        let [a, b, c, d] = Self::normalize_plane_coeffs(plane.extract_plane()?, epsilon)?;
+        let signed = f64::from(a) * f64::from(point[0])
+            + f64::from(b) * f64::from(point[1])
+            + f64::from(c) * f64::from(point[2])
+            + f64::from(d);
+        let x = checked_f32(f64::from(point[0]) - 2.0 * signed * f64::from(a))?;
+        let y = checked_f32(f64::from(point[1]) - 2.0 * signed * f64::from(b))?;
+        let z = checked_f32(f64::from(point[2]) - 2.0 * signed * f64::from(c))?;
+        Self::point(x, y, z)
+    }
+
+    /// Angle between two plane normals in radians (`0..=pi`).
+    pub fn plane_plane_angle(&self, other: &Self, epsilon: f32) -> Result<f32, GaError> {
+        validate_epsilon(epsilon)?;
+        let a = self.plane_normal();
+        let b = other.plane_normal();
+        let na = Self::vector_norm3([f64::from(a[0]), f64::from(a[1]), f64::from(a[2])]);
+        let nb = Self::vector_norm3([f64::from(b[0]), f64::from(b[1]), f64::from(b[2])]);
+        if na <= f64::from(epsilon) || nb <= f64::from(epsilon) {
+            return Err(GaError::DegeneratePlane);
+        }
+        let dot = (f64::from(a[0]) * f64::from(b[0])
+            + f64::from(a[1]) * f64::from(b[1])
+            + f64::from(a[2]) * f64::from(b[2]))
+            / (na * nb);
+        let clamped = dot.clamp(-1.0, 1.0);
+        checked_f32(clamped.acos())
     }
 
     /// Convert a `math::Vector3` affine point into the canonical point
@@ -4098,5 +4384,133 @@ mod tests {
             motor_a.nlerp(&raw_motor([0.0; 16]), 1.0),
             Err(GaError::DegenerateMotor)
         );
+    }
+
+    #[test]
+    fn pga_plane_from_points_and_distance() {
+        let a = Pga3d::point(0.0, 0.0, 0.0).unwrap();
+        let b = Pga3d::point(1.0, 0.0, 0.0).unwrap();
+        let c = Pga3d::point(0.0, 1.0, 0.0).unwrap();
+        let plane = Pga3d::plane_from_points(&a, &b, &c, EPSILON).unwrap();
+        let coeffs = plane.extract_plane().unwrap();
+        assert!((coeffs[0].abs()) < 1.0e-5);
+        assert!((coeffs[1].abs()) < 1.0e-5);
+        assert!((coeffs[2].abs() - 1.0) < 1.0e-5);
+        assert!(coeffs[3].abs() < 1.0e-5);
+
+        let p = Pga3d::point(0.0, 0.0, 3.0).unwrap();
+        let signed = p.point_plane_signed_distance(&plane, EPSILON).unwrap();
+        assert!((signed - 3.0).abs() < 1.0e-4);
+        assert!((p.point_plane_distance(&plane, EPSILON).unwrap() - 3.0).abs() < 1.0e-4);
+
+        let below = Pga3d::point(0.0, 0.0, -2.0).unwrap();
+        let signed_below = below.point_plane_signed_distance(&plane, EPSILON).unwrap();
+        assert!((signed_below + 2.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn pga_project_and_reflect_point_across_plane() {
+        let plane = Pga3d::plane(0.0, 0.0, 1.0, -1.0).unwrap(); // z = 1
+        let p = Pga3d::point(2.0, -1.0, 5.0).unwrap();
+        let projected = p
+            .project_point_to_plane(&plane, EPSILON)
+            .unwrap()
+            .extract_point(EPSILON)
+            .unwrap();
+        assert!((projected[0] - 2.0).abs() < 1.0e-4);
+        assert!((projected[1] + 1.0).abs() < 1.0e-4);
+        assert!((projected[2] - 1.0).abs() < 1.0e-4);
+
+        let reflected = p
+            .reflect_point_across_plane(&plane, EPSILON)
+            .unwrap()
+            .extract_point(EPSILON)
+            .unwrap();
+        assert!((reflected[0] - 2.0).abs() < 1.0e-4);
+        assert!((reflected[1] + 1.0).abs() < 1.0e-4);
+        assert!((reflected[2] + 3.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn pga_plane_plane_intersection_and_point_invariants() {
+        let xy = Pga3d::plane(0.0, 0.0, 1.0, 0.0).unwrap(); // z=0
+        let xz = Pga3d::plane(0.0, 1.0, 0.0, 0.0).unwrap(); // y=0
+        let line = xy.plane_plane_intersection(&xz, EPSILON).unwrap();
+        let dir = line.line_direction();
+        // intersection is X axis: direction should be (+/-1,0,0)
+        assert!(dir[0].abs() > 0.9);
+        assert!(dir[1].abs() < 1.0e-4);
+        assert!(dir[2].abs() < 1.0e-4);
+
+        // A point on both planes (origin / x-axis point) should be on the meet line: joining line with point gives degenerate/zero join with plane constraints.
+        let p = Pga3d::point(2.0, 0.0, 0.0).unwrap();
+        let join = line.join(&p).unwrap();
+        // point lies on line => join is degenerate (near zero bivector/plane)
+        let norm = join
+            .coefficients()
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            norm < 1.0e-3,
+            "point on line should give degenerate join, norm={norm}"
+        );
+    }
+
+    #[test]
+    fn pga_line_plane_intersection_and_parallel_error() {
+        let plane = Pga3d::plane(0.0, 0.0, 1.0, -1.0).unwrap(); // z=1
+        let a = Pga3d::point(0.0, 0.0, 0.0).unwrap();
+        let b = Pga3d::point(0.0, 0.0, 2.0).unwrap();
+        let line = Pga3d::line_from_points(&a, &b, EPSILON).unwrap();
+        let hit = line
+            .line_plane_intersection(&plane, EPSILON)
+            .unwrap()
+            .extract_point(EPSILON)
+            .unwrap();
+        assert!(hit[0].abs() < 1.0e-4);
+        assert!(hit[1].abs() < 1.0e-4);
+        assert!((hit[2] - 1.0).abs() < 1.0e-4);
+
+        let c = Pga3d::point(0.0, 0.0, 0.0).unwrap();
+        let d = Pga3d::point(1.0, 0.0, 0.0).unwrap();
+        let parallel_line = Pga3d::line_from_points(&c, &d, EPSILON).unwrap();
+        let err = parallel_line
+            .line_plane_intersection(&plane, EPSILON)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GaError::NoIntersection | GaError::DegeneratePoint
+        ));
+    }
+
+    #[test]
+    fn pga_point_from_planes_and_degenerate_cases() {
+        let yz = Pga3d::plane(1.0, 0.0, 0.0, -2.0).unwrap(); // x=2
+        let xz = Pga3d::plane(0.0, 1.0, 0.0, -3.0).unwrap(); // y=3
+        let xy = Pga3d::plane(0.0, 0.0, 1.0, -4.0).unwrap(); // z=4
+        let p = Pga3d::point_from_planes(&yz, &xz, &xy, EPSILON)
+            .unwrap()
+            .extract_point(EPSILON)
+            .unwrap();
+        assert!((p[0] - 2.0).abs() < 1.0e-3);
+        assert!((p[1] - 3.0).abs() < 1.0e-3);
+        assert!((p[2] - 4.0).abs() < 1.0e-3);
+
+        let a = Pga3d::point(0.0, 0.0, 0.0).unwrap();
+        let b = Pga3d::point(1.0, 1.0, 1.0).unwrap();
+        let c = Pga3d::point(2.0, 2.0, 2.0).unwrap();
+        assert!(matches!(
+            Pga3d::plane_from_points(&a, &b, &c, EPSILON),
+            Err(GaError::DegeneratePlane)
+        ));
+        assert!(matches!(
+            Pga3d::line_from_points(&a, &a, EPSILON),
+            Err(GaError::DegenerateLine)
+        ));
+
+        let bad = Pga3d::point(f32::NAN, 0.0, 0.0);
+        assert!(bad.is_err());
     }
 }
