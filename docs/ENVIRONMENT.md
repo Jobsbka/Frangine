@@ -154,6 +154,49 @@
   В каталоге OpenCode: `gemini/gemini-3.5-flash-lite`,
   `gemini/gemini-flash-lite-latest`, `gemini/gemini-3.8-flash` (free tier AI
   Studio). Бесплатный лимит/регион может меняться; ключ не коммитить.
+- **Кандидаты бесплатных API (веб-поиск 30.12.2026 17:25–17:30, требуют
+  регистрации/проверки ping; лимиты меняются):**
+  - **Mistral AI La Plateforme (Experiment free)** — OpenAI-compatible
+    `https://api.mistral.ai/v1`, бесплатный эксперимент-план с rate limit
+    (~1 req/s, заявлено до 500K TPM), нужна верификация телефона (без карты);
+    подходит для лёгких free-субагентов/скриптов.
+  - **Cloudflare Workers AI** — 10 000 Neurons/день бесплатно (Workers Free),
+    OpenAI-compatible
+    `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1`,
+    нужен Cloudflare account + account_id + API token, без карты; хороший
+    кандидат для 1–2 фоновых задач.
+  - **NVIDIA NIM / build.nvidia.com** — бесплатный NVIDIA Developer Program:
+    hosted NIM endpoints, OpenAI-compatible
+    `https://integrate.api.nvidia.com/v1`, ~40 RPM на большинство моделей,
+    прототипирование/оценка, без карты.
+  - **SambaNova Cloud** — free tier (пока не привязана карта): ~20 RPM,
+    20 запросов/день, 200K токенов/день на модель; OpenAI-compatible
+    `https://api.sambanova.ai/v1` (часть обзоров отмечает нестабильность
+    условий/no-card, проверить при регистрации).
+  - **Cohere Trial** — бесплатный trial key: 20 запросов/мин, 1000 вызовов/мес,
+    не для production; OpenAI-compatible `https://api.cohere.ai/compatibility/v1`.
+  - **Alibaba Cloud Model Studio (Qwen, Singapore/International)** — новым
+    пользователям 1M токенов на модель (90 дней), OpenAI-compatible DashScope
+    endpoint; нужен аккаунт Alibaba Cloud; хороший запасной вариант.
+  - **OpenRouter free** — уже подключён владельцем (VPN), `:free` модели:
+    20 RPM, 50 запросов/день (1000/день после $10 credits); держать 1–2
+    задачи, не пачку.
+  - **Groq** — уже подключён; 8000 TPM слишком мало для harness-субагента, но
+    годится для прямых API-скриптов/ping.
+  - **Google AI Studio Gemini** — уже подключён; серверы периодически
+    перегружены (30.12.2026 16:53–17:24), держать **не более 2** одновременных
+    Gemini-субагентов; при перегрузке переключать на Mistral/NVIDIA/Cloudflare.
+  - **Z.AI** — подключён, нестабилен; держать **не более 1–2** одновременных
+    задач (при 4+ — массовые 429/1305).
+  - **Не подходят/осторожно:** Cerebras (с 08.2026 $5 trial только после
+    привязки карты, 30 дней), Together AI (минимум $15 покупки), Vercel AI
+    Gateway ($5/мес credit, требуется valid payment method), Nebius AI Studio
+    (кредиты после привязки карты), Hugging Face Inference Providers (free
+    users credits урезаны/платно), GitHub Models (закрыт 30.07.2026).
+  - Вывод: следующие реальные кандидаты на подключение без карты — Mistral
+    Experiment (телефон), NVIDIA NIM, Cloudflare Workers AI, Cohere Trial;
+    после получения ключей проверить ping через OpenCode/прямой API и
+    зафиксировать фактические лимиты.
 - **Публичный репозиторий:** `https://github.com/Jobsbka/Frangine` уже
   **public** (`visibility=public`), `origin/main` синхронизируется с
   локальным main (на 30.12.2026 15:40 — `9b502e7`); поэтому бесплатный
