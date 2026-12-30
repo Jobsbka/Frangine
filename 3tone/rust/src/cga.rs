@@ -69,6 +69,9 @@ pub enum CgaError {
     InvalidRadius(f32),
     /// Scalar factor is invalid (non-positive, NaN/inf).
     InvalidFactor(f32),
+    /// A tolerance/epsilon parameter is invalid (negative, NaN/inf, or leaves
+    /// no usable parameter range).
+    InvalidEpsilon(f32),
     /// Intersection does not exist.
     NoIntersection,
     /// Intersection is tangent / single-contact (reported explicitly).
@@ -95,6 +98,7 @@ impl fmt::Display for CgaError {
             Self::DegenerateVersor(ctx) => write!(f, "вырожденный версор CGA ({ctx})"),
             Self::InvalidRadius(r) => write!(f, "недопустимый радиус CGA: {r}"),
             Self::InvalidFactor(v) => write!(f, "недопустимый коэффициент CGA: {v}"),
+            Self::InvalidEpsilon(v) => write!(f, "недопустимый допуск CGA: {v}"),
             Self::NoIntersection => f.write_str("пересечение CGA отсутствует"),
             Self::Tangent => f.write_str("касательное пересечение CGA"),
             Self::Coincident => f.write_str("объекты CGA совпадают"),
@@ -1248,6 +1252,93 @@ pub fn segment_plane_intersection(
     Ok(Some(SegmentPlaneHit { t, point, normal }))
 }
 
+/// Analytic result of a shadow-ray (segment) occlusion test against a sphere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegmentSphereOcclusion {
+    /// `true` when the sphere blocks the segment between the ignored end bands.
+    pub occluded: bool,
+    /// First blocking hit in segment order (`None` iff `occluded == false`).
+    pub hit: Option<RayHitPoint>,
+}
+
+fn validate_occlusion_epsilon(epsilon: f32) -> Result<(), CgaError> {
+    if !epsilon.is_finite() {
+        return Err(CgaError::NonFinite("occlusion.epsilon"));
+    }
+    if !(0.0..1.0).contains(&epsilon) {
+        return Err(CgaError::InvalidEpsilon(epsilon));
+    }
+    Ok(())
+}
+
+fn blocking_hit_in_band(
+    hit: RayHitPoint,
+    start_epsilon: f32,
+    end_epsilon: f32,
+) -> Option<RayHitPoint> {
+    // Both end bands are excluded: `t <= start_epsilon` hides the receiver
+    // (shadow bias / self-intersection) and `t >= 1 - end_epsilon` hides a
+    // target that touches the occluder.
+    if hit.t > start_epsilon && hit.t < 1.0 - end_epsilon {
+        Some(hit)
+    } else {
+        None
+    }
+}
+
+/// Tests analytically whether a CGA sphere blocks a finite segment.
+///
+/// This is the shadow-ray query used by the CPU lighting path: the segment runs
+/// from the biased surface point toward the light (point light) or toward the
+/// shadow-ray distance limit (directional light), and the first blocking hit is
+/// reported.
+///
+/// # Contract
+///
+/// - Only hits strictly inside `(start_epsilon, 1 - end_epsilon)` block the
+///   segment, so a contact at the receiver and a target resting on the occluder
+///   do not produce self-shadowing.
+/// - `start_epsilon + end_epsilon` must be `< 1`, otherwise the two ignored
+///   bands overlap and no parameter can block (rejected as invalid input).
+/// - Tangential contact counts as blocking; when the whole segment is inside the
+///   sphere (no surface crossing between the endpoints) the sphere does not
+///   block it.
+/// - The result is deterministic (same inputs give the same output) and the
+///   query does not allocate.
+///
+/// # Errors
+///
+/// Returns [`CgaError::NonFinite`] for NaN/Inf epsilons,
+/// [`CgaError::InvalidEpsilon`] for epsilons outside `0..1` or overlapping
+/// bands, and the [`segment_sphere_intersection`] validation errors for a
+/// degenerate segment or sphere.
+pub fn segment_sphere_occlusion(
+    segment: &CgaSegment,
+    sphere: &Cga3d,
+    start_epsilon: f32,
+    end_epsilon: f32,
+) -> Result<SegmentSphereOcclusion, CgaError> {
+    validate_occlusion_epsilon(start_epsilon)?;
+    validate_occlusion_epsilon(end_epsilon)?;
+    if start_epsilon + end_epsilon >= 1.0 {
+        return Err(CgaError::InvalidEpsilon(start_epsilon + end_epsilon));
+    }
+    let blocking = match segment_sphere_intersection(segment, sphere)? {
+        SegmentSphereHit::Miss => None,
+        SegmentSphereHit::Tangent(hit) | SegmentSphereHit::Hit(hit) => {
+            blocking_hit_in_band(hit, start_epsilon, end_epsilon)
+        }
+        SegmentSphereHit::Secant { near, far } => {
+            let near_hit = blocking_hit_in_band(near, start_epsilon, end_epsilon);
+            near_hit.or_else(|| blocking_hit_in_band(far, start_epsilon, end_epsilon))
+        }
+    };
+    Ok(SegmentSphereOcclusion {
+        occluded: blocking.is_some(),
+        hit: blocking,
+    })
+}
+
 /// Returns the closest point on a circle ring to a point.
 pub fn closest_point_on_circle(point: [f32; 3], circle: &CgaCircle) -> Result<[f32; 3], CgaError> {
     let point = ensure_finite3(point, "closest_point_on_circle.point")?;
@@ -2348,6 +2439,191 @@ mod tests {
         let a = ray_sphere_intersection(&ray, &sphere_mv).expect("a");
         let b = ray_sphere_intersection(&ray, &sphere_mv).expect("b");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn segment_sphere_occlusion_shadow_cases() {
+        let sphere_mv = sphere([0.0, 0.0, 0.0], 1.0).expect("sphere");
+        let eps = 1e-5f32;
+
+        let through = CgaSegment::new([-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]).expect("seg");
+        let blocked = segment_sphere_occlusion(&through, &sphere_mv, eps, eps).expect("block");
+        assert!(blocked.occluded);
+        let hit = blocked.hit.expect("hit");
+        assert!(approx_f32(hit.t, 0.25, 1e-4), "t={}", hit.t);
+        assert_vec3_close(hit.point, [-1.0, 0.0, 0.0], 1e-4);
+        assert_vec3_close(hit.normal, [-1.0, 0.0, 0.0], 1e-4);
+
+        let behind = CgaSegment::new([2.0, 0.0, 0.0], [3.0, 0.0, 0.0]).expect("seg");
+        let miss = segment_sphere_occlusion(&behind, &sphere_mv, eps, eps).expect("miss");
+        assert!(!miss.occluded);
+        assert!(miss.hit.is_none());
+
+        // Receiver inside the sphere: the exit hit blocks the light.
+        let from_inside = CgaSegment::new([0.5, 0.0, 0.0], [2.0, 0.0, 0.0]).expect("seg");
+        let exit = segment_sphere_occlusion(&from_inside, &sphere_mv, eps, eps).expect("exit");
+        assert!(exit.occluded);
+        assert!(approx_f32(exit.hit.expect("hit").t, 1.0 / 3.0, 1e-4));
+
+        // Segment fully inside: no surface crossing, so nothing is blocked.
+        let inside = CgaSegment::new([-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]).expect("seg");
+        let enclosed = segment_sphere_occlusion(&inside, &sphere_mv, eps, eps).expect("inside");
+        assert!(!enclosed.occluded);
+
+        // Tangential (grazing) contact counts as blocking.
+        let tangent = CgaSegment::new([-2.0, 1.0, 0.0], [2.0, 1.0, 0.0]).expect("seg");
+        let grazing = segment_sphere_occlusion(&tangent, &sphere_mv, eps, eps).expect("grazing");
+        assert!(grazing.occluded);
+        assert!(approx_f32(grazing.hit.expect("hit").t, 0.5, 1e-3));
+
+        // Deterministic repeatability.
+        let repeat = segment_sphere_occlusion(&tangent, &sphere_mv, eps, eps).expect("again");
+        assert_eq!(grazing, repeat);
+    }
+
+    #[test]
+    fn segment_sphere_occlusion_respects_end_bands() {
+        let sphere_mv = sphere([0.0, 0.0, 0.0], 1.0).expect("sphere");
+        let eps = 1e-3f32;
+
+        // Starts exactly on the surface ("receiver contact"): ignored.
+        let from_surface = CgaSegment::new([1.0, 0.0, 0.0], [3.0, 0.0, 0.0]).expect("seg");
+        let start_band = segment_sphere_occlusion(&from_surface, &sphere_mv, eps, eps);
+        assert!(!start_band.expect("start band").occluded);
+
+        // Ends exactly on the surface ("target contact"): ignored.
+        let to_surface = CgaSegment::new([-2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]).expect("seg");
+        let end_band = segment_sphere_occlusion(&to_surface, &sphere_mv, eps, eps);
+        assert!(!end_band.expect("end band").occluded);
+
+        // Penetrating the sphere before the target endpoint does block.
+        let into_sphere = CgaSegment::new([-2.0, 0.0, 0.0], [-0.9, 0.0, 0.0]).expect("seg");
+        let penetrating = segment_sphere_occlusion(&into_sphere, &sphere_mv, eps, eps);
+        assert!(penetrating.expect("penetrating").occluded);
+
+        // Even with zero epsilons a contact exactly at an endpoint is excluded:
+        // only hits strictly inside the parameter range block the segment.
+        let strict = segment_sphere_occlusion(&from_surface, &sphere_mv, 0.0, 0.0);
+        assert!(!strict.expect("strict").occluded);
+    }
+
+    #[test]
+    fn segment_sphere_occlusion_validates_inputs() {
+        let sphere_mv = sphere([0.0, 0.0, 0.0], 1.0).expect("sphere");
+        let segment = CgaSegment::new([-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]).expect("seg");
+        let nan_start = segment_sphere_occlusion(&segment, &sphere_mv, f32::NAN, 0.0);
+        assert!(matches!(nan_start, Err(CgaError::NonFinite(_))));
+        let inf_end = segment_sphere_occlusion(&segment, &sphere_mv, 0.0, f32::INFINITY);
+        assert!(matches!(inf_end, Err(CgaError::NonFinite(_))));
+        let negative = segment_sphere_occlusion(&segment, &sphere_mv, -0.1, 0.0);
+        assert!(matches!(negative, Err(CgaError::InvalidEpsilon(_))));
+        let unit_band = segment_sphere_occlusion(&segment, &sphere_mv, 0.0, 1.0);
+        assert!(matches!(unit_band, Err(CgaError::InvalidEpsilon(_))));
+        // Overlapping ignored bands leave no usable parameter range.
+        let overlap = segment_sphere_occlusion(&segment, &sphere_mv, 0.6, 0.4);
+        assert!(matches!(overlap, Err(CgaError::InvalidEpsilon(_))));
+
+        let degenerate = Cga3d::from_coefficients([0.0f32; 32]).expect("coeffs");
+        let invalid_sphere = segment_sphere_occlusion(&segment, &degenerate, 0.0, 0.0);
+        assert!(invalid_sphere.is_err());
+    }
+
+    fn oracle_occluded(
+        segment: &CgaSegment,
+        center: [f64; 3],
+        radius: f64,
+        start_epsilon: f64,
+        end_epsilon: f64,
+    ) -> bool {
+        // Independent classic quadratic (f64) shadow-ray oracle.
+        let start = segment.start();
+        let end = segment.end();
+        let direction = [
+            f64::from(end[0]) - f64::from(start[0]),
+            f64::from(end[1]) - f64::from(start[1]),
+            f64::from(end[2]) - f64::from(start[2]),
+        ];
+        let offset = [
+            f64::from(start[0]) - center[0],
+            f64::from(start[1]) - center[1],
+            f64::from(start[2]) - center[2],
+        ];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let a = dot(direction, direction);
+        let b = 2.0 * dot(offset, direction);
+        let c = dot(offset, offset) - radius * radius;
+        let discriminant = b * b - 4.0 * a * c;
+        if discriminant < 0.0 {
+            return false;
+        }
+        let root = discriminant.sqrt();
+        let first = (-b - root) / (2.0 * a);
+        let second = (-b + root) / (2.0 * a);
+        let blocks = |t: f64| t > start_epsilon && t < 1.0 - end_epsilon;
+        blocks(first) || blocks(second)
+    }
+
+    #[test]
+    fn segment_sphere_occlusion_parity_and_cost_smoke() {
+        let eps = 1e-4f32;
+        let to_f64 = |v: [f32; 3]| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
+        let spheres = [
+            ([0.0f32, 0.0, 0.0], 1.0f32),
+            ([0.0, 0.0, 0.0], 0.5),
+            ([1.0, -0.5, 0.25], 0.75),
+        ];
+        let offsets = [-2.0f32, -1.0, -0.4, 0.0, 0.4, 1.0, 2.0];
+        let mut cases = 0usize;
+        for (center, radius) in spheres {
+            let sphere_mv = sphere(center, radius).expect("sphere");
+            let oracle_center = to_f64(center);
+            for index in 0..offsets.len() {
+                let y = offsets[index];
+                let z = offsets[(index + 2) % offsets.len()];
+                // Near-tangent configurations are classified by the documented
+                // epsilon handling, not by the quadratic oracle.
+                let dy = f64::from(y) - oracle_center[1];
+                let dz = f64::from(z) - oracle_center[2];
+                let distance = dy.hypot(dz);
+                if (distance - f64::from(radius)).abs() <= 1e-2 {
+                    continue;
+                }
+                let segment = CgaSegment::new([-3.0, y, z], [3.0, y, z]).expect("segment");
+                let analytic = segment_sphere_occlusion(&segment, &sphere_mv, eps, eps);
+                let occlusion = analytic.expect("analytic");
+                assert_eq!(occlusion.occluded, occlusion.hit.is_some());
+                let expected =
+                    oracle_occluded(&segment, oracle_center, f64::from(radius), 1e-4, 1e-4);
+                assert_eq!(occlusion.occluded, expected, "y={y} z={z}");
+                cases += 1;
+            }
+        }
+        assert!(cases >= 10, "parity grid too small: {cases}");
+
+        // Cost smoke test (deterministic, no external crates): both paths run the
+        // same fixed workload and must agree. No speed claim is made here.
+        let sphere_mv = sphere([0.0, 0.0, 0.0], 1.0).expect("sphere");
+        let segment = CgaSegment::new([-3.0, 0.25, -0.5], [3.0, 0.25, -0.5]).expect("segment");
+        let iterations = 200usize;
+        let started = std::time::Instant::now();
+        let mut analytic_acc = 0.0f64;
+        for _ in 0..iterations {
+            let occlusion = segment_sphere_occlusion(&segment, &sphere_mv, eps, eps);
+            let hit = occlusion.expect("analytic").hit;
+            analytic_acc += hit.map_or(0.0, |value| f64::from(value.t));
+        }
+        let analytic_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let mut oracle_acc = 0.0f64;
+        for _ in 0..iterations {
+            if oracle_occluded(&segment, [0.0, 0.0, 0.0], 1.0, 1e-4, 1e-4) {
+                oracle_acc += 1.0;
+            }
+        }
+        let oracle_time = started.elapsed();
+        assert!(analytic_acc > 0.0 && oracle_acc > 0.0);
+        assert!(analytic_time.as_nanos() > 0);
+        assert!(oracle_time.as_nanos() > 0);
     }
 
     #[test]

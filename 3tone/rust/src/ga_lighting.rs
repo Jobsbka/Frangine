@@ -77,6 +77,19 @@
 //!   A blocked light contributes zero diffuse/specular and sets
 //!   `shadowed = true`; its contribution keeps the geometric `n_dot_l` and
 //!   `attenuation`.
+//! - **Analytic sphere occluders**: a scene may additionally hold up to
+//!   [`MAX_OCCLUDER_SPHERES`] analytic spheres in world space
+//!   ([`SphereOccluder`], `radius > 0`). The same shadow segment is tested
+//!   against every sphere in insertion order with the closed-form CGA
+//!   segment/sphere query ([`cga::segment_sphere_occlusion`]); only hits
+//!   strictly inside `(SHADOW_SEGMENT_EPSILON, 1 - SHADOW_SEGMENT_EPSILON)`
+//!   block the light, so receiver contact and a target resting on a sphere do
+//!   not self-shadow. Sphere occluders are evaluated before occluder
+//!   triangles; both families are independent and combine freely. A shadow
+//!   segment shorter than the CGA degeneracy threshold cannot be blocked, and
+//!   `shadows = false` disables both families. Point lights are bounded by the
+//!   light distance itself; `max_shadow_distance` bounds directional shadow
+//!   rays only.
 //! - **Result**: `total = ambient * albedo + emissive + Σ diffuse_i +
 //!   Σ specular_i`. Values are **not clamped**: HDR results above `1` are
 //!   allowed (for example from several lights or `intensity > 1`) and are
@@ -88,10 +101,10 @@
 //! - **Determinism and limits**: contributions are emitted in source list
 //!   order with deterministic `light_index`, occluder triangles are scanned
 //!   in mesh index order, and no time, threading, randomness, or I/O is used.
-//!   Limits are [`MAX_LIGHTS`] = 16 lights and
-//!   [`MAX_OCCLUDER_TRIANGLES`] = 2048 occluder triangles. This CPU
-//!   proof-of-concept allocates the per-sample contribution vector; it is not
-//!   a real-time audio callback path.
+//!   Limits are [`MAX_LIGHTS`] = 16 lights, [`MAX_OCCLUDER_TRIANGLES`] = 2048
+//!   occluder triangles, and [`MAX_OCCLUDER_SPHERES`] = 256 analytic sphere
+//!   occluders. This CPU proof-of-concept allocates the per-sample
+//!   contribution vector; it is not a real-time audio callback path.
 //! - **Errors**: non-finite inputs return [`LightError::NonFinite`];
 //!   material ranges return [`LightError::InvalidMaterial`]; light ranges,
 //!   wrong GA representations, and zero directions return
@@ -105,12 +118,15 @@
 use std::fmt;
 
 use crate::assets::MeshAsset;
+use crate::cga::{self, CgaError, CgaSegment};
 use crate::ga::{GaError, Motor, Pga3d, EPSILON as GA_EPSILON};
 
 /// Maximum number of light sources in a [`LightingScene`].
 pub const MAX_LIGHTS: usize = 16;
 /// Maximum number of occluder triangles accepted by [`LightingScene::new`].
 pub const MAX_OCCLUDER_TRIANGLES: usize = 2048;
+/// Maximum number of analytic sphere occluders accepted by a [`LightingScene`].
+pub const MAX_OCCLUDER_SPHERES: usize = 256;
 /// Maximum accepted light intensity.
 pub const MAX_LIGHT_INTENSITY: f32 = 1_000_000.0;
 /// Minimum accepted [`SurfaceMaterial::shininess`].
@@ -130,6 +146,9 @@ const HIT_EPSILON: f64 = 1e-5;
 const PLANE_DENOM_EPSILON: f64 = 1e-9;
 const BARYCENTRIC_EPSILON: f32 = 1e-5;
 const PLANE_DISTANCE_EPSILON: f32 = 1e-3;
+/// Parameter band at both ends of a shadow segment that is ignored by the
+/// analytic sphere occluder query (receiver bias and target contact).
+const SHADOW_SEGMENT_EPSILON: f32 = 1e-5;
 
 /// Typed errors returned by geometric lighting construction and shading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,6 +177,10 @@ pub enum LightError {
     TooManyLights { count: usize, max: usize },
     /// The occluder mesh has more triangles than [`MAX_OCCLUDER_TRIANGLES`].
     TooManyTriangles { count: usize, max: usize },
+    /// A [`SphereOccluder`] is invalid (non-finite or non-positive radius).
+    InvalidSphere(&'static str),
+    /// The scene has more sphere occluders than [`MAX_OCCLUDER_SPHERES`].
+    TooManySpheres { count: usize, max: usize },
     /// Result storage could not be reserved.
     AllocationFailed,
     /// An underlying GA operation failed.
@@ -185,6 +208,13 @@ impl fmt::Display for LightError {
             }
             Self::TooManyLights { count, max } => {
                 write!(f, "scene has {count} lights, lighting limit is {max}")
+            }
+            Self::InvalidSphere(context) => write!(f, "sphere occluder is invalid: {context}"),
+            Self::TooManySpheres { count, max } => {
+                write!(
+                    f,
+                    "scene has {count} sphere occluders, at most {max} are supported"
+                )
             }
             Self::TooManyTriangles { count, max } => {
                 write!(f, "occluder has {count} triangles, lighting limit is {max}")
@@ -217,6 +247,17 @@ fn map_ga_error(error: GaError) -> LightError {
             LightError::InvalidGeometry
         }
         other => LightError::Ga(other),
+    }
+}
+
+fn map_cga_error(error: CgaError) -> LightError {
+    match error {
+        CgaError::NonFinite(_) => LightError::NonFinite,
+        CgaError::NumericOverflow => LightError::NumericOverflow,
+        CgaError::InvalidRadius(_) | CgaError::DegenerateSphere(_) => {
+            LightError::InvalidSphere("sphere rejected by the CGA layer")
+        }
+        _ => LightError::InvalidGeometry,
     }
 }
 
@@ -548,6 +589,53 @@ fn normalized_direction(value: &Pga3d, invalid: LightError) -> Result<Pga3d, Lig
         GaError::DegenerateNorm => invalid,
         other => map_ga_error(other),
     })
+}
+
+/// Analytic world-space sphere occluder for shadow rays.
+///
+/// A sphere occluder is a solid volume (not a shell) tested with a closed-form
+/// segment/sphere intersection, so it never needs tessellation. The pose-independent
+/// world-space center and the radius are validated on construction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereOccluder {
+    center: [f32; 3],
+    radius: f32,
+}
+
+impl SphereOccluder {
+    /// Creates a validated world-space sphere occluder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LightError::NonFinite`] for a NaN/infinite center or radius and
+    /// [`LightError::InvalidSphere`] for a non-positive radius.
+    pub fn new(center: [f32; 3], radius: f32) -> Result<Self, LightError> {
+        let center = ensure_finite3(center)?;
+        let radius = ensure_finite(radius)?;
+        if radius <= 0.0 {
+            return Err(LightError::InvalidSphere(
+                "radius must be greater than zero",
+            ));
+        }
+        Ok(Self { center, radius })
+    }
+
+    /// World-space center of the occluder.
+    #[must_use]
+    pub fn center(&self) -> [f32; 3] {
+        self.center
+    }
+
+    /// World-space radius of the occluder (always `> 0`).
+    #[must_use]
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    /// Re-validates the occluder (for callers that keep their own copy).
+    pub fn validated(&self) -> Result<Self, LightError> {
+        Self::new(self.center, self.radius)
+    }
 }
 
 /// Scene lighting options.
@@ -910,6 +998,7 @@ fn vertex_position(mesh: &MeshAsset, index: u32) -> Result<[f32; 3], LightError>
 pub struct LightingScene {
     lights: Vec<LightSource>,
     occluder: Option<Vec<TriangleGeometry>>,
+    sphere_occluders: Vec<SphereOccluder>,
     ambient: [f32; 3],
     options: LightingOptions,
 }
@@ -952,9 +1041,76 @@ impl LightingScene {
         Ok(Self {
             lights,
             occluder,
+            sphere_occluders: Vec::new(),
             ambient,
             options,
         })
+    }
+
+    /// Builds a validated scene with mesh occluders and analytic sphere
+    /// occluders.
+    ///
+    /// Equivalent to [`LightingScene::new`] followed by
+    /// [`LightingScene::set_sphere_occluders`]; nothing is stored when either
+    /// step fails.
+    pub fn new_with_spheres(
+        sources: &[LightSource],
+        occluders: Option<&MeshAsset>,
+        spheres: &[SphereOccluder],
+        ambient: [f32; 3],
+        options: LightingOptions,
+    ) -> Result<Self, LightError> {
+        let mut scene = Self::new(sources, occluders, ambient, options)?;
+        scene.set_sphere_occluders(spheres)?;
+        Ok(scene)
+    }
+
+    /// Builder-style variant of [`LightingScene::set_sphere_occluders`].
+    pub fn with_sphere_occluders(mut self, spheres: &[SphereOccluder]) -> Result<Self, LightError> {
+        self.set_sphere_occluders(spheres)?;
+        Ok(self)
+    }
+
+    /// Replaces the analytic sphere occluders transactionally.
+    ///
+    /// Every entry is re-validated (finite center, `radius > 0`) and the list
+    /// length is limited by [`MAX_OCCLUDER_SPHERES`] before anything is stored,
+    /// so a failed call leaves the scene unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LightError::TooManySpheres`] when `spheres` exceeds
+    /// [`MAX_OCCLUDER_SPHERES`], the [`SphereOccluder`] validation errors for an
+    /// invalid entry, and [`LightError::AllocationFailed`] when the storage
+    /// cannot be reserved.
+    pub fn set_sphere_occluders(&mut self, spheres: &[SphereOccluder]) -> Result<(), LightError> {
+        if spheres.len() > MAX_OCCLUDER_SPHERES {
+            return Err(LightError::TooManySpheres {
+                count: spheres.len(),
+                max: MAX_OCCLUDER_SPHERES,
+            });
+        }
+        let mut validated = Vec::new();
+        validated
+            .try_reserve(spheres.len())
+            .map_err(|_| LightError::AllocationFailed)?;
+        for sphere in spheres {
+            validated.push(sphere.validated()?);
+        }
+        self.sphere_occluders = validated;
+        Ok(())
+    }
+
+    /// Validated analytic sphere occluders in scene order.
+    #[must_use]
+    pub fn sphere_occluders(&self) -> &[SphereOccluder] {
+        &self.sphere_occluders
+    }
+
+    /// Number of analytic sphere occluders (`0` when none are set).
+    #[must_use]
+    pub fn sphere_occluder_count(&self) -> usize {
+        self.sphere_occluders.len()
     }
 
     /// Validated light sources in scene order.
@@ -1183,10 +1339,11 @@ impl LightingScene {
         if !self.options.shadows {
             return Ok(false);
         }
-        let Some(triangles) = &self.occluder else {
-            return Ok(false);
-        };
-        if triangles.is_empty() {
+        let mut has_occluders = !self.sphere_occluders.is_empty();
+        if let Some(triangles) = &self.occluder {
+            has_occluders = has_occluders || !triangles.is_empty();
+        }
+        if !has_occluders {
             return Ok(false);
         }
         let origin = translated_point(surface_point, normal, self.options.shadow_bias)?;
@@ -1196,8 +1353,47 @@ impl LightingScene {
                 translated_point(&origin, l_vec, self.options.max_shadow_distance)?
             }
         };
-        for occluder_triangle in triangles {
-            if occluder_triangle.segment_hit(&origin, &target)? {
+        if self.sphere_shadowed(&origin, &target)? {
+            return Ok(true);
+        }
+        if let Some(triangles) = &self.occluder {
+            for occluder_triangle in triangles {
+                if occluder_triangle.segment_hit(&origin, &target)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Tests every analytic sphere occluder against the shadow segment
+    /// `origin -> target` (world space) in scene order.
+    ///
+    /// Hits inside `(SHADOW_SEGMENT_EPSILON, 1 - SHADOW_SEGMENT_EPSILON)` block
+    /// the segment; a degenerate (near-zero length) segment cannot be blocked.
+    fn sphere_shadowed(&self, origin: &Pga3d, target: &Pga3d) -> Result<bool, LightError> {
+        if self.sphere_occluders.is_empty() {
+            return Ok(false);
+        }
+        let start = origin.extract_point(GA_EPSILON).map_err(map_ga_error)?;
+        let end = target.extract_point(GA_EPSILON).map_err(map_ga_error)?;
+        let segment = match CgaSegment::new(start, end) {
+            Ok(segment) => segment,
+            // A shadow segment shorter than the CGA degeneracy threshold has no
+            // room for an occluder between its ignored endpoints.
+            Err(CgaError::DegenerateSegment(_)) => return Ok(false),
+            Err(error) => return Err(map_cga_error(error)),
+        };
+        for sphere in &self.sphere_occluders {
+            let geometry = cga::sphere(sphere.center(), sphere.radius()).map_err(map_cga_error)?;
+            let occlusion = cga::segment_sphere_occlusion(
+                &segment,
+                &geometry,
+                SHADOW_SEGMENT_EPSILON,
+                SHADOW_SEGMENT_EPSILON,
+            )
+            .map_err(map_cga_error)?;
+            if occlusion.occluded {
                 return Ok(true);
             }
         }
@@ -2435,5 +2631,325 @@ mod tests {
             assert!(value <= max_spec + 1e-6);
         }
         assert!(sample.total[0] >= 0.8 * 0.2);
+    }
+    fn point_light() -> LightSource {
+        LightSource::point_at([0.0, 0.0, 2.0], [1.0; 3], 1.0).unwrap()
+    }
+
+    fn sun_light() -> LightSource {
+        LightSource::directional_vector([0.0, 0.0, -1.0], [1.0; 3], 1.0).unwrap()
+    }
+
+    fn shadow_sphere(center: [f32; 3], radius: f32) -> SphereOccluder {
+        SphereOccluder::new(center, radius).unwrap()
+    }
+
+    /// Matte albedo `[0.5, 0.25, 0.75]` without specular.
+    fn glossy_material() -> SurfaceMaterial {
+        SurfaceMaterial::new([0.5, 0.25, 0.75], 0.8, 32.0, [0.0, 0.0, 0.0]).unwrap()
+    }
+
+    /// Shades the floor triangle centroid at the origin.
+    fn shade_origin(scene: &LightingScene, material: &SurfaceMaterial) -> ShadingSample {
+        let mesh = floor_mesh();
+        let sample = scene.shade_point(&mesh, 0, material, Some(origin_point()), view_z());
+        sample.unwrap()
+    }
+
+    #[test]
+    fn sphere_occluder_blocks_point_light_diffuse_and_specular() {
+        let material = glossy_material();
+        let open = LightingScene::new_with_spheres(
+            &[point_light()],
+            None,
+            &[],
+            [0.0; 3],
+            LightingOptions::default(),
+        )
+        .unwrap();
+        let lit = shade_origin(&open, &material);
+        assert!(!lit.shadowed);
+        assert!(close3(lit.diffuse, [0.1, 0.05, 0.15], 1e-5));
+        assert!(close3(lit.specular, [0.16; 3], 1e-5));
+        assert!(close3(lit.total, [0.26, 0.21, 0.31], 1e-5));
+
+        let spheres = [shadow_sphere([0.0, 0.0, 1.0], 0.5)];
+        let blocked = open.with_sphere_occluders(&spheres).unwrap();
+        let shadowed = shade_origin(&blocked, &material);
+        assert!(shadowed.shadowed);
+        assert!(shadowed.contributions[0].shadowed);
+        assert!(close(shadowed.contributions[0].n_dot_l, 1.0, 1e-6));
+        assert!(close3(shadowed.diffuse, [0.0; 3], 0.0));
+        assert!(close3(shadowed.specular, [0.0; 3], 0.0));
+        assert!(close3(shadowed.total, [0.0; 3], 0.0));
+        assert_eq!(shadowed.n_dot_l, 0.0);
+        assert_eq!(blocked.sphere_occluder_count(), 1);
+        let stored = blocked.sphere_occluders()[0];
+        assert_eq!(stored.center(), [0.0, 0.0, 1.0]);
+        assert!(close(stored.radius(), 0.5, 0.0));
+    }
+
+    #[test]
+    fn sphere_occluder_placement_matrix_point_and_directional() {
+        let material = matte_material();
+        let placements = [
+            ([0.0f32, 0.0, -1.0], 0.5f32, false), // behind the surface
+            ([0.0, 0.0, -0.5], 0.5, false),       // touching the receiver from behind
+            ([2.0, 0.0, 1.0], 0.5, false),        // beside the shadow ray
+            ([0.0, 0.0, 1.0], 0.5, true),         // between the light and the surface
+            ([0.0, 0.0, 0.1], 1.0, true),         // contains the receiver
+        ];
+        for (center, radius, expected) in placements {
+            let spheres = [shadow_sphere(center, radius)];
+            let lighting = LightingScene::new_with_spheres(
+                &[point_light()],
+                None,
+                &spheres,
+                [0.0; 3],
+                LightingOptions::default(),
+            )
+            .unwrap();
+            let sample = shade_origin(&lighting, &material);
+            assert_eq!(sample.shadowed, expected, "point center={center:?}");
+            assert_eq!(sample.contributions[0].shadowed, expected);
+        }
+
+        // Directional light: `max_shadow_distance` bounds the shadow ray.
+        let spheres = [shadow_sphere([0.0, 0.0, 1.0], 0.3)];
+        let unlimited = LightingScene::new_with_spheres(
+            &[sun_light()],
+            None,
+            &spheres,
+            [0.0; 3],
+            LightingOptions::default(),
+        )
+        .unwrap();
+        assert!(shade_origin(&unlimited, &material).shadowed);
+
+        let options = LightingOptions {
+            max_shadow_distance: 0.5,
+            ..LightingOptions::default()
+        };
+        let limited =
+            LightingScene::new_with_spheres(&[sun_light()], None, &spheres, [0.0; 3], options)
+                .unwrap();
+        let limited_sample = shade_origin(&limited, &material);
+        assert!(!limited_sample.shadowed);
+        assert!(close3(limited_sample.diffuse, [0.5, 0.25, 0.75], 1e-5));
+    }
+
+    #[test]
+    fn sphere_occluder_tangency_and_near_miss_boundaries() {
+        let material = matte_material();
+        let cases = [
+            ([0.0f32, 0.999, 1.0], true), // penetrates the shadow ray
+            ([0.0, 1.0, 1.0], true),      // exact tangency counts as blocking
+            ([0.0, 1.001, 1.0], false),   // clears the shadow ray
+        ];
+        for (center, expected) in cases {
+            let spheres = [shadow_sphere(center, 1.0)];
+            let lighting = LightingScene::new_with_spheres(
+                &[point_light()],
+                None,
+                &spheres,
+                [0.0; 3],
+                LightingOptions::default(),
+            )
+            .unwrap();
+            let sample = shade_origin(&lighting, &material);
+            assert_eq!(sample.shadowed, expected, "center={center:?}");
+        }
+    }
+
+    #[test]
+    fn sphere_and_triangle_occluders_parity() {
+        let material = matte_material();
+        let options = LightingOptions::default();
+        let blocking_sphere = [shadow_sphere([0.0, 0.0, 1.0], 0.5)];
+        let behind_sphere = [shadow_sphere([0.0, 0.0, -1.0], 0.5)];
+        let beside_sphere = [shadow_sphere([2.0, 0.0, 1.0], 0.5)];
+        let wall = wall_mesh(1.0);
+        let wall_behind = wall_mesh(-1.0);
+        let side_wall =
+            mesh_from_triangles(&[[[2.0, -10.0, 1.0], [10.0, -10.0, 1.0], [6.0, 10.0, 1.0]]]);
+
+        let cases = [
+            (&blocking_sphere[..], Some(&wall), true),
+            (&behind_sphere[..], Some(&wall_behind), false),
+            (&beside_sphere[..], Some(&side_wall), false),
+        ];
+        for (spheres, mesh, expected) in cases {
+            let sphere_scene =
+                LightingScene::new_with_spheres(&[point_light()], None, spheres, [0.0; 3], options)
+                    .unwrap();
+            let mesh_scene = LightingScene::new(&[point_light()], mesh, [0.0; 3], options).unwrap();
+            let sphere_sample = shade_origin(&sphere_scene, &material);
+            let mesh_sample = shade_origin(&mesh_scene, &material);
+            assert_eq!(sphere_sample.shadowed, expected);
+            assert_eq!(mesh_sample.shadowed, expected);
+            assert!(close3(sphere_sample.diffuse, mesh_sample.diffuse, 1e-6));
+            assert!(close3(sphere_sample.specular, mesh_sample.specular, 1e-6));
+            assert!(close3(sphere_sample.total, mesh_sample.total, 1e-6));
+        }
+    }
+
+    #[test]
+    fn sphere_and_triangle_occluders_combine() {
+        let material = matte_material();
+        let options = LightingOptions::default();
+        let non_blocking = [shadow_sphere([2.0, 0.0, 1.0], 0.5)];
+        let blocking = [shadow_sphere([0.0, 0.0, 1.0], 0.5)];
+        let wall = wall_mesh(1.0);
+
+        let mixed = LightingScene::new_with_spheres(
+            &[point_light()],
+            Some(&wall),
+            &non_blocking,
+            [0.0; 3],
+            options,
+        )
+        .unwrap();
+        assert!(shade_origin(&mixed, &material).shadowed);
+        assert_eq!(mixed.occluder_triangle_count(), 1);
+        assert_eq!(mixed.sphere_occluder_count(), 1);
+
+        let both = LightingScene::new_with_spheres(
+            &[point_light()],
+            Some(&wall),
+            &blocking,
+            [0.0; 3],
+            options,
+        )
+        .unwrap();
+        let sample = shade_origin(&both, &material);
+        assert!(sample.shadowed);
+        assert_eq!(sample.contributions.len(), 1);
+
+        let lit = LightingScene::new_with_spheres(
+            &[point_light()],
+            None,
+            &non_blocking,
+            [0.0; 3],
+            options,
+        )
+        .unwrap();
+        assert!(!shade_origin(&lit, &material).shadowed);
+    }
+
+    #[test]
+    fn sphere_occluder_ignored_when_shadows_disabled() {
+        let material = matte_material();
+        let spheres = [shadow_sphere([0.0, 0.0, 1.0], 0.5)];
+        let options = LightingOptions {
+            shadows: false,
+            ..LightingOptions::default()
+        };
+        let lighting =
+            LightingScene::new_with_spheres(&[point_light()], None, &spheres, [0.0; 3], options)
+                .unwrap();
+        let sample = shade_origin(&lighting, &material);
+        assert!(!sample.shadowed);
+        assert!(close3(sample.diffuse, [0.1, 0.05, 0.15], 1e-5));
+    }
+
+    #[test]
+    fn sphere_occluder_validation_and_limits() {
+        assert!(matches!(
+            SphereOccluder::new([f32::NAN, 0.0, 0.0], 1.0),
+            Err(LightError::NonFinite)
+        ));
+        assert!(matches!(
+            SphereOccluder::new([0.0, f32::INFINITY, 0.0], 1.0),
+            Err(LightError::NonFinite)
+        ));
+        assert!(matches!(
+            SphereOccluder::new([0.0, 0.0, 0.0], f32::NAN),
+            Err(LightError::NonFinite)
+        ));
+        assert!(matches!(
+            SphereOccluder::new([0.0, 0.0, 0.0], 0.0),
+            Err(LightError::InvalidSphere(_))
+        ));
+        assert!(matches!(
+            SphereOccluder::new([0.0, 0.0, 0.0], -1.0),
+            Err(LightError::InvalidSphere(_))
+        ));
+
+        let valid = shadow_sphere([1.0, 2.0, 3.0], 0.5);
+        assert_eq!(valid.center(), [1.0, 2.0, 3.0]);
+        assert!(close(valid.radius(), 0.5, 0.0));
+        assert_eq!(valid.validated().unwrap(), valid);
+
+        let mut lighting =
+            LightingScene::new(&[point_light()], None, [0.0; 3], LightingOptions::default())
+                .unwrap();
+        let too_many = vec![valid; MAX_OCCLUDER_SPHERES + 1];
+        let error = lighting.set_sphere_occluders(&too_many).expect_err("limit");
+        assert_eq!(
+            error,
+            LightError::TooManySpheres {
+                count: MAX_OCCLUDER_SPHERES + 1,
+                max: MAX_OCCLUDER_SPHERES,
+            }
+        );
+        assert_eq!(lighting.sphere_occluder_count(), 0);
+
+        let at_limit = vec![valid; MAX_OCCLUDER_SPHERES];
+        assert!(lighting.set_sphere_occluders(&at_limit).is_ok());
+        assert_eq!(lighting.sphere_occluder_count(), MAX_OCCLUDER_SPHERES);
+        assert_eq!(lighting.sphere_occluders().len(), MAX_OCCLUDER_SPHERES);
+    }
+
+    #[test]
+    fn sphere_occluder_failed_update_leaves_scene_unchanged() {
+        let material = matte_material();
+        let spheres = [shadow_sphere([0.0, 0.0, 1.0], 0.5)];
+        let mut lighting = LightingScene::new_with_spheres(
+            &[point_light()],
+            None,
+            &spheres,
+            [0.0; 3],
+            LightingOptions::default(),
+        )
+        .unwrap();
+        let before = shade_origin(&lighting, &material);
+        assert!(before.shadowed);
+
+        let too_many = vec![shadow_sphere([2.0, 0.0, 1.0], 0.5); MAX_OCCLUDER_SPHERES + 1];
+        let error = lighting.set_sphere_occluders(&too_many).expect_err("limit");
+        assert!(matches!(error, LightError::TooManySpheres { .. }));
+        assert_eq!(lighting.sphere_occluder_count(), 1);
+        assert_eq!(shade_origin(&lighting, &material), before);
+
+        assert!(lighting.set_sphere_occluders(&[]).is_ok());
+        assert_eq!(lighting.sphere_occluder_count(), 0);
+        let cleared = shade_origin(&lighting, &material);
+        assert!(!cleared.shadowed);
+        assert!(close3(cleared.diffuse, [0.1, 0.05, 0.15], 1e-5));
+    }
+
+    #[test]
+    fn sphere_occluders_are_deterministic() {
+        let material = matte_material();
+        let spheres = [
+            shadow_sphere([2.0, 0.0, 1.0], 0.5),
+            shadow_sphere([0.0, 0.0, 1.0], 0.5),
+            shadow_sphere([0.0, 0.0, -1.0], 0.5),
+        ];
+        let wall = wall_mesh(3.0);
+        let lighting = LightingScene::new_with_spheres(
+            &[point_light()],
+            Some(&wall),
+            &spheres,
+            [0.0; 3],
+            LightingOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(lighting.sphere_occluder_count(), 3);
+        let first = shade_origin(&lighting, &material);
+        assert!(first.shadowed);
+        for _ in 0..3 {
+            assert_eq!(shade_origin(&lighting, &material), first);
+        }
     }
 }
