@@ -7,6 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use threetone::assets::{MeshAsset, TextureAsset, Vertex3};
+use threetone::fbx::{
+    parse_fbx_animation, parse_fbx_hierarchy, FbxAnimationChannel, FbxAnimationProperty,
+    FbxAnimationStack, FbxHierarchy, FbxRotationOrder, FBX_KTIME_TICKS_PER_SECOND,
+};
 use threetone::fbx_rig::parse_fbx_rig;
 use threetone::ga::Motor;
 use threetone::image::load_image;
@@ -729,6 +733,31 @@ struct CatHandles {
     palette: ResourceHandle,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CatTakeKind {
+    Idle,
+    Walk,
+}
+
+struct CatJointTrack {
+    joint_index: usize,
+    translation: FbxAnimationChannel,
+    rotation: FbxAnimationChannel,
+    rotation_order: FbxRotationOrder,
+}
+
+struct CatTake {
+    name: String,
+    start_seconds: f64,
+    duration_seconds: f64,
+    tracks: Vec<CatJointTrack>,
+}
+
+struct CatTakes {
+    idle: CatTake,
+    walk: CatTake,
+}
+
 struct CatAsset {
     mesh: MeshAsset,
     weights: Vec<SkinWeights>,
@@ -736,6 +765,7 @@ struct CatAsset {
     mesh_bind_motor: Motor,
     albedo: TextureAsset,
     handles: CatHandles,
+    takes: Option<CatTakes>,
 }
 
 fn find_cat_asset_paths() -> Option<(PathBuf, PathBuf)> {
@@ -750,12 +780,160 @@ fn find_cat_asset_paths() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+fn find_cat_stack(
+    animation: &threetone::fbx::FbxAnimation,
+    kind: CatTakeKind,
+) -> Option<&FbxAnimationStack> {
+    let needle = match kind {
+        CatTakeKind::Idle => "idle",
+        CatTakeKind::Walk => "walk",
+    };
+    animation.stacks.iter().find(|stack| {
+        let label = stack
+            .name
+            .rsplit('|')
+            .next()
+            .unwrap_or(stack.name.as_str())
+            .trim()
+            .to_ascii_lowercase();
+        label.contains(needle)
+    })
+}
+
+fn build_cat_take(
+    stack: &FbxAnimationStack,
+    hierarchy: &FbxHierarchy,
+    skeleton: &SkeletonAsset,
+) -> Result<CatTake, String> {
+    if !stack.duration_seconds.is_finite() || stack.duration_seconds <= 0.0 {
+        return Err(format!(
+            "take «{}» имеет некорректную длительность {}",
+            stack.name, stack.duration_seconds
+        ));
+    }
+    if !stack.local_start_seconds.is_finite() {
+        return Err(format!("take «{}» имеет некорректное начало", stack.name));
+    }
+
+    let mut model_to_joint: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut rotation_orders: Vec<FbxRotationOrder> = vec![FbxRotationOrder::Xyz; skeleton.len()];
+    for model in &hierarchy.models {
+        if let Some(joint_index) = skeleton.find_joint(&model.name) {
+            let index = usize::from(joint_index);
+            model_to_joint.insert(model.id, index);
+            if let Some(slot) = rotation_orders.get_mut(index) {
+                *slot = model.transform.rotation_order;
+            }
+        }
+    }
+
+    let mut translations: Vec<Option<FbxAnimationChannel>> = std::iter::repeat_with(|| None)
+        .take(skeleton.len())
+        .collect();
+    let mut rotations: Vec<Option<FbxAnimationChannel>> = std::iter::repeat_with(|| None)
+        .take(skeleton.len())
+        .collect();
+    for layer in &stack.layers {
+        for channel in &layer.channels {
+            let Some(&joint_index) = model_to_joint.get(&channel.target_model_id) else {
+                continue;
+            };
+            match channel.property {
+                FbxAnimationProperty::Translation => {
+                    if translations[joint_index].is_some() {
+                        return Err(format!(
+                            "take «{}» содержит дублирующийся Translation-канал",
+                            stack.name
+                        ));
+                    }
+                    translations[joint_index] = Some(channel.clone());
+                }
+                FbxAnimationProperty::Rotation => {
+                    if rotations[joint_index].is_some() {
+                        return Err(format!(
+                            "take «{}» содержит дублирующийся Rotation-канал",
+                            stack.name
+                        ));
+                    }
+                    rotations[joint_index] = Some(channel.clone());
+                }
+                FbxAnimationProperty::Scaling => {}
+            }
+        }
+    }
+
+    let start_ticks =
+        (stack.local_start_seconds * FBX_KTIME_TICKS_PER_SECOND as f64).round() as i64;
+    let mut tracks = Vec::with_capacity(skeleton.len());
+    for joint_index in 0..skeleton.len() {
+        let translation = translations[joint_index].take().ok_or_else(|| {
+            format!(
+                "take «{}» не содержит Translation для сустава {joint_index}",
+                stack.name
+            )
+        })?;
+        let rotation = rotations[joint_index].take().ok_or_else(|| {
+            format!(
+                "take «{}» не содержит Rotation для сустава {joint_index}",
+                stack.name
+            )
+        })?;
+        // Validate one sample up front so a bad take falls back to procedural
+        // animation at load time instead of failing a rendered frame.
+        let values = translation
+            .sample_values_at(start_ticks)
+            .map_err(|error| format!("take «{}»: Translation: {error}", stack.name))?;
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(format!(
+                "take «{}» содержит неконечную Translation-позицию",
+                stack.name
+            ));
+        }
+        let rotation_order = rotation_orders[joint_index];
+        let sampled_rotation = rotation
+            .sample_euler_motor_at(start_ticks, rotation_order)
+            .map_err(|error| format!("take «{}»: Rotation: {error}", stack.name))?
+            .ok_or_else(|| format!("take «{}» не вернул Rotation-мотор", stack.name))?;
+        if !sampled_rotation.multivector().is_finite() {
+            return Err(format!(
+                "take «{}» содержит неконечную Rotation-позу",
+                stack.name
+            ));
+        }
+        tracks.push(CatJointTrack {
+            joint_index,
+            translation,
+            rotation,
+            rotation_order,
+        });
+    }
+    Ok(CatTake {
+        name: stack.name.clone(),
+        start_seconds: stack.local_start_seconds,
+        duration_seconds: stack.duration_seconds,
+        tracks,
+    })
+}
+
+fn load_cat_takes(data: &[u8], skeleton: &SkeletonAsset) -> Result<CatTakes, String> {
+    let animation =
+        parse_fbx_animation(data).map_err(|error| format!("разбор анимаций FBX: {error}"))?;
+    let hierarchy = parse_fbx_hierarchy(data).map_err(|error| format!("иерархия FBX: {error}"))?;
+    let idle_stack = find_cat_stack(&animation, CatTakeKind::Idle)
+        .ok_or_else(|| "в FBX нет take Idle".to_owned())?;
+    let walk_stack = find_cat_stack(&animation, CatTakeKind::Walk)
+        .ok_or_else(|| "в FBX нет take Walk".to_owned())?;
+    let idle = build_cat_take(idle_stack, &hierarchy, skeleton)?;
+    let walk = build_cat_take(walk_stack, &hierarchy, skeleton)?;
+    Ok(CatTakes { idle, walk })
+}
+
 /// Load the exported cat rig when both untracked assets are present.
 ///
 /// A clean checkout/CI without `examples/3d/cat_rigged.fbx` or its albedo gets
-/// `Ok(None)` and keeps the procedural humanoid hero. Exported FBX takes are not
-/// used: `parse_fbx_animation` rejects this file's animation curves with
-/// `InvalidAnimationCurve`, so the cat uses procedural bone animation.
+/// `Ok(None)` and keeps the procedural humanoid hero. When the FBX takes
+/// `Idle`/`Walk` are missing or invalid the cat still loads and falls back to
+/// the procedural bone animation.
 fn load_cat_asset(arena: &mut ResourceArena<()>) -> Result<Option<CatAsset>, String> {
     let Some((fbx_path, albedo_path)) = find_cat_asset_paths() else {
         eprintln!("iso_rpg: ассеты кота не найдены; используется процедурный гуманоид");
@@ -783,6 +961,24 @@ fn load_cat_asset(arena: &mut ResourceArena<()>) -> Result<Option<CatAsset>, Str
     // the GL upload maps row 0 to the bottom, so flip rows to align the base
     // color atlas with the mesh UVs under `MeshImportOptions::identity()`.
     let albedo = flip_texture_vertical(&albedo, "альбедо кота")?;
+    let takes = match load_cat_takes(&data, &rig.skeleton) {
+        Ok(takes) => {
+            eprintln!(
+                "iso_rpg: FBX-анимации кота загружены: «{}» ({:.2} с), «{}» ({:.2} с)",
+                takes.idle.name,
+                takes.idle.duration_seconds,
+                takes.walk.name,
+                takes.walk.duration_seconds
+            );
+            Some(takes)
+        }
+        Err(error) => {
+            eprintln!(
+                "iso_rpg: FBX-анимации кота недоступны ({error}); используется процедурная анимация"
+            );
+            None
+        }
+    };
     let handles = CatHandles {
         mesh: insert_handle(arena)?,
         texture: insert_handle(arena)?,
@@ -804,6 +1000,7 @@ fn load_cat_asset(arena: &mut ResourceArena<()>) -> Result<Option<CatAsset>, Str
         mesh_bind_motor: rig.mesh_bind_motor,
         albedo,
         handles,
+        takes,
     }))
 }
 
@@ -1557,6 +1754,59 @@ fn animate_cat_rig(
         };
         rig.pose
             .set_local(index, local)
+            .map_err(|error| format!("не удалось задать позу кости кота: {error}"))?;
+    }
+    rig.pose
+        .update_world(skeleton)
+        .map_err(|error| format!("не удалось обновить мировые позы кота: {error}"))?;
+    rig.skin
+        .update_palette(skeleton, &rig.pose)
+        .map_err(|error| format!("не удалось обновить палитру кота: {error}"))?;
+    Ok(())
+}
+
+/// Sample an exported FBX take (Idle or Walk) onto the cat skeleton.
+///
+/// FBX animation channels are absolute local TRS values in the same units and
+/// parent-relative space as the rig's `rest_local` transforms (the exporter's
+/// unit scale is already folded into mesh/skeleton bind space, and the model
+/// rotation order is taken from the FBX hierarchy). The take's local time range
+/// is looped deterministically.
+fn animate_cat_take(
+    skeleton: &SkeletonAsset,
+    rig: &mut Rig,
+    takes: &CatTakes,
+    kind: CatTakeKind,
+    time: f32,
+) -> Result<(), String> {
+    let take = match kind {
+        CatTakeKind::Idle => &takes.idle,
+        CatTakeKind::Walk => &takes.walk,
+    };
+    if !time.is_finite() || !take.duration_seconds.is_finite() || take.duration_seconds <= 0.0 {
+        return Err("некорректное время или длительность FBX-анимации кота".to_owned());
+    }
+    let local_time = f64::from(time).max(0.0).rem_euclid(take.duration_seconds);
+    let seconds = take.start_seconds + local_time;
+    let ticks = (seconds * FBX_KTIME_TICKS_PER_SECOND as f64).round() as i64;
+    for track in &take.tracks {
+        let values = track
+            .translation
+            .sample_values_at(ticks)
+            .map_err(|error| format!("FBX Translation кота: {error}"))?;
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err("FBX Translation кота содержит неконечное значение".to_owned());
+        }
+        let translation = Motor::translation(values[0], values[1], values[2])
+            .map_err(|error| format!("перенос кости кота: {error}"))?;
+        let rotation = track
+            .rotation
+            .sample_euler_motor_at(ticks, track.rotation_order)
+            .map_err(|error| format!("FBX Rotation кота: {error}"))?
+            .ok_or_else(|| "FBX-канал Rotation не вернул мотор".to_owned())?;
+        let local = compose_motor(&translation, &rotation, "локальная поза FBX-анимации кота")?;
+        rig.pose
+            .set_local(track.joint_index, local)
             .map_err(|error| format!("не удалось задать позу кости кота: {error}"))?;
     }
     rig.pose
@@ -2325,13 +2575,31 @@ impl RenderScene {
             .ok_or_else(|| "ресурсы сцены не инициализированы".to_owned())?;
         let handles = resources.handles;
         let hero_palette = if let Some(cat) = &resources.cat {
-            animate_cat_rig(
-                &cat.skeleton,
-                &mut self.hero_rig,
-                &cat.mesh_bind_motor,
-                time,
-                moving,
-            )?;
+            let take_kind = if moving && game.phase() != Phase::Menu {
+                CatTakeKind::Walk
+            } else {
+                CatTakeKind::Idle
+            };
+            let mut animated = false;
+            if let Some(takes) = &cat.takes {
+                match animate_cat_take(&cat.skeleton, &mut self.hero_rig, takes, take_kind, time) {
+                    Ok(()) => animated = true,
+                    Err(error) => {
+                        eprintln!(
+                            "iso_rpg: ошибка FBX-анимации кота ({error}); используется процедурная анимация"
+                        );
+                    }
+                }
+            }
+            if !animated {
+                animate_cat_rig(
+                    &cat.skeleton,
+                    &mut self.hero_rig,
+                    &cat.mesh_bind_motor,
+                    time,
+                    moving,
+                )?;
+            }
             cat.handles.palette
         } else {
             animate_rig(
@@ -2641,6 +2909,135 @@ mod tests {
         let mut rig_b = Rig::new(skeleton, content.humanoid_mesh.vertices.len());
         animate_rig(skeleton, &mut rig_b, 0.4, 0.0, true).expect("walk pose b");
         assert_eq!(walk_palette, rig_b.skin.palette());
+    }
+
+    fn cat_sample_world_bounds(cat: &CatAsset, rig: &Rig) -> Result<([f32; 3], [f32; 3]), String> {
+        let palette = rig.skin.palette();
+        let stride = (cat.mesh.vertices.len() / 400).max(1);
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for (index, vertex) in cat.mesh.vertices.iter().enumerate().step_by(stride) {
+            let weights = cat
+                .weights
+                .get(index)
+                .ok_or_else(|| "нет весов для вершины кота".to_owned())?;
+            let skinned = threetone::skinning::skin_vertex(
+                vertex.position,
+                None,
+                None,
+                weights,
+                palette,
+                threetone::skinning::SkinningMode::Lbs,
+            )
+            .map_err(|error| format!("ошибка скиннинга кота: {error}"))?;
+            let world = cat
+                .mesh_bind_motor
+                .apply_point(skinned.position)
+                .map_err(|error| format!("bind-точка кота: {error}"))?;
+            for axis in 0..3 {
+                if !world[axis].is_finite() {
+                    return Err("неконечная точка скиннинга кота".to_owned());
+                }
+                min[axis] = min[axis].min(world[axis]);
+                max[axis] = max[axis].max(world[axis]);
+            }
+        }
+        Ok((min, max))
+    }
+
+    #[test]
+    fn cat_fbx_takes_idle_walk_are_sampled_when_assets_present() {
+        if find_cat_asset_paths().is_none() {
+            return;
+        }
+        let mut arena = ResourceArena::new();
+        let cat = load_cat_asset(&mut arena)
+            .expect("cat loads")
+            .expect("assets exist");
+        let takes = cat
+            .takes
+            .as_ref()
+            .expect("FBX takes Idle/Walk must load from cat_rigged.fbx");
+        assert!(takes.idle.name.to_ascii_lowercase().contains("idle"));
+        assert!(takes.walk.name.to_ascii_lowercase().contains("walk"));
+        assert!(
+            (takes.idle.duration_seconds - 2.0).abs() < 0.01,
+            "Idle duration {}",
+            takes.idle.duration_seconds
+        );
+        assert!(
+            (takes.walk.duration_seconds - 1.0).abs() < 0.01,
+            "Walk duration {}",
+            takes.walk.duration_seconds
+        );
+        assert_eq!(takes.idle.tracks.len(), cat.skeleton.len());
+        assert_eq!(takes.walk.tracks.len(), cat.skeleton.len());
+
+        let mut rig = Rig::new(&cat.skeleton, 0);
+        for (kind, time) in [
+            (CatTakeKind::Idle, 0.0_f32),
+            (CatTakeKind::Idle, 0.55),
+            (CatTakeKind::Idle, 1.4),
+            (CatTakeKind::Walk, 0.0),
+            (CatTakeKind::Walk, 0.25),
+            (CatTakeKind::Walk, 0.5),
+            (CatTakeKind::Walk, 0.75),
+        ] {
+            animate_cat_take(&cat.skeleton, &mut rig, takes, kind, time)
+                .unwrap_or_else(|error| panic!("sample {kind:?} at {time}: {error}"));
+            let (min, max) = cat_sample_world_bounds(&cat, &rig).expect("bounds");
+            let height = max[1] - min[1];
+            assert!(
+                min[1] > -0.2 && max[1] < 1.35 && (0.8..=1.35).contains(&height),
+                "{kind:?} at {time}: cat bounds look broken: min={min:?} max={max:?}"
+            );
+            assert!(
+                (max[0] - min[0]) < 1.6 && (max[2] - min[2]) < 1.6,
+                "{kind:?} at {time}: cat stretched horizontally: {min:?} {max:?}"
+            );
+            assert!(
+                rig.skin
+                    .palette()
+                    .iter()
+                    .all(|motor| motor.multivector().is_finite()),
+                "non-finite palette"
+            );
+        }
+
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Idle, 0.3).expect("idle");
+        let idle_palette: Vec<Motor> = rig.skin.palette().to_vec();
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Walk, 0.3).expect("walk");
+        let walk_palette: Vec<Motor> = rig.skin.palette().to_vec();
+        assert_ne!(
+            idle_palette, walk_palette,
+            "Idle and Walk takes must differ"
+        );
+
+        // Each take must actually animate over time, not freeze on one pose.
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Idle, 0.0).expect("idle 0");
+        let idle_t0: Vec<Motor> = rig.skin.palette().to_vec();
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Idle, 0.55)
+            .expect("idle 0.55");
+        assert_ne!(idle_t0, rig.skin.palette(), "Idle must move between frames");
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Walk, 0.0).expect("walk 0");
+        let walk_t0: Vec<Motor> = rig.skin.palette().to_vec();
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Walk, 0.25)
+            .expect("walk 0.25");
+        assert_ne!(walk_t0, rig.skin.palette(), "Walk must move between frames");
+
+        // Loop wrap-around is deterministic and exact at the wrap point.
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Idle, 0.0).expect("idle 0");
+        let idle_start: Vec<Motor> = rig.skin.palette().to_vec();
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Idle, 2.0).expect("idle 2");
+        assert_eq!(idle_start, rig.skin.palette());
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Walk, 0.0).expect("walk 0");
+        let walk_start: Vec<Motor> = rig.skin.palette().to_vec();
+        animate_cat_take(&cat.skeleton, &mut rig, takes, CatTakeKind::Walk, 1.0).expect("walk 1");
+        assert_eq!(walk_start, rig.skin.palette());
+
+        // Missing/broken animation data is rejected (procedural fallback path).
+        let procedural = SceneContent::build().expect("content").skeleton;
+        assert!(load_cat_takes(&[], &procedural).is_err());
     }
 
     #[test]
