@@ -1498,7 +1498,7 @@ impl AnimationController {
     /// A paused controller keeps sampling the current pose but advances no
     /// player, so no event marker can fire while paused
     /// (`docs/ANIMATION_RESEARCH.md` §4.9).
-    pub const fn set_paused(&mut self, paused: bool) {
+    pub fn set_paused(&mut self, paused: bool) {
         self.playback.paused = paused;
     }
 
