@@ -24,6 +24,7 @@ use crate::profile::{AudioStats, AudioStatsCell};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -97,7 +98,7 @@ type StopFn = unsafe extern "system" fn(*mut c_void) -> HResult;
 type GetCurrentPaddingFn = unsafe extern "system" fn(*mut c_void, *mut Uint32) -> HResult;
 type GetBufferFn = unsafe extern "system" fn(*mut c_void, Uint32, *mut *mut Byte) -> HResult;
 type ReleaseBufferFn = unsafe extern "system" fn(*mut c_void, Uint32, u32) -> HResult;
-type WorkerResult = (Box<dyn AudioProcessor>, Result<(), String>);
+type WorkerResult = (Option<Box<dyn AudioProcessor>>, Result<(), String>);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -254,42 +255,115 @@ impl AudioOutput for WasapiOutput {
         let running = Arc::clone(&self.running);
         let error_slot = Arc::clone(&self.last_error);
         let stats = Arc::clone(&self.stats);
-        let worker = thread::Builder::new()
+        let handoff = Arc::new(Mutex::new(Some(processor)));
+        let worker_handoff = Arc::clone(&handoff);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(0);
+        let spawned = thread::Builder::new()
             .name("3tone-wasapi".into())
             .spawn(move || {
+                let Some(mut processor) = worker_handoff
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                else {
+                    let _ = ready_tx.send(Err("audio processor handoff failed".into()));
+                    return (None, Err("audio processor handoff failed".into()));
+                };
                 // SAFETY: COM is per-thread; this is the first COM call on the worker.
                 let com = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
                 if com != S_OK && com != S_FALSE {
-                    running.store(false, Ordering::Release);
-                    return (processor, Err(hresult_error("CoInitializeEx", com)));
+                    let message = hresult_error("CoInitializeEx", com);
+                    let _ = ready_tx.send(Err(message.clone()));
+                    return (Some(processor), Err(message));
                 }
-                // SAFETY: COM was initialized above and all objects are used on this thread.
-                let result = unsafe { render_loop(spec, &mut *processor, &running, &stats) };
+                let result = unsafe {
+                    render_loop_started(spec, &mut *processor, &running, &stats, &ready_tx)
+                };
                 // SAFETY: matches the CoInitializeEx above, even on the error path.
                 unsafe { CoUninitialize() };
                 running.store(false, Ordering::Release);
                 if let Ok(mut slot) = error_slot.lock() {
                     *slot = result.as_ref().err().cloned();
                 }
-                (processor, result)
-            })
-            .map_err(|error| PlatformError::Backend(error.to_string()))?;
-        self.running.store(true, Ordering::Release);
-        self.worker = Some(worker);
-        Ok(())
+                (Some(processor), result)
+            });
+        let worker = match spawned {
+            Ok(worker) => worker,
+            Err(error) => {
+                if let Some(processor) = handoff.lock().ok().and_then(|mut guard| guard.take()) {
+                    self.processor = Some(processor);
+                }
+                return Err(PlatformError::Backend(format!(
+                    "failed to spawn audio thread: {error}"
+                )));
+            }
+        };
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                self.worker = Some(worker);
+                Ok(())
+            }
+            Ok(Err(message)) => {
+                let _ = self.running.swap(false, Ordering::AcqRel);
+                match worker.join() {
+                    Ok((Some(processor), _)) => self.processor = Some(processor),
+                    Ok((None, _)) => {}
+                    Err(_) => {
+                        if let Ok(mut slot) = self.last_error.lock() {
+                            *slot = Some("WASAPI render thread panicked".into());
+                        }
+                    }
+                }
+                if let Ok(mut slot) = self.last_error.lock() {
+                    if slot.is_none() {
+                        *slot = Some(message.clone());
+                    }
+                }
+                Err(PlatformError::Backend(message))
+            }
+            Err(_) => {
+                let _ = self.running.swap(false, Ordering::AcqRel);
+                let message = match worker.join() {
+                    Ok((Some(processor), Err(error))) => {
+                        self.processor = Some(processor);
+                        error
+                    }
+                    Ok((Some(processor), Ok(()))) => {
+                        self.processor = Some(processor);
+                        "WASAPI startup handshake failed".into()
+                    }
+                    Ok((None, Err(error))) => error,
+                    Ok((None, Ok(()))) => "WASAPI startup handshake failed".into(),
+                    Err(_) => "WASAPI render thread panicked".into(),
+                };
+                if let Ok(mut slot) = self.last_error.lock() {
+                    if slot.is_none() {
+                        *slot = Some(message.clone());
+                    }
+                }
+                Err(PlatformError::Backend(message))
+            }
+        }
     }
 
     fn stop(&mut self) -> Result<(), PlatformError> {
         let was_running = self.running.swap(false, Ordering::AcqRel);
         if let Some(worker) = self.worker.take() {
             match worker.join() {
-                Ok((processor, Ok(()))) => self.processor = Some(processor),
-                Ok((processor, Err(error))) => {
+                Ok((Some(processor), Ok(()))) => self.processor = Some(processor),
+                Ok((Some(processor), Err(error))) => {
                     if let Ok(mut slot) = self.last_error.lock() {
                         *slot = Some(error);
                     }
                     self.processor = Some(processor);
                 }
+                Ok((None, Err(error))) => {
+                    if let Ok(mut slot) = self.last_error.lock() {
+                        *slot = Some(error);
+                    }
+                }
+                Ok((None, Ok(()))) => {}
                 Err(_) => {
                     if let Ok(mut slot) = self.last_error.lock() {
                         *slot = Some("WASAPI render thread panicked".into());
@@ -309,7 +383,7 @@ impl AudioOutput for WasapiOutput {
 
 impl Drop for WasapiOutput {
     fn drop(&mut self) {
-        if self.running.load(Ordering::Acquire) {
+        if self.running.load(Ordering::Acquire) || self.worker.is_some() {
             let _ = self.stop();
         }
     }
@@ -317,23 +391,48 @@ impl Drop for WasapiOutput {
 
 /// Open the default render endpoint, configure shared-mode float32 output, and push
 /// frames until the owner signals stop. All allocations happen before the loop.
-unsafe fn render_loop(
+unsafe fn render_loop_started(
     spec: AudioSpec,
     processor: &mut dyn AudioProcessor,
     running: &AtomicBool,
     stats: &AudioStatsCell,
+    ready: &mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
-    let enumerator = create_enumerator()?;
-    let client = get_audio_client(enumerator)?;
-    com_release(enumerator);
+    let enumerator = match create_enumerator() {
+        Ok(enumerator) => enumerator,
+        Err(error) => {
+            let _ = ready.send(Err(error.clone()));
+            return Err(error);
+        }
+    };
+    let client = match get_audio_client(enumerator) {
+        Ok(client) => {
+            com_release(enumerator);
+            client
+        }
+        Err(error) => {
+            com_release(enumerator);
+            let _ = ready.send(Err(error.clone()));
+            return Err(error);
+        }
+    };
 
     let mut session = match open_session(spec, processor, client) {
         Ok(session) => session,
         Err(error) => {
             com_release(client);
+            let _ = ready.send(Err(error.clone()));
             return Err(error);
         }
     };
+    running.store(true, Ordering::Release);
+    if ready.send(Ok(())).is_err() {
+        running.store(false, Ordering::Release);
+        (session.stop)(session.client);
+        com_release(session.render_client);
+        com_release(session.client);
+        return Err("WASAPI startup handshake cancelled".into());
+    }
     let result = pump(&mut session, running, stats);
     (session.stop)(session.client);
     com_release(session.render_client);

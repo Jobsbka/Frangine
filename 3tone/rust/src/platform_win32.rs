@@ -180,6 +180,9 @@ extern "system" {
     fn ReleaseDC(window: HWND, device: HDC) -> c_int;
     fn AdjustWindowRectEx(rect: *mut Rect, style: c_uint, menu: c_int, style_ex: c_uint) -> c_int;
     fn GetClientRect(window: HWND, rect: *mut Rect) -> c_int;
+    fn SetCapture(window: HWND) -> HWND;
+    fn ReleaseCapture() -> c_int;
+    fn GetCapture() -> HWND;
 }
 
 #[link(name = "kernel32")]
@@ -279,6 +282,7 @@ pub struct Win32Window {
     title: String,
     size: [u32; 2],
     open: bool,
+    mouse_buttons_down: u32,
 }
 
 /// Computes outer window dimensions such that the client area is exactly `width × height`.
@@ -424,6 +428,7 @@ impl Win32Window {
                 title: title.into(),
                 size,
                 open: true,
+                mouse_buttons_down: 0,
             })
         }
     }
@@ -462,7 +467,16 @@ impl Window for Win32Window {
             match message.message {
                 WM_CLOSE | WM_DESTROY => self.open = false,
                 WM_SETFOCUS => events.push(InputEvent::Focused(true)),
-                WM_KILLFOCUS => events.push(InputEvent::Focused(false)),
+                WM_KILLFOCUS => {
+                    self.mouse_buttons_down = 0;
+                    // SAFETY: release only our own capture.
+                    unsafe {
+                        if GetCapture() == self.hwnd {
+                            ReleaseCapture();
+                        }
+                    }
+                    events.push(InputEvent::Focused(false));
+                }
                 WM_SIZE => {
                     let width = (message.l_param as u32) & 0xFFFF;
                     let height = ((message.l_param as u32) >> 16) & 0xFFFF;
@@ -486,30 +500,84 @@ impl Window for Win32Window {
                         });
                     }
                 }
-                WM_LBUTTONDOWN => events.push(InputEvent::MouseButton {
-                    code: 0,
-                    state: ButtonState::Pressed,
-                }),
-                WM_LBUTTONUP => events.push(InputEvent::MouseButton {
-                    code: 0,
-                    state: ButtonState::Released,
-                }),
-                WM_RBUTTONDOWN => events.push(InputEvent::MouseButton {
-                    code: 1,
-                    state: ButtonState::Pressed,
-                }),
-                WM_RBUTTONUP => events.push(InputEvent::MouseButton {
-                    code: 1,
-                    state: ButtonState::Released,
-                }),
-                WM_MBUTTONDOWN => events.push(InputEvent::MouseButton {
-                    code: 2,
-                    state: ButtonState::Pressed,
-                }),
-                WM_MBUTTONUP => events.push(InputEvent::MouseButton {
-                    code: 2,
-                    state: ButtonState::Released,
-                }),
+                WM_LBUTTONDOWN => {
+                    self.mouse_buttons_down |= 1 << 0;
+                    // SAFETY: `self.hwnd` is a live window owned by this struct.
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    events.push(InputEvent::MouseButton {
+                        code: 0,
+                        state: ButtonState::Pressed,
+                    });
+                }
+                WM_LBUTTONUP => {
+                    self.mouse_buttons_down &= !(1 << 0);
+                    if self.mouse_buttons_down == 0 {
+                        // SAFETY: release only our own capture.
+                        unsafe {
+                            if GetCapture() == self.hwnd {
+                                ReleaseCapture();
+                            }
+                        }
+                    }
+                    events.push(InputEvent::MouseButton {
+                        code: 0,
+                        state: ButtonState::Released,
+                    });
+                }
+                WM_RBUTTONDOWN => {
+                    self.mouse_buttons_down |= 1 << 1;
+                    // SAFETY: `self.hwnd` is a live window owned by this struct.
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    events.push(InputEvent::MouseButton {
+                        code: 1,
+                        state: ButtonState::Pressed,
+                    });
+                }
+                WM_RBUTTONUP => {
+                    self.mouse_buttons_down &= !(1 << 1);
+                    if self.mouse_buttons_down == 0 {
+                        // SAFETY: release only our own capture.
+                        unsafe {
+                            if GetCapture() == self.hwnd {
+                                ReleaseCapture();
+                            }
+                        }
+                    }
+                    events.push(InputEvent::MouseButton {
+                        code: 1,
+                        state: ButtonState::Released,
+                    });
+                }
+                WM_MBUTTONDOWN => {
+                    self.mouse_buttons_down |= 1 << 2;
+                    // SAFETY: `self.hwnd` is a live window owned by this struct.
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    events.push(InputEvent::MouseButton {
+                        code: 2,
+                        state: ButtonState::Pressed,
+                    });
+                }
+                WM_MBUTTONUP => {
+                    self.mouse_buttons_down &= !(1 << 2);
+                    if self.mouse_buttons_down == 0 {
+                        // SAFETY: release only our own capture.
+                        unsafe {
+                            if GetCapture() == self.hwnd {
+                                ReleaseCapture();
+                            }
+                        }
+                    }
+                    events.push(InputEvent::MouseButton {
+                        code: 2,
+                        state: ButtonState::Released,
+                    });
+                }
                 WM_MOUSEMOVE => {
                     let packed = message.l_param as u32;
                     let x = i32::from((packed & 0xFFFF) as u16 as i16);

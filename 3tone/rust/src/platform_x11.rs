@@ -288,8 +288,14 @@ extern "C" {
     fn XFlush(display: *mut c_void) -> c_int;
     fn XPending(display: *mut c_void) -> c_int;
     fn XNextEvent(display: *mut c_void, event: *mut XEvent) -> c_int;
+    fn XPeekEvent(display: *mut c_void, event: *mut XEvent) -> c_int;
     fn XLookupKeysym(event: *mut XKeyEvent, index: c_int) -> c_ulong;
     fn XFree(data: *mut c_void) -> c_int;
+    fn XkbSetDetectableAutoRepeat(
+        display: *mut c_void,
+        detectable: c_int,
+        supported_rtrn: *mut c_int,
+    ) -> c_int;
 }
 
 #[link(name = "GL")]
@@ -331,6 +337,11 @@ impl X11Connection {
                 "XOpenDisplay failed; is DISPLAY set?".into(),
             ));
         }
+        // SAFETY: `display` is a live X11 connection and the out-pointer is writable.
+        unsafe {
+            let mut supported = 0;
+            let _ = XkbSetDetectableAutoRepeat(display, 1, &mut supported);
+        }
         Ok(Self {
             display: DisplayHandle(display),
         })
@@ -350,8 +361,8 @@ impl Drop for X11Connection {
     }
 }
 
-fn title_cstring(title: &str) -> CString {
-    CString::new(title).unwrap_or_else(|_| CString::new("3Tone").unwrap_or_default())
+fn title_cstring(title: &str) -> Result<CString, PlatformError> {
+    CString::new(title).map_err(|_| PlatformError::InvalidConfig)
 }
 
 fn configure_window(
@@ -359,7 +370,7 @@ fn configure_window(
     window: XWindow,
     title: &str,
 ) -> Result<(XAtom, XAtom), PlatformError> {
-    let c_title = title_cstring(title);
+    let c_title = title_cstring(title)?;
     // SAFETY: all pointers are valid for the duration of their calls; the window is live.
     unsafe {
         XStoreName(display, window, c_title.as_ptr());
@@ -561,6 +572,26 @@ impl X11Window {
                 match event.kind {
                     KEY_PRESS | KEY_RELEASE => {
                         let mut key = event.key;
+                        if event.kind == KEY_RELEASE {
+                            let mut next = XEvent { pad: [0; 24] };
+                            let has_next =
+                                XPending(display) > 0 && XPeekEvent(display, &mut next) == 0;
+                            if has_next {
+                                let next_kind = next.kind;
+                                if next_kind == KEY_PRESS
+                                    && is_x11_auto_repeat_pair(
+                                        key_event_identity(&key),
+                                        next_kind,
+                                        key_event_identity(&next.key),
+                                    )
+                                {
+                                    // Consume the synthetic KeyPress paired with an auto-repeat KeyRelease.
+                                    let mut consumed = XEvent { pad: [0; 24] };
+                                    XNextEvent(display, &mut consumed);
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(code) = keysym_to_key(XLookupKeysym(&mut key, 0)) {
                             events.push(InputEvent::Key {
                                 code,
@@ -829,6 +860,32 @@ impl Drop for GlxContext {
 
 /// Translate an X11 `KeySym` into the GLFW-compatible numeric key codes used by the
 /// engine's portable input layer (`headless::keys`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct KeyEventIdentity {
+    window: XWindow,
+    keycode: c_uint,
+    time: c_ulong,
+}
+
+fn key_event_identity(event: &XKeyEvent) -> KeyEventIdentity {
+    KeyEventIdentity {
+        window: event.window,
+        keycode: event.keycode,
+        time: event.time,
+    }
+}
+
+fn is_x11_auto_repeat_pair(
+    release: KeyEventIdentity,
+    next_kind: c_int,
+    next: KeyEventIdentity,
+) -> bool {
+    next_kind == KEY_PRESS
+        && release.window == next.window
+        && release.keycode == next.keycode
+        && release.time == next.time
+}
+
 fn keysym_to_key(keysym: c_ulong) -> Option<i32> {
     let sym = u32::try_from(keysym).ok()?;
     if let Ok(byte) = u8::try_from(sym) {
@@ -926,5 +983,41 @@ mod tests {
         assert_eq!(keysym_to_key(0xffe1), Some(340)); // Left shift
         assert_eq!(keysym_to_key(0xffbe), Some(290)); // F1
         assert_eq!(keysym_to_key(0x1234), None);
+    }
+
+    #[test]
+    fn auto_repeat_pair_requires_matching_press_identity() {
+        let release = KeyEventIdentity {
+            window: 10,
+            keycode: 38,
+            time: 1234,
+        };
+        let matching_press = KeyEventIdentity {
+            window: 10,
+            keycode: 38,
+            time: 1234,
+        };
+        assert!(is_x11_auto_repeat_pair(release, KEY_PRESS, matching_press));
+        assert!(!is_x11_auto_repeat_pair(
+            release,
+            KEY_RELEASE,
+            matching_press
+        ));
+        assert!(!is_x11_auto_repeat_pair(
+            release,
+            KEY_PRESS,
+            KeyEventIdentity {
+                time: 9999,
+                ..matching_press
+            }
+        ));
+        assert!(!is_x11_auto_repeat_pair(
+            release,
+            KEY_PRESS,
+            KeyEventIdentity {
+                keycode: 39,
+                ..matching_press
+            }
+        ));
     }
 }

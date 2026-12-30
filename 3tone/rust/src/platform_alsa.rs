@@ -180,7 +180,7 @@ fn pump_audio(
     Ok(())
 }
 
-type WorkerResult = (Box<dyn AudioProcessor>, Result<(), String>);
+type WorkerResult = (Option<Box<dyn AudioProcessor>>, Result<(), String>);
 
 /// ALSA playback output. The processor moves to the worker thread during `start` and is
 /// returned to the owner on `stop`, so the same device object can be restarted.
@@ -271,26 +271,41 @@ impl AudioOutput for AlsaOutput {
         let worker_running = Arc::clone(&running);
         let error_slot = Arc::clone(&self.last_error);
         let stats = Arc::clone(&self.stats);
-        running.store(true, Ordering::Release);
+        let handoff = Arc::new(Mutex::new(Some(processor)));
+        let worker_handoff = Arc::clone(&handoff);
         let spawned = thread::Builder::new()
             .name("3tone-alsa".into())
             .spawn(move || {
+                let Some(mut processor) = worker_handoff
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                else {
+                    worker_running.store(false, Ordering::Release);
+                    if let Ok(mut slot) = error_slot.lock() {
+                        *slot = Some("audio processor handoff failed".into());
+                    }
+                    return (None, Err("audio processor handoff failed".into()));
+                };
                 let result = pump_audio(pcm, buffer, processor.as_mut(), &worker_running, &stats);
                 worker_running.store(false, Ordering::Release);
                 if let Ok(mut slot) = error_slot.lock() {
                     *slot = result.as_ref().err().cloned();
                 }
-                (processor, result)
+                (Some(processor), result)
             });
         let worker = match spawned {
             Ok(worker) => worker,
             Err(error) => {
-                running.store(false, Ordering::Release);
+                if let Some(processor) = handoff.lock().ok().and_then(|mut guard| guard.take()) {
+                    self.processor = Some(processor);
+                }
                 return Err(PlatformError::Backend(format!(
                     "failed to spawn audio thread: {error}"
                 )));
             }
         };
+        running.store(true, Ordering::Release);
         self.worker = Some(worker);
         Ok(())
     }
@@ -299,13 +314,19 @@ impl AudioOutput for AlsaOutput {
         let was_running = self.running.swap(false, Ordering::AcqRel);
         if let Some(worker) = self.worker.take() {
             match worker.join() {
-                Ok((processor, Ok(()))) => self.processor = Some(processor),
-                Ok((processor, Err(error))) => {
+                Ok((Some(processor), Ok(()))) => self.processor = Some(processor),
+                Ok((Some(processor), Err(error))) => {
                     if let Ok(mut slot) = self.last_error.lock() {
                         *slot = Some(error);
                     }
                     self.processor = Some(processor);
                 }
+                Ok((None, Err(error))) => {
+                    if let Ok(mut slot) = self.last_error.lock() {
+                        *slot = Some(error);
+                    }
+                }
+                Ok((None, Ok(()))) => {}
                 Err(_) => {
                     if let Ok(mut slot) = self.last_error.lock() {
                         *slot = Some("ALSA audio thread panicked".into());
