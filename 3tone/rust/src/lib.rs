@@ -70,6 +70,7 @@ pub mod types;
 pub mod ui;
 pub mod ui_core;
 pub mod ui_dock;
+pub mod ui_dock_ui;
 pub mod ui_ga;
 pub mod ui_hud;
 pub mod ui_hud_anim;

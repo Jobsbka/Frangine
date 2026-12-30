@@ -25,8 +25,19 @@
 //!   and reject non-finite ratios with [`DockError::InvalidRatio`].
 //! - JSON parsing is strict: finite ratios outside the inclusive range are rejected
 //!   with [`DockError::InvalidRatio`].
-//! - Split ratios are immutable after creation in this version (there are no stable
-//!   splitter ids); change them by re-splitting or loading JSON.
+//! - [`DockLayout::set_split_ratio`] addresses a split by its tree path (empty path is
+//!   the root; `false` is `first`, `true` is `second`), clamps finite ratios into
+//!   [`MIN_RATIO`]`..=`[`MAX_RATIO`], and rejects non-finite ratios with
+//!   [`DockError::InvalidRatio`]. Unknown paths fail with [`DockError::UnknownSplit`]
+//!   without mutation.
+//!
+//! # Splitter policy
+//! - [`DockLayout::splitter_handles`] traverses splits depth-first (`first` before
+//!   `second`) and returns a [`DockSplitter`] for each split in pre-order.
+//! - Each handle is a thin logical-pixel band of thickness [`SPLITTER_THICKNESS`]
+//!   centered on the split boundary and spanning the full parent extent on the
+//!   perpendicular axis. It always lies inside its parent rectangle because the split
+//!   position keeps at least [`MIN_LEAF_SIZE`] on both sides.
 //!
 //! # Layout policy
 //! - A non-empty tree requires a finite valid viewport at least [`MIN_LEAF_SIZE`]
@@ -118,6 +129,9 @@ pub const MAX_RATIO: f32 = 0.9;
 /// Minimum logical extent of a leaf along both axes during layout.
 pub const MIN_LEAF_SIZE: f32 = 8.0;
 
+/// Thickness in logical pixels of a splitter hit/draw band centered on a split boundary.
+pub const SPLITTER_THICKNESS: f32 = 6.0;
+
 /// Current JSON schema version.
 pub const DOCK_SCHEMA: u64 = 1;
 
@@ -140,6 +154,8 @@ pub enum DockError {
     NotFloating(PanelId),
     /// The panel exists in the floating list, but the operation requires a docked tab.
     NotDocked(PanelId),
+    /// A tree path does not name a split node (empty path names the root).
+    UnknownSplit(Vec<bool>),
     /// A rectangle is non-finite, inverted, or does not have positive width and height.
     InvalidRect,
     /// A split ratio is non-finite or outside [`MIN_RATIO`]`..=`[`MAX_RATIO`].
@@ -184,6 +200,7 @@ impl fmt::Display for DockError {
             Self::PanelAlreadyOpen(panel) => write!(f, "dock panel {panel} is already open"),
             Self::NotFloating(panel) => write!(f, "dock panel {panel} is not floating"),
             Self::NotDocked(panel) => write!(f, "dock panel {panel} is not docked"),
+            Self::UnknownSplit(path) => write!(f, "unknown dock split path {path:?}"),
             Self::InvalidRect => {
                 f.write_str("invalid dock rectangle: expected finite positive width and height")
             }
@@ -342,6 +359,23 @@ pub struct DockPlacement {
     pub tabs: Vec<PanelId>,
     /// Index of the active tab in `tabs`.
     pub active: usize,
+}
+
+/// Splitter handle produced by [`DockLayout::splitter_handles`].
+///
+/// `path` addresses the split node in the tree (`false` = `first`, `true` = `second`,
+/// empty = root). `rect` is the logical-pixel handle band centered on the split
+/// boundary with thickness [`SPLITTER_THICKNESS`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockSplitter {
+    /// Tree path from the root to the split node.
+    pub path: Vec<bool>,
+    /// Split axis.
+    pub dir: SplitDir,
+    /// Logical-pixel hit/draw band around the split boundary.
+    pub rect: Rect,
+    /// Current split ratio.
+    pub ratio: f32,
 }
 
 /// Private binary split-tree node.
@@ -1147,22 +1181,123 @@ impl DockLayout {
     /// split ratios with a minimum leaf extent of [`MIN_LEAF_SIZE`]; floating panels
     /// are not included.
     pub fn layout(&self, viewport: Rect) -> Result<Vec<DockPlacement>, DockError> {
-        viewport.validate().map_err(|_| DockError::InvalidRect)?;
+        validate_layout_viewport(viewport, self.root.is_some())?;
         let Some(root) = &self.root else {
             return Ok(Vec::new());
         };
-        let width = viewport.width();
-        let height = viewport.height();
-        if !width.is_finite()
-            || !height.is_finite()
-            || width < MIN_LEAF_SIZE
-            || height < MIN_LEAF_SIZE
-        {
-            return Err(DockError::InvalidGeometry);
-        }
         let mut placements = Vec::new();
         layout_node(root, viewport, &mut placements)?;
         Ok(placements)
+    }
+
+    /// Compute splitter handles for `viewport` in deterministic pre-order.
+    ///
+    /// Traversal visits a split before its `first` subtree and then its `second`
+    /// subtree. Each handle band is [`SPLITTER_THICKNESS`] logical pixels thick,
+    /// centered on the split boundary, and spans the parent split rectangle on the
+    /// perpendicular axis. An empty tree returns no handles after validating that
+    /// `viewport` is a finite ordered rectangle; a non-empty tree additionally requires
+    /// the viewport to be at least [`MIN_LEAF_SIZE`] on both axes.
+    pub fn splitter_handles(&self, viewport: Rect) -> Result<Vec<DockSplitter>, DockError> {
+        validate_layout_viewport(viewport, self.root.is_some())?;
+        let Some(root) = &self.root else {
+            return Ok(Vec::new());
+        };
+        let mut handles = Vec::new();
+        let mut path = Vec::new();
+        collect_splitters(root, viewport, &mut path, &mut handles)?;
+        Ok(handles)
+    }
+
+    /// Return the parent rectangle of the split addressed by `path`.
+    ///
+    /// The path is a sequence of child selectors from the root (`false` = `first`,
+    /// `true` = `second`); an empty path addresses the root split. Unknown paths and
+    /// paths that end on a leaf return [`DockError::UnknownSplit`] without mutation.
+    /// The viewport is validated with the same policy as [`DockLayout::layout`].
+    pub fn split_rect_for_path(&self, viewport: Rect, path: &[bool]) -> Result<Rect, DockError> {
+        validate_layout_viewport(viewport, self.root.is_some())?;
+        let Some(root) = &self.root else {
+            return Err(DockError::UnknownSplit(path.to_vec()));
+        };
+        let mut node = root;
+        let mut rect = viewport;
+        for step in path {
+            let Node::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } = node
+            else {
+                return Err(DockError::UnknownSplit(path.to_vec()));
+            };
+            if !(MIN_RATIO..=MAX_RATIO).contains(ratio) {
+                return Err(DockError::InvalidRatio(*ratio));
+            }
+            let (first_rect, second_rect) = split_rect(rect, *dir, *ratio)?;
+            if *step {
+                node = second;
+                rect = second_rect;
+            } else {
+                node = first;
+                rect = first_rect;
+            }
+        }
+        match node {
+            Node::Split { .. } => Ok(rect),
+            Node::Leaf { .. } => Err(DockError::UnknownSplit(path.to_vec())),
+        }
+    }
+
+    /// Change the ratio of the split addressed by `path`.
+    ///
+    /// Finite ratios are clamped into [`MIN_RATIO`]`..=`[`MAX_RATIO`]; non-finite
+    /// ratios fail with [`DockError::InvalidRatio`]. Unknown paths, paths that end on a
+    /// leaf, and layouts without a split fail with [`DockError::UnknownSplit`]. Errors
+    /// never mutate the layout.
+    pub fn set_split_ratio(&mut self, path: &[bool], ratio: f32) -> Result<(), DockError> {
+        let clamped = clamp_ratio(ratio)?;
+        let Some(root) = self.root.as_mut() else {
+            return Err(DockError::UnknownSplit(path.to_vec()));
+        };
+        set_ratio_in_node(root, path, path, clamped)
+    }
+
+    /// Hit-test the docked leaf containing `point` in `viewport`.
+    ///
+    /// Returns `Ok(None)` when the tree has no docked leaves or the point lies outside
+    /// all leaf rectangles. Leaf edges are inclusive; if a point lies on a shared edge
+    /// the first leaf in traversal order wins. Floating panels are excluded because
+    /// they are not part of the split tree. A non-finite point or invalid viewport is
+    /// an error; a non-finite tree geometry (for example a viewport smaller than
+    /// [`MIN_LEAF_SIZE`]) fails with [`DockError::InvalidGeometry`].
+    pub fn leaf_at(&self, viewport: Rect, point: Vec2) -> Result<Option<DockPlacement>, DockError> {
+        if !point.is_finite() {
+            return Err(DockError::InvalidGeometry);
+        }
+        let placements = self.layout(viewport)?;
+        Ok(placements
+            .into_iter()
+            .find(|placement| placement.rect.contains(point)))
+    }
+
+    /// Move an existing floating panel to a new validated logical-pixel rectangle.
+    ///
+    /// The panel must be floating; docked panels fail with [`DockError::NotFloating`]
+    /// and unknown panels with [`DockError::UnknownPanel`]. Non-finite, inverted, or
+    /// zero-area rectangles fail with [`DockError::InvalidRect`]. Focus and list order
+    /// are unchanged and errors never mutate the layout.
+    pub fn set_floating_rect(&mut self, panel: PanelId, rect: Rect) -> Result<(), DockError> {
+        if self.is_docked(panel) {
+            return Err(DockError::NotFloating(panel));
+        }
+        let Some(entry) = self.floating.iter_mut().find(|entry| entry.panel == panel) else {
+            return Err(DockError::UnknownPanel(panel));
+        };
+        let rect = validate_positive_rect(rect)?;
+        entry.rect = rect;
+        Ok(())
     }
 
     /// Verify all structural invariants of the layout.
@@ -1272,6 +1407,104 @@ impl DockLayout {
     pub fn from_json_str(text: &str) -> Result<Self, DockError> {
         let value = json::parse(text).map_err(DockError::from)?;
         Self::from_json(&value)
+    }
+}
+
+fn validate_layout_viewport(viewport: Rect, has_root: bool) -> Result<(), DockError> {
+    viewport.validate().map_err(|_| DockError::InvalidRect)?;
+    if !has_root {
+        return Ok(());
+    }
+    let width = viewport.width();
+    let height = viewport.height();
+    if !width.is_finite() || !height.is_finite() || width < MIN_LEAF_SIZE || height < MIN_LEAF_SIZE
+    {
+        return Err(DockError::InvalidGeometry);
+    }
+    Ok(())
+}
+
+fn collect_splitters(
+    node: &Node,
+    rect: Rect,
+    path: &mut Vec<bool>,
+    out: &mut Vec<DockSplitter>,
+) -> Result<(), DockError> {
+    match node {
+        Node::Leaf { .. } => Ok(()),
+        Node::Split {
+            dir,
+            ratio,
+            first,
+            second,
+        } => {
+            if !(MIN_RATIO..=MAX_RATIO).contains(ratio) {
+                return Err(DockError::InvalidRatio(*ratio));
+            }
+            let (first_rect, second_rect) = split_rect(rect, *dir, *ratio)?;
+            let handle_rect = splitter_handle_rect(rect, *dir, first_rect)?;
+            out.push(DockSplitter {
+                path: path.clone(),
+                dir: *dir,
+                rect: handle_rect,
+                ratio: *ratio,
+            });
+            path.push(false);
+            collect_splitters(first, first_rect, path, out)?;
+            let Some(last) = path.last_mut() else {
+                return Err(DockError::InvalidGeometry);
+            };
+            *last = true;
+            collect_splitters(second, second_rect, path, out)?;
+            path.pop();
+            Ok(())
+        }
+    }
+}
+
+fn splitter_handle_rect(parent: Rect, dir: SplitDir, first_rect: Rect) -> Result<Rect, DockError> {
+    let half = SPLITTER_THICKNESS * 0.5;
+    match dir {
+        SplitDir::Horizontal => {
+            let boundary = first_rect.max.x;
+            Rect::new(
+                Vec2::new(boundary - half, parent.min.y),
+                Vec2::new(boundary + half, parent.max.y),
+            )
+            .map_err(|_| DockError::InvalidGeometry)
+        }
+        SplitDir::Vertical => {
+            let boundary = first_rect.max.y;
+            Rect::new(
+                Vec2::new(parent.min.x, boundary - half),
+                Vec2::new(parent.max.x, boundary + half),
+            )
+            .map_err(|_| DockError::InvalidGeometry)
+        }
+    }
+}
+
+fn set_ratio_in_node(
+    node: &mut Node,
+    remaining: &[bool],
+    full_path: &[bool],
+    ratio: f32,
+) -> Result<(), DockError> {
+    match node {
+        Node::Leaf { .. } => Err(DockError::UnknownSplit(full_path.to_vec())),
+        Node::Split {
+            ratio: slot,
+            first,
+            second,
+            ..
+        } => match remaining.split_first() {
+            None => {
+                *slot = ratio;
+                Ok(())
+            }
+            Some((false, rest)) => set_ratio_in_node(first, rest, full_path, ratio),
+            Some((true, rest)) => set_ratio_in_node(second, rest, full_path, ratio),
+        },
     }
 }
 
@@ -2900,5 +3133,300 @@ mod tests {
         );
         assert_eq!(SplitDir::Horizontal.to_string(), "horizontal");
         assert_eq!(SplitDir::Vertical.as_str(), "vertical");
+    }
+
+    #[test]
+    fn splitter_handles_are_deterministic_and_cover_nested_splits() {
+        let mut dock = DockLayout::new();
+        dock.open_panel(p(1)).unwrap();
+        dock.split_leaf(p(1), SplitDir::Horizontal, 0.5, p(2))
+            .unwrap();
+        dock.split_leaf(p(2), SplitDir::Vertical, 0.25, p(3))
+            .unwrap();
+        let viewport = rect(0.0, 0.0, 1000.0, 800.0);
+        let handles = dock.splitter_handles(viewport).unwrap();
+        assert_eq!(handles.len(), 2);
+        assert_eq!(handles[0].path, Vec::<bool>::new());
+        assert_eq!(handles[0].dir, SplitDir::Horizontal);
+        assert_eq!(handles[0].ratio, 0.5);
+        assert_rect_close(
+            handles[0].rect,
+            rect(
+                500.0 - SPLITTER_THICKNESS * 0.5,
+                0.0,
+                500.0 + SPLITTER_THICKNESS * 0.5,
+                800.0,
+            ),
+        );
+        assert_eq!(handles[1].path, vec![true]);
+        assert_eq!(handles[1].dir, SplitDir::Vertical);
+        assert_eq!(handles[1].ratio, 0.25);
+        assert_rect_close(
+            handles[1].rect,
+            rect(
+                500.0,
+                200.0 - SPLITTER_THICKNESS * 0.5,
+                1000.0,
+                200.0 + SPLITTER_THICKNESS * 0.5,
+            ),
+        );
+        assert_eq!(dock.splitter_handles(viewport).unwrap(), handles);
+        assert_eq!(
+            dock.layout(viewport).unwrap(),
+            dock.layout(viewport).unwrap()
+        );
+        for handle in &handles {
+            assert!(viewport.contains_rect(handle.rect));
+        }
+        let json_before = dock.to_json_str().unwrap();
+        assert_eq!(json_before, dock.to_json_str().unwrap());
+
+        let empty = DockLayout::new();
+        assert_eq!(
+            empty.splitter_handles(rect(0.0, 0.0, 0.0, 0.0)),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            empty.splitter_handles(Rect {
+                min: Vec2::new(0.0, 0.0),
+                max: Vec2::new(f32::NAN, 10.0),
+            }),
+            Err(DockError::InvalidRect)
+        );
+        assert_eq!(
+            dock.splitter_handles(rect(0.0, 0.0, 4.0, 100.0)),
+            Err(DockError::InvalidGeometry)
+        );
+        let mut single = DockLayout::new();
+        single.open_panel(p(1)).unwrap();
+        assert_eq!(single.splitter_handles(viewport), Ok(Vec::new()));
+        assert_eq!(dock.split_rect_for_path(viewport, &[]), Ok(viewport));
+        assert_eq!(
+            dock.split_rect_for_path(viewport, &[true]),
+            Ok(rect(500.0, 0.0, 1000.0, 800.0))
+        );
+        assert_eq!(
+            dock.split_rect_for_path(viewport, &[false]),
+            Err(DockError::UnknownSplit(vec![false]))
+        );
+        assert_eq!(
+            empty.split_rect_for_path(viewport, &[]),
+            Err(DockError::UnknownSplit(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn set_split_ratio_updates_layout_clamps_and_rejects_without_mutation() {
+        let mut dock = DockLayout::new();
+        dock.open_panel(p(1)).unwrap();
+        dock.split_leaf(p(1), SplitDir::Horizontal, 0.5, p(2))
+            .unwrap();
+        dock.split_leaf(p(2), SplitDir::Vertical, 0.25, p(3))
+            .unwrap();
+        let viewport = rect(0.0, 0.0, 1000.0, 800.0);
+
+        dock.set_split_ratio(&[], 0.3).unwrap();
+        let placements = dock.layout(viewport).unwrap();
+        assert_rect_close(placements[0].rect, rect(0.0, 0.0, 300.0, 800.0));
+        assert_rect_close(placements[1].rect, rect(300.0, 0.0, 1000.0, 200.0));
+
+        dock.set_split_ratio(&[true], 0.6).unwrap();
+        let placements = dock.layout(viewport).unwrap();
+        assert_rect_close(placements[1].rect, rect(300.0, 0.0, 1000.0, 480.0));
+        assert_rect_close(placements[2].rect, rect(300.0, 480.0, 1000.0, 800.0));
+        let handles = dock.splitter_handles(viewport).unwrap();
+        assert_rect_close(
+            handles[1].rect,
+            rect(
+                300.0,
+                480.0 - SPLITTER_THICKNESS * 0.5,
+                1000.0,
+                480.0 + SPLITTER_THICKNESS * 0.5,
+            ),
+        );
+
+        dock.set_split_ratio(&[], -1.0).unwrap();
+        assert_rect_close(
+            dock.layout(viewport).unwrap()[0].rect,
+            rect(0.0, 0.0, 100.0, 800.0),
+        );
+        dock.set_split_ratio(&[], 5.0).unwrap();
+        assert_rect_close(
+            dock.layout(viewport).unwrap()[0].rect,
+            rect(0.0, 0.0, 900.0, 800.0),
+        );
+
+        let before = dock.to_json_str().unwrap();
+        assert!(matches!(
+            dock.set_split_ratio(&[], f32::NAN),
+            Err(DockError::InvalidRatio(value)) if value.is_nan()
+        ));
+        assert!(matches!(
+            dock.set_split_ratio(&[], f32::INFINITY),
+            Err(DockError::InvalidRatio(_))
+        ));
+        assert_eq!(
+            dock.set_split_ratio(&[false], 0.5),
+            Err(DockError::UnknownSplit(vec![false]))
+        );
+        assert_eq!(
+            dock.set_split_ratio(&[true, true], 0.5),
+            Err(DockError::UnknownSplit(vec![true, true]))
+        );
+        assert_eq!(before, dock.to_json_str().unwrap());
+        assert_eq!(dock.validate(), Ok(()));
+
+        let restored = DockLayout::from_json_str(&before).unwrap();
+        assert_eq!(
+            restored.layout(viewport).unwrap(),
+            dock.layout(viewport).unwrap()
+        );
+        assert_eq!(
+            restored.splitter_handles(viewport).unwrap(),
+            dock.splitter_handles(viewport).unwrap()
+        );
+
+        let mut leaf_only = DockLayout::new();
+        leaf_only.open_panel(p(1)).unwrap();
+        let leaf_before = leaf_only.to_json_str().unwrap();
+        assert_eq!(
+            leaf_only.set_split_ratio(&[], 0.5),
+            Err(DockError::UnknownSplit(Vec::new()))
+        );
+        assert_eq!(leaf_before, leaf_only.to_json_str().unwrap());
+        let mut empty = DockLayout::new();
+        assert_eq!(
+            empty.set_split_ratio(&[], 0.5),
+            Err(DockError::UnknownSplit(Vec::new()))
+        );
+    }
+
+    #[test]
+    fn leaf_at_hit_tests_leaves_and_excludes_floating() {
+        let mut dock = DockLayout::new();
+        dock.open_panel(p(1)).unwrap();
+        dock.split_leaf(p(1), SplitDir::Horizontal, 0.5, p(2))
+            .unwrap();
+        let viewport = rect(0.0, 0.0, 1000.0, 800.0);
+        let left = dock.leaf_at(viewport, Vec2::new(100.0, 100.0)).unwrap();
+        assert_eq!(left.as_ref().map(|leaf| leaf.panel), Some(p(1)));
+        assert_rect_close(
+            left.map(|leaf| leaf.rect).unwrap_or_default(),
+            rect(0.0, 0.0, 500.0, 800.0),
+        );
+        let right = dock.leaf_at(viewport, Vec2::new(600.0, 100.0)).unwrap();
+        assert_eq!(right.as_ref().map(|leaf| leaf.panel), Some(p(2)));
+        assert_eq!(
+            dock.leaf_at(viewport, Vec2::new(500.0, 100.0))
+                .unwrap()
+                .map(|leaf| leaf.panel),
+            Some(p(1))
+        );
+        assert_eq!(
+            dock.leaf_at(viewport, Vec2::new(-1.0, 100.0)).unwrap(),
+            None
+        );
+        assert_eq!(
+            dock.leaf_at(viewport, Vec2::new(100.0, 900.0)).unwrap(),
+            None
+        );
+
+        dock.float_panel(p(2), rect(10.0, 10.0, 210.0, 210.0))
+            .unwrap();
+        let under_floating = dock.leaf_at(viewport, Vec2::new(50.0, 50.0)).unwrap();
+        assert_eq!(
+            under_floating.map(|leaf| leaf.panel),
+            Some(p(1)),
+            "floating panels are excluded from leaf hit-testing"
+        );
+
+        let before = dock.to_json_str().unwrap();
+        assert_eq!(
+            dock.leaf_at(viewport, Vec2::new(f32::NAN, 0.0)),
+            Err(DockError::InvalidGeometry)
+        );
+        assert_eq!(
+            dock.leaf_at(
+                Rect {
+                    min: Vec2::new(0.0, 0.0),
+                    max: Vec2::new(f32::INFINITY, 10.0),
+                },
+                Vec2::ZERO,
+            ),
+            Err(DockError::InvalidRect)
+        );
+        assert_eq!(
+            dock.leaf_at(rect(0.0, 0.0, 4.0, 4.0), Vec2::ZERO),
+            Err(DockError::InvalidGeometry)
+        );
+        assert_eq!(before, dock.to_json_str().unwrap());
+
+        let empty = DockLayout::new();
+        assert_eq!(
+            empty.leaf_at(rect(0.0, 0.0, 0.0, 0.0), Vec2::ZERO),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn set_floating_rect_moves_floating_panel_and_validates() {
+        let mut dock = DockLayout::new();
+        dock.open_panel(p(1)).unwrap();
+        dock.float_panel(p(1), rect(10.0, 20.0, 110.0, 120.0))
+            .unwrap();
+        let moved = rect(40.0, 60.0, 200.0, 180.0);
+        assert_eq!(dock.set_floating_rect(p(1), moved), Ok(()));
+        assert_eq!(dock.floating()[0].rect, moved);
+        assert_eq!(dock.active_panel(), Some(p(1)));
+        let text = dock.to_json_str().unwrap();
+        let restored = DockLayout::from_json_str(&text).unwrap();
+        assert_eq!(restored.floating(), dock.floating());
+
+        let before = dock.to_json_str().unwrap();
+        let bad_rects = [
+            Rect {
+                min: Vec2::new(0.0, 0.0),
+                max: Vec2::new(0.0, 10.0),
+            },
+            Rect {
+                min: Vec2::new(10.0, 10.0),
+                max: Vec2::new(0.0, 20.0),
+            },
+            Rect {
+                min: Vec2::new(f32::NAN, 0.0),
+                max: Vec2::new(10.0, 10.0),
+            },
+            Rect {
+                min: Vec2::new(0.0, 0.0),
+                max: Vec2::new(10.0, f32::INFINITY),
+            },
+        ];
+        for bad in bad_rects {
+            assert_eq!(
+                dock.set_floating_rect(p(1), bad),
+                Err(DockError::InvalidRect)
+            );
+            assert_eq!(before, dock.to_json_str().unwrap());
+        }
+        assert_eq!(
+            dock.set_floating_rect(p(9), moved),
+            Err(DockError::UnknownPanel(p(9)))
+        );
+        assert_eq!(before, dock.to_json_str().unwrap());
+        dock.open_panel(p(2)).unwrap();
+        let with_docked = dock.to_json_str().unwrap();
+        assert_eq!(
+            dock.set_floating_rect(p(2), moved),
+            Err(DockError::NotFloating(p(2)))
+        );
+        assert_eq!(with_docked, dock.to_json_str().unwrap());
+    }
+
+    #[test]
+    fn unknown_split_error_contract() {
+        let error = DockError::UnknownSplit(vec![false, true]);
+        assert!(error.to_string().contains("[false, true]"));
+        let dynamic: &dyn StdError = &error;
+        assert!(dynamic.source().is_none());
     }
 }

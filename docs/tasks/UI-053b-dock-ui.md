@@ -1,6 +1,50 @@
 # UI-053b — Dock UI: отрисовка split-дерева/табов/сплиттеров, drag/resize/float
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:00). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 13:01 GMT+3. Возвращено: 2026-12-30 13:07 GMT+3.
+Длительность (факт): 6 мин.
+
+## Результат приёмки
+- `ui_dock.rs` (JSON-схема не изменена): `DockSplitter`, `SPLITTER_THICKNESS=6.0`,
+  `DockError::UnknownSplit(Vec<bool>)`; `splitter_handles(viewport)` (pre-order
+  обход, полоса 6px по центру границы на всю перпендикулярную ось),
+  `split_rect_for_path`, `set_split_ratio(path, ratio)` (finite clamp
+  MIN..=MAX, NaN -> InvalidRatio, неизвестный путь/лист -> UnknownSplit без
+  мутации), `leaf_at(viewport, point)` (включительные границы, первый лист
+  при равенстве, floating исключён), `set_floating_rect` (только floating,
+  валидация rect, без мутации при ошибке); +5 тестов (32 всего `ui_dock::`).
+- `ui_dock_ui.rs`: `DockUiError` (Display+Error+source+From<DockError/UiError>),
+  `DockUiConfig` (tab height/width/close, drag threshold), `DockStyle`,
+  `DockUiEvent`, `DockDragPreview`, `DockTabRect`, `DockFloatingRect`,
+  `DockUiState`/`DockView` (владение DockLayout + drag state; `new`,
+  `with_config`/`with_config_and_style` с валидацией, `layout/into_layout`,
+  `is_dragging/drag_preview/cancel_drag`).
+- `build_draw_list(viewport, ppp) -> UiDrawList`: фоны листьев, tab bar,
+  вкладки (активная акцентом), close-кнопка, сплиттеры, floating (фон/title
+  bar/рамка), preview/drop-target подсветка; все примитивы `UiShader::Rect`
+  atlas 0, физические px через ppp, clip viewport/leaf/floating; текст не
+  растеризуется, геометрия экспонируется (`tab_rects`, `splitter_rects`,
+  `floating_rects`); `list.validate()` в тестах.
+- Интеракции: hit-test topmost floating (обратный порядок) > splitter >
+  close > tab > лист; splitter resize вживую меняет ratio (cancel
+  восстанавливает); клик вкладки активирует; close закрывает/схлопывает;
+  drag вкладки в другой лист -> move_tab, вне viewport -> float_panel
+  (320×240, grab offset), на тот же лист/поверх floating -> отмена; drag
+  floating title-bar двигает rect (заголовок clamp в viewport); drop
+  floating на docked-лист -> dock_floating (порог 4px — клик без движения не
+  докает); ошибки/NaN без паник/частичных изменений.
+- 15 тестов `ui_dock_ui::` (resize/activate/close/collapse/move tab/float/
+  dock/float drag/ошибки без мутации/JSON-неизменность, draw list
+  validate/ppp/порядок/цвета, headless `ui_render::render_to_texture`
+  детерминизм/пиксели); `cargo test --lib` — 582 passed; `cargo clippy --lib
+  --tests -- -D warnings` — 0 ошибок; в библиотечной части нет allow/unwrap/
+  expect/panic/unsafe/TODO.
+- Принятые соглашения/риски: `DockError` получил новый вариант
+  `UnknownSplit` (внешний exhaustive-match обновить при необходимости);
+  добавлен минимальный `DockLayout::set_floating_rect`; drop вкладки поверх
+  floating отменяется; вкладки без скролла (видимая геометрия экспонируется);
+  `DockUiState::new` использует валидный default-конфиг, кастом — через
+  `with_config*`.
 Основание: `docs/UI_RESEARCH.md`, ADR-012 (dock = binary split tree + tabs +
 floating, drag-to-dock/float, сплиттеры), UI-053 (`ui_dock.rs` — модель/JSON
 в main), UI-050 (`ui_core.rs` — `UiDrawList`/Rect/Vec2/Color/UiError),

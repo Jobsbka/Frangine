@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Dock UI (`ui_dock.rs`, `ui_dock_ui.rs`, UI-053b): splitter handles/resize/leaf
+  hit-test, dock draw list (leaves/tabs/close/splitters/floating/preview),
+  pointer interactions for resize/activate/close/move-tab/float/dock/floating
+  drag with typed errors and headless rendering tests.
 - Node editor view (`ui_node_editor.rs`, UI-057): headless graph canvas with
   typed ports/links (type/duplicate/self/cycle checks), pan/zoom camera via
   `GaUiTransform`, screen-space hit-testing, node drag, marquee selection,
