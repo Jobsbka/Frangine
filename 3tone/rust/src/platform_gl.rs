@@ -888,6 +888,74 @@ fn vertex_uniform_component_limit() -> c_int {
     components
 }
 
+struct SkinnedPrograms {
+    untextured: Option<GlShaderProgram>,
+    textured: Option<GlShaderProgram>,
+    error: Option<String>,
+}
+
+fn load_skinned_programs(api: &ShaderApi, available_components: c_int) -> SkinnedPrograms {
+    // Skinned lit programs require enough vertex uniform components for the whole
+    // matrix palette plus the fixed material/lighting uniforms.
+    let required_components = c_int::try_from(
+        SKINNED_MAX_JOINTS
+            .saturating_mul(16)
+            .saturating_add(SKINNED_UNIFORM_RESERVED_COMPONENTS),
+    )
+    .unwrap_or(c_int::MAX);
+    if available_components < required_components {
+        return SkinnedPrograms {
+            untextured: None,
+            textured: None,
+            error: Some(format!(
+                "skinned shader pipeline requires {required_components} vertex uniform \
+                 components for a {SKINNED_MAX_JOINTS}-joint matrix palette but \
+                 GL_MAX_VERTEX_UNIFORM_COMPONENTS is {available_components}"
+            )),
+        };
+    }
+    let untextured = match build_shader_program_report(
+        api,
+        &standard_material_shader_skinned_lit(false),
+        false,
+        true,
+        true,
+    ) {
+        Ok(program) => program,
+        Err(error) => {
+            return SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            };
+        }
+    };
+    match build_shader_program_report(
+        api,
+        &standard_material_shader_skinned_lit(true),
+        true,
+        true,
+        true,
+    ) {
+        Ok(textured) => SkinnedPrograms {
+            untextured: Some(untextured),
+            textured: Some(textured),
+            error: None,
+        },
+        Err(error) => {
+            // SAFETY: `untextured` belongs to the current context and is deleted once.
+            unsafe {
+                (api.delete_program)(untextured.program);
+            }
+            SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            }
+        }
+    }
+}
+
 impl ShaderState {
     /// Build all shader programs for the current context.
     ///
@@ -938,54 +1006,7 @@ impl ShaderState {
             false,
         )
         .ok();
-        // Skinned lit programs require enough vertex uniform components for the whole
-        // matrix palette plus the fixed material/lighting uniforms.
-        let required_components = c_int::try_from(
-            SKINNED_MAX_JOINTS
-                .saturating_mul(16)
-                .saturating_add(SKINNED_UNIFORM_RESERVED_COMPONENTS),
-        )
-        .unwrap_or(c_int::MAX);
-        let mut skinned_untextured = None;
-        let mut skinned_textured = None;
-        let mut skinned_error = None;
-        let available_components = vertex_uniform_component_limit();
-        if available_components < required_components {
-            skinned_error = Some(format!(
-                "skinned shader pipeline requires {required_components} vertex uniform \
-                 components for a {SKINNED_MAX_JOINTS}-joint matrix palette but \
-                 GL_MAX_VERTEX_UNIFORM_COMPONENTS is {available_components}"
-            ));
-        } else {
-            match build_shader_program_report(
-                &api,
-                &standard_material_shader_skinned_lit(false),
-                false,
-                true,
-                true,
-            ) {
-                Ok(program) => match build_shader_program_report(
-                    &api,
-                    &standard_material_shader_skinned_lit(true),
-                    true,
-                    true,
-                    true,
-                ) {
-                    Ok(textured_program) => {
-                        skinned_untextured = Some(program);
-                        skinned_textured = Some(textured_program);
-                    }
-                    Err(error) => {
-                        // SAFETY: `program` belongs to the current context and is deleted once.
-                        unsafe {
-                            (api.delete_program)(program.program);
-                        }
-                        skinned_error = Some(error);
-                    }
-                },
-                Err(error) => skinned_error = Some(error),
-            }
-        }
+        let skinned = load_skinned_programs(&api, vertex_uniform_component_limit());
         let particle_untextured =
             build_particle_shader_program_report(&api, &particle_billboard_shader(false), false)
                 .ok();
@@ -997,9 +1018,9 @@ impl ShaderState {
             textured,
             lit_untextured,
             lit_textured,
-            skinned_untextured,
-            skinned_textured,
-            skinned_error,
+            skinned_untextured: skinned.untextured,
+            skinned_textured: skinned.textured,
+            skinned_error: skinned.error,
             particle_untextured,
             particle_textured,
         })
