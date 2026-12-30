@@ -163,6 +163,35 @@ native-ассетов (работает в чистом checkout без untracke
   канонический меш Рыцаря (через FBX-парсер/альбедо) после проверки, но
   без скелета анимации не будет.
 
+### Blender-пайплайн персонажей (`tools/blender/`, 30.12.2026)
+
+- `rig_knight.py` — риг канонического `рыцарь.fbx`: 25 костей (19 deform +
+  root + сокеты `socket_weapon_r`, `socket_shield_l`, `socket_kitten_shoulder_l`,
+  `socket_kitten_helmet`, `socket_visor`), нормализация роста 2.000 м,
+  детерминированные веса (top-4, normalized, 0 uncovered), actions
+  `Idle`/`Walk`, извлечение `knight_{albedo,normal,roughness,metallic}.png`
+  (1024), экспорт `examples/3d/knight_rigged.fbx` (untracked, 1.27 МБ).
+- `transfer_cat_rig.py` — перенос рига старого кота на нового
+  `котенок.fbx`: 22 кости, масштаб 0.340 м, DataTransfer весов
+  (POLYINTERP_NEAREST + geometric fallback, 0 uncovered), Idle/Walk
+  ретаргет, композит `kitten_*_fur.png` (авто-маска шерсти по тёплым
+  пикселям, 39% UV), экспорт `examples/3d/kitten_rigged.fbx` (untracked,
+  1.49 МБ); отказывается от меша-рыцаря.
+- `kitten_fur_textures.py` — детерминированные (seed 20261230) бесшовные
+  карты `kitten_fur_{albedo,normal,roughness}.png`, референсный атлас
+  `kitten_fur_pattern.png/.json` (оранжево-белые полосы, белые грудка/
+  мордочка/лапки, розовое ухо, кольца хвоста), композитинг по UV/маске.
+- Оба экспортированных FBX проверены re-import в Blender и нашим Rust:
+  `parse_fbx_rig` (knight 25 joints/19 clusters/bind_err 3e-7; kitten
+  22/21/bind 3e-8), `parse_fbx_animation` (Idle/Walk, warnings 0),
+  `NativeAsset::from_fbx_rig` ok.
+- Caveat: `NativeAsset::from_fbx_animation` отклоняет постоянные
+  Scaling-каналы Blender (воспроизводится и на старом `cat_rigged.fbx`) —
+  нужен фильтр constant-scale в Rust-адаптере; наш `fbx::parse_fbx_animation`
+  читает takes напрямую.
+- Проверить у дизайнера: в новом котёнке не видно обязательного розового
+  бантика (GDD §15.7 — всегда видим); нужно добавить его в меш/текстуру.
+
 ## GA-специфичная витрина (то, что «не как у всех»)
 
 1. **GA-native поза и камера.** Все объекты/персонажи/камера — `Motor`
