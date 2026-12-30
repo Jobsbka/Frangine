@@ -71,6 +71,10 @@ const GL_LINK_STATUS: u32 = 0x8B82;
 const GL_FLOAT: u32 = 0x1406;
 const GL_UNSIGNED_INT: u32 = 0x1405;
 const GL_MAX_VERTEX_UNIFORM_COMPONENTS: u32 = 0x8B4A;
+const GL_VENDOR: u32 = 0x1F00;
+const GL_RENDERER: u32 = 0x1F01;
+const GL_VERSION: u32 = 0x1F02;
+const GL_SHADING_LANGUAGE_VERSION: u32 = 0x8B8C;
 /// Vertex uniform components reserved for matrices, material, light, and sampler state
 /// on top of the skinning matrix palette.
 const SKINNED_UNIFORM_RESERVED_COMPONENTS: usize = 64;
@@ -110,6 +114,7 @@ extern "system" {
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
     fn glGetIntegerv(pname: u32, data: *mut c_int);
+    fn glGetString(name: u32) -> *const u8;
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
@@ -160,6 +165,7 @@ extern "C" {
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
     fn glGetIntegerv(pname: u32, data: *mut c_int);
+    fn glGetString(name: u32) -> *const u8;
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
@@ -188,6 +194,24 @@ fn load_symbol(name: &[u8]) -> *const c_void {
         {
             glXGetProcAddressARB(name.as_ptr())
         }
+    }
+}
+
+/// Query a core OpenGL 1.1 info string (`GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`, ...).
+///
+/// Returns `"недоступно"` when the driver returns a null pointer (for example when no
+/// context is current or the enum is unsupported by a legacy driver).
+fn gl_string(name: u32) -> String {
+    // SAFETY: `glGetString` returns a NUL-terminated UTF-8/ASCII string owned by the
+    // driver for the lifetime of the current context; it is copied immediately.
+    unsafe {
+        let pointer = glGetString(name);
+        if pointer.is_null() {
+            return "unavailable".to_string();
+        }
+        std::ffi::CStr::from_ptr(pointer.cast::<c_char>())
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -851,15 +875,6 @@ fn resolve_shader_locations(
     }
 }
 
-fn build_shader_program(
-    api: &ShaderApi,
-    source: &ShaderProgram,
-    textured: bool,
-    lit: bool,
-) -> Option<GlShaderProgram> {
-    build_shader_program_report(api, source, textured, lit, false).ok()
-}
-
 fn vertex_uniform_component_limit() -> c_int {
     let mut components: c_int = 0;
     // SAFETY: `glGetIntegerv` is a core OpenGL 1.1 query and the owning context is
@@ -874,24 +889,55 @@ fn vertex_uniform_component_limit() -> c_int {
 }
 
 impl ShaderState {
-    fn load() -> Option<Self> {
-        let api = ShaderApi::load()?;
-        let untextured =
-            build_shader_program(&api, &standard_material_shader(false), false, false)?;
-        let Some(textured) =
-            build_shader_program(&api, &standard_material_shader(true), true, false)
-        else {
-            // SAFETY: program id belongs to the current context and is deleted once.
-            unsafe {
-                (api.delete_program)(untextured.program);
+    /// Build all shader programs for the current context.
+    ///
+    /// Returns a typed diagnostic instead of `None` so the renderer can report why the
+    /// fixed-function fallback is active (missing GL 2.0 entry points vs. a GLSL
+    /// compile/link failure vs. insufficient vertex uniform components).
+    fn load_report() -> Result<Self, String> {
+        let api = ShaderApi::load().ok_or_else(|| {
+            "OpenGL 2.0 shader entry points are missing (legacy OpenGL 1.1 context)".to_string()
+        })?;
+        let untextured = build_shader_program_report(
+            &api,
+            &standard_material_shader(false),
+            false,
+            false,
+            false,
+        )?;
+        let textured = match build_shader_program_report(
+            &api,
+            &standard_material_shader(true),
+            true,
+            false,
+            false,
+        ) {
+            Ok(program) => program,
+            Err(error) => {
+                // SAFETY: program id belongs to the current context and is deleted once.
+                unsafe {
+                    (api.delete_program)(untextured.program);
+                }
+                return Err(error);
             }
-            return None;
         };
         // Lit programs are optional: any failure keeps the base shader path intact.
-        let lit_untextured =
-            build_shader_program(&api, &standard_material_shader_lit(false), false, true);
-        let lit_textured =
-            build_shader_program(&api, &standard_material_shader_lit(true), true, true);
+        let lit_untextured = build_shader_program_report(
+            &api,
+            &standard_material_shader_lit(false),
+            false,
+            true,
+            false,
+        )
+        .ok();
+        let lit_textured = build_shader_program_report(
+            &api,
+            &standard_material_shader_lit(true),
+            true,
+            true,
+            false,
+        )
+        .ok();
         // Skinned lit programs require enough vertex uniform components for the whole
         // matrix palette plus the fixed material/lighting uniforms.
         let required_components = c_int::try_from(
@@ -945,7 +991,7 @@ impl ShaderState {
                 .ok();
         let particle_textured =
             build_particle_shader_program_report(&api, &particle_billboard_shader(true), true).ok();
-        Some(Self {
+        Ok(Self {
             api,
             untextured,
             textured,
@@ -1869,6 +1915,7 @@ pub struct GlRenderer {
     bound_target: Option<ResourceHandle>,
     fbo: Option<FboApi>,
     shaders: Option<ShaderState>,
+    backend_info: String,
     ui_shader: UiShaderState,
     reflection_program: Option<GlPlanarReflectionProgram>,
     reflection_program_error: Option<String>,
@@ -1886,7 +1933,32 @@ impl Default for GlRenderer {
 impl GlRenderer {
     pub fn new() -> Self {
         // The platform adapters make the context current before constructing the renderer.
-        let shaders = ShaderState::load();
+        let (shaders, shader_status) = match ShaderState::load_report() {
+            Ok(state) => {
+                let skinned_ready =
+                    state.skinned_untextured.is_some() && state.skinned_textured.is_some();
+                let status = if skinned_ready {
+                    "ok".to_string()
+                } else if let Some(error) = state.skinned_error.as_ref() {
+                    format!("base ok; skinned fixed-function: {error}")
+                } else {
+                    "base ok; skinned unavailable".to_string()
+                };
+                (Some(state), status)
+            }
+            Err(error) => (None, format!("fixed-function fallback: {error}")),
+        };
+        let fbo = FboApi::load();
+        let vendor = gl_string(GL_VENDOR);
+        let renderer = gl_string(GL_RENDERER);
+        let version = gl_string(GL_VERSION);
+        let glsl = gl_string(GL_SHADING_LANGUAGE_VERSION);
+        let uniform_limit = vertex_uniform_component_limit();
+        let backend_info = format!(
+            "GL vendor={vendor} | renderer={renderer} | version={version} | glsl={glsl} | \
+             shaders={shader_status} | fbo={} | max_vertex_uniform_components={uniform_limit}",
+            if fbo.is_some() { "yes" } else { "no" }
+        );
         // Probe setup may leave GL errors on failure paths; clear them so they are not
         // reported as errors of the first frame.
         // SAFETY: reads and clears GL's per-thread error flag while the context is current.
@@ -1903,8 +1975,9 @@ impl GlRenderer {
             materials: BTreeMap::new(),
             render_targets: BTreeMap::new(),
             bound_target: None,
-            fbo: FboApi::load(),
+            fbo,
             shaders,
+            backend_info,
             ui_shader: UiShaderState::Unloaded,
             reflection_program: None,
             reflection_program_error: None,
@@ -2272,6 +2345,10 @@ impl GlRenderer {
 }
 
 impl Renderer for GlRenderer {
+    fn backend_info(&self) -> Option<String> {
+        Some(self.backend_info.clone())
+    }
+
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         if viewport[0] == 0 || viewport[1] == 0 {
             return Err("viewport dimensions must be nonzero".into());

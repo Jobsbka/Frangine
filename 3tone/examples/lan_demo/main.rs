@@ -316,6 +316,39 @@ fn sanitize_dt(delta_seconds: f32) -> f32 {
     }
 }
 
+/// Compact renderer line for the GA panel: renderer name, GL version and shader mode.
+/// The full diagnostic string (vendor, GLSL, FBO, uniform limit) is printed to the
+/// console once at startup so the HUD stays readable.
+fn backend_panel_line(info: &str) -> String {
+    let field = |key: &str| -> Option<&str> {
+        info.split('|')
+            .map(str::trim)
+            .find_map(|part| part.strip_prefix(key))
+    };
+    let renderer = field("renderer=").unwrap_or("?");
+    let version = field("version=").unwrap_or("?");
+    let version_short = version
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let shaders_ok = field("shaders=").map_or(false, |value| value.starts_with("ok"));
+    let shader_label = if shaders_ok {
+        "шейдеры OK"
+    } else {
+        "fixed-function"
+    };
+    let line = format!("Графика: {renderer} • GL {version_short} • {shader_label}");
+    const LIMIT: usize = 60;
+    if line.chars().count() <= LIMIT {
+        line
+    } else {
+        let mut clipped: String = line.chars().take(LIMIT - 1).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
 fn label_text(slot: usize) -> &'static str {
     match slot {
         SLOT_LABEL_LEVER => "РЫЧАГ",
@@ -413,6 +446,7 @@ struct LanDemoApp {
     hud_initialized: bool,
     cached_net: String,
     cached_stats: String,
+    backend_info: Option<String>,
     particles_overflow_logged: bool,
     motion_tracker: CharacterMotionTracker,
     motion: CharacterMotion,
@@ -486,6 +520,7 @@ impl LanDemoApp {
             hud_initialized: false,
             cached_net: String::new(),
             cached_stats: String::new(),
+            backend_info: None,
             particles_overflow_logged: false,
             motion_tracker: CharacterMotionTracker::new(),
             motion: CharacterMotion::default(),
@@ -1091,6 +1126,12 @@ impl GameApplication for LanDemoApp {
     }
 
     fn on_render(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
+        if self.backend_info.is_none() {
+            if let Some(info) = renderer.backend_info() {
+                eprintln!("lan_demo: рендерер: {info}");
+                self.backend_info = Some(info);
+            }
+        }
         let (knight, kitten) = self.player_views();
         let time = self.world.time;
         let lighting = build_lighting(&self.world, time)?;
@@ -1158,7 +1199,7 @@ impl GameApplication for LanDemoApp {
             1400.0,
             16.0,
             500.0,
-            336.0,
+            364.0,
             PANEL_BG,
             Some(PANEL_BORDER),
         )?;
@@ -1185,7 +1226,11 @@ impl GameApplication for LanDemoApp {
         // --- Text ------------------------------------------------------------
         let ga_state = if self.ga_vision { "ВКЛ" } else { "ВЫКЛ" };
         let camera_line = format!("{} • GA Vision: {} (F1/F2)", self.camera_label(), ga_state);
-        let right_lines: [String; 9] = [
+        let backend_line = match self.backend_info.as_deref() {
+            Some(info) => backend_panel_line(info),
+            None => "Графика: определяется…".to_string(),
+        };
+        let right_lines: [String; 10] = [
             format!(
                 "Резонанс: {}/3 • импульсов: {}",
                 self.world.runes_count(),
@@ -1253,6 +1298,7 @@ impl GameApplication for LanDemoApp {
                     "Отражение: fallback стиль".to_string()
                 }
             },
+            backend_line,
             format!("Модели: {}", self.resources.character_summary()),
         ];
         let hint = self.world.hint_for(self.local_slot, &knight, &kitten);
@@ -1330,6 +1376,17 @@ impl GameApplication for LanDemoApp {
                     }
                 }
                 8 => {
+                    if self
+                        .backend_info
+                        .as_deref()
+                        .map_or(false, |info| info.contains("shaders=ok"))
+                    {
+                        COLOR_TEAL
+                    } else {
+                        COLOR_PINK
+                    }
+                }
+                9 => {
                     if self.resources.has_rigged_character(0)
                         && self.resources.has_rigged_character(1)
                     {

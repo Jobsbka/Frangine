@@ -460,6 +460,13 @@ pub(crate) fn validate_skinned_palette(palette: &[Motor]) -> Result<(), String> 
 /// thread and validate stale generational handles before every draw. Backends that only
 /// need to replay command streams can keep the default error responses.
 pub trait Renderer: Send {
+    /// Human-readable graphics backend diagnostics (GL vendor/renderer/version,
+    /// shader pipeline availability and fallback reason). Backends without a native
+    /// graphics context return `None`; callers may log or overlay the value.
+    fn backend_info(&self) -> Option<String> {
+        None
+    }
+
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String>;
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String>;
     fn end_frame(&mut self) -> Result<(), String>;

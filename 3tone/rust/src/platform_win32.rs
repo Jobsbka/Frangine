@@ -914,6 +914,10 @@ impl WglContext {
 }
 
 impl Renderer for WglContext {
+    fn backend_info(&self) -> Option<String> {
+        self.gl.backend_info()
+    }
+
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         self.gl.begin_frame(viewport)
     }

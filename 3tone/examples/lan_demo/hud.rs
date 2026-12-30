@@ -37,9 +37,10 @@ pub const SLOT_LABEL_RUNE_1: usize = 18;
 pub const SLOT_LABEL_RUNE_2: usize = 19;
 pub const SLOT_LABEL_CRYSTALS: usize = 20;
 pub const SLOT_LABEL_BOUNDARY: usize = 21;
-/// Base slot for the right GA panel lines (24..=31) plus the model-source line (32).
+/// Base slot for the right GA panel lines (24..=33): 9 gameplay/GA lines, the
+/// renderer diagnostics line (32) and the model-source line (33).
 pub const SLOT_RIGHT_BASE: usize = 24;
-pub const SLOT_COUNT: usize = 33;
+pub const SLOT_COUNT: usize = 34;
 
 pub const COLOR_TITLE: [u8; 4] = [255, 226, 128, 255];
 pub const COLOR_TEXT: [u8; 4] = [232, 242, 255, 255];

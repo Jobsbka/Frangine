@@ -171,6 +171,10 @@ pub fn with_context_renderer<R>(
 }
 
 impl Renderer for ContextRenderer<'_> {
+    fn backend_info(&self) -> Option<String> {
+        self.inner.backend_info()
+    }
+
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         self.inner.begin_frame(viewport)
     }
