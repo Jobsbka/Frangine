@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 pub mod animation;
+pub mod animation_controller;
 pub mod arena_demo;
 pub mod assets;
 pub mod audio;
