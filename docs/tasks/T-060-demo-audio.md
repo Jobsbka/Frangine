@@ -1,6 +1,42 @@
 # T-060 — Звук в DEMO-002 (`examples/arena_demo.rs`): аудиодвижок в оконном демо
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:27). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 13:27 GMT+3. Возвращено: 2026-12-30 13:28 GMT+3.
+Длительность (факт): 1 мин.
+
+## Результат приёмки
+- `examples/arena_demo.rs`: `SharedAudio` (lock-free `AtomicU32` события
+  UI_CLICK/ROUND_START/ORB/HIT/BOOST/WIN/LOSE, `AtomicBool` playing,
+  `AtomicU32` громкость f32 bits clamp 0..=1/non-finite->0; Send+Sync),
+  `DemoAudio` (`AudioProcessor`: prepare валидирует AudioSpec/сбрасывает
+  состояние, process без аллокаций/локов/паник/println/unsafe, пул `[Voice;
+  16]` с sine/square/triangle/LPCG-noise, sweep, attack/decay, delay, pan;
+  все 7 событий одновременно = 16 голосов; свободный слот — первый, при
+  полном пуле заменяется голос с минимальным remaining+delay; таблица тонов:
+  UI click blip 1568Гц, round start арпеджио C5/E5/G5, orb 660→1320Гц, hit
+  шум+низкий square 140→60Гц, boost 420→1500Гц, win мажор C5/E5/G5/C6, lose
+  минор C5/Ab4/F4/C4; эмбиент при playing — три синуса 110/164.81/220Гц с LFO
+  0.15Гц и фазовым сдвигом R; каналы: 1 — среднее L/R, >=2 — L/R + нули;
+  master 0.9*volume; finite-проверка и clamp [-1,1]; reset).
+- Интеграция: `create_audio_output(48000/2/256, DemoAudio)` до `host.run`,
+  `start()`, `output` живёт до конца, `stop()` в конце/при ошибке; при
+  Err/ошибке start — одно сообщение stderr и работа без звука; события из
+  реальных мест: `draw_button` clicked -> UI_CLICK, start_new_round ->
+  ROUND_START+playing, рост score -> ORB, уменьшение lives -> HIT, boost
+  edge -> BOOST, phase Won/Lost -> WIN/LOSE, playing синхронизирован с
+  состояниями (Menu/Paused/Result — false, Playing/Resume — true).
+- 9 headless-тестов в примере (тишина idle, эмбиент, каждое из 7 событий +
+  затухание до тишины, лимит пула голосов, NotPrepared/валидный spec/
+  SpecMismatch, reset, mono/stereo/4ch/разная длина, детерминизм по битам,
+  stress clamp/finite/экстремальный sample rate); `cargo test --example
+  arena_demo` — 9 passed; `cargo clippy --example arena_demo -- -D warnings`
+  — 0; `cargo test --lib` — 630 passed; локальный запуск окна — без
+  stderr/ошибок, create_audio_output/start/stop прошли (звук не проверялся на
+  слух).
+- Риски/замечания: QUIT по-прежнему `std::process::exit(0)` (stop не
+  вызывается; ОС освобождает WASAPI-поток), Linux/ALSA не проверялся,
+  громкость 0.8/master 0.9 — константы; `unwrap_or(0)` в noise-пути —
+  безопасный fallback для 24-битного значения (не `unwrap`).
 Основание: обратная связь владельца по DEMO-002 (30.12.2026 13:25: «не
 хватает звука (аудиодвижок вроде есть)»), `docs/DEMOS.md`; существующий
 аудиодвижок (`audio.rs` `AudioSpec`/`AudioBuffer`, `audio_nodes.rs`

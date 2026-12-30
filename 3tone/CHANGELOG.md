@@ -109,6 +109,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   `AdjustWindowRectEx` outer dimensions and `GetClientRect` client size so
   viewport/UI hit-testing match the requested logical client size (e.g.
   1100×720).
+- Arena demo audio (`examples/arena_demo.rs`, T-060): real-time-safe
+  `DemoAudio` processor synthesizing ambient pad and UI/game event voices
+  via lock-free `SharedAudio` atomics, wired to `create_audio_output` with
+  graceful no-device fallback and headless processor tests.
 - Playable arena example (`examples/arena_demo.rs`, DEMO-002b): native 3D
   arena demo with main menu, controls panel, HUD, pause/result screens,
   procedural lit meshes/textures, third-person camera, GA motor poses and UI

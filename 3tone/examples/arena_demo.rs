@@ -44,15 +44,28 @@
 //! slot's string, size or colour changes, the text is re-shaped and the entry
 //! in the shared `BTreeMap<u32, TextureAsset>` is replaced; atlases are never
 //! accumulated per frame.
+//!
+//! # Audio
+//!
+//! [`DemoAudio`] is a self-contained [`AudioProcessor`] synthesised at runtime
+//! (no external samples): a quiet ambient pad while a round is playing and
+//! short event voices triggered through the lock-free [`SharedAudio`] atomics.
+//! The output device is opened before `NativeHost::run`; when no device is
+//! available or `start` fails, the demo logs one notice and keeps running
+//! silently instead of panicking.
 
 #![warn(clippy::all, clippy::pedantic)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 use threetone::arena_demo::{
     ArenaInput, ArenaPhase, ArenaRun, BOOST_MULTIPLIER, HIT_COOLDOWN, PLAYER_SPEED,
 };
 use threetone::assets::{MeshAsset, TextureAsset, Vertex3};
+use threetone::audio::{AudioBuffer, AudioSpec};
+use threetone::audio_nodes::{AudioNodeError, AudioProcessor};
 use threetone::font::{Font, FontError};
 use threetone::ga::{Motor, EPSILON as GA_EPSILON};
 use threetone::game::GameApplication;
@@ -1284,12 +1297,517 @@ fn quit_process() -> ! {
 }
 
 // ---------------------------------------------------------------------------
+// Audio
+// ---------------------------------------------------------------------------
+
+/// Output format requested from the platform audio backend.
+const AUDIO_SPEC: AudioSpec = AudioSpec {
+    sample_rate: 48_000,
+    channels: 2,
+    block_size: 256,
+};
+
+/// Fixed voice pool size; all event tones fit simultaneously with no heap.
+const VOICE_COUNT: usize = 16;
+/// Master gain applied to the mixed signal before the final `[-1, 1]` clamp.
+const MASTER_GAIN: f32 = 0.9;
+/// Default user volume for the demo mix.
+const AUDIO_DEFAULT_VOLUME: f32 = 0.8;
+/// IEEE-754 bits of `1.0_f32` (unity default volume; `to_bits` is not const on 1.70).
+const VOLUME_UNITY_BITS: u32 = 0x3F80_0000;
+
+const UI_CLICK: u32 = 1 << 0;
+const ROUND_START: u32 = 1 << 1;
+const ORB: u32 = 1 << 2;
+const HIT: u32 = 1 << 3;
+const BOOST: u32 = 1 << 4;
+const WIN: u32 = 1 << 5;
+const LOSE: u32 = 1 << 6;
+const KNOWN_EVENTS: u32 = UI_CLICK | ROUND_START | ORB | HIT | BOOST | WIN | LOSE;
+/// Event bits in the deterministic order in which [`DemoAudio::process`] spawns voices.
+const EVENT_MASKS: [u32; 7] = [UI_CLICK, ROUND_START, ORB, HIT, BOOST, WIN, LOSE];
+
+/// Ambient pad partials (A2, E3, A3), level and right-channel phase offset.
+const AMBIENT_FREQUENCIES: [f32; 3] = [110.0, 164.81, 220.0];
+const AMBIENT_AMPLITUDES: [f32; 3] = [0.045, 0.03, 0.035];
+const AMBIENT_RIGHT_PHASE: [f32; 3] = [0.0, 1.1, 2.2];
+const AMBIENT_LFO_FREQUENCY: f32 = 0.15;
+const NOISE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Lock-free mailbox shared between the game/UI thread and the audio callback.
+///
+/// Events are accumulated as a bit mask (`fetch_or`) and consumed atomically by
+/// [`DemoAudio::process`] through [`SharedAudio::take_events`]. The volume is
+/// stored as `f32` bits in an [`AtomicU32`] clamped to `0..=1`; non-finite input
+/// maps to silence. All methods are lock-free and safe to call from any thread.
+#[derive(Debug)]
+struct SharedAudio {
+    events: AtomicU32,
+    playing: AtomicBool,
+    volume_bits: AtomicU32,
+}
+
+impl SharedAudio {
+    fn new() -> Self {
+        Self {
+            events: AtomicU32::new(0),
+            playing: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(VOLUME_UNITY_BITS),
+        }
+    }
+
+    /// Raise one or more event bits. Unknown bits are ignored.
+    fn trigger(&self, event: u32) {
+        let masked = event & KNOWN_EVENTS;
+        if masked != 0 {
+            self.events.fetch_or(masked, Ordering::AcqRel);
+        }
+    }
+
+    /// Atomically consume and clear all pending event bits.
+    fn take_events(&self) -> u32 {
+        self.events.swap(0, Ordering::AcqRel)
+    }
+
+    /// Enable/disable the ambient pad (true while a round is playing).
+    fn set_playing(&self, playing: bool) {
+        self.playing.store(playing, Ordering::Release);
+    }
+
+    fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Acquire)
+    }
+
+    /// Set master volume in `0..=1`; non-finite values mute the output.
+    fn set_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.volume_bits.store(clamped.to_bits(), Ordering::Release);
+    }
+
+    /// Current master volume; defensively maps corrupted bits to silence.
+    fn volume(&self) -> f32 {
+        let value = f32::from_bits(self.volume_bits.load(Ordering::Acquire));
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Default for SharedAudio {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Waveforms synthesised by [`Voice`].
+#[derive(Clone, Copy, Debug)]
+enum Waveform {
+    Sine,
+    Square,
+    Triangle,
+    Noise,
+}
+
+/// One fixed-size synthesizer voice. No heap allocation, locks or panics are
+/// involved in rendering a sample.
+#[derive(Clone, Copy, Debug)]
+struct Voice {
+    active: bool,
+    waveform: Waveform,
+    phase: f32,
+    freq_start: f32,
+    freq_end: f32,
+    progress: f32,
+    progress_step: f32,
+    delay: u32,
+    remaining: u32,
+    attack_remaining: u32,
+    attack_step: f32,
+    decay_step: f32,
+    level: f32,
+    gain: f32,
+    pan: f32,
+    noise_state: u64,
+}
+
+impl Voice {
+    const INACTIVE: Self = Self {
+        active: false,
+        waveform: Waveform::Sine,
+        phase: 0.0,
+        freq_start: 0.0,
+        freq_end: 0.0,
+        progress: 0.0,
+        progress_step: 0.0,
+        delay: 0,
+        remaining: 0,
+        attack_remaining: 0,
+        attack_step: 0.0,
+        decay_step: 0.0,
+        level: 0.0,
+        gain: 0.0,
+        pan: 0.0,
+        noise_state: 1,
+    };
+
+    /// Render one stereo frame, advancing phase, envelope and delay counters.
+    /// Returns `None` while the voice is inactive or still in its start delay.
+    fn next_sample(&mut self, sample_rate: f32) -> Option<(f32, f32)> {
+        if !self.active {
+            return None;
+        }
+        if self.delay > 0 {
+            self.delay -= 1;
+            return None;
+        }
+        if self.remaining <= 1 {
+            self.active = false;
+            self.level = 0.0;
+            return None;
+        }
+        let frequency = (self.freq_end - self.freq_start).mul_add(self.progress, self.freq_start);
+        let increment = std::f32::consts::TAU * frequency / sample_rate;
+        let raw = match self.waveform {
+            Waveform::Sine => self.phase.sin(),
+            Waveform::Square => {
+                if self.phase.sin() >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            Waveform::Triangle => (2.0 / std::f32::consts::PI) * self.phase.sin().asin(),
+            Waveform::Noise => {
+                self.noise_state = self
+                    .noise_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let bits = u32::try_from(self.noise_state >> 40).unwrap_or(0);
+                u32_to_f32(bits) / 8_388_607.5 - 1.0
+            }
+        };
+        self.phase = (self.phase + increment) % std::f32::consts::TAU;
+        if self.attack_remaining > 0 {
+            self.attack_remaining -= 1;
+            self.level = (self.level + self.attack_step).min(self.gain);
+        } else {
+            self.level = (self.level - self.decay_step).max(0.0);
+        }
+        self.progress = (self.progress + self.progress_step).min(1.0);
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            self.active = false;
+        }
+        let sample = raw * self.level;
+        let left_gain = if self.pan > 0.0 { 1.0 - self.pan } else { 1.0 };
+        let right_gain = if self.pan < 0.0 { 1.0 + self.pan } else { 1.0 };
+        Some((sample * left_gain, sample * right_gain))
+    }
+}
+
+/// Immutable description of one event tone (durations are in integer milliseconds
+/// so frame counts are computed without lossy float casts).
+#[derive(Clone, Copy)]
+struct Tone {
+    waveform: Waveform,
+    freq_start: f32,
+    freq_end: f32,
+    duration_ms: u32,
+    delay_ms: u32,
+    gain: f32,
+    pan: f32,
+}
+
+const fn tone(
+    waveform: Waveform,
+    freq_start: f32,
+    freq_end: f32,
+    duration_ms: u32,
+    delay_ms: u32,
+    gain: f32,
+    pan: f32,
+) -> Tone {
+    Tone {
+        waveform,
+        freq_start,
+        freq_end,
+        duration_ms,
+        delay_ms,
+        gain,
+        pan,
+    }
+}
+
+const UI_CLICK_TONES: [Tone; 1] = [tone(Waveform::Sine, 1_568.0, 1_568.0, 50, 0, 0.22, 0.0)];
+const ROUND_START_TONES: [Tone; 3] = [
+    tone(Waveform::Triangle, 523.25, 523.25, 140, 0, 0.18, -0.3),
+    tone(Waveform::Triangle, 659.25, 659.25, 140, 90, 0.18, 0.0),
+    tone(Waveform::Triangle, 783.99, 783.99, 140, 180, 0.18, 0.3),
+];
+const ORB_TONES: [Tone; 1] = [tone(Waveform::Sine, 660.0, 1_320.0, 150, 0, 0.22, 0.0)];
+const HIT_TONES: [Tone; 2] = [
+    tone(Waveform::Noise, 0.0, 0.0, 220, 0, 0.35, 0.0),
+    tone(Waveform::Square, 140.0, 60.0, 180, 0, 0.25, 0.0),
+];
+const BOOST_TONES: [Tone; 1] = [tone(Waveform::Triangle, 420.0, 1_500.0, 180, 0, 0.2, 0.0)];
+const WIN_TONES: [Tone; 4] = [
+    tone(Waveform::Triangle, 523.25, 523.25, 150, 0, 0.2, -0.35),
+    tone(Waveform::Triangle, 659.25, 659.25, 150, 100, 0.2, -0.1),
+    tone(Waveform::Triangle, 783.99, 783.99, 150, 200, 0.2, 0.1),
+    tone(Waveform::Triangle, 1_046.5, 1_046.5, 180, 300, 0.2, 0.35),
+];
+const LOSE_TONES: [Tone; 4] = [
+    tone(Waveform::Square, 523.25, 523.25, 160, 0, 0.16, -0.35),
+    tone(Waveform::Square, 415.3, 415.3, 160, 120, 0.16, -0.1),
+    tone(Waveform::Square, 349.23, 349.23, 160, 240, 0.16, 0.1),
+    tone(Waveform::Square, 261.63, 261.63, 200, 360, 0.16, 0.35),
+];
+
+/// Convert the high/low 16-bit halves of `value` into `f32` without a lossy
+/// `as` cast (avoids `clippy::cast_precision_loss`; pure integer arithmetic).
+fn u32_to_f32(value: u32) -> f32 {
+    let high = u16::try_from(value >> 16).unwrap_or(u16::MAX);
+    let low = u16::try_from(value & 0xFFFF).unwrap_or(0);
+    f32::from(high).mul_add(65_536.0, f32::from(low))
+}
+
+/// Frame count for a duration in milliseconds, rounded up. Saturates to
+/// `u32::MAX` instead of panicking for extreme (valid) sample rates.
+fn frames_for_ms(milliseconds: u32, sample_rate: u32) -> u32 {
+    let numerator = u64::from(sample_rate).saturating_mul(u64::from(milliseconds));
+    let frames = numerator.saturating_add(999) / 1_000;
+    u32::try_from(frames).unwrap_or(u32::MAX)
+}
+
+/// Clamp a mixed sample to `[-1, 1]`; non-finite values become silence.
+fn finalize_sample(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Deterministic, allocation-free demo synthesizer.
+///
+/// # Voice allocation
+///
+/// The first inactive slot is used. When all [`VOICE_COUNT`] slots are busy the
+/// voice with the smallest effective remaining time (`remaining + delay`, i.e.
+/// the one closest to finishing) is replaced; ties keep the lowest index. Event
+/// bits are processed in [`EVENT_MASKS`] order and each event's tones in table
+/// order, so two processors that receive the same event stream and playing flag
+/// produce bit-identical output.
+///
+/// # Channel layout and output
+///
+/// Mono (`channels == 1`) receives the average of the left/right mix; layouts
+/// with two or more channels put left/right on channels 0/1 and zero-fill the
+/// rest. Every sample is clamped to `[-1, 1]` and non-finite values are mapped
+/// to `0.0`. `process` performs no allocation, locking, printing or panicking.
+struct DemoAudio {
+    shared: Arc<SharedAudio>,
+    prepared: Option<AudioSpec>,
+    voices: [Voice; VOICE_COUNT],
+    ambient_phase: [f32; 3],
+    ambient_lfo: f32,
+    ambient_inc: [f32; 3],
+    ambient_lfo_inc: f32,
+}
+
+impl DemoAudio {
+    fn new(shared: Arc<SharedAudio>) -> Self {
+        Self {
+            shared,
+            prepared: None,
+            voices: [Voice::INACTIVE; VOICE_COUNT],
+            ambient_phase: [0.0; 3],
+            ambient_lfo: 0.0,
+            ambient_inc: [0.0; 3],
+            ambient_lfo_inc: 0.0,
+        }
+    }
+
+    /// Reset voices and oscillator phases (used by `prepare` and `reset`).
+    fn silence(&mut self) {
+        self.voices = [Voice::INACTIVE; VOICE_COUNT];
+        self.ambient_phase = [0.0; 3];
+        self.ambient_lfo = 0.0;
+    }
+
+    /// Deterministic tick of the ambient pad; advances its phases in place.
+    fn ambient_frame(&mut self) -> (f32, f32) {
+        let lfo = 0.75 + 0.25 * self.ambient_lfo.sin();
+        let increments = self.ambient_inc;
+        let mut left = 0.0_f32;
+        let mut right = 0.0_f32;
+        for (((phase, increment), amplitude), offset) in self
+            .ambient_phase
+            .iter_mut()
+            .zip(increments)
+            .zip(AMBIENT_AMPLITUDES)
+            .zip(AMBIENT_RIGHT_PHASE)
+        {
+            let current = *phase;
+            let level = amplitude * lfo;
+            left += current.sin() * level;
+            right += (current + offset).sin() * level;
+            *phase = (current + increment) % std::f32::consts::TAU;
+        }
+        self.ambient_lfo = (self.ambient_lfo + self.ambient_lfo_inc) % std::f32::consts::TAU;
+        (left, right)
+    }
+
+    /// Spawn all voices for one event bit, in deterministic table order.
+    fn spawn_event(&mut self, event: u32, spec: AudioSpec) {
+        let (event_index, tones): (u32, &'static [Tone]) = match event {
+            UI_CLICK => (0, &UI_CLICK_TONES[..]),
+            ROUND_START => (1, &ROUND_START_TONES[..]),
+            ORB => (2, &ORB_TONES[..]),
+            HIT => (3, &HIT_TONES[..]),
+            BOOST => (4, &BOOST_TONES[..]),
+            WIN => (5, &WIN_TONES[..]),
+            LOSE => (6, &LOSE_TONES[..]),
+            _ => return,
+        };
+        for (tone_index, tone) in tones.iter().enumerate() {
+            let index = u64::try_from(tone_index).unwrap_or(0);
+            let seed = NOISE_SEED ^ (u64::from(event_index) << 32) ^ index;
+            self.spawn_voice(spec, tone, seed);
+        }
+    }
+
+    /// Spawn one voice into the slot chosen by the documented replacement policy.
+    fn spawn_voice(&mut self, spec: AudioSpec, tone: &Tone, seed: u64) {
+        let total = frames_for_ms(tone.duration_ms, spec.sample_rate);
+        if total == 0 || !tone.gain.is_finite() || tone.gain <= 0.0 {
+            return;
+        }
+        let delay = frames_for_ms(tone.delay_ms, spec.sample_rate);
+        let attack_frames = (total / 8).clamp(1, total);
+        let decay_frames = total.saturating_sub(attack_frames).max(1);
+        let progress_step = 1.0 / u32_to_f32(total);
+        let pan = if tone.pan.is_finite() {
+            tone.pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let voice = Voice {
+            active: true,
+            waveform: tone.waveform,
+            phase: 0.0,
+            freq_start: tone.freq_start,
+            freq_end: tone.freq_end,
+            progress: 0.0,
+            progress_step,
+            delay,
+            remaining: total,
+            attack_remaining: attack_frames,
+            attack_step: tone.gain / u32_to_f32(attack_frames),
+            decay_step: tone.gain / u32_to_f32(decay_frames),
+            level: 0.0,
+            gain: tone.gain.min(1.0),
+            pan,
+            noise_state: seed | 1,
+        };
+        let mut chosen = 0_usize;
+        let mut best_remaining = u32::MAX;
+        for (index, candidate) in self.voices.iter().enumerate() {
+            if !candidate.active {
+                chosen = index;
+                break;
+            }
+            let effective = candidate.remaining.saturating_add(candidate.delay);
+            if index == 0 || effective < best_remaining {
+                best_remaining = effective;
+                chosen = index;
+            }
+        }
+        if let Some(slot) = self.voices.get_mut(chosen) {
+            *slot = voice;
+        }
+    }
+}
+
+impl AudioProcessor for DemoAudio {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        let spec = spec.validate()?;
+        let sample_rate = u32_to_f32(spec.sample_rate);
+        for (increment, frequency) in self.ambient_inc.iter_mut().zip(AMBIENT_FREQUENCIES) {
+            *increment = std::f32::consts::TAU * frequency / sample_rate;
+        }
+        self.ambient_lfo_inc = std::f32::consts::TAU * AMBIENT_LFO_FREQUENCY / sample_rate;
+        self.prepared = Some(spec);
+        self.silence();
+        Ok(())
+    }
+
+    fn process(&mut self, output: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.prepared.ok_or(AudioNodeError::NotPrepared)?;
+        if output.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let events = self.shared.take_events();
+        if events != 0 {
+            for &event in &EVENT_MASKS {
+                if events & event != 0 {
+                    self.spawn_event(event, spec);
+                }
+            }
+        }
+        let playing = self.shared.is_playing();
+        let master = MASTER_GAIN * self.shared.volume();
+        let sample_rate = u32_to_f32(spec.sample_rate);
+        let channels = usize::from(spec.channels);
+        let frames = output.frames();
+        let samples = output.samples_mut();
+        for frame in 0..frames {
+            let (mut left, mut right) = if playing {
+                self.ambient_frame()
+            } else {
+                (0.0, 0.0)
+            };
+            for voice in &mut self.voices {
+                if let Some((voice_left, voice_right)) = voice.next_sample(sample_rate) {
+                    left += voice_left;
+                    right += voice_right;
+                }
+            }
+            let base = frame * channels;
+            if let Some(slot) = samples.get_mut(base..base + channels) {
+                if channels == 1 {
+                    slot[0] = finalize_sample((left + right) * 0.5 * master);
+                } else {
+                    slot[0] = finalize_sample(left * master);
+                    slot[1] = finalize_sample(right * master);
+                    for extra in &mut slot[2..] {
+                        *extra = 0.0;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.silence();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Application
 // ---------------------------------------------------------------------------
 
 struct ArenaDemoApp {
     state: AppState,
     run: ArenaRun,
+    audio: Arc<SharedAudio>,
     next_seed: u64,
     accumulator: f32,
     world_time: f32,
@@ -1315,9 +1833,12 @@ impl ArenaDemoApp {
         let ui = Ui::new(build_theme()).map_err(|error| format!("invalid UI theme: {error}"))?;
         let camera = Camera::default();
         let run = ArenaRun::new(INITIAL_SEED);
+        let audio = Arc::new(SharedAudio::new());
+        audio.set_volume(AUDIO_DEFAULT_VOLUME);
         Ok(Self {
             state: AppState::Menu,
             run,
+            audio,
             next_seed: INITIAL_SEED.wrapping_add(1),
             accumulator: 0.0,
             world_time: 0.0,
@@ -1347,6 +1868,7 @@ impl ArenaDemoApp {
         self.boost_active = false;
         self.show_controls = false;
         self.player_yaw = 0.0;
+        self.audio.set_playing(false);
     }
 
     fn start_new_round(&mut self) -> Result<(), String> {
@@ -1359,6 +1881,8 @@ impl ArenaDemoApp {
         self.boost_active = false;
         self.player_yaw = 0.0;
         self.camera_focus = extract_position(&self.run.player_position())?;
+        self.audio.set_playing(true);
+        self.audio.trigger(ROUND_START);
         Ok(())
     }
 
@@ -1370,6 +1894,7 @@ impl ArenaDemoApp {
             Some(UiAction::Resume) => {
                 self.state = AppState::Playing;
                 self.accumulator = 0.0;
+                self.audio.set_playing(true);
             }
             Some(UiAction::MainMenu) => self.enter_menu(),
             Some(UiAction::Quit) => quit_process(),
@@ -1386,10 +1911,12 @@ impl ArenaDemoApp {
                 self.state = AppState::Paused;
                 self.accumulator = 0.0;
                 self.boost_active = false;
+                self.audio.set_playing(false);
             }
             AppState::Paused => {
                 self.state = AppState::Playing;
                 self.accumulator = 0.0;
+                self.audio.set_playing(true);
             }
             AppState::Menu | AppState::Result(_) => {}
         }
@@ -1421,16 +1948,24 @@ impl ArenaDemoApp {
 
     fn update_playing(&mut self, dt: f32, snapshot: &InputSnapshot) -> Result<(), String> {
         let input = arena_input_from_snapshot(snapshot);
+        if input.boost && !self.boost_active {
+            self.audio.trigger(BOOST);
+        }
         self.boost_active = input.boost;
         self.accumulator += dt;
         let mut substeps = 0_u32;
         while self.accumulator >= FIXED_STEP && substeps < MAX_SUBSTEPS {
             let lives_before = self.run.lives();
+            let score_before = self.run.score();
             self.run
                 .step(FIXED_STEP, &input)
                 .map_err(|error| format!("simulation step failed: {error}"))?;
+            if self.run.score() > score_before {
+                self.audio.trigger(ORB);
+            }
             if self.run.lives() < lives_before {
                 self.hit_flash = HIT_COOLDOWN;
+                self.audio.trigger(HIT);
             } else {
                 self.hit_flash = (self.hit_flash - FIXED_STEP).max(0.0);
             }
@@ -1443,12 +1978,16 @@ impl ArenaDemoApp {
                     self.state = AppState::Result(RoundOutcome::Won);
                     self.accumulator = 0.0;
                     self.boost_active = false;
+                    self.audio.set_playing(false);
+                    self.audio.trigger(WIN);
                     break;
                 }
                 ArenaPhase::Lost => {
                     self.state = AppState::Result(RoundOutcome::Lost);
                     self.accumulator = 0.0;
                     self.boost_active = false;
+                    self.audio.set_playing(false);
+                    self.audio.trigger(LOSE);
                     break;
                 }
             }
@@ -1531,7 +2070,11 @@ impl ArenaDemoApp {
             TEXT_BUTTON
         };
         self.queue_text(slot, label, area, TextStyle::centered(font_size, color));
-        Ok(response.clicked())
+        let clicked = response.clicked();
+        if clicked {
+            self.audio.trigger(UI_CLICK);
+        }
+        Ok(clicked)
     }
 
     fn layout_screen(&mut self) -> Result<Option<UiAction>, String> {
@@ -2106,22 +2649,395 @@ impl GameApplication for ArenaDemoApp {
     }
 
     fn on_shutdown(&mut self) -> Result<(), String> {
+        self.audio.set_playing(false);
         Ok(())
     }
 }
 
 fn run_demo() -> Result<(), String> {
     let mut app = ArenaDemoApp::new()?;
-    let (window, graphics) = platform()
+    let native = platform();
+    let (window, graphics) = native
         .create_render_target(WINDOW_TITLE, WIDTH, HEIGHT)
         .map_err(|error| error.to_string())?;
+    let mut audio = match native
+        .create_audio_output(AUDIO_SPEC, Box::new(DemoAudio::new(Arc::clone(&app.audio))))
+    {
+        Ok(mut output) => match output.start() {
+            Ok(()) => Some(output),
+            Err(error) => {
+                eprintln!("arena_demo: audio start failed ({error}); continuing without sound");
+                None
+            }
+        },
+        Err(error) => {
+            eprintln!("arena_demo: audio unavailable ({error}); continuing without sound");
+            None
+        }
+    };
     let mut host = NativeHost::new(window, graphics).map_err(|error| error.to_string())?;
-    host.run(&mut app).map_err(|error| error.to_string())
+    let result = host.run(&mut app).map_err(|error| error.to_string());
+    if let Some(output) = audio.as_mut() {
+        match output.stop() {
+            Ok(()) => {
+                if let Some(error) = output.last_error() {
+                    eprintln!("arena_demo: audio device error: {error}");
+                }
+            }
+            Err(error) => eprintln!("arena_demo: audio stop failed: {error}"),
+        }
+    }
+    result
 }
 
 fn main() {
     if let Err(error) = run_demo() {
         eprintln!("arena_demo error: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_SPEC: AudioSpec = AudioSpec {
+        sample_rate: 48_000,
+        channels: 2,
+        block_size: 256,
+    };
+
+    const TEST_EVENTS: [(u32, &str); 7] = [
+        (UI_CLICK, "UI_CLICK"),
+        (ROUND_START, "ROUND_START"),
+        (ORB, "ORB"),
+        (HIT, "HIT"),
+        (BOOST, "BOOST"),
+        (WIN, "WIN"),
+        (LOSE, "LOSE"),
+    ];
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    fn make_audio(shared: &Arc<SharedAudio>) -> DemoAudio {
+        let mut audio = DemoAudio::new(Arc::clone(shared));
+        audio
+            .prepare(TEST_SPEC)
+            .expect("prepare must accept the default test spec");
+        audio
+    }
+
+    fn render(audio: &mut DemoAudio, spec: AudioSpec, frames: usize) -> AudioBuffer {
+        let mut buffer = AudioBuffer::new(spec, frames).expect("buffer parameters are valid");
+        audio.process(&mut buffer).expect("process must succeed");
+        buffer
+    }
+
+    fn assert_ranged(samples: &[f32]) {
+        for &sample in samples {
+            assert!(sample.is_finite(), "non-finite sample {sample}");
+            assert!(
+                (-1.0..=1.0).contains(&sample),
+                "sample {sample} outside [-1, 1]"
+            );
+        }
+    }
+
+    fn block_is_silent(samples: &[f32]) -> bool {
+        samples.iter().all(|sample| sample.abs() < 1.0e-7)
+    }
+
+    #[test]
+    fn shared_audio_is_send_sync_and_masks_events() {
+        assert_send_sync::<SharedAudio>();
+        let shared = SharedAudio::new();
+        assert_eq!(shared.take_events(), 0);
+        assert!(!shared.is_playing());
+        assert!((shared.volume() - 1.0).abs() < 1.0e-7);
+
+        shared.trigger(0);
+        shared.trigger(0x8000_0000);
+        assert_eq!(shared.take_events(), 0);
+
+        shared.trigger(UI_CLICK | ORB | 0x0001_0000);
+        assert_eq!(shared.take_events(), UI_CLICK | ORB);
+        assert_eq!(shared.take_events(), 0);
+
+        shared.set_playing(true);
+        assert!(shared.is_playing());
+        shared.set_playing(false);
+        assert!(!shared.is_playing());
+
+        shared.set_volume(0.5);
+        assert!((shared.volume() - 0.5).abs() < 1.0e-7);
+        shared.set_volume(3.0);
+        assert!((shared.volume() - 1.0).abs() < 1.0e-7);
+        shared.set_volume(-2.0);
+        assert!(shared.volume().abs() < 1.0e-7);
+        shared.set_volume(f32::NAN);
+        assert!(shared.volume().abs() < 1.0e-7);
+        shared.set_volume(f32::INFINITY);
+        assert!(shared.volume().abs() < 1.0e-7);
+    }
+
+    #[test]
+    fn idle_processor_is_silent_and_playing_produces_ambient() {
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = make_audio(&shared);
+        let frames = usize::from(TEST_SPEC.block_size);
+        for _ in 0..4 {
+            let buffer = render(&mut audio, TEST_SPEC, frames);
+            assert_eq!(buffer.samples().len(), frames * 2);
+            assert!(
+                block_is_silent(buffer.samples()),
+                "processor without events and playing=false must be silent"
+            );
+        }
+
+        shared.set_playing(true);
+        let buffer = render(&mut audio, TEST_SPEC, frames);
+        assert!(buffer.samples().iter().any(|sample| sample.abs() > 1.0e-4));
+        assert_ranged(buffer.samples());
+    }
+
+    #[test]
+    fn every_event_sounds_and_decays_to_silence() {
+        let frames = usize::from(TEST_SPEC.block_size);
+        for (event, name) in TEST_EVENTS {
+            let shared = Arc::new(SharedAudio::new());
+            let mut audio = make_audio(&shared);
+            shared.trigger(event);
+            let first = render(&mut audio, TEST_SPEC, frames);
+            assert!(
+                first.samples().iter().any(|sample| sample.abs() > 1.0e-4),
+                "event {name} produced silence"
+            );
+            assert_ranged(first.samples());
+            assert_eq!(shared.take_events(), 0, "event {name} was not consumed");
+            assert!(
+                audio.voices.iter().any(|voice| voice.active),
+                "event {name} did not spawn a voice"
+            );
+
+            let mut decayed = false;
+            for _ in 0..400 {
+                let buffer = render(&mut audio, TEST_SPEC, frames);
+                assert_ranged(buffer.samples());
+                if block_is_silent(buffer.samples()) {
+                    decayed = true;
+                    break;
+                }
+            }
+            assert!(decayed, "event {name} did not decay to silence");
+        }
+    }
+
+    #[test]
+    fn multiple_events_share_the_bounded_voice_pool() {
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = make_audio(&shared);
+        shared.trigger(KNOWN_EVENTS);
+        let buffer = render(&mut audio, TEST_SPEC, 64);
+        assert_ranged(buffer.samples());
+        assert!(buffer.samples().iter().any(|sample| sample.abs() > 1.0e-4));
+        let active = audio.voices.iter().filter(|voice| voice.active).count();
+        assert!(
+            active > 1,
+            "all events together used only {active} voice(s)"
+        );
+        assert!(active <= VOICE_COUNT);
+
+        // Repeated triggers while every slot is busy must replace voices deterministically
+        // instead of growing or panicking.
+        for _ in 0..20 {
+            shared.trigger(KNOWN_EVENTS);
+            let buffer = render(&mut audio, TEST_SPEC, 32);
+            assert_ranged(buffer.samples());
+            let active = audio.voices.iter().filter(|voice| voice.active).count();
+            assert!(active <= VOICE_COUNT);
+        }
+    }
+
+    #[test]
+    fn process_requires_prepare_and_matching_spec() {
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = DemoAudio::new(Arc::clone(&shared));
+        let mut stereo = AudioBuffer::new(TEST_SPEC, 16).expect("valid stereo buffer");
+        shared.trigger(ORB);
+        assert!(matches!(
+            audio.process(&mut stereo),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        assert_eq!(
+            shared.take_events(),
+            ORB,
+            "failed process must not consume pending events"
+        );
+
+        let invalid = AudioSpec {
+            sample_rate: 0,
+            ..TEST_SPEC
+        };
+        assert!(matches!(
+            audio.prepare(invalid),
+            Err(AudioNodeError::Audio(_))
+        ));
+        assert!(matches!(
+            audio.process(&mut stereo),
+            Err(AudioNodeError::NotPrepared)
+        ));
+
+        audio.prepare(TEST_SPEC).expect("prepare stereo");
+        let mono = AudioSpec {
+            channels: 1,
+            ..TEST_SPEC
+        };
+        let mut mono_buffer = AudioBuffer::new(mono, 8).expect("valid mono buffer");
+        assert!(matches!(
+            audio.process(&mut mono_buffer),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+
+        shared.trigger(ORB);
+        let buffer = render(&mut audio, TEST_SPEC, 16);
+        assert!(buffer.samples().iter().any(|sample| sample.abs() > 1.0e-4));
+    }
+
+    #[test]
+    fn reset_silences_voices_and_phases() {
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = make_audio(&shared);
+        shared.trigger(WIN);
+        let active = render(&mut audio, TEST_SPEC, 256);
+        assert!(active.samples().iter().any(|sample| sample.abs() > 1.0e-4));
+
+        audio.reset();
+        assert!(audio.voices.iter().all(|voice| !voice.active));
+        let silent = render(&mut audio, TEST_SPEC, 256);
+        assert!(block_is_silent(silent.samples()));
+
+        shared.set_playing(true);
+        let ambient = render(&mut audio, TEST_SPEC, 256);
+        assert!(ambient.samples().iter().any(|sample| sample.abs() > 1.0e-4));
+        audio.reset();
+        shared.set_playing(false);
+        let silent = render(&mut audio, TEST_SPEC, 256);
+        assert!(block_is_silent(silent.samples()));
+    }
+
+    #[test]
+    fn handles_mono_stereo_and_multichannel_buffers() {
+        let mono = AudioSpec {
+            channels: 1,
+            ..TEST_SPEC
+        };
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = DemoAudio::new(Arc::clone(&shared));
+        audio.prepare(mono).expect("prepare mono");
+        shared.set_playing(true);
+        shared.trigger(ORB | HIT);
+        let buffer = render(&mut audio, mono, 64);
+        assert_eq!(buffer.samples().len(), 64);
+        assert!(buffer.samples().iter().any(|sample| sample.abs() > 1.0e-4));
+        assert_ranged(buffer.samples());
+
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = make_audio(&shared);
+        shared.trigger(UI_CLICK);
+        let buffer = render(&mut audio, TEST_SPEC, 37);
+        assert_eq!(buffer.samples().len(), 74);
+        assert!(buffer.samples().iter().any(|sample| sample.abs() > 1.0e-4));
+        assert_ranged(buffer.samples());
+
+        let quad = AudioSpec {
+            channels: 4,
+            ..TEST_SPEC
+        };
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = DemoAudio::new(Arc::clone(&shared));
+        audio.prepare(quad).expect("prepare quad");
+        shared.set_playing(true);
+        shared.trigger(BOOST);
+        let buffer = render(&mut audio, quad, 16);
+        assert_eq!(buffer.samples().len(), 64);
+        assert_ranged(buffer.samples());
+        let mut main_energy = 0.0_f32;
+        for frame in buffer.samples().chunks_exact(4) {
+            main_energy += frame[0].abs() + frame[1].abs();
+            assert!(frame[2].abs() < 1.0e-7);
+            assert!(frame[3].abs() < 1.0e-7);
+        }
+        assert!(main_energy > 1.0e-3);
+    }
+
+    #[test]
+    fn processing_is_deterministic_across_processors() {
+        let schedule = [
+            ORB,
+            HIT | BOOST,
+            ROUND_START,
+            WIN | LOSE | UI_CLICK,
+            ORB,
+            HIT,
+            BOOST,
+            UI_CLICK,
+        ];
+        let shared_a = Arc::new(SharedAudio::new());
+        let shared_b = Arc::new(SharedAudio::new());
+        let mut audio_a = make_audio(&shared_a);
+        let mut audio_b = make_audio(&shared_b);
+        for (index, events) in schedule.iter().enumerate() {
+            if index == 3 {
+                shared_a.set_playing(true);
+                shared_b.set_playing(true);
+            }
+            shared_a.trigger(*events);
+            shared_b.trigger(*events);
+            let first = render(&mut audio_a, TEST_SPEC, 128);
+            let second = render(&mut audio_b, TEST_SPEC, 128);
+            assert!(
+                first
+                    .samples()
+                    .iter()
+                    .zip(second.samples())
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+                "block {index} differs between identical processors"
+            );
+        }
+    }
+
+    #[test]
+    fn stress_output_stays_clamped_finite_and_bounded() {
+        assert!(finalize_sample(f32::NAN).abs() < 1.0e-7);
+        assert!(finalize_sample(f32::INFINITY).abs() < 1.0e-7);
+        assert!(finalize_sample(f32::NEG_INFINITY).abs() < 1.0e-7);
+        assert!((finalize_sample(4.0) - 1.0).abs() < 1.0e-7);
+        assert!((finalize_sample(-4.0) + 1.0).abs() < 1.0e-7);
+
+        let shared = Arc::new(SharedAudio::new());
+        let mut audio = make_audio(&shared);
+        shared.set_playing(true);
+        for block in 0..96 {
+            shared.trigger(KNOWN_EVENTS);
+            let frames = if block % 2 == 0 { 256 } else { 17 };
+            let buffer = render(&mut audio, TEST_SPEC, frames);
+            assert_ranged(buffer.samples());
+            let active = audio.voices.iter().filter(|voice| voice.active).count();
+            assert!(active <= VOICE_COUNT);
+        }
+
+        for sample_rate in [8_000_u32, 192_000] {
+            let spec = AudioSpec {
+                sample_rate,
+                ..TEST_SPEC
+            };
+            let shared = Arc::new(SharedAudio::new());
+            let mut audio = DemoAudio::new(Arc::clone(&shared));
+            audio.prepare(spec).expect("prepare extreme sample rate");
+            shared.set_playing(true);
+            shared.trigger(KNOWN_EVENTS);
+            let buffer = render(&mut audio, spec, 256);
+            assert_ranged(buffer.samples());
+        }
     }
 }
