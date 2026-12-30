@@ -454,6 +454,9 @@ pub enum SpherePlaneIntersection {
     Circle(CgaCircle),
 }
 
+/// Finite line intersection represented as `(point_on_line, direction_unit)`.
+pub type PlaneLine = ([f32; 3], [f32; 3]);
+
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     (f64::from(a[0]) * f64::from(b[0])
         + f64::from(a[1]) * f64::from(b[1])
@@ -540,11 +543,8 @@ pub fn sphere_plane_intersection(
     }))
 }
 
-/// Plane-plane intersection as (point_on_line, direction). None if parallel/coincident.
-pub fn plane_plane_intersection(
-    a: &Cga3d,
-    b: &Cga3d,
-) -> Result<Option<([f32; 3], [f32; 3])>, CgaError> {
+/// Plane-plane intersection as `(point_on_line, direction)`. `None` if parallel/coincident.
+pub fn plane_plane_intersection(a: &Cga3d, b: &Cga3d) -> Result<Option<PlaneLine>, CgaError> {
     let (n1, d1) = extract_plane(a)?;
     let (n2, d2) = extract_plane(b)?;
     // direction = n1 x n2
@@ -651,7 +651,7 @@ pub fn meet_sphere_plane(
     }
 }
 
-pub fn meet_plane_plane(a: &Cga3d, b: &Cga3d) -> Result<(Cga3d, ([f32; 3], [f32; 3])), CgaError> {
+pub fn meet_plane_plane(a: &Cga3d, b: &Cga3d) -> Result<(Cga3d, PlaneLine), CgaError> {
     let class = plane_plane_intersection(a, b)?;
     let blade = meet(a, b)?;
     match class {
@@ -797,7 +797,7 @@ pub fn dilator_about(center: [f32; 3], factor: f32) -> Result<Cga3d, CgaError> {
     compose_versor(&compose_versor(&back, &d)?, &to_origin)
 }
 
-/// Uniform scale about center (alias for dilator_about).
+/// Uniform scale about center (alias for [`dilator_about`]).
 pub fn uniform_scale_about(center: [f32; 3], factor: f32) -> Result<Cga3d, CgaError> {
     dilator_about(center, factor)
 }
@@ -896,21 +896,15 @@ mod tests {
     fn assert_vec3(actual: [f32; 3], expected: [f32; 3], eps: f32) {
         assert!(
             approx(actual[0], expected[0], eps),
-            "x: {:?} vs {:?}",
-            actual,
-            expected
+            "x: {actual:?} vs {expected:?}"
         );
         assert!(
             approx(actual[1], expected[1], eps),
-            "y: {:?} vs {:?}",
-            actual,
-            expected
+            "y: {actual:?} vs {expected:?}"
         );
         assert!(
             approx(actual[2], expected[2], eps),
-            "z: {:?} vs {:?}",
-            actual,
-            expected
+            "z: {actual:?} vs {expected:?}"
         );
     }
 
@@ -1233,7 +1227,7 @@ mod tests {
             point_pair_blade(&p1, &p2),
             Err(CgaError::Coincident)
         ));
-        assert!(matches!(join(&p1, &p1), Err(_)));
+        assert!(join(&p1, &p1).is_err());
 
         let s = sphere([0.0, 0.0, 0.0], 1.0).expect("s");
         let pl_far = plane([0.0, 0.0, 1.0], 5.0).expect("pl");

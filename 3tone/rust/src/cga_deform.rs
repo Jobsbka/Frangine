@@ -190,7 +190,7 @@ impl DeformableMesh {
                 if e[0] > e[1] {
                     e.swap(0, 1);
                 }
-                if !edges.iter().any(|x| *x == e) {
+                if !edges.contains(&e) {
                     edges.push(e);
                 }
             }
@@ -408,6 +408,114 @@ pub struct CutResult {
     pub cut_vertex_count: usize,
 }
 
+fn push_cut_vertex(out_positions: &mut Vec<[f32; 3]>, p: [f32; 3]) -> Result<u32, DeformError> {
+    let p = ensure_finite3(p, "cut.vertex")?;
+    if out_positions.len() >= MAX_DEFORM_VERTICES {
+        return Err(DeformError::TooManyVertices {
+            count: out_positions.len() + 1,
+            limit: MAX_DEFORM_VERTICES,
+        });
+    }
+    let idx = out_positions.len() as u32;
+    out_positions.push(p);
+    Ok(idx)
+}
+
+fn push_cut_tri(
+    tris: &mut Vec<[u32; 3]>,
+    positions: &[[f32; 3]],
+    a: u32,
+    b: u32,
+    c: u32,
+) -> Result<(), DeformError> {
+    if a == b || b == c || a == c {
+        return Ok(());
+    }
+    let pa = positions[a as usize];
+    let pb = positions[b as usize];
+    let pc = positions[c as usize];
+    let ab = sub3(pb, pa);
+    let ac = sub3(pc, pa);
+    let cr = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ];
+    if len3(cr) <= 1e-7 {
+        return Ok(());
+    }
+    if tris.len() >= MAX_DEFORM_TRIANGLES {
+        return Err(DeformError::TooManyTriangles {
+            count: tris.len() + 1,
+            limit: MAX_DEFORM_TRIANGLES,
+        });
+    }
+    tris.push([a, b, c]);
+    Ok(())
+}
+
+fn emit_cut_poly(
+    out_positions: &mut Vec<[f32; 3]>,
+    out_tris: &mut Vec<[u32; 3]>,
+    poly: &[[f32; 3]],
+) -> Result<(), DeformError> {
+    if poly.len() < 3 {
+        return Ok(());
+    }
+    let base = push_cut_vertex(out_positions, poly[0])?;
+    let mut prev = push_cut_vertex(out_positions, poly[1])?;
+    let mut k = 2usize;
+    while k < poly.len() {
+        let cur = push_cut_vertex(out_positions, poly[k])?;
+        push_cut_tri(out_tris, out_positions.as_slice(), base, prev, cur)?;
+        prev = cur;
+        k += 1;
+    }
+    Ok(())
+}
+
+fn clip_polygon_side(
+    pts: &[[f32; 3]; 3],
+    sides: [Side; 3],
+    side_target: Side,
+    n: [f32; 3],
+    d: f32,
+) -> Vec<[f32; 3]> {
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let a = pts[i];
+        let b = pts[j];
+        let sa = sides[i];
+        let sb = sides[j];
+        let a_in = sa == side_target || sa == Side::On;
+        let crosses = (sa == Side::Neg && sb == Side::Pos) || (sa == Side::Pos && sb == Side::Neg);
+        if a_in {
+            out.push(a);
+        }
+        if crosses {
+            out.push(intersect_edge(a, b, n, d));
+        }
+    }
+    let mut dedup: Vec<[f32; 3]> = Vec::new();
+    for p in out {
+        if dedup
+            .last()
+            .map_or(true, |q: &[f32; 3]| len3(sub3(*q, p)) > 1e-6)
+        {
+            dedup.push(p);
+        }
+    }
+    if dedup.len() > 1 {
+        let first = dedup[0];
+        let last = dedup[dedup.len() - 1];
+        if len3(sub3(first, last)) <= 1e-6 {
+            dedup.pop();
+        }
+    }
+    dedup
+}
+
 /// Cut mesh by plane `n.x = d`.
 ///
 /// Triangles intersecting the plane are split; intersection vertices are
@@ -435,125 +543,19 @@ pub fn cut_mesh_by_plane(
     let mut out_tris: Vec<[u32; 3]> = Vec::new();
     let mut cut_vertex_count = 0usize;
 
-    fn push_vertex(out_positions: &mut Vec<[f32; 3]>, p: [f32; 3]) -> Result<u32, DeformError> {
-        let p = ensure_finite3(p, "cut.vertex")?;
-        if out_positions.len() >= MAX_DEFORM_VERTICES {
-            return Err(DeformError::TooManyVertices {
-                count: out_positions.len() + 1,
-                limit: MAX_DEFORM_VERTICES,
-            });
-        }
-        let idx = out_positions.len() as u32;
-        out_positions.push(p);
-        Ok(idx)
-    }
-
-    fn push_tri(
-        tris: &mut Vec<[u32; 3]>,
-        positions: &[[f32; 3]],
-        a: u32,
-        b: u32,
-        c: u32,
-    ) -> Result<(), DeformError> {
-        if a == b || b == c || a == c {
-            return Ok(());
-        }
-        let pa = positions[a as usize];
-        let pb = positions[b as usize];
-        let pc = positions[c as usize];
-        let ab = sub3(pb, pa);
-        let ac = sub3(pc, pa);
-        let cr = [
-            ab[1] * ac[2] - ab[2] * ac[1],
-            ab[2] * ac[0] - ab[0] * ac[2],
-            ab[0] * ac[1] - ab[1] * ac[0],
-        ];
-        if len3(cr) <= 1e-7 {
-            return Ok(());
-        }
-        if tris.len() >= MAX_DEFORM_TRIANGLES {
-            return Err(DeformError::TooManyTriangles {
-                count: tris.len() + 1,
-                limit: MAX_DEFORM_TRIANGLES,
-            });
-        }
-        tris.push([a, b, c]);
-        Ok(())
-    }
-
-    fn emit_poly(
-        out_positions: &mut Vec<[f32; 3]>,
-        out_tris: &mut Vec<[u32; 3]>,
-        poly: &[[f32; 3]],
-    ) -> Result<(), DeformError> {
-        if poly.len() < 3 {
-            return Ok(());
-        }
-        let base = push_vertex(out_positions, poly[0])?;
-        let mut prev = push_vertex(out_positions, poly[1])?;
-        let mut k = 2usize;
-        while k < poly.len() {
-            let cur = push_vertex(out_positions, poly[k])?;
-            push_tri(out_tris, out_positions.as_slice(), base, prev, cur)?;
-            prev = cur;
-            k += 1;
-        }
-        Ok(())
-    }
-
     for tri in &mesh.triangles {
-        let p0 = mesh.positions[tri[0] as usize];
-        let p1 = mesh.positions[tri[1] as usize];
-        let p2 = mesh.positions[tri[2] as usize];
-        let s0 = classify_point(p0, n, d);
-        let s1 = classify_point(p1, n, d);
-        let s2 = classify_point(p2, n, d);
-
-        let mut neg: Vec<[f32; 3]> = Vec::new();
-        let mut pos: Vec<[f32; 3]> = Vec::new();
-        let pts = [p0, p1, p2];
-        let sides = [s0, s1, s2];
-        for side_target in [Side::Neg, Side::Pos] {
-            let mut out: Vec<[f32; 3]> = Vec::new();
-            for i in 0..3 {
-                let j = (i + 1) % 3;
-                let a = pts[i];
-                let b = pts[j];
-                let sa = sides[i];
-                let sb = sides[j];
-                let a_in = sa == side_target || sa == Side::On;
-                let crosses =
-                    (sa == Side::Neg && sb == Side::Pos) || (sa == Side::Pos && sb == Side::Neg);
-                if a_in {
-                    out.push(a);
-                }
-                if crosses {
-                    let ip = intersect_edge(a, b, n, d);
-                    out.push(ip);
-                }
-            }
-            let mut dedup: Vec<[f32; 3]> = Vec::new();
-            for p in out {
-                if dedup
-                    .last()
-                    .map_or(true, |q: &[f32; 3]| len3(sub3(*q, p)) > 1e-6)
-                {
-                    dedup.push(p);
-                }
-            }
-            if dedup.len() > 1 {
-                let first = dedup[0];
-                let last = dedup[dedup.len() - 1];
-                if len3(sub3(first, last)) <= 1e-6 {
-                    dedup.pop();
-                }
-            }
-            if side_target == Side::Neg {
-                neg = dedup;
-            } else {
-                pos = dedup;
-            }
-        }
+        let pts = [
+            mesh.positions[tri[0] as usize],
+            mesh.positions[tri[1] as usize],
+            mesh.positions[tri[2] as usize],
+        ];
+        let sides = [
+            classify_point(pts[0], n, d),
+            classify_point(pts[1], n, d),
+            classify_point(pts[2], n, d),
+        ];
+        let neg = clip_polygon_side(&pts, sides, Side::Neg, n, d);
+        let pos = clip_polygon_side(&pts, sides, Side::Pos, n, d);
 
         let was_split = neg.len() >= 3
             && pos.len() >= 3
@@ -570,8 +572,8 @@ pub fn cut_mesh_by_plane(
                 }
             }
         }
-        emit_poly(&mut out_positions, &mut out_tris, &neg)?;
-        emit_poly(&mut out_positions, &mut out_tris, &pos)?;
+        emit_cut_poly(&mut out_positions, &mut out_tris, &neg)?;
+        emit_cut_poly(&mut out_positions, &mut out_tris, &pos)?;
     }
 
     if out_positions.is_empty() || out_tris.is_empty() {

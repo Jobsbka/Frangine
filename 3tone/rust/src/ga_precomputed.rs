@@ -2033,7 +2033,7 @@ mod tests {
         let mut x = seed;
         while i < N {
             // Deterministic small integer-like values to keep f64/f32 accumulation stable.
-            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let v = ((x >> 24) as i32 % 9) - 4; // -4..4
             out[i] = v as f32 * 0.25;
             i += 1;
@@ -2043,10 +2043,7 @@ mod tests {
 
     #[test]
     fn sparse_terms_match_dense_reference_for_all_supported_algebras() {
-        fn check<S: AlgebraSpec + Copy, const N: usize>()
-        where
-            S: 'static,
-        {
+        fn check<S: AlgebraSpec + Copy + 'static, const N: usize>() {
             let d = S::DESCRIPTOR;
             assert_eq!(d.blade_count, N);
             assert_eq!(d.product_table.len(), N * N);

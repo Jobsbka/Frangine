@@ -4671,7 +4671,7 @@ mod tests {
         let norm = join
             .coefficients()
             .iter()
-            .map(|v| (*v as f64) * (*v as f64))
+            .map(|v| f64::from(*v) * f64::from(*v))
             .sum::<f64>()
             .sqrt();
         assert!(
@@ -4744,15 +4744,17 @@ mod tests {
         let line = Pga3d::line_from_points(&a, &b, EPSILON).unwrap();
         let plane = line.join(&c).unwrap();
         let [nx, ny, nz, d] = plane.extract_plane().unwrap();
-        let n = ((nx as f64) * (nx as f64) + (ny as f64) * (ny as f64) + (nz as f64) * (nz as f64))
-            .sqrt();
+        let n = (f64::from(nx) * f64::from(nx)
+            + f64::from(ny) * f64::from(ny)
+            + f64::from(nz) * f64::from(nz))
+        .sqrt();
         assert!(n > 1.0e-4);
         for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
-            let v = (nx as f64) * (p[0] as f64)
-                + (ny as f64) * (p[1] as f64)
-                + (nz as f64) * (p[2] as f64)
-                + (d as f64);
-            assert!(v.abs() < 1.0e-3, "point {:?} not on join plane: {v}", p);
+            let v = f64::from(nx) * f64::from(p[0])
+                + f64::from(ny) * f64::from(p[1])
+                + f64::from(nz) * f64::from(p[2])
+                + f64::from(d);
+            assert!(v.abs() < 1.0e-3, "point {p:?} not on join plane: {v}");
         }
 
         let on_line = Pga3d::point(2.0, 0.0, 0.0).unwrap();
@@ -4760,7 +4762,7 @@ mod tests {
         let norm = degen
             .coefficients()
             .iter()
-            .map(|v| (*v as f64) * (*v as f64))
+            .map(|v| f64::from(*v) * f64::from(*v))
             .sum::<f64>()
             .sqrt();
         assert!(norm < 1.0e-3);
@@ -4773,7 +4775,7 @@ mod tests {
         let norm2 = join2
             .coefficients()
             .iter()
-            .map(|v| (*v as f64) * (*v as f64))
+            .map(|v| f64::from(*v) * f64::from(*v))
             .sum::<f64>()
             .sqrt();
         assert!(norm2 < 1.0e-3);
