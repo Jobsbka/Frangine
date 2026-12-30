@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Dialogue UI panel (`ui_dialogue.rs`, T-065b): reusable Russian-ready
+  dialogue panel over `Ui`/`UiDrawList` with wrapped text, portrait initial,
+  choices/disabled/hover/selection, keyboard/mouse navigation, cached layout,
+  transactional session actions and headless tests.
 - Russian localization and native Cyrillic (LOC-001a): editor UI fully
   Russian by default (EN toggle, project language field), Russian 5x7
   Cyrillic fallback glyphs, localized arena demo UI, Cyrillic TTF shaping/

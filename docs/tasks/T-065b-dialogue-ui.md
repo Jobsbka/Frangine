@@ -1,6 +1,51 @@
 # T-065b — UI-диалог: панель диалога на `ui_immediate`/`ui_text`/`UiDrawList`
 
-Статус: todo (готово к передаче платному субагенту 30.12.2026 15:54). P1.
+Статус: done (принято 30.12.2026 после ревью в основном дереве после T-064;
+полные гейты — в конце смены). Получено: 2026-12-30 15:54 GMT+3.
+Возвращено: 2026-12-30 16:07 GMT+3. Длительность (факт): 13 мин.
+
+## Результат приёмки (T-065b)
+- `ui_dialogue.rs` (новый модуль, `pub mod ui_dialogue;` в `lib.rs`):
+  `DialogueUiConfig` + `PanelAnchor` (высота/ширина/поля/портрет/шрифты/
+  max_text_lines=4/max_visible_choices=6/max_text_chars=2048/цвета;
+  validate -> `DialogueUiError::{NonFinite,InvalidConfig,TooManyChoices}`);
+  `DialogueUi` (alias `DialoguePanel`): new/with_config/set_config/reset/
+  selected_choice/is_open/current_node/layout_rebuilds/atlases/
+  texture_assets/cached_lines/cached_choice_labels/panel_rect/
+  next_button_rect/choice_rect/visible_choice_count; `draw(ui,input,viewport,
+  font,session)` и `draw_to_draw_list(list,input,viewport,font,session)`;
+  `DialogueUiFrame { consumed_input, action, events, finished, current_node }`,
+  `DialogueUiAction { Advance, Select(usize), Cancelled }`.
+- Ввод: клики primary press+release (hover/selected/disabled), Enter/Space
+  (страница/подтверждение), стрелки вверх/вниз (пропуск disabled, wrap),
+  Digit1..9 (недоступные игнорируются), Esc -> Cancelled без мутации сессии;
+  consumed_input только внутри панели; вызовы session.advance_page/
+  select_choice; события из DialogueStep возвращаются один раз; ошибки
+  транзакционны.
+- Отрисовка: фон/рамка/портрет-инициал/спикер/страницы/перенесённый текст/
+  choices с номерами/hover/selected/disabled/скроллбар при >max_visible/
+  кнопка Next/подсказка; клип по панели; UiDrawList::validate проходит;
+  кэш по сигнатуре view/размеру/DPI/шрифту/конфигу (layout_rebuilds),
+  без аллокаций на повторном кадре (кроме current_node по контракту);
+  переносы по словам/символам/длинным словам/`\n`/юникоду (chars),
+  обрезка `…`/`...`, `TextTooLong`.
+- `DialogueUiError` (Clone/Debug/PartialEq/Display+Error+source; варианты
+  InvalidConfig/NonFinite/ZeroViewport/TextTooLong/TooManyChoices/Dialogue/
+  Ui/Text; From<DialogueError/UiError/UiTextError/DialogueTextError>).
+- 22 headless-теста (конфиг/ошибки/Display+source; переносы/кириллица/
+  многоточие/пустой/длинный текст; реальный JSON-граф T-065: страницы/End,
+  клики/Enter/Space/цифры/стрелки, unavailable, события EmitEvent/on_enter
+  один раз, флаги/переменные, Esc; повторный draw/кэш/события; смена узла/
+  страницы/viewport/шрифта/конфига; UiDrawList/атласы/цвета; viewport
+  1280×720/800×600/320×240/100×80; >max_visible_choices; TextTooLong;
+  missing glyphs; 100 итераций детерминизма; реальный segoeui.ttf
+  graceful skip); `cargo test --lib ui_dialogue::` — 22 passed в основном
+  дереве после принятия T-064; rustfmt ok.
+- Замечания: `DialogueUiFrame::current_node: Option<String>` — аллокация на
+  активный кадр по контракту API; атласы текста отдаются в draw list как
+  metadata-only TextureRequest, пиксели — в `DialogueUi::atlases()`;
+  интеграция в DEMO-003 и русские строки подсказок — LOC-001b/DEMO-003;
+  `cargo clippy` в основном дереве проверить после фикса fbx.rs (T-062d).
 Основание: T-065 (`dialogue.rs`: `DialogueSession`/`DialogueView`/`DialogueState`/
 `DialogueStep`/`DialogueEvent`, принят `40fd434`), `docs/DEMOS.md` DEMO-003
 (диалоговая система + UI), `docs/UI_RESEARCH.md`, существующие `ui_core.rs`

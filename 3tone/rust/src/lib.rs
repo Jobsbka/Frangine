@@ -79,6 +79,7 @@ pub mod spatial;
 pub mod types;
 pub mod ui;
 pub mod ui_core;
+pub mod ui_dialogue;
 pub mod ui_dock;
 pub mod ui_dock_ui;
 pub mod ui_ga;
