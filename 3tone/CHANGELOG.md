@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- FBX materials and embedded textures (`fbx.rs`, T-062b): `FbxMaterial`,
+  `FbxMaterialTexture`, zero-copy `FbxBlobRef`/`blob_bytes`,
+  `parse_fbx_materials` with Material/Texture/Video/Content parsing,
+  OP/OO connections, sanitization/limits and real `cat.fbx` verification.
 - GPU LBS skinning (`shader.rs`, `render.rs`, `platform_gl.rs`, `headless.rs`,
   T-074): GLSL 120 skinned lit shaders with `u_bone[64]`/`a_joints`/
   `a_weights`, `DrawCommand::DrawSkinned`, skinned mesh/palette upload and

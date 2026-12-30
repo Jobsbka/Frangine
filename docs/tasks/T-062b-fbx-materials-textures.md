@@ -1,7 +1,44 @@
 # T-062b — FBX материалы/текстуры: `Material`/`Texture`/`Video`/`Content` → `FbxMaterial`/`FbxBlobRef`
 
-Статус: todo (готово к передаче субагенту 30.12.2026 14:31, бесплатная модель).
-P1. Основание: `docs/ANIMATION_RESEARCH.md` §7.4; обратная связь владельца
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 14:31 GMT+3. Возвращено: 2026-12-30 14:43 GMT+3.
+Длительность (факт): 12 мин (бесплатная модель
+`opencode/deepseek-v4.1-flash-free#max`).
+
+## Результат приёмки (T-062b)
+- `fbx.rs`: `FbxProperty::Raw` хранит `FbxBlobRef { offset, length }` без
+  копирования payload; публичные `FbxBlobRef`, `blob_bytes(data, blob)`
+  (checked offset+length, `InvalidFormat`/`Truncated`), `FbxMaterialTexture
+  { texture_name, connection_property, file_name, video_name, blob }`,
+  `FbxMaterial { name, diffuse_color: Option<[f32;3]>, textures }`,
+  `parse_fbx_materials(data) -> Result<Vec<FbxMaterial>, FbxError>`.
+- Разбор `Material` (`DiffuseColor` из `Properties70`/`Properties60`),
+  `Texture`/`Video` (`FileName`/`Filename`/`RelativeFilename` в прямых узлах
+  и Properties70/60), `Content` R-блобов, `OP Texture→Material` и
+  `OO Video→Texture` (дедупликация связей, пропуск неизвестных id/orphan,
+  детерминированный порядок, fallback имени файла из Video); санитизация
+  имён (NUL-обрезка, lossy UTF-8, control-символы, trim, ≤128, fallback
+  `material_<i>`/`texture_<i>`); лимиты `MAX_FBX_MATERIALS=256` /
+  `MAX_FBX_TEXTURES=1024` / `MAX_FBX_VIDEOS=1024` (`TooManyMaterials`/
+  `LimitExceeded`); общий `parse_fbx_roots` для meshes/materials;
+  `parse_fbx_meshes` и 29 старых тестов не изменены по семантике.
+- 9 новых тестов `fbx::` (всего 38): 7400/7500, несколько материалов,
+  санитизация/fallback-свойства, дедупликация, ошибки/лимиты/усечения/
+  мутации, большой R >1 MiB, реальный `cat.fbx` (graceful skip при
+  отсутствии файла); `cargo test --lib fbx::` — 38 passed; `cargo test
+  --lib` — 754 passed; `cargo clippy --lib --tests -- -D warnings` — 0;
+  rustfmt ok.
+- Реальный `cat.fbx` (202 347 404 байт): 1 материал `"Material"`, diffuse
+  `[0.8,0.8,0.8]`, 4 текстуры (`DiffuseColor`, `NormalMap`,
+  `ShininessExponent`, `ReflectionFactor`), blob lengths `85 804 845 /
+  37 638 759 / 19 385 271 / 16 368 221`, все срезы начинаются с
+  PNG-сигнатуры, zero-copy подтверждён; чтение ~66 мс, парсинг ~7.15 с
+  (debug), пик ~335.6 MiB; 159 197 096 байт блобов не копируются.
+- Риски/замечания: `parse_fbx_materials` использует общий строгий парсер
+  корня и на `cat.fbx` всё ещё декодирует массивы геометрии (~7.2 с,
+  ~336 MiB peak в debug), хотя R-блобы не копирует; оптимизация/стриминг
+  парсера — T-062g; JSON/Conversion в `TextureAsset`/`MaterialDesc` и
+  GL-биндинг — следующая интеграция (T-058b/T-063b/демо).`
 по DEMO-002 (сложная геометрия/FBX/OBJ, PBR-текстуры `cat.fbx`);
 `docs/tasks/T-062a-fbx-importer.md` (принят, `fbx.rs`). Зависит от T-062a.
 

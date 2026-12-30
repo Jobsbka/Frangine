@@ -1,10 +1,13 @@
-//! Strict binary FBX 7.x mesh importer.
+//! Strict binary FBX 7.x mesh and material importer.
 //!
 //! This module parses a documented subset of the binary FBX container (magic
-//! `Kaydara FBX Binary  \x00\x1a\x00`, versions `7100..=7700`) and extracts
-//! `Objects/Geometry` nodes whose subtype is `"Mesh"` into [`MeshAsset`]s.
-//! ASCII FBX, FBX 6.x, skeletons, animations, skins, materials, textures and
-//! embedded media are intentionally unsupported.
+//! `Kaydara FBX Binary  \x00\x1a\x00`, versions `7100..=7700`).
+//! [`parse_fbx_meshes`] extracts `Objects/Geometry` nodes whose subtype is
+//! `"Mesh"` into [`MeshAsset`]s. [`parse_fbx_materials`] extracts `Material`,
+//! `Texture`, and `Video` objects, their connections, and zero-copy references
+//! to embedded `Video/Content` blobs. ASCII FBX, FBX 6.x, skeletons, animations,
+//! skins, and embedded media other than `Video/Content` are intentionally
+//! unsupported.
 //!
 //! # Supported binary layout
 //!
@@ -42,6 +45,28 @@
 //!   NUL byte (dropping suffixes such as `\x00\x01Geometry`), with control
 //!   characters removed, trimmed, and limited to 128 characters. Empty names
 //!   fall back to `mesh_<index>` (zero-based mesh order).
+//! - Materials: [`parse_fbx_materials`] reads `Objects/Material` nodes (name
+//!   and optional `Properties70`/`Properties60` `DiffuseColor` of three numeric
+//!   values), `Objects/Texture` nodes (name plus optional textual `FileName`,
+//!   `Filename`, or `RelativeFilename` as a direct child or
+//!   `Properties70`/`Properties60` record), and `Objects/Video` nodes (name
+//!   plus optional child `Content` carrying an `R` raw property).
+//!   `Connections` `C` records with kind `OP` link a `Texture` id (child) to a
+//!   `Material` id (parent) with a property name such as `"DiffuseColor"`;
+//!   `OO` records link a `Video` id (child) to a `Texture` id (parent).
+//!   Duplicate `OO` or `OP` links are ignored, links to unknown object ids are
+//!   skipped, and orphan textures/videos are ignored. When several distinct
+//!   videos link to one texture, the first valid `OO` connection wins.
+//!   Materials are returned in `Objects` order; textures are listed in `OP`
+//!   connection order. If a texture has no file name, the connected video's
+//!   `FileName`/`Filename`/`RelativeFilename` is used as a fallback. Raw blob
+//!   payloads are never copied: [`FbxBlobRef`] stores the byte range in the
+//!   original input and [`blob_bytes`] slices it. Material, texture, video, and
+//!   property names are cut at the first NUL byte, decoded leniently as UTF-8,
+//!   stripped of control characters, trimmed, and limited to 128 Unicode
+//!   scalar values; empty material/texture names fall back to `material_<i>` /
+//!   `texture_<i>` (zero-based object order), while missing or empty video
+//!   names yield `None`.
 //!
 //! # Conversion and limits
 //!
@@ -57,13 +82,17 @@
 //! properties [`MAX_FBX_PROPERTIES`] (1 000 000, at most 65 536 per node),
 //! node name length [`MAX_FBX_NODE_NAME_LEN`] (128 bytes), string property
 //! length [`MAX_FBX_BLOB_BYTES`] (1 MiB), decoded array bytes
-//! [`MAX_FBX_ARRAY_BYTES`] (128 MiB), mesh count [`MAX_FBX_MESHES`] (64), and
-//! the asset vertex/index limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`).
+//! [`MAX_FBX_ARRAY_BYTES`] (128 MiB), mesh count [`MAX_FBX_MESHES`] (64),
+//! material/texture/video counts [`MAX_FBX_MATERIALS`] (256,
+//! [`FbxError::TooManyMaterials`]) and [`MAX_FBX_TEXTURES`] /
+//! [`MAX_FBX_VIDEOS`] (1024 each, [`FbxError::LimitExceeded`]), and the asset
+//! vertex/index limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`).
 //! Raw `R` properties (embedded media such as `Video/Content`) are bounds-checked
-//! against the property region and skipped without copying, so large blobs do
-//! not allocate memory or fail the string blob limit.
+//! against the property region and represented by an [`FbxBlobRef`] offset and
+//! length in the original input without copying, so large blobs do not allocate
+//! memory or fail the string blob limit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::assets::{AssetError, MeshAsset, Vertex3, MAX_MESH_INDICES, MAX_MESH_VERTICES};
@@ -102,6 +131,15 @@ pub const MAX_FBX_ARRAY_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_FBX_MESHES: usize = 64;
 /// Maximum sanitized mesh name length in Unicode scalar values.
 pub const MAX_FBX_MESH_NAME_CHARS: usize = 128;
+/// Maximum sanitized material, texture, video, and property name length in
+/// Unicode scalar values.
+pub const MAX_FBX_NAME_CHARS: usize = 128;
+/// Maximum number of `Material` objects extracted by [`parse_fbx_materials`].
+pub const MAX_FBX_MATERIALS: usize = 256;
+/// Maximum number of `Texture` objects inspected by [`parse_fbx_materials`].
+pub const MAX_FBX_TEXTURES: usize = 1024;
+/// Maximum number of `Video` objects inspected by [`parse_fbx_materials`].
+pub const MAX_FBX_VIDEOS: usize = 1024;
 
 /// One imported mesh with its FBX object name and local model transform.
 ///
@@ -121,7 +159,62 @@ pub struct FbxMesh {
     pub scale: [f32; 3],
 }
 
-/// Typed errors returned by [`parse_fbx_meshes`].
+/// Zero-copy reference to a raw (`R`) FBX property payload.
+///
+/// `offset` is the byte position of the first payload byte in the input buffer
+/// passed to [`parse_fbx_meshes`] or [`parse_fbx_materials`], and `length` is
+/// the declared payload length in bytes. The parser never copies `R` payloads;
+/// use [`blob_bytes`] to borrow the payload slice from that original buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbxBlobRef {
+    /// Byte offset of the payload in the original FBX input buffer.
+    pub offset: usize,
+    /// Payload length in bytes.
+    pub length: usize,
+}
+
+/// Borrows the byte range `blob` from the original FBX buffer `data`.
+///
+/// This is a zero-copy subslice of `data`. Returns [`FbxError::InvalidFormat`]
+/// if `blob.offset + blob.length` overflows `usize`, or [`FbxError::Truncated`]
+/// if the range extends past the end of `data`.
+pub fn blob_bytes(data: &[u8], blob: FbxBlobRef) -> Result<&[u8], FbxError> {
+    let end = blob
+        .offset
+        .checked_add(blob.length)
+        .ok_or(FbxError::InvalidFormat)?;
+    data.get(blob.offset..end).ok_or(FbxError::Truncated)
+}
+
+/// One texture linked to an FBX material, with optional embedded image blob.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxMaterialTexture {
+    /// Sanitized `Texture` object name (`texture_<i>` fallback).
+    pub texture_name: String,
+    /// Property name of the `OP` link to the material, such as `"DiffuseColor"`.
+    pub connection_property: Option<String>,
+    /// `FileName`/`Filename`/`RelativeFilename` of the texture (or connected
+    /// video fallback) when present and non-empty after sanitization.
+    pub file_name: Option<String>,
+    /// Sanitized `Video` object name when a video is linked to the texture.
+    pub video_name: Option<String>,
+    /// Range of the connected video's `Content` raw property in the original
+    /// input buffer; `None` when no video or no raw `Content` exists.
+    pub blob: Option<FbxBlobRef>,
+}
+
+/// One FBX material with its `OP`-linked textures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxMaterial {
+    /// Sanitized `Material` object name (`material_<i>` fallback).
+    pub name: String,
+    /// `Properties70`/`Properties60` `DiffuseColor` when present.
+    pub diffuse_color: Option<[f32; 3]>,
+    /// Linked textures in `OP` connection order, duplicates removed.
+    pub textures: Vec<FbxMaterialTexture>,
+}
+
+/// Typed errors returned by [`parse_fbx_meshes`] and [`parse_fbx_materials`].
 #[derive(Debug)]
 pub enum FbxError {
     /// The file does not start with [`FBX_BINARY_MAGIC`].
@@ -146,6 +239,8 @@ pub enum FbxError {
     MissingGeometry,
     /// More than [`MAX_FBX_MESHES`] mesh geometries were present.
     TooManyMeshes,
+    /// More than [`MAX_FBX_MATERIALS`] material objects were present.
+    TooManyMaterials,
     /// Non-finite or out-of-`f32`-range numeric data.
     NonFinite,
     /// A bounded buffer allocation failed.
@@ -178,6 +273,10 @@ impl fmt::Display for FbxError {
                 f,
                 "FBX file contains more than {MAX_FBX_MESHES} mesh geometries"
             ),
+            Self::TooManyMaterials => write!(
+                f,
+                "FBX file contains more than {MAX_FBX_MATERIALS} materials"
+            ),
             Self::NonFinite => f.write_str("FBX data contains a non-finite or out-of-range number"),
             Self::AllocationFailed => f.write_str("FBX allocation failed"),
             Self::Asset(error) => write!(f, "FBX mesh asset error: {error}"),
@@ -209,7 +308,7 @@ enum FbxProperty {
     F32(f32),
     F64(f64),
     String(Vec<u8>),
-    Raw,
+    Raw(FbxBlobRef),
     ArrayF32(Vec<f32>),
     ArrayF64(Vec<f64>),
     ArrayI32(Vec<i32>),
@@ -274,6 +373,19 @@ impl FbxNode {
         self.properties
             .first()
             .and_then(FbxProperty::as_string_bytes)
+    }
+
+    fn first_string_property(&self) -> Option<&[u8]> {
+        self.properties
+            .iter()
+            .find_map(FbxProperty::as_string_bytes)
+    }
+
+    fn first_raw_blob(&self) -> Option<FbxBlobRef> {
+        self.properties.iter().find_map(|property| match property {
+            FbxProperty::Raw(blob) => Some(*blob),
+            _ => None,
+        })
     }
 }
 
@@ -504,8 +616,9 @@ impl FbxReader<'_> {
             b'R' => {
                 let length = usize::try_from(read_u32(take(data, pos, 4, limit)?, 0)?)
                     .map_err(|_| FbxError::LimitExceeded)?;
+                let offset = *pos;
                 let _ = take(data, pos, length, limit)?;
-                Ok(FbxProperty::Raw)
+                Ok(FbxProperty::Raw(FbxBlobRef { offset, length }))
             }
             b'f' | b'd' | b'l' | b'i' | b'b' => self.parse_array(pos, limit, type_byte),
             other => Err(FbxError::UnsupportedProperty(other)),
@@ -1167,6 +1280,49 @@ fn sanitize_mesh_name(raw: Option<&[u8]>, mesh_index: usize) -> Result<String, F
     Ok(out)
 }
 
+fn sanitize_optional_name(raw: &[u8]) -> Result<Option<String>, FbxError> {
+    let cut = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+    let prefix = raw.get(..cut).ok_or(FbxError::InvalidFormat)?;
+    let text = String::from_utf8_lossy(prefix);
+    let mut cleaned = String::new();
+    cleaned
+        .try_reserve(text.len().min(MAX_FBX_NAME_CHARS * 4))
+        .map_err(|_| FbxError::AllocationFailed)?;
+    let mut count = 0_usize;
+    for character in text.chars() {
+        if character.is_control() {
+            continue;
+        }
+        if count >= MAX_FBX_NAME_CHARS {
+            break;
+        }
+        cleaned.push(character);
+        count += 1;
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut out = String::new();
+    out.try_reserve(trimmed.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    out.push_str(trimmed);
+    Ok(Some(out))
+}
+
+fn sanitize_object_name(raw: Option<&[u8]>, fallback: &str) -> Result<String, FbxError> {
+    if let Some(bytes) = raw {
+        if let Some(name) = sanitize_optional_name(bytes)? {
+            return Ok(name);
+        }
+    }
+    let mut out = String::new();
+    out.try_reserve(fallback.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    out.push_str(fallback);
+    Ok(out)
+}
+
 #[derive(Clone, Copy)]
 struct ModelTransform {
     translation: [f32; 3],
@@ -1230,9 +1386,9 @@ fn direct_child_vec3(model: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, Fb
     Err(FbxError::InvalidFormat)
 }
 
-fn property70_vec3(model: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
+fn property70_record<'a>(node: &'a FbxNode, name: &str) -> Option<&'a FbxNode> {
     for container_name in ["Properties70", "Properties60"] {
-        let Some(container) = model.child(container_name) else {
+        let Some(container) = node.child(container_name) else {
             continue;
         };
         for record in &container.children {
@@ -1242,16 +1398,48 @@ fn property70_vec3(model: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, FbxE
             let Some(record_name) = record.first_string_bytes() else {
                 continue;
             };
-            if record_name != name.as_bytes() {
-                continue;
+            if record_name == name.as_bytes() {
+                return Some(record);
             }
-            let mut numbers = Vec::new();
-            for property in &record.properties {
-                if let Some(value) = property.as_f64() {
-                    push_checked(&mut numbers, value)?;
+        }
+    }
+    None
+}
+
+fn property70_vec3(node: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
+    let Some(record) = property70_record(node, name) else {
+        return Ok(None);
+    };
+    let mut numbers = Vec::new();
+    for property in &record.properties {
+        if let Some(value) = property.as_f64() {
+            push_checked(&mut numbers, value)?;
+        }
+    }
+    Ok(Some(vec3_f64(&numbers)?))
+}
+
+fn node_string_property(node: &FbxNode, names: &[&str]) -> Result<Option<String>, FbxError> {
+    for name in names {
+        if let Some(child) = node.child(name) {
+            if let Some(raw) = child.first_string_bytes() {
+                if let Some(value) = sanitize_optional_name(raw)? {
+                    return Ok(Some(value));
                 }
             }
-            return Ok(Some(vec3_f64(&numbers)?));
+        }
+        if let Some(record) = property70_record(node, name) {
+            let mut raw_value: Option<&[u8]> = None;
+            for property in record.properties.iter().skip(1) {
+                if let Some(bytes) = property.as_string_bytes() {
+                    raw_value = Some(bytes);
+                }
+            }
+            if let Some(raw) = raw_value {
+                if let Some(value) = sanitize_optional_name(raw)? {
+                    return Ok(Some(value));
+                }
+            }
         }
     }
     Ok(None)
@@ -1340,13 +1528,186 @@ fn find_mesh_geometries(objects: &FbxNode) -> Result<Vec<MeshGeometryRef<'_>>, F
     Ok(geometries)
 }
 
-/// Parse binary FBX `data` into converted meshes with model transform metadata.
-///
-/// See the [module documentation](self) for the supported subset, conversion
-/// rules, limits, and error policy. Invalid import options are reported when
-/// the first mesh is converted as [`FbxError::Asset`] wrapping
-/// [`AssetError::MeshImport`].
-pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<FbxMesh>, FbxError> {
+struct MaterialTextureObject {
+    id: Option<i64>,
+    name: String,
+    file_name: Option<String>,
+}
+
+struct MaterialVideoObject {
+    id: Option<i64>,
+    name: Option<String>,
+    file_name: Option<String>,
+    blob: Option<FbxBlobRef>,
+}
+
+struct MaterialOpLink {
+    texture_id: i64,
+    material_id: i64,
+    property: Option<String>,
+}
+
+struct MaterialConnectionData {
+    ops: Vec<MaterialOpLink>,
+    oo_links: Vec<(i64, i64)>,
+}
+
+struct MaterialObjects {
+    materials: Vec<FbxMaterial>,
+    material_ids: Vec<Option<i64>>,
+    textures: Vec<MaterialTextureObject>,
+    videos: Vec<MaterialVideoObject>,
+}
+
+fn content_blob(video: &FbxNode) -> Option<FbxBlobRef> {
+    for child in &video.children {
+        if child.name == "Content" {
+            if let Some(blob) = child.first_raw_blob() {
+                return Some(blob);
+            }
+        }
+    }
+    None
+}
+
+fn collect_material_objects(objects: &FbxNode) -> Result<MaterialObjects, FbxError> {
+    let mut materials = Vec::new();
+    let mut material_ids = Vec::new();
+    let mut textures = Vec::new();
+    let mut videos = Vec::new();
+    for child in &objects.children {
+        match child.name.as_str() {
+            "Material" => {
+                if materials.len() >= MAX_FBX_MATERIALS {
+                    return Err(FbxError::TooManyMaterials);
+                }
+                let index = materials.len();
+                let fallback = format!("material_{index}");
+                let name = sanitize_object_name(child.first_string_property(), &fallback)?;
+                let diffuse_color = property70_vec3(child, "DiffuseColor")?;
+                push_checked(
+                    &mut materials,
+                    FbxMaterial {
+                        name,
+                        diffuse_color,
+                        textures: Vec::new(),
+                    },
+                )?;
+                push_checked(&mut material_ids, first_integer(child))?;
+            }
+            "Texture" => {
+                if textures.len() >= MAX_FBX_TEXTURES {
+                    return Err(FbxError::LimitExceeded);
+                }
+                let index = textures.len();
+                let fallback = format!("texture_{index}");
+                let name = sanitize_object_name(child.first_string_property(), &fallback)?;
+                let file_name =
+                    node_string_property(child, &["FileName", "Filename", "RelativeFilename"])?;
+                push_checked(
+                    &mut textures,
+                    MaterialTextureObject {
+                        id: first_integer(child),
+                        name,
+                        file_name,
+                    },
+                )?;
+            }
+            "Video" => {
+                if videos.len() >= MAX_FBX_VIDEOS {
+                    return Err(FbxError::LimitExceeded);
+                }
+                let name = match child.first_string_property() {
+                    Some(raw) => sanitize_optional_name(raw)?,
+                    None => None,
+                };
+                let file_name =
+                    node_string_property(child, &["FileName", "Filename", "RelativeFilename"])?;
+                let blob = content_blob(child);
+                push_checked(
+                    &mut videos,
+                    MaterialVideoObject {
+                        id: first_integer(child),
+                        name,
+                        file_name,
+                        blob,
+                    },
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(MaterialObjects {
+        materials,
+        material_ids,
+        textures,
+        videos,
+    })
+}
+
+fn parse_material_connections(roots: &[FbxNode]) -> Result<MaterialConnectionData, FbxError> {
+    let mut data = MaterialConnectionData {
+        ops: Vec::new(),
+        oo_links: Vec::new(),
+    };
+    let Some(connections) = roots.iter().find(|node| node.name == "Connections") else {
+        return Ok(data);
+    };
+    for connection in &connections.children {
+        if connection.name != "C" {
+            continue;
+        }
+        let kind = connection
+            .first_string_bytes()
+            .ok_or(FbxError::InvalidFormat)?;
+        match kind {
+            b"OO" => {
+                let child = connection
+                    .properties
+                    .get(1)
+                    .and_then(FbxProperty::as_i64)
+                    .ok_or(FbxError::InvalidFormat)?;
+                let parent = connection
+                    .properties
+                    .get(2)
+                    .and_then(FbxProperty::as_i64)
+                    .ok_or(FbxError::InvalidFormat)?;
+                push_checked(&mut data.oo_links, (child, parent))?;
+            }
+            b"OP" => {
+                let texture_id = connection
+                    .properties
+                    .get(1)
+                    .and_then(FbxProperty::as_i64)
+                    .ok_or(FbxError::InvalidFormat)?;
+                let material_id = connection
+                    .properties
+                    .get(2)
+                    .and_then(FbxProperty::as_i64)
+                    .ok_or(FbxError::InvalidFormat)?;
+                let property = match connection.properties.get(3) {
+                    Some(property) => {
+                        let bytes = property.as_string_bytes().ok_or(FbxError::InvalidFormat)?;
+                        sanitize_optional_name(bytes)?
+                    }
+                    None => None,
+                };
+                push_checked(
+                    &mut data.ops,
+                    MaterialOpLink {
+                        texture_id,
+                        material_id,
+                        property,
+                    },
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(data)
+}
+
+fn parse_fbx_roots(data: &[u8]) -> Result<Vec<FbxNode>, FbxError> {
     if data.len() > MAX_FBX_FILE_BYTES {
         return Err(FbxError::LimitExceeded);
     }
@@ -1376,7 +1737,105 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
         node_count: 0,
         property_count: 0,
     };
-    let roots = reader.parse_root()?;
+    reader.parse_root()
+}
+
+/// Parse binary FBX `data` into materials with linked textures and blob ranges.
+///
+/// See the [module documentation](self) for the supported subset, sanitization
+/// rules, limits, and error policy. Materials are returned in `Objects` order;
+/// each material's `textures` follow `OP` connection order with duplicate links
+/// removed. Links to unknown object ids and orphan textures/videos are skipped.
+/// Embedded `Video/Content` payloads are referenced by [`FbxBlobRef`] and never
+/// copied, so [`blob_bytes`] must be called with the same `data` buffer. A file
+/// without an `Objects` node or without `Material` objects yields an empty
+/// vector. Structural corruption, malformed connections/properties, invalid
+/// diffuse colors, or exceeded limits return typed [`FbxError`] values.
+pub fn parse_fbx_materials(data: &[u8]) -> Result<Vec<FbxMaterial>, FbxError> {
+    let roots = parse_fbx_roots(data)?;
+    let Some(objects) = roots.iter().find(|node| node.name == "Objects") else {
+        return Ok(Vec::new());
+    };
+    let connections = parse_material_connections(&roots)?;
+    let mut catalog = collect_material_objects(objects)?;
+    let mut material_by_id = BTreeMap::new();
+    for (index, id) in catalog.material_ids.iter().enumerate() {
+        if let Some(id) = *id {
+            material_by_id.entry(id).or_insert(index);
+        }
+    }
+    let mut texture_by_id = BTreeMap::new();
+    for (index, texture) in catalog.textures.iter().enumerate() {
+        if let Some(id) = texture.id {
+            texture_by_id.entry(id).or_insert(index);
+        }
+    }
+    let mut video_by_id = BTreeMap::new();
+    for (index, video) in catalog.videos.iter().enumerate() {
+        if let Some(id) = video.id {
+            video_by_id.entry(id).or_insert(index);
+        }
+    }
+    let mut texture_video = BTreeMap::new();
+    for &(video_id, texture_id) in &connections.oo_links {
+        let Some(&video_index) = video_by_id.get(&video_id) else {
+            continue;
+        };
+        if !texture_by_id.contains_key(&texture_id) {
+            continue;
+        }
+        texture_video.entry(texture_id).or_insert(video_index);
+    }
+    let mut seen_links: BTreeSet<(i64, i64, Option<String>)> = BTreeSet::new();
+    for link in connections.ops {
+        let Some(&material_index) = material_by_id.get(&link.material_id) else {
+            continue;
+        };
+        let Some(&texture_index) = texture_by_id.get(&link.texture_id) else {
+            continue;
+        };
+        let key = (link.texture_id, link.material_id, link.property.clone());
+        if !seen_links.insert(key) {
+            continue;
+        }
+        let texture = catalog
+            .textures
+            .get(texture_index)
+            .ok_or(FbxError::InvalidFormat)?;
+        let video = texture_video
+            .get(&link.texture_id)
+            .copied()
+            .and_then(|index| catalog.videos.get(index));
+        let file_name = match &texture.file_name {
+            Some(name) => Some(name.clone()),
+            None => video.and_then(|entry| entry.file_name.clone()),
+        };
+        let video_name = video.and_then(|entry| entry.name.clone());
+        let blob = video.and_then(|entry| entry.blob);
+        let entry = FbxMaterialTexture {
+            texture_name: texture.name.clone(),
+            connection_property: link.property,
+            file_name,
+            video_name,
+            blob,
+        };
+        let material = catalog
+            .materials
+            .get_mut(material_index)
+            .ok_or(FbxError::InvalidFormat)?;
+        push_checked(&mut material.textures, entry)?;
+    }
+    Ok(catalog.materials)
+}
+
+/// Parse binary FBX `data` into converted meshes with model transform metadata.
+///
+/// See the [module documentation](self) for the supported subset, conversion
+/// rules, limits, and error policy. Invalid import options are reported when
+/// the first mesh is converted as [`FbxError::Asset`] wrapping
+/// [`AssetError::MeshImport`].
+pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<FbxMesh>, FbxError> {
+    let roots = parse_fbx_roots(data)?;
     let objects = roots
         .iter()
         .find(|node| node.name == "Objects")
@@ -1418,8 +1877,10 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_fbx_meshes, FbxError, FbxMesh, FBX_BINARY_MAGIC, MAX_FBX_ARRAY_BYTES, MAX_FBX_DEPTH,
-        MAX_FBX_MESHES, MAX_FBX_NODES, MAX_FBX_PROPERTIES_PER_NODE,
+        blob_bytes, parse_fbx_materials, parse_fbx_meshes, FbxBlobRef, FbxError, FbxMaterial,
+        FbxMesh, FBX_BINARY_MAGIC, MAX_FBX_ARRAY_BYTES, MAX_FBX_BLOB_BYTES, MAX_FBX_DEPTH,
+        MAX_FBX_MATERIALS, MAX_FBX_MESHES, MAX_FBX_NAME_CHARS, MAX_FBX_NODES,
+        MAX_FBX_PROPERTIES_PER_NODE, MAX_FBX_TEXTURES, MAX_FBX_VIDEOS,
     };
     use crate::assets::{AssetError, MeshAsset};
     use crate::mesh_import::{CoordinateSystem, MeshImportError, MeshImportOptions};
@@ -1782,6 +2243,95 @@ mod tests {
             ],
             vec![],
         )
+    }
+
+    fn p_string_record(name: &str, value: &str) -> TestNode {
+        tnode(
+            "P",
+            vec![s(name), s("KString"), s(""), s(""), s(value)],
+            vec![],
+        )
+    }
+
+    fn op_connection(texture_id: i64, material_id: i64, property: &str) -> TestNode {
+        tnode(
+            "C",
+            vec![
+                s("OP"),
+                i64_prop(texture_id),
+                i64_prop(material_id),
+                s(property),
+            ],
+            vec![],
+        )
+    }
+
+    fn oo_connection(child_id: i64, parent_id: i64) -> TestNode {
+        tnode(
+            "C",
+            vec![s("OO"), i64_prop(child_id), i64_prop(parent_id)],
+            vec![],
+        )
+    }
+
+    fn material_node(id: i64, name: &[u8], diffuse: Option<[f64; 3]>) -> TestNode {
+        let mut children = Vec::new();
+        if let Some(values) = diffuse {
+            children.push(tnode(
+                "Properties70",
+                vec![],
+                vec![p_record("DiffuseColor", values)],
+            ));
+        }
+        tnode(
+            "Material",
+            vec![i64_prop(id), s_bytes(name), s("")],
+            children,
+        )
+    }
+
+    fn texture_node(id: i64, name: &[u8], children: Vec<TestNode>) -> TestNode {
+        tnode(
+            "Texture",
+            vec![i64_prop(id), s_bytes(name), s("")],
+            children,
+        )
+    }
+
+    fn video_node(id: i64, name: &[u8], children: Vec<TestNode>) -> TestNode {
+        tnode(
+            "Video",
+            vec![i64_prop(id), s_bytes(name), s("Clip")],
+            children,
+        )
+    }
+
+    fn content_node(bytes: Vec<u8>) -> TestNode {
+        tnode("Content", vec![TestProperty::Raw(bytes)], vec![])
+    }
+
+    fn assert_material_error(result: Result<Vec<FbxMaterial>, FbxError>, expected: &FbxError) {
+        match result {
+            Err(error) => assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(expected),
+                "unexpected error {error}"
+            ),
+            Ok(_) => panic!("expected error"),
+        }
+    }
+
+    fn blob_ref(offset: usize, length: usize) -> FbxBlobRef {
+        FbxBlobRef { offset, length }
+    }
+
+    fn material_file_with_records(records: Vec<TestNode>) -> Vec<u8> {
+        let material = tnode(
+            "Material",
+            vec![i64_prop(1), s("M"), s("")],
+            vec![tnode("Properties70", vec![], records)],
+        );
+        build_fbx(7400, &[tnode("Objects", vec![], vec![material])])
     }
 
     fn assert_close3(actual: [f32; 3], expected: [f32; 3]) {
@@ -3234,5 +3784,701 @@ mod tests {
         assert_eq!(mesh.vertices.len(), 3);
         assert_eq!(mesh.indices, vec![0, 1, 2]);
         assert!(!mesh.has_normals());
+    }
+
+    fn material_fixture_blob_a() -> Vec<u8> {
+        let mut blob = b"\x89PNG\r\n\x1a\n".to_vec();
+        blob.extend((0..300_u16).map(|value| (value % 251) as u8));
+        blob
+    }
+
+    fn material_fixture_blob_b() -> Vec<u8> {
+        let mut blob = b"\x89PNG\r\n\x1a\nSECOND".to_vec();
+        blob.extend((0..97_u16).map(|value| (value.wrapping_mul(7)) as u8));
+        blob
+    }
+
+    fn material_fixture_textures() -> Vec<TestNode> {
+        vec![
+            texture_node(
+                20,
+                b"albedo\x00\x01Texture",
+                vec![
+                    tnode("FileName", vec![s("textures/albedo.png")], vec![]),
+                    tnode("RelativeFilename", vec![s("ignored.png")], vec![]),
+                ],
+            ),
+            texture_node(
+                21,
+                b"normal\x00\x01Texture",
+                vec![tnode(
+                    "Properties70",
+                    vec![],
+                    vec![p_string_record("FileName", "textures/normal.png")],
+                )],
+            ),
+            texture_node(
+                22,
+                b"relative\x00\x01Texture",
+                vec![tnode(
+                    "Properties70",
+                    vec![],
+                    vec![p_string_record("RelativeFilename", "textures/relative.png")],
+                )],
+            ),
+            texture_node(23, b"empty_video\x00\x01Texture", vec![]),
+        ]
+    }
+
+    fn material_fixture_videos() -> Vec<TestNode> {
+        vec![
+            video_node(
+                30,
+                b"albedo.png\x00\x01Video",
+                vec![content_node(material_fixture_blob_a())],
+            ),
+            video_node(
+                31,
+                b"normal.png\x00\x01Video",
+                vec![
+                    tnode(
+                        "Properties70",
+                        vec![],
+                        vec![p_string_record("Path", "textures/video-normal.png")],
+                    ),
+                    content_node(material_fixture_blob_b()),
+                ],
+            ),
+            video_node(
+                32,
+                b"empty.png\x00\x01Video",
+                vec![tnode("Filename", vec![s("textures/fallback.png")], vec![])],
+            ),
+            video_node(
+                33,
+                b"second.png\x00\x01Video",
+                vec![content_node(b"NOT-FIRST".to_vec())],
+            ),
+        ]
+    }
+
+    fn material_fixture_roots() -> Vec<TestNode> {
+        let mut objects = vec![material_node(
+            10,
+            b"Main\x00\x01Material",
+            Some([0.25, 0.5, 0.75]),
+        )];
+        objects.extend(material_fixture_textures());
+        objects.extend(material_fixture_videos());
+        objects.push(video_node(
+            40,
+            b"orphan.png\x00\x01Video",
+            vec![content_node(vec![1, 2, 3, 4])],
+        ));
+        objects.push(video_node(41, b"unknown.png\x00\x01Video", vec![]));
+        objects.push(triangle_geometry(vec![]));
+        let connections = vec![
+            op_connection(20, 10, "DiffuseColor"),
+            op_connection(21, 10, "NormalMap"),
+            op_connection(22, 10, "ShininessExponent"),
+            op_connection(23, 10, "ReflectionFactor"),
+            op_connection(20, 10, "DiffuseColor"),
+            op_connection(999, 10, "Unknown"),
+            op_connection(20, 999, "Unknown"),
+            oo_connection(30, 20),
+            oo_connection(30, 20),
+            oo_connection(33, 20),
+            oo_connection(31, 21),
+            oo_connection(32, 23),
+            oo_connection(40, 999),
+            oo_connection(999, 22),
+        ];
+        vec![
+            tnode("Objects", vec![], objects),
+            tnode("Connections", vec![], connections),
+        ]
+    }
+
+    #[test]
+    fn materials_textures_videos_and_blob_refs_parse_7400_7500() {
+        let blob_a = material_fixture_blob_a();
+        let blob_b = material_fixture_blob_b();
+        let roots = material_fixture_roots();
+        for version in [7400_u32, 7500] {
+            let bytes = build_fbx(version, &roots);
+            let materials = parse_fbx_materials(&bytes).expect("parse materials");
+            assert_eq!(materials.len(), 1, "version {version}");
+            let material = &materials[0];
+            assert_eq!(material.name, "Main");
+            assert_close3(
+                material.diffuse_color.expect("diffuse color"),
+                [0.25, 0.5, 0.75],
+            );
+            assert_eq!(material.textures.len(), 4);
+
+            let names: Vec<&str> = material
+                .textures
+                .iter()
+                .map(|texture| texture.texture_name.as_str())
+                .collect();
+            assert_eq!(names, vec!["albedo", "normal", "relative", "empty_video"]);
+            let properties: Vec<Option<&str>> = material
+                .textures
+                .iter()
+                .map(|texture| texture.connection_property.as_deref())
+                .collect();
+            assert_eq!(
+                properties,
+                vec![
+                    Some("DiffuseColor"),
+                    Some("NormalMap"),
+                    Some("ShininessExponent"),
+                    Some("ReflectionFactor"),
+                ]
+            );
+
+            let albedo = &material.textures[0];
+            assert_eq!(albedo.file_name.as_deref(), Some("textures/albedo.png"));
+            assert_eq!(albedo.video_name.as_deref(), Some("albedo.png"));
+            let albedo_blob = albedo.blob.expect("albedo blob ref");
+            assert_eq!(albedo_blob.length, blob_a.len());
+            assert!(albedo_blob.offset > 0);
+            assert!(albedo_blob.length <= bytes.len() - albedo_blob.offset);
+            let albedo_slice = blob_bytes(&bytes, albedo_blob).expect("albedo slice");
+            assert_eq!(albedo_slice, blob_a.as_slice());
+            assert!(std::ptr::eq(
+                albedo_slice.as_ptr(),
+                bytes[albedo_blob.offset..].as_ptr()
+            ));
+
+            let normal = &material.textures[1];
+            assert_eq!(normal.file_name.as_deref(), Some("textures/normal.png"));
+            assert_eq!(normal.video_name.as_deref(), Some("normal.png"));
+            let normal_blob = normal.blob.expect("normal blob ref");
+            assert_eq!(normal_blob.length, blob_b.len());
+            let normal_slice = blob_bytes(&bytes, normal_blob).expect("normal slice");
+            assert_eq!(normal_slice, blob_b.as_slice());
+
+            let relative = &material.textures[2];
+            assert_eq!(relative.file_name.as_deref(), Some("textures/relative.png"));
+            assert_eq!(relative.video_name, None);
+            assert_eq!(relative.blob, None);
+
+            let empty_video = &material.textures[3];
+            assert_eq!(
+                empty_video.file_name.as_deref(),
+                Some("textures/fallback.png")
+            );
+            assert_eq!(empty_video.video_name.as_deref(), Some("empty.png"));
+            assert_eq!(empty_video.blob, None);
+
+            assert_eq!(
+                materials,
+                parse_fbx_materials(&bytes).expect("repeat parse")
+            );
+            let meshes =
+                parse_fbx_meshes(&bytes, MeshImportOptions::identity()).expect("mesh parse");
+            assert_eq!(meshes.len(), 1);
+            assert_eq!(meshes[0].name, "Tri");
+        }
+    }
+
+    #[test]
+    fn multiple_materials_names_and_property70_variants() {
+        let f32_diffuse = tnode(
+            "P",
+            vec![
+                s("DiffuseColor"),
+                s("Color"),
+                s(""),
+                s("A"),
+                TestProperty::F32(0.25),
+                TestProperty::F32(0.5),
+                TestProperty::F32(0.75),
+            ],
+            vec![],
+        );
+        let material_main = tnode(
+            "Material",
+            vec![i64_prop(10), s_bytes(b"Main\x00\x01Material"), s("")],
+            vec![tnode("Properties70", vec![], vec![f32_diffuse])],
+        );
+        let material_empty = material_node(11, b"  \x07\x01 \x00\x01Material", None);
+        let long_name = vec![b'L'; 200];
+        let material_long = material_node(12, &long_name, Some([0.5, 0.5, 0.5]));
+        let material_invalid = material_node(13, b"\xff\xfe\x00\x01Material", None);
+        let texture_property70 = texture_node(
+            100,
+            b"Albedo\x00\x01Texture",
+            vec![tnode(
+                "Properties70",
+                vec![],
+                vec![p_string_record("FileName", "tex/albedo.png")],
+            )],
+        );
+        let texture_fallback = texture_node(101, b"\x00\x01Texture", vec![]);
+        let texture_controls = texture_node(103, b"Bad\x07\tName\x00\x01Texture", vec![]);
+        let connections = vec![
+            op_connection(100, 10, "DiffuseColor"),
+            op_connection(101, 10, "NormalMap"),
+            op_connection(103, 10, "ShininessExponent"),
+        ];
+        let bytes = build_fbx(
+            7400,
+            &[
+                tnode(
+                    "Objects",
+                    vec![],
+                    vec![
+                        material_main,
+                        material_empty,
+                        material_long,
+                        material_invalid,
+                        texture_property70,
+                        texture_fallback,
+                        texture_controls,
+                    ],
+                ),
+                tnode("Connections", vec![], connections),
+            ],
+        );
+        let materials = parse_fbx_materials(&bytes).unwrap();
+        assert_eq!(materials.len(), 4);
+        assert_eq!(materials[0].name, "Main");
+        assert_close3(
+            materials[0].diffuse_color.expect("f32 diffuse"),
+            [0.25, 0.5, 0.75],
+        );
+        let names: Vec<&str> = materials[0]
+            .textures
+            .iter()
+            .map(|texture| texture.texture_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Albedo", "texture_1", "BadName"]);
+        assert_eq!(
+            materials[0].textures[0].file_name.as_deref(),
+            Some("tex/albedo.png")
+        );
+        assert_eq!(materials[0].textures[1].file_name, None);
+        assert_eq!(materials[1].name, "material_1");
+        assert_eq!(materials[1].diffuse_color, None);
+        assert!(materials[1].textures.is_empty());
+        assert_eq!(materials[2].name, "L".repeat(MAX_FBX_NAME_CHARS));
+        assert_eq!(materials[3].name, "\u{FFFD}\u{FFFD}");
+
+        let no_connections = build_fbx(
+            7400,
+            &[tnode(
+                "Objects",
+                vec![],
+                vec![material_node(
+                    1,
+                    b"Solo\x00\x01Material",
+                    Some([0.5, 0.6, 0.7]),
+                )],
+            )],
+        );
+        let solo = parse_fbx_materials(&no_connections).unwrap();
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].name, "Solo");
+        assert!(solo[0].textures.is_empty());
+        assert_close3(
+            solo[0].diffuse_color.expect("solo diffuse"),
+            [0.5, 0.6, 0.7],
+        );
+    }
+
+    #[test]
+    fn material_op_without_property_and_video_property70_fallback() {
+        let material = material_node(10, b"Fallback\x00\x01Material", None);
+        let texture = texture_node(20, b"texture\x00\x01Texture", vec![]);
+        let video = video_node(
+            30,
+            b"video.png\x00\x01Video",
+            vec![
+                tnode(
+                    "Properties70",
+                    vec![],
+                    vec![p_string_record("FileName", "textures/from-video-props.png")],
+                ),
+                content_node(Vec::new()),
+            ],
+        );
+        let op_without_property = tnode("C", vec![s("OP"), i64_prop(20), i64_prop(10)], vec![]);
+        let op_empty_property = tnode(
+            "C",
+            vec![s("OP"), i64_prop(20), i64_prop(10), s("\x00ignored")],
+            vec![],
+        );
+        let bytes = build_fbx(
+            7400,
+            &[
+                tnode("Objects", vec![], vec![material, texture, video]),
+                tnode(
+                    "Connections",
+                    vec![],
+                    vec![
+                        op_without_property,
+                        op_empty_property,
+                        oo_connection(30, 20),
+                    ],
+                ),
+            ],
+        );
+        let materials = parse_fbx_materials(&bytes).unwrap();
+        assert_eq!(materials.len(), 1);
+        assert_eq!(materials[0].textures.len(), 1);
+        let texture = &materials[0].textures[0];
+        assert_eq!(texture.connection_property, None);
+        assert_eq!(
+            texture.file_name.as_deref(),
+            Some("textures/from-video-props.png")
+        );
+        assert_eq!(texture.video_name.as_deref(), Some("video.png"));
+        let blob = texture.blob.expect("empty content blob ref");
+        assert_eq!(blob.length, 0);
+        assert!(blob.offset < bytes.len());
+        let slice = blob_bytes(&bytes, blob).unwrap();
+        assert!(slice.is_empty());
+        assert!(std::ptr::eq(slice.as_ptr(), bytes[blob.offset..].as_ptr()));
+    }
+
+    #[test]
+    fn material_header_and_empty_inputs_are_typed() {
+        assert_material_error(parse_fbx_materials(&[]), &FbxError::InvalidMagic);
+        assert_material_error(parse_fbx_materials(&[0_u8; 32]), &FbxError::InvalidMagic);
+        assert_material_error(
+            parse_fbx_materials(&FBX_BINARY_MAGIC[..10]),
+            &FbxError::Truncated,
+        );
+        assert_material_error(parse_fbx_materials(FBX_BINARY_MAGIC), &FbxError::Truncated);
+        let mut bad_version = FBX_BINARY_MAGIC.to_vec();
+        bad_version.extend_from_slice(&7000_u32.to_le_bytes());
+        match parse_fbx_materials(&bad_version) {
+            Err(FbxError::UnsupportedVersion(7000)) => {}
+            other => panic!("unexpected result {other:?}"),
+        }
+
+        assert!(parse_fbx_materials(&build_fbx(7400, &[]))
+            .unwrap()
+            .is_empty());
+        let empty_objects = build_fbx(7400, &[tnode("Objects", vec![], vec![])]);
+        assert!(parse_fbx_materials(&empty_objects).unwrap().is_empty());
+        assert!(
+            parse_fbx_materials(&single_geometry_fbx(triangle_geometry(vec![])))
+                .unwrap()
+                .is_empty()
+        );
+        let orphan_objects = build_fbx(
+            7400,
+            &[tnode(
+                "Objects",
+                vec![],
+                vec![
+                    texture_node(1, b"T", vec![]),
+                    video_node(2, b"V", vec![content_node(vec![1, 2, 3])]),
+                ],
+            )],
+        );
+        assert!(parse_fbx_materials(&orphan_objects).unwrap().is_empty());
+
+        let oversized_raw = TestProperty::Malformed {
+            type_byte: b'R',
+            payload: 10_000_u32.to_le_bytes().to_vec(),
+        };
+        let broken_content = tnode("Content", vec![oversized_raw], vec![]);
+        let broken_video = video_node(30, b"v.png", vec![broken_content]);
+        let bytes = build_fbx(
+            7400,
+            &[tnode(
+                "Objects",
+                vec![],
+                vec![material_node(10, b"M", None), broken_video],
+            )],
+        );
+        assert_material_error(parse_fbx_materials(&bytes), &FbxError::Truncated);
+    }
+
+    #[test]
+    fn material_blob_bytes_connections_and_diffuse_errors_are_typed() {
+        let data = [1_u8, 2, 3, 4];
+        assert_eq!(blob_bytes(&data, blob_ref(1, 2)).unwrap(), &[2, 3]);
+        assert_eq!(blob_bytes(&data, blob_ref(4, 0)).unwrap(), &[] as &[u8]);
+        assert!(matches!(
+            blob_bytes(&data, blob_ref(3, 2)),
+            Err(FbxError::Truncated)
+        ));
+        assert!(matches!(
+            blob_bytes(&data, blob_ref(5, 0)),
+            Err(FbxError::Truncated)
+        ));
+        assert!(matches!(
+            blob_bytes(&data, blob_ref(usize::MAX, 1)),
+            Err(FbxError::InvalidFormat)
+        ));
+        assert!(matches!(
+            blob_bytes(&data, blob_ref(1, usize::MAX)),
+            Err(FbxError::InvalidFormat)
+        ));
+
+        let geometry = triangle_geometry(vec![]);
+        let bad_connections = [
+            tnode("C", vec![s("OO"), i64_prop(1)], vec![]),
+            tnode("C", vec![s("OP"), i64_prop(1)], vec![]),
+            tnode(
+                "C",
+                vec![s("OP"), i64_prop(1), i64_prop(2), i64_prop(3)],
+                vec![],
+            ),
+            tnode("C", vec![i64_prop(1), i64_prop(2), i64_prop(3)], vec![]),
+        ];
+        for bad in bad_connections {
+            let bytes = build_fbx(
+                7400,
+                &[
+                    tnode("Objects", vec![], vec![geometry.clone()]),
+                    tnode("Connections", vec![], vec![bad]),
+                ],
+            );
+            assert_material_error(parse_fbx_materials(&bytes), &FbxError::InvalidFormat);
+        }
+
+        let non_finite_p = tnode(
+            "P",
+            vec![
+                s("DiffuseColor"),
+                s("Color"),
+                s(""),
+                s("A"),
+                TestProperty::F64(f64::NAN),
+                TestProperty::F64(0.0),
+                TestProperty::F64(0.0),
+            ],
+            vec![],
+        );
+        assert_material_error(
+            parse_fbx_materials(&material_file_with_records(vec![non_finite_p])),
+            &FbxError::NonFinite,
+        );
+        let short_p = tnode(
+            "P",
+            vec![
+                s("DiffuseColor"),
+                s("Color"),
+                s(""),
+                s("A"),
+                TestProperty::F64(0.5),
+                TestProperty::F64(0.5),
+            ],
+            vec![],
+        );
+        assert_material_error(
+            parse_fbx_materials(&material_file_with_records(vec![short_p])),
+            &FbxError::InvalidFormat,
+        );
+    }
+
+    #[test]
+    fn large_raw_content_and_mesh_parse_share_zero_copy_ranges() {
+        let payload_len = MAX_FBX_BLOB_BYTES + 1;
+        let mut payload = vec![0xA5_u8; payload_len];
+        payload[0] = 0x89;
+        payload[1] = 0x50;
+        payload[payload_len - 2] = 0x4E;
+        payload[payload_len - 1] = 0x47;
+        let bytes = build_fbx(
+            7400,
+            &[
+                tnode(
+                    "Objects",
+                    vec![],
+                    vec![
+                        material_node(10, b"Large\x00\x01Material", None),
+                        texture_node(20, b"large\x00\x01Texture", vec![]),
+                        video_node(
+                            30,
+                            b"large.png\x00\x01Video",
+                            vec![content_node(payload.clone())],
+                        ),
+                        triangle_geometry(vec![]),
+                    ],
+                ),
+                tnode(
+                    "Connections",
+                    vec![],
+                    vec![op_connection(20, 10, "DiffuseColor"), oo_connection(30, 20)],
+                ),
+            ],
+        );
+        let materials = parse_fbx_materials(&bytes).unwrap();
+        assert_eq!(materials.len(), 1);
+        let blob = materials[0].textures[0].blob.expect("large blob ref");
+        assert_eq!(blob.length, payload_len);
+        let slice = blob_bytes(&bytes, blob).unwrap();
+        assert_eq!(slice, payload.as_slice());
+        assert!(std::ptr::eq(slice.as_ptr(), bytes[blob.offset..].as_ptr()));
+
+        let meshes =
+            parse_fbx_meshes(&bytes, MeshImportOptions::identity()).expect("mesh parse with raw");
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].name, "Tri");
+    }
+
+    #[test]
+    fn material_resource_limits_are_enforced() {
+        let many_materials: Vec<TestNode> = (0..=MAX_FBX_MATERIALS)
+            .map(|index| material_node(index as i64, b"M", None))
+            .collect();
+        assert_material_error(
+            parse_fbx_materials(&build_fbx(
+                7400,
+                &[tnode("Objects", vec![], many_materials)],
+            )),
+            &FbxError::TooManyMaterials,
+        );
+        assert!(FbxError::TooManyMaterials.to_string().contains("materials"));
+        assert!(std::error::Error::source(&FbxError::TooManyMaterials).is_none());
+
+        let many_textures: Vec<TestNode> = (0..=MAX_FBX_TEXTURES)
+            .map(|index| texture_node(index as i64, b"T", vec![]))
+            .collect();
+        assert_material_error(
+            parse_fbx_materials(&build_fbx(7400, &[tnode("Objects", vec![], many_textures)])),
+            &FbxError::LimitExceeded,
+        );
+        let many_videos: Vec<TestNode> = (0..=MAX_FBX_VIDEOS)
+            .map(|index| video_node(index as i64, b"V", vec![]))
+            .collect();
+        assert_material_error(
+            parse_fbx_materials(&build_fbx(7400, &[tnode("Objects", vec![], many_videos)])),
+            &FbxError::LimitExceeded,
+        );
+    }
+
+    #[test]
+    fn material_truncations_and_mutations_never_panic() {
+        let material = material_node(10, b"Main\x00\x01Material", Some([0.8, 0.8, 0.8]));
+        let texture = texture_node(
+            20,
+            b"albedo\x00\x01Texture",
+            vec![tnode("FileName", vec![s("albedo.png")], vec![])],
+        );
+        let video = video_node(
+            30,
+            b"albedo.png\x00\x01Video",
+            vec![content_node(b"\x89PNG\r\n\x1a\npayload".to_vec())],
+        );
+        let bytes = build_fbx(
+            7400,
+            &[
+                tnode("Objects", vec![], vec![material, texture, video]),
+                tnode(
+                    "Connections",
+                    vec![],
+                    vec![op_connection(20, 10, "DiffuseColor"), oo_connection(30, 20)],
+                ),
+            ],
+        );
+        assert!(parse_fbx_materials(&bytes).is_ok());
+        for length in 0..bytes.len() {
+            assert!(
+                parse_fbx_materials(&bytes[..length]).is_err(),
+                "truncation at {length} should fail"
+            );
+        }
+        let mut seed = 0x1234_5678_u32;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let index = (seed as usize) % bytes.len();
+            let mut mutated = bytes.clone();
+            mutated[index] ^= (seed >> 16) as u8;
+            let _ = parse_fbx_materials(&mutated);
+        }
+    }
+
+    #[test]
+    fn real_cat_fbx_materials_when_available() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            manifest.join("examples/3d/cat.fbx"),
+            manifest.join("../../examples/3d/cat.fbx"),
+        ];
+        let Some(path) = candidates.iter().find(|path| path.is_file()) else {
+            return;
+        };
+        let read_start = std::time::Instant::now();
+        let data = std::fs::read(path).expect("read cat.fbx");
+        let read_elapsed = read_start.elapsed();
+        let parse_start = std::time::Instant::now();
+        let materials = parse_fbx_materials(&data).expect("parse cat materials");
+        let parse_elapsed = parse_start.elapsed();
+
+        assert_eq!(materials.len(), 1);
+        let material = &materials[0];
+        assert_eq!(material.name, "Material");
+        assert_close3(
+            material.diffuse_color.expect("cat diffuse"),
+            [0.8, 0.8, 0.8],
+        );
+        assert_eq!(material.textures.len(), 4);
+        let properties: Vec<Option<&str>> = material
+            .textures
+            .iter()
+            .map(|texture| texture.connection_property.as_deref())
+            .collect();
+        assert_eq!(
+            properties,
+            vec![
+                Some("DiffuseColor"),
+                Some("NormalMap"),
+                Some("ShininessExponent"),
+                Some("ReflectionFactor"),
+            ]
+        );
+        let expected_textures = [
+            "base_color_texture",
+            "normalmap_texture",
+            "roughness_texture",
+            "metallic_texture",
+        ];
+        let expected_lengths = [85_804_845_usize, 37_638_759, 19_385_271, 16_368_221];
+        let expected_videos = [
+            "texture_pbr_20260108.png",
+            "texture_pbr_20260108_normal.png",
+            "texture_pbr_20260108_roughness.png",
+            "texture_pbr_20260108_metallic.png",
+        ];
+        let png_signature = b"\x89PNG\r\n\x1a\n";
+        let mut total_blob_bytes = 0_usize;
+        for (index, texture) in material.textures.iter().enumerate() {
+            assert_eq!(texture.texture_name, expected_textures[index]);
+            assert_eq!(texture.video_name.as_deref(), Some(expected_videos[index]));
+            assert!(matches!(
+                texture.file_name.as_deref(),
+                Some(name) if name.ends_with(expected_videos[index])
+            ));
+            let blob = texture.blob.expect("cat blob");
+            assert_eq!(blob.length, expected_lengths[index]);
+            assert!(blob.offset < data.len());
+            assert!(blob.length <= data.len() - blob.offset);
+            let slice = blob_bytes(&data, blob).expect("cat blob slice");
+            assert_eq!(slice.len(), expected_lengths[index]);
+            assert!(slice.starts_with(png_signature));
+            assert!(std::ptr::eq(slice.as_ptr(), data[blob.offset..].as_ptr()));
+            total_blob_bytes += blob.length;
+        }
+        assert_eq!(
+            total_blob_bytes,
+            85_804_845 + 37_638_759 + 19_385_271 + 16_368_221
+        );
+        eprintln!(
+            "cat.fbx: {} bytes read in {:?}, parsed in {:?}, {} material(s), {} texture(s), {} blob bytes referenced zero-copy",
+            data.len(),
+            read_elapsed,
+            parse_elapsed,
+            materials.len(),
+            material.textures.len(),
+            total_blob_bytes
+        );
     }
 }
