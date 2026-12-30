@@ -75,6 +75,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- LZ compression codec (`compress.rs`, T-039a): deterministic lossless `3LZ1`
+  block codec (`compress`/`decompress`) with bounded LZ77 matching, strict
+  malformed-input validation, overlap copies, limits and typed errors.
 - Asset pack loading (`assets.rs`, `pack.rs`, T-034b): `AssetManager` can mount
   3PAK archives, list entries, and load/cache textures/meshes from packs with
   typed errors, unmount eviction and mount limits.

@@ -55,6 +55,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Typed material descriptions (`material.rs`, `shader.rs`, T-058a): named typed parameters/texture slots validated against typed shader reflection with strict schema-1 JSON (GL binding T-058b remains).
 - Execution scheduler (`execution.rs`, T-035a): FixedStep/FrameBarrier/Adaptive frame execution over core `Executor` with deterministic guards and errors.
 - Asset pack loading (`assets.rs`, T-034b): `AssetManager::mount_pack`/`unmount_pack`/`pack_entries`/`load_pack_texture`/`load_pack_mesh` with typed pack cache keys, limits and errors.
+- LZ compression codec (`compress.rs`, T-039a): deterministic `3LZ1` `compress`/`decompress` with strict validation and limits.
 - UI GL adapter (`render.rs`, `native.rs`, `platform_gl.rs`, UI-054b): `Renderer::submit_ui` with GLSL 120 UI shader, premultiplied blend, scissor and temporary atlases; Win32/X11 wrappers forward it (live GL check done).
 - Arena demo logic (`arena_demo.rs`, DEMO-002a): deterministic 3D arena game state built on GA points/motors (movement, orbs, hazards, lives/cooldown, timer, win/lose).
 - Content kernels and asset packs: `CheckerTexture` and `TextTexture` graph kernels, `AssetNode` types `"image"`/`"obj"`, and a deterministic versioned `3PAK` archive (`pack.rs`) with CRC-32 validated blob/texture/mesh entries.

@@ -1,6 +1,40 @@
 # T-039a — Собственный lossless LZ-кодек (блэк-бокс `compress`/`decompress`)
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:22). P2.
+Статус: done (T-039a принят 30.12.2026 после ревью; полные гейты — в конце
+смены). Получено: 2026-12-30 13:20 GMT+3. Возвращено: 2026-12-30 13:23
+GMT+3. Длительность (факт): 3 мин.
+
+## Результат приёмки (T-039a)
+- `compress.rs`: формат `3LZ1` v1 (little-endian): заголовок 13 байт
+  (magic `3LZ1`, version u8=1, uncompressed_len u64 LE), поток токенов
+  (token: literal_len в старшем ниббле/extra bytes при 15, литералы, затем
+  match_len-4 в младшем ниббле/extra bytes и offset u16 LE; offset !=0 &&
+  <= out.len(); overlap copy; поток завершается при достижении
+  uncompressed_len; финальный литеральный токен с младшим нибблом 0 при
+  необходимости; точное совпадение длины и исчерпание входа).
+- `compress`: greedy LZ77 (hash-таблица 16384 записей по 4-байтовым
+  последовательностям, MIN_MATCH=4, MAX_MATCH=65535, MAX_OFFSET=65535,
+  MAX_INPUT_BYTES=64 MiB, MAX_DECOMPRESSED_BYTES=64 MiB, MAX_COMPRESSED_BYTES=
+  MAX_INPUT + MAX_INPUT/255 + 1024), `try_reserve_exact`, checked-арифметика,
+  детерминизм; `decompress(input, max_output)`: проверка magic/version/
+  declared_len <= max_output и MAX_DECOMPRESSED до аллокации, все границы
+  токенов/литералов/offset/extra-bytes/overflow, `TrailingBytes`/
+  `LengthMismatch`; `CompressError` (Clone/Debug/Eq/PartialEq, Display+Error)
+  со всеми ошибками.
+- 11 тестов `compress::` (wire-format `aaaaaaaaaa`/`abcd`, roundtrip пустых/
+  коротких/256 значений/текста/повторов/паттернов/LCG 100/300 KiB/смешанных
+  200 KiB, детерминизм, сжатие повторов < 1/4, границы extra-length, max_output
+  ==/len-1/0, огромный declared len -> OutputLimitExceeded без аллокации,
+  битые magic/version/усечения/токены/литералы/offset/extra, offset=0/>len,
+  match/literals за пределы, trailing bytes, 4096 0xFF extra, overlap offset
+  1/2, match в конце без финального токена, 600 мутаций + 800 случайных
+  потоков без паник, Display/Error/source/Clone/Eq); `cargo test --lib` — 630
+  passed; `cargo clippy --lib --tests -- -D warnings` — 0 ошибок.
+- Риски/замечания: `InputLimitExceeded` для реального >64 MiB не тестировался
+  (проверка первой строкой до чтения; много-мегабайтная аллокация в тестах не
+  нужна); match-копирование побайтовое (не оптимизировано по скорости);
+  `compress` на несжимаемых данных добавляет небольшой overhead (выбор
+  сжатое/несжатое — T-039b).
 Основание: T-039 (`docs/TASKS.md`: сжатие/упаковка ассетов; идеи легаси
 packfile/kkrunchy/dispack), `docs/LEGACY_ANALYSIS.md` (§1: компактное
 хранение ассетов). Зависит от T-012 (`3PAK` v1) — интеграция в `3PAK` будет
