@@ -1,0 +1,5330 @@
+{
+    "format": "3tone.native_scene",
+    "version": 1,
+    "name": "Двор у Прохода",
+    "seed": 20261230,
+    "materials": [
+        {
+            "id": "paving",
+            "albedo": [
+                0.8600000143051147,
+                0.8799999952316284,
+                0.9200000166893005,
+                1
+            ],
+            "texture": "paving",
+            "texture_size": 64,
+            "texture_seed": 4349749869243
+        },
+        {
+            "id": "stone",
+            "albedo": [
+                0.9200000166893005,
+                0.9200000166893005,
+                0.8999999761581421,
+                1
+            ],
+            "texture": "stone",
+            "texture_size": 64,
+            "texture_seed": 34148217691
+        },
+        {
+            "id": "stone_moss",
+            "albedo": [
+                0.8799999952316284,
+                0.9300000071525574,
+                0.8799999952316284,
+                1
+            ],
+            "texture": "stone_moss",
+            "texture_size": 64,
+            "texture_seed": 7844614919234942
+        },
+        {
+            "id": "brick",
+            "albedo": [
+                0.9399999976158142,
+                0.8799999952316284,
+                0.8399999737739563,
+                1
+            ],
+            "texture": "brick",
+            "texture_size": 64,
+            "texture_seed": 29101597347
+        },
+        {
+            "id": "plaster",
+            "albedo": [
+                0.9599999785423279,
+                0.9300000071525574,
+                0.8600000143051147,
+                1
+            ],
+            "texture": "plaster",
+            "texture_size": 64,
+            "texture_seed": 570233699475861
+        },
+        {
+            "id": "timber",
+            "albedo": [
+                0.7400000095367432,
+                0.6200000047683716,
+                0.5,
+                1
+            ],
+            "texture": "timber",
+            "texture_size": 64,
+            "texture_seed": 4506376205961
+        },
+        {
+            "id": "roof_slate",
+            "albedo": [
+                0.6800000071525574,
+                0.7599999904632568,
+                0.8999999761581421,
+                1
+            ],
+            "texture": "roof_slate",
+            "texture_size": 64,
+            "texture_seed": 2920110660098256
+        },
+        {
+            "id": "metal",
+            "albedo": [
+                0.8199999928474426,
+                0.8600000143051147,
+                0.9200000166893005,
+                1
+            ],
+            "texture": "metal",
+            "texture_size": 64,
+            "texture_seed": 32342866345
+        },
+        {
+            "id": "gold",
+            "albedo": [
+                1.0499999523162842,
+                0.9399999976158142,
+                0.7200000286102295,
+                1
+            ],
+            "texture": "gold",
+            "texture_size": 64,
+            "texture_seed": 215984258
+        },
+        {
+            "id": "silver",
+            "albedo": [
+                0.9599999785423279,
+                0.9900000095367432,
+                1.0199999809265137,
+                1
+            ],
+            "texture": "metal",
+            "texture_size": 64,
+            "texture_seed": 4467824044771
+        },
+        {
+            "id": "wood",
+            "albedo": [
+                0.9399999976158142,
+                0.8199999928474426,
+                0.6800000071525574,
+                1
+            ],
+            "texture": "wood",
+            "texture_size": 64,
+            "texture_seed": 289043531
+        },
+        {
+            "id": "bark",
+            "albedo": [
+                0.7400000095367432,
+                0.6200000047683716,
+                0.5199999809265137,
+                1
+            ],
+            "texture": "timber",
+            "texture_size": 64,
+            "texture_seed": 202276846
+        },
+        {
+            "id": "cloth_arden",
+            "albedo": [
+                0.8799999952316284,
+                0.9399999976158142,
+                1.0800000429153442,
+                1
+            ],
+            "texture": "cloth_arden",
+            "texture_size": 64,
+            "texture_seed": 5888527151770233
+        },
+        {
+            "id": "cloth_lior",
+            "albedo": [
+                0.9200000166893005,
+                1.0399999618530273,
+                0.9800000190734863,
+                1
+            ],
+            "texture": "cloth_lior",
+            "texture_size": 64,
+            "texture_seed": 4376657111898375
+        },
+        {
+            "id": "tent_striped",
+            "albedo": [
+                1,
+                1,
+                1,
+                1
+            ],
+            "texture": "tent_striped",
+            "texture_size": 64,
+            "texture_seed": 174243471923541
+        },
+        {
+            "id": "warm_window",
+            "albedo": [
+                1.1200000047683716,
+                1,
+                0.8399999737739563,
+                1
+            ],
+            "texture": "warm_window",
+            "texture_size": 64,
+            "texture_seed": 4763433519269476
+        },
+        {
+            "id": "rune",
+            "albedo": [
+                0.9200000166893005,
+                1.2400000095367432,
+                1.1799999475479126,
+                1
+            ],
+            "texture": "rune",
+            "texture_size": 64,
+            "texture_seed": 240141244
+        },
+        {
+            "id": "emblem_arden",
+            "albedo": [
+                1,
+                1,
+                1,
+                1
+            ],
+            "texture": "emblem_arden",
+            "texture_size": 64,
+            "texture_seed": 6978755746801761
+        },
+        {
+            "id": "emblem_lior",
+            "albedo": [
+                1,
+                1,
+                1,
+                1
+            ],
+            "texture": "emblem_lior",
+            "texture_size": 64,
+            "texture_seed": 3353620774322303
+        },
+        {
+            "id": "crystal",
+            "albedo": [
+                0.9200000166893005,
+                1.1200000047683716,
+                1.1200000047683716,
+                1
+            ],
+            "texture": "crystal",
+            "texture_size": 64,
+            "texture_seed": 504771337998400
+        },
+        {
+            "id": "bioluminescence",
+            "albedo": [
+                0.8600000143051147,
+                1.159999966621399,
+                1.0800000429153442,
+                1
+            ],
+            "texture": "bioluminescence",
+            "texture_size": 64,
+            "texture_seed": 1545040899758589
+        },
+        {
+            "id": "foliage_pink",
+            "albedo": [
+                1,
+                0.9200000166893005,
+                0.9599999785423279,
+                1
+            ],
+            "texture": "foliage_pink",
+            "texture_size": 64,
+            "texture_seed": 3602830115963226
+        },
+        {
+            "id": "foliage_gold",
+            "albedo": [
+                1,
+                0.9599999785423279,
+                0.8199999928474426,
+                1
+            ],
+            "texture": "foliage_gold",
+            "texture_size": 64,
+            "texture_seed": 3602830093080452
+        },
+        {
+            "id": "foliage_green",
+            "albedo": [
+                0.8799999952316284,
+                0.9800000190734863,
+                0.8600000143051147,
+                1
+            ],
+            "texture": "foliage_green",
+            "texture_size": 64,
+            "texture_seed": 3596378678636335
+        },
+        {
+            "id": "foliage_white",
+            "albedo": [
+                0.9800000190734863,
+                0.9800000190734863,
+                0.9599999785423279,
+                1
+            ],
+            "texture": "foliage_white",
+            "texture_size": 64,
+            "texture_seed": 3596383366241893
+        },
+        {
+            "id": "grass",
+            "albedo": [
+                0.8199999928474426,
+                0.9200000166893005,
+                0.7599999904632568,
+                1
+            ],
+            "texture": "grass",
+            "texture_size": 64,
+            "texture_seed": 30573437500
+        },
+        {
+            "id": "fungus",
+            "albedo": [
+                0.9399999976158142,
+                0.8600000143051147,
+                0.8199999928474426,
+                1
+            ],
+            "texture": "fungus",
+            "texture_size": 64,
+            "texture_seed": 3969798101260
+        },
+        {
+            "id": "water",
+            "albedo": [
+                0.7200000286102295,
+                0.9200000166893005,
+                0.9399999976158142,
+                1
+            ],
+            "texture": "water",
+            "texture_size": 64,
+            "texture_seed": 35245298425
+        },
+        {
+            "id": "basalt",
+            "albedo": [
+                0.7799999713897705,
+                0.7799999713897705,
+                0.8600000143051147,
+                1
+            ],
+            "texture": "basalt",
+            "texture_size": 64,
+            "texture_seed": 3809634703383
+        },
+        {
+            "id": "glow_fire",
+            "albedo": [
+                1,
+                0.4627451002597809,
+                0.16862745583057404,
+                1
+            ],
+            "texture": null,
+            "texture_size": 64,
+            "texture_seed": 7087268528968282
+        },
+        {
+            "id": "glow_teal",
+            "albedo": [
+                0.46666666865348816,
+                0.8980392217636108,
+                0.8078431487083435,
+                1
+            ],
+            "texture": null,
+            "texture_size": 64,
+            "texture_seed": 7087268564569520
+        }
+    ],
+    "objects": [
+        {
+            "id": "paving_0_0",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261230,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_0_1",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261231,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 1,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_0_2",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261232,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 2,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_0_3",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261233,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_1_0",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261234,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 1,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_1_1",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261235,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 2,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_1_2",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261236,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_1_3",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261237,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 1,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_2_0",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261238,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 2,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_2_1",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261239,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_2_2",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261240,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 1,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_2_3",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261241,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 2,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_3_0",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    -3.1500000953674316,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261242,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_3_1",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    -1.0500001907348633,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261243,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 1,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_3_2",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    1.049999713897705,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261244,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 2,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "paving_3_3",
+            "module": "arden_paving",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    3.1499996185302734,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261245,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "moss_center_west",
+            "module": "moss_patch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9800665974617004,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.19866932928562164,
+                    0,
+                    0,
+                    0,
+                    -3.78916597366333,
+                    0.009800666011869907,
+                    0,
+                    1.5786774158477783,
+                    0,
+                    0,
+                    -0.0019866933580487967
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261246,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.8999999761581421,
+                "glow": 1
+            }
+        },
+        {
+            "id": "moss_center_east",
+            "module": "moss_patch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.8525245189666748,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.5226872563362122,
+                    0,
+                    0,
+                    0,
+                    4.205301761627197,
+                    0.008525244891643524,
+                    0,
+                    -0.35417458415031433,
+                    0,
+                    0,
+                    -0.005226872395724058
+                ]
+            },
+            "layer": "ground",
+            "collider": null,
+            "seed": 20261247,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.8999999761581421,
+                "glow": 1
+            }
+        },
+        {
+            "id": "north_wall_0",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.2750000953674316,
+                    0,
+                    0,
+                    -4.159999847412109,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.7200000286102295,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261248,
+            "config": {
+                "scale": 0.8199999928474426,
+                "variant": 0,
+                "moss": 0.75,
+                "glow": 1
+            }
+        },
+        {
+            "id": "north_wall_1",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.9249999523162842,
+                    0,
+                    0,
+                    -4.159999847412109,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.7200000286102295,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261249,
+            "config": {
+                "scale": 0.8199999928474426,
+                "variant": 1,
+                "moss": 0.75,
+                "glow": 1
+            }
+        },
+        {
+            "id": "north_wall_2",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.9249999523162842,
+                    0,
+                    0,
+                    -4.159999847412109,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.7200000286102295,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261250,
+            "config": {
+                "scale": 0.8199999928474426,
+                "variant": 0,
+                "moss": 0.75,
+                "glow": 1
+            }
+        },
+        {
+            "id": "north_wall_3",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3.2750000953674316,
+                    0,
+                    0,
+                    -4.159999847412109,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.7200000286102295,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261251,
+            "config": {
+                "scale": 0.8199999928474426,
+                "variant": 1,
+                "moss": 0.75,
+                "glow": 1
+            }
+        },
+        {
+            "id": "south_wall_0",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -4.159999847412109,
+                    0,
+                    0,
+                    -2.700000286102295,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2999999523162842,
+                    0
+                ],
+                "half_extents": [
+                    2,
+                    1.2999999523162842,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261252,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.6499999761581421,
+                "glow": 1
+            }
+        },
+        {
+            "id": "south_wall_1",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -4.159999847412109,
+                    0,
+                    0,
+                    -0.00000018183936845161952,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2999999523162842,
+                    0
+                ],
+                "half_extents": [
+                    2,
+                    1.2999999523162842,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261253,
+            "config": {
+                "scale": 1,
+                "variant": 1,
+                "moss": 0.6499999761581421,
+                "glow": 1
+            }
+        },
+        {
+            "id": "south_wall_2",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -4.159999847412109,
+                    0,
+                    0,
+                    2.6999998092651367,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2999999523162842,
+                    0
+                ],
+                "half_extents": [
+                    2,
+                    1.2999999523162842,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261254,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.6499999761581421,
+                "glow": 1
+            }
+        },
+        {
+            "id": "west_wall_0",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -0.8202437162399292,
+                    0,
+                    0,
+                    -5.062884330749512,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.899999976158142,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261255,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "west_wall_1",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -2.23445725440979,
+                    0,
+                    0,
+                    -3.6486709117889404,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.899999976158142,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261256,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 1,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "west_wall_2",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -3.6486709117889404,
+                    0,
+                    0,
+                    -2.23445725440979,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.899999976158142,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261257,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "west_wall_3",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -5.062884330749512,
+                    0,
+                    0,
+                    -0.8202437162399292,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.899999976158142,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261258,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 1,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "east_wall_0",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    5.16895055770874,
+                    0,
+                    0,
+                    0.714177668094635,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.899999976158142,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261259,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "east_wall_1",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    2.26981258392334,
+                    0,
+                    0,
+                    3.6133155822753906,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.899999976158142,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261260,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 1,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "east_wall_2",
+            "module": "arden_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0.7848884463310242,
+                    0,
+                    0,
+                    5.098239898681641,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.25,
+                    0
+                ],
+                "half_extents": [
+                    1.899999976158142,
+                    1.25,
+                    0.30000001192092896
+                ]
+            },
+            "seed": 20261261,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "corner_tower_0",
+            "module": "arden_tower",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.875,
+                    0,
+                    0,
+                    -3.875,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    1.100000023841858,
+                    0
+                ],
+                "radius": 1.149999976158142
+            },
+            "seed": 20261262,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.550000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "corner_tower_1",
+            "module": "arden_tower",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.939372718334198,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.34289780259132385,
+                    0,
+                    0,
+                    0,
+                    4.9687981605529785,
+                    0,
+                    0,
+                    -2.31134033203125,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    1.100000023841858,
+                    0
+                ],
+                "radius": 1.149999976158142
+            },
+            "seed": 20261263,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.550000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "corner_tower_2",
+            "module": "arden_tower",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7648422122001648,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.6442176699638367,
+                    0,
+                    0,
+                    0,
+                    -5.46010684967041,
+                    0,
+                    0,
+                    0.4674201011657715,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    1.100000023841858,
+                    0
+                ],
+                "radius": 1.149999976158142
+            },
+            "seed": 20261264,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.550000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "corner_tower_3",
+            "module": "arden_tower",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.49757108092308044,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.8674231767654419,
+                    0,
+                    0,
+                    0,
+                    -1.433176875114441,
+                    0,
+                    0,
+                    5.289352893829346,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    1.100000023841858,
+                    0
+                ],
+                "radius": 1.149999976158142
+            },
+            "seed": 20261265,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.550000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "tavern_backdrop",
+            "module": "arden_house",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -5.699999809265137,
+                    0,
+                    0,
+                    -1.700000286102295,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.7999999523162842,
+                    0
+                ],
+                "half_extents": [
+                    2.4000000953674316,
+                    1.7999999523162842,
+                    1.7999999523162842
+                ]
+            },
+            "seed": 20261266,
+            "config": {
+                "scale": 1.149999976158142,
+                "variant": 2,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "house_west_backdrop",
+            "module": "arden_house",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -3.0405590534210205,
+                    0,
+                    0,
+                    -4.8790364265441895,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": null,
+            "seed": 20261267,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.4000000059604645,
+                "glow": 1
+            }
+        },
+        {
+            "id": "house_east_backdrop",
+            "module": "arden_house",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    5.091168403625488,
+                    0,
+                    0,
+                    -2.969848394393921,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": null,
+            "seed": 20261268,
+            "config": {
+                "scale": 1,
+                "variant": 1,
+                "moss": 0.44999998807907104,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ancient_portal",
+            "module": "ruin_portal",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.7249999046325684,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": null,
+            "seed": 20261269,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.6499999761581421,
+                "glow": 1.149999976158142
+            }
+        },
+        {
+            "id": "mirror_pool",
+            "module": "arden_pool",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.2000000476837158,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    0.15000000596046448,
+                    0
+                ],
+                "radius": 1.600000023841858
+            },
+            "seed": 20261270,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.3499999940395355,
+                "glow": 1.100000023841858
+            }
+        },
+        {
+            "id": "pool_bridge_north",
+            "module": "arden_bridge",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.075000047683716,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.44999998807907104,
+                    0
+                ],
+                "half_extents": [
+                    1.7999999523162842,
+                    0.44999998807907104,
+                    0.550000011920929
+                ]
+            },
+            "seed": 20261271,
+            "config": {
+                "scale": 0.7200000286102295,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "portal_steps_left",
+            "module": "arden_stairs",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.7999999523162842,
+                    0,
+                    0,
+                    -3.375,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": null,
+            "seed": 20261272,
+            "config": {
+                "scale": 0.699999988079071,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "portal_steps_right",
+            "module": "arden_stairs",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.7999999523162842,
+                    0,
+                    0,
+                    -3.375,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": null,
+            "seed": 20261273,
+            "config": {
+                "scale": 0.699999988079071,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "gatestone_arch_north",
+            "module": "arden_arch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.450000047683716,
+                    0,
+                    0,
+                    -3.875,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": null,
+            "seed": 20261274,
+            "config": {
+                "scale": 0.800000011920929,
+                "variant": 0,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "rune_stone_0",
+            "module": "arden_rune_stone",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -2.9000000953674316,
+                    0,
+                    0,
+                    -2.9000000953674316,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.8999999761581421,
+                    0
+                ],
+                "half_extents": [
+                    0.3199999928474426,
+                    0.8999999761581421,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261275,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.4000000059604645,
+                "glow": 1
+            }
+        },
+        {
+            "id": "rune_stone_1",
+            "module": "arden_rune_stone",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9689124226570129,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.24740396440029144,
+                    0,
+                    0,
+                    0,
+                    3.527317523956299,
+                    0,
+                    0,
+                    -2.092374563217163,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.8999999761581421,
+                    0
+                ],
+                "half_extents": [
+                    0.3199999928474426,
+                    0.8999999761581421,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261276,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.4000000059604645,
+                "glow": 1
+            }
+        },
+        {
+            "id": "rune_stone_2",
+            "module": "arden_rune_stone",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.8775825500488281,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.4794255495071411,
+                    0,
+                    0,
+                    0,
+                    -1.4143054485321045,
+                    0,
+                    0,
+                    2.5888686180114746,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.8999999761581421,
+                    0
+                ],
+                "half_extents": [
+                    0.3199999928474426,
+                    0.8999999761581421,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261277,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.4000000059604645,
+                "glow": 1
+            }
+        },
+        {
+            "id": "heavy_gate",
+            "module": "arden_gate",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    3.8714094161987305,
+                    0,
+                    0,
+                    1.8915104866027832,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2999999523162842,
+                    0
+                ],
+                "half_extents": [
+                    1.4500000476837158,
+                    1.2999999523162842,
+                    0.25
+                ]
+            },
+            "seed": 20261278,
+            "config": {
+                "scale": 0.8999999761581421,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "heavy_lever",
+            "module": "arden_lever",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9847265481948853,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.1741081327199936,
+                    0,
+                    0,
+                    0,
+                    2.661191940307617,
+                    0,
+                    0,
+                    -1.8922361135482788,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.550000011920929,
+                    0
+                ],
+                "half_extents": [
+                    0.5,
+                    0.550000011920929,
+                    0.5
+                ]
+            },
+            "seed": 20261279,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "boost_balcony",
+            "module": "arden_balcony",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    3.181980609893799,
+                    0,
+                    0,
+                    -1.9798990488052368,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.100000023841858,
+                    0
+                ],
+                "half_extents": [
+                    1.2000000476837158,
+                    1.100000023841858,
+                    1.25
+                ]
+            },
+            "seed": 20261280,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.4000000059604645,
+                "glow": 1
+            }
+        },
+        {
+            "id": "cat_flap",
+            "module": "lior_cat_flap",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -1.6086678504943848,
+                    0,
+                    0,
+                    -4.154252052307129,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": null,
+            "seed": 20261281,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "resonance_bell",
+            "module": "lior_bell",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9800665974617004,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.19866932928562164,
+                    0,
+                    0,
+                    0,
+                    -2.947477340698242,
+                    0,
+                    0,
+                    -1.566805124282837,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "interactive",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    0.699999988079071,
+                    0
+                ],
+                "radius": 0.5
+            },
+            "seed": 20261282,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.100000023841858
+            }
+        },
+        {
+            "id": "brazier_0",
+            "module": "arden_brazier",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.649999976158142,
+                    0,
+                    0,
+                    -0.6000000238418579,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.5,
+                    0
+                ],
+                "half_extents": [
+                    0.4000000059604645,
+                    0.5,
+                    0.4000000059604645
+                ]
+            },
+            "seed": 20261283,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.149999976158142
+            }
+        },
+        {
+            "id": "brazier_1",
+            "module": "arden_brazier",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9921976923942566,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.1246747300028801,
+                    0,
+                    0,
+                    0,
+                    1.7119309902191162,
+                    0,
+                    0,
+                    -0.3896053433418274,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.5,
+                    0
+                ],
+                "half_extents": [
+                    0.4000000059604645,
+                    0.5,
+                    0.4000000059604645
+                ]
+            },
+            "seed": 20261284,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.149999976158142
+            }
+        },
+        {
+            "id": "portal_torch_0",
+            "module": "arden_torch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1.899999976158142,
+                    1,
+                    0,
+                    -3.875,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261285,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.149999976158142
+            }
+        },
+        {
+            "id": "portal_torch_1",
+            "module": "arden_torch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1.899999976158142,
+                    1,
+                    0,
+                    -3.875,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261286,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.149999976158142
+            }
+        },
+        {
+            "id": "lamp_post_0",
+            "module": "arden_lamp_post",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9553365111351013,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.29552021622657776,
+                    0,
+                    0,
+                    0,
+                    -4.207563877105713,
+                    0,
+                    0,
+                    1.4200021028518677,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2000000476837158,
+                    0
+                ],
+                "half_extents": [
+                    0.14000000059604645,
+                    1.2000000476837158,
+                    0.14000000059604645
+                ]
+            },
+            "seed": 20261287,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.0499999523162842
+            }
+        },
+        {
+            "id": "lamp_post_1",
+            "module": "arden_lamp_post",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9553365111351013,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.29552021622657776,
+                    0,
+                    0,
+                    0,
+                    4.189349174499512,
+                    0,
+                    0,
+                    1.5303118228912354,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2000000476837158,
+                    0
+                ],
+                "half_extents": [
+                    0.14000000059604645,
+                    1.2000000476837158,
+                    0.14000000059604645
+                ]
+            },
+            "seed": 20261288,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.0499999523162842
+            }
+        },
+        {
+            "id": "lamp_post_2",
+            "module": "arden_lamp_post",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.408487468957901,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.9127639532089233,
+                    0,
+                    0,
+                    0,
+                    -1.0143321752548218,
+                    0,
+                    0,
+                    -4.343228340148926,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2000000476837158,
+                    0
+                ],
+                "half_extents": [
+                    0.14000000059604645,
+                    1.2000000476837158,
+                    0.14000000059604645
+                ]
+            },
+            "seed": 20261289,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.0499999523162842
+            }
+        },
+        {
+            "id": "lamp_post_3",
+            "module": "arden_lamp_post",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9950041770935059,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0998334214091301,
+                    0,
+                    0,
+                    0,
+                    -1.403988242149353,
+                    0,
+                    0,
+                    2.974696159362793,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2000000476837158,
+                    0
+                ],
+                "half_extents": [
+                    0.14000000059604645,
+                    1.2000000476837158,
+                    0.14000000059604645
+                ]
+            },
+            "seed": 20261290,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.0499999523162842
+            }
+        },
+        {
+            "id": "market_stall",
+            "module": "arden_market_stall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9820042252540588,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.18885889649391174,
+                    0,
+                    0,
+                    0,
+                    -2.354940176010132,
+                    0,
+                    0,
+                    1.1255028247833252,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2000000476837158,
+                    0
+                ],
+                "half_extents": [
+                    1.7000000476837158,
+                    1.2000000476837158,
+                    1.149999976158142
+                ]
+            },
+            "seed": 20261291,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.30000001192092896,
+                "glow": 1
+            }
+        },
+        {
+            "id": "market_signpost",
+            "module": "arden_signpost",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.939372718334198,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.34289780259132385,
+                    0,
+                    0,
+                    0,
+                    -3.1758525371551514,
+                    0,
+                    0,
+                    1.5553007125854492,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2999999523162842,
+                    0
+                ],
+                "half_extents": [
+                    0.20000000298023224,
+                    1.2999999523162842,
+                    0.20000000298023224
+                ]
+            },
+            "seed": 20261292,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.30000001192092896,
+                "glow": 1
+            }
+        },
+        {
+            "id": "forge_armory",
+            "module": "arden_forge",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -2.200000047683716,
+                    0,
+                    0,
+                    2.700000047683716,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2000000476837158,
+                    0
+                ],
+                "half_extents": [
+                    1.350000023841858,
+                    1.2000000476837158,
+                    0.800000011920929
+                ]
+            },
+            "seed": 20261293,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 0,
+                "moss": 0.3499999940395355,
+                "glow": 1.2000000476837158
+            }
+        },
+        {
+            "id": "weapon_rack",
+            "module": "arden_weapon_rack",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.4535960853099823,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.8912073969841003,
+                    0,
+                    0,
+                    0,
+                    2.6781163215637207,
+                    0,
+                    0,
+                    -2.395869731903076,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.800000011920929,
+                    0
+                ],
+                "half_extents": [
+                    0.8999999761581421,
+                    0.800000011920929,
+                    0.25
+                ]
+            },
+            "seed": 20261294,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "training_dummy",
+            "module": "arden_training_dummy",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9553365111351013,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.29552021622657776,
+                    0,
+                    0,
+                    0,
+                    0.6646522283554077,
+                    0,
+                    0,
+                    2.9271552562713623,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    0.8999999761581421,
+                    0
+                ],
+                "radius": 0.3499999940395355
+            },
+            "seed": 20261295,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "courtyard_cart",
+            "module": "arden_cart",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9747940897941589,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.22310635447502136,
+                    0,
+                    0,
+                    0,
+                    -2.2360265254974365,
+                    0,
+                    0,
+                    2.822265863418579,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.550000011920929,
+                    0
+                ],
+                "half_extents": [
+                    1.100000023841858,
+                    0.550000011920929,
+                    0.6499999761581421
+                ]
+            },
+            "seed": 20261296,
+            "config": {
+                "scale": 0.8999999761581421,
+                "variant": 0,
+                "moss": 0.4000000059604645,
+                "glow": 1
+            }
+        },
+        {
+            "id": "crate_stack",
+            "module": "arden_crate",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9887710809707642,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.14943814277648926,
+                    0,
+                    0,
+                    0,
+                    2.17940092086792,
+                    0,
+                    0,
+                    3.3128857612609863,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.5,
+                    0
+                ],
+                "half_extents": [
+                    0.699999988079071,
+                    0.5,
+                    0.6000000238418579
+                ]
+            },
+            "seed": 20261297,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.3499999940395355,
+                "glow": 1
+            }
+        },
+        {
+            "id": "barrel_stack",
+            "module": "arden_barrel",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9210609793663025,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.3894183337688446,
+                    0,
+                    0,
+                    0,
+                    0.7341424822807312,
+                    0,
+                    0,
+                    3.784644603729248,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.44999998807907104,
+                    0
+                ],
+                "half_extents": [
+                    0.6499999761581421,
+                    0.44999998807907104,
+                    0.6000000238418579
+                ]
+            },
+            "seed": 20261298,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "cat_statue",
+            "module": "arden_cat_statue",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9110387563705444,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.4123207926750183,
+                    0,
+                    0,
+                    0,
+                    2.0459041595458984,
+                    0,
+                    0,
+                    1.4888843297958374,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.5,
+                    0
+                ],
+                "half_extents": [
+                    0.5,
+                    0.5,
+                    0.5
+                ]
+            },
+            "seed": 20261299,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.3499999940395355,
+                "glow": 1
+            }
+        },
+        {
+            "id": "arden_well",
+            "module": "arden_well",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9689124226570129,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.24740396440029144,
+                    0,
+                    0,
+                    0,
+                    -3.41909122467041,
+                    0,
+                    0,
+                    2.2748219966888428,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    0.6000000238418579,
+                    0
+                ],
+                "radius": 0.75
+            },
+            "seed": 20261300,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "arden_fountain",
+            "module": "arden_fountain",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9004471302032471,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.4349655210971832,
+                    0,
+                    0,
+                    0,
+                    4.1832756996154785,
+                    0,
+                    0,
+                    -1.533037781715393,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    0.6000000238418579,
+                    0
+                ],
+                "radius": 1.149999976158142
+            },
+            "seed": 20261301,
+            "config": {
+                "scale": 0.8199999928474426,
+                "variant": 0,
+                "moss": 0.4000000059604645,
+                "glow": 1
+            }
+        },
+        {
+            "id": "banner_arden_north_west",
+            "module": "arden_banner",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.299999952316284,
+                    0,
+                    0,
+                    -4,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261302,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "banner_arden_north_east",
+            "module": "arden_banner",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3.299999952316284,
+                    0,
+                    0,
+                    -4,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261303,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "banner_arden_south",
+            "module": "arden_banner",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -4,
+                    0,
+                    0,
+                    0.7999998331069946,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261304,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "banner_arden_east",
+            "module": "arden_banner",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    2.669327974319458,
+                    0,
+                    0,
+                    -2.9521706104278564,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261305,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "lior_crystal_cluster",
+            "module": "lior_crystal_cluster",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9887710809707642,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.14943814277648926,
+                    0,
+                    0,
+                    0,
+                    -2.820359706878662,
+                    0,
+                    0,
+                    -2.752375602722168,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    0.699999988079071,
+                    0
+                ],
+                "radius": 0.75
+            },
+            "seed": 20261306,
+            "config": {
+                "scale": 1.149999976158142,
+                "variant": 1,
+                "moss": 0.5,
+                "glow": 1.2000000476837158
+            }
+        },
+        {
+            "id": "lior_root_arch",
+            "module": "lior_root_arch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9305076003074646,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.36627253890037537,
+                    0,
+                    0,
+                    0,
+                    -1.4793943166732788,
+                    0,
+                    0,
+                    -2.248086452484131,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": null,
+            "seed": 20261307,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "lior_root_tree",
+            "module": "lior_root_tree",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.5,
+                    0,
+                    0,
+                    0.8999999761581421,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.5,
+                    0
+                ],
+                "half_extents": [
+                    0.3499999940395355,
+                    1.5,
+                    0.3499999940395355
+                ]
+            },
+            "seed": 20261308,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 1,
+                "moss": 0.699999988079071,
+                "glow": 1.100000023841858
+            }
+        },
+        {
+            "id": "lior_cat_house",
+            "module": "lior_cat_house",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.8892927169799805,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.45733845233917236,
+                    0,
+                    0,
+                    0,
+                    -4.028470516204834,
+                    0,
+                    0,
+                    0.28969693183898926,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    2.0999999046325684,
+                    0
+                ],
+                "half_extents": [
+                    1.100000023841858,
+                    2.0999999046325684,
+                    0.8999999761581421
+                ]
+            },
+            "seed": 20261309,
+            "config": {
+                "scale": 0.6200000047683716,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "lior_gallery",
+            "module": "lior_gallery",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9476507306098938,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.3193087875843048,
+                    0,
+                    0,
+                    0,
+                    -2.7018320560455322,
+                    0,
+                    0,
+                    -0.5938039422035217,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.2000000476837158,
+                    0
+                ],
+                "half_extents": [
+                    1.25,
+                    1.2000000476837158,
+                    0.6499999761581421
+                ]
+            },
+            "seed": 20261310,
+            "config": {
+                "scale": 0.800000011920929,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "lior_cat_steps",
+            "module": "lior_cat_steps",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9110387563705444,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.4123207926750183,
+                    0,
+                    0,
+                    0,
+                    -1.7916450500488281,
+                    0,
+                    0,
+                    -1.1950452327728271,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "structures",
+            "collider": null,
+            "seed": 20261311,
+            "config": {
+                "scale": 0.800000011920929,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "lior_hanging_lantern",
+            "module": "lior_hanging_lantern",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9950041770935059,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0998334214091301,
+                    0,
+                    0,
+                    0,
+                    -1.8951666355133057,
+                    0,
+                    0,
+                    -1.144920825958252,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261312,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.100000023841858
+            }
+        },
+        {
+            "id": "lior_potion_shop",
+            "module": "lior_potion_shop",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9847265481948853,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.1741081327199936,
+                    0,
+                    0,
+                    0,
+                    -2.5191922187805176,
+                    0,
+                    0,
+                    2.121006965637207,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "props",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.100000023841858,
+                    0
+                ],
+                "half_extents": [
+                    1.2999999523162842,
+                    1.100000023841858,
+                    0.800000011920929
+                ]
+            },
+            "seed": 20261313,
+            "config": {
+                "scale": 0.7799999713897705,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1.100000023841858
+            }
+        },
+        {
+            "id": "banner_lior_west",
+            "module": "lior_banner",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -3.853731870651245,
+                    0,
+                    0,
+                    -1.8031222820281982,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261314,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "banner_lior_south",
+            "module": "lior_banner",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -4,
+                    0,
+                    0,
+                    -0.7000001668930054,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "decor",
+            "collider": null,
+            "seed": 20261315,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.20000000298023224,
+                "glow": 1
+            }
+        },
+        {
+            "id": "tree_pink_sw",
+            "module": "tree_pink",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9800665974617004,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.19866932928562164,
+                    0,
+                    0,
+                    0,
+                    2.5488104820251465,
+                    0,
+                    0,
+                    4.036838531494141,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.399999976158142,
+                    0
+                ],
+                "half_extents": [
+                    0.3199999928474426,
+                    1.399999976158142,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261316,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "tree_gold_nw",
+            "module": "tree_gold",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.8253356218338013,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.5646424889564514,
+                    0,
+                    0,
+                    0,
+                    -1.1752240657806396,
+                    0,
+                    0,
+                    -4.923550605773926,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    1.399999976158142,
+                    0
+                ],
+                "half_extents": [
+                    0.3199999928474426,
+                    1.399999976158142,
+                    0.3199999928474426
+                ]
+            },
+            "seed": 20261317,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 1,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "tree_spruce_east",
+            "module": "tree_spruce",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    5,
+                    0,
+                    0,
+                    3.299999952316284,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261318,
+            "config": {
+                "scale": 1.149999976158142,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "tree_birch_west",
+            "module": "tree_birch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9689124226570129,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.24740396440029144,
+                    0,
+                    0,
+                    0,
+                    -5.436261177062988,
+                    0,
+                    0,
+                    0.676064670085907,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261319,
+            "config": {
+                "scale": 1,
+                "variant": 1,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "tree_pink_south",
+            "module": "tree_pink",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.6599830985069275,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7512804269790649,
+                    0,
+                    0,
+                    0,
+                    -3.7177932262420654,
+                    0,
+                    0,
+                    3.7984228134155273,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261320,
+            "config": {
+                "scale": 1.0499999523162842,
+                "variant": 2,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "tree_gold_south_east",
+            "module": "tree_gold",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.3623577058315277,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.9320390820503235,
+                    0,
+                    0,
+                    0,
+                    -2.5065979957580566,
+                    0,
+                    0,
+                    5.695345878601074,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261321,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 2,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "bush_0",
+            "module": "bush",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3,
+                    0,
+                    0,
+                    3.450000047683716,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261322,
+            "config": {
+                "scale": 0.800000011920929,
+                "variant": 0,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "bush_1",
+            "module": "bush",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9210609793663025,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.3894183337688446,
+                    0,
+                    0,
+                    0,
+                    1.0194346904754639,
+                    0,
+                    0,
+                    4.393831253051758,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261323,
+            "config": {
+                "scale": 0.9000000357627869,
+                "variant": 1,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "bush_2",
+            "module": "bush",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.6967067122459412,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7173560857772827,
+                    0,
+                    0,
+                    0,
+                    3.6231436729431152,
+                    0,
+                    0,
+                    1.2904770374298096,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261324,
+            "config": {
+                "scale": 1,
+                "variant": 2,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "bush_3",
+            "module": "bush",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.3623577058315277,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.9320390820503235,
+                    0,
+                    0,
+                    0,
+                    1.3026072978973389,
+                    0,
+                    0,
+                    -4.100696563720703,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261325,
+            "config": {
+                "scale": 0.800000011920929,
+                "variant": 0,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "bush_4",
+            "module": "bush",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.029199546203017235,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.9995735883712769,
+                    0,
+                    0,
+                    0,
+                    3.6163241863250732,
+                    0,
+                    0,
+                    1.2061092853546143,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261326,
+            "config": {
+                "scale": 0.9000000357627869,
+                "variant": 1,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "bush_5",
+            "module": "bush",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.416146844625473,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.9092974066734314,
+                    0,
+                    0,
+                    0,
+                    3.6688101291656494,
+                    0,
+                    0,
+                    0.6342960596084595,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261327,
+            "config": {
+                "scale": 1,
+                "variant": 2,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "flowers_0",
+            "module": "flowers",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.6500000953674316,
+                    0,
+                    0,
+                    1.5499999523162842,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261328,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 0.800000011920929
+            }
+        },
+        {
+            "id": "flowers_1",
+            "module": "flowers",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.939372718334198,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.34289780259132385,
+                    0,
+                    0,
+                    0,
+                    -2.959592819213867,
+                    0,
+                    0,
+                    2.8584630489349365,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261329,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 0.800000011920929
+            }
+        },
+        {
+            "id": "flowers_2",
+            "module": "flowers",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7648422122001648,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.6442176699638367,
+                    0,
+                    0,
+                    0,
+                    -0.8921630382537842,
+                    0,
+                    0,
+                    4.0861406326293945,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261330,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 0.800000011920929
+            }
+        },
+        {
+            "id": "flowers_3",
+            "module": "flowers",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.49757108092308044,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.8674231767654419,
+                    0,
+                    0,
+                    0,
+                    3.730851411819458,
+                    0,
+                    0,
+                    2.183058977127075,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261331,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 0.800000011920929
+            }
+        },
+        {
+            "id": "flowers_4",
+            "module": "flowers",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.1699671596288681,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.9854497313499451,
+                    0,
+                    0,
+                    0,
+                    3.3606550693511963,
+                    0,
+                    0,
+                    -1.6958764791488647,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261332,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 0.800000011920929
+            }
+        },
+        {
+            "id": "flowers_5",
+            "module": "flowers",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.17824605107307434,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.983985960483551,
+                    0,
+                    0,
+                    0,
+                    3.4133028984069824,
+                    0,
+                    0,
+                    1.6345840692520142,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261333,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 0.800000011920929
+            }
+        },
+        {
+            "id": "grass_0",
+            "module": "grass_tuft",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.799999952316284,
+                    0,
+                    0,
+                    0.6000000238418579,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261334,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "grass_1",
+            "module": "grass_tuft",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9004471302032471,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.4349655210971832,
+                    0,
+                    0,
+                    0,
+                    -0.16560541093349457,
+                    0,
+                    0,
+                    4.251185417175293,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261335,
+            "config": {
+                "scale": 1,
+                "variant": 1,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "grass_2",
+            "module": "grass_tuft",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.6216099858283997,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7833269238471985,
+                    0,
+                    0,
+                    0,
+                    -4.653726100921631,
+                    0,
+                    0,
+                    -0.07301857322454453,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261336,
+            "config": {
+                "scale": 1,
+                "variant": 2,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "grass_3",
+            "module": "grass_tuft",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.21900677680969238,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.9757233262062073,
+                    0,
+                    0,
+                    0,
+                    4.209421634674072,
+                    0,
+                    0,
+                    3.0009613037109375,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261337,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "grass_4",
+            "module": "grass_tuft",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.22720204293727875,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.9738476276397705,
+                    0,
+                    0,
+                    0,
+                    3.4554240703582764,
+                    0,
+                    0,
+                    -3.1472277641296387,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261338,
+            "config": {
+                "scale": 1,
+                "variant": 1,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "grass_5",
+            "module": "grass_tuft",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.6281736493110657,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7780731916427612,
+                    0,
+                    0,
+                    0,
+                    -3.599841833114624,
+                    0,
+                    0,
+                    -1.749611496925354,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261339,
+            "config": {
+                "scale": 1,
+                "variant": 2,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "mushrooms_0",
+            "module": "mushrooms",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.6500000953674316,
+                    0,
+                    0,
+                    -2.0999999046325684,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261340,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "mushrooms_1",
+            "module": "mushrooms",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.8775825500488281,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.4794255495071411,
+                    0,
+                    0,
+                    0,
+                    -0.8990980386734009,
+                    0,
+                    0,
+                    -4.194534778594971,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261341,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "mushrooms_2",
+            "module": "mushrooms",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.5403022766113281,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.8414709568023682,
+                    0,
+                    0,
+                    0,
+                    -1.0270752906799316,
+                    0,
+                    0,
+                    4.878279685974121,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261342,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "fern_0",
+            "module": "fern",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.5999999046325684,
+                    0,
+                    0,
+                    -1.4500000476837158,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261343,
+            "config": {
+                "scale": 0.8999999761581421,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "fern_1",
+            "module": "fern",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.8525245189666748,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.5226872563362122,
+                    0,
+                    0,
+                    0,
+                    4.796749591827393,
+                    0,
+                    0,
+                    -1.2231909036636353,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261344,
+            "config": {
+                "scale": 0.8999999761581421,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "fern_2",
+            "module": "fern",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.4535960853099823,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.8912073969841003,
+                    0,
+                    0,
+                    0,
+                    -3.903926372528076,
+                    0,
+                    0,
+                    -1.8280755281448364,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261345,
+            "config": {
+                "scale": 0.8999999761581421,
+                "variant": 0,
+                "moss": 0.5,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ivy_west_wall",
+            "module": "ivy",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    -2.5455844402313232,
+                    0.0707106813788414,
+                    0,
+                    -3.11126971244812,
+                    0,
+                    0,
+                    -0.0707106813788414
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261346,
+            "config": {
+                "scale": 0.8999999761581421,
+                "variant": 0,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ivy_south_wall",
+            "module": "ivy",
+            "material": null,
+            "transform": {
+                "motor": [
+                    -0.00000004371138828673793,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    -4.025000095367432,
+                    -0.000000004371139006309477,
+                    0,
+                    -1.1000001430511475,
+                    0,
+                    0,
+                    -0.10000000149011612
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261347,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "vines_arch",
+            "module": "vines",
+            "material": null,
+            "transform": {
+                "motor": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3.450000047683716,
+                    0,
+                    0,
+                    -3.75,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261348,
+            "config": {
+                "scale": 0.800000011920929,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "rock_small_a",
+            "module": "rock_small",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9689124226570129,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.24740396440029144,
+                    0,
+                    0,
+                    0,
+                    3.0046119689941406,
+                    0,
+                    0,
+                    2.9861862659454346,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261349,
+            "config": {
+                "scale": 0.800000011920929,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "rock_large_a",
+            "module": "rock_large",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.8525245189666748,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.5226872563362122,
+                    0,
+                    0,
+                    0,
+                    -1.2726666927337646,
+                    0,
+                    0,
+                    -5.003031253814697,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261350,
+            "config": {
+                "scale": 0.699999988079071,
+                "variant": 0,
+                "moss": 0.699999988079071,
+                "glow": 1
+            }
+        },
+        {
+            "id": "rock_small_b",
+            "module": "rock_small",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.49757108092308044,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.8674231767654419,
+                    0,
+                    0,
+                    0,
+                    -4.751935958862305,
+                    0,
+                    0,
+                    -0.8479987382888794,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261351,
+            "config": {
+                "scale": 0.6499999761581421,
+                "variant": 0,
+                "moss": 0.6000000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ruin_arch_se",
+            "module": "ruin_arch",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.408487468957901,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.9127639532089233,
+                    0,
+                    0,
+                    0,
+                    4.725235462188721,
+                    0,
+                    0,
+                    -1.5007174015045166,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.8999999761581421,
+                    0
+                ],
+                "half_extents": [
+                    1.399999976158142,
+                    0.8999999761581421,
+                    0.3499999940395355
+                ]
+            },
+            "seed": 20261352,
+            "config": {
+                "scale": 0.949999988079071,
+                "variant": 0,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ruin_wall_south",
+            "module": "ruin_wall",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9950041770935059,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.0998334214091301,
+                    0,
+                    0,
+                    0,
+                    -0.9986637830734253,
+                    0,
+                    0,
+                    4.070033550262451,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.699999988079071,
+                    0
+                ],
+                "half_extents": [
+                    2.0999999046325684,
+                    0.699999988079071,
+                    0.3499999940395355
+                ]
+            },
+            "seed": 20261353,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.8500000238418579,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ruin_column_ne",
+            "module": "ruin_column",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9689124226570129,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -0.24740396440029144,
+                    0,
+                    0,
+                    0,
+                    2.439723491668701,
+                    0,
+                    0,
+                    -4.390074253082275,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "sphere",
+                "center": [
+                    0,
+                    0.8999999761581421,
+                    0
+                ],
+                "radius": 0.4000000059604645
+            },
+            "seed": 20261354,
+            "config": {
+                "scale": 1,
+                "variant": 0,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ruin_stairs_sw",
+            "module": "ruin_stairs",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.9887710809707642,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.14943814277648926,
+                    0,
+                    0,
+                    0,
+                    -3.4473800659179688,
+                    0,
+                    0,
+                    3.0692946910858154,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": {
+                "type": "box",
+                "center": [
+                    0,
+                    0.5,
+                    0
+                ],
+                "half_extents": [
+                    1,
+                    0.5,
+                    1
+                ]
+            },
+            "seed": 20261355,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.800000011920929,
+                "glow": 1
+            }
+        },
+        {
+            "id": "ruin_bridge_east",
+            "module": "ruin_bridge",
+            "material": null,
+            "transform": {
+                "motor": [
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.7071067690849304,
+                    0,
+                    0,
+                    0,
+                    5.409367084503174,
+                    0,
+                    0,
+                    1.3081474304199219,
+                    0,
+                    0,
+                    0
+                ]
+            },
+            "layer": "nature",
+            "collider": null,
+            "seed": 20261356,
+            "config": {
+                "scale": 0.8500000238418579,
+                "variant": 0,
+                "moss": 0.75,
+                "glow": 1
+            }
+        }
+    ],
+    "lights": [],
+    "particles": []
+}

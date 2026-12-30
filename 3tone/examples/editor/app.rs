@@ -20,6 +20,8 @@ use threetone::ui_immediate::Ui;
 use threetone::ui_node_editor::{EditorNodeId, LinkId, PortDirection};
 
 use crate::lang::{self, Lang};
+use crate::location::LocationParamField;
+use crate::location_scene::LocationPreviewFrame;
 use crate::model::{
     fill_sparkline, human_bytes, leaf_content_rect, panel_at_point, panel_from_id, ui_theme,
     ContentKind, EditorCommand, EditorModel, GraphInteraction, Panel, ParamControl, ParamValue,
@@ -390,7 +392,11 @@ impl EditorApp {
                             }
                         }
                     }
-                    Panel::Inspector | Panel::Console | Panel::Content | Panel::Profiler => {}
+                    Panel::Inspector
+                    | Panel::Console
+                    | Panel::Content
+                    | Panel::Profiler
+                    | Panel::Location => {}
                 }
             }
         }
@@ -408,7 +414,11 @@ impl EditorApp {
                             self.model.graph_begin_pan(local);
                         }
                     }
-                    Panel::Inspector | Panel::Console | Panel::Content | Panel::Profiler => {}
+                    Panel::Inspector
+                    | Panel::Console
+                    | Panel::Content
+                    | Panel::Profiler
+                    | Panel::Location => {}
                 }
             }
         }
@@ -489,7 +499,7 @@ impl EditorApp {
                         self.inspector_scroll = (self.inspector_scroll - frame.wheel * 36.0)
                             .clamp(0.0, self.inspector_max_scroll);
                     }
-                    Panel::Profiler => {}
+                    Panel::Profiler | Panel::Location => {}
                 }
             }
         }
@@ -562,9 +572,27 @@ impl EditorApp {
         if width == 0 || height == 0 {
             return;
         }
-        let background = scene_background(self.model.theme);
+        let location_active = self.model.location.active;
+        let background = if location_active {
+            [0.032, 0.042, 0.068, 1.0]
+        } else {
+            scene_background(self.model.theme)
+        };
         let viewport_rect = self.viewport_content_rect;
         let (log_message, scene_failed) = if let Some(scene) = self.scene.as_mut() {
+            let location = if location_active {
+                self.model
+                    .location
+                    .scene
+                    .as_ref()
+                    .map(|scene| LocationPreviewFrame {
+                        scene,
+                        revision: self.model.location.revision,
+                        time: self.model.sim_time,
+                    })
+            } else {
+                None
+            };
             let frame = SceneFrame {
                 framebuffer: [width, height],
                 viewport_rect,
@@ -578,6 +606,7 @@ impl EditorApp {
                 tint: self.model.viewport.applied.tint,
                 brightness: self.model.viewport.applied.brightness,
                 texture: self.model.viewport.active_texture(),
+                location,
             };
             let result = scene.render(renderer, &frame);
             let log = scene.take_log();
@@ -1077,6 +1106,7 @@ fn draw_panel(
             Panel::Console => draw_console_panel(ctx, content),
             Panel::Content => draw_content_panel(ctx, content),
             Panel::Profiler => draw_profiler_panel(ctx, content),
+            Panel::Location => draw_location_panel(ctx, content),
         }?;
         if floating {
             let border = ctx.model.dock.style().floating_border;
@@ -1373,20 +1403,39 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
     } else {
         s.viewport_no
     };
-    let state_line = format!(
-        "{} {} · {} {} · {} {:.2} · {} {} · {} {:.2} {}",
-        s.viewport_mesh,
-        model.viewport.mesh_shape.display_name(lang),
-        s.viewport_tex,
-        model.viewport.texture_preview.display_name(lang),
-        s.viewport_speed,
-        model.viewport.applied.speed,
-        s.viewport_visible,
-        visible_text,
-        s.viewport_phase,
-        model.viewport.phase,
-        s.unit_rad
+    let location_name = model.location.scene().map_or_else(
+        || s.location_no_scene.to_string(),
+        |scene| scene.name.clone(),
     );
+    let state_line = if model.location.active {
+        format!(
+            "{}: {} · {} {} · {} {}",
+            s.location_active_tag,
+            location_name,
+            model.location.object_count(),
+            s.location_objects,
+            model
+                .location
+                .scene()
+                .map_or(0, |scene| scene.materials.len()),
+            s.location_materials
+        )
+    } else {
+        format!(
+            "{} {} · {} {} · {} {:.2} · {} {} · {} {:.2} {}",
+            s.viewport_mesh,
+            model.viewport.mesh_shape.display_name(lang),
+            s.viewport_tex,
+            model.viewport.texture_preview.display_name(lang),
+            s.viewport_speed,
+            model.viewport.applied.speed,
+            s.viewport_visible,
+            visible_text,
+            s.viewport_phase,
+            model.viewport.phase,
+            s.unit_rad
+        )
+    };
     draw_text(
         ui,
         text,
@@ -1414,6 +1463,34 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         10.0,
         Color::new(150, 210, 170, 235),
     )?;
+    // Location mode button in the top-right corner of the 3D viewport.
+    let toggle_label = if model.location.active {
+        s.location_toggle_off
+    } else {
+        s.location_toggle_on
+    };
+    let button_w = approx_text_width(toggle_label, 12.0) + 24.0;
+    if content.width() > button_w + 24.0 {
+        let toggle_rect = make_rect(
+            content.max.x - button_w - 8.0,
+            content.min.y + 8.0,
+            content.max.x - 8.0,
+            content.min.y + 32.0,
+            content,
+        );
+        if ui_button(
+            ui,
+            text,
+            ppp,
+            "viewport.location.toggle",
+            toggle_rect,
+            toggle_label,
+            true,
+            Color::new(180, 225, 255, 255),
+        )? {
+            model.location_toggle_active();
+        }
+    }
     Ok(())
 }
 
@@ -2240,6 +2317,346 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
     **inspector_max_scroll = max_scroll;
     if **inspector_scroll > max_scroll {
         **inspector_scroll = max_scroll;
+    }
+    Ok(())
+}
+
+fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
+    let x = content.min.x + 8.0;
+    let right = content.max.x - 8.0;
+    let mut y = content.min.y + 6.0;
+    let accent = theme.colors.accent;
+    let text_color = theme.colors.text;
+    let muted = theme.colors.text_muted;
+    let button_h = 20.0;
+
+    draw_text(ui, text, ppp, s.location_title, x, y, 12.0, accent)?;
+    y += 16.0;
+
+    // Row 1: preview toggle, generate, preset cycle.
+    let toggle_label = if model.location.active {
+        s.location_toggle_off
+    } else {
+        s.location_toggle_on
+    };
+    let toggle_w = (approx_text_width(toggle_label, 12.0) + 18.0).max(96.0);
+    let toggle_rect = make_rect(x, y, x + toggle_w, y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "location.toggle",
+        toggle_rect,
+        toggle_label,
+        true,
+        Color::new(180, 225, 255, 255),
+    )? {
+        model.location_toggle_active();
+    }
+    let gen_x = x + toggle_w + 6.0;
+    let gen_label = s.location_generate;
+    let gen_w = (approx_text_width(gen_label, 12.0) + 18.0).max(92.0);
+    if gen_x + gen_w < right {
+        let rect = make_rect(gen_x, y, gen_x + gen_w, y + button_h, content);
+        if ui_button(
+            ui,
+            text,
+            ppp,
+            "location.generate",
+            rect,
+            gen_label,
+            true,
+            text_color,
+        )? {
+            model.location_generate();
+        }
+    }
+    let preset_x = gen_x + gen_w + 6.0;
+    let preset_label = format!(
+        "{}: {}",
+        s.location_preset,
+        model.location.preset.label_ru()
+    );
+    let preset_w = (approx_text_width(&preset_label, 11.0) + 18.0).max(110.0);
+    if preset_x + preset_w < right {
+        let rect = make_rect(preset_x, y, preset_x + preset_w, y + button_h, content);
+        if ui_button(
+            ui,
+            text,
+            ppp,
+            "location.preset",
+            rect,
+            &preset_label,
+            true,
+            text_color,
+        )? {
+            model.location_cycle_preset();
+        }
+    }
+    y += button_h + 4.0;
+
+    // Row 2: save/load JSON, seed controls, object selection.
+    let save_w = (approx_text_width(s.location_save, 11.0) + 16.0).max(88.0);
+    let save_rect = make_rect(x, y, x + save_w, y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "location.save",
+        save_rect,
+        s.location_save,
+        true,
+        text_color,
+    )? {
+        model.location_save();
+    }
+    let load_x = x + save_w + 5.0;
+    let load_w = (approx_text_width(s.location_load, 11.0) + 16.0).max(88.0);
+    if load_x + load_w < right {
+        let rect = make_rect(load_x, y, load_x + load_w, y + button_h, content);
+        if ui_button(
+            ui,
+            text,
+            ppp,
+            "location.load",
+            rect,
+            s.location_load,
+            true,
+            text_color,
+        )? {
+            model.location_load();
+        }
+    }
+    let prev_x = load_x + load_w + 8.0;
+    let seed_label = format!("{} {}", s.location_seed, model.location.seed);
+    let seed_w = approx_text_width(&seed_label, 10.0) + 4.0;
+    let small = 22.0;
+    if prev_x + 44.0 < right {
+        let minus_rect = make_rect(prev_x, y, prev_x + small, y + button_h, content);
+        if ui_button(
+            ui,
+            text,
+            ppp,
+            "location.seed.minus",
+            minus_rect,
+            "-",
+            true,
+            text_color,
+        )? {
+            model.location_nudge_seed(-1);
+        }
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &seed_label,
+            prev_x + small + 3.0,
+            y + 5.0,
+            10.0,
+            muted,
+        )?;
+        let plus_x = prev_x + small + seed_w + 4.0;
+        let plus_rect = make_rect(plus_x, y, plus_x + small, y + button_h, content);
+        if ui_button(
+            ui,
+            text,
+            ppp,
+            "location.seed.plus",
+            plus_rect,
+            "+",
+            true,
+            text_color,
+        )? {
+            model.location_nudge_seed(1);
+        }
+    }
+    y += button_h + 4.0;
+
+    // Row 3: selected object navigation, variant nudge and summary.
+    let prev_w = (approx_text_width(s.location_prev, 11.0) + 12.0).max(48.0);
+    let prev_rect = make_rect(x, y, x + prev_w, y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "location.obj.prev",
+        prev_rect,
+        s.location_prev,
+        true,
+        text_color,
+    )? {
+        model.location_select_step(-1);
+    }
+    let next_x = x + prev_w + 3.0;
+    let next_w = (approx_text_width(s.location_next, 11.0) + 12.0).max(48.0);
+    let next_rect = make_rect(next_x, y, next_x + next_w, y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "location.obj.next",
+        next_rect,
+        s.location_next,
+        true,
+        text_color,
+    )? {
+        model.location_select_step(1);
+    }
+    let var_x = next_x + next_w + 6.0;
+    let small_rect = make_rect(var_x, y, var_x + 24.0, y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "location.variant.prev",
+        small_rect,
+        "<",
+        true,
+        text_color,
+    )? {
+        model.location_adjust_selected(LocationParamField::Variant, -1.0);
+    }
+    let var_x2 = var_x + 27.0;
+    let small_rect2 = make_rect(var_x2, y, var_x2 + 24.0, y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "location.variant.next",
+        small_rect2,
+        ">",
+        true,
+        text_color,
+    )? {
+        model.location_adjust_selected(LocationParamField::Variant, 1.0);
+    }
+    let summary = format!(
+        "{} {} · {} {} · {}",
+        model.location.object_count(),
+        s.location_objects,
+        model
+            .location
+            .scene()
+            .map_or(0, |scene| scene.materials.len()),
+        s.location_materials,
+        if model.location.active {
+            s.location_active_tag
+        } else {
+            s.location_inactive_tag
+        }
+    );
+    draw_text(ui, text, ppp, &summary, var_x2 + 30.0, y + 4.0, 10.0, muted)?;
+    y += button_h + 4.0;
+
+    let Some(scene) = model.location.scene() else {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            s.location_no_scene,
+            x,
+            y,
+            11.0,
+            theme.colors.danger,
+        )?;
+        return Ok(());
+    };
+    let selected = model.location.selected_object().cloned();
+    if let Some(object) = selected {
+        let index = model.location.selected % scene.objects.len().max(1) + 1;
+        let collider_text = match &object.collider {
+            Some(threetone::environment_kit::KitCollider::Box { .. }) => "box",
+            Some(threetone::environment_kit::KitCollider::Sphere { .. }) => "sphere",
+            None => "-",
+        };
+        let info = format!(
+            "{} {index} · {} '{}' · {} {} · {} {} · {} {}",
+            s.location_object,
+            object.module.id(),
+            object.id,
+            s.location_layer,
+            object.layer.id(),
+            s.location_collider,
+            collider_text,
+            s.location_variant,
+            object.params.variant,
+        );
+        draw_text(ui, text, ppp, &info, x, y, 10.0, text_color)?;
+        y += 15.0;
+
+        // Parameter sliders (scale / moss / glow) — compact rows for the dock leaf.
+        let params_rows = [
+            (
+                LocationParamField::Scale,
+                s.location_scale,
+                object.params.scale,
+                0.2_f32,
+                4.0_f32,
+            ),
+            (
+                LocationParamField::Moss,
+                s.location_moss,
+                object.params.moss,
+                0.0_f32,
+                1.0_f32,
+            ),
+            (
+                LocationParamField::Glow,
+                s.location_glow,
+                object.params.glow,
+                0.0_f32,
+                4.0_f32,
+            ),
+        ];
+        for (field, label, current, min, max) in params_rows {
+            if y + 15.0 > content.max.y + 2.0 {
+                break;
+            }
+            draw_text(ui, text, ppp, label, x, y + 1.0, 10.0, muted)?;
+            let mut value = current;
+            let value_label = format!("{value:.2}");
+            draw_text(ui, text, ppp, &value_label, x + 112.0, y + 1.0, 10.0, muted)?;
+            let slider_rect = make_rect(
+                x + 150.0,
+                y + 1.0,
+                (right - 6.0).max(x + 170.0),
+                y + 15.0,
+                content,
+            );
+            let key = format!("location.param.{field:?}");
+            if ui_slider(ui, &key, slider_rect, &mut value, min, max, true)? {
+                model.location_adjust_selected(field, value);
+            }
+            y += 16.0;
+        }
+    }
+    if y + 13.0 <= content.max.y + 1.0 {
+        let status_color = if model.location.last_ok {
+            theme.colors.success
+        } else {
+            theme.colors.danger
+        };
+        let _ = draw_text(
+            ui,
+            text,
+            ppp,
+            &model.location.last_message,
+            x,
+            y,
+            10.0,
+            status_color,
+        );
     }
     Ok(())
 }
@@ -3156,5 +3573,157 @@ mod tests {
         assert_eq!(app.model.lang, Lang::Ru);
         app.update(0.016, &InputSnapshot::default(), [1280, 800]);
         assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    struct LocationRenderer {
+        commands: Vec<threetone::render::DrawCommand>,
+        meshes: usize,
+        textures: usize,
+        materials: usize,
+        released: usize,
+        ui_ok: bool,
+    }
+
+    impl LocationRenderer {
+        fn new() -> Self {
+            Self {
+                commands: Vec::new(),
+                meshes: 0,
+                textures: 0,
+                materials: 0,
+                released: 0,
+                ui_ok: true,
+            }
+        }
+    }
+
+    impl threetone::render::Renderer for LocationRenderer {
+        fn begin_frame(&mut self, _: [u32; 2]) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, commands: &[threetone::render::DrawCommand]) -> Result<(), String> {
+            self.commands.extend_from_slice(commands);
+            Ok(())
+        }
+        fn end_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit_ui(
+            &mut self,
+            _: &threetone::ui_core::UiDrawList,
+            _: &std::collections::BTreeMap<u32, threetone::assets::TextureAsset>,
+            _: [u32; 2],
+        ) -> Result<(), String> {
+            if self.ui_ok {
+                Ok(())
+            } else {
+                Err("no ui".into())
+            }
+        }
+        fn upload_mesh(
+            &mut self,
+            _: threetone::resource::ResourceHandle,
+            _: &threetone::assets::MeshAsset,
+        ) -> Result<(), String> {
+            self.meshes += 1;
+            Ok(())
+        }
+        fn upload_texture(
+            &mut self,
+            _: threetone::resource::ResourceHandle,
+            _: &threetone::assets::TextureAsset,
+        ) -> Result<(), String> {
+            self.textures += 1;
+            Ok(())
+        }
+        fn upload_material(
+            &mut self,
+            _: threetone::resource::ResourceHandle,
+            _: &threetone::render::Material,
+        ) -> Result<(), String> {
+            self.materials += 1;
+            Ok(())
+        }
+        fn release_resource(
+            &mut self,
+            _: threetone::resource::ResourceHandle,
+        ) -> Result<(), String> {
+            self.released += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn location_panel_and_3d_preview_use_environment_kit() {
+        let mut app = new_app();
+        app.model.focus_panel(Panel::Location);
+        app.model.location_toggle_active();
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.model.location.active);
+        assert!(app.model.location.object_count() >= 100);
+        assert!(app.ui.draw_list().validate().is_ok());
+        // Panel controls are reachable through model commands.
+        app.model.location_generate();
+        app.model.location_cycle_preset();
+        app.model.location_select_step(1);
+        app.model
+            .location_adjust_selected(LocationParamField::Moss, 0.65);
+        app.model.location_toggle_active();
+        app.model.location_toggle_active();
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        let mut renderer = LocationRenderer::new();
+        app.render(&mut renderer);
+        assert!(renderer.meshes > 0, "location meshes should upload");
+        assert!(renderer.materials > 0);
+        assert!(renderer.textures > 0);
+        assert!(renderer
+            .commands
+            .iter()
+            .any(|command| matches!(command, threetone::render::DrawCommand::SetLighting(_))));
+        assert!(renderer
+            .commands
+            .iter()
+            .any(|command| matches!(command, threetone::render::DrawCommand::DrawIndexed { .. })));
+        // No scene failure should be logged for a supported renderer.
+        assert!(!app
+            .model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("сборка environment kit")));
+        // Shutdown releases preview handles.
+        app.shutdown(&mut renderer);
+        assert!(renderer.released > 0);
+    }
+
+    #[test]
+    fn location_save_load_commands_round_trip_json() {
+        let mut app = new_app();
+        let path = std::env::temp_dir().join(format!(
+            "3tone_editor_location_cmd_{}.native.json",
+            std::process::id()
+        ));
+        app.model.location.path = path.clone();
+        app.model.location_cycle_preset();
+        app.model.location_save();
+        assert!(path.exists());
+        let saved_name = app
+            .model
+            .location
+            .scene()
+            .map(|scene| scene.name.clone())
+            .unwrap();
+        app.model.location_cycle_preset();
+        assert_ne!(
+            app.model.location.scene().map(|scene| scene.name.clone()),
+            Some(saved_name.clone())
+        );
+        app.model.location_load();
+        assert_eq!(
+            app.model.location.scene().map(|scene| scene.name.clone()),
+            Some(saved_name)
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

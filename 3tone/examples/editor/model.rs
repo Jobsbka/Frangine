@@ -27,6 +27,7 @@ use threetone::ui_node_editor::{
 use threetone::{Connection, Graph, Node, NodeId};
 
 use crate::lang::{self, Lang};
+use crate::location::{LocationParamField, LocationState};
 
 /// Current project JSON schema version.
 pub const PROJECT_SCHEMA: u64 = 1;
@@ -68,17 +69,20 @@ pub enum Panel {
     Content,
     /// Frame profiler.
     Profiler,
+    /// Environment kit / native location editor.
+    Location,
 }
 
 impl Panel {
-    /// Panel order used by digit shortcuts 1..6 and the View menu.
-    pub const ALL: [Self; 6] = [
+    /// Panel order used by digit shortcuts 1..6, F6 and the View menu.
+    pub const ALL: [Self; 7] = [
         Self::Viewport,
         Self::NodeGraph,
         Self::Inspector,
         Self::Console,
         Self::Content,
         Self::Profiler,
+        Self::Location,
     ];
 
     /// Stable persisted dock panel id.
@@ -97,6 +101,7 @@ impl Panel {
             Self::Console => "editor.console",
             Self::Content => "editor.content",
             Self::Profiler => "editor.profiler",
+            Self::Location => "editor.location",
         }
     }
 
@@ -111,6 +116,7 @@ impl Panel {
             Self::Console => s.panel_console,
             Self::Content => s.panel_content,
             Self::Profiler => s.panel_profiler,
+            Self::Location => s.panel_location,
         }
     }
 
@@ -125,6 +131,7 @@ impl Panel {
             Self::Console => s.toggle_console,
             Self::Content => s.toggle_content,
             Self::Profiler => s.toggle_profiler,
+            Self::Location => s.toggle_location,
         }
     }
 }
@@ -245,12 +252,14 @@ pub fn default_layout() -> DockLayout {
         let console = Panel::Console.id();
         let content = Panel::Content.id();
         let profiler = Panel::Profiler.id();
+        let location = Panel::Location.id();
         layout.open_panel(viewport)?;
         layout.split_leaf(viewport, SplitDir::Horizontal, 0.56, inspector)?;
         layout.split_leaf(viewport, SplitDir::Vertical, 0.60, node_graph)?;
         layout.split_leaf(inspector, SplitDir::Vertical, 0.42, console)?;
         layout.split_leaf(console, SplitDir::Vertical, 0.44, profiler)?;
         layout.open_panel(content)?;
+        layout.open_panel(location)?;
         Ok(layout)
     }
     match build() {
@@ -1723,6 +1732,8 @@ pub struct EditorModel {
     pub viewport: ViewportState,
     /// Content browser state.
     pub content: ContentBrowser,
+    /// Environment kit / native location editor state.
+    pub location: LocationState,
     /// Last validation/run/auto execution result.
     pub last_result: Option<RunReport>,
     /// Monotonic editor frame counter.
@@ -1747,6 +1758,7 @@ impl EditorModel {
     /// Create a new editor model with the sample graph and default layout.
     #[must_use]
     pub fn new(project_path: PathBuf, content_dir: Option<&Path>) -> Self {
+        let location_path = project_path.with_extension("location.native.json");
         let dock = match DockUiState::with_config_and_style(
             default_layout(),
             DockUiConfig::default(),
@@ -1773,6 +1785,7 @@ impl EditorModel {
                 ..ViewportState::default()
             },
             content: ContentBrowser::new(),
+            location: LocationState::new(location_path),
             last_result: None,
             frame: 0,
             sim_time: 0.0,
@@ -1910,6 +1923,8 @@ impl EditorModel {
         self.reset_sample_graph();
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
+        self.location =
+            LocationState::new(self.project_path.with_extension("location.native.json"));
         self.console.clear();
         self.log_info(lang::msg_new_project(self.lang));
         self.dirty = false;
@@ -3037,13 +3052,19 @@ impl EditorModel {
                 .any(|code| *code == KEY_SHIFT_LEFT || *code == KEY_SHIFT_RIGHT);
             self.cycle_panel(reverse);
         }
-        for (index, panel) in Panel::ALL.into_iter().enumerate() {
+        for (index, panel) in Panel::ALL.into_iter().take(6).enumerate() {
             if pressed(KEY_1 + index as i32) {
                 self.focus_panel(panel);
             }
         }
         if pressed(KEY_7) {
             self.execute_command(EditorCommand::Theme);
+        }
+        if pressed(KEY_F6) {
+            self.focus_panel(Panel::Location);
+            if !self.location.active {
+                self.location_toggle_active();
+            }
         }
         if pressed(KEY_HOME) {
             self.viewport.reset_camera();
@@ -3065,6 +3086,153 @@ impl EditorModel {
                 self.status = self.lang.s().status_cancelled.to_string();
             } else {
                 self.execute_command(EditorCommand::Quit);
+            }
+        }
+    }
+
+    // -- Location / environment kit actions ---------------------------------
+
+    fn location_message(&self, ru: &str, en: &str) -> String {
+        match self.lang {
+            Lang::Ru => ru.to_string(),
+            Lang::En => en.to_string(),
+        }
+    }
+
+    /// Toggle the 3D viewport location preview (generates a default scene if needed).
+    pub fn location_toggle_active(&mut self) {
+        let was_active = self.location.active;
+        self.location.toggle_active();
+        if self.location.active && !was_active {
+            // Frame the whole courtyard from a twilight three-quarter overview.
+            self.viewport.yaw = 0.72;
+            self.viewport.pitch = 0.40;
+            self.viewport.distance = 18.5;
+            self.viewport.target = [0.0, 1.3, 0.0];
+        }
+        let message = self.location_message(
+            "локация: предпросмотр переключён",
+            "location: preview toggled",
+        );
+        self.log_info(&message);
+        self.status = message;
+    }
+
+    /// Regenerate the current preset/seed.
+    pub fn location_generate(&mut self) {
+        let preset = self.location.preset;
+        let seed = self.location.seed;
+        match self.location.regenerate(preset, seed) {
+            Ok(()) => {
+                let text = self.location.last_message.clone();
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text =
+                    self.location_message("ошибка генерации локации", "location generation failed");
+                self.log_error(format!("{text}: {error}"));
+                self.status = text;
+            }
+        }
+    }
+
+    /// Cycle to the next location preset and regenerate.
+    pub fn location_cycle_preset(&mut self) {
+        match self.location.cycle_preset() {
+            Ok(()) => {
+                let text = self.location.last_message.clone();
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text =
+                    self.location_message("пресет локации отклонён", "location preset rejected");
+                self.log_error(format!("{text}: {error}"));
+                self.status = text;
+            }
+        }
+    }
+
+    /// Nudge the location generator seed and regenerate.
+    pub fn location_nudge_seed(&mut self, delta: i64) {
+        match self.location.nudge_seed(delta) {
+            Ok(()) => {
+                let text = self.location.last_message.clone();
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = self.location_message("seed локации отклонён", "location seed rejected");
+                self.log_error(format!("{text}: {error}"));
+                self.status = text;
+            }
+        }
+    }
+
+    /// Select the previous/next object of the location.
+    pub fn location_select_step(&mut self, delta: i32) {
+        self.location.select_step(delta);
+        if let Some(object) = self.location.selected_object() {
+            let id = object.id.clone();
+            let module = object.module.label_ru();
+            let text = format!(
+                "{}: {id} ({module})",
+                self.location_message("объект", "object")
+            );
+            self.log_info(&text);
+            self.status = text;
+        }
+    }
+
+    /// Edit one parameter of the selected location object (transactional).
+    pub fn location_adjust_selected(&mut self, field: LocationParamField, value: f32) {
+        match self.location.adjust_selected(field, value) {
+            Ok(()) => {
+                let text = self.location.last_message.clone();
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text =
+                    self.location_message("параметр объекта отклонён", "object parameter rejected");
+                self.log_error(format!("{text}: {error}"));
+                self.status = text;
+            }
+        }
+    }
+
+    /// Save the current native location scene to its JSON path.
+    pub fn location_save(&mut self) {
+        let path = self.location.path.clone();
+        match self.location.save_to(&path) {
+            Ok(()) => {
+                let text = self.location.last_message.clone();
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text =
+                    self.location_message("ошибка сохранения локации", "location save failed");
+                self.log_error(format!("{text}: {error}"));
+                self.status = text;
+            }
+        }
+    }
+
+    /// Load the native location scene from its JSON path.
+    pub fn location_load(&mut self) {
+        let path = self.location.path.clone();
+        match self.location.load_from(&path) {
+            Ok(()) => {
+                let text = self.location.last_message.clone();
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = self.location_message("ошибка загрузки локации", "location load failed");
+                self.log_error(format!("{text}: {error}"));
+                self.status = text;
             }
         }
     }
@@ -3546,6 +3714,7 @@ const KEY_DOWN: i32 = 264;
 const KEY_DELETE: i32 = 261;
 const KEY_HOME: i32 = 268;
 const KEY_F5: i32 = 294;
+const KEY_F6: i32 = 295;
 const KEY_1: i32 = 49;
 const KEY_7: i32 = 55;
 

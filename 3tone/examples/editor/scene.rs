@@ -11,6 +11,7 @@ use threetone::render::{identity, Camera, CommandBuffer, DrawCommand, Mat4, Mate
 use threetone::resource::{ResourceArena, ResourceHandle};
 
 use crate::lang::{self, Lang};
+use crate::location_scene::{LocationPreviewFrame, LocationViewport};
 use crate::model::MeshShape;
 
 const FALLBACK_TEXTURE_SIZE: u32 = 64;
@@ -45,6 +46,8 @@ pub struct SceneFrame<'a> {
     pub brightness: f64,
     /// Active texture from the graph or content preview.
     pub texture: Option<&'a TextureAsset>,
+    /// Active native location preview (when the Location mode is enabled).
+    pub location: Option<LocationPreviewFrame<'a>>,
 }
 
 /// Owned GPU resources and command recording state for the editor viewport.
@@ -73,6 +76,7 @@ pub struct ViewportScene {
     pending: Vec<DrawCommand>,
     error: Option<String>,
     pending_log: Option<String>,
+    location: LocationViewport,
     lang: Lang,
 }
 
@@ -128,6 +132,7 @@ impl ViewportScene {
             pending: Vec::with_capacity(16),
             error: None,
             pending_log: None,
+            location: LocationViewport::new(),
             lang,
         })
     }
@@ -227,12 +232,9 @@ impl ViewportScene {
         fb_height: u32,
     ) -> Result<(), String> {
         let lang = self.lang;
-        let albedo = object_albedo(frame.tint, frame.brightness);
-        let floor_albedo = [0.20_f32, 0.23, 0.29, 1.0];
-        self.ensure_uploaded(renderer, frame.texture, albedo, floor_albedo)?;
         let aspect = viewport.width as f32 / viewport.height as f32;
         self.camera
-            .set_perspective(0.85, aspect, 0.1, 100.0)
+            .set_perspective(0.85, aspect, 0.1, 110.0)
             .map_err(|error| {
                 lang::msg_with_error(
                     lang,
@@ -245,6 +247,44 @@ impl ViewportScene {
             .map_err(|error| {
                 lang::msg_with_error(lang, lang.s().err_scene_camera_view, &error.to_string())
             })?;
+        if let Some(location) = &frame.location {
+            self.pending.push(DrawCommand::SetViewport {
+                x: viewport.x,
+                y: viewport.y,
+                width: viewport.width,
+                height: viewport.height,
+            });
+            self.pending.push(DrawCommand::SetCamera {
+                view: *self.camera.view(),
+                projection: *self.camera.projection(),
+            });
+            self.pending.push(DrawCommand::Clear {
+                color: frame.background,
+                depth: 1.0,
+            });
+            let view = *self.camera.view();
+            let projection = *self.camera.projection();
+            if let Err(error) = self.location.append_commands(
+                renderer,
+                location,
+                &view,
+                &projection,
+                &mut self.pending,
+            ) {
+                let message = self.fail(error);
+                return Err(message);
+            }
+            self.pending.push(DrawCommand::SetViewport {
+                x: 0,
+                y: 0,
+                width: fb_width,
+                height: fb_height,
+            });
+            return Ok(());
+        }
+        let albedo = object_albedo(frame.tint, frame.brightness);
+        let floor_albedo = [0.20_f32, 0.23, 0.29, 1.0];
+        self.ensure_uploaded(renderer, frame.texture, albedo, floor_albedo)?;
         self.pending.push(DrawCommand::SetViewport {
             x: viewport.x,
             y: viewport.y,
@@ -330,7 +370,7 @@ impl ViewportScene {
             ))
         })?;
         for index in 0..self.pending.len() {
-            let command = self.pending[index].clone();
+            let command = self.pending[index];
             if let Err(error) = self.commands.push(command) {
                 let _ = self.commands.end();
                 return Err(self.fail(lang::msg_with_error(
@@ -440,6 +480,7 @@ impl ViewportScene {
 
     /// Release all backend resources owned by the scene (called during shutdown).
     pub fn release(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
+        self.location.release(renderer);
         if self.meshes_uploaded || self.texture_uploaded || self.materials_uploaded {
             let lang = self.lang;
             renderer.release_all().map_err(|error| {
@@ -848,6 +889,7 @@ mod tests {
             tint: [1.0, 0.8, 0.6],
             brightness: 0.8,
             texture,
+            location: None,
         }
     }
 

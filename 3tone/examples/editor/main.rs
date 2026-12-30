@@ -71,6 +71,8 @@
 
 mod app;
 mod lang;
+mod location;
+mod location_scene;
 mod model;
 mod scene;
 mod text;
@@ -94,6 +96,12 @@ fn run_editor() -> Result<(), String> {
         .map_err(|error| format!("не удалось создать окно/GL-контекст: {error}"))?;
     let content_dir = resolve_content_dir();
     let mut app = EditorApp::new(default_project_path(), content_dir, window.size())?;
+    if std::env::var("THREETONE_EDITOR_LOCATION")
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    {
+        app.model.location_toggle_active();
+    }
     let max_frames: Option<usize> = std::env::var("THREETONE_EDITOR_MAX_FRAMES")
         .ok()
         .and_then(|value| value.parse().ok());
