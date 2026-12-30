@@ -3041,6 +3041,81 @@ mod tests {
     }
 
     #[test]
+    fn cat_fbx_takes_lower_arms_and_swing_legs_when_assets_present() {
+        if find_cat_asset_paths().is_none() {
+            return;
+        }
+        let mut arena = ResourceArena::new();
+        let cat = load_cat_asset(&mut arena)
+            .expect("cat loads")
+            .expect("assets exist");
+        let takes = cat.takes.as_ref().expect("FBX takes loaded");
+        let mut rig = Rig::new(&cat.skeleton, 0);
+        let joint_world = |rig: &Rig, name: &str| -> Result<[f32; 3], String> {
+            let index = usize::from(
+                cat.skeleton
+                    .find_joint(name)
+                    .ok_or_else(|| format!("missing joint {name}"))?,
+            );
+            let point = rig
+                .pose
+                .world_joint(index)
+                .ok_or_else(|| format!("missing world joint {name}"))?
+                .apply_point([0.0, 0.0, 0.0])
+                .map_err(|error| format!("joint world {name}: {error}"))?;
+            cat.mesh_bind_motor
+                .apply_point(point)
+                .map_err(|error| format!("bind point {name}: {error}"))
+        };
+
+        let mut walk_foot_z = Vec::new();
+        for (kind, time) in [
+            (CatTakeKind::Idle, 0.0_f32),
+            (CatTakeKind::Idle, 0.5),
+            (CatTakeKind::Idle, 1.4),
+            (CatTakeKind::Walk, 0.0),
+            (CatTakeKind::Walk, 0.25),
+            (CatTakeKind::Walk, 0.5),
+            (CatTakeKind::Walk, 0.75),
+        ] {
+            animate_cat_take(&cat.skeleton, &mut rig, takes, kind, time)
+                .unwrap_or_else(|error| panic!("{kind:?} at {time}: {error}"));
+            for side in ["l", "r"] {
+                let hand = joint_world(&rig, &format!("hand_{side}")).expect("hand");
+                let shoulder = joint_world(&rig, &format!("shoulder_{side}")).expect("shoulder");
+                // Rest pose is a horizontal T-pose (hand at |x| ~0.51, y ~0.58);
+                // both takes must drop the arms near the hips instead.
+                assert!(
+                    hand[1] < shoulder[1] - 0.20 && hand[1] < 0.45,
+                    "{kind:?} at {time}: arm {side} is not lowered: hand={hand:?}, shoulder={shoulder:?}"
+                );
+                assert!(
+                    (hand[0] - shoulder[0]).abs() < 0.32,
+                    "{kind:?} at {time}: arm {side} still sticks out sideways: hand={hand:?}, shoulder={shoulder:?}"
+                );
+            }
+            if kind == CatTakeKind::Walk {
+                let foot_l = joint_world(&rig, "foot_l").expect("foot_l");
+                let foot_r = joint_world(&rig, "foot_r").expect("foot_r");
+                assert!(
+                    foot_l.iter().all(|value| value.is_finite())
+                        && foot_r.iter().all(|value| value.is_finite()),
+                    "non-finite foot at {time}"
+                );
+                walk_foot_z.push((foot_l[2], foot_r[2]));
+            }
+        }
+        let stride: f32 = walk_foot_z
+            .iter()
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            stride > 0.12,
+            "walk take must stride with alternating legs; max foot separation {stride}"
+        );
+    }
+
+    #[test]
     fn cat_rig_and_procedural_animation_work_when_assets_present() {
         if find_cat_asset_paths().is_none() {
             return;

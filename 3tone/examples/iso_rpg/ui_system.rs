@@ -587,6 +587,10 @@ pub struct UiSystem {
     dialogue_ui: DialogueUi,
     pending: Vec<PendingText>,
     combined_atlases: BTreeMap<u32, TextureAsset>,
+    /// Dialogue atlases retained for the single frame in which the dialogue
+    /// UI clears its cache (session finish/cancel) while the draw list built
+    /// earlier in that frame still references those atlases.
+    last_dialogue_atlases: BTreeMap<u32, TextureAsset>,
     show_controls: bool,
     mode: UiMode,
     status_message: String,
@@ -612,6 +616,7 @@ impl UiSystem {
             dialogue_ui,
             pending: Vec::new(),
             combined_atlases: BTreeMap::new(),
+            last_dialogue_atlases: BTreeMap::new(),
             show_controls: false,
             mode: UiMode::Auto,
             status_message: String::new(),
@@ -692,6 +697,9 @@ impl UiSystem {
     /// caller must additionally call [`Self::draw_dialogue`] inside the same
     /// frame. For other phases an optional menu action is returned.
     pub fn layout(&mut self, game: &Game) -> Result<Option<UiAction>, String> {
+        if game.phase() != Phase::Dialogue {
+            self.last_dialogue_atlases.clear();
+        }
         match game.phase() {
             Phase::Menu => self.layout_menu(),
             Phase::Playing => {
@@ -718,9 +726,22 @@ impl UiSystem {
     ) -> Result<DialogueUiFrame, String> {
         let viewport = Rect::new(Vec2::new(0.0, 0.0), VIEWPORT_SIZE)
             .map_err(|error| format!("некорректный размер области диалога: {error}"))?;
-        self.dialogue_ui
+        let frame = self
+            .dialogue_ui
             .draw(&mut self.ui, input, viewport, &self.text.font, session)
-            .map_err(|error| format!("не удалось отрисовать диалог: {error}"))
+            .map_err(|error| format!("не удалось отрисовать диалог: {error}"))?;
+        // `DialogueUi::draw` clears its atlas cache on the same frame where a
+        // dialogue is cancelled or finishes, but the draw list has already
+        // queued text batches referencing those atlases. Keep the last
+        // non-empty set so `draw_data` can still supply textures for that
+        // retiring frame; `layout` drops it once the game leaves Dialogue.
+        if !self.dialogue_ui.atlases().is_empty() {
+            self.last_dialogue_atlases.clear();
+            for (&id, texture) in self.dialogue_ui.atlases() {
+                self.last_dialogue_atlases.insert(id, texture.clone());
+            }
+        }
+        Ok(frame)
     }
 
     fn draw_panel(&mut self, area: Rect, color: Color) -> Result<(), String> {
@@ -1143,6 +1164,11 @@ impl UiSystem {
         for (id, texture) in self.dialogue_ui.atlases() {
             self.combined_atlases.insert(*id, texture.clone());
         }
+        for (id, texture) in &self.last_dialogue_atlases {
+            self.combined_atlases
+                .entry(*id)
+                .or_insert_with(|| texture.clone());
+        }
         (self.ui.draw_list(), &self.combined_atlases)
     }
 }
@@ -1371,6 +1397,92 @@ mod tests {
         let system = UiSystem::new().expect("UI system initializes with Russian font");
         assert_eq!(system.mode(), UiMode::Auto);
         assert!(!system.show_controls);
+    }
+
+    #[test]
+    fn dialogue_cancel_frame_keeps_atlases_for_draw_data() {
+        let mut system = UiSystem::new().expect("ui system");
+        let mut game = Game::new().expect("game");
+        assert!(game.start_game());
+        game.start_dialogue("elder").expect("start elder dialogue");
+        assert_eq!(game.phase(), Phase::Dialogue);
+
+        let dt = 1.0 / 60.0;
+        let idle_snapshot = InputSnapshot {
+            focused: true,
+            ..InputSnapshot::default()
+        };
+        let idle_input = build_ui_input(&idle_snapshot, dt).expect("idle input");
+        system.begin_frame(&idle_input).expect("begin open frame");
+        assert_eq!(system.layout(&game).expect("layout dialogue"), None);
+        let open_frame = system
+            .draw_dialogue(
+                &idle_input,
+                game.dialogue_session_mut().expect("dialogue session"),
+            )
+            .expect("draw dialogue");
+        assert!(open_frame.action.is_none());
+        system.finish_frame().expect("finish open frame");
+        let (_, open_atlases) = system.draw_data();
+        assert!(!open_atlases.is_empty(), "dialogue atlases are present");
+
+        let cancel_snapshot = InputSnapshot {
+            focused: true,
+            keys_pressed: vec![crate::KEY_ESCAPE],
+            ..InputSnapshot::default()
+        };
+        let cancel_input = build_ui_input(&cancel_snapshot, dt).expect("cancel input");
+        system
+            .begin_frame(&cancel_input)
+            .expect("begin cancel frame");
+        assert_eq!(system.layout(&game).expect("layout dialogue"), None);
+        let cancel_frame = system
+            .draw_dialogue(
+                &cancel_input,
+                game.dialogue_session_mut().expect("dialogue session"),
+            )
+            .expect("draw cancelling dialogue");
+        assert_eq!(
+            cancel_frame.action,
+            Some(threetone::ui_dialogue::DialogueUiAction::Cancelled)
+        );
+        game.after_dialogue_frame(&cancel_frame.events, false)
+            .expect("apply dialogue frame");
+        game.finish_dialogue().expect("finish dialogue");
+        assert_eq!(game.phase(), Phase::Playing);
+        system.finish_frame().expect("finish cancel frame");
+
+        // The retiring frame still references dialogue atlases even though
+        // `DialogueUi` already cleared its cache; both GL and software UI
+        // submission must receive every requested atlas.
+        let (list, atlases) = system.draw_data();
+        assert!(
+            atlases.contains_key(&threetone::ui_dialogue::DIALOGUE_ATLAS_ID_BASE),
+            "dialogue atlases survive the cancelling frame"
+        );
+        for batch in &list.batches {
+            if matches!(batch.shader, UiShader::Text | UiShader::Sdf) {
+                assert!(
+                    atlases.contains_key(&batch.atlas_id),
+                    "missing retiring dialogue atlas {}",
+                    batch.atlas_id
+                );
+            }
+        }
+        threetone::ui_render::render_to_texture(
+            list,
+            VIEWPORT_WIDTH,
+            VIEWPORT_HEIGHT,
+            atlases,
+            [5, 8, 18, 255],
+        )
+        .expect("software fallback renders the cancelling dialogue frame");
+
+        // On the next non-dialogue frame the retained cache is dropped.
+        system.begin_frame(&idle_input).expect("begin next frame");
+        assert_eq!(system.layout(&game).expect("layout gameplay"), None);
+        assert!(system.last_dialogue_atlases.is_empty());
+        system.finish_frame().expect("finish next frame");
     }
 
     #[test]
