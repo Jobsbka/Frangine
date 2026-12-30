@@ -138,29 +138,48 @@ impl fmt::Display for ParticleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidCapacity => {
-                write!(f, "particle capacity must be in 1..={MAX_PARTICLES}")
+                write!(
+                    f,
+                    "вместимость системы частиц (capacity) должна быть в диапазоне 1..={MAX_PARTICLES}"
+                )
             }
-            Self::InvalidRate => f.write_str("emit_rate must be finite and >= 0"),
-            Self::InvalidLifetime => {
-                f.write_str("lifetime_range must be finite, > 0, and min <= max")
+            Self::InvalidRate => {
+                f.write_str("скорость эмиссии (emit_rate) должна быть конечной и >= 0")
             }
-            Self::InvalidSpeed => f.write_str("speed_range must be finite, >= 0, and min <= max"),
-            Self::InvalidDirection => f.write_str("direction must be finite and non-zero"),
-            Self::InvalidConeAngle => {
-                f.write_str("cone_angle_degrees must be finite and in 0..=180")
+            Self::InvalidLifetime => f.write_str(
+                "диапазон времени жизни (lifetime_range) должен быть конечным, > 0, и min <= max",
+            ),
+            Self::InvalidSpeed => f.write_str(
+                "диапазон скорости (speed_range) должен быть конечным, >= 0, и min <= max",
+            ),
+            Self::InvalidDirection => {
+                f.write_str("направление (direction) должно быть конечным и ненулевым")
             }
-            Self::InvalidJitter => {
-                f.write_str("position_jitter components must be finite and >= 0")
+            Self::InvalidConeAngle => f.write_str(
+                "угол конуса (cone_angle_degrees) должен быть конечным и в диапазоне 0..=180",
+            ),
+            Self::InvalidJitter => f.write_str(
+                "компоненты разброса позиции (position_jitter) должны быть конечными и >= 0",
+            ),
+            Self::InvalidGravity => {
+                f.write_str("компоненты гравитации (gravity) должны быть конечными")
             }
-            Self::InvalidGravity => f.write_str("gravity components must be finite"),
-            Self::InvalidDrag => f.write_str("drag must be finite and >= 0"),
-            Self::InvalidSize => f.write_str("size_start and size_end must be finite and >= 0"),
-            Self::InvalidColor => f.write_str("color components must be finite"),
-            Self::InvalidRotation => f.write_str("rotation ranges must be finite and min <= max"),
-            Self::NonFiniteDelta => f.write_str("dt must be finite and >= 0"),
-            Self::CapacityExceeded => f.write_str("requested output exceeds particle capacity"),
-            Self::InvalidPose => f.write_str("emitter pose must be a finite unit motor"),
-            Self::InvalidConfig => f.write_str("invalid particle configuration"),
+            Self::InvalidDrag => f.write_str("сопротивление (drag) должно быть конечным и >= 0"),
+            Self::InvalidSize => {
+                f.write_str("размеры size_start и size_end должны быть конечными и >= 0")
+            }
+            Self::InvalidColor => f.write_str("компоненты цвета (color) должны быть конечными"),
+            Self::InvalidRotation => {
+                f.write_str("диапазоны вращения (rotation) должны быть конечными и min <= max")
+            }
+            Self::NonFiniteDelta => f.write_str("шаг времени (dt) должен быть конечным и >= 0"),
+            Self::CapacityExceeded => {
+                f.write_str("запрошенный вывод превышает вместимость системы частиц")
+            }
+            Self::InvalidPose => {
+                f.write_str("поза эмиттера (emitter pose) должна быть конечным единичным мотором")
+            }
+            Self::InvalidConfig => f.write_str("недопустимая конфигурация системы частиц"),
         }
     }
 }
@@ -1248,7 +1267,14 @@ mod tests {
             ParticleError::InvalidConfig,
         ];
         for error in errors {
-            assert_ne!(error.to_string(), "");
+            let text = error.to_string();
+            assert_ne!(text, "");
+            assert!(
+                text.chars().any(|ch| {
+                    ('\u{0410}'..='\u{044f}').contains(&ch) || ch == '\u{0401}' || ch == '\u{0451}'
+                }),
+                "display {text:?} должен содержать кириллицу"
+            );
             assert!(error.source().is_none());
         }
         assert_eq!(

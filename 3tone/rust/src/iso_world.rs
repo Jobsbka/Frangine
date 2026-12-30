@@ -220,22 +220,35 @@ impl fmt::Display for IsoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidDimensions { width, height } => {
-                write!(f, "invalid map dimensions {width}x{height}")
+                write!(f, "недопустимые размеры карты: {width}x{height}")
             }
             Self::TileOutOfBounds {
                 x,
                 y,
                 width,
                 height,
-            } => write!(f, "tile ({x}, {y}) is outside map {width}x{height}"),
-            Self::InvalidTileSize(size) => write!(f, "invalid tile size {size}"),
-            Self::InvalidScale(scale) => write!(f, "invalid isometric scale {scale}"),
-            Self::NonFiniteValue => f.write_str("non-finite or overflowing value"),
-            Self::InvalidPosition => f.write_str("invalid or obstructed entity position"),
-            Self::InvalidRadius(radius) => write!(f, "invalid radius {radius}"),
-            Self::InvalidRange(range) => write!(f, "invalid interaction range {range}"),
-            Self::InvalidName => f.write_str("invalid name or identifier"),
-            Self::InvalidDialogueId => f.write_str("invalid dialogue id"),
+            } => write!(
+                f,
+                "клетка ({x}, {y}) выходит за пределы карты {width}x{height}"
+            ),
+            Self::InvalidTileSize(size) => {
+                write!(f, "недопустимый размер клетки (tile_size): {size}")
+            }
+            Self::InvalidScale(scale) => {
+                write!(f, "недопустимый масштаб изометрии (scale): {scale}")
+            }
+            Self::NonFiniteValue => {
+                f.write_str("значение не является конечным числом или выходит за диапазон")
+            }
+            Self::InvalidPosition => f.write_str("недопустимая или занятая позиция сущности"),
+            Self::InvalidRadius(radius) => write!(f, "недопустимый радиус: {radius}"),
+            Self::InvalidRange(range) => {
+                write!(f, "недопустимая дальность взаимодействия: {range}")
+            }
+            Self::InvalidName => f.write_str("недопустимое имя или идентификатор"),
+            Self::InvalidDialogueId => {
+                f.write_str("недопустимый идентификатор диалога (dialogue id)")
+            }
             Self::InvalidMapRow {
                 row,
                 column,
@@ -243,24 +256,26 @@ impl fmt::Display for IsoError {
             } => {
                 write!(
                     f,
-                    "unknown map symbol {symbol:?} at row {row}, column {column}"
+                    "неизвестный символ карты {symbol:?} в строке {row}, столбце {column}"
                 )
             }
-            Self::NotADoor { x, y } => write!(f, "tile ({x}, {y}) is not a door"),
-            Self::DoorBlocked(id) => write!(f, "door is blocked by entity {}", id.0),
-            Self::TooManyEntities => f.write_str("entity limit exceeded"),
-            Self::DuplicateEntity(id) => write!(f, "duplicate entity {}", id.0),
-            Self::UnknownEntity(id) => write!(f, "unknown entity {}", id.0),
-            Self::InactiveEntity(id) => write!(f, "entity {} is inactive", id.0),
-            Self::EntityOutOfBounds(id) => write!(f, "entity {} is outside the map", id.0),
-            Self::NoPath => f.write_str("no walkable path found"),
+            Self::NotADoor { x, y } => write!(f, "клетка ({x}, {y}) не является дверью"),
+            Self::DoorBlocked(id) => write!(f, "дверь заблокирована сущностью {}", id.0),
+            Self::TooManyEntities => f.write_str("превышен лимит сущностей"),
+            Self::DuplicateEntity(id) => write!(f, "дублирующаяся сущность: {}", id.0),
+            Self::UnknownEntity(id) => write!(f, "неизвестная сущность: {}", id.0),
+            Self::InactiveEntity(id) => write!(f, "сущность {} неактивна", id.0),
+            Self::EntityOutOfBounds(id) => write!(f, "сущность {} находится вне карты", id.0),
+            Self::NoPath => f.write_str("проходимый путь не найден"),
             Self::PathLimitExceeded { nodes, iterations } => write!(
                 f,
-                "path search limit exceeded ({nodes} nodes, {iterations} iterations)"
+                "превышен лимит поиска пути (узлов: {nodes}, итераций: {iterations})"
             ),
-            Self::MoveLimitExceeded => f.write_str("movement substep or distance limit exceeded"),
-            Self::InvalidDt(dt) => write!(f, "invalid delta time {dt}"),
-            Self::InvalidVelocity => f.write_str("velocity contains non-finite components"),
+            Self::MoveLimitExceeded => {
+                f.write_str("превышен лимит подшагов или расстояния перемещения")
+            }
+            Self::InvalidDt(dt) => write!(f, "недопустимый шаг времени (dt): {dt}"),
+            Self::InvalidVelocity => f.write_str("скорость содержит не конечные компоненты"),
         }
     }
 }
@@ -1638,7 +1653,7 @@ mod tests {
                     width: 3,
                     height: 4,
                 },
-                "invalid map dimensions",
+                "недопустимые размеры карты",
             ),
             (
                 IsoError::TileOutOfBounds {
@@ -1647,48 +1662,78 @@ mod tests {
                     width: 3,
                     height: 4,
                 },
-                "outside map",
+                "выходит за пределы карты",
             ),
-            (IsoError::InvalidTileSize(1.0), "invalid tile size"),
-            (IsoError::InvalidScale(1.0), "invalid isometric scale"),
-            (IsoError::NonFiniteValue, "non-finite"),
-            (IsoError::InvalidPosition, "invalid"),
-            (IsoError::InvalidRadius(1.0), "invalid radius"),
-            (IsoError::InvalidRange(1.0), "invalid interaction range"),
-            (IsoError::InvalidName, "invalid name"),
-            (IsoError::InvalidDialogueId, "invalid dialogue id"),
+            (IsoError::InvalidTileSize(1.0), "недопустимый размер клетки"),
+            (
+                IsoError::InvalidScale(1.0),
+                "недопустимый масштаб изометрии",
+            ),
+            (IsoError::NonFiniteValue, "не является конечным числом"),
+            (
+                IsoError::InvalidPosition,
+                "недопустимая или занятая позиция",
+            ),
+            (IsoError::InvalidRadius(1.0), "недопустимый радиус"),
+            (
+                IsoError::InvalidRange(1.0),
+                "недопустимая дальность взаимодействия",
+            ),
+            (IsoError::InvalidName, "недопустимое имя или идентификатор"),
+            (
+                IsoError::InvalidDialogueId,
+                "недопустимый идентификатор диалога",
+            ),
             (
                 IsoError::InvalidMapRow {
                     row: 0,
                     column: 1,
                     symbol: 'x',
                 },
-                "unknown map symbol",
+                "неизвестный символ карты",
             ),
-            (IsoError::NotADoor { x: 1, y: 2 }, "not a door"),
-            (IsoError::DoorBlocked(EntityId(7)), "blocked by entity"),
-            (IsoError::TooManyEntities, "entity limit"),
-            (IsoError::DuplicateEntity(EntityId(3)), "duplicate entity"),
-            (IsoError::UnknownEntity(EntityId(9)), "unknown entity"),
-            (IsoError::InactiveEntity(EntityId(4)), "inactive"),
-            (IsoError::EntityOutOfBounds(EntityId(2)), "outside the map"),
-            (IsoError::NoPath, "no walkable path"),
+            (IsoError::NotADoor { x: 1, y: 2 }, "не является дверью"),
+            (
+                IsoError::DoorBlocked(EntityId(7)),
+                "дверь заблокирована сущностью",
+            ),
+            (IsoError::TooManyEntities, "превышен лимит сущностей"),
+            (
+                IsoError::DuplicateEntity(EntityId(3)),
+                "дублирующаяся сущность",
+            ),
+            (IsoError::UnknownEntity(EntityId(9)), "неизвестная сущность"),
+            (IsoError::InactiveEntity(EntityId(4)), "неактивна"),
+            (
+                IsoError::EntityOutOfBounds(EntityId(2)),
+                "находится вне карты",
+            ),
+            (IsoError::NoPath, "проходимый путь не найден"),
             (
                 IsoError::PathLimitExceeded {
                     nodes: 1,
                     iterations: 2,
                 },
-                "limit exceeded",
+                "превышен лимит поиска пути",
             ),
-            (IsoError::MoveLimitExceeded, "movement"),
-            (IsoError::InvalidDt(-0.5), "delta time"),
-            (IsoError::InvalidVelocity, "velocity"),
+            (IsoError::MoveLimitExceeded, "превышен лимит подшагов"),
+            (IsoError::InvalidDt(-0.5), "недопустимый шаг времени"),
+            (
+                IsoError::InvalidVelocity,
+                "скорость содержит не конечные компоненты",
+            ),
         ];
         for (err, expected) in cases {
             let text = err.to_string();
             assert!(
                 text.contains(expected),
                 "display {text:?} missing {expected:?}"
+            );
+            assert!(
+                text.chars().any(|ch| {
+                    ('\u{0410}'..='\u{044f}').contains(&ch) || ch == '\u{0401}' || ch == '\u{0451}'
+                }),
+                "display {text:?} должен содержать кириллицу"
             );
         }
         assert_eq!(IsoError::NoPath.clone(), IsoError::NoPath);
