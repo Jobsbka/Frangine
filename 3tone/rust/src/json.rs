@@ -193,6 +193,21 @@ pub fn to_string_pretty(value: &Value) -> Result<String, JsonError> {
     Ok(output)
 }
 
+fn push_json_string_chunk(
+    result: &mut String,
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<(), JsonError> {
+    if start == end {
+        return Ok(());
+    }
+    let chunk = std::str::from_utf8(&bytes[start..end])
+        .map_err(|_| JsonError::InvalidUnicode { position: start })?;
+    result.push_str(chunk);
+    Ok(())
+}
+
 struct Parser<'a> {
     bytes: &'a [u8],
     position: usize,
@@ -255,14 +270,17 @@ impl Parser<'_> {
     fn parse_string(&mut self) -> Result<String, JsonError> {
         self.position += 1;
         let mut result = String::new();
+        let mut chunk_start = self.position;
         loop {
             let byte = self.peek().ok_or(JsonError::UnterminatedString)?;
             match byte {
                 b'"' => {
+                    push_json_string_chunk(&mut result, self.bytes, chunk_start, self.position)?;
                     self.position += 1;
                     return Ok(result);
                 }
                 b'\\' => {
+                    push_json_string_chunk(&mut result, self.bytes, chunk_start, self.position)?;
                     self.position += 1;
                     let escape_position = self.position;
                     let escape = self.peek().ok_or(JsonError::UnterminatedString)?;
@@ -319,6 +337,7 @@ impl Parser<'_> {
                             });
                         }
                     }
+                    chunk_start = self.position;
                 }
                 0x00..=0x1F => {
                     return Err(JsonError::UnexpectedCharacter {
@@ -326,14 +345,9 @@ impl Parser<'_> {
                     });
                 }
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.position..]).map_err(|_| {
-                        JsonError::InvalidUnicode {
-                            position: self.position,
-                        }
-                    })?;
-                    let ch = rest.chars().next().ok_or(JsonError::UnterminatedString)?;
-                    result.push(ch);
-                    self.position += ch.len_utf8();
+                    // Input is valid UTF-8, and quote/backslash/control bytes are ASCII,
+                    // so advancing byte-by-byte keeps chunk boundaries on char edges.
+                    self.position += 1;
                 }
             }
         }
