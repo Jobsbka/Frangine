@@ -94,6 +94,8 @@ pub const MESSAGE_DOOR_LOCKED: &str = "Калитка заперта. Нужен
 pub const MESSAGE_DOOR_OPENED: &str = "Калитка открыта.";
 /// Player-visible Russian hint after closing the gate.
 pub const MESSAGE_DOOR_CLOSED: &str = "Калитка закрыта.";
+/// Player-visible Russian hint when closing is blocked by an entity in the doorway.
+pub const MESSAGE_DOOR_BLOCKED: &str = "Калитка не закрывается: проход занят.";
 /// Player-visible Russian hint after collecting the crystal.
 pub const MESSAGE_CRYSTAL_FOUND: &str = "Вы нашли Лунный кристалл! Вернитесь к старейшине.";
 /// Player-visible Russian hint after accepting the quest.
@@ -1066,7 +1068,14 @@ impl Game {
                     self.set_message(MESSAGE_DOOR_LOCKED);
                     return Ok(());
                 }
-                let outcome = self.world.interact(self.player_id)?;
+                let outcome = match self.world.interact(self.player_id) {
+                    Ok(outcome) => outcome,
+                    Err(IsoError::DoorBlocked(_)) => {
+                        self.set_message(MESSAGE_DOOR_BLOCKED);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if let Some(threetone::iso_world::InteractionOutcome::Door { open, .. }) = outcome {
                     self.event_queue.push(GameEvent::DoorOpen);
                     self.set_message(if open {
@@ -2220,6 +2229,31 @@ mod tests {
         assert_eq!(game.message(), MESSAGE_DOOR_CLOSED);
         assert_eq!(game.drain_events(), vec![GameEvent::DoorOpen]);
         assert_eq!(game.inventory_count("key"), 1, "key is not consumed");
+    }
+
+    #[test]
+    fn closing_gate_with_hero_on_doorway_tile_is_handled_gracefully() {
+        let mut game = started_game();
+        game.inventory.insert("key".to_owned(), 1);
+        walk_to(&mut game, [7.5, 0.0, 4.5]);
+        game.interact().expect("open gate");
+        assert!(game.is_door_open());
+
+        walk_to(&mut game, [8.5, 0.0, 4.5]);
+        assert_eq!(game.interaction_hint(), "[E] Закрыть калитку");
+        game.interact()
+            .expect("closing a gate while standing in the doorway must not be fatal");
+        assert!(
+            game.is_door_open(),
+            "gate stays open while the hero occupies the doorway"
+        );
+        assert_eq!(game.message(), MESSAGE_DOOR_BLOCKED);
+
+        walk_to(&mut game, [7.5, 0.0, 4.5]);
+        game.drain_events();
+        game.interact().expect("close gate after leaving doorway");
+        assert!(!game.is_door_open());
+        assert_eq!(game.message(), MESSAGE_DOOR_CLOSED);
     }
 
     #[test]
