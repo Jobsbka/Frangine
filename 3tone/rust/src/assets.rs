@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::ga::{GaError, Motor, EPSILON as GA_EPSILON};
 use crate::image::{self, ImageError};
+use crate::pack::{PackError, PackKind, PackReader};
 
 const TEXTURE_MAGIC: &[u8; 8] = b"3TEX\0\0\0\x01";
 const MESH_MAGIC_V2: &[u8; 8] = b"3MSH\0\0\0\x02";
@@ -22,6 +23,8 @@ const MESH_FLAG_NORMALS: u32 = 1;
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_MESH_VERTICES: usize = MAX_ASSET_BYTES / 20;
 const MAX_MESH_INDICES: usize = MAX_ASSET_BYTES / 4;
+/// Maximum number of `3PAK` archives that may be mounted on one [`AssetManager`].
+pub const MAX_MOUNTED_PACKS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextureAsset {
@@ -572,6 +575,7 @@ pub enum AssetError {
     Image(ImageError),
     InvalidSearchPath(PathBuf),
     Ga(GaError),
+    Pack(PackError),
 }
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -580,6 +584,7 @@ impl fmt::Display for AssetError {
             Self::UnsupportedFormat => f.write_str("asset format version is not supported"),
             Self::Image(e) => write!(f, "asset image error: {e}"),
             Self::Ga(e) => write!(f, "asset geometry error: {e}"),
+            Self::Pack(e) => write!(f, "asset pack error: {e}"),
             Self::InvalidSearchPath(path) => {
                 write!(
                     f,
@@ -591,7 +596,17 @@ impl fmt::Display for AssetError {
         }
     }
 }
-impl std::error::Error for AssetError {}
+impl std::error::Error for AssetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Image(error) => Some(error),
+            Self::Ga(error) => Some(error),
+            Self::Pack(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 impl From<std::io::Error> for AssetError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
@@ -607,19 +622,67 @@ impl From<GaError> for AssetError {
         Self::Ga(value)
     }
 }
+impl From<PackError> for AssetError {
+    fn from(value: PackError) -> Self {
+        Self::Pack(value)
+    }
+}
 
-/// Thread-safe asset cache and search-path resolver.
+/// Metadata for one entry in a mounted `3PAK` archive.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackEntryInfo {
+    pub name: String,
+    pub kind: PackKind,
+    pub size: usize,
+}
+
+/// Internal cache key.
 ///
-/// Texture and mesh caches are keyed by canonical file paths, so every loading method
-/// (native, image import, OBJ import, and the `load_*_auto` dispatchers) shares one
-/// entry per source file and returns the same `Arc` for repeated loads. The two caches
-/// are independent: saving a texture evicts any mesh cached at the same path and vice
-/// versa.
+/// File-backed assets use `File(canonical path)`; pack-backed assets use
+/// `Pack { pack: canonical pack path, entry }`. The two namespaces are disjoint by
+/// construction, so pack entries can never collide with real files regardless of the
+/// characters in a path or entry name.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum AssetKey {
+    File(PathBuf),
+    Pack { pack: PathBuf, entry: String },
+}
+
+impl AssetKey {
+    fn is_from_pack(&self, pack: &Path) -> bool {
+        matches!(self, Self::Pack { pack: owner, .. } if owner == pack)
+    }
+}
+
+/// Thread-safe asset cache, pack mount table, and search-path resolver.
+///
+/// Texture and mesh caches are keyed by canonical file paths, so every file loading
+/// method (native, image import, OBJ import, and the `load_*_auto` dispatchers) shares
+/// one entry per source file and returns the same `Arc` for repeated loads. The two
+/// caches are independent: saving a texture evicts any mesh cached at the same path and
+/// vice versa.
+///
+/// `3PAK` archives can be mounted with [`Self::mount_pack`]. Pack-backed assets live
+/// in the same texture/mesh caches under a separate key namespace keyed by the pair
+/// `(canonical pack path, entry name)`, so they are counted by [`Self::texture_count`],
+/// [`Self::mesh_count`], and [`Self::cache_len`] but never collide with file paths.
+/// [`Self::pack_entries`], [`Self::load_pack_texture`], and [`Self::load_pack_mesh`]
+/// auto-mount a pack that is not mounted yet; at most [`MAX_MOUNTED_PACKS`] packs may
+/// be mounted at once (a further new mount fails with [`AssetError::SizeLimit`]).
+///
+/// Re-mounting an already mounted path replaces the reader and evicts cached assets
+/// from the previous reader. [`Self::unmount_pack`] removes the mount and evicts its
+/// cached assets. [`Self::clear_cache`] clears both caches while keeping mounts,
+/// whereas [`Self::clear`] clears caches, search paths, and mounts.
+///
+/// All caches and tables are protected by `RwLock`s, so `AssetManager` is `Send + Sync`
+/// and can be shared through `Arc`.
 #[derive(Default)]
 pub struct AssetManager {
-    textures: RwLock<BTreeMap<PathBuf, Arc<TextureAsset>>>,
-    meshes: RwLock<BTreeMap<PathBuf, Arc<MeshAsset>>>,
+    textures: RwLock<BTreeMap<AssetKey, Arc<TextureAsset>>>,
+    meshes: RwLock<BTreeMap<AssetKey, Arc<MeshAsset>>>,
     search_paths: RwLock<Vec<PathBuf>>,
+    packs: RwLock<BTreeMap<PathBuf, Arc<PackReader>>>,
 }
 
 impl AssetManager {
@@ -708,7 +771,7 @@ impl AssetManager {
         })
     }
 
-    fn cached_texture(&self, key: &Path) -> Result<Option<Arc<TextureAsset>>, AssetError> {
+    fn cached_texture(&self, key: &AssetKey) -> Result<Option<Arc<TextureAsset>>, AssetError> {
         Ok(self
             .textures
             .read()
@@ -719,7 +782,7 @@ impl AssetManager {
 
     fn store_texture(
         &self,
-        key: PathBuf,
+        key: AssetKey,
         texture: Arc<TextureAsset>,
     ) -> Result<Arc<TextureAsset>, AssetError> {
         let mut textures = self
@@ -733,7 +796,7 @@ impl AssetManager {
         Ok(texture)
     }
 
-    fn cached_mesh(&self, key: &Path) -> Result<Option<Arc<MeshAsset>>, AssetError> {
+    fn cached_mesh(&self, key: &AssetKey) -> Result<Option<Arc<MeshAsset>>, AssetError> {
         Ok(self
             .meshes
             .read()
@@ -742,7 +805,11 @@ impl AssetManager {
             .cloned())
     }
 
-    fn store_mesh(&self, key: PathBuf, mesh: Arc<MeshAsset>) -> Result<Arc<MeshAsset>, AssetError> {
+    fn store_mesh(
+        &self,
+        key: AssetKey,
+        mesh: Arc<MeshAsset>,
+    ) -> Result<Arc<MeshAsset>, AssetError> {
         let mut meshes = self.meshes.write().map_err(|_| AssetError::PoisonedLock)?;
         if let Some(existing) = meshes.get(&key) {
             return Ok(Arc::clone(existing));
@@ -755,11 +822,12 @@ impl AssetManager {
     /// search paths and sharing the canonical-path texture cache with every other
     /// texture loader.
     pub fn load_texture(&self, path: impl AsRef<Path>) -> Result<Arc<TextureAsset>, AssetError> {
-        let key = self.resolve_existing(path.as_ref())?;
+        let path = self.resolve_existing(path.as_ref())?;
+        let key = AssetKey::File(path.clone());
         if let Some(asset) = self.cached_texture(&key)? {
             return Ok(asset);
         }
-        let texture = Arc::new(TextureAsset::decode(&read_limited(&key)?)?);
+        let texture = Arc::new(TextureAsset::decode(&read_limited(&path)?)?);
         self.store_texture(key, texture)
     }
 
@@ -773,23 +841,25 @@ impl AssetManager {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<Arc<TextureAsset>, AssetError> {
-        let key = self.resolve_existing(path.as_ref())?;
+        let path = self.resolve_existing(path.as_ref())?;
+        let key = AssetKey::File(path.clone());
         if let Some(asset) = self.cached_texture(&key)? {
             return Ok(asset);
         }
-        let bytes = read_limited(&key)?;
-        let texture = Arc::new(decode_texture_auto(&key, &bytes)?);
+        let bytes = read_limited(&path)?;
+        let texture = Arc::new(decode_texture_auto(&path, &bytes)?);
         self.store_texture(key, texture)
     }
 
     /// Load a native mesh (`.3msh` binary format), resolving `path` through the search
     /// paths and sharing the canonical-path mesh cache with every other mesh loader.
     pub fn load_mesh(&self, path: impl AsRef<Path>) -> Result<Arc<MeshAsset>, AssetError> {
-        let key = self.resolve_existing(path.as_ref())?;
+        let path = self.resolve_existing(path.as_ref())?;
+        let key = AssetKey::File(path.clone());
         if let Some(asset) = self.cached_mesh(&key)? {
             return Ok(asset);
         }
-        let mesh = Arc::new(MeshAsset::decode(&read_limited(&key)?)?);
+        let mesh = Arc::new(MeshAsset::decode(&read_limited(&path)?)?);
         self.store_mesh(key, mesh)
     }
 
@@ -797,11 +867,12 @@ impl AssetManager {
     /// path. The on-disk file is not rewritten; use [`Self::save_mesh`] to persist the
     /// engine's native binary mesh format.
     pub fn load_mesh_obj(&self, path: impl AsRef<Path>) -> Result<Arc<MeshAsset>, AssetError> {
-        let key = self.resolve_existing(path.as_ref())?;
+        let path = self.resolve_existing(path.as_ref())?;
+        let key = AssetKey::File(path.clone());
         if let Some(asset) = self.cached_mesh(&key)? {
             return Ok(asset);
         }
-        let bytes = read_limited(&key)?;
+        let bytes = read_limited(&path)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| AssetError::InvalidMesh)?;
         let mesh = Arc::new(MeshAsset::from_obj(text)?);
         self.store_mesh(key, mesh)
@@ -813,12 +884,13 @@ impl AssetManager {
     /// binary mesh decoder (validating its `3MSH` magic and version). Results share the
     /// canonical-path cache with [`Self::load_mesh`] and [`Self::load_mesh_obj`].
     pub fn load_mesh_auto(&self, path: impl AsRef<Path>) -> Result<Arc<MeshAsset>, AssetError> {
-        let key = self.resolve_existing(path.as_ref())?;
+        let path = self.resolve_existing(path.as_ref())?;
+        let key = AssetKey::File(path.clone());
         if let Some(asset) = self.cached_mesh(&key)? {
             return Ok(asset);
         }
-        let bytes = read_limited(&key)?;
-        let mesh = Arc::new(decode_mesh_auto(&key, &bytes)?);
+        let bytes = read_limited(&path)?;
+        let mesh = Arc::new(decode_mesh_auto(&path, &bytes)?);
         self.store_mesh(key, mesh)
     }
 
@@ -829,11 +901,12 @@ impl AssetManager {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<Arc<TextureAsset>, AssetError> {
-        let key = self.resolve_existing(path.as_ref())?;
+        let path = self.resolve_existing(path.as_ref())?;
+        let key = AssetKey::File(path.clone());
         if let Some(asset) = self.cached_texture(&key)? {
             return Ok(asset);
         }
-        let texture = Arc::new(image::load_image(&key)?);
+        let texture = Arc::new(image::load_image(&path)?);
         self.store_texture(key, texture)
     }
 
@@ -847,7 +920,7 @@ impl AssetManager {
         write_asset(path, &bytes)?;
         // Canonicalize only after writing so a newly created file gets the same key as
         // subsequent loads (and evicts any mesh cached under the same canonical path).
-        let key = cache_key(path);
+        let key = AssetKey::File(cache_key(path));
         self.meshes
             .write()
             .map_err(|_| AssetError::PoisonedLock)?
@@ -862,7 +935,7 @@ impl AssetManager {
         let path = path.as_ref();
         let bytes = mesh.encode()?;
         write_asset(path, &bytes)?;
-        let key = cache_key(path);
+        let key = AssetKey::File(cache_key(path));
         self.textures
             .write()
             .map_err(|_| AssetError::PoisonedLock)?
@@ -874,22 +947,38 @@ impl AssetManager {
         Ok(())
     }
 
-    /// Clear both the texture and mesh caches. Search paths are not modified.
+    /// Clear both the texture and mesh caches. Mounted packs and search paths are kept.
     pub fn clear_cache(&self) -> Result<(), AssetError> {
-        self.textures
+        let mut textures = self
+            .textures
             .write()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .clear();
-        self.meshes
-            .write()
-            .map_err(|_| AssetError::PoisonedLock)?
-            .clear();
+            .map_err(|_| AssetError::PoisonedLock)?;
+        let mut meshes = self.meshes.write().map_err(|_| AssetError::PoisonedLock)?;
+        textures.clear();
+        meshes.clear();
         Ok(())
     }
 
-    /// Backwards-compatible alias for [`Self::clear_cache`].
+    /// Clear both caches, all search paths, and all mounted packs.
+    ///
+    /// Subsequent loads must re-add search paths or mount packs again; pack loads by
+    /// absolute path still auto-mount.
     pub fn clear(&self) -> Result<(), AssetError> {
-        self.clear_cache()
+        let mut packs = self.packs.write().map_err(|_| AssetError::PoisonedLock)?;
+        let mut textures = self
+            .textures
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?;
+        let mut meshes = self.meshes.write().map_err(|_| AssetError::PoisonedLock)?;
+        let mut search_paths = self
+            .search_paths
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?;
+        packs.clear();
+        textures.clear();
+        meshes.clear();
+        search_paths.clear();
+        Ok(())
     }
 
     /// Number of cached textures.
@@ -920,7 +1009,7 @@ impl AssetManager {
     /// Remove one texture from the cache if present, returning whether an entry was
     /// removed. The path is resolved like a load (canonicalized while the file exists).
     pub fn evict_texture(&self, path: impl AsRef<Path>) -> Result<bool, AssetError> {
-        let key = self.eviction_key(path.as_ref());
+        let key = AssetKey::File(self.eviction_key(path.as_ref()));
         Ok(self
             .textures
             .write()
@@ -932,7 +1021,7 @@ impl AssetManager {
     /// Remove one mesh from the cache if present, returning whether an entry was
     /// removed. The path is resolved like a load (canonicalized while the file exists).
     pub fn evict_mesh(&self, path: impl AsRef<Path>) -> Result<bool, AssetError> {
-        let key = self.eviction_key(path.as_ref());
+        let key = AssetKey::File(self.eviction_key(path.as_ref()));
         Ok(self
             .meshes
             .write()
@@ -943,6 +1032,167 @@ impl AssetManager {
 
     fn eviction_key(&self, path: &Path) -> PathBuf {
         self.resolve_path(path).unwrap_or_else(|| cache_key(path))
+    }
+
+    fn resolve_pack_path(&self, path: &Path) -> Result<PathBuf, AssetError> {
+        self.resolve_path(path).ok_or_else(|| {
+            AssetError::Pack(PackError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("asset pack not found: {}", path.display()),
+            )))
+        })
+    }
+
+    /// Ensure a resolved pack path is mounted, auto-mounting it on first use.
+    ///
+    /// Parse failures and the pack limit leave the mount table unchanged.
+    fn ensure_pack(&self, resolved: &Path) -> Result<Arc<PackReader>, AssetError> {
+        {
+            let packs = self.packs.read().map_err(|_| AssetError::PoisonedLock)?;
+            if let Some(pack) = packs.get(resolved) {
+                return Ok(Arc::clone(pack));
+            }
+        }
+        let reader = Arc::new(PackReader::load_from_file(resolved)?);
+        let mut packs = self.packs.write().map_err(|_| AssetError::PoisonedLock)?;
+        if let Some(existing) = packs.get(resolved) {
+            return Ok(Arc::clone(existing));
+        }
+        if packs.len() >= MAX_MOUNTED_PACKS {
+            return Err(AssetError::SizeLimit);
+        }
+        packs.insert(resolved.to_path_buf(), Arc::clone(&reader));
+        Ok(reader)
+    }
+
+    /// Mount a `3PAK` archive and return its entry count.
+    ///
+    /// The path is resolved through [`Self::resolve_path`] and stored under its
+    /// canonical form. Mounting an already mounted path replaces the reader and evicts
+    /// any cached textures/meshes loaded from the previous reader, so stale payloads
+    /// are never served. Mounting a new path when [`MAX_MOUNTED_PACKS`] packs are
+    /// already mounted fails with [`AssetError::SizeLimit`]. Parse and I/O failures are
+    /// reported as [`AssetError::Pack`] and leave the mount table and caches unchanged.
+    pub fn mount_pack(&self, path: impl AsRef<Path>) -> Result<usize, AssetError> {
+        let resolved = self.resolve_pack_path(path.as_ref())?;
+        let reader = Arc::new(PackReader::load_from_file(&resolved)?);
+        let count = reader.len();
+        // Lock order: packs -> textures -> meshes (never acquire packs while holding a
+        // cache lock).
+        let mut packs = self.packs.write().map_err(|_| AssetError::PoisonedLock)?;
+        let mut textures = self
+            .textures
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?;
+        let mut meshes = self.meshes.write().map_err(|_| AssetError::PoisonedLock)?;
+        if !packs.contains_key(&resolved) && packs.len() >= MAX_MOUNTED_PACKS {
+            return Err(AssetError::SizeLimit);
+        }
+        packs.insert(resolved.clone(), reader);
+        textures.retain(|key, _| !key.is_from_pack(&resolved));
+        meshes.retain(|key, _| !key.is_from_pack(&resolved));
+        Ok(count)
+    }
+
+    /// Unmount a `3PAK` archive, returning whether it was mounted.
+    ///
+    /// Cached textures and meshes loaded from this pack are evicted even if the pack
+    /// was not present in the mount table. The path is resolved like a load (canonical
+    /// while the file exists, otherwise the raw path is used). A later pack load by
+    /// path auto-mounts again.
+    pub fn unmount_pack(&self, path: impl AsRef<Path>) -> Result<bool, AssetError> {
+        let key = self.eviction_key(path.as_ref());
+        let mut packs = self.packs.write().map_err(|_| AssetError::PoisonedLock)?;
+        let mut textures = self
+            .textures
+            .write()
+            .map_err(|_| AssetError::PoisonedLock)?;
+        let mut meshes = self.meshes.write().map_err(|_| AssetError::PoisonedLock)?;
+        let removed = packs.remove(&key).is_some();
+        textures.retain(|cache_key, _| !cache_key.is_from_pack(&key));
+        meshes.retain(|cache_key, _| !cache_key.is_from_pack(&key));
+        Ok(removed)
+    }
+
+    /// Return the canonical paths of all mounted packs in deterministic sorted order.
+    pub fn mounted_packs(&self) -> Result<Vec<PathBuf>, AssetError> {
+        let packs = self.packs.read().map_err(|_| AssetError::PoisonedLock)?;
+        Ok(packs.keys().cloned().collect())
+    }
+
+    /// List the entries of a `3PAK` archive sorted by name.
+    ///
+    /// The pack is auto-mounted if it is not mounted yet (subject to
+    /// [`MAX_MOUNTED_PACKS`]). Entry kind and payload size come from the validated
+    /// pack index without decoding payloads.
+    pub fn pack_entries(
+        &self,
+        pack_path: impl AsRef<Path>,
+    ) -> Result<Vec<PackEntryInfo>, AssetError> {
+        let resolved = self.resolve_pack_path(pack_path.as_ref())?;
+        let pack = self.ensure_pack(&resolved)?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve(pack.len())
+            .map_err(|_| AssetError::SizeLimit)?;
+        for name in pack.names() {
+            if let (Some(kind), Some(size)) = (pack.kind(name), pack.size(name)) {
+                entries.push(PackEntryInfo {
+                    name: name.to_owned(),
+                    kind,
+                    size,
+                });
+            }
+        }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(entries)
+    }
+
+    /// Load a texture entry from a `3PAK` archive and cache it.
+    ///
+    /// The pack is auto-mounted if it is not mounted yet. The cache key is the pair
+    /// `(canonical pack path, entry)`, so repeated loads return the same `Arc`, and
+    /// entries from different packs or with different names never alias. Missing
+    /// entries, wrong kinds, and malformed payloads return [`AssetError::Pack`] and
+    /// leave the cache untouched.
+    pub fn load_pack_texture(
+        &self,
+        pack_path: impl AsRef<Path>,
+        entry: &str,
+    ) -> Result<Arc<TextureAsset>, AssetError> {
+        let resolved = self.resolve_pack_path(pack_path.as_ref())?;
+        let pack = self.ensure_pack(&resolved)?;
+        let key = AssetKey::Pack {
+            pack: resolved,
+            entry: entry.to_owned(),
+        };
+        if let Some(asset) = self.cached_texture(&key)? {
+            return Ok(asset);
+        }
+        let texture = Arc::new(pack.read_texture(entry)?);
+        self.store_texture(key, texture)
+    }
+
+    /// Load a mesh entry from a `3PAK` archive and cache it.
+    ///
+    /// Follows the same auto-mount, cache-key, and error rules as
+    /// [`Self::load_pack_texture`], using the mesh cache.
+    pub fn load_pack_mesh(
+        &self,
+        pack_path: impl AsRef<Path>,
+        entry: &str,
+    ) -> Result<Arc<MeshAsset>, AssetError> {
+        let resolved = self.resolve_pack_path(pack_path.as_ref())?;
+        let pack = self.ensure_pack(&resolved)?;
+        let key = AssetKey::Pack {
+            pack: resolved,
+            entry: entry.to_owned(),
+        };
+        if let Some(asset) = self.cached_mesh(&key)? {
+            return Ok(asset);
+        }
+        let mesh = Arc::new(pack.read_mesh(entry)?);
+        self.store_mesh(key, mesh)
     }
 }
 
@@ -1176,6 +1426,7 @@ fn parse_obj_face_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack::PackWriter;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
@@ -2178,5 +2429,368 @@ f 1 2 3
             .to_string()
             .contains("non-finite"));
         assert!(AssetError::InvalidMesh.to_string().contains("InvalidMesh"));
+    }
+
+    #[test]
+    fn pack_mount_list_and_load_cached_assets() {
+        let temp = TempDir::new("pack_mount");
+        let texture = sample_texture([11, 22, 33, 44]);
+        let plain_mesh = sample_mesh();
+        let normal_mesh = sample_mesh()
+            .with_normals(vec![[0.0, 0.0, 1.0]; 3])
+            .unwrap();
+        let blob = vec![1_u8, 2, 3, 4, 5];
+        let pack_path = temp.path().join("assets.3pak");
+        let mut writer = PackWriter::new();
+        writer.add_texture("tex/checker", &texture).unwrap();
+        writer.add_mesh("mesh/plain", &plain_mesh).unwrap();
+        writer.add_mesh("mesh/normal", &normal_mesh).unwrap();
+        writer.add_blob("data/blob", blob.clone()).unwrap();
+        writer.write_to_file(&pack_path).unwrap();
+
+        let manager = AssetManager::new();
+        assert_eq!(manager.mount_pack(&pack_path).unwrap(), 4);
+        let canonical = fs::canonicalize(&pack_path).unwrap();
+        assert_eq!(manager.mounted_packs().unwrap(), vec![canonical.clone()]);
+        // Mounting the same path again replaces the mount without duplicating it.
+        assert_eq!(manager.mount_pack(&pack_path).unwrap(), 4);
+        assert_eq!(manager.mounted_packs().unwrap(), vec![canonical.clone()]);
+
+        let entries = manager.pack_entries(&pack_path).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                PackEntryInfo {
+                    name: "data/blob".to_owned(),
+                    kind: PackKind::Blob,
+                    size: blob.len(),
+                },
+                PackEntryInfo {
+                    name: "mesh/normal".to_owned(),
+                    kind: PackKind::Mesh,
+                    size: normal_mesh.to_bytes().unwrap().len(),
+                },
+                PackEntryInfo {
+                    name: "mesh/plain".to_owned(),
+                    kind: PackKind::Mesh,
+                    size: plain_mesh.to_bytes().unwrap().len(),
+                },
+                PackEntryInfo {
+                    name: "tex/checker".to_owned(),
+                    kind: PackKind::Texture,
+                    size: texture.to_bytes().len(),
+                },
+            ]
+        );
+
+        let loaded_texture = manager
+            .load_pack_texture(&pack_path, "tex/checker")
+            .unwrap();
+        assert_eq!(*loaded_texture, texture);
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
+        assert_eq!(manager.cache_len().unwrap(), 1);
+        let again = manager
+            .load_pack_texture(&pack_path, "tex/checker")
+            .unwrap();
+        assert!(Arc::ptr_eq(&loaded_texture, &again));
+        assert_eq!(manager.texture_count().unwrap(), 1);
+
+        let loaded_plain = manager.load_pack_mesh(&pack_path, "mesh/plain").unwrap();
+        assert_eq!(*loaded_plain, plain_mesh);
+        assert!(!loaded_plain.has_normals());
+        let loaded_normal = manager.load_pack_mesh(&pack_path, "mesh/normal").unwrap();
+        assert_eq!(*loaded_normal, normal_mesh);
+        assert_eq!(loaded_normal.normals(), normal_mesh.normals());
+        assert!(Arc::ptr_eq(
+            &loaded_normal,
+            &manager.load_pack_mesh(&pack_path, "mesh/normal").unwrap()
+        ));
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 2);
+        assert_eq!(manager.cache_len().unwrap(), 3);
+
+        manager.clear_cache().unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 0);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
+        assert_eq!(manager.cache_len().unwrap(), 0);
+        assert_eq!(manager.mounted_packs().unwrap(), vec![canonical]);
+
+        let reloaded = manager
+            .load_pack_texture(&pack_path, "tex/checker")
+            .unwrap();
+        assert_eq!(*reloaded, texture);
+        assert!(!Arc::ptr_eq(&loaded_texture, &reloaded));
+        assert!(Arc::ptr_eq(
+            &reloaded,
+            &manager
+                .load_pack_texture(&pack_path, "tex/checker")
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn pack_loads_auto_mount_and_report_typed_errors_without_cache_pollution() {
+        let temp = TempDir::new("pack_errors");
+        let texture = sample_texture([7, 8, 9, 10]);
+        let pack_path = temp.path().join("auto.3pak");
+        let mut writer = PackWriter::new();
+        writer.add_texture("tex/one", &texture).unwrap();
+        writer.add_mesh("mesh/one", &sample_mesh()).unwrap();
+        writer.add_blob("blob/one", vec![1, 2]).unwrap();
+        writer.write_to_file(&pack_path).unwrap();
+        let canonical = fs::canonicalize(&pack_path).unwrap();
+
+        let manager = AssetManager::new();
+        let entries = manager.pack_entries(&pack_path).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(manager.mounted_packs().unwrap(), vec![canonical.clone()]);
+
+        assert_eq!(
+            *manager.load_pack_texture(&pack_path, "tex/one").unwrap(),
+            texture
+        );
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
+
+        assert!(matches!(
+            manager.load_pack_texture(&pack_path, "missing"),
+            Err(AssetError::Pack(PackError::EntryNotFound(name))) if name == "missing"
+        ));
+        assert!(matches!(
+            manager.load_pack_texture(&pack_path, ""),
+            Err(AssetError::Pack(PackError::EntryNotFound(name))) if name.is_empty()
+        ));
+        assert!(matches!(
+            manager.load_pack_mesh(&pack_path, "tex/one"),
+            Err(AssetError::Pack(PackError::WrongKind {
+                entry,
+                expected: PackKind::Mesh,
+            })) if entry == "tex/one"
+        ));
+        assert!(matches!(
+            manager.load_pack_texture(&pack_path, "mesh/one"),
+            Err(AssetError::Pack(PackError::WrongKind {
+                expected: PackKind::Texture,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            manager.load_pack_mesh(&pack_path, "blob/one"),
+            Err(AssetError::Pack(PackError::WrongKind {
+                expected: PackKind::Mesh,
+                ..
+            }))
+        ));
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
+        assert_eq!(manager.mounted_packs().unwrap(), vec![canonical.clone()]);
+        let missing = temp.path().join("missing.3pak");
+        assert!(matches!(
+            manager.mount_pack(&missing),
+            Err(AssetError::Pack(PackError::Io(error))) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            manager.load_pack_texture(&missing, "x"),
+            Err(AssetError::Pack(PackError::Io(error))) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            manager.pack_entries(&missing),
+            Err(AssetError::Pack(PackError::Io(error))) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(manager.mounted_packs().unwrap(), vec![canonical]);
+
+        // Auto-mount also works through load_pack_mesh, and synthetic keys never
+        // resolve as filesystem paths.
+        let fresh = AssetManager::new();
+        let mesh = fresh.load_pack_mesh(&pack_path, "mesh/one").unwrap();
+        assert_eq!(*mesh, sample_mesh());
+        assert_eq!(fresh.mounted_packs().unwrap().len(), 1);
+        assert_eq!(fresh.mesh_count().unwrap(), 1);
+        assert_eq!(fresh.texture_count().unwrap(), 0);
+        assert_eq!(fresh.resolve_path("3pak://auto.3pak#tex/one"), None);
+    }
+
+    #[test]
+    fn pack_rejects_corrupt_archives_without_mounting() {
+        let temp = TempDir::new("pack_corrupt");
+        let pack_path = temp.path().join("valid.3pak");
+        let mut writer = PackWriter::new();
+        writer
+            .add_texture("tex/one", &sample_texture([7, 8, 9, 10]))
+            .unwrap();
+        writer.write_to_file(&pack_path).unwrap();
+        let valid = fs::read(&pack_path).unwrap();
+
+        let manager = AssetManager::new();
+        assert_eq!(manager.mount_pack(&pack_path).unwrap(), 1);
+        let canonical = fs::canonicalize(&pack_path).unwrap();
+        manager.load_pack_texture(&pack_path, "tex/one").unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 1);
+
+        // Garbage, truncated, and checksum-corrupt packs are rejected and not mounted.
+        let garbage = temp.path().join("garbage.3pak");
+        fs::write(&garbage, b"not a pack").unwrap();
+        assert!(matches!(
+            manager.mount_pack(&garbage),
+            Err(AssetError::Pack(PackError::InvalidFormat))
+        ));
+        assert!(matches!(
+            manager.load_pack_texture(&garbage, "tex/one"),
+            Err(AssetError::Pack(PackError::InvalidFormat))
+        ));
+        let truncated = temp.path().join("truncated.3pak");
+        fs::write(&truncated, &valid[..valid.len() - 1]).unwrap();
+        assert!(matches!(
+            manager.mount_pack(&truncated),
+            Err(AssetError::Pack(PackError::InvalidFormat))
+        ));
+        let mut corrupt = valid;
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        let corrupt_path = temp.path().join("corrupt.3pak");
+        fs::write(&corrupt_path, &corrupt).unwrap();
+        assert!(matches!(
+            manager.mount_pack(&corrupt_path),
+            Err(AssetError::Pack(PackError::ChecksumMismatch(name))) if name == "tex/one"
+        ));
+        assert_eq!(manager.mounted_packs().unwrap(), vec![canonical]);
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn pack_unmount_replacement_and_clear_policies() {
+        let temp = TempDir::new("pack_lifecycle");
+        let first_tex = sample_texture([1, 1, 1, 1]);
+        let second_tex = sample_texture([2, 2, 2, 2]);
+        let pack_path = temp.path().join("life.3pak");
+        let build = |texture: &TextureAsset| {
+            let mut writer = PackWriter::new();
+            writer.add_texture("tex", texture).unwrap();
+            writer.add_mesh("mesh", &sample_mesh()).unwrap();
+            writer
+        };
+        build(&first_tex).write_to_file(&pack_path).unwrap();
+
+        let manager = AssetManager::new();
+        manager.add_search_path(temp.path()).unwrap();
+        assert_eq!(manager.mount_pack("life.3pak").unwrap(), 2);
+        let first = manager.load_pack_texture("life.3pak", "tex").unwrap();
+        assert_eq!(*first, first_tex);
+        let first_mesh = manager.load_pack_mesh(&pack_path, "mesh").unwrap();
+        assert_eq!(*first_mesh, sample_mesh());
+        assert_eq!(manager.cache_len().unwrap(), 2);
+
+        // Re-mounting the same path replaces the pack and evicts stale cached assets.
+        build(&second_tex).write_to_file(&pack_path).unwrap();
+        assert_eq!(manager.mount_pack(&pack_path).unwrap(), 2);
+        assert_eq!(manager.cache_len().unwrap(), 0);
+        let second = manager.load_pack_texture(&pack_path, "tex").unwrap();
+        assert_eq!(*second, second_tex);
+        assert!(!Arc::ptr_eq(&first, &second));
+        manager.load_pack_mesh(&pack_path, "mesh").unwrap();
+
+        assert!(manager.unmount_pack(&pack_path).unwrap());
+        assert!(manager.mounted_packs().unwrap().is_empty());
+        assert_eq!(manager.cache_len().unwrap(), 0);
+        assert!(!manager.unmount_pack(&pack_path).unwrap());
+        assert!(!manager
+            .unmount_pack(temp.path().join("never.3pak"))
+            .unwrap());
+        // A pack load after unmount auto-mounts again.
+        let remounted = manager.load_pack_texture(&pack_path, "tex").unwrap();
+        assert_eq!(*remounted, second_tex);
+        assert_eq!(manager.mounted_packs().unwrap().len(), 1);
+
+        // clear_cache keeps packs mounted; clear drops packs and search paths too.
+        manager.load_pack_mesh(&pack_path, "mesh").unwrap();
+        manager.clear_cache().unwrap();
+        assert_eq!(manager.cache_len().unwrap(), 0);
+        assert_eq!(manager.mounted_packs().unwrap().len(), 1);
+        manager.load_pack_texture(&pack_path, "tex").unwrap();
+        assert_eq!(manager.texture_count().unwrap(), 1);
+
+        manager.clear().unwrap();
+        assert_eq!(manager.cache_len().unwrap(), 0);
+        assert!(manager.mounted_packs().unwrap().is_empty());
+        assert!(manager.search_paths().is_empty());
+        assert!(matches!(
+            manager.load_pack_texture("life.3pak", "tex"),
+            Err(AssetError::Pack(PackError::Io(error))) if error.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(
+            *manager.load_pack_texture(&pack_path, "tex").unwrap(),
+            second_tex
+        );
+        assert_eq!(manager.mounted_packs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pack_limit_rejects_new_mounts_but_allows_replacement() {
+        let temp = TempDir::new("pack_limit");
+        let manager = AssetManager::new();
+        let mut mounted = Vec::new();
+        for index in 0..=MAX_MOUNTED_PACKS {
+            let path = temp.path().join(format!("pack_{index}.3pak"));
+            let mut writer = PackWriter::new();
+            writer
+                .add_blob("entry", vec![u8::try_from(index).unwrap_or(0)])
+                .unwrap();
+            writer.write_to_file(&path).unwrap();
+            if index < MAX_MOUNTED_PACKS {
+                assert_eq!(manager.mount_pack(&path).unwrap(), 1);
+                mounted.push(path);
+            } else {
+                assert!(matches!(
+                    manager.mount_pack(&path),
+                    Err(AssetError::SizeLimit)
+                ));
+                assert_eq!(manager.mounted_packs().unwrap().len(), MAX_MOUNTED_PACKS);
+                // Auto-mount on load obeys the same limit.
+                assert!(matches!(
+                    manager.load_pack_texture(&path, "entry"),
+                    Err(AssetError::SizeLimit)
+                ));
+                assert_eq!(manager.mounted_packs().unwrap().len(), MAX_MOUNTED_PACKS);
+                // Replacing an already mounted pack does not count as a new mount.
+                assert_eq!(manager.mount_pack(&mounted[0]).unwrap(), 1);
+                assert_eq!(manager.mounted_packs().unwrap().len(), MAX_MOUNTED_PACKS);
+            }
+        }
+        assert_eq!(manager.mounted_packs().unwrap().len(), MAX_MOUNTED_PACKS);
+    }
+
+    #[test]
+    fn pack_error_conversions_display_source_and_manager_traits() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AssetManager>();
+        assert_send_sync::<Arc<AssetManager>>();
+
+        let error = AssetError::from(PackError::EntryNotFound("tex/a".to_owned()));
+        assert!(
+            matches!(&error, AssetError::Pack(PackError::EntryNotFound(name)) if name == "tex/a")
+        );
+        assert_eq!(
+            error.to_string(),
+            "asset pack error: pack entry not found: tex/a"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+
+        let io_error = AssetError::from(io::Error::new(io::ErrorKind::NotFound, "nope"));
+        assert!(std::error::Error::source(&io_error).is_some());
+        let ga_error = AssetError::from(GaError::NonFinite);
+        assert!(std::error::Error::source(&ga_error).is_some());
+        assert!(std::error::Error::source(&AssetError::InvalidFormat).is_none());
+
+        // PackError still wraps asset failures (boxed) and exposes its source.
+        let wrapped = PackError::from(AssetError::InvalidFormat);
+        assert!(matches!(wrapped, PackError::Asset(_)));
+        assert!(wrapped.to_string().contains("pack asset error"));
+        assert!(std::error::Error::source(&wrapped).is_some());
+
+        let manager = AssetManager::default();
+        assert!(manager.mounted_packs().unwrap().is_empty());
+        assert_eq!(manager.cache_len().unwrap(), 0);
     }
 }

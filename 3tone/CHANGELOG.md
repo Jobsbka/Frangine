@@ -75,6 +75,9 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Asset pack loading (`assets.rs`, `pack.rs`, T-034b): `AssetManager` can mount
+  3PAK archives, list entries, and load/cache textures/meshes from packs with
+  typed errors, unmount eviction and mount limits.
 - Execution scheduler (`execution.rs`, T-035a): deterministic frame scheduler
   over `Executor` with FixedStep accumulator/cap/dropped, FrameBarrier parallel
   workers and Adaptive deterministic worker selection, plus graph/output

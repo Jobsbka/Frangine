@@ -50,10 +50,15 @@ pub enum PackError {
     DuplicateEntry,
     InvalidName,
     EntryNotFound(String),
-    WrongKind { entry: String, expected: PackKind },
+    WrongKind {
+        entry: String,
+        expected: PackKind,
+    },
     ChecksumMismatch(String),
     SizeLimit,
-    Asset(AssetError),
+    /// Boxed so [`PackError`] and [`AssetError`] can wrap each other without an
+    /// infinitely sized enum.
+    Asset(Box<AssetError>),
 }
 impl fmt::Display for PackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -75,7 +80,15 @@ impl fmt::Display for PackError {
         }
     }
 }
-impl std::error::Error for PackError {}
+impl std::error::Error for PackError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Asset(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 impl From<std::io::Error> for PackError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
@@ -83,7 +96,7 @@ impl From<std::io::Error> for PackError {
 }
 impl From<AssetError> for PackError {
     fn from(value: AssetError) -> Self {
-        Self::Asset(value)
+        Self::Asset(Box::new(value))
     }
 }
 

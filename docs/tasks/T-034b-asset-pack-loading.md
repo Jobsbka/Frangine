@@ -1,6 +1,43 @@
 # T-034b — AssetManager: монтирование 3PAK и загрузка ассетов из паков
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:18). P2.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 13:19 GMT+3. Возвращено: 2026-12-30 13:20 GMT+3.
+Длительность (факт): 1 мин.
+
+## Результат приёмки
+- `assets.rs`: `AssetError::Pack(PackError)` (+Display/From/source),
+  `PackEntryInfo { name, kind, size }`, `MAX_MOUNTED_PACKS=64`;
+  `AssetManager.packs: RwLock<BTreeMap<PathBuf, Arc<PackReader>>>`,
+  внутренний `AssetKey::{File(PathBuf), Pack{pack,entry}}` (file/pack
+  пространства ключей разделены типом, конфликт с `resolve_path` невозможен);
+  API `mount_pack` (resolve+canonical, load_from_file, повторное монтирование
+  заменяет и вытесняет старые pack-кэши, лимит 64 -> SizeLimit, ошибки без
+  мутаций), `unmount_pack` (false если не смонтирован, всегда вытесняет
+  кэш-ключи пака), `mounted_packs` (BTreeMap-порядок), `pack_entries`
+  (sorted, try_reserve), `load_pack_texture`/`load_pack_mesh` (авто-монтирование
+  по пути, кэш с тем же `Arc`, ошибки не оставляют записей).
+- `clear_cache` чистит только textures/meshes (паки остаются); `clear`
+  чистит кэши, search paths и packs; `texture_count`/`mesh_count`/`cache_len`
+  учитывают pack-ассеты; `evict_texture`/`evict_mesh` работают только с
+  File-ключами и паки не трогают; unit-порядок блокировок packs -> textures ->
+  meshes -> search_paths, при PoisonedLock мутаций нет.
+- `pack.rs`: `PackError::Asset(Box<AssetError>)` (вынужденно против
+  рекурсивного размера enum) + `Error::source()` для Io/Asset; `From<
+  AssetError>` обновлён; существующие тесты/CLI зелёные.
+- 6 новых тестов `assets::` (31 всего): mount/count/entries (blob/mesh с
+  нормалями и без/texture, сортировка/kind/size), загрузка/сверка данных/
+  Arc::ptr_eq/счётчики/clear_cache+перезагрузка, авто-монтирование, ошибки
+  (отсутствующий/битый/обрезанный/CRC/EntryNotFound/пустое имя/WrongKind) без
+  монтирования, unmount+вытеснение+авто-ремонт, замена пака+вытеснение, clear,
+  лимит 64 и замена на лимите, Display/From/source/Box-Asset, Send+Sync;
+  `cargo test --lib` — 619 passed; `cargo clippy --lib --tests -- -D warnings`
+  — 0 ошибок.
+- Риски/замечания: публичный вариант `PackError::Asset` стал boxed
+  (`Box<AssetError>`) — вне крейта никто не конструирует, но это изменение
+  API; `load_from_file` читает весь пак в память (лимит 64 × MAX_PACK_BYTES);
+  гонка unmount vs параллельная загрузка того же пака теоретически может
+  оставить запись в кэше (межоперационная блокировка не удерживается;
+  отдельные операции атомарны).
 Основание: закрытие остатка T-034 (`docs/TASKS.md`: «загрузка 3PAK в
 AssetManager/манифест остаётся»), `pack.rs` (`PackReader`/`PackKind`/
 `PackError`, `read_texture`/`read_mesh`/`names`/`kind`/`size`),
