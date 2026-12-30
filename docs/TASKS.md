@@ -104,6 +104,7 @@
 | T-065 | Диалоговая система: JSON-схема, state machine, условия/эффекты, UI-диалог, headless-тесты | P1 | done | `docs/tasks/T-065-dialogue-system.md` | Ядро принято 30.12.2026 (free model): `dialogue.rs`, 52 теста, 806 lib-тестов; UI-диалог — T-065b/DEMO-003 |
 | T-066 | Изометрическая камера/мир, персонажи, коллизии/взаимодействие | P1 | in-progress | `docs/tasks/T-066a-iso-world-controller.md` | T-066a CPU-ядро (TileMap/A*/контроллер/взаимодействия) передано Arena Agent 30.12.2026 15:10 GMT+3; камера/рендер — T-066b/DEMO-003 |
 | T-067 | Кроссплатформенная компиляция игры/движка (ПК / Mobile / Console): портируемое ядро/игра, адаптеры Windows/Linux(WSL позже)/macOS/Android/iOS/консоли, чек-листы целей, CI-матрица; не MVP, production-grade | P1 | todo | `docs/ARCHITECTURE.md`, `docs/ENVIRONMENT.md` | Текущий приоритет — Windows UI/тулинг; WSL-тесты позже; консоли/мобильные требуют SDK/лицензий; зафиксировано 30.12.2026 |
+| EDITOR-001 | Универсальный GUI-редактор 3Tone (`examples/editor`): dock-панели, 3D Viewport, Node Graph/Inspector/Console/Content Browser/Profiler, сохранение проекта JSON | P0 | in-progress | `docs/tasks/EDITOR-001-universal-editor.md` | Платный субагент 30.12.2026 15:33 GMT+3; требование владельца |
 | DEMO-003 | Маленький изометрический RPG-проект: персонажи, диалоги, квест, звук/свет/частицы | P1 | todo | `docs/DEMOS.md` | Следующая демо-цель после T-060..T-066 |
 
 ## Анимация и риг на PGA3D (исследование 30.12.2026)
