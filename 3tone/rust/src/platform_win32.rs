@@ -187,6 +187,7 @@ extern "system" {
     fn ShowCursor(show: c_int) -> c_int;
     fn SetCursorPos(x: c_int, y: c_int) -> c_int;
     fn ClientToScreen(window: HWND, point: *mut Point) -> c_int;
+    fn GetForegroundWindow() -> HWND;
 }
 
 #[link(name = "kernel32")]
@@ -482,6 +483,7 @@ impl Window for Win32Window {
 
     fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
         let mut events = std::mem::take(&mut self.pending_events);
+        self.sync_focus(&mut events);
         loop {
             let mut message = Msg {
                 hwnd: NativeHandle(ptr::null_mut()),
@@ -512,7 +514,9 @@ impl Window for Win32Window {
         }
         self.set_flag(WINDOW_CURSOR_CAPTURED, captured);
         if captured {
-            if self.flag(WINDOW_FOCUSED) {
+            let focused = self.is_foreground();
+            self.set_flag(WINDOW_FOCUSED, focused);
+            if focused {
                 self.apply_capture_visual();
             }
         } else {
@@ -527,6 +531,30 @@ impl Window for Win32Window {
 }
 
 impl Win32Window {
+    fn is_foreground(&self) -> bool {
+        // SAFETY: querying the foreground window is side-effect free; handles are
+        // compared by value only.
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    fn sync_focus(&mut self, events: &mut Vec<InputEvent>) {
+        let focused = self.is_foreground();
+        if focused == self.flag(WINDOW_FOCUSED) {
+            return;
+        }
+        self.set_flag(WINDOW_FOCUSED, focused);
+        events.push(InputEvent::Focused(focused));
+        if focused {
+            if self.flag(WINDOW_CURSOR_CAPTURED) {
+                self.apply_capture_visual();
+                events.append(&mut self.pending_events);
+            }
+        } else {
+            self.mouse_buttons_down = 0;
+            self.release_capture_visual();
+        }
+    }
+
     fn handle_window_message(&mut self, message: &Msg, events: &mut Vec<InputEvent>) {
         match message.message {
             WM_CLOSE | WM_DESTROY => self.set_flag(WINDOW_OPEN, false),
