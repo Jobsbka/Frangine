@@ -834,55 +834,55 @@ pub enum FbxError {
 impl FbxError {
     fn fmt_parser_error(&self, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
         Some(match self {
-            Self::InvalidMagic => f.write_str("invalid FBX binary magic header"),
+            Self::InvalidMagic => f.write_str("недопустимый магический заголовок бинарного FBX"),
             Self::UnsupportedVersion(version) => write!(
                 f,
-                "unsupported FBX version {version}: expected {MIN_FBX_VERSION}..={MAX_FBX_VERSION}"
+                "неподдерживаемая версия FBX {version}: ожидается {MIN_FBX_VERSION}..={MAX_FBX_VERSION}"
             ),
-            Self::Truncated => f.write_str("truncated FBX data"),
-            Self::InvalidFormat => f.write_str("invalid FBX binary structure"),
+            Self::Truncated => f.write_str("усечённые данные FBX"),
+            Self::InvalidFormat => f.write_str("недопустимая бинарная структура FBX"),
             Self::UnsupportedProperty(kind) => {
-                write!(f, "unsupported FBX property type 0x{kind:02x}")
+                write!(f, "неподдерживаемый тип свойства FBX 0x{kind:02x}")
             }
             Self::UnsupportedEncoding(encoding) => {
-                write!(f, "unsupported FBX array encoding {encoding}")
+                write!(f, "неподдерживаемое кодирование массива FBX {encoding}")
             }
-            Self::Decompression => f.write_str("FBX compressed array decompression failed"),
-            Self::LimitExceeded => f.write_str("FBX input exceeds parser limits"),
-            Self::InvalidGeometry => f.write_str("invalid FBX geometry data"),
-            Self::MissingGeometry => f.write_str("FBX file contains no mesh geometry"),
+            Self::Decompression => f.write_str("ошибка распаковки сжатого массива FBX"),
+            Self::LimitExceeded => f.write_str("входные данные FBX превышают лимиты парсера"),
+            Self::InvalidGeometry => f.write_str("недопустимые геометрические данные FBX"),
+            Self::MissingGeometry => f.write_str("файл FBX не содержит mesh-геометрии"),
             Self::TooManyMeshes => write!(
                 f,
-                "FBX file contains more than {MAX_FBX_MESHES} mesh geometries"
+                "файл FBX содержит больше {MAX_FBX_MESHES} mesh-геометрий"
             ),
             Self::TooManyMaterials => write!(
                 f,
-                "FBX file contains more than {MAX_FBX_MATERIALS} materials"
+                "файл FBX содержит больше {MAX_FBX_MATERIALS} материалов"
             ),
-            Self::NonFinite => f.write_str("FBX data contains a non-finite or out-of-range number"),
-            Self::AllocationFailed => f.write_str("FBX allocation failed"),
-            Self::Asset(error) => write!(f, "FBX mesh asset error: {error}"),
+            Self::NonFinite => f.write_str("данные FBX содержат не конечное или вне диапазона f32 число"),
+            Self::AllocationFailed => f.write_str("ошибка выделения памяти FBX"),
+            Self::Asset(error) => write!(f, "ошибка mesh-ассета FBX: {error}"),
             Self::InvalidRotationOrder(code) => {
-                write!(f, "invalid FBX rotation order code {code}: expected 0..=6")
+                write!(f, "недопустимый код порядка вращения FBX {code}: ожидается 0..=6")
             }
             Self::UnsupportedRotationOrder => {
-                f.write_str("unsupported FBX rotation order SphericXYZ")
+                f.write_str("неподдерживаемый порядок вращения FBX SphericXYZ")
             }
             Self::InvalidUnitScale => {
-                f.write_str("FBX unit scale factor must be finite and positive")
+                f.write_str("масштаб единиц FBX должен быть конечным и положительным")
             }
             Self::InvalidAxis(axis) => {
-                write!(f, "invalid FBX axis {axis}: expected 0..=2")
+                write!(f, "недопустимая ось FBX {axis}: ожидается 0..=2")
             }
             Self::InvalidAxisSign(sign) => {
-                write!(f, "invalid FBX axis sign {sign}: expected +1 or -1")
+                write!(f, "недопустимый знак оси FBX {sign}: ожидается +1 или -1")
             }
-            Self::InvalidTimeSpan => f.write_str("FBX time span start exceeds time span stop"),
-            Self::InvalidTransform => f.write_str("invalid FBX model transform"),
+            Self::InvalidTimeSpan => f.write_str("начало временного диапазона FBX превышает конец"),
+            Self::InvalidTransform => f.write_str("недопустимая трансформация модели FBX"),
             Self::UnsupportedTransform => f.write_str(
-                "unsupported FBX model transform (advanced transforms or non-unit scaling)",
+                "неподдерживаемая трансформация модели FBX (расширенные трансформации или неединичный масштаб)",
             ),
-            Self::Ga(error) => write!(f, "FBX geometric algebra error: {error}"),
+            Self::Ga(error) => write!(f, "ошибка геометрической алгебры FBX: {error}"),
             _ => return None,
         })
     }
@@ -891,52 +891,52 @@ impl FbxError {
         Some(match self {
             Self::UnknownParent { model, parent } => write!(
                 f,
-                "FBX model {model} references unknown parent model {parent}"
+                "модель FBX {model} ссылается на неизвестную родительскую модель {parent}"
             ),
-            Self::DuplicateModelId(id) => write!(f, "duplicate FBX model id {id}"),
-            Self::MultipleParents(id) => write!(f, "FBX model {id} has multiple parent links"),
-            Self::HierarchyCycle => f.write_str("FBX model hierarchy contains a cycle"),
-            Self::TooManyModels => write!(f, "FBX file contains more than {MAX_FBX_MODELS} models"),
+            Self::DuplicateModelId(id) => write!(f, "повторяющийся ID модели FBX {id}"),
+            Self::MultipleParents(id) => write!(f, "модель FBX {id} имеет несколько родительских связей"),
+            Self::HierarchyCycle => f.write_str("иерархия моделей FBX содержит цикл"),
+            Self::TooManyModels => write!(f, "файл FBX содержит больше {MAX_FBX_MODELS} моделей"),
             Self::UnsupportedSkinningType(value) => {
-                write!(f, "unsupported FBX skinning type {value:?}")
+                write!(f, "неподдерживаемый тип скиннинга FBX {value:?}")
             }
             Self::UnsupportedLinkMode(value) => {
-                write!(f, "unsupported FBX cluster link mode {value:?}")
+                write!(f, "неподдерживаемый режим связи кластера FBX {value:?}")
             }
-            Self::InvalidCluster => f.write_str("invalid FBX cluster data"),
-            Self::DuplicateClusterIndex => f.write_str("duplicate control point index in FBX cluster"),
+            Self::InvalidCluster => f.write_str("недопустимые данные кластера FBX"),
+            Self::DuplicateClusterIndex => f.write_str("повторяющийся индекс контрольной точки в кластере FBX"),
             Self::ClusterIndexOutOfRange => {
-                f.write_str("FBX cluster control point index is out of range")
+                f.write_str("индекс контрольной точки кластера FBX вне диапазона")
             }
             Self::MissingClusterTransform => {
-                f.write_str("FBX cluster is missing Transform or TransformLink")
+                f.write_str("у кластера FBX отсутствует Transform или TransformLink")
             }
-            Self::InvalidClusterTransform => f.write_str("invalid FBX cluster transform matrix"),
+            Self::InvalidClusterTransform => f.write_str("недопустимая матрица трансформации кластера FBX"),
             Self::TooManySkins => write!(
                 f,
-                "FBX file contains more than {MAX_FBX_SKINS} skin deformers"
+                "файл FBX содержит больше {MAX_FBX_SKINS} skin-деформеров"
             ),
             Self::TooManyClusters => write!(
                 f,
-                "FBX file contains more than {MAX_FBX_CLUSTERS_PER_SKIN} clusters per skin or too many clusters"
+                "файл FBX содержит больше {MAX_FBX_CLUSTERS_PER_SKIN} кластеров на skin или слишком много кластеров"
             ),
             Self::InvalidSkinConnection { object, parent } => write!(
                 f,
-                "FBX skin/cluster {object} has invalid connection to parent {parent}"
+                "skin/кластер FBX {object} имеет недопустимую связь с родителем {parent}"
             ),
             Self::UnknownClusterLink { cluster, model } => write!(
                 f,
-                "FBX cluster {cluster} references unknown model {model}"
+                "кластер FBX {cluster} ссылается на неизвестную модель {model}"
             ),
             Self::DuplicateSkinForGeometry(geometry) => write!(
                 f,
-                "multiple FBX skin deformers reference geometry {geometry}"
+                "несколько skin-деформеров FBX ссылаются на одну геометрию {geometry}"
             ),
             Self::SkinMissingGeometry(skin) => {
-                write!(f, "FBX skin deformer {skin} has no geometry link")
+                write!(f, "у skin-деформера FBX {skin} нет связи с геометрией")
             }
             Self::ClusterMissingSkin(cluster) => {
-                write!(f, "FBX cluster deformer {cluster} has no skin link")
+                write!(f, "у кластера-деформера FBX {cluster} нет связи со skin")
             }
             _ => return None,
         })
@@ -945,46 +945,46 @@ impl FbxError {
     fn fmt_animation_error(&self, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
         Some(match self {
             Self::DuplicateAnimationObject(id) => {
-                write!(f, "duplicate FBX animation object id {id}")
+                write!(f, "повторяющийся ID объекта анимации FBX {id}")
             }
             Self::InvalidAnimationLink { object, parent } => write!(
                 f,
-                "FBX animation object {object} has invalid connection to {parent}"
+                "объект анимации FBX {object} имеет недопустимую связь с {parent}"
             ),
             Self::UnsupportedAnimationProperty(property) => {
-                write!(f, "unsupported FBX animation curve node property {property:?}")
+                write!(f, "неподдерживаемое свойство узла кривой анимации FBX {property:?}")
             }
             Self::InvalidAnimationAxis(axis) => {
-                write!(f, "invalid FBX animation curve axis {axis:?}")
+                write!(f, "недопустимая ось кривой анимации FBX {axis:?}")
             }
             Self::DuplicateAnimationConnection => {
-                f.write_str("duplicate FBX animation connection")
+                f.write_str("повторяющаяся связь анимации FBX")
             }
             Self::TooManyAnimationStacks => write!(
                 f,
-                "FBX file contains more than {MAX_FBX_ANIMATION_STACKS} animation stacks"
+                "файл FBX содержит больше {MAX_FBX_ANIMATION_STACKS} стеков анимации"
             ),
             Self::TooManyAnimationLayers => write!(
                 f,
-                "FBX animation stack contains more than {MAX_FBX_ANIMATION_LAYERS} layers"
+                "стек анимации FBX содержит больше {MAX_FBX_ANIMATION_LAYERS} слоёв"
             ),
             Self::TooManyAnimationChannels => write!(
                 f,
-                "FBX animation layer contains more than {MAX_FBX_ANIMATION_CHANNELS} channels"
+                "слой анимации FBX содержит больше {MAX_FBX_ANIMATION_CHANNELS} каналов"
             ),
             Self::TooManyAnimationKeys => write!(
                 f,
-                "FBX animation exceeds {MAX_FBX_ANIMATION_KEYS_PER_CURVE} keys per curve or {MAX_FBX_ANIMATION_KEYS_TOTAL} keys total"
+                "анимация FBX превышает {MAX_FBX_ANIMATION_KEYS_PER_CURVE} ключей на кривую или {MAX_FBX_ANIMATION_KEYS_TOTAL} ключей всего"
             ),
-            Self::InvalidAnimationCurve => f.write_str("invalid FBX animation curve data"),
+            Self::InvalidAnimationCurve => f.write_str("недопустимые данные кривой анимации FBX"),
             Self::InvalidAnimationTime(ticks) => {
-                write!(f, "invalid negative FBX KTime {ticks}")
+                write!(f, "недопустимое отрицательное значение KTime FBX {ticks}")
             }
             Self::InvalidAnimationKeyFlags(flags) => {
-                write!(f, "invalid FBX animation KeyAttrFlags {flags}")
+                write!(f, "недопустимые KeyAttrFlags анимации FBX {flags}")
             }
             Self::UnknownAnimationKeyFlag(bit) => {
-                write!(f, "unknown FBX animation KeyAttrFlags bit 0x{bit:08x}")
+                write!(f, "неизвестный бит KeyAttrFlags анимации FBX 0x{bit:08x}")
             }
             _ => return None,
         })
@@ -1000,7 +1000,7 @@ impl fmt::Display for FbxError {
             return result;
         }
         self.fmt_animation_error(f)
-            .unwrap_or_else(|| f.write_str("FBX error"))
+            .unwrap_or_else(|| f.write_str("ошибка FBX"))
     }
 }
 
@@ -6798,38 +6798,46 @@ mod tests {
         let variants: Vec<(FbxError, &str)> = vec![
             (
                 FbxError::UnsupportedSkinningType("x".to_owned()),
-                "skinning type",
+                "тип скиннинга FBX",
             ),
-            (FbxError::UnsupportedLinkMode("x".to_owned()), "link mode"),
-            (FbxError::InvalidCluster, "cluster"),
-            (FbxError::DuplicateClusterIndex, "duplicate"),
-            (FbxError::ClusterIndexOutOfRange, "out of range"),
+            (
+                FbxError::UnsupportedLinkMode("x".to_owned()),
+                "режим связи кластера FBX",
+            ),
+            (FbxError::InvalidCluster, "данные кластера FBX"),
+            (FbxError::DuplicateClusterIndex, "повторяющийся индекс"),
+            (FbxError::ClusterIndexOutOfRange, "вне диапазона"),
             (FbxError::MissingClusterTransform, "Transform"),
-            (FbxError::InvalidClusterTransform, "matrix"),
-            (FbxError::TooManySkins, "skin deformers"),
-            (FbxError::TooManyClusters, "clusters"),
+            (FbxError::InvalidClusterTransform, "матрица трансформации"),
+            (FbxError::TooManySkins, "skin-деформеров"),
+            (FbxError::TooManyClusters, "кластеров"),
             (
                 FbxError::InvalidSkinConnection {
                     object: 1,
                     parent: 2,
                 },
-                "connection",
+                "недопустимую связь",
             ),
             (
                 FbxError::UnknownClusterLink {
                     cluster: 1,
                     model: 2,
                 },
-                "unknown model",
+                "неизвестную модель",
             ),
-            (FbxError::DuplicateSkinForGeometry(1), "geometry"),
-            (FbxError::SkinMissingGeometry(1), "geometry link"),
-            (FbxError::ClusterMissingSkin(1), "skin link"),
+            (FbxError::DuplicateSkinForGeometry(1), "геометрию"),
+            (FbxError::SkinMissingGeometry(1), "связи с геометрией"),
+            (FbxError::ClusterMissingSkin(1), "связи со skin"),
         ];
         for (error, needle) in variants {
             let text = error.to_string();
             assert!(text.contains(needle), "message {text:?} lacks {needle:?}");
             assert!(std::error::Error::source(&error).is_none());
+            assert!(
+                text.chars()
+                    .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'),
+                "display should contain Cyrillic: {text}"
+            );
         }
     }
 
@@ -8401,29 +8409,41 @@ mod tests {
     #[test]
     fn errors_display_source_and_asset_conversion() {
         let variants: Vec<(FbxError, &str)> = vec![
-            (FbxError::InvalidMagic, "magic"),
+            (FbxError::InvalidMagic, "магический заголовок"),
             (FbxError::UnsupportedVersion(8000), "8000"),
-            (FbxError::Truncated, "truncated"),
-            (FbxError::InvalidFormat, "structure"),
+            (FbxError::Truncated, "усечённые"),
+            (FbxError::InvalidFormat, "структура FBX"),
             (FbxError::UnsupportedProperty(b'Z'), "0x5a"),
-            (FbxError::UnsupportedEncoding(3), "encoding"),
-            (FbxError::Decompression, "decompress"),
-            (FbxError::LimitExceeded, "limits"),
-            (FbxError::InvalidGeometry, "geometry"),
-            (FbxError::MissingGeometry, "no mesh"),
-            (FbxError::TooManyMeshes, "mesh geometries"),
-            (FbxError::NonFinite, "non-finite"),
-            (FbxError::AllocationFailed, "allocation"),
+            (FbxError::UnsupportedEncoding(3), "кодирование"),
+            (FbxError::Decompression, "распаковки"),
+            (FbxError::LimitExceeded, "лимиты"),
+            (FbxError::InvalidGeometry, "геометрические данные"),
+            (FbxError::MissingGeometry, "mesh-геометрии"),
+            (FbxError::TooManyMeshes, "mesh-геометрий"),
+            (FbxError::NonFinite, "не конечное"),
+            (FbxError::AllocationFailed, "выделения памяти"),
         ];
         for (error, needle) in variants {
             let text = error.to_string();
             assert!(text.contains(needle), "message {text:?} lacks {needle:?}");
             assert!(std::error::Error::source(&error).is_none());
+            assert!(
+                text.chars()
+                    .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'),
+                "display should contain Cyrillic: {text}"
+            );
         }
         let asset_error = FbxError::Asset(AssetError::MeshImport(
             MeshImportError::InvalidUnitScale(0.0),
         ));
-        assert!(asset_error.to_string().contains("asset"));
+        let asset_text = asset_error.to_string();
+        assert!(asset_text.contains("mesh-ассета FBX"));
+        assert!(
+            asset_text
+                .chars()
+                .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'),
+            "display should contain Cyrillic: {asset_text}"
+        );
         assert!(std::error::Error::source(&asset_error).is_some());
         let converted: FbxError = AssetError::InvalidFormat.into();
         assert!(matches!(
@@ -8994,7 +9014,11 @@ mod tests {
             )),
             &FbxError::TooManyMaterials,
         );
-        assert!(FbxError::TooManyMaterials.to_string().contains("materials"));
+        let materials_text = FbxError::TooManyMaterials.to_string();
+        assert!(materials_text.contains("материалов"));
+        assert!(materials_text
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
         assert!(std::error::Error::source(&FbxError::TooManyMaterials).is_none());
 
         let many_textures: Vec<TestNode> = (0..=MAX_FBX_TEXTURES)
@@ -9629,10 +9653,11 @@ mod tests {
             up_axis: 3,
             ..FbxAxisSystem::default()
         };
-        assert_eq!(
-            bad_axis_system.validate().unwrap_err().to_string(),
-            "invalid FBX axis 3: expected 0..=2"
-        );
+        let axis_err = bad_axis_system.validate().unwrap_err().to_string();
+        assert_eq!(axis_err, "недопустимая ось FBX 3: ожидается 0..=2");
+        assert!(axis_err
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
     }
 
     #[test]
@@ -11783,8 +11808,14 @@ mod tests {
             FbxError::UnknownAnimationKeyFlag(0x8000),
         ];
         for error in &errors {
-            assert!(!error.to_string().is_empty());
+            let text = error.to_string();
+            assert!(!text.is_empty());
             assert!(std::error::Error::source(error).is_none());
+            assert!(
+                text.chars()
+                    .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'),
+                "display should contain Cyrillic: {text}"
+            );
         }
     }
 }
