@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- PGA3D skeleton/Pose (`skeleton.rs`, T-071): immutable `SkeletonAsset`
+  (topological joints, rest/bind/inverse-bind motors, limits/flags,
+  validation), `RestJoint`/`from_rest_pose`, allocation-free `Pose` FK
+  (`update_world`/`reset_to_rest`), typed `SkeletonError`.
 - PGA3D motor blending (`ga.rs`, T-070): `Motor::project_unit`/
   `normalize_unit` (dual-quaternion Study normalization), `Motor::blend`
   (sign-aligned DQS with reference-motor selection and weight validation),

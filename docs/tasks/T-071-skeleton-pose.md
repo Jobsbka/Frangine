@@ -1,6 +1,46 @@
 # T-071 — `skeleton.rs`: `SkeletonAsset`, `Joint`, `JointLimits`, `Pose` (FK на PGA3D)
 
-Статус: todo (готово к передаче субагенту 30.12.2026 14:10). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 14:10 GMT+3. Возвращено: 2026-12-30 14:13 GMT+3.
+Длительность (факт): 3 мин.
+
+## Результат приёмки (T-071)
+- `skeleton.rs` (новый модуль, `pub mod skeleton;` в `lib.rs`):
+  `MAX_JOINTS=64`, `MAX_JOINT_NAME_LEN=128`, `SKELETON_VERSION=1`, допуск
+  bind/unit-моторов `1e-3`.
+- `JointLimits` (min/max euler/trans, enabled; validate finite всегда,
+  min<=max при enabled; Default), `Joint` (pub name/parent/rest_local/
+  bind_world/inv_bind/deform/socket/limits), `RestJoint` +
+  `SkeletonAsset::from_rest_pose` (FK bind_world по rest_local,
+  inv_bind=bind_world.inverse(), затем строгий `new`), `SkeletonAsset::new`
+  (1..=MAX_JOINTS, root на 0 единственный, parent<i, уникальные непустые
+  имена ≤128 без control-символов, limits, finite unit-моторы,
+  bind_world≈FK и bind_world*inv_bind≈identity; без частичных мутаций);
+  getters joints/joint/len/is_empty/version/find_joint/root/validate.
+- `SkeletonError`: Debug/Clone/PartialEq/Display+Error+source; варианты
+  EmptySkeleton/TooManyJoints/InvalidParent/MultipleRoots/EmptyName/
+  NameTooLong/InvalidName/DuplicateName/InvalidLimits/InvalidMotor/
+  InconsistentBind/InconsistentInverseBind/LengthMismatch/InvalidIndex/
+  UnsupportedVersion/Ga(GaError)+From.
+- `Pose`: preallocated local/world ровно len + пустой morph_weights; new/
+  reset_to_rest (транзакционно, откат local при ошибке FK)/update_world
+  (линейный проход, стековый буфер [Motor; 64], без аллокаций/рекурсии/
+  строк/HashMap, коммит world только после успеха)/local/local_mut/
+  set_local с проверкой индекса/world/world_joint/morph_weights(_mut).
+- 12 тестов `skeleton::` (3-уровневая иерархия root→mid→end: bind≈FK,
+  bind*inv_bind≈I, find_joint/root/len/version, детерминизм; Pose rest ==
+  bind_world; изменение local mid/root двигает поддерево, golden
+  apply_point; аналитический FK поворот 90°+переносы; 1000 прогонов
+  finite/стабильность; все категории ошибок incl. LengthMismatch без
+  мутаций/set_local вне диапазона/битый from_rest_pose; Display/Error/
+  source; Clone/PartialEq); `cargo test --lib skeleton::` — 12 passed;
+  `cargo test --lib` — 697 passed; `cargo clippy --lib --tests -- -D
+  warnings` — 0.
+- Риски/замечания: `InvalidMotor` защитно реализован, но через публичные
+  конструкторы `Motor` недостижим (тест без unsafe невозможен;
+  валидация присутствует); `reset_to_rest` пересчитывает FK (совпадает с
+  bind_world из from_rest_pose бит-в-бит, для ручного new — в пределах
+  1e-3); JSON-сериализация — T-071b (не входит).
 Основание: `docs/ANIMATION_RESEARCH.md` §3.1–3.2, §7.2; ADR-014;
 `docs/tasks/T-070-motor-blend-dqs.md` (принят, `93975dd`, `Motor::blend`/
 `nlerp`/`project_unit` в `ga.rs`). Зависит от T-070/T-040/T-043.

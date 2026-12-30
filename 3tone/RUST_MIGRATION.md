@@ -42,6 +42,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - GA object algebra base (`ga_field.rs`): domain-role `GaValue` + schema-1 JSON, dense 3D `GaField` with allocation-free sampling, `GaOperator`/`MotorOperator` (ADR-013).
 - GA animation (`ga_animation.rs`): eased `MotorTrack` keyframe sampling built on `Motor::slerp` (deterministic keyframe tracks).
 - PGA motor blending (T-070): `Motor::project_unit`/`normalize_unit` (DQS Study normalization), `Motor::blend` (sign-aligned weighted motor blend), and `Motor::nlerp` (explicit GA/DQS interpolation, no Quaternion/Matrix4 path).
+- Skeleton/Pose (`skeleton.rs`, T-071): `SkeletonAsset`/`Joint`/`JointLimits`/`RestJoint`/`Pose` with validated hierarchical motors, rest/bind/inverse-bind invariants, and allocation-free deterministic FK.
 - GA UI geometry adapter (`ui_ga.rs`): `GaUiPoint`/`GaUiRect`/`GaUiTransform`/`GaUiClip` with Motor-based rigid transforms, documented dilation for scale, hit-testing via inverse GA transform (T-053).
 - GA graph integration (`runtime.rs`, `nodes.rs`): `Value::GaValue`/`Value::GaField` and kernels `GaFieldSample`/`GaValueFromPga3d`/`GaValueToPga3d`/`GaFieldRole`.
 - UI core foundation (`ui_core.rs`, UI-050): deterministic `UiId`, `UiInput`/`UiEvent`, `UiMemory`, geometry/themes, `UiDrawList` with ordered batches/clip stack/texture requests/side effects, `UiRouter` (headless tests).
