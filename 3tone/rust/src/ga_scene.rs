@@ -635,6 +635,10 @@ impl CgaFrustum {
 
     /// Classifies an infinite plane `normal . x = offset` against the frustum.
     ///
+    /// The normal is normalized and the offset is divided by `|normal|` along
+    /// with it, so `(scale * normal, scale * offset)` describes the same plane
+    /// for every `scale > 0`.
+    ///
     /// The frustum is convex, so a plane is [`FrustumContainment::Outside`] when
     /// every frustum vertex lies strictly farther than `epsilon` on the same
     /// side of the plane; otherwise the plane touches or crosses the frustum
@@ -646,7 +650,8 @@ impl CgaFrustum {
     /// # Errors
     ///
     /// Returns [`SceneError::InvalidQuery`] for a non-finite or degenerate
-    /// normal, a non-finite offset, or an invalid `epsilon`.
+    /// normal, a non-finite offset (before or after rescaling), or an invalid
+    /// `epsilon`.
     pub fn classify_plane(
         &self,
         normal: [f32; 3],
@@ -660,9 +665,20 @@ impl CgaFrustum {
         ensure_finite(offset, "offset").ok_or(SceneError::InvalidQuery(
             "offset плоскости запроса не конечен",
         ))?;
+        let length = norm3(normal);
         let unit = normalize3(normal, CGA_EPSILON).ok_or(SceneError::InvalidQuery(
             "нормаль плоскости запроса вырождена",
         ))?;
+        // `normal . x = offset` and `(normal / |normal|) . x = offset / |normal|`
+        // describe the same plane: the offset must be rescaled with the normal,
+        // otherwise non-unit normals silently move the plane.
+        let scaled_offset = f64::from(offset) / f64::from(length);
+        if !scaled_offset.is_finite() || scaled_offset.abs() > f64::from(f32::MAX) {
+            return Err(SceneError::InvalidQuery(
+                "offset плоскости запроса не конечен",
+            ));
+        }
+        let scaled_offset = scaled_offset as f32;
         let corners = self.corners()?;
         if corners.is_empty() {
             return Ok(FrustumContainment::Intersecting);
@@ -670,7 +686,7 @@ impl CgaFrustum {
         let mut minimum = f32::INFINITY;
         let mut maximum = f32::NEG_INFINITY;
         for &corner in corners.as_slice() {
-            let distance = dot3(unit, corner) - offset;
+            let distance = dot3(unit, corner) - scaled_offset;
             if !distance.is_finite() {
                 return Err(SceneError::InvalidQuery(
                     "не удалось вычислить расстояние до плоскости",
@@ -1620,7 +1636,7 @@ mod tests {
         assert_eq!(above.expect("above"), FrustumContainment::Outside);
         let below = frustum.classify_plane([0.0, -1.0, 0.0], 4.0, eps);
         assert_eq!(below.expect("below"), FrustumContainment::Outside);
-        // Non-unit normals are normalized before classification.
+        // Non-unit normals are normalized together with the offset.
         let scaled = frustum.classify_plane([0.0, 0.0, 4.0], 20.0, eps);
         assert_eq!(scaled.expect("scaled"), FrustumContainment::Outside);
         // Non-finite and degenerate inputs are rejected with typed errors.
@@ -1638,6 +1654,53 @@ mod tests {
         ));
         assert!(matches!(
             frustum.classify_plane([0.0, 0.0, 1.0], 0.0, 0.0),
+            Err(SceneError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn frustum_plane_classification_rescales_offset() {
+        let frustum = cga_box_frustum();
+        let eps = 1e-5f32;
+        // Scaling normal and offset together describes the same plane, so the
+        // offset must be divided by `|normal|` exactly like the normal.
+        // `[0, 0, 4] . x = 4` is the plane `z = 1`, tangent to the box.
+        let tangent = frustum.classify_plane([0.0, 0.0, 4.0], 4.0, eps);
+        assert_eq!(tangent.expect("tangent"), FrustumContainment::Intersecting);
+        // `[0, 0, 4] . x = 0` is the plane `z = 0`, cutting the box in half.
+        let crossing = frustum.classify_plane([0.0, 0.0, 4.0], 0.0, eps);
+        assert_eq!(
+            crossing.expect("crossing"),
+            FrustumContainment::Intersecting
+        );
+        // `[0, 0, 4] . x = -8` is the plane `z = -2`, entirely below the box.
+        let below = frustum.classify_plane([0.0, 0.0, 4.0], -8.0, eps);
+        assert_eq!(below.expect("below"), FrustumContainment::Outside);
+        // Slanted non-unit normal: `[3, 3, 0] . x = 3` is the plane `x + y = 1`,
+        // which crosses the box; without offset rescaling it was `Outside`.
+        let slanted = frustum.classify_plane([3.0, 3.0, 0.0], 3.0, eps);
+        assert_eq!(slanted.expect("slanted"), FrustumContainment::Intersecting);
+        // The same slanted plane pushed away from the box is `Outside`.
+        let slanted_far = frustum.classify_plane([3.0, 3.0, 0.0], 9.0, eps);
+        assert_eq!(
+            slanted_far.expect("slanted far"),
+            FrustumContainment::Outside
+        );
+        // Uniformly scaling the pair keeps the classification stable.
+        for scale in [0.25f32, 0.5, 2.0, 8.0] {
+            let scaled = frustum
+                .classify_plane([3.0 * scale, 3.0 * scale, 0.0], 3.0 * scale, eps)
+                .expect("scaled slanted");
+            assert_eq!(
+                scaled,
+                FrustumContainment::Intersecting,
+                "scale {scale} changed the plane"
+            );
+        }
+        // A finite offset that overflows once rescaled is rejected instead of
+        // being silently clamped to an infinite distance.
+        assert!(matches!(
+            frustum.classify_plane([2e-5, 0.0, 0.0], f32::MAX, eps),
             Err(SceneError::InvalidQuery(_))
         ));
     }
