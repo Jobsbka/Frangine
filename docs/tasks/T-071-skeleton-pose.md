@@ -55,8 +55,8 @@ mutable preallocated `Pose` с детерминированной FK-аккум�
 
 ## Объём (только `3tone/rust/src/skeleton.rs` + строка `pub mod skeleton;`
 в `3tone/rust/src/lib.rs`; другие файлы не трогать)
-1. **Константы/лимиты:** `MAX_JOINTS: usize = 64` (MVP GPU palette; как в
-   исследовании), `MAX_JOINT_NAME_LEN: usize = 128`; публичные/документированные.
+1. **Константы/лимиты:** `MAX_JOINTS: usize = 64` (базовый лимит палитры, расширяемый UBO/texture;
+   как в исследовании), `MAX_JOINT_NAME_LEN: usize = 128`; публичные/документированные.
 2. **`JointLimits`** (Copy/Debug/PartialEq; `Default` — `enabled=false`,
    широкие/нулевые границы): поля `min_euler: [f32;3]` (градусы),
    `max_euler: [f32;3]`, `min_trans: [f32;3]`, `max_trans: [f32;3]`,

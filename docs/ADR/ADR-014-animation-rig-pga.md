@@ -35,8 +35,9 @@ sandwich, `slerp`). Для DEMO-003 (изометрическая RPG с пер�
    независимого dual-quaternion oracle (antipodal, порядок, Study condition,
    twist 180°, 3–4 влияния). LBS — дефолт/совместимость и scale; DQS —
    основной rigid-режим персонажей; режим выбирается на `SkinBinding`.
-4. **GPU:** палитра — граница renderer. MVP — LBS matrix palette (GLSL 120/330)
-   с проверкой `GL_MAX_VERTEX_UNIFORM_VECTORS` (без хардкода 64 без проверки),
+4. **GPU:** палитра — граница renderer. На первом этапе — LBS matrix palette
+   (GLSL 120/330) с проверкой `GL_MAX_VERTEX_UNIFORM_VECTORS` (без хардкода 64
+   без проверки; 64 — не архитектурный потолок, расширение UBO/texture),
    skinning в model/actor space (`u_model` один раз), CPU fallback. Целевой
    путь персонажей — **Motor/DQ palette** (real+dual `vec4` на сустав, GLSL
    120 uniform arrays/GLSL 330 UBO), PGA-DQS на GPU с CPU/GPU parity тестами
@@ -71,8 +72,8 @@ sandwich, `slerp`). Для DEMO-003 (изометрическая RPG с пер�
    только в `platform_*.rs`, real-time safe (без аллокаций/локов/паник в
    кадре), типизированные ошибки (`Display+Error`), свой `json.rs`,
    детерминизм и headless-тесты без GPU, версионированные ассеты/лимиты.
-   Scale/shear на суставах: для MVP запрет + bake/предупреждение (Motor не
-   представляет non-rigid); отдельный `SkinTransform`/affine — только по
+   Scale/shear на суставах: на первом этапе запрет + bake/предупреждение
+   (Motor не представляет non-rigid); отдельный `SkinTransform`/affine — по
    будущему ADR (OQ-03).
 
 ## Последствия

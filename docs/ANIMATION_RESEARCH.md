@@ -75,6 +75,12 @@
 > масштаб/winding/UV/нормали, пропуск R-блобов). Для рига/скиннинга/анимаций
 > нужны **новые FBX-фикстуры** (T-062c..e и T-070..T-076); строить фиктивный
 > `SkeletonAsset` из `cat.fbx` нельзя.
+> **Не MVP (30.12.2026):** термин «MVP» в этом документе — только метка первого
+> этапа поставки, а не одноразового/урезанного решения. По `Constant.txt` и
+> решению владельца цель — production-grade движок/инструментарий; лимиты
+> 64 сустава / 4 влияния / uniform-палитра — начальные границы с типизированными
+> ошибками и планом расширения (UBO/texture, JOINTS_1, >128 костей, другие
+> бэкенды). Опорная машина и WSL-план — `docs/ENVIRONMENT.md`.
 ---
 
 ## Содержание
@@ -86,7 +92,7 @@
 - [4. Анимационные данные и рантайм](#4-анимационные-данные-и-рантайм)
 - [5. Процедурная анимация и IK](#5-процедурная-анимация-и-ik)
 - [6. Ограничения 3Tone](#6-ограничения-3tone)
-- [7. Поэтапный план MVP → production и DEMO-003](#7-поэтапный-план-mvp--production-t-070-и-demo-003)
+- [7. Поэтапный план production-grade инкрементов и DEMO-003](#7-поэтапный-план-production-grade-инкрементов-и-demo-003)
 - [8. Открытые вопросы и рекомендации (ADR-кандидат)](#8-открытые-вопросы-и-рекомендации-adr-кандидат)
 - [Приложение A. Глоссарий](#приложение-a-глоссарий)
 - [Приложение B. Источники](#приложение-b-источники)
@@ -108,7 +114,7 @@
    sandwich). DQS убирает candy-wrapper и лучше сохраняет объём, но даёт
    joint-bulging и не представляет scale/shear; LBS — дефолт для
    совместимости и scale, DQS — основной rigid-режим персонажей. На GPU:
-   MVP — LBS matrix palette (GLSL 120/330), предпочтительный путь для
+   на первом этапе — LBS matrix palette (GLSL 120/330), предпочтительный путь для
    персонажей — motor/DQ palette (8 f32 на сустав, T-077). Оба режима
    выражаются одним `Motor` — главный аргумент за PGA3D (см. §1.3, §8).
 3. **FBX для скелета:** читать `Objects/Model (LimbNode)` + `NodeAttribute
@@ -127,8 +133,9 @@
    нужны фикстуры.
 4. **Runtime:** `SkeletonAsset` (immutable, из импорта) + `Pose` (mutable,
    preallocated, без аллокаций) + `Skinning` (CPU-эталон + GPU bone palette).
-   GPU: uniform array `mat4 uBone[64]` (MVP: 64 сустава; расширение до 128 —
-   через UBO/texture, но для MVP — uniform), GLSL 120/330, skinning в
+   GPU: uniform array `mat4 uBone[64]` (базовый лимит 64 сустава с проверкой
+   `GL_MAX_VERTEX_UNIFORM_VECTORS`; расширение до 128+ через UBO/texture,
+   64 — не архитектурный потолок), GLSL 120/330, skinning в
    **model space** (до `modelViewProjection`), нормали — тем же blended
    rotation. CPU-эталон на `Motor` обязателен для headless-тестов и
    детерминизма.
@@ -238,11 +245,12 @@ pub struct SkeletonAsset {
 - На вершину — список `(joint, weight)`, `Σ w = 1`, `w ≥ 0`.
 - **Лимит влияний на вершину:** 4 — стандарт для real-time (glTF
   `JOINTS_0`/`WEIGHTS_0` = vec4; FBX кластеры формально без лимита, но
-  движки режут до 4/8 при экспорте). 3Tone: **MVP 4, max 8** (см. §3.3).
+  движки режут до 4/8 при экспорте). 3Tone: базовый layout 4 влияния на вершину, расширяемый до 8 (JOINTS_1/WEIGHTS_1) (см. §3.3).
   Веса с >4 влияниями при импорте **нормализуются и урезаются** (top-4 по
   весу + перенормализация), с предупреждением в `ImportReport`, а не молча.
-- **Лимит суставов в скелете:** MVP 64 (uniform palette), production 128+
-  (UBO/texture). См. §3.3.
+- **Лимит суставов в скелете:** базовый 64 (uniform palette с проверкой
+  GL_MAX_VERTEX_UNIFORM_VECTORS), расширяемый 128+ (UBO/texture); не
+  архитектурный потолок продукта. См. §3.3.
 - **Нормализация:** при импорте веса перенормализируются к сумме 1
   (если сумма ≠ 0; если сумма = 0 — вершина rigid к root, `w_root = 1`,
   с предупреждением). При runtime-коррекциях (painting) — то же правило.
@@ -364,7 +372,7 @@ non-uniform scale (FBX `Lcl Scaling` ≠ 1), motor-blend его **не**
    (аппроксимация, с предупреждением).
 3. Полный аффинный путь — только LBS.
 
-Для MVP: вариант 1 + предупреждение. Это не «игрушечное» ограничение —
+На первом этапе: вариант 1 + предупреждение. Это не «игрушечное» ограничение —
 так делают большинство real-time ригов (Unreal/Unity тоже не любят
 scale на костях).
 
@@ -384,8 +392,8 @@ scale на костях).
 - **3Tone:** `MorphAsset` (дельты как `Vec<(u32, [f32;3], [f32;3])>` или
   dense, если targets плотные), веса — часть `Pose` (или отдельный
   `MorphWeights`, preallocated). CPU-эталон обязателен; GPU — либо
-  вершинный шейдер с texture fetch дельт, либо CPU-apply для MVP
-  (см. §7: morph — не в MVP DEMO-003, только facial/эмоции позже).
+  вершинный шейдер с texture fetch дельт, либо CPU-apply на первом этапе
+  (см. §7: morph не блокирует DEMO-003, facial/эмоции — позже).
 - **Нормали при morph:** `n + Σ weight_k · normal_delta_k`, затем
   skinning-нормаль (§1.5).
 
@@ -405,7 +413,7 @@ n' = transform_direction(M, n)            // blended motor, без translation
 ```
 
 **Касательные (tangent):** аналогично нормалям (`T' = transform_direction(M, T)`),
-затем ортогонализация `T' -= N'·dot(N',T')`, `normalize`. Для MVP
+затем ортогонализация `T' -= N'·dot(N',T')`, `normalize`. На первом этапе
 (без normal mapping на персонажах) касательные можно не хранить;
 при появлении normal maps — по этой формуле, с тестом на ортогонализацию.
 
@@ -475,8 +483,8 @@ P: "RotationPivot", "RotationOffset", "PreRotation", "PostRotation", ...
 P: "InheritType", "int", "", "", 0|1|2                          // RrSs/RSrs/Rrs
 ```
 
-Полная цепочка локальной матрицы FBX (для справки; для MVP достаточно
-TRS + RotationOrder, остальное — с предупреждением):
+Полная цепочка локальной матрицы FBX (для справки; на первом этапе достаточно
+TRS + RotationOrder, остальное — typed reject/предупреждение):
 
 ```
 L = T · Roff · Rp · Rpre · R(order) · Rpost⁻¹ · Rp⁻¹ · Soff · Sp · S · Sp⁻¹
@@ -562,7 +570,7 @@ mode). Порядок матриц в FBX — column-major (как в OpenGL), �
 **`SkinningType`:** `Linear` → LBS; `Rigid` → top-1 влияние; `DualQuaternion`
 (редко) → motor-blend; неизвестное значение — типизированная ошибка, не
 молчаливый fallback. `LinkMode` (`Normalize`/`TotalOne`/`Additive`):
-MVP поддерживает `Normalize`; `TotalOne` — нормализация к 1; `Additive` —
+На первом этапе поддерживается `Normalize`; `TotalOne` — нормализация к 1; `Additive` —
 явно отклонять/откладывать (T-062d), не трактовать как `Normalize`.
 
 #### Анимации: AnimationStack → AnimationLayer → AnimationCurveNode → AnimationCurve
@@ -601,7 +609,7 @@ Connections:
   `GlobalSettings/TimeSpanStart`/`TimeSpanStop` — границы take.
 - **Интерполяция:** `KeyAttrFlags` кодирует interpolation/weighted/
   tangent для каждого ключа (linear / constant / cubic / weighted).
-  Для MVP: linear → `slerp`/`lerp`, constant → `step`, cubic → hermite
+  На первом этапе: linear → `slerp`/`lerp`, constant → `step`, cubic → hermite
   (см. §4.2); weighted — с предупреждением, аппроксимируем cubic.
 - **Rotation:** кривые — Euler-градусы в порядке `RotationOrder` сустава.
   Конвертация в мотор: Euler → rotor (с учётом порядка!) → `Motor`.
@@ -650,7 +658,7 @@ L = T · Roff · Rp · Rpre · R(order) · Rpost⁻¹ · Rp⁻¹
 PostRotation, `R(order)` — Euler в `RotationOrder`, `Soff`/`Sp` — Scaling
 Offset/Pivot, `S` — Scaling; `P` — родительский world. Плюс `InheritType`
 (RrSs/RSrs/Rrs) и Geometric Translation/Rotation/Scaling у 3ds Max-файлов.
-Для MVP поддерживаем `T` + `R(order)` + `S` (и документируем это);
+На первом этапе поддерживаем `T` + `R(order)` + `S` (и документируем это);
 `PreRotation`/`PostRotation`/pivots/`InheritType`/Geometric — либо
 поддержать в T-062c по мере фикстур, либо явно отклонять типизированной
 ошибкой/предупреждением, **не** молча игнорировать. Двухстадийный импорт:
@@ -699,13 +707,13 @@ Objects:
 
 | Приоритет | Узлы | Зачем |
 |---|---|---|
-| P0 (MVP) | `GlobalSettings` (UnitScaleFactor, оси, TimeSpan) | единицы/оси/время |
+| P0 (этап 1) | `GlobalSettings` (UnitScaleFactor, оси, TimeSpan) | единицы/оси/время |
 | P0 | `Objects/Model (LimbNode)` + `Properties70` (Lcl TRS, RotationOrder) + `Connections OO` | иерархия + rest local |
 | P0 | `Objects/Geometry (Mesh)` (Vertices, PolygonVertexIndex, LayerElementNormal/UV) | меш (уже есть) |
 | P0 | `Deformer (Skin)` + `Deformer (Cluster)` (Indexes, Weights, Transform, TransformLink) + `Connections` | веса + inv_bind |
 | P0 | `AnimationStack`/`AnimationLayer`/`AnimationCurveNode`/`AnimationCurve` (KeyTime, KeyValueFloat, KeyAttrFlags, Default) + `Connections OP` | клипы |
 | P1 | `Pose (BindPose)` (PoseNode/Matrix) | валидация bind |
-| P1 | `Deformer (BlendShape)`/`BlendShapeChannel`/`Geometry (Shape)` | morph (после MVP) |
+| P1 | `Deformer (BlendShape)`/`BlendShapeChannel`/`Geometry (Shape)` | morph (следующий этап) |
 | P2 | `Material`/`Texture`/`Video` (Content) | текстуры (пропускать R-блобы, см. `cat.fbx`) |
 | P2 | `Model (Null/Camera/Light)`, `NodeAttribute` | сцена, не риг |
 
@@ -800,7 +808,7 @@ rust/src/
 
 - `version: u32` — версия формата ассета (для `json.rs` сериализации,
   см. §6);
-- `joint_count: u16`, `max_influences: u8` (4 для MVP);
+- `joint_count: u16`, `max_influences: u8` (базово 4, расширяемо);
 - `rest_pose: Vec<Motor>` — `rest_local` по суставам (для сброса/бленда);
 - `bind_world: Vec<Motor>`, `inv_bind: Vec<Motor>` — для скиннинга;
 - `limits: Vec<JointLimits>` — для IK/процедурно;
@@ -876,7 +884,7 @@ CPU-эталон — **источник истины** для тестов: GPU 
 
 #### GPU bone palette
 
-- **MVP: LBS matrix palette (GLSL 120/330):** `uniform mat4 uBone[N];`
+- **Базовый путь (первый этап): LBS matrix palette (GLSL 120/330):** `uniform mat4 uBone[N];`
   (в GLSL 120 имя может быть коротким, 64 × 16 floats = 1024 floats = 4 KB;
   драйверы GL 2.1 обычно дают >= 256 vertex uniform vec4, но это
   **аппаратный лимит**). На старте backend запросить
@@ -887,7 +895,7 @@ CPU-эталон — **источник истины** для тестов: GPU 
   skinning или texture palette (если `MAX_VERTEX_TEXTURE_IMAGE_UNITS > 0`).
   Для >64 суставов — UBO (`GL_UNIFORM_BUFFER`, GL 3.1+/GLSL 330) или
   texture palette; не хардкодить 64 без проверки лимита.
-- **Лимиты:** MVP `MAX_JOINTS = 64`, `MAX_INFLUENCES = 4`; импорт режет
+- **Лимиты:** базовые `MAX_JOINTS = 64` (расширяемо UBO/texture), `MAX_INFLUENCES = 4` (расширяемо до 8); импорт режет
   top-4 + перенормирует с записью в `ImportReport`; при >64 суставах —
   типизированная ошибка/предупреждение на импорте или расширение палитры.
 - **Что загружаем:** `palette[j] = W_j * inv_bind_j` (моторы считаются на
@@ -956,7 +964,7 @@ void main() {
 ```
 
 GLSL 330 (core, для новых GL): то же, но `in`/`out`, `layout(location)`,
-`#version 330 core`. В MVP GPU-путь — LBS matrix palette; motor/DQ palette
+`#version 330 core`. На первом этапе GPU-путь — LBS matrix palette; motor/DQ palette
 (PGA-DQS) — T-076 (см. выше) как предпочтительный путь для персонажей.
 CPU-apply + upload готовых позиций — fallback.
 
@@ -990,7 +998,7 @@ pub struct SkinnedInstance {
   stale handle = типизированная ошибка, не use-after-free.
 - **Кэши:** `world` в `Pose` — кэш FK; `skinMatrix` на CPU — кэш для
   GPU upload (пересчитывается только если `Pose` dirty — dirty flag
-  на `Pose`, сбрасывается после upload). Для MVP — пересчёт каждый
+  на `Pose`, сбрасывается после upload). На первом этапе — пересчёт каждый
   кадр (64 сустава × `Motor` product — дёшево), кэш — оптимизация
   позже.
 - **Детерминизм:** CPU-эталон детерминирован (фиксированный порядок
@@ -1085,7 +1093,7 @@ pub struct AnimationClip {
   где `m0`/`m1` — tangents из `KeyAttrDataFloat` (FBX) или
   `CUBICSPLINE` (glTF). Для моторов cubic — **не** напрямую
   (нет tangents в `MotorTrack`); вместо этого — slerp между ключами
-  (достаточно для MVP; cubic на моторах — позже, через `log`/`exp`
+  (достаточно на первом этапе; cubic на моторах — позже, через `log`/`exp`
   + hermite в Lie algebra, см. §8).
 
 **Easing** (`ga_animation.rs` уже есть): `Linear`, `Smoothstep`,
@@ -1143,7 +1151,7 @@ BlendTree:
   (только при построении дерева).
 - Blend — `slerp`/`nlerp` моторов с весом (см. §4.2). Для >2 входов —
   попарный blend или нормированная смесь (см. §1.3 про >2 влияния).
-- Для MVP DEMO-003 достаточно `Blend1D` (speed → idle/walk/run) +
+- Для DEMO-003 достаточно `Blend1D` (speed → idle/walk/run) +
   `Override` (attack поверх). Полные blend trees — production (§7).
 
 ### 4.5. State machines / переходы
@@ -1225,7 +1233,7 @@ pub struct Transition {
   без визуальной разницы.
 - **Кривые:** FBX sparse-кривые → dense `MotorTrack` (семплирование
   на фиксированный шаг, например 30 Hz) или сохранение sparse
-  (бинарный поиск, см. §4.2). Для MVP — sparse (меньше данных,
+  (бинарный поиск, см. §4.2). На первом этапе — sparse (меньше данных,
   точные ключи); dense — если профайлер покажет, что бинарный поиск
   дорог (маловероятно при <100 ключей/трек).
 - **Формат ассета:** versioned binary (как `MeshAsset` v3) + `json.rs`
@@ -1347,7 +1355,7 @@ R_local = W_parent⁻¹ * R * W_joint⁻¹  // или: local = parent_world⁻¹
   Для головы — yaw/pitch лимиты (§1.2).
 - **Blend:** look-at с весом (0 = клип, 1 = полный aim) для плавности.
 - **Up-вектор:** для полного look-at (с roll) — через `Motor::look_at`
-  (rotor + up). Для MVP — только yaw/pitch (без roll).
+  (rotor + up). На первом этапе — только yaw/pitch (без roll).
 
 ### 5.4. Spring / secondary motion
 
@@ -1412,7 +1420,7 @@ T-задача (§7), нарушающая их, возвращается на �
 
 ---
 
-## 7. Поэтапный план MVP → production и DEMO-003
+## 7. Поэтапный план production-grade инкрементов и DEMO-003
 
 Обозначения объёма: **S** — небольшой инкремент, **M** — средний,
 **L** — крупный, **XL** — подсистема с несколькими итерациями. Оценки в
@@ -1535,19 +1543,19 @@ attack без события (урон «по таймеру»); look-at без 
 |---|---|---|---|---|
 | **OQ-01** | Каноническая нормализация PGA-мотора для DQS: `NormalizeMotor(Σ w_i M_i)` | Центральная математика DQS; наивная нормализация 8 коэффициентов/`Motor::normalize()` неверна | (a) наивная норма; (b) dual-quaternion normalization: `q_r` unit + проекция `q_d` ортогонально (`⟨q_r,q_d⟩=0`); (c) slerp между парами | **(b) DQS-нормализация в `ga.rs`** (Study condition), sign alignment по опорному мотору (макс. вес, tie — мин. индекс), тесты против dual-quaternion oracle/antipodal/порядка; `Motor::nlerp` отдельно; `Motor::slerp` семантика документирована (OQ-02) |
 | **OQ-02** | `Motor::slerp` vs `sclerp`/`nlerp`: текущий `ga.rs::Motor::slerp` = shortest-arc quaternion-совместимость + линейный мировой перенос | Rigid-интерполяция в `MotorTrack`/риге должна быть явной, без «магии» quaternion compat | (a) оставить как есть (документировать); (b) добавить `Motor::nlerp`/`sclerp` (screw-exp/log) и `Rotor` slerp в GA без Quaternion; (c) переписать `slerp` на GA | **(b)**: новые явные методы + тесты constant-speed/screw/antipodal; существующий `slerp` не ломать без миграции; `Quaternion` — только документированная граница/совместимость (T-082) |
-| **OQ-03** | Scale/shear на суставах | `Motor` — только rigid (rotation+translation), DQS не представляет scale; FBX `Lcl Scaling`/geometric scale | (a) запретить scale на суставах (bake/warn); (b) отдельный `SkinTransform { motor, scale }`; (c) полный affine только LBS | **MVP: (a)** — запрет/предупреждение + bake статического scale в bind; production — (b) при потребности; не расширять `Motor` до affine без ADR |
+| **OQ-03** | Scale/shear на суставах | `Motor` — только rigid (rotation+translation), DQS не представляет scale; FBX `Lcl Scaling`/geometric scale | (a) запретить scale на суставах (bake/warn); (b) отдельный `SkinTransform { motor, scale }`; (c) полный affine только LBS | **На первом этапе: (a)** — запрет/предупреждение + bake статического scale в bind; далее — (b) при потребности; не расширять `Motor` до affine без ADR |
 | **OQ-04** | Какие FBX transforms поддерживать полностью | Наивный `P·T·R·S` неверен для PreRotation/Pivots/Inherit/Geometric; DCC-файлы различаются | (a) только Lcl T/R/S + RotationOrder (остальное typed reject/warn); (b) полный двухстадийный FBX evaluation | **T-062c:** начать с (a)+RotationOrder/axes/units; при появлении фикстур/реальных файлов — (b): PreRotation/PostRotation/pivots/InheritType/Geometric; never silent ignore |
 | **OQ-05** | Что хранит `SkeletonAsset`: только deform joints или все значимые transform nodes | Промежуточные Model/Null/helper/socket нужны для привязок и корректной иерархии; скрытие узлов ломает FBX transforms | (a) только deform; (b) единая иерархия значимых узлов + список deform joints | **(b)**: все значимые трансформационные узлы (включая sockets/helpers) + флаг deform; поиск по хэшу имени на импорте, в кадре — индексы |
 | **OQ-06** | LBS/DQS выбор: глобальный или на уровне binding | Разные материалы/объекты (персонажи, rigid props, cloth, хвосты) требуют разного | (a) глобальный enum; (b) per-SkinBinding/Renderable | **(b)**: `SkinningMode` на `SkinBinding`; дефолт для персонажей DQS, LBS — fallback/совместимость; CPU-эталон оба |
 | **OQ-07** | Время анимации и игровое время | Пауза/диалоги/замедление/обратное воспроизведение/события/root motion vs физика | (a) wall-clock; (b) fixed-step/тики от gameplay; (c) несколько часов | **(b)**: `AnimationPlayer` получает явное время/тик (f64 сек / i64 тики KTime), fixed-step 60 Гц, pause/speed, без `Instant::now()` в sample; независимые UI/cinematic часы — позже |
-| **Q1** | LBS-only для MVP или сразу DQS? | DQS дороже на GPU, но убирает candy-wrapper | LBS-only / оба с флагом | CPU — оба (T-072); GPU LBS (T-074) сразу, GPU DQS (T-076) — предпочтительный путь персонажей |
-| **Q2** | 64 сустава uniform достаточно? | DEMO-003 ~25–45 суставов, production 128+ | 64 / 128 / texture | 64 — MVP с **проверкой** `GL_MAX_VERTEX_UNIFORM_VECTORS`; UBO/texture — при нехватке/128+ |
+| **Q1** | LBS-only на первом этапе или сразу DQS? | DQS дороже на GPU, но убирает candy-wrapper | LBS-only / оба с флагом | CPU — оба (T-072); GPU LBS (T-074) сразу, GPU DQS (T-076) — предпочтительный путь персонажей |
+| **Q2** | 64 сустава uniform достаточно? | DEMO-003 ~25–45 суставов, production 128+ | 64 / 128 / texture | 64 — начальный лимит с **проверкой** `GL_MAX_VERTEX_UNIFORM_VECTORS`; UBO/texture — при нехватке/128+ (не потолок) |
 | **Q3** | Sparse vs dense кривые? | Sparse — меньше данных, binary search; dense — проще выборка | Sparse / dense 30 Hz | Sparse + cursor cache; dense — если профилирование покажет |
-| **Q4** | Cubic/hermite? | FBX cubic есть, у моторов нет касательных | slerp-only / hermite в Lie algebra | MVP: step/linear/slerp/nlerp; cubic — по необходимости (T-073), не блокирует |
-| **Q5** | Scale на суставах? | см. OQ-03 | запрет+bake / SkinTransform / affine | MVP запрет+bake/предупреждение |
+| **Q4** | Cubic/hermite? | FBX cubic есть, у моторов нет касательных | slerp-only / hermite в Lie algebra | На первом этапе: step/linear/slerp/nlerp; cubic — по необходимости (T-073), не блокирует |
+| **Q5** | Scale на суставах? | см. OQ-03 | запрет+bake / SkinTransform / affine | На первом этапе: запрет+bake/предупреждение |
 | **Q6** | f32 vs f64 время? | f32 точен до ~10 мин / длинные катсцены | f32 / f64 время+f32 поза | f64 секунды (или i64 тики) для времени клипа, f32 позы |
 | **Q7** | FBX-скелет раньше glTF? | glTF чище, FBX — DCC-пайплайн | FBX / glTF / параллельно | Сначала FBX-фикстуры/парсер (T-062c..e); glTF — будущий второй импортёр/эталон, не блокирует DEMO-003 |
-| **Q8** | Retargeting/morph нужны DEMO-003? | Герой/NPC на одном скелете, диалоги без facial | да/нет | Нет в MVP (T-077/T-080 — production) |
+| **Q8** | Retargeting/morph нужны DEMO-003? | Герой/NPC на одном скелете, диалоги без facial | да/нет | Нет в DEMO-003 (T-077/T-080 — следующие этапы) |
 | **Q9** | Fixed step 60 Гц или переменный? | Детерминизм/события vs плавность | fixed / variable | Fixed 60 Гц; рендер-интерполяция — позже |
 
 ### 8.2. Рекомендации (итог)
@@ -1597,7 +1605,7 @@ attack без события (урон «по таймеру»); look-at без 
   transform_direction без второго math path; уже есть `MotorTrack`/
   `ga_animation.rs`; CPU/GPU parity тестируемы.
 - **Последствия/риски:** `Motor` не представляет scale/shear (OQ-03:
-  запрет/bake для MVP); GPU DQS требует отдельного шейдерного ядра и
+  запрет/bake на первом этапе); GPU DQS требует отдельного шейдерного ядра и
   строгого layout (T-076); нормализация DQS должна быть формально
   определена и протестирована (OQ-01); текущий `Motor::slerp` — не
   screw-geodesic (OQ-02, T-082); производительность `Motor` vs `mat4` —
@@ -1713,7 +1721,7 @@ attack без события (урон «по таймеру»); look-at без 
       TransformAssociateModel (корректные пространства), Indexes/Weights,
       CP→vertex mapping, AnimationStack/Layer/CurveNode/Curve, Lcl TRS,
       RotationOrder (6 порядков), PreRotation/PostRotation/pivots/
-      InheritType (typed reject/warn на MVP), KTime/сек, UnitScaleFactor,
+      InheritType (typed reject/warn на первом этапе), KTime/сек, UnitScaleFactor,
       axes, sampling, Continuity fix, glTF сравнение, OBJ без скелета.
 - [x] `cat.fbx` фактически разобран: статический меш (нет Skin/Animation;
       `LclScaling=100`, `UnitScaleFactor=1.0`, 4 embedded PNG, 382k CP/1.47M
