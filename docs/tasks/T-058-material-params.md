@@ -1,6 +1,39 @@
 # T-058 — Именованные параметры/текстуры материала + типизированная рефлексия шейдера (JSON)
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:08). P2.
+Статус: done (T-058a принят 30.12.2026 после ревью; GL-биндинг — отдельная
+T-058b; полные гейты — в конце смены). Получено: 2026-12-30 13:09 GMT+3.
+Возвращено: 2026-12-30 13:12 GMT+3. Длительность (факт): 3 мин.
+
+## Результат приёмки (T-058a)
+- `shader.rs`: `ShaderUniformKind` (Float/Vec2/Vec3/Vec4/Int/Bool/Mat2/Mat3/
+  Mat4/Sampler2D/SamplerCube/Other, `from_glsl`/`glsl_name`/Display),
+  `ShaderUniform { name, kind }`, `ShaderReflection.uniform_types` (сортировано/
+  дедуп, согласовано с `uniforms`) + `uniform_kind(name)`;
+  `ShaderError::ConflictingUniformType { name, first, second }`; парсер
+  top-level `uniform [precision] <type> <name>[, ...]` (precision пропускается,
+  массивы/инициализаторы -> базовый тип/имя без `[]`; одинаковый тип в двух
+  stage дедуплицируется, разный — ошибка). 17 тестов `shader::`.
+- `material.rs`: `MaterialValue` (Float/Vec2/Vec3/Vec4/Int/Bool/Mat3/Mat4,
+  finite-валидация, kind()), `MaterialDesc` (name `[A-Za-z0-9_.-]+`,
+  parameters BTreeMap<GLSL id, MaterialValue>, textures BTreeMap<sampler id,
+  slot `[A-Za-z0-9_.-]+`>; лимиты 128/64/16; атомарные set/remove/validate);
+  `validate_against(&ShaderReflection)`: unknown uniform, Other-тип ->
+  UnsupportedUniformType, несовпадение типа -> TypeMismatch {expected,
+  actual}, sampler в parameters и не-sampler в textures ловятся типами;
+  `MaterialError: Display + Error + source + From<JsonError>`; JSON schema 1
+  `{schema:1,name,parameters:{name:{type,value}},textures:{sampler:slot}}`
+  (строгие ключи/типы/длины/конверсия f64->f32/i32/NaN/идентификаторы/
+  слоты/лимиты/дубликаты, детерминированная pretty-сериализация,
+  round-trip всех типов). 12 тестов `material::`.
+- Соглашения/риски: матрицы `Mat2`/sampler в `MaterialValue` отсутствуют
+  намеренно (mat2 -> TypeMismatch expected Mat2, sampler в parameters ->
+  TypeMismatch expected Sampler2D, Other -> UnsupportedUniformType); слоты
+  текстур без `/` (пути — отдельное расширение при необходимости);
+  `from_json` требует все 4 поля schema-1; проверки: `cargo test --lib` —
+  598 passed, `cargo clippy --lib --tests -- -D warnings` — 0 ошибок.
+- Дальше: T-058b — GL-биндинг `MaterialDesc` (custom shader/upload/apply
+  uniforms+textures, native-проверка) и замена/расширение стандартного
+  материала при необходимости.
 Основание: `docs/LEGACY_ANALYSIS.md` (свежие находки 30.12: `render/material.cpp`
 — именованные текстуры/униформы `int/f32/bool/vec3/vec4/mat4`; идея T-058),
 `shader.rs` (рефлексия имён униформов/атрибутов, `ShaderProgram`,

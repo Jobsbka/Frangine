@@ -6,7 +6,7 @@
 //! vertex carries a position and UV pair, and a material supplies albedo plus an optional
 //! texture.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Maximum accepted source size for a single shader stage (256 KiB).
@@ -40,6 +40,15 @@ pub enum ShaderError {
     UnbalancedBraces,
     /// The library already contains a program with this name.
     DuplicateName(String),
+    /// A uniform name is declared with different GLSL types in the same program.
+    ConflictingUniformType {
+        /// Name of the conflicting uniform.
+        name: String,
+        /// Type seen on the first declaration.
+        first: ShaderUniformKind,
+        /// Type seen on the later conflicting declaration.
+        second: ShaderUniformKind,
+    },
 }
 
 impl fmt::Display for ShaderError {
@@ -75,6 +84,14 @@ impl fmt::Display for ShaderError {
             Self::DuplicateName(name) => {
                 write!(f, "shader library already contains program '{name}'")
             }
+            Self::ConflictingUniformType {
+                name,
+                first,
+                second,
+            } => write!(
+                f,
+                "uniform '{name}' is declared with conflicting types {first} and {second}"
+            ),
         }
     }
 }
@@ -112,31 +129,147 @@ impl ShaderProgram {
         validate_source(&self.fragment)
     }
 
-    /// Validate the program and return the sorted, deduplicated uniform and attribute names.
+    /// Validate the program and return sorted, deduplicated typed reflection data.
     ///
     /// Declarations are parsed from top-level statements in both stages; array suffixes and
     /// initializers are ignored, and names are sorted lexicographically for deterministic
-    /// output. Uniforms declared in both stages appear once.
+    /// output. Uniforms declared in both stages appear once and must use the same GLSL type;
+    /// a conflicting redeclaration returns [`ShaderError::ConflictingUniformType`].
     pub fn reflect(&self) -> Result<ShaderReflection, ShaderError> {
         self.validate()?;
-        let mut uniforms = BTreeSet::new();
+        let mut uniforms: BTreeMap<String, ShaderUniformKind> = BTreeMap::new();
         let mut attributes = BTreeSet::new();
         let vertex = strip_comments(&self.vertex)?;
         let fragment = strip_comments(&self.fragment)?;
-        collect_declarations(&vertex, &mut uniforms, &mut attributes);
-        collect_declarations(&fragment, &mut uniforms, &mut attributes);
+        collect_declarations(&vertex, &mut uniforms, &mut attributes)?;
+        collect_declarations(&fragment, &mut uniforms, &mut attributes)?;
+        let uniform_names = uniforms.keys().cloned().collect();
+        let uniform_types = uniforms
+            .into_iter()
+            .map(|(name, kind)| ShaderUniform { name, kind })
+            .collect();
         Ok(ShaderReflection {
-            uniforms: uniforms.into_iter().collect(),
+            uniforms: uniform_names,
             attributes: attributes.into_iter().collect(),
+            uniform_types,
         })
     }
 }
 
-/// Names of uniforms and attributes discovered in a shader program.
+/// GLSL uniform types recognized by shader reflection.
+///
+/// The mapping covers the GLSL 120 scalar, vector, matrix, and sampler types used by the
+/// standard material shaders. Any other declaration type is represented as [`Self::Other`]
+/// so reflection never rejects a syntactically valid declaration it does not model.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ShaderUniformKind {
+    /// `float`
+    Float,
+    /// `vec2`
+    Vec2,
+    /// `vec3`
+    Vec3,
+    /// `vec4`
+    Vec4,
+    /// `int`
+    Int,
+    /// `bool`
+    Bool,
+    /// `mat2`
+    Mat2,
+    /// `mat3`
+    Mat3,
+    /// `mat4`
+    Mat4,
+    /// `sampler2D`
+    Sampler2D,
+    /// `samplerCube`
+    SamplerCube,
+    /// Any GLSL type not modeled by the typed reflection.
+    Other,
+}
+
+impl ShaderUniformKind {
+    /// Map a GLSL type token (for example `vec4` or `sampler2D`) to a uniform kind.
+    ///
+    /// Unrecognized type names map to [`Self::Other`].
+    #[must_use]
+    pub fn from_glsl(type_name: &str) -> Self {
+        match type_name {
+            "float" => Self::Float,
+            "vec2" => Self::Vec2,
+            "vec3" => Self::Vec3,
+            "vec4" => Self::Vec4,
+            "int" => Self::Int,
+            "bool" => Self::Bool,
+            "mat2" => Self::Mat2,
+            "mat3" => Self::Mat3,
+            "mat4" => Self::Mat4,
+            "sampler2D" => Self::Sampler2D,
+            "samplerCube" => Self::SamplerCube,
+            _ => Self::Other,
+        }
+    }
+
+    /// Canonical GLSL type name for this kind, or `other` for [`Self::Other`].
+    #[must_use]
+    pub const fn glsl_name(self) -> &'static str {
+        match self {
+            Self::Float => "float",
+            Self::Vec2 => "vec2",
+            Self::Vec3 => "vec3",
+            Self::Vec4 => "vec4",
+            Self::Int => "int",
+            Self::Bool => "bool",
+            Self::Mat2 => "mat2",
+            Self::Mat3 => "mat3",
+            Self::Mat4 => "mat4",
+            Self::Sampler2D => "sampler2D",
+            Self::SamplerCube => "samplerCube",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for ShaderUniformKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.glsl_name())
+    }
+}
+
+/// A reflected uniform name paired with its GLSL type.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ShaderUniform {
+    /// Declared uniform name.
+    pub name: String,
+    /// Declared GLSL type.
+    pub kind: ShaderUniformKind,
+}
+
+/// Names and types of uniforms and attribute names discovered in a shader program.
+///
+/// `uniform_types` is sorted by name and deduplicated, and `uniforms` always equals the
+/// names of `uniform_types` in the same order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShaderReflection {
+    /// Sorted, deduplicated uniform names (mirrors `uniform_types`).
     pub uniforms: Vec<String>,
+    /// Sorted, deduplicated attribute names.
     pub attributes: Vec<String>,
+    /// Sorted, deduplicated typed uniforms.
+    pub uniform_types: Vec<ShaderUniform>,
+}
+
+impl ShaderReflection {
+    /// Look up the reflected GLSL type of `name`, or `None` when it is not declared.
+    #[must_use]
+    pub fn uniform_kind(&self, name: &str) -> Option<ShaderUniformKind> {
+        self.uniform_types
+            .binary_search_by(|uniform| uniform.name.as_str().cmp(name))
+            .ok()
+            .and_then(|index| self.uniform_types.get(index))
+            .map(|uniform| uniform.kind)
+    }
 }
 
 /// Deterministic registry of named shader programs backed by a `BTreeMap`.
@@ -480,9 +613,9 @@ fn validate_braces(stripped: &str) -> Result<(), ShaderError> {
 
 fn collect_declarations(
     stripped: &str,
-    uniforms: &mut BTreeSet<String>,
+    uniforms: &mut BTreeMap<String, ShaderUniformKind>,
     attributes: &mut BTreeSet<String>,
-) {
+) -> Result<(), ShaderError> {
     let body = strip_directives(stripped);
     let tokens = tokenize(&body);
     let mut depth: usize = 0;
@@ -503,13 +636,14 @@ fn collect_declarations(
                 }
             }
             ";" if depth == 0 => {
-                parse_declaration(&statement, uniforms, attributes);
+                parse_declaration(&statement, uniforms, attributes)?;
                 statement.clear();
             }
             _ if depth == 0 => statement.push(text),
             _ => {}
         }
     }
+    Ok(())
 }
 
 fn strip_directives(stripped: &str) -> String {
@@ -550,21 +684,79 @@ fn tokenize(source: &str) -> Vec<String> {
 
 fn parse_declaration(
     tokens: &[&str],
-    uniforms: &mut BTreeSet<String>,
+    uniforms: &mut BTreeMap<String, ShaderUniformKind>,
     attributes: &mut BTreeSet<String>,
-) {
+) -> Result<(), ShaderError> {
     if tokens.len() < 3 {
-        return;
+        return Ok(());
     }
-    let target = match tokens[0] {
-        "uniform" => uniforms,
-        "attribute" => attributes,
-        _ => return,
+    match tokens[0] {
+        "uniform" => parse_uniform(tokens, uniforms),
+        "attribute" => {
+            if is_identifier(tokens[1]) {
+                parse_declared_names(tokens, 2, |name| {
+                    attributes.insert(name.to_owned());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Parse `uniform [precision] <type> <name>[, <name2>]...`.
+///
+/// Precision qualifiers (`highp`, `mediump`, `lowp`) are skipped, array suffixes and
+/// initializers are ignored, and array uniforms are reflected with their base element type.
+/// A name declared again with a different kind is a hard error.
+fn parse_uniform(
+    tokens: &[&str],
+    uniforms: &mut BTreeMap<String, ShaderUniformKind>,
+) -> Result<(), ShaderError> {
+    let Some(&first) = tokens.get(1) else {
+        return Ok(());
     };
-    if !is_identifier(tokens[1]) {
-        return;
+    if !is_identifier(first) {
+        return Ok(());
     }
-    let mut index = 2;
+    let (type_name, names_start) = if is_precision_qualifier(first) {
+        let Some(&next) = tokens.get(2) else {
+            return Ok(());
+        };
+        if !is_identifier(next) {
+            return Ok(());
+        }
+        (next, 3)
+    } else {
+        (first, 2)
+    };
+    let kind = ShaderUniformKind::from_glsl(type_name);
+    parse_declared_names(tokens, names_start, |name| {
+        if let Some(&existing) = uniforms.get(name) {
+            if existing != kind {
+                return Err(ShaderError::ConflictingUniformType {
+                    name: name.to_owned(),
+                    first: existing,
+                    second: kind,
+                });
+            }
+        } else {
+            uniforms.insert(name.to_owned(), kind);
+        }
+        Ok(())
+    })
+}
+
+fn is_precision_qualifier(token: &str) -> bool {
+    matches!(token, "highp" | "mediump" | "lowp")
+}
+
+fn parse_declared_names(
+    tokens: &[&str],
+    mut index: usize,
+    mut on_name: impl FnMut(&str) -> Result<(), ShaderError>,
+) -> Result<(), ShaderError> {
     while index < tokens.len() {
         let Some(&name) = tokens.get(index) else {
             break;
@@ -598,13 +790,14 @@ fn parse_declaration(
                 index += 1;
             }
         }
-        target.insert(name.to_owned());
+        on_name(name)?;
         if tokens.get(index) == Some(&",") {
             index += 1;
         } else {
             break;
         }
     }
+    Ok(())
 }
 
 fn skip_whitespace(bytes: &[u8], index: &mut usize) {
@@ -1038,5 +1231,201 @@ void main() {
         assert_eq!(error, ShaderError::MissingVersion);
         assert!(library.is_empty());
         assert!(library.get("broken").is_none());
+    }
+
+    fn uniform_types(program: &ShaderProgram) -> Vec<(String, ShaderUniformKind)> {
+        let reflection = program.reflect().unwrap();
+        assert_eq!(
+            reflection.uniforms.len(),
+            reflection.uniform_types.len(),
+            "uniform names and typed uniforms must stay in sync"
+        );
+        for (name, uniform) in reflection.uniforms.iter().zip(&reflection.uniform_types) {
+            assert_eq!(name, &uniform.name);
+            assert_eq!(
+                reflection.uniform_kind(name),
+                Some(uniform.kind),
+                "uniform_kind must find every reflected uniform"
+            );
+        }
+        assert_eq!(reflection.uniform_kind("u_missing"), None);
+        reflection
+            .uniform_types
+            .into_iter()
+            .map(|uniform| (uniform.name, uniform.kind))
+            .collect()
+    }
+
+    #[test]
+    fn standard_shader_reflection_reports_typed_uniforms() {
+        let untextured = uniform_types(&standard_material_shader(false));
+        assert_eq!(
+            untextured,
+            vec![
+                ("u_albedo".to_owned(), ShaderUniformKind::Vec4),
+                ("u_model".to_owned(), ShaderUniformKind::Mat4),
+                ("u_projection".to_owned(), ShaderUniformKind::Mat4),
+                ("u_view".to_owned(), ShaderUniformKind::Mat4),
+            ]
+        );
+
+        let textured = uniform_types(&standard_material_shader(true));
+        assert_eq!(
+            textured,
+            vec![
+                ("u_albedo".to_owned(), ShaderUniformKind::Vec4),
+                ("u_model".to_owned(), ShaderUniformKind::Mat4),
+                ("u_projection".to_owned(), ShaderUniformKind::Mat4),
+                ("u_texture".to_owned(), ShaderUniformKind::Sampler2D),
+                ("u_use_texture".to_owned(), ShaderUniformKind::Int),
+                ("u_view".to_owned(), ShaderUniformKind::Mat4),
+            ]
+        );
+    }
+
+    #[test]
+    fn lit_shader_reflection_reports_typed_uniforms() {
+        let untextured = uniform_types(&standard_material_shader_lit(false));
+        assert_eq!(
+            untextured,
+            vec![
+                ("u_albedo".to_owned(), ShaderUniformKind::Vec4),
+                ("u_ambient".to_owned(), ShaderUniformKind::Vec3),
+                ("u_light_color".to_owned(), ShaderUniformKind::Vec3),
+                ("u_light_dir".to_owned(), ShaderUniformKind::Vec3),
+                ("u_model".to_owned(), ShaderUniformKind::Mat4),
+                ("u_projection".to_owned(), ShaderUniformKind::Mat4),
+                ("u_view".to_owned(), ShaderUniformKind::Mat4),
+            ]
+        );
+
+        let textured = uniform_types(&standard_material_shader_lit(true));
+        assert_eq!(
+            textured,
+            vec![
+                ("u_albedo".to_owned(), ShaderUniformKind::Vec4),
+                ("u_ambient".to_owned(), ShaderUniformKind::Vec3),
+                ("u_light_color".to_owned(), ShaderUniformKind::Vec3),
+                ("u_light_dir".to_owned(), ShaderUniformKind::Vec3),
+                ("u_model".to_owned(), ShaderUniformKind::Mat4),
+                ("u_projection".to_owned(), ShaderUniformKind::Mat4),
+                ("u_texture".to_owned(), ShaderUniformKind::Sampler2D),
+                ("u_use_texture".to_owned(), ShaderUniformKind::Int),
+                ("u_view".to_owned(), ShaderUniformKind::Mat4),
+            ]
+        );
+    }
+
+    #[test]
+    fn reflection_handles_precision_arrays_initializers_and_other_types() {
+        let vertex = "\
+#version 120
+uniform highp float u_scale, u_bias;
+uniform mediump vec3 u_dir, u_axis;
+uniform lowp bool u_flag;
+uniform highp sampler2D u_tex;
+uniform samplerCube u_cube;
+uniform mat2 u_m2;
+uniform mat3 u_m3;
+uniform mat4 u_m4;
+uniform int u_i;
+uniform vec2 u_v2;
+uniform ivec2 u_unknown;
+uniform vec4 u_palette[4];
+uniform vec4 u_initialized = vec4(1.0, 2.0, 3.0, 4.0);
+void main() {
+    gl_Position = vec4(0.0);
+}
+";
+        let fragment = "\
+#version 120
+uniform highp float u_scale;
+uniform vec3 u_shared;
+void main() {
+    gl_FragColor = vec4(u_shared, u_scale);
+}
+";
+        let program = ShaderProgram::new("typed", vertex, fragment);
+        let reflection = program.reflect().unwrap();
+        let expected = vec![
+            ("u_axis".to_owned(), ShaderUniformKind::Vec3),
+            ("u_bias".to_owned(), ShaderUniformKind::Float),
+            ("u_cube".to_owned(), ShaderUniformKind::SamplerCube),
+            ("u_dir".to_owned(), ShaderUniformKind::Vec3),
+            ("u_flag".to_owned(), ShaderUniformKind::Bool),
+            ("u_i".to_owned(), ShaderUniformKind::Int),
+            ("u_initialized".to_owned(), ShaderUniformKind::Vec4),
+            ("u_m2".to_owned(), ShaderUniformKind::Mat2),
+            ("u_m3".to_owned(), ShaderUniformKind::Mat3),
+            ("u_m4".to_owned(), ShaderUniformKind::Mat4),
+            ("u_palette".to_owned(), ShaderUniformKind::Vec4),
+            ("u_scale".to_owned(), ShaderUniformKind::Float),
+            ("u_shared".to_owned(), ShaderUniformKind::Vec3),
+            ("u_tex".to_owned(), ShaderUniformKind::Sampler2D),
+            ("u_unknown".to_owned(), ShaderUniformKind::Other),
+            ("u_v2".to_owned(), ShaderUniformKind::Vec2),
+        ];
+        assert_eq!(
+            reflection
+                .uniform_types
+                .iter()
+                .map(|u| (u.name.clone(), u.kind))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            reflection.uniforms,
+            expected
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reflection.uniform_kind("u_unknown"),
+            Some(ShaderUniformKind::Other)
+        );
+        assert_eq!(reflection.uniform_kind("u_nope"), None);
+        assert_eq!(ShaderUniformKind::from_glsl("vec4").glsl_name(), "vec4");
+        assert_eq!(ShaderUniformKind::from_glsl("ivec4").glsl_name(), "other");
+    }
+
+    #[test]
+    fn reflection_rejects_conflicting_uniform_types() {
+        let cross_stage = ShaderProgram::new(
+            "conflict",
+            "#version 120\nuniform vec4 u_shared;\nvoid main() {}",
+            "#version 120\nuniform float u_shared;\nvoid main() {}",
+        );
+        assert_eq!(
+            cross_stage.reflect().unwrap_err(),
+            ShaderError::ConflictingUniformType {
+                name: "u_shared".to_owned(),
+                first: ShaderUniformKind::Vec4,
+                second: ShaderUniformKind::Float,
+            }
+        );
+
+        let same_stage = ShaderProgram::new(
+            "conflict-same-stage",
+            "#version 120\nuniform mat4 u_m;\nuniform sampler2D u_m;\nvoid main() {}",
+            "#version 120\nvoid main() {}",
+        );
+        assert_eq!(
+            same_stage.reflect().unwrap_err(),
+            ShaderError::ConflictingUniformType {
+                name: "u_m".to_owned(),
+                first: ShaderUniformKind::Mat4,
+                second: ShaderUniformKind::Sampler2D,
+            }
+        );
+        assert_eq!(
+            ShaderError::ConflictingUniformType {
+                name: "u_m".to_owned(),
+                first: ShaderUniformKind::Mat4,
+                second: ShaderUniformKind::Sampler2D,
+            }
+            .to_string(),
+            "uniform 'u_m' is declared with conflicting types mat4 and sampler2D"
+        );
     }
 }

@@ -75,7 +75,8 @@
 | T-037 | Собственный shader DSL/компилятор в духе .asc/altona | P2 | todo | — | ADR-009 |
 | T-038 | Плагины/extension API | P2 | todo | — | Идея ArxCore |
 | T-039 | Сжатие/упаковка ассетов | P2 | todo | — | Идея packfile/kkrunchy |
-| T-058 | Именованные параметры/текстуры материала + рефлексия `shader.rs` (идея легаси `render/material.cpp`; типизированные uniforms, лимиты, сериализация) | P2 | in-progress | `docs/tasks/T-058-material-params.md` | Субагент 30.12.2026 13:08 GMT+3; T-058a (typed reflection + MaterialDesc + JSON), GL-биндинг — T-058b |
+| T-058 | Именованные параметры/текстуры материала + рефлексия `shader.rs` (идея легаси `render/material.cpp`; типизированные uniforms, лимиты, сериализация) | P2 | done | `docs/tasks/T-058-material-params.md` | T-058a принят 30.12.2026 (598 lib-тестов); GL-биндинг — T-058b |
+| T-058b | GL-биндинг `MaterialDesc`: custom shader, установка uniforms/textures по рефлексии, native-проверка | P2 | todo | — | Зависит от T-058a; после T-031/T-037 |
 
 ## Завершённые задачи
 
