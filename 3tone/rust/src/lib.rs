@@ -33,6 +33,7 @@ pub mod audio_graph;
 pub mod audio_nodes;
 pub mod baking;
 pub mod compress;
+pub mod dialogue;
 pub mod dsp;
 pub mod examples;
 pub mod execution;

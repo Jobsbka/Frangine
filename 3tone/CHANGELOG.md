@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Dialogue system (`dialogue.rs`, T-065): strict JSON schema via own
+  `json.rs`, `DialogueGraph`/`DialogueSession`/`DialogueState` with
+  conditions (`flag`/`not`/`all`/`any`/`var_compare`/`has_item`), effects
+  (`set_flag`/`set_var`/`add_var`/`give_item`/`take_item`/`emit_event`),
+  cached `DialogueView`, transactional transitions, events and headless tests.
 - FBX materials and embedded textures (`fbx.rs`, T-062b): `FbxMaterial`,
   `FbxMaterialTexture`, zero-copy `FbxBlobRef`/`blob_bytes`,
   `parse_fbx_materials` with Material/Texture/Video/Content parsing,

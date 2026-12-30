@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::assets::{MeshAsset, TextureAsset, Vertex3};
+use crate::ga::Motor;
 use crate::game::{GameApplication, GameHost, GameLoop, GameLoopError};
 use crate::input::{InputBackend, InputEvent, InputSnapshot};
 use crate::platform::{GraphicsContext, PlatformError, Window};
 use crate::profile::FrameProfiler;
-use crate::ga::Motor;
 use crate::render::{identity, Camera, CommandBuffer, DrawCommand, Material, Renderer};
 use crate::resource::{ResourceArena, ResourceHandle};
 use crate::skinning::SkinWeights;

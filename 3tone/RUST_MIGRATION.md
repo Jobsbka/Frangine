@@ -47,6 +47,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Animation clips (`animation.rs`, T-073): `AnimationClip`/`Track`/keys, f64 timeline, Step/Linear/Slerp/Nlerp sampling, loop modes, `AnimationPlayer` cursor cache and fixed-step playback.
 - GPU LBS skinning (T-074): `standard_material_shader_skinned_lit`, `DrawSkinned`, skinned mesh/palette resources, GL+headless backends and platform forwarding; live-verified on RTX 3060.
 - FBX materials/textures (`fbx.rs`, T-062b): `parse_fbx_materials`, `FbxMaterial`/`FbxMaterialTexture`/`FbxBlobRef`/`blob_bytes` (zero-copy embedded PNG blobs, PBR slot links, limits), verified on `cat.fbx`.
+- Dialogue system (`dialogue.rs`, T-065): strict JSON schema, conditions/effects, deterministic state and transactional `DialogueSession` with cached view.
 - GA UI geometry adapter (`ui_ga.rs`): `GaUiPoint`/`GaUiRect`/`GaUiTransform`/`GaUiClip` with Motor-based rigid transforms, documented dilation for scale, hit-testing via inverse GA transform (T-053).
 - GA graph integration (`runtime.rs`, `nodes.rs`): `Value::GaValue`/`Value::GaField` and kernels `GaFieldSample`/`GaValueFromPga3d`/`GaValueToPga3d`/`GaFieldRole`.
 - UI core foundation (`ui_core.rs`, UI-050): deterministic `UiId`, `UiInput`/`UiEvent`, `UiMemory`, geometry/themes, `UiDrawList` with ordered batches/clip stack/texture requests/side effects, `UiRouter` (headless tests).

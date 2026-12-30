@@ -1,6 +1,46 @@
 # T-065 — Диалоговая система: JSON-схема, детерминированный state machine, условия/эффекты
 
-Статус: todo (готово к передаче бесплатному субагенту 30.12.2026 14:45). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 14:44 GMT+3. Возвращено: 2026-12-30 15:03 GMT+3.
+Длительность (факт): 19 мин (бесплатная модель
+`opencode/deepseek-v4.1-flash-free#max`).
+
+## Результат приёмки (T-065)
+- `dialogue.rs` (новый модуль, `pub mod dialogue;` в `lib.rs`):
+  `DIALOGUE_SCHEMA_VERSION=1`, лимиты `MAX_DIALOGUE_NODES=1024`,
+  `MAX_DIALOGUE_CHOICES=16`, `MAX_DIALOGUE_LINES=32`,
+  `MAX_DIALOGUE_TEXT_CHARS=2048`, `MAX_DIALOGUE_CONDITION_DEPTH=16`,
+  `MAX_DIALOGUE_EFFECTS=32`, `MAX_DIALOGUE_VARIABLES/FLAGS/ITEMS=1024`,
+  `MAX_DIALOGUE_NAME_CHARS=128`.
+- Строгая JSON-схема через `crate::json` (`DialogueGraph::from_json`/
+  `to_json`, round-trip, неизвестные поля/типы отклоняются, version!=1 ->
+  UnsupportedVersion); граф/узлы (`speaker`, `portrait`, `lines`, `next`,
+  `choices`, `on_enter`) + `DialogueChoice` (text/next/condition/effects);
+  условия `flag`/`not`/`all`/`any`/`var_compare` (Eq..Ge)/`has_item`;
+  эффекты `set_flag`/`set_var`/`add_var`/`give_item`/`take_item`/
+  `emit_event`; `DialogueError` (Debug/Clone/PartialEq/Display+Error+
+  source) со всеми вариантами, без паник.
+- `DialogueState` (BTreeMap flags/vars/items, лимиты, flag/set_flag/var/
+  set_var/add_var/item_count/give_item/take_item, Default), `DialogueEvent`,
+  `DialogueOutcome`, `DialogueStep { events, outcome }`, `DialogueChoiceView`,
+  `DialogueView` (кэшируется), `DialogueSession::new(graph, state)` (start-
+  узел, on_enter эффекты/события, кэш view), `advance_page`,
+  `select_choice` (проверка last page/индекса/условия; unavailable ->
+  ChoiceUnavailable без мутаций), `restart`/`restart_with_state`,
+  `view()/state()/graph()/node_id()/is_ended()/is_awaiting_choice()`;
+  транзакционные переходы/ошибки, детерминизм (BTreeMap, без времени/
+  случайности), события не дублируются при чтении view.
+- 52 теста `dialogue::`: JSON round-trip/строгие ошибки/лимиты, все условия
+  и эффекты, state/лимиты/rollback, сессия (страницы/выборы/циклы/
+  restart/state между диалогами/view/события), детерминизм 100 повторов,
+  Display/Error/source; `cargo test --lib dialogue::` — 52 passed;
+  `cargo test --lib` — 806 passed; `cargo clippy --lib --tests -- -D
+  warnings` — 0; rustfmt ok.
+- Риски/замечания: модуль крупный (~5.6k строк с тестами) — при развитии
+  UI-виджета/локализации/квестов выделять подмодули; UI-диалог (текст/
+  портреты/выбор мышью/клавиатурой) — T-065b/DEMO-003; `DialogueSession`
+  владеет графом (клонирование графа на сессию; для многих NPC —
+  шарить `Arc`/`Rc` или добавить `new_shared` при необходимости).
 Основание: обратная связь владельца по DEMO-003 («маленький проект с
 персонажами, диалоговой системой, в стиле изометрической RPG»),
 `docs/DEMOS.md`, `docs/ANIMATION_RESEARCH.md` (не-MVP, production-grade),
