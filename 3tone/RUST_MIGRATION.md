@@ -51,6 +51,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - FBX skinning (`fbx.rs`, T-062d): `parse_fbx_skinning`, `FbxSkin`/`FbxCluster`/`FbxSkinningType`/`FbxLinkMode`, `FbxMesh::control_point_indices` (CP→vertex remap for UV splits/fans); verified on real `cat.fbx` (0 skins, 1.47M vertices mapped to 382,588 CPs).
 - Dialogue system (`dialogue.rs`, T-065): strict JSON schema, conditions/effects, deterministic state and transactional `DialogueSession` with cached view.
 - Particle system (`particles.rs`, T-063, Arena Agent): deterministic CPU simulation on GA emitter motors, preallocated pool, allocation-free update, typed config/errors and render-instance extraction.
+- Isometric world core (`iso_world.rs`, T-066a, Arena Agent + fixes): TileMap/doors, grid/world/isometric transforms, A* pathfinding, IsoWorld entities, collision/sliding movement with GA facing, interaction queries (NPC/door/item).
 - GA UI geometry adapter (`ui_ga.rs`): `GaUiPoint`/`GaUiRect`/`GaUiTransform`/`GaUiClip` with Motor-based rigid transforms, documented dilation for scale, hit-testing via inverse GA transform (T-053).
 - GA graph integration (`runtime.rs`, `nodes.rs`): `Value::GaValue`/`Value::GaField` and kernels `GaFieldSample`/`GaValueFromPga3d`/`GaValueToPga3d`/`GaFieldRole`.
 - UI core foundation (`ui_core.rs`, UI-050): deterministic `UiId`, `UiInput`/`UiEvent`, `UiMemory`, geometry/themes, `UiDrawList` with ordered batches/clip stack/texture requests/side effects, `UiRouter` (headless tests).
