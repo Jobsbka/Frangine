@@ -13,6 +13,8 @@ pub enum TypeError {
     UnknownConversion { source: String, destination: String },
     InvalidValue { expected: String, actual: String },
     ConversionFailed(String),
+    InvalidTypeName(String),
+    DuplicateConversion { source: String, destination: String },
 }
 impl fmt::Display for TypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -25,6 +27,14 @@ impl fmt::Display for TypeError {
                 write!(f, "converter expected {expected}, received {actual}")
             }
             Self::ConversionFailed(error) => write!(f, "value conversion failed: {error}"),
+            Self::InvalidTypeName(name) => write!(f, "invalid conversion type name {name:?}"),
+            Self::DuplicateConversion {
+                source,
+                destination,
+            } => write!(
+                f,
+                "conversion from {source} to {destination} is already registered"
+            ),
         }
     }
 }
@@ -42,21 +52,25 @@ impl Default for TypeRegistry {
         let mut registry = Self {
             converters: BTreeMap::new(),
         };
-        registry.register("integer", "number", |value| match value {
-            Value::Integer(number) => Ok(Value::Number(*number as f64)),
-            other => Err(format!("expected integer, got {}", other.type_name())),
-        });
-        registry.register("number", "integer", |value| match value {
-            Value::Number(number)
-                if number.is_finite()
-                    && *number >= i64::MIN as f64
-                    && *number < 9_223_372_036_854_775_808.0 =>
-            {
-                Ok(Value::Integer(*number as i64))
-            }
-            Value::Number(_) => Err("number is outside the finite integer range".into()),
-            other => Err(format!("expected number, got {}", other.type_name())),
-        });
+        registry
+            .register("integer", "number", |value| match value {
+                Value::Integer(number) => Ok(Value::Number(*number as f64)),
+                other => Err(format!("expected integer, got {}", other.type_name())),
+            })
+            .expect("built-in integer->number conversion must be valid");
+        registry
+            .register("number", "integer", |value| match value {
+                Value::Number(number)
+                    if number.is_finite()
+                        && *number >= i64::MIN as f64
+                        && *number < 9_223_372_036_854_775_808.0 =>
+                {
+                    Ok(Value::Integer(*number as i64))
+                }
+                Value::Number(_) => Err("number is outside the finite integer range".into()),
+                other => Err(format!("expected number, got {}", other.type_name())),
+            })
+            .expect("built-in number->integer conversion must be valid");
         registry
     }
 }
@@ -72,11 +86,27 @@ impl TypeRegistry {
         source: impl Into<String>,
         destination: impl Into<String>,
         converter: F,
-    ) where
+    ) -> Result<(), TypeError>
+    where
         F: Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
     {
-        self.converters
-            .insert((source.into(), destination.into()), Arc::new(converter));
+        let source = source.into();
+        let destination = destination.into();
+        if source.trim().is_empty() {
+            return Err(TypeError::InvalidTypeName(source));
+        }
+        if destination.trim().is_empty() {
+            return Err(TypeError::InvalidTypeName(destination));
+        }
+        let key = (source.clone(), destination.clone());
+        if self.converters.contains_key(&key) {
+            return Err(TypeError::DuplicateConversion {
+                source,
+                destination,
+            });
+        }
+        self.converters.insert(key, Arc::new(converter));
+        Ok(())
     }
 
     #[must_use]
@@ -132,10 +162,29 @@ mod tests {
     #[test]
     fn custom_converter_must_produce_declared_destination_type() {
         let mut types = TypeRegistry::new();
-        types.register("text", "bool", |_| Ok(Value::Integer(1)));
+        types
+            .register("text", "bool", |_| Ok(Value::Integer(1)))
+            .unwrap();
         assert!(matches!(
             types.convert(&Value::Text("true".into()), "bool"),
             Err(TypeError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn register_rejects_empty_names_and_duplicates() {
+        let mut types = TypeRegistry::new();
+        assert!(matches!(
+            types.register("", "number", |_| Ok(Value::Number(0.0))),
+            Err(TypeError::InvalidTypeName(_))
+        ));
+        assert!(matches!(
+            types.register("number", "   ", |_| Ok(Value::Integer(0))),
+            Err(TypeError::InvalidTypeName(_))
+        ));
+        assert!(matches!(
+            types.register("integer", "number", |_| Ok(Value::Number(0.0))),
+            Err(TypeError::DuplicateConversion { .. })
         ));
     }
 }

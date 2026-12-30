@@ -67,6 +67,83 @@ impl Value {
         }
     }
 
+    /// Validate that numeric payload is finite (no NaN/Inf).
+    ///
+    /// This is a boundary guard for node parameters and runtime values. Non-numeric
+    /// variants are accepted.
+    pub fn validate_finite(&self) -> Result<(), String> {
+        match self {
+            Self::Bool(_)
+            | Self::Integer(_)
+            | Self::Text(_)
+            | Self::Bytes(_)
+            | Self::Texture(_)
+            | Self::Mesh(_)
+            | Self::GaField(_) => Ok(()),
+            Self::Number(value) => {
+                if value.is_finite() {
+                    Ok(())
+                } else {
+                    Err("number value must be finite".into())
+                }
+            }
+            Self::Vector2(values) => {
+                if values.iter().all(|value| value.is_finite()) {
+                    Ok(())
+                } else {
+                    Err("vec2 value must be finite".into())
+                }
+            }
+            Self::Vector3(values) => {
+                if values.iter().all(|value| value.is_finite()) {
+                    Ok(())
+                } else {
+                    Err("vec3 value must be finite".into())
+                }
+            }
+            Self::Quaternion(values) => {
+                if values.iter().all(|value| value.is_finite()) {
+                    Ok(())
+                } else {
+                    Err("quaternion value must be finite".into())
+                }
+            }
+            Self::Matrix4(values) => {
+                if values.iter().all(|value| value.is_finite()) {
+                    Ok(())
+                } else {
+                    Err("matrix4 value must be finite".into())
+                }
+            }
+            Self::Pga3d(value) => {
+                if value.coefficients().iter().all(|value| value.is_finite()) {
+                    Ok(())
+                } else {
+                    Err("pga3d value must be finite".into())
+                }
+            }
+            Self::Motor(value) => {
+                if value.coefficients().iter().all(|value| value.is_finite()) {
+                    Ok(())
+                } else {
+                    Err("motor value must be finite".into())
+                }
+            }
+            Self::GaValue(value) => {
+                if value
+                    .value()
+                    .coefficients()
+                    .iter()
+                    .all(|coeff| coeff.is_finite())
+                {
+                    Ok(())
+                } else {
+                    Err("ga_value must be finite".into())
+                }
+            }
+        }
+    }
+
     /// Convert to a portable JSON value using an explicit tagged representation so
     /// integer, float, vector, byte, and GA values round-trip without coercion.
     ///

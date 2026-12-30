@@ -18,6 +18,18 @@
 //! skinning data is extracted but not converted into runtime
 //! `SkinWeights`/`SkeletonAsset` values).
 //!
+//! # Reusing a parsed document
+//!
+//! [`parse_fbx_document`] parses and validates the binary container once into
+//! a [`FbxDocument`]. [`parse_fbx_materials_from_document`],
+//! [`parse_fbx_global_settings_from_document`],
+//! [`parse_fbx_hierarchy_from_document`], [`parse_fbx_meshes_from_document`],
+//! and [`parse_fbx_skinning_from_document`] extract their data from that
+//! shared tree; the corresponding `parse_fbx_*` functions remain equivalent
+//! wrappers around `parse_fbx_document` + `*_from_document`.
+//! [`crate::fbx_rig::parse_fbx_rig`] parses a rigged file with a single
+//! document pass.
+//!
 //! # Supported binary layout
 //!
 //! - Node headers for versions below `7500` use 32-bit `end_offset`,
@@ -99,8 +111,12 @@
 //!
 //! Each `Cluster` stores `Indexes` (`int[]`, control point indices),
 //! `Weights` (`double[]`), `Transform` (`double[16]`), `TransformLink`
-//! (`double[16]`), and optional `TransformAssociateModel` (`double[16]`). Both
-//! `Indexes` and `Weights` must be present with equal lengths; indices must be
+//! (`double[16]`), and optional `TransformAssociateModel` (`double[16]`). A
+//! cluster with neither `Indexes` nor `Weights` (for example Blender's empty
+//! non-deforming `root` cluster that still carries bind matrices) yields empty
+//! vectors; if only one is present, both are malformed, or their lengths
+//! differ, [`FbxError::InvalidCluster`] is returned. When both are present
+//! they must have equal lengths; indices must be
 //! non-negative, unique within the cluster, and below the owning `Geometry`'s
 //! control point count (`Vertices.len() / 3`); weights must be finite and
 //! non-negative (values above one are preserved for `Normalize` handling
@@ -138,11 +154,14 @@
 //!
 //! Connections are `Connections` `C` records of kind `"OO"`:
 //! `Skin -> Geometry`, `Cluster -> Skin`, and `Cluster -> Model` (child id ->
-//! parent id). Other `OO` links and all non-`OO` links are ignored. Exact
-//! duplicate `OO` links are idempotent; distinct multiple parents for one
-//! `Skin` or `Cluster`, a link to a known object of the wrong type, or a
-//! `Skin` link to an unknown parent return [`FbxError::InvalidSkinConnection`];
-//! a `Cluster` link to an unknown id returns [`FbxError::UnknownClusterLink`].
+//! parent id). Blender exports the cluster-to-model link in the reverse
+//! direction (`Model -> Cluster`); a known `Model` child of a `Cluster` parent
+//! is accepted as that cluster's `link_model_id` as well. Other `OO` links and
+//! all non-`OO` links are ignored. Exact duplicate `OO` links are idempotent;
+//! distinct multiple parents for one `Skin` or `Cluster`, a link to a known
+//! object of the wrong type, or a `Skin` link to an unknown parent return
+//! [`FbxError::InvalidSkinConnection`]; a `Cluster` link to an unknown id
+//! returns [`FbxError::UnknownClusterLink`].
 //! A `Skin` without a `Geometry` link returns
 //! [`FbxError::SkinMissingGeometry`], a `Cluster` without a `Skin` link
 //! returns [`FbxError::ClusterMissingSkin`], and two `Skin` objects linked to
@@ -208,9 +227,11 @@
 //! `Connections` `OO` records whose child id is a model link that model to its
 //! parent model (child -> parent); `OP` records and `OO` records whose child
 //! is not a model (for example `Geometry -> Model` or `NodeAttribute -> Model`)
-//! are ignored. Parent id `0` denotes the FBX scene root and leaves the model
-//! as a root (`parent = None`); any other parent link must reference an
-//! existing model ([`FbxError::UnknownParent`]). Model ids must be unique
+//! are ignored. An `OO` record from a model to a known non-model object (for
+//! example Blender's `LimbNode -> Cluster` binding link) is also ignored so it
+//! is not mistaken for a hierarchy parent. Parent id `0` denotes the FBX scene
+//! root and leaves the model as a root (`parent = None`); a parent link to an
+//! unknown id returns [`FbxError::UnknownParent`]. Model ids must be unique
 //! ([`FbxError::DuplicateModelId`]), each model may have at most one parent
 //! link ([`FbxError::MultipleParents`]), and cycles (self, mutual, or longer)
 //! return [`FbxError::HierarchyCycle`]. Multiple roots are valid. A file
@@ -231,7 +252,10 @@
 //! (default pre/post rotations, offsets, pivots, and geometric properties,
 //! unit scaling, and `InheritType = 0`) into a GA [`Motor`]; advanced
 //! transforms and non-unit scaling return [`FbxError::UnsupportedTransform`]
-//! rather than being silently discarded. [`euler_degrees_to_motor`] converts
+//! rather than being silently discarded. For transforms that are simple up to
+//! export rounding noise, [`FbxTransform::is_simple_with_tolerance`] and
+//! [`FbxModel::local_rigid_motor_with_tolerance`] apply the same rules with a
+//! bounded absolute tolerance. [`euler_degrees_to_motor`] converts
 //! Euler degrees for the six fixed-axis [`FbxRotationOrder`] orders;
 //! `SphericXyz` returns [`FbxError::UnsupportedRotationOrder`].
 
@@ -1256,6 +1280,39 @@ impl FbxTransform {
             && self.geometric_scaling == ONE
             && self.inheritance_type == 0
     }
+
+    /// Whether this is a simple rigid TRS transform up to `tolerance`.
+    ///
+    /// Compares each scaling component against `1.0` and each advanced
+    /// rotation/offset/pivot/geometric component against `0.0` (or `1.0` for
+    /// `GeometricScaling`) with absolute tolerance `tolerance`. This handles
+    /// float32 export noise such as Blender writing `Lcl Scaling` within a few
+    /// `1e-6` of `1.0`. Blender also writes `InheritType = 1` (`RSrs`) on every
+    /// model by default; because a rigid [`Motor`] has no scale/shear, all
+    /// valid inheritance modes (`0..=2`) behave identically when the local
+    /// scaling is unit within tolerance, so the tolerance variant accepts them
+    /// while exact [`Self::is_simple`] still requires `InheritType = 0`. A
+    /// negative or non-finite tolerance returns `false`.
+    #[must_use]
+    pub fn is_simple_with_tolerance(&self, tolerance: f32) -> bool {
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return false;
+        }
+        let near = |value: f32, target: f32| (value - target).abs() <= tolerance;
+        let near_vec =
+            |values: [f32; 3], target: f32| values.iter().all(|value| near(*value, target));
+        near_vec(self.scaling, 1.0)
+            && near_vec(self.pre_rotation_degrees, 0.0)
+            && near_vec(self.post_rotation_degrees, 0.0)
+            && near_vec(self.rotation_offset, 0.0)
+            && near_vec(self.rotation_pivot, 0.0)
+            && near_vec(self.scaling_offset, 0.0)
+            && near_vec(self.scaling_pivot, 0.0)
+            && near_vec(self.geometric_translation, 0.0)
+            && near_vec(self.geometric_rotation_degrees, 0.0)
+            && near_vec(self.geometric_scaling, 1.0)
+            && self.inheritance_type <= 2
+    }
 }
 
 /// One FBX `Objects/Model` entry with its parent link and transform metadata.
@@ -1305,6 +1362,34 @@ impl FbxModel {
         if !self.transform.is_simple() {
             return Err(FbxError::UnsupportedTransform);
         }
+        self.build_local_rigid_motor(unit_scale)
+    }
+
+    /// Build the rigid local transform motor `T * R` with a bounded tolerance
+    /// for export noise in advanced/scaling fields.
+    ///
+    /// Behaves like [`Self::local_rigid_motor`] and accepts the transform when
+    /// [`FbxTransform::is_simple_with_tolerance`] returns `true`. A negative or
+    /// non-finite `tolerance` returns [`FbxError::InvalidTransform`].
+    pub fn local_rigid_motor_with_tolerance(
+        &self,
+        unit_scale: f32,
+        tolerance: f32,
+    ) -> Result<Motor, FbxError> {
+        if !unit_scale.is_finite() || unit_scale <= 0.0 {
+            return Err(FbxError::InvalidTransform);
+        }
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(FbxError::InvalidTransform);
+        }
+        self.transform.validate()?;
+        if !self.transform.is_simple_with_tolerance(tolerance) {
+            return Err(FbxError::UnsupportedTransform);
+        }
+        self.build_local_rigid_motor(unit_scale)
+    }
+
+    fn build_local_rigid_motor(&self, unit_scale: f32) -> Result<Motor, FbxError> {
         let translation = [
             finite_f32(f64::from(self.transform.translation[0]) * f64::from(unit_scale))?,
             finite_f32(f64::from(self.transform.translation[1]) * f64::from(unit_scale))?,
@@ -1316,6 +1401,15 @@ impl FbxModel {
         )?;
         let translation = Motor::translation(translation[0], translation[1], translation[2])?;
         Ok(translation.compose(&rotation)?)
+    }
+
+    /// Compatibility alias for [`Self::local_rigid_motor_with_tolerance`].
+    pub fn local_rigid_motor_tolerant(
+        &self,
+        unit_scale: f32,
+        tolerance: f32,
+    ) -> Result<Motor, FbxError> {
+        self.local_rigid_motor_with_tolerance(unit_scale, tolerance)
     }
 }
 
@@ -1993,8 +2087,12 @@ fn extract_uv_layer(
     if values.len() % 2 != 0 {
         return Err(FbxError::InvalidGeometry);
     }
+    let mut converted = Vec::new();
+    converted
+        .try_reserve(values.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
     for &value in values {
-        finite_f32(value)?;
+        converted.push(finite_f32(value)?);
     }
     let value_count = values.len() / 2;
     let mapping = parse_mapping(layer)?;
@@ -2037,12 +2135,15 @@ fn extract_uv_layer(
         let base = value_index
             .checked_mul(2)
             .ok_or(FbxError::InvalidGeometry)?;
-        let u = values.get(base).copied().ok_or(FbxError::InvalidGeometry)?;
-        let v = values
+        let u = converted
+            .get(base)
+            .copied()
+            .ok_or(FbxError::InvalidGeometry)?;
+        let v = converted
             .get(base + 1)
             .copied()
             .ok_or(FbxError::InvalidGeometry)?;
-        result.push([finite_f32(u)?, finite_f32(v)?]);
+        result.push([u, v]);
     }
     Ok(Some(result))
 }
@@ -2068,8 +2169,12 @@ fn extract_normal_layer(
     if values.len() % 3 != 0 {
         return Err(FbxError::InvalidGeometry);
     }
+    let mut converted = Vec::new();
+    converted
+        .try_reserve(values.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
     for &value in values {
-        finite_f32(value)?;
+        converted.push(finite_f32(value)?);
     }
     let value_count = values.len() / 3;
     let mapping = parse_mapping(layer)?;
@@ -2112,16 +2217,19 @@ fn extract_normal_layer(
         let base = value_index
             .checked_mul(3)
             .ok_or(FbxError::InvalidGeometry)?;
-        let x = values.get(base).copied().ok_or(FbxError::InvalidGeometry)?;
-        let y = values
+        let x = converted
+            .get(base)
+            .copied()
+            .ok_or(FbxError::InvalidGeometry)?;
+        let y = converted
             .get(base + 1)
             .copied()
             .ok_or(FbxError::InvalidGeometry)?;
-        let z = values
+        let z = converted
             .get(base + 2)
             .copied()
             .ok_or(FbxError::InvalidGeometry)?;
-        result.push([finite_f32(x)?, finite_f32(y)?, finite_f32(z)?]);
+        result.push([x, y, z]);
     }
     Ok(Some(result))
 }
@@ -2130,8 +2238,15 @@ fn parse_polygons(
     raw_indices: &[i32],
     control_count: usize,
 ) -> Result<(Vec<u32>, Vec<PolygonSpan>, usize), FbxError> {
+    let max_corners = raw_indices.len().min(MAX_MESH_VERTICES);
     let mut corner_points = Vec::new();
+    corner_points
+        .try_reserve(max_corners)
+        .map_err(|_| FbxError::AllocationFailed)?;
     let mut spans = Vec::new();
+    spans
+        .try_reserve(max_corners / 3 + 1)
+        .map_err(|_| FbxError::AllocationFailed)?;
     let mut polygon_start = 0_usize;
     let mut total_indices = 0_usize;
     for &raw in raw_indices {
@@ -2149,7 +2264,7 @@ fn parse_polygons(
             return Err(FbxError::LimitExceeded);
         }
         let control_u32 = u32::try_from(control).map_err(|_| FbxError::InvalidGeometry)?;
-        push_checked(&mut corner_points, control_u32)?;
+        corner_points.push(control_u32);
         if terminates {
             let count = corner_points.len() - polygon_start;
             if count < 3 {
@@ -2163,13 +2278,10 @@ fn parse_polygons(
             if total_indices > MAX_MESH_INDICES {
                 return Err(FbxError::LimitExceeded);
             }
-            push_checked(
-                &mut spans,
-                PolygonSpan {
-                    start: polygon_start,
-                    count,
-                },
-            )?;
+            spans.push(PolygonSpan {
+                start: polygon_start,
+                count,
+            });
             polygon_start = corner_points.len();
         }
     }
@@ -2288,11 +2400,36 @@ fn build_mesh(
         return Err(FbxError::InvalidGeometry);
     }
     let mesh = MeshAsset::new(vertices, indices).map_err(FbxError::Asset)?;
+    let identity_import = options.is_identity();
     let mesh = match normals {
-        Some(values) => mesh.with_normals(values).map_err(FbxError::Asset)?,
-        None => mesh,
+        Some(values) => {
+            if identity_import {
+                crate::assets::validate_normals(&values, mesh.vertices.len())
+                    .map_err(FbxError::Asset)?;
+                let mut normalized = Vec::new();
+                normalized
+                    .try_reserve(values.len())
+                    .map_err(|_| FbxError::AllocationFailed)?;
+                for normal in values {
+                    normalized.push(
+                        crate::assets::normalize_direction(normal)
+                            .map_err(|error| FbxError::Asset(AssetError::Ga(error)))?,
+                    );
+                }
+                mesh.with_normals(normalized).map_err(FbxError::Asset)?
+            } else {
+                let mesh = mesh.with_normals(values).map_err(FbxError::Asset)?;
+                mesh.converted(options).map_err(FbxError::Asset)?
+            }
+        }
+        None => {
+            if identity_import {
+                mesh
+            } else {
+                mesh.converted(options).map_err(FbxError::Asset)?
+            }
+        }
     };
-    let mesh = mesh.converted(options).map_err(FbxError::Asset)?;
     validate_control_point_indices(&corner_points, mesh.vertices.len(), control_count)?;
     Ok((mesh, corner_points))
 }
@@ -2774,7 +2911,7 @@ fn parse_sign_setting(node: &FbxNode, primary: &str, fallback: &str) -> Result<i
     i8::try_from(raw).map_err(|_| FbxError::InvalidAxisSign(raw))
 }
 
-fn parse_global_settings_from_roots(roots: &[FbxNode]) -> Result<FbxGlobalSettings, FbxError> {
+fn parse_fbx_global_settings_from_roots(roots: &[FbxNode]) -> Result<FbxGlobalSettings, FbxError> {
     let Some(node) = roots.iter().find(|node| node.name == "GlobalSettings") else {
         return Ok(FbxGlobalSettings::default());
     };
@@ -3164,23 +3301,37 @@ fn parse_fbx_roots(data: &[u8]) -> Result<Vec<FbxNode>, FbxError> {
     reader.parse_root()
 }
 
-/// Parse binary FBX `data` into materials with linked textures and blob ranges.
+/// Parsed binary FBX document tree reusable across extraction passes.
 ///
-/// See the [module documentation](self) for the supported subset, sanitization
-/// rules, limits, and error policy. Materials are returned in `Objects` order;
-/// each material's `textures` follow `OP` connection order with duplicate links
-/// removed. Links to unknown object ids and orphan textures/videos are skipped.
-/// Embedded `Video/Content` payloads are referenced by [`FbxBlobRef`] and never
-/// copied, so [`blob_bytes`] must be called with the same `data` buffer. A file
-/// without an `Objects` node or without `Material` objects yields an empty
-/// vector. Structural corruption, malformed connections/properties, invalid
-/// diffuse colors, or exceeded limits return typed [`FbxError`] values.
-pub fn parse_fbx_materials(data: &[u8]) -> Result<Vec<FbxMaterial>, FbxError> {
-    let roots = parse_fbx_roots(data)?;
+/// [`parse_fbx_document`] validates the binary container once and keeps the
+/// decoded node tree; the `parse_fbx_*_from_document` functions extract
+/// materials, global settings, hierarchy, meshes, or skinning from it without
+/// reparsing `data`. [`FbxBlobRef`] payload offsets still refer to the
+/// original input buffer passed to [`parse_fbx_document`], so [`blob_bytes`]
+/// must be called with that same buffer.
+#[derive(Debug)]
+pub struct FbxDocument {
+    roots: Vec<FbxNode>,
+}
+
+/// Parse binary FBX `data` into a reusable [`FbxDocument`].
+///
+/// Performs the same container validation and limit checks as the individual
+/// `parse_fbx_*` functions ([`FbxError::InvalidMagic`],
+/// [`FbxError::UnsupportedVersion`], [`FbxError::Truncated`],
+/// [`FbxError::InvalidFormat`], [`FbxError::LimitExceeded`], ...), then returns
+/// the parsed node tree for use with `parse_fbx_*_from_document`.
+pub fn parse_fbx_document(data: &[u8]) -> Result<FbxDocument, FbxError> {
+    Ok(FbxDocument {
+        roots: parse_fbx_roots(data)?,
+    })
+}
+
+fn parse_fbx_materials_from_roots(roots: &[FbxNode]) -> Result<Vec<FbxMaterial>, FbxError> {
     let Some(objects) = roots.iter().find(|node| node.name == "Objects") else {
         return Ok(Vec::new());
     };
-    let connections = parse_material_connections(&roots)?;
+    let connections = parse_material_connections(roots)?;
     let mut catalog = collect_material_objects(objects)?;
     let mut material_by_id = BTreeMap::new();
     for (index, id) in catalog.material_ids.iter().enumerate() {
@@ -3252,14 +3403,35 @@ pub fn parse_fbx_materials(data: &[u8]) -> Result<Vec<FbxMaterial>, FbxError> {
     Ok(catalog.materials)
 }
 
-/// Parse binary FBX `data` into converted meshes with model transform metadata.
+/// Parse materials from a pre-parsed [`FbxDocument`].
 ///
-/// See the [module documentation](self) for the supported subset, conversion
-/// rules, limits, and error policy. Invalid import options are reported when
-/// the first mesh is converted as [`FbxError::Asset`] wrapping
-/// [`AssetError::MeshImport`].
-pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<FbxMesh>, FbxError> {
-    let roots = parse_fbx_roots(data)?;
+/// Equivalent to [`parse_fbx_materials`] but reuses `document` without
+/// reparsing the binary input.
+pub fn parse_fbx_materials_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxMaterial>, FbxError> {
+    parse_fbx_materials_from_roots(&document.roots)
+}
+
+/// Parse binary FBX `data` into materials with linked textures and blob ranges.
+///
+/// See the [module documentation](self) for the supported subset, sanitization
+/// rules, limits, and error policy. Materials are returned in `Objects` order;
+/// each material's `textures` follow `OP` connection order with duplicate links
+/// removed. Links to unknown object ids and orphan textures/videos are skipped.
+/// Embedded `Video/Content` payloads are referenced by [`FbxBlobRef`] and never
+/// copied, so [`blob_bytes`] must be called with the same `data` buffer. A file
+/// without an `Objects` node or without `Material` objects yields an empty
+/// vector. Structural corruption, malformed connections/properties, invalid
+/// diffuse colors, or exceeded limits return typed [`FbxError`] values.
+pub fn parse_fbx_materials(data: &[u8]) -> Result<Vec<FbxMaterial>, FbxError> {
+    parse_fbx_materials_from_document(&parse_fbx_document(data)?)
+}
+
+fn parse_fbx_meshes_from_roots(
+    roots: &[FbxNode],
+    options: MeshImportOptions,
+) -> Result<Vec<FbxMesh>, FbxError> {
     let objects = roots
         .iter()
         .find(|node| node.name == "Objects")
@@ -3273,7 +3445,7 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
             }
         }
     }
-    let links = parse_connections(&roots)?;
+    let links = parse_connections(roots)?;
     let geometries = find_mesh_geometries(objects)?;
     let mut meshes = Vec::new();
     meshes
@@ -3297,6 +3469,37 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
         });
     }
     Ok(meshes)
+}
+
+/// Parse meshes from a pre-parsed [`FbxDocument`].
+///
+/// Equivalent to [`parse_fbx_meshes`] with the same `options` but reuses
+/// `document` without reparsing the binary input.
+pub fn parse_fbx_meshes_from_document(
+    document: &FbxDocument,
+    options: MeshImportOptions,
+) -> Result<Vec<FbxMesh>, FbxError> {
+    parse_fbx_meshes_from_roots(&document.roots, options)
+}
+
+/// Parse binary FBX `data` into converted meshes with model transform metadata.
+///
+/// See the [module documentation](self) for the supported subset, conversion
+/// rules, limits, and error policy. Invalid import options are reported when
+/// the first mesh is converted as [`FbxError::Asset`] wrapping
+/// [`AssetError::MeshImport`].
+pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<FbxMesh>, FbxError> {
+    parse_fbx_meshes_from_document(&parse_fbx_document(data)?, options)
+}
+
+/// Parse `GlobalSettings` from a pre-parsed [`FbxDocument`].
+///
+/// Equivalent to [`parse_fbx_global_settings`] but reuses `document` without
+/// reparsing the binary input.
+pub fn parse_fbx_global_settings_from_document(
+    document: &FbxDocument,
+) -> Result<FbxGlobalSettings, FbxError> {
+    parse_fbx_global_settings_from_roots(&document.roots)
 }
 
 /// Parse `GlobalSettings` from binary FBX `data`.
@@ -3323,41 +3526,11 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
 /// invalid axes or signs; and [`FbxError::InvalidTimeSpan`] when
 /// `TimeSpanStart > TimeSpanStop`.
 pub fn parse_fbx_global_settings(data: &[u8]) -> Result<FbxGlobalSettings, FbxError> {
-    let roots = parse_fbx_roots(data)?;
-    parse_global_settings_from_roots(&roots)
+    parse_fbx_global_settings_from_document(&parse_fbx_document(data)?)
 }
 
-/// Parse binary FBX `data` into global settings and the model hierarchy.
-///
-/// Collects every `Objects/Model` object (all subtypes such as `"Mesh"`,
-/// `"LimbNode"`, and `"Null"`) in `Objects` order. Parent links come from
-/// `Connections` `C` records with kind `"OO"` whose child id is a model and
-/// whose parent id must be another model; parent id `0` is the FBX scene root
-/// and means the model has no parent, `OP` records and `OO` records whose
-/// child is not a model are ignored. Multiple roots are allowed.
-///
-/// Model names are sanitized like mesh/material names: cut at the first NUL
-/// byte, decoded leniently as UTF-8, stripped of control characters, trimmed,
-/// limited to [`MAX_FBX_MODEL_NAME_CHARS`] scalar values, and falling back to
-/// `model_<index>` when empty. Subtypes are cut at NUL, decoded strictly as
-/// UTF-8, stripped of control characters, trimmed, and limited to
-/// [`MAX_FBX_MODEL_NAME_CHARS`] scalar values. Transforms parse `P` records
-/// from `Properties70`/`Properties60` or direct child nodes; see
-/// [`FbxTransform`] for the supported properties.
-///
-/// # Errors
-///
-/// Container errors ([`FbxError::InvalidMagic`], [`FbxError::Truncated`], ...),
-/// global-settings errors from [`parse_fbx_global_settings`], model/settings
-/// parse errors, [`FbxError::TooManyModels`] above [`MAX_FBX_MODELS`],
-/// [`FbxError::DuplicateModelId`], [`FbxError::UnknownParent`],
-/// [`FbxError::MultipleParents`], [`FbxError::HierarchyCycle`], and transform
-/// errors ([`FbxError::InvalidRotationOrder`], [`FbxError::InvalidTransform`],
-/// [`FbxError::NonFinite`], ...). A file without `Objects` yields an empty
-/// model list.
-pub fn parse_fbx_hierarchy(data: &[u8]) -> Result<FbxHierarchy, FbxError> {
-    let roots = parse_fbx_roots(data)?;
-    let global = parse_global_settings_from_roots(&roots)?;
+fn parse_fbx_hierarchy_from_roots(roots: &[FbxNode]) -> Result<FbxHierarchy, FbxError> {
+    let global = parse_fbx_global_settings_from_roots(roots)?;
     let mut models = Vec::new();
     if let Some(objects) = roots.iter().find(|node| node.name == "Objects") {
         for child in &objects.children {
@@ -3397,6 +3570,17 @@ pub fn parse_fbx_hierarchy(data: &[u8]) -> Result<FbxHierarchy, FbxError> {
         .try_reserve(models.len())
         .map_err(|_| FbxError::AllocationFailed)?;
     parent_ids.resize(models.len(), None);
+    // Every object id in `Objects` is tracked so `OO` links from a model to a
+    // known non-model object (for example Blender's LimbNode -> Cluster binding
+    // link) can be ignored instead of rejected as an unknown parent model.
+    let mut object_ids = BTreeSet::new();
+    if let Some(objects) = roots.iter().find(|node| node.name == "Objects") {
+        for child in &objects.children {
+            if let Some(id) = first_integer(child) {
+                object_ids.insert(id);
+            }
+        }
+    }
     if let Some(connections) = roots.iter().find(|node| node.name == "Connections") {
         for connection in &connections.children {
             if connection.name != "C" {
@@ -3427,6 +3611,11 @@ pub fn parse_fbx_hierarchy(data: &[u8]) -> Result<FbxHierarchy, FbxError> {
                 continue;
             }
             if !id_to_index.contains_key(&parent) {
+                if object_ids.contains(&parent) {
+                    // Known non-model object (Deformer/Cluster/Geometry/...):
+                    // not a hierarchy parent link, ignore it.
+                    continue;
+                }
                 return Err(FbxError::UnknownParent {
                     model: child,
                     parent,
@@ -3445,6 +3634,47 @@ pub fn parse_fbx_hierarchy(data: &[u8]) -> Result<FbxHierarchy, FbxError> {
         model.parent = parent;
     }
     Ok(FbxHierarchy { global, models })
+}
+
+/// Parse global settings and the model hierarchy from a pre-parsed
+/// [`FbxDocument`].
+///
+/// Equivalent to [`parse_fbx_hierarchy`] but reuses `document` without
+/// reparsing the binary input.
+pub fn parse_fbx_hierarchy_from_document(document: &FbxDocument) -> Result<FbxHierarchy, FbxError> {
+    parse_fbx_hierarchy_from_roots(&document.roots)
+}
+
+/// Parse binary FBX `data` into global settings and the model hierarchy.
+///
+/// Collects every `Objects/Model` object (all subtypes such as `"Mesh"`,
+/// `"LimbNode"`, and `"Null"`) in `Objects` order. Parent links come from
+/// `Connections` `C` records with kind `"OO"` whose child id is a model and
+/// whose parent id must be another model; parent id `0` is the FBX scene root
+/// and means the model has no parent, `OP` records and `OO` records whose
+/// child is not a model are ignored. Multiple roots are allowed.
+///
+/// Model names are sanitized like mesh/material names: cut at the first NUL
+/// byte, decoded leniently as UTF-8, stripped of control characters, trimmed,
+/// limited to [`MAX_FBX_MODEL_NAME_CHARS`] scalar values, and falling back to
+/// `model_<index>` when empty. Subtypes are cut at NUL, decoded strictly as
+/// UTF-8, stripped of control characters, trimmed, and limited to
+/// [`MAX_FBX_MODEL_NAME_CHARS`] scalar values. Transforms parse `P` records
+/// from `Properties70`/`Properties60` or direct child nodes; see
+/// [`FbxTransform`] for the supported properties.
+///
+/// # Errors
+///
+/// Container errors ([`FbxError::InvalidMagic`], [`FbxError::Truncated`], ...),
+/// global-settings errors from [`parse_fbx_global_settings`], model/settings
+/// parse errors, [`FbxError::TooManyModels`] above [`MAX_FBX_MODELS`],
+/// [`FbxError::DuplicateModelId`], [`FbxError::UnknownParent`],
+/// [`FbxError::MultipleParents`], [`FbxError::HierarchyCycle`], and transform
+/// errors ([`FbxError::InvalidRotationOrder`], [`FbxError::InvalidTransform`],
+/// [`FbxError::NonFinite`], ...). A file without `Objects` yields an empty
+/// model list.
+pub fn parse_fbx_hierarchy(data: &[u8]) -> Result<FbxHierarchy, FbxError> {
+    parse_fbx_hierarchy_from_document(&parse_fbx_document(data)?)
 }
 
 enum FbxEnumValue {
@@ -3552,7 +3782,14 @@ fn parse_cluster_matrix_node(node: &FbxNode) -> Result<[f32; 16], FbxError> {
 }
 
 fn parse_cluster_weights(node: &FbxNode) -> Result<(Vec<u32>, Vec<f32>), FbxError> {
-    let indexes_node = node.child("Indexes").ok_or(FbxError::InvalidCluster)?;
+    let Some(indexes_node) = node.child("Indexes") else {
+        if node.child("Weights").is_none() {
+            // Both nodes absent: an empty cluster (e.g. Blender's root binding
+            // cluster with bind matrices but no weighted points).
+            return Ok((Vec::new(), Vec::new()));
+        }
+        return Err(FbxError::InvalidCluster);
+    };
     let raw_indexes = indexes_node
         .first_i32_array()
         .ok_or(FbxError::InvalidCluster)?;
@@ -3754,6 +3991,19 @@ fn apply_skinning_link(
         let skin = data.skins.get_mut(index).ok_or(FbxError::InvalidFormat)?;
         return set_single_parent(&mut skin.geometry_id, parent, child);
     }
+    // Blender writes the cluster-to-joint link as `OO` Model(child) ->
+    // Cluster(parent). Accept it as the cluster's link model when the child is
+    // a known Model; conflicting links are still rejected.
+    if let Some(&cluster_index) = data.cluster_by_id.get(&parent) {
+        if data.model_ids.contains(&child) {
+            let cluster = data
+                .clusters
+                .get_mut(cluster_index)
+                .ok_or(FbxError::InvalidFormat)?;
+            let cluster_id = cluster.id;
+            return set_single_parent(&mut cluster.link_model_id, child, cluster_id);
+        }
+    }
     let Some(&index) = data.cluster_by_id.get(&child) else {
         return Ok(());
     };
@@ -3909,6 +4159,26 @@ fn finalize_skins(data: &mut SkinningObjects<'_>) -> Result<Vec<FbxSkin>, FbxErr
     Ok(result)
 }
 
+fn parse_fbx_skinning_from_roots(roots: &[FbxNode]) -> Result<Vec<FbxSkin>, FbxError> {
+    let Some(objects) = roots.iter().find(|node| node.name == "Objects") else {
+        return Ok(Vec::new());
+    };
+    let mut catalog = collect_skinning_objects(objects)?;
+    if catalog.skins.is_empty() && catalog.clusters.is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_skinning_connections(roots, &mut catalog)?;
+    finalize_skins(&mut catalog)
+}
+
+/// Parse skinning deformers from a pre-parsed [`FbxDocument`].
+///
+/// Equivalent to [`parse_fbx_skinning`] but reuses `document` without
+/// reparsing the binary input.
+pub fn parse_fbx_skinning_from_document(document: &FbxDocument) -> Result<Vec<FbxSkin>, FbxError> {
+    parse_fbx_skinning_from_roots(&document.roots)
+}
+
 /// Parse binary FBX `data` into `Skin`/`Cluster` deformers grouped by skin.
 ///
 /// See the [module documentation](self) for the supported subset, link rules,
@@ -3926,23 +4196,17 @@ fn finalize_skins(data: &mut SkinningObjects<'_>) -> Result<Vec<FbxSkin>, FbxErr
 /// cluster data, unsupported skinning/link-mode values, and exceeded limits
 /// return typed [`FbxError`] variants.
 pub fn parse_fbx_skinning(data: &[u8]) -> Result<Vec<FbxSkin>, FbxError> {
-    let roots = parse_fbx_roots(data)?;
-    let Some(objects) = roots.iter().find(|node| node.name == "Objects") else {
-        return Ok(Vec::new());
-    };
-    let mut catalog = collect_skinning_objects(objects)?;
-    if catalog.skins.is_empty() && catalog.clusters.is_empty() {
-        return Ok(Vec::new());
-    }
-    parse_skinning_connections(&roots, &mut catalog)?;
-    finalize_skins(&mut catalog)
+    parse_fbx_skinning_from_document(&parse_fbx_document(data)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        blob_bytes, euler_degrees_to_motor, parse_fbx_global_settings, parse_fbx_hierarchy,
-        parse_fbx_materials, parse_fbx_meshes, parse_fbx_skinning, validate_control_point_indices,
+        blob_bytes, euler_degrees_to_motor, parse_fbx_document, parse_fbx_global_settings,
+        parse_fbx_global_settings_from_document, parse_fbx_hierarchy,
+        parse_fbx_hierarchy_from_document, parse_fbx_materials, parse_fbx_materials_from_document,
+        parse_fbx_meshes, parse_fbx_meshes_from_document, parse_fbx_skinning,
+        parse_fbx_skinning_from_document, parse_polygons, validate_control_point_indices,
         FbxAxisSystem, FbxBlobRef, FbxCluster, FbxError, FbxGlobalSettings, FbxHierarchy,
         FbxLinkMode, FbxMaterial, FbxMesh, FbxModel, FbxRotationOrder, FbxSkin, FbxSkinningType,
         FbxTransform, FBX_BINARY_MAGIC, FBX_KTIME_TICKS_PER_SECOND, MAX_FBX_ARRAY_BYTES,
@@ -3951,7 +4215,7 @@ mod tests {
         MAX_FBX_NAME_CHARS, MAX_FBX_NODES, MAX_FBX_PROPERTIES_PER_NODE, MAX_FBX_SKINS,
         MAX_FBX_TEXTURES, MAX_FBX_VIDEOS,
     };
-    use crate::assets::{AssetError, MeshAsset};
+    use crate::assets::{AssetError, MeshAsset, Vertex3};
     use crate::ga::{GaError, Motor};
     use crate::mesh_import::{CoordinateSystem, MeshImportError, MeshImportOptions};
     use std::collections::BTreeSet;
@@ -4985,6 +5249,54 @@ mod tests {
     }
 
     #[test]
+    fn skinning_accepts_blender_reverse_model_to_cluster_links() {
+        let geometry = geometry_node(100, b"G", &[0.0, 0.0, 0.0], &[], vec![]);
+        let model = model_node(200, "Limb", None, None, None);
+        let other = model_node(201, "Other", None, None, None);
+        let skin = fbx_skin_node(300, vec![]);
+        let cluster = fbx_cluster_node(301, base_cluster_children());
+        let bytes = skinning_file(
+            vec![
+                geometry.clone(),
+                model.clone(),
+                skin.clone(),
+                cluster.clone(),
+            ],
+            &[(300, 100), (301, 300), (200, 301)],
+        );
+        let skins = parse_fbx_skinning(&bytes).unwrap();
+        assert_eq!(skins[0].clusters[0].link_model_id, Some(200));
+
+        // Duplicate reverse links are idempotent.
+        let bytes = skinning_file(
+            vec![
+                geometry.clone(),
+                model.clone(),
+                skin.clone(),
+                cluster.clone(),
+            ],
+            &[(300, 100), (301, 300), (200, 301), (200, 301)],
+        );
+        assert_eq!(
+            parse_fbx_skinning(&bytes).unwrap()[0].clusters[0].link_model_id,
+            Some(200)
+        );
+
+        // A reverse link conflicting with a forward Cluster -> Model link.
+        let bytes = skinning_file(
+            vec![geometry, model, other, skin, cluster],
+            &[(300, 100), (301, 300), (301, 201), (200, 301)],
+        );
+        assert_parse_error(
+            parse_fbx_skinning(&bytes),
+            &FbxError::InvalidSkinConnection {
+                object: 301,
+                parent: 200,
+            },
+        );
+    }
+
+    #[test]
     fn cluster_index_and_weight_errors() {
         let transform = fbx_matrix_child("Transform", &fbx_matrix(0.0));
         let link = fbx_matrix_child("TransformLink", &fbx_matrix(0.0));
@@ -5098,6 +5410,34 @@ mod tests {
         for (children, expected) in cases {
             assert_cluster_error(children, &expected);
         }
+    }
+
+    #[test]
+    fn empty_cluster_without_indexes_and_weights_is_accepted() {
+        let transform = fbx_matrix_child("Transform", &fbx_matrix(0.0));
+        let link = fbx_matrix_child("TransformLink", &fbx_matrix(1.0));
+        let cluster = fbx_cluster_node(301, vec![transform.clone(), link.clone()]);
+        let skins = parse_fbx_skinning(&skinning_cluster_file(cluster)).unwrap();
+        assert_eq!(skins.len(), 1);
+        assert_eq!(skins[0].clusters.len(), 1);
+        let cluster = &skins[0].clusters[0];
+        assert!(cluster.indexes.is_empty());
+        assert!(cluster.weights.is_empty());
+        assert_eq!(cluster.link_model_id, None);
+        assert_eq!(cluster.transform, fbx_matrix_f32(0.0));
+        assert_eq!(cluster.transform_link, fbx_matrix_f32(1.0));
+        assert_eq!(cluster.weight_for(0), None);
+        assert!(skins[0].control_point_influences(0).is_empty());
+
+        // Only one of Indexes/Weights present is still malformed.
+        assert_cluster_error(
+            vec![fbx_indexes_child(&[]), link.clone()],
+            &FbxError::InvalidCluster,
+        );
+        assert_cluster_error(
+            vec![fbx_weights_child(&[]), transform],
+            &FbxError::InvalidCluster,
+        );
     }
 
     #[test]
@@ -5406,6 +5746,189 @@ mod tests {
             assert_close3(normals[1], [0.0, 1.0, 0.0]);
             assert_close3(normals[2], [1.0, 0.0, 0.0]);
         }
+    }
+
+    #[test]
+    fn document_extractors_match_individual_parsers() {
+        let uv_layer = layer_node(
+            "LayerElementUV",
+            "ByPolygonVertex",
+            "Direct",
+            "UV",
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            None,
+        );
+        let geometry = triangle_geometry(vec![uv_layer]);
+        let model = model_node(200, "Limb", None, None, None);
+        let material = material_node(300, b"Mat", Some([0.1, 0.2, 0.3]));
+        let skin = fbx_skin_node(400, vec![]);
+        let cluster = fbx_cluster_node(401, base_cluster_children());
+        let objects = tnode(
+            "Objects",
+            vec![],
+            vec![geometry, model, material, skin, cluster],
+        );
+        let connections = tnode(
+            "Connections",
+            vec![],
+            vec![
+                oo_connection(100, 200),
+                oo_connection(400, 100),
+                oo_connection(401, 400),
+                oo_connection(401, 200),
+            ],
+        );
+        let global = global_settings_node(
+            "Properties70",
+            vec![p_number_record("UnitScaleFactor", 2.0)],
+        );
+        let bytes = build_fbx(7400, &[global, objects, connections]);
+        let document = parse_fbx_document(&bytes).expect("document");
+        assert_eq!(
+            parse_fbx_materials(&bytes).unwrap(),
+            parse_fbx_materials_from_document(&document).unwrap()
+        );
+        assert_eq!(
+            parse_fbx_global_settings(&bytes).unwrap(),
+            parse_fbx_global_settings_from_document(&document).unwrap()
+        );
+        assert_eq!(
+            parse_fbx_hierarchy(&bytes).unwrap(),
+            parse_fbx_hierarchy_from_document(&document).unwrap()
+        );
+        assert_eq!(
+            parse_fbx_meshes(&bytes, MeshImportOptions::identity()).unwrap(),
+            parse_fbx_meshes_from_document(&document, MeshImportOptions::identity()).unwrap()
+        );
+        assert_eq!(
+            parse_fbx_skinning(&bytes).unwrap(),
+            parse_fbx_skinning_from_document(&document).unwrap()
+        );
+        let converted = MeshImportOptions {
+            source: CoordinateSystem::RightHandedZUp,
+            unit_scale: 0.5,
+            flip_v: true,
+        };
+        assert_eq!(
+            parse_fbx_meshes(&bytes, converted).unwrap(),
+            parse_fbx_meshes_from_document(&document, converted).unwrap()
+        );
+        assert!(matches!(
+            parse_fbx_document(&[]),
+            Err(FbxError::InvalidMagic)
+        ));
+        assert!(matches!(
+            parse_fbx_document(FBX_BINARY_MAGIC),
+            Err(FbxError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn identity_fast_path_matches_converted_identity() {
+        let normals = layer_node(
+            "LayerElementNormal",
+            "ByPolygonVertex",
+            "Direct",
+            "Normal",
+            &[0.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0, 0.0],
+            None,
+        );
+        let uvs = layer_node(
+            "LayerElementUV",
+            "ByPolygonVertex",
+            "Direct",
+            "UV",
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            None,
+        );
+        let bytes = single_geometry_fbx(triangle_geometry(vec![normals, uvs]));
+        let raw = MeshAsset::new(
+            vec![
+                Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap()
+        .with_normals(vec![[0.0, 0.0, 2.0], [0.0, 3.0, 0.0], [4.0, 0.0, 0.0]])
+        .unwrap();
+        let expected = raw.converted(MeshImportOptions::identity()).unwrap();
+        let meshes = parse_fbx_meshes(&bytes, MeshImportOptions::identity()).unwrap();
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].mesh, expected);
+        let parsed_normals = meshes[0].mesh.normals().expect("normals");
+        assert_eq!(parsed_normals[0], [0.0, 0.0, 1.0]);
+        assert_eq!(parsed_normals[1], [0.0, 1.0, 0.0]);
+        assert_eq!(parsed_normals[2], [1.0, 0.0, 0.0]);
+
+        let zero_normal = layer_node(
+            "LayerElementNormal",
+            "ByPolygonVertex",
+            "Direct",
+            "Normal",
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            None,
+        );
+        let error = parse_fbx_meshes(
+            &single_geometry_fbx(triangle_geometry(vec![zero_normal])),
+            MeshImportOptions::identity(),
+        )
+        .expect_err("zero normal");
+        assert!(matches!(
+            error,
+            FbxError::Asset(AssetError::Ga(GaError::DegenerateNorm))
+        ));
+    }
+
+    #[test]
+    fn layer_validation_covers_unindexed_nonfinite_values() {
+        let normal_layer = layer_node(
+            "LayerElementNormal",
+            "ByPolygonVertex",
+            "IndexToDirect",
+            "Normal",
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 2.0, f64::NAN, 0.0, 1.0],
+            Some(("NormalsIndex", &[0, 1, 0])),
+        );
+        assert_layer_error(normal_layer, &FbxError::NonFinite);
+        let uv_layer = layer_node(
+            "LayerElementUV",
+            "ByPolygonVertex",
+            "IndexToDirect",
+            "UV",
+            &[0.0, 0.0, 1.0, 1.0, f64::INFINITY, 0.0],
+            Some(("UVIndex", &[0, 1, 0])),
+        );
+        assert_layer_error(uv_layer, &FbxError::NonFinite);
+    }
+
+    #[test]
+    fn parse_polygons_preallocated_handles_many_polygons_and_errors() {
+        let raw = [0, 1, -3, 0, 1, -4, 0, 2, -4];
+        let (corners, spans, total_indices) = parse_polygons(&raw, 4).expect("polygons");
+        assert_eq!(corners, vec![0, 1, 2, 0, 1, 3, 0, 2, 3]);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (span.start, span.count))
+                .collect::<Vec<_>>(),
+            vec![(0, 3), (3, 3), (6, 3)]
+        );
+        assert_eq!(total_indices, 9);
+        assert!(matches!(
+            parse_polygons(&[0, 1, 2], 4),
+            Err(FbxError::InvalidGeometry)
+        ));
+        assert!(matches!(
+            parse_polygons(&[0, 1, 4, -5], 4),
+            Err(FbxError::InvalidGeometry)
+        ));
+        assert!(matches!(
+            parse_polygons(&[0, 0, 2, -4], 4),
+            Err(FbxError::InvalidGeometry)
+        ));
     }
 
     #[test]
@@ -8607,6 +9130,71 @@ mod tests {
     }
 
     #[test]
+    fn rigid_motor_tolerance_handles_blender_export_noise_and_inherit_type() {
+        let transform = FbxTransform {
+            scaling: [1.0 + 1.66e-6, 1.0 - 1.66e-6, 1.0],
+            pre_rotation_degrees: [5e-5, -5e-5, 0.0],
+            inheritance_type: 1,
+            ..FbxTransform::default()
+        };
+        assert!(!transform.is_simple());
+        assert!(transform.is_simple_with_tolerance(1e-4));
+        assert!(!transform.is_simple_with_tolerance(1e-5));
+        assert!(!transform.is_simple_with_tolerance(-1e-4));
+        assert!(!transform.is_simple_with_tolerance(f32::NAN));
+        assert!(!transform.is_simple_with_tolerance(f32::INFINITY));
+        let exact = FbxTransform::default();
+        assert!(exact.is_simple_with_tolerance(0.0));
+        let exact_inherit = FbxTransform {
+            inheritance_type: 1,
+            ..FbxTransform::default()
+        };
+        assert!(!exact_inherit.is_simple());
+        assert!(exact_inherit.is_simple_with_tolerance(1e-4));
+        let model = model_with_transform(transform);
+        assert_parse_error(
+            model.local_rigid_motor(1.0),
+            &FbxError::UnsupportedTransform,
+        );
+        let motor = model.local_rigid_motor_with_tolerance(1.0, 1e-4).unwrap();
+        assert_close_vec(
+            motor.apply_point([1.0, 0.0, 0.0]).unwrap(),
+            [1.0, 0.0, 0.0],
+            1e-3,
+        );
+        assert!(model.local_rigid_motor_tolerant(1.0, 1e-4).is_ok());
+        assert_parse_error(
+            model.local_rigid_motor_with_tolerance(1.0, -1.0),
+            &FbxError::InvalidTransform,
+        );
+        assert_parse_error(
+            model.local_rigid_motor_with_tolerance(1.0, f32::NAN),
+            &FbxError::InvalidTransform,
+        );
+
+        let scaled = model_with_transform(FbxTransform {
+            scaling: [1.0 + 2e-4, 1.0, 1.0],
+            ..FbxTransform::default()
+        });
+        assert_parse_error(
+            scaled.local_rigid_motor_with_tolerance(1.0, 1e-4),
+            &FbxError::UnsupportedTransform,
+        );
+        let inherit = model_with_transform(FbxTransform {
+            inheritance_type: 1,
+            ..FbxTransform::default()
+        });
+        assert!(!inherit.transform.is_simple());
+        assert!(inherit.local_rigid_motor(1.0).is_err());
+        assert!(inherit.local_rigid_motor_with_tolerance(1.0, 1e-4).is_ok());
+        let invalid_inherit = FbxTransform {
+            inheritance_type: 3,
+            ..FbxTransform::default()
+        };
+        assert!(!invalid_inherit.is_simple_with_tolerance(1e-4));
+    }
+
+    #[test]
     fn local_rigid_motor_rejects_advanced_scaled_and_invalid_transforms() {
         let base = FbxTransform::default();
         let advanced = [
@@ -8815,6 +9403,50 @@ mod tests {
             ],
         );
         assert_parse_error(parse_fbx_hierarchy(&long_cycle), &FbxError::HierarchyCycle);
+    }
+
+    #[test]
+    fn hierarchy_ignores_model_links_to_known_non_model_objects() {
+        let model = |id: i64, name: &str, subtype: &[u8]| {
+            model_record(id, name.as_bytes(), subtype, vec![])
+        };
+        let cluster = fbx_cluster_node(500, base_cluster_children());
+        let bytes = hierarchy_fbx(
+            vec![
+                model(1, "CatRig", b"Null"),
+                model(2, "hips", b"LimbNode"),
+                cluster,
+            ],
+            vec![oo_connection(2, 500), oo_connection(2, 1)],
+        );
+        let hierarchy = parse_fbx_hierarchy(&bytes).unwrap();
+        assert_eq!(hierarchy.models.len(), 2);
+        assert_eq!(hierarchy.models[0].parent, None);
+        assert_eq!(hierarchy.models[1].parent, Some(1));
+
+        // A model whose only non-scene OO link leads to a known non-model
+        // object stays a root instead of failing with UnknownParent.
+        let cluster = fbx_cluster_node(500, base_cluster_children());
+        let bytes = hierarchy_fbx(
+            vec![model(2, "hips", b"LimbNode"), cluster],
+            vec![oo_connection(2, 500)],
+        );
+        let hierarchy = parse_fbx_hierarchy(&bytes).unwrap();
+        assert_eq!(hierarchy.models.len(), 1);
+        assert_eq!(hierarchy.models[0].parent, None);
+
+        // Unknown parent ids still fail.
+        let bytes = hierarchy_fbx(
+            vec![model(2, "hips", b"LimbNode")],
+            vec![oo_connection(2, 99)],
+        );
+        assert_parse_error(
+            parse_fbx_hierarchy(&bytes),
+            &FbxError::UnknownParent {
+                model: 2,
+                parent: 99,
+            },
+        );
     }
 
     #[test]

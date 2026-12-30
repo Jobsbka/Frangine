@@ -39,6 +39,7 @@ pub mod examples;
 pub mod execution;
 pub mod factory;
 pub mod fbx;
+pub mod fbx_rig;
 pub mod font;
 pub mod ga;
 pub mod ga_acoustics;
@@ -121,6 +122,7 @@ pub enum GraphError {
     InputAlreadyConnected { node: NodeId, port: u32 },
     Cycle,
     IdExhausted,
+    LimitExceeded(String),
     UnsupportedSchema(u32),
     Serialization(String),
 }
@@ -143,6 +145,7 @@ impl fmt::Display for GraphError {
             ),
             Self::Cycle => f.write_str("connection would create a cycle"),
             Self::IdExhausted => f.write_str("node identifier space exhausted"),
+            Self::LimitExceeded(message) => write!(f, "graph limit exceeded: {message}"),
             Self::UnsupportedSchema(version) => {
                 write!(f, "unsupported graph schema version {version}")
             }
@@ -196,6 +199,87 @@ impl Node {
     pub fn set_parameter(&mut self, name: impl Into<String>, value: Value) -> Option<Value> {
         self.parameters.insert(name.into(), value)
     }
+
+    /// Set a parameter with name/count limit checks.
+    pub fn try_set_parameter(
+        &mut self,
+        name: impl Into<String>,
+        value: Value,
+    ) -> Result<Option<Value>, GraphError> {
+        let name = name.into();
+        ensure_graph_limit(
+            name.chars().count(),
+            MAX_PARAMETER_NAME_CHARS,
+            "parameter name length",
+        )?;
+        if !self.parameters.contains_key(&name) {
+            ensure_graph_limit(
+                self.parameters.len().saturating_add(1),
+                MAX_NODE_PARAMETERS,
+                "node parameter count",
+            )?;
+        }
+        Ok(self.parameters.insert(name, value))
+    }
+}
+
+/// Maximum integer that can round-trip exactly through the engine JSON number (`f64`).
+/// Graph node IDs and `next_id` are serialized as JSON numbers, so values above this
+/// limit are rejected instead of being silently rounded.
+const MAX_JSON_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+
+/// Maximum number of nodes in a graph.
+pub const MAX_GRAPH_NODES: usize = 65_536;
+/// Maximum number of connections in a graph.
+pub const MAX_GRAPH_CONNECTIONS: usize = 262_144;
+/// Maximum number of input or output ports on a single node.
+pub const MAX_NODE_PORTS: usize = 256;
+/// Maximum number of parameters on a single node.
+pub const MAX_NODE_PARAMETERS: usize = 1_024;
+/// Maximum node name length in Unicode scalar values.
+pub const MAX_NODE_NAME_CHARS: usize = 256;
+/// Maximum parameter name length in Unicode scalar values.
+pub const MAX_PARAMETER_NAME_CHARS: usize = 256;
+
+fn ensure_json_safe_id(value: u64, what: &str) -> Result<(), GraphError> {
+    if value > MAX_JSON_SAFE_INTEGER {
+        return Err(GraphError::Serialization(format!(
+            "{what} {value} exceeds the exact JSON integer limit {MAX_JSON_SAFE_INTEGER} (2^53 - 1)"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_graph_limit(value: usize, limit: usize, what: &str) -> Result<(), GraphError> {
+    if value > limit {
+        return Err(GraphError::LimitExceeded(format!(
+            "{what} is {value} but limit is {limit}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_node(node: &Node) -> Result<(), GraphError> {
+    ensure_graph_limit(
+        node.name().chars().count(),
+        MAX_NODE_NAME_CHARS,
+        "node name length",
+    )?;
+    ensure_graph_limit(node.inputs.len(), MAX_NODE_PORTS, "node input port count")?;
+    ensure_graph_limit(node.outputs.len(), MAX_NODE_PORTS, "node output port count")?;
+    ensure_graph_limit(
+        node.parameters.len(),
+        MAX_NODE_PARAMETERS,
+        "node parameter count",
+    )?;
+    for key in node.parameters.keys() {
+        ensure_graph_limit(
+            key.chars().count(),
+            MAX_PARAMETER_NAME_CHARS,
+            "parameter name length",
+        )?;
+    }
+    Ok(())
 }
 
 /// Directed acyclic node graph. Mutations preserve graph invariants atomically.
@@ -225,6 +309,7 @@ impl Graph {
     /// Serialize using a versioned, stable JSON schema with the engine's own writer.
     pub fn to_json(&self) -> Result<String, GraphError> {
         use json::Value as Json;
+        ensure_json_safe_id(self.next_id, "next_id")?;
         let mut document = Json::object();
         document
             .insert("schema_version", Json::number(1.0).map_err(json_error)?)
@@ -237,6 +322,7 @@ impl Graph {
             .map_err(json_error)?;
         let mut nodes = Vec::with_capacity(self.nodes.len());
         for (id, node) in &self.nodes {
+            ensure_json_safe_id(id.get(), "node id")?;
             let mut record = Json::object();
             record
                 .insert("id", Json::number(id.get() as f64).map_err(json_error)?)
@@ -303,6 +389,7 @@ impl Graph {
             .get("next_id")
             .and_then(Json::as_u64)
             .ok_or_else(|| GraphError::Serialization("missing next_id".into()))?;
+        ensure_json_safe_id(next_id, "next_id")?;
         let records = document
             .get("nodes")
             .and_then(Json::as_array)
@@ -311,20 +398,23 @@ impl Graph {
             .get("connections")
             .and_then(Json::as_array)
             .ok_or_else(|| GraphError::Serialization("missing connections".into()))?;
+        ensure_graph_limit(records.len(), MAX_GRAPH_NODES, "node count")?;
+        ensure_graph_limit(edges.len(), MAX_GRAPH_CONNECTIONS, "connection count")?;
         let mut graph = Self::new();
         let mut maximum_id = 0;
         for record in records {
-            let id = NodeId(
-                record
-                    .get("id")
-                    .and_then(Json::as_u64)
-                    .ok_or_else(|| GraphError::Serialization("invalid node id".into()))?,
-            );
+            let raw_id = record
+                .get("id")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| GraphError::Serialization("invalid node id".into()))?;
+            ensure_json_safe_id(raw_id, "node id")?;
+            let id = NodeId(raw_id);
             let node = node_from_json(
                 record
                     .get("node")
                     .ok_or_else(|| GraphError::Serialization("missing node payload".into()))?,
             )?;
+            validate_node(&node)?;
             if id.get() == 0 || graph.nodes.insert(id, node).is_some() {
                 return Err(GraphError::Serialization(
                     "node IDs must be unique and nonzero".into(),
@@ -345,6 +435,15 @@ impl Graph {
     }
 
     pub fn add_node(&mut self, node: Node) -> Result<NodeId, GraphError> {
+        if self.next_id >= MAX_JSON_SAFE_INTEGER {
+            return Err(GraphError::IdExhausted);
+        }
+        ensure_graph_limit(
+            self.nodes.len().saturating_add(1),
+            MAX_GRAPH_NODES,
+            "node count",
+        )?;
+        validate_node(&node)?;
         let id = NodeId(self.next_id);
         self.next_id = self.next_id.checked_add(1).ok_or(GraphError::IdExhausted)?;
         self.nodes.insert(id, node);
@@ -483,6 +582,11 @@ impl Graph {
                 port: connection.destination_port,
             });
         }
+        ensure_graph_limit(
+            self.connections.len().saturating_add(1),
+            MAX_GRAPH_CONNECTIONS,
+            "connection count",
+        )?;
 
         // Check cycle before commit so a failed mutation never leaves partial state.
         if connection.source == connection.destination
@@ -817,5 +921,100 @@ mod tests {
         assert_eq!(graph.downstream(a), vec![a, b, c]);
         graph.remove_node(b).unwrap();
         assert!(graph.connections().next().is_none());
+    }
+
+    #[test]
+    fn json_safe_id_boundary_is_enforced() {
+        let max = super::MAX_JSON_SAFE_INTEGER;
+        let ok = format!(r#"{{"schema_version":1,"next_id":{max},"nodes":[],"connections":[]}}"#);
+        let graph = Graph::from_json(&ok).unwrap();
+        let json = graph.to_json().unwrap();
+        assert!(json.contains(&format!("\"next_id\": {max}")));
+        Graph::from_json(&json).unwrap();
+
+        let too_large = format!(
+            r#"{{"schema_version":1,"next_id":{},"nodes":[],"connections":[]}}"#,
+            max + 1
+        );
+        let err = Graph::from_json(&too_large).unwrap_err();
+        assert!(matches!(err, GraphError::Serialization(message) if message.contains("next_id")));
+
+        let bad_node_id = format!(
+            r#"{{"schema_version":1,"next_id":{max},"nodes":[{{"id":{},"node":{{"name":"n","inputs":[],"outputs":[],"parameters":{{}}}}}}],"connections":[]}}"#,
+            max + 1
+        );
+        let err = Graph::from_json(&bad_node_id).unwrap_err();
+        assert!(matches!(err, GraphError::Serialization(message) if message.contains("node id")));
+
+        let mut graph = Graph::new();
+        graph.next_id = max;
+        let err = graph.add_node(Node::new("n", vec![], vec![])).unwrap_err();
+        assert_eq!(err, GraphError::IdExhausted);
+    }
+
+    #[test]
+    fn graph_limits_are_enforced() {
+        let mut graph = Graph::new();
+        let too_many_ports = Node::new("wide", vec!["n".into(); super::MAX_NODE_PORTS + 1], vec![]);
+        let err = graph.add_node(too_many_ports).unwrap_err();
+        assert!(
+            matches!(err, GraphError::LimitExceeded(message) if message.contains("input port"))
+        );
+
+        let mut node = Node::new("n", vec![], vec![]);
+        let err = node
+            .try_set_parameter(
+                "x".repeat(super::MAX_PARAMETER_NAME_CHARS + 1),
+                Value::Bool(true),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, GraphError::LimitExceeded(message) if message.contains("parameter name length"))
+        );
+
+        let mut limited = Graph::new();
+        for index in 0..super::MAX_NODE_PORTS {
+            let name = format!("n{index}");
+            limited.add_node(Node::new(name, vec![], vec![])).unwrap();
+        }
+        let mut full = Node::new("full", vec![], vec![]);
+        for index in 0..super::MAX_NODE_PARAMETERS {
+            full.try_set_parameter(format!("p{index}"), Value::Integer(index as i64))
+                .unwrap();
+        }
+        let err = full
+            .try_set_parameter("overflow", Value::Bool(true))
+            .unwrap_err();
+        assert!(
+            matches!(err, GraphError::LimitExceeded(message) if message.contains("parameter count"))
+        );
+
+        let mut conn_graph = Graph::new();
+        let source = conn_graph
+            .add_node(Node::new(
+                "src",
+                vec![],
+                vec!["n".into(); super::MAX_NODE_PORTS],
+            ))
+            .unwrap();
+        let sink = conn_graph
+            .add_node(Node::new(
+                "sink",
+                vec!["n".into(); super::MAX_NODE_PORTS],
+                vec![],
+            ))
+            .unwrap();
+        for port in 0..super::MAX_NODE_PORTS {
+            conn_graph
+                .connect(Connection {
+                    source,
+                    source_port: port as u32,
+                    destination: sink,
+                    destination_port: port as u32,
+                })
+                .unwrap();
+        }
+        // Boundary: MAX_NODE_PORTS connections on a node are accepted.
+        assert_eq!(conn_graph.connections().count(), super::MAX_NODE_PORTS);
     }
 }

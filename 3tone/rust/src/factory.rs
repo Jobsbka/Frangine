@@ -37,6 +37,7 @@ pub enum FactoryError {
     UnknownNode(String),
     InvalidPort(String),
     DuplicatePort(String),
+    InvalidParameter(String),
 }
 impl fmt::Display for FactoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,6 +62,7 @@ impl NodeFactory {
         }
         validate_ports(&definition.inputs)?;
         validate_ports(&definition.outputs)?;
+        validate_parameters(&definition)?;
         let name = definition.name.clone();
         if self.definitions.contains_key(&name) {
             return Err(FactoryError::DuplicateNode(name));
@@ -218,6 +220,26 @@ fn validate_ports(ports: &[PortDefinition]) -> Result<(), FactoryError> {
     Ok(())
 }
 
+fn validate_parameters(definition: &NodeDefinition) -> Result<(), FactoryError> {
+    for (key, value) in &definition.parameters {
+        if key.trim().is_empty() {
+            return Err(FactoryError::InvalidParameter(key.clone()));
+        }
+        value
+            .validate_finite()
+            .map_err(|_| FactoryError::InvalidParameter(key.clone()))?;
+    }
+    if let Some(value) = definition.parameters.get("value") {
+        if definition.outputs.len() == 1 {
+            let expected = &definition.outputs[0].type_name;
+            if value.type_name() != expected {
+                return Err(FactoryError::InvalidParameter("value".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +250,10 @@ mod tests {
         let node = factory.create("ConstantInt").unwrap();
         assert_eq!(node.parameter("value"), Some(&Value::Integer(0)));
         assert_eq!(node.output_types(), &[String::from("integer")]);
+        let add = factory.definition("Add").unwrap();
+        assert_eq!(add.inputs[0].type_name, "integer");
+        assert_eq!(add.inputs[1].type_name, "integer");
+        assert_eq!(add.outputs[0].type_name, "integer");
         assert_eq!(factory.definitions().count(), 11);
     }
     #[test]
@@ -250,6 +276,50 @@ mod tests {
         assert!(matches!(
             factory.register(bad),
             Err(FactoryError::DuplicatePort(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_default_parameters() {
+        let mut factory = NodeFactory::new();
+        let mut bad_key = NodeDefinition {
+            name: "BadKey".into(),
+            inputs: vec![],
+            outputs: vec![PortDefinition::required("value", "number")],
+            parameters: BTreeMap::new(),
+        };
+        bad_key.parameters.insert("".into(), Value::Number(1.0));
+        assert!(matches!(
+            factory.register(bad_key),
+            Err(FactoryError::InvalidParameter(_))
+        ));
+
+        let mut bad_value = NodeDefinition {
+            name: "BadValue".into(),
+            inputs: vec![],
+            outputs: vec![PortDefinition::required("value", "number")],
+            parameters: BTreeMap::new(),
+        };
+        bad_value
+            .parameters
+            .insert("value".into(), Value::Number(f64::NAN));
+        assert!(matches!(
+            factory.register(bad_value),
+            Err(FactoryError::InvalidParameter(_))
+        ));
+
+        let mut bad_type = NodeDefinition {
+            name: "BadType".into(),
+            inputs: vec![],
+            outputs: vec![PortDefinition::required("value", "number")],
+            parameters: BTreeMap::new(),
+        };
+        bad_type
+            .parameters
+            .insert("value".into(), Value::Integer(1));
+        assert!(matches!(
+            factory.register(bad_type),
+            Err(FactoryError::InvalidParameter(_))
         ));
     }
 }

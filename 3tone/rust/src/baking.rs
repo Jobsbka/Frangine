@@ -111,6 +111,10 @@ pub fn bake_subgraph(
 
 /// Like [`bake_subgraph`], but lets the caller register custom kernels (for example a
 /// procedural texture or mesh generator) on the executor before evaluation.
+///
+/// Graph mutations are transactional: the graph is updated only after the baked asset
+/// is written and all rewiring/removal steps succeed. On error, the graph remains
+/// unchanged.
 pub fn bake_subgraph_with<F>(
     graph: &mut Graph,
     root_id: NodeId,
@@ -156,6 +160,7 @@ where
         }
     }
 
+    let mut new_graph = graph.clone();
     let asset_node = || {
         let mut node = Node::new("AssetNode", Vec::new(), vec![asset_kind.name().to_owned()]);
         node.set_parameter(
@@ -165,16 +170,16 @@ where
         node.set_parameter("assetType", Value::Text(asset_kind.name().to_owned()));
         node
     };
-    let asset_id = graph.add_node(asset_node())?;
+    let asset_id = new_graph.add_node(asset_node())?;
 
-    let outgoing = graph
+    let outgoing = new_graph
         .connections()
         .filter(|connection| connection.source == root_id)
         .copied()
         .collect::<Vec<_>>();
     for connection in outgoing {
-        graph.disconnect(connection);
-        graph.connect(Connection {
+        new_graph.disconnect(connection);
+        new_graph.connect(Connection {
             source: asset_id,
             source_port: 0,
             destination: connection.destination,
@@ -184,14 +189,15 @@ where
 
     let subgraph_set = subgraph.iter().copied().collect::<BTreeSet<_>>();
     for id in subgraph {
-        let used_outside = graph.connections().any(|connection| {
+        let used_outside = new_graph.connections().any(|connection| {
             connection.source == id && !subgraph_set.contains(&connection.destination)
         });
         if !used_outside {
-            let _ = graph.remove_node(id);
+            let _ = new_graph.remove_node(id);
         }
     }
 
+    *graph = new_graph;
     Ok(asset_id)
 }
 
@@ -538,6 +544,7 @@ mod tests {
                 destination_port: 0,
             })
             .unwrap();
+        let before = graph.to_json().unwrap();
         // Graph connections are type-checked, so a mismatch only arises when the requested
         // baked asset kind differs from the destination port type.
         let result = bake_subgraph_with(
@@ -558,6 +565,46 @@ mod tests {
         ));
         assert!(!path.exists());
         assert_eq!(graph.nodes().count(), 2);
+        assert_eq!(graph.to_json().unwrap(), before);
+    }
+
+    #[test]
+    fn rejects_execution_failure_without_mutating_graph() {
+        let path = temp_path("3tex");
+        let manager = Arc::new(AssetManager::new());
+        let mut graph = Graph::new();
+        let source = graph
+            .add_node(Node::new(
+                "ProceduralTexture",
+                vec![],
+                vec!["texture".into()],
+            ))
+            .unwrap();
+        let sink = graph
+            .add_node(Node::new("TextureSink", vec!["texture".into()], vec![]))
+            .unwrap();
+        graph
+            .connect(Connection {
+                source,
+                source_port: 0,
+                destination: sink,
+                destination_port: 0,
+            })
+            .unwrap();
+        let before = graph.to_json().unwrap();
+        let result = bake_subgraph_with(
+            &mut graph,
+            source,
+            &path,
+            AssetKind::Texture,
+            &manager,
+            |executor| {
+                executor.register_kind("ProceduralTexture", |_: &[Value]| Err("boom".into()));
+            },
+        );
+        assert!(matches!(result, Err(BakeError::Execution(_))));
+        assert_eq!(graph.to_json().unwrap(), before);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -33,6 +33,7 @@ impl NodeKernel for ConstantKernel {
                 value.type_name()
             ));
         }
+        value.validate_finite()?;
         Ok(vec![value.clone()])
     }
 }
@@ -67,10 +68,20 @@ impl NodeKernel for GainKernel {
         let [Value::Number(input)] = inputs else {
             return Err("Gain expects one number input".into());
         };
+        if !input.is_finite() {
+            return Err("Gain input must be finite".into());
+        }
         let Some(Value::Number(gain)) = node.parameter("gain") else {
             return Err("Gain requires a numeric gain parameter".into());
         };
-        Ok(vec![Value::Number(*input * *gain)])
+        if !gain.is_finite() {
+            return Err("Gain parameter must be finite".into());
+        }
+        let output = *input * *gain;
+        if !output.is_finite() {
+            return Err("Gain output must be finite".into());
+        }
+        Ok(vec![Value::Number(output)])
     }
 }
 
@@ -740,9 +751,11 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
                 .map(Value::Integer)
                 .map(|sum| vec![sum])
                 .ok_or_else(|| "integer addition overflow".into()),
-            (Value::Number(a), Value::Number(b)) => Ok(vec![Value::Number(*a + *b)]),
+            (Value::Number(_), Value::Number(_)) => {
+                Err("Add expects integer inputs (use a float-capable node instead)".into())
+            }
             (a, b) => Err(format!(
-                "Add requires matching numeric inputs, got {} and {}",
+                "Add requires matching integer inputs, got {} and {}",
                 a.type_name(),
                 b.type_name()
             )),
@@ -753,36 +766,62 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
     executor.register_kind("NoiseTexture", NoiseTextureKernel);
     executor.register_kind("TextTexture", TextTextureKernel::new());
     executor.register_kind("Vector3Add", |inputs: &[Value]| match inputs {
-        [Value::Vector3(a), Value::Vector3(b)] => Ok(vec![Value::Vector3([
-            a[0] + b[0],
-            a[1] + b[1],
-            a[2] + b[2],
-        ])]),
+        [Value::Vector3(a), Value::Vector3(b)] => {
+            if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+                return Err("Vector3Add inputs must be finite".into());
+            }
+            let out = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+            if !out.iter().all(|v| v.is_finite()) {
+                return Err("Vector3Add output must be finite".into());
+            }
+            Ok(vec![Value::Vector3(out)])
+        }
         _ => Err("Vector3Add expects two vec3 inputs".into()),
     });
     executor.register_kind("Vector3Dot", |inputs: &[Value]| match inputs {
-        [Value::Vector3(a), Value::Vector3(b)] => Ok(vec![Value::Number(f64::from(
-            a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
-        ))]),
+        [Value::Vector3(a), Value::Vector3(b)] => {
+            if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+                return Err("Vector3Dot inputs must be finite".into());
+            }
+            let dot = f64::from(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
+            if !dot.is_finite() {
+                return Err("Vector3Dot output must be finite".into());
+            }
+            Ok(vec![Value::Number(dot)])
+        }
         _ => Err("Vector3Dot expects two vec3 inputs".into()),
     });
     executor.register_kind("Vector3Cross", |inputs: &[Value]| match inputs {
-        [Value::Vector3(a), Value::Vector3(b)] => Ok(vec![Value::Vector3([
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ])]),
+        [Value::Vector3(a), Value::Vector3(b)] => {
+            if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+                return Err("Vector3Cross inputs must be finite".into());
+            }
+            let out = [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ];
+            if !out.iter().all(|v| v.is_finite()) {
+                return Err("Vector3Cross output must be finite".into());
+            }
+            Ok(vec![Value::Vector3(out)])
+        }
         _ => Err("Vector3Cross expects two vec3 inputs".into()),
     });
     executor.register_kind("Vector3Normalize", |inputs: &[Value]| match inputs {
-        [Value::Vector3(v)] => Vector3 {
-            x: v[0],
-            y: v[1],
-            z: v[2],
+        [Value::Vector3(v)] => {
+            if !v.iter().all(|value| value.is_finite()) {
+                return Err("Vector3Normalize input must be finite".into());
+            }
+            Vector3 {
+                x: v[0],
+                y: v[1],
+                z: v[2],
+            }
+            .normalized()
+            .map(|n| vec![Value::Vector3([n.x, n.y, n.z])])
+            .map_err(|e| e.to_string())
         }
-        .normalized()
-        .map(|n| vec![Value::Vector3([n.x, n.y, n.z])])
-        .map_err(|e| e.to_string()),
         _ => Err("Vector3Normalize expects one vec3 input".into()),
     });
     executor.register_kind("QuaternionSlerp", |inputs: &[Value]| match inputs {
@@ -1086,6 +1125,130 @@ mod tests {
         let mut executor = Executor::new(&graph);
         register_core_kernels(&mut executor);
         assert_eq!(executor.run().unwrap()[&add], vec![Value::Integer(42)]);
+    }
+
+    #[test]
+    fn rejects_non_finite_and_add_contract_mismatches() {
+        let mut graph = Graph::new();
+        let c = graph
+            .add_node(Node::new("ConstantFloat", vec![], vec!["number".into()]))
+            .unwrap();
+        graph
+            .node_mut(c)
+            .unwrap()
+            .set_parameter("value", Value::Number(f64::NAN));
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let err = executor.run().unwrap_err().to_string();
+        assert!(err.contains("finite"));
+
+        let mut graph = Graph::new();
+        let input = graph
+            .add_node(Node::new("ConstantFloat", vec![], vec!["number".into()]))
+            .unwrap();
+        graph
+            .node_mut(input)
+            .unwrap()
+            .set_parameter("value", Value::Number(1.0));
+        let gain = graph
+            .add_node(Node::new(
+                "Gain",
+                vec!["number".into()],
+                vec!["number".into()],
+            ))
+            .unwrap();
+        graph
+            .node_mut(gain)
+            .unwrap()
+            .set_parameter("gain", Value::Number(f64::INFINITY));
+        graph
+            .connect(Connection {
+                source: input,
+                source_port: 0,
+                destination: gain,
+                destination_port: 0,
+            })
+            .unwrap();
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let err = executor.run().unwrap_err().to_string();
+        assert!(err.contains("finite"));
+
+        let mut graph = Graph::new();
+        let left = graph
+            .add_node(Node::new("ConstantFloat", vec![], vec!["number".into()]))
+            .unwrap();
+        let right = graph
+            .add_node(Node::new("ConstantFloat", vec![], vec!["number".into()]))
+            .unwrap();
+        graph
+            .node_mut(left)
+            .unwrap()
+            .set_parameter("value", Value::Number(1.0));
+        graph
+            .node_mut(right)
+            .unwrap()
+            .set_parameter("value", Value::Number(2.0));
+        let add = graph
+            .add_node(Node::new(
+                "Add",
+                vec!["integer".into(), "integer".into()],
+                vec!["integer".into()],
+            ))
+            .unwrap();
+        let err = graph
+            .connect(Connection {
+                source: left,
+                source_port: 0,
+                destination: add,
+                destination_port: 0,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("number") && err.contains("integer"));
+
+        let mut graph = Graph::new();
+        let a = graph
+            .add_node(Node::new("ConstantVec3", vec![], vec!["vec3".into()]))
+            .unwrap();
+        let b = graph
+            .add_node(Node::new("ConstantVec3", vec![], vec!["vec3".into()]))
+            .unwrap();
+        graph
+            .node_mut(a)
+            .unwrap()
+            .set_parameter("value", Value::Vector3([f32::NAN, 0.0, 0.0]));
+        graph
+            .node_mut(b)
+            .unwrap()
+            .set_parameter("value", Value::Vector3([1.0, 2.0, 3.0]));
+        let add = graph
+            .add_node(Node::new(
+                "Vector3Add",
+                vec!["vec3".into(), "vec3".into()],
+                vec!["vec3".into()],
+            ))
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: a,
+                source_port: 0,
+                destination: add,
+                destination_port: 0,
+            })
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: b,
+                source_port: 0,
+                destination: add,
+                destination_port: 1,
+            })
+            .unwrap();
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let err = executor.run().unwrap_err().to_string();
+        assert!(err.contains("finite"));
     }
 
     #[test]
@@ -1619,10 +1782,12 @@ mod tests {
             .unwrap();
         connect(&mut nan_point_graph, good_motor, transform, 0);
         connect(&mut nan_point_graph, nan_point, transform, 1);
+        let err = run_core_error(&nan_point_graph);
         assert!(matches!(
-            run_core_error(&nan_point_graph),
-            ExecutionError::Kernel { node, .. } if node == transform
+            err,
+            ExecutionError::Kernel { node, .. } if node == transform || node == nan_point
         ));
+        assert!(err.to_string().contains("finite"));
 
         let mut zero_normalize_graph = Graph::new();
         let zero = add_pga_constant(&mut zero_normalize_graph, Pga3d::zero());
@@ -1971,14 +2136,13 @@ mod tests {
             .to_string()
             .contains("requires a ga_field input or field parameter"));
 
-        let (graph, sample) = build(
+        let (graph, _sample) = build(
             Some(Value::GaField(Arc::new(field.clone()))),
             [f32::NAN, 0.0, 0.0],
         );
-        assert!(matches!(
-            run_core_error(&graph),
-            ExecutionError::Kernel { node, .. } if node == sample
-        ));
+        let err = run_core_error(&graph);
+        assert!(matches!(err, ExecutionError::Kernel { .. }));
+        assert!(err.to_string().contains("finite"));
 
         let mut wrong_type = Graph::new();
         let bad_position = add_constant(

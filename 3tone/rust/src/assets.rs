@@ -2820,11 +2820,9 @@ f 1 2 3
             display,
             "ошибка пакета ассета: запись пакета не найдена: tex/a"
         );
-        assert!(
-            display
-                .chars()
-                .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё')
-        );
+        assert!(display
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
         assert!(std::error::Error::source(&error).is_some());
 
         let io_error = AssetError::from(io::Error::new(io::ErrorKind::NotFound, "nope"));
