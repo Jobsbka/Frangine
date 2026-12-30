@@ -1,4 +1,4 @@
-﻿//! Shared OpenGL renderer used by native window-system backends.
+//! Shared OpenGL renderer used by native window-system backends.
 //!
 //! The module owns the OpenGL command translation and resource lifetime. Draws use the
 //! GLSL 120 standard material shader programs when the context provides the required
@@ -421,6 +421,23 @@ struct GlParticleShaderProgram {
     a_params: c_int,
 }
 
+#[derive(Clone, Copy)]
+struct GlPlanarReflectionProgram {
+    program: u32,
+    u_projection: c_int,
+    u_view: c_int,
+    u_model: c_int,
+    u_reflection_vp: c_int,
+    u_reflection_texture: c_int,
+    u_albedo: c_int,
+    u_tint: c_int,
+    u_clip_plane: c_int,
+    u_params: c_int,
+    a_position: c_int,
+    a_uv: c_int,
+    a_normal: c_int,
+}
+
 struct ShaderState {
     api: ShaderApi,
     untextured: GlShaderProgram,
@@ -575,6 +592,102 @@ fn build_particle_shader_program_report(
             a_corner,
             a_color,
             a_params,
+        })
+    }
+}
+
+fn build_planar_reflection_program_report(
+    api: &ShaderApi,
+) -> Result<GlPlanarReflectionProgram, String> {
+    let source = crate::shader::planar_reflection_shader();
+    let vertex = compile_shader_stage_report(api, GL_VERTEX_SHADER, &source.vertex)?;
+    let fragment = match compile_shader_stage_report(api, GL_FRAGMENT_SHADER, &source.fragment) {
+        Ok(fragment) => fragment,
+        Err(error) => {
+            unsafe {
+                (api.delete_shader)(vertex);
+            }
+            return Err(error);
+        }
+    };
+    unsafe {
+        let program = (api.create_program)();
+        if program == 0 {
+            (api.delete_shader)(vertex);
+            (api.delete_shader)(fragment);
+            return Err("glCreateProgram returned 0".into());
+        }
+        (api.attach_shader)(program, vertex);
+        (api.attach_shader)(program, fragment);
+        (api.link_program)(program);
+        (api.delete_shader)(vertex);
+        (api.delete_shader)(fragment);
+        let mut status: c_int = 0;
+        (api.get_program_iv)(program, GL_LINK_STATUS, &mut status);
+        if status == 0 {
+            let mut log = [0_u8; 512];
+            let mut log_length: c_int = 0;
+            (api.get_program_info_log)(
+                program,
+                c_int::try_from(log.len()).unwrap_or(c_int::MAX),
+                &mut log_length,
+                log.as_mut_ptr().cast::<c_char>(),
+            );
+            let message = shader_log_message(&log, log_length);
+            (api.delete_program)(program);
+            return Err(if message.is_empty() {
+                "GLSL program 'planar_reflection' link failed".into()
+            } else {
+                format!("GLSL program 'planar_reflection' link failed: {message}")
+            });
+        }
+        let get_u = |name: &[u8]| (api.get_uniform_location)(program, name.as_ptr().cast());
+        let get_a = |name: &[u8]| (api.get_attrib_location)(program, name.as_ptr().cast());
+        let u_projection = get_u(b"u_projection\0");
+        let u_view = get_u(b"u_view\0");
+        let u_model = get_u(b"u_model\0");
+        let u_reflection_vp = get_u(b"u_reflection_vp\0");
+        let u_reflection_texture = get_u(b"u_reflection_texture\0");
+        let u_albedo = get_u(b"u_albedo\0");
+        let u_tint = get_u(b"u_tint\0");
+        let u_clip_plane = get_u(b"u_clip_plane\0");
+        let u_params = get_u(b"u_params\0");
+        let a_position = get_a(b"a_position\0");
+        let a_uv = get_a(b"a_uv\0");
+        let a_normal = get_a(b"a_normal\0");
+        let valid = u_projection >= 0
+            && u_view >= 0
+            && u_model >= 0
+            && u_reflection_vp >= 0
+            && u_reflection_texture >= 0
+            && u_albedo >= 0
+            && u_tint >= 0
+            && u_clip_plane >= 0
+            && u_params >= 0
+            && a_position >= 0
+            && a_uv >= 0
+            && a_normal >= 0;
+        if !valid {
+            (api.delete_program)(program);
+            return Err(
+                "GLSL program 'planar_reflection' is missing required uniforms or attributes"
+                    .into(),
+            );
+        }
+        Ok(GlPlanarReflectionProgram {
+            program,
+            u_projection,
+            u_view,
+            u_model,
+            u_reflection_vp,
+            u_reflection_texture,
+            u_albedo,
+            u_tint,
+            u_clip_plane,
+            u_params,
+            a_position,
+            a_uv,
+            a_normal,
         })
     }
 }
@@ -1730,6 +1843,8 @@ pub struct GlRenderer {
     fbo: Option<FboApi>,
     shaders: Option<ShaderState>,
     ui_shader: UiShaderState,
+    reflection_program: Option<GlPlanarReflectionProgram>,
+    reflection_program_error: Option<String>,
     view: Mat4,
     projection: Mat4,
     lighting: RenderLighting,
@@ -1764,6 +1879,8 @@ impl GlRenderer {
             fbo: FboApi::load(),
             shaders,
             ui_shader: UiShaderState::Unloaded,
+            reflection_program: None,
+            reflection_program_error: None,
             view: identity(),
             projection: identity(),
             lighting: RenderLighting::default(),
@@ -1970,6 +2087,45 @@ impl GlRenderer {
         Ok(())
     }
 
+    fn ensure_reflection_program(
+        &mut self,
+    ) -> Result<(ShaderApi, GlPlanarReflectionProgram), String> {
+        if let Some(program) = self.reflection_program {
+            let api = ShaderApi::load().ok_or_else(|| "shader API unavailable".to_string())?;
+            return Ok((api, program));
+        }
+        if let Some(err) = &self.reflection_program_error {
+            return Err(err.clone());
+        }
+        let api = ShaderApi::load()
+            .ok_or_else(|| "OpenGL shader entry points are missing".to_string())?;
+        match build_planar_reflection_program_report(&api) {
+            Ok(program) => {
+                self.reflection_program = Some(program);
+                Ok((api, program))
+            }
+            Err(err) => {
+                self.reflection_program_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_texture_id(&self, handle: ResourceHandle) -> Result<u32, String> {
+        if let Some(&id) = self.textures.get(&handle) {
+            return Ok(id);
+        }
+        if let Some(target) = self.render_targets.get(&handle) {
+            if self.bound_target == Some(handle) {
+                return Err(format!(
+                    "render target handle {handle:?} is currently bound for drawing; cannot sample it as a texture"
+                ));
+            }
+            return Ok(target.color_texture);
+        }
+        Err(format!("unknown texture/render target handle {handle:?}"))
+    }
+
     fn bind_default_target(&mut self) {
         if let Some(fbo) = self.fbo {
             // SAFETY: the owning platform context is current on this thread.
@@ -2048,6 +2204,16 @@ impl GlRenderer {
             }
             UiShaderState::Unloaded | UiShaderState::Failed(_) => {}
         }
+        if let Some(program) = self.reflection_program.take() {
+            if let Some(api) = ShaderApi::load() {
+                // SAFETY: program belongs to current context and is deleted once.
+                unsafe {
+                    (api.use_program)(0);
+                    (api.delete_program)(program.program);
+                }
+            }
+        }
+        self.reflection_program_error = None;
         if let Some(fbo) = self.fbo {
             // SAFETY: the current context owns these objects; unbind before deletion.
             unsafe {
@@ -2163,12 +2329,7 @@ impl Renderer for GlRenderer {
                             return Err("draw index count is out of range".into());
                         }
                         let texture = match material_data.texture {
-                            Some(handle) => Some(
-                                *self
-                                    .textures
-                                    .get(&handle)
-                                    .ok_or_else(|| format!("unknown texture handle {handle:?}"))?,
-                            ),
+                            Some(handle) => Some(self.resolve_texture_id(handle)?),
                             None => None,
                         };
                         if self.shaders.is_some() {
@@ -2241,12 +2402,7 @@ impl Renderer for GlRenderer {
                             ));
                         }
                         let texture = match material_data.texture {
-                            Some(handle) => Some(
-                                *self
-                                    .textures
-                                    .get(&handle)
-                                    .ok_or_else(|| format!("unknown texture handle {handle:?}"))?,
-                            ),
+                            Some(handle) => Some(self.resolve_texture_id(handle)?),
                             None => None,
                         };
                         let shaders = self
@@ -2353,6 +2509,147 @@ impl Renderer for GlRenderer {
                         if texture.is_some() {
                             glBindTexture(GL_TEXTURE_2D, 0);
                         }
+                        (api.use_program)(0);
+                    }
+                    DrawCommand::DrawPlanarReflection {
+                        mesh,
+                        material,
+                        model,
+                        index_count,
+                        reflection_texture,
+                        reflection_view_projection,
+                        clip_plane,
+                        params,
+                    } => {
+                        params
+                            .validate()
+                            .map_err(|error| format!("invalid reflection params: {error}"))?;
+                        if !clip_plane.iter().all(|v| v.is_finite()) {
+                            return Err("reflection clip plane must be finite".into());
+                        }
+                        let normal_len = (clip_plane[0] * clip_plane[0]
+                            + clip_plane[1] * clip_plane[1]
+                            + clip_plane[2] * clip_plane[2])
+                            .sqrt();
+                        if !normal_len.is_finite() || normal_len <= f32::EPSILON {
+                            return Err("reflection clip plane normal must be non-zero".into());
+                        }
+                        let (api, program) = self.ensure_reflection_program()?;
+                        let mesh_data = self
+                            .meshes
+                            .get(&mesh)
+                            .ok_or_else(|| format!("unknown mesh handle {mesh:?}"))?;
+                        let material_data = self
+                            .materials
+                            .get(&material)
+                            .ok_or_else(|| format!("unknown material handle {material:?}"))?;
+                        let count = index_count as usize;
+                        if count == 0 || count > mesh_data.indices.len() {
+                            return Err("draw index count is out of range".into());
+                        }
+                        let reflection_tex_id = self.resolve_texture_id(reflection_texture)?;
+                        if let Some(mat_tex) = material_data.texture {
+                            // Validate material texture exists; actual binding is not used by this shader.
+                            let _ = self.resolve_texture_id(mat_tex)?;
+                        }
+                        let mut positions =
+                            Vec::with_capacity(mesh_data.vertices.len().saturating_mul(3));
+                        let mut uvs =
+                            Vec::with_capacity(mesh_data.vertices.len().saturating_mul(2));
+                        let mut normals =
+                            Vec::with_capacity(mesh_data.vertices.len().saturating_mul(3));
+                        let mesh_normals = mesh_data
+                            .normals()
+                            .filter(|n| n.len() == mesh_data.vertices.len());
+                        for (i, vertex) in mesh_data.vertices.iter().enumerate() {
+                            positions.extend_from_slice(&vertex.position);
+                            uvs.extend_from_slice(&vertex.uv);
+                            let n = mesh_normals
+                                .and_then(|ns| ns.get(i).copied())
+                                .unwrap_or([0.0, 1.0, 0.0]);
+                            normals.extend_from_slice(&n);
+                        }
+                        let draw_count = c_int::try_from(count)
+                            .map_err(|_| "draw index count is too large".to_string())?;
+                        (api.use_program)(program.program);
+                        (api.uniform_matrix_4fv)(
+                            program.u_projection,
+                            1,
+                            0,
+                            self.projection.as_ptr(),
+                        );
+                        (api.uniform_matrix_4fv)(program.u_view, 1, 0, self.view.as_ptr());
+                        (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
+                        (api.uniform_matrix_4fv)(
+                            program.u_reflection_vp,
+                            1,
+                            0,
+                            reflection_view_projection.as_ptr(),
+                        );
+                        (api.uniform_4f)(
+                            program.u_albedo,
+                            material_data.albedo[0],
+                            material_data.albedo[1],
+                            material_data.albedo[2],
+                            material_data.albedo[3],
+                        );
+                        (api.uniform_4f)(
+                            program.u_tint,
+                            params.tint[0],
+                            params.tint[1],
+                            params.tint[2],
+                            params.tint[3],
+                        );
+                        (api.uniform_4f)(
+                            program.u_clip_plane,
+                            clip_plane[0],
+                            clip_plane[1],
+                            clip_plane[2],
+                            clip_plane[3],
+                        );
+                        (api.uniform_4f)(
+                            program.u_params,
+                            params.distortion,
+                            params.distortion_phase,
+                            params.fresnel,
+                            0.0,
+                        );
+                        glBindTexture(GL_TEXTURE_2D, reflection_tex_id);
+                        (api.uniform_1i)(program.u_reflection_texture, 0);
+
+                        let pos_loc = program.a_position as u32;
+                        let uv_loc = program.a_uv as u32;
+                        let nrm_loc = program.a_normal as u32;
+                        (api.enable_vertex_attrib_array)(pos_loc);
+                        (api.vertex_attrib_pointer)(
+                            pos_loc,
+                            3,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            positions.as_ptr().cast(),
+                        );
+                        (api.enable_vertex_attrib_array)(uv_loc);
+                        (api.vertex_attrib_pointer)(uv_loc, 2, GL_FLOAT, 0, 0, uvs.as_ptr().cast());
+                        (api.enable_vertex_attrib_array)(nrm_loc);
+                        (api.vertex_attrib_pointer)(
+                            nrm_loc,
+                            3,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            normals.as_ptr().cast(),
+                        );
+                        (api.draw_elements)(
+                            GL_TRIANGLES,
+                            draw_count,
+                            GL_UNSIGNED_INT,
+                            mesh_data.indices.as_ptr().cast::<c_void>(),
+                        );
+                        (api.disable_vertex_attrib_array)(nrm_loc);
+                        (api.disable_vertex_attrib_array)(uv_loc);
+                        (api.disable_vertex_attrib_array)(pos_loc);
+                        glBindTexture(GL_TEXTURE_2D, 0);
                         (api.use_program)(0);
                     }
                     DrawCommand::DrawParticles {
@@ -2683,8 +2980,9 @@ impl Renderer for GlRenderer {
     ) -> Result<(), String> {
         Material::new(material.albedo)?;
         if let Some(texture) = material.texture {
-            if !self.textures.contains_key(&texture) {
-                return Err("material references an unuploaded texture".into());
+            if !self.textures.contains_key(&texture) && !self.render_targets.contains_key(&texture)
+            {
+                return Err("material references an unuploaded texture or render target".into());
             }
         }
         if self.materials.contains_key(&handle) {

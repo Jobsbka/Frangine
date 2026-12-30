@@ -1046,7 +1046,239 @@ pub fn normalize_direction(direction: Vec3) -> Option<Vec3> {
     normalize(direction)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// World-space reflection plane in the form `dot(normal, p) + distance == 0`.
+///
+/// `normal` must be finite and unit-length. `distance` must be finite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionPlane {
+    /// Unit plane normal in world space.
+    pub normal: [f32; 3],
+    /// Signed distance term: `dot(normal, p) + distance == 0` for points on the plane.
+    pub distance: f32,
+}
+
+impl ReflectionPlane {
+    /// Create a plane from a finite unit normal and a point on the plane.
+    pub fn from_normal_point(normal: [f32; 3], point: [f32; 3]) -> Result<Self, String> {
+        let normal = normalize_plane_normal(normal)?;
+        if !point.iter().all(|value| value.is_finite()) {
+            return Err("reflection plane point must be finite".into());
+        }
+        let distance = -(normal[0] * point[0] + normal[1] * point[1] + normal[2] * point[2]);
+        if !distance.is_finite() {
+            return Err("reflection plane distance is not finite".into());
+        }
+        Ok(Self { normal, distance })
+    }
+
+    /// Create a plane from a finite unit normal and signed distance term.
+    pub fn new(normal: [f32; 3], distance: f32) -> Result<Self, String> {
+        let normal = normalize_plane_normal(normal)?;
+        if !distance.is_finite() {
+            return Err("reflection plane distance must be finite".into());
+        }
+        Ok(Self { normal, distance })
+    }
+
+    /// Signed distance of a point from the plane.
+    #[must_use]
+    pub fn signed_distance(&self, point: [f32; 3]) -> f32 {
+        self.normal[0] * point[0]
+            + self.normal[1] * point[1]
+            + self.normal[2] * point[2]
+            + self.distance
+    }
+
+    /// Reflect a world-space point across this plane.
+    #[must_use]
+    pub fn reflect_point(&self, point: [f32; 3]) -> [f32; 3] {
+        let d = self.signed_distance(point);
+        [
+            point[0] - 2.0 * d * self.normal[0],
+            point[1] - 2.0 * d * self.normal[1],
+            point[2] - 2.0 * d * self.normal[2],
+        ]
+    }
+
+    /// Reflect a world-space direction across this plane (no translation).
+    #[must_use]
+    pub fn reflect_direction(&self, direction: [f32; 3]) -> [f32; 3] {
+        let d = self.normal[0] * direction[0]
+            + self.normal[1] * direction[1]
+            + self.normal[2] * direction[2];
+        [
+            direction[0] - 2.0 * d * self.normal[0],
+            direction[1] - 2.0 * d * self.normal[1],
+            direction[2] - 2.0 * d * self.normal[2],
+        ]
+    }
+
+    /// Column-major 4x4 matrix reflecting world-space points across this plane.
+    #[must_use]
+    pub fn reflection_matrix(&self) -> Mat4 {
+        let [nx, ny, nz] = self.normal;
+        let d = self.distance;
+        [
+            1.0 - 2.0 * nx * nx,
+            -2.0 * nx * ny,
+            -2.0 * nx * nz,
+            0.0,
+            -2.0 * nx * ny,
+            1.0 - 2.0 * ny * ny,
+            -2.0 * ny * nz,
+            0.0,
+            -2.0 * nx * nz,
+            -2.0 * ny * nz,
+            1.0 - 2.0 * nz * nz,
+            0.0,
+            -2.0 * d * nx,
+            -2.0 * d * ny,
+            -2.0 * d * nz,
+            1.0,
+        ]
+    }
+
+    /// Plane coefficients as `[nx, ny, nz, distance]` for shader clip/discard.
+    #[must_use]
+    pub fn as_vec4(&self) -> [f32; 4] {
+        [
+            self.normal[0],
+            self.normal[1],
+            self.normal[2],
+            self.distance,
+        ]
+    }
+}
+
+fn normalize_plane_normal(normal: [f32; 3]) -> Result<[f32; 3], String> {
+    if !normal.iter().all(|value| value.is_finite()) {
+        return Err("reflection plane normal must be finite".into());
+    }
+    let normalized =
+        normalize(normal).ok_or_else(|| "reflection plane normal must be non-zero".to_string())?;
+    if !normalized.iter().all(|value| value.is_finite()) {
+        return Err("reflection plane normal is not finite after normalization".into());
+    }
+    Ok(normalized)
+}
+
+/// Multiply two column-major 4x4 matrices (`a * b`).
+#[must_use]
+pub fn mul_mat4(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0_f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0_f32;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+/// Transform a point by a column-major 4x4 matrix (assumes w=1, returns xyz/w).
+pub fn transform_point_mat4(m: &Mat4, p: [f32; 3]) -> Result<[f32; 3], String> {
+    if !m.iter().all(|v| v.is_finite()) || !p.iter().all(|v| v.is_finite()) {
+        return Err("transform_point_mat4 requires finite inputs".into());
+    }
+    let x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+    let y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+    let z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+    let w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+    if !x.is_finite()
+        || !y.is_finite()
+        || !z.is_finite()
+        || !w.is_finite()
+        || w.abs() <= f32::EPSILON
+    {
+        return Err("transform_point_mat4 produced non-finite or non-projectable point".into());
+    }
+    Ok([x / w, y / w, z / w])
+}
+
+/// Build a reflected view matrix from a source view matrix and a reflection plane.
+///
+/// The returned matrix is `view * reflection_matrix(plane)` and can be used as
+/// `SetCamera.view` for a reflection pass.
+pub fn reflected_view_matrix(view: &Mat4, plane: &ReflectionPlane) -> Result<Mat4, String> {
+    if !view.iter().all(|value| value.is_finite()) {
+        return Err("reflection source view matrix must be finite".into());
+    }
+    let reflection = plane.reflection_matrix();
+    let result = mul_mat4(view, &reflection);
+    if !result.iter().all(|value| value.is_finite()) {
+        return Err("reflected view matrix is not finite".into());
+    }
+    Ok(result)
+}
+
+/// Build a reflected view-projection matrix for projective texture sampling.
+///
+/// Returns `projection * view * reflection_matrix(plane)`.
+pub fn reflected_view_projection(
+    view: &Mat4,
+    projection: &Mat4,
+    plane: &ReflectionPlane,
+) -> Result<Mat4, String> {
+    if !projection.iter().all(|value| value.is_finite()) {
+        return Err("reflection source projection matrix must be finite".into());
+    }
+    let reflected_view = reflected_view_matrix(view, plane)?;
+    let vp = mul_mat4(projection, &reflected_view);
+    if !vp.iter().all(|value| value.is_finite()) {
+        return Err("reflected view-projection matrix is not finite".into());
+    }
+    Ok(vp)
+}
+
+/// Parameters for a planar reflection surface draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionSurfaceParams {
+    /// RGBA tint/fade applied to the sampled reflection.
+    pub tint: [f32; 4],
+    /// UV distortion amplitude (0.0 disables). Must be finite and >= 0.
+    pub distortion: f32,
+    /// Distortion animation phase/time. Must be finite.
+    pub distortion_phase: f32,
+    /// Simple Fresnel strength in [0, 1].
+    pub fresnel: f32,
+}
+
+impl Default for ReflectionSurfaceParams {
+    fn default() -> Self {
+        Self {
+            tint: [1.0, 1.0, 1.0, 1.0],
+            distortion: 0.0,
+            distortion_phase: 0.0,
+            fresnel: 0.0,
+        }
+    }
+}
+
+impl ReflectionSurfaceParams {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.tint.iter().all(|value| value.is_finite()) {
+            return Err("reflection tint must be finite".into());
+        }
+        if self.tint.iter().any(|value| *value < 0.0) {
+            return Err("reflection tint must be >= 0".into());
+        }
+        if !self.distortion.is_finite() || self.distortion < 0.0 {
+            return Err("reflection distortion must be finite and >= 0".into());
+        }
+        if !self.distortion_phase.is_finite() {
+            return Err("reflection distortion phase must be finite".into());
+        }
+        if !self.fresnel.is_finite() || !(0.0..=1.0).contains(&self.fresnel) {
+            return Err("reflection fresnel must be finite and in 0..=1".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DrawCommand {
     SetRenderTarget(Option<ResourceHandle>),
     SetCamera {
@@ -1086,6 +1318,24 @@ pub enum DrawCommand {
         index_count: u32,
         palette: ResourceHandle,
     },
+    /// Draw a planar reflective surface by projectively sampling a reflection texture.
+    ///
+    /// `reflection_texture` must be an uploaded texture or render-target handle. The
+    /// reflection is sampled using `reflection_view_projection` (typically
+    /// `projection * reflected_view_matrix(...)`) with perspective divide:
+    /// `uv = clip.xy / clip.w * 0.5 + 0.5`. `clip_plane` is world-space
+    /// `[nx, ny, nz, distance]` and fragments below it (`dot(n, world_pos) + d < 0`)
+    /// are discarded. `index_count` must be > 0 and <= mesh index count.
+    DrawPlanarReflection {
+        mesh: ResourceHandle,
+        material: ResourceHandle,
+        model: Mat4,
+        index_count: u32,
+        reflection_texture: ResourceHandle,
+        reflection_view_projection: Mat4,
+        clip_plane: [f32; 4],
+        params: ReflectionSurfaceParams,
+    },
     /// Draw instanced billboard particles from a preallocated particle batch.
     ///
     /// `buffer` is a particle batch uploaded with [`Renderer::upload_particle_batch`]
@@ -1115,6 +1365,8 @@ pub enum CommandBufferError {
     InvalidDepth,
     InvalidIndexCount,
     InvalidLighting,
+    InvalidReflectionParams,
+    InvalidClipPlane,
 }
 impl fmt::Display for CommandBufferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1129,6 +1381,8 @@ impl fmt::Display for CommandBufferError {
             }
             Self::InvalidIndexCount => f.write_str("недопустимое число индексов"),
             Self::InvalidLighting => f.write_str("недопустимые параметры освещения"),
+            Self::InvalidReflectionParams => f.write_str("invalid reflection parameters"),
+            Self::InvalidClipPlane => f.write_str("invalid reflection clip plane"),
         }
     }
 }
@@ -1188,6 +1442,37 @@ impl CommandBuffer {
                 if *index_count == 0 {
                     return Err(CommandBufferError::InvalidIndexCount);
                 }
+            }
+            DrawCommand::DrawPlanarReflection {
+                model,
+                index_count,
+                reflection_view_projection,
+                clip_plane,
+                params,
+                ..
+            } => {
+                if !model.iter().all(|value| value.is_finite())
+                    || !reflection_view_projection
+                        .iter()
+                        .all(|value| value.is_finite())
+                {
+                    return Err(CommandBufferError::NonFiniteMatrix);
+                }
+                if !clip_plane.iter().all(|value| value.is_finite()) {
+                    return Err(CommandBufferError::InvalidClipPlane);
+                }
+                let normal = [clip_plane[0], clip_plane[1], clip_plane[2]];
+                let len =
+                    (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+                if !len.is_finite() || len <= f32::EPSILON {
+                    return Err(CommandBufferError::InvalidClipPlane);
+                }
+                if *index_count == 0 {
+                    return Err(CommandBufferError::InvalidIndexCount);
+                }
+                params
+                    .validate()
+                    .map_err(|_| CommandBufferError::InvalidReflectionParams)?;
             }
             DrawCommand::DrawParticles { model, .. } => {
                 if !model.iter().all(|value| value.is_finite()) {
@@ -2468,5 +2753,134 @@ mod tests {
         // Empty is ok.
         let mut empty: [f32; 0] = [];
         fill_particle_vertices(&mut empty, &[]).unwrap();
+    }
+
+    #[test]
+    fn reflection_plane_reflects_point_and_normal() {
+        let plane = ReflectionPlane::new([0.0, 1.0, 0.0], 0.0).unwrap();
+        let p = [3.0, 4.0, -2.0];
+        let reflected = plane.reflect_point(p);
+        assert!((reflected[0] - 3.0).abs() < 1e-6);
+        assert!((reflected[1] + 4.0).abs() < 1e-6);
+        assert!((reflected[2] + 2.0).abs() < 1e-6);
+
+        let n = [0.0, -1.0, 0.0];
+        let rn = plane.reflect_direction(n);
+        assert!((rn[1] - 1.0).abs() < 1e-6);
+
+        // Point on plane stays on plane.
+        let on_plane = [5.0, 0.0, -1.0];
+        let same = plane.reflect_point(on_plane);
+        assert!((same[0] - on_plane[0]).abs() < 1e-6);
+        assert!((same[1] - on_plane[1]).abs() < 1e-6);
+        assert!((same[2] - on_plane[2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reflected_view_projection_is_finite_and_deterministic() {
+        let mut camera = Camera::default();
+        camera
+            .look_at([0.0, 2.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        camera.set_perspective(1.0, 1.0, 0.1, 100.0).unwrap();
+        let plane = ReflectionPlane::from_normal_point([0.0, 1.0, 0.0], [0.0, 0.0, 0.0]).unwrap();
+        let rv = reflected_view_matrix(camera.view(), &plane).unwrap();
+        let rvp = reflected_view_projection(camera.view(), camera.projection(), &plane).unwrap();
+        assert!(rv.iter().all(|v| v.is_finite()));
+        assert!(rvp.iter().all(|v| v.is_finite()));
+        let rvp2 = reflected_view_projection(camera.view(), camera.projection(), &plane).unwrap();
+        assert_eq!(rvp, rvp2);
+
+        // Reflected camera should map a point above plane to mirrored clip position.
+        let p = [0.0, 1.0, 0.0];
+        let reflected_p = plane.reflect_point(p);
+        assert!((reflected_p[1] + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reflection_plane_rejects_invalid_inputs() {
+        assert!(ReflectionPlane::new([0.0, 0.0, 0.0], 0.0).is_err());
+        assert!(ReflectionPlane::new([f32::NAN, 1.0, 0.0], 0.0).is_err());
+        assert!(ReflectionPlane::new([0.0, 1.0, 0.0], f32::INFINITY).is_err());
+        assert!(ReflectionPlane::from_normal_point([0.0, 1.0, 0.0], [f32::NAN, 0.0, 0.0]).is_err());
+
+        let mut bad_view = identity();
+        bad_view[0] = f32::NAN;
+        let plane = ReflectionPlane::new([0.0, 1.0, 0.0], 0.0).unwrap();
+        assert!(reflected_view_matrix(&bad_view, &plane).is_err());
+        assert!(reflected_view_projection(&identity(), &bad_view, &plane).is_err());
+    }
+
+    #[test]
+    fn command_buffer_validates_planar_reflection() {
+        let mut arena = ResourceArena::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let reflection = arena.insert(()).unwrap();
+        let mut commands = CommandBuffer::default();
+        commands.begin().unwrap();
+        let bad_matrix = {
+            let mut m = identity();
+            m[0] = f32::NAN;
+            m
+        };
+        assert_eq!(
+            commands.push(DrawCommand::DrawPlanarReflection {
+                mesh,
+                material,
+                model: bad_matrix,
+                index_count: 3,
+                reflection_texture: reflection,
+                reflection_view_projection: identity(),
+                clip_plane: [0.0, 1.0, 0.0, 0.0],
+                params: ReflectionSurfaceParams::default(),
+            }),
+            Err(CommandBufferError::NonFiniteMatrix)
+        );
+        assert_eq!(
+            commands.push(DrawCommand::DrawPlanarReflection {
+                mesh,
+                material,
+                model: identity(),
+                index_count: 0,
+                reflection_texture: reflection,
+                reflection_view_projection: identity(),
+                clip_plane: [0.0, 1.0, 0.0, 0.0],
+                params: ReflectionSurfaceParams::default(),
+            }),
+            Err(CommandBufferError::InvalidIndexCount)
+        );
+        assert_eq!(
+            commands.push(DrawCommand::DrawPlanarReflection {
+                mesh,
+                material,
+                model: identity(),
+                index_count: 3,
+                reflection_texture: reflection,
+                reflection_view_projection: identity(),
+                clip_plane: [0.0, 0.0, 0.0, 0.0],
+                params: ReflectionSurfaceParams::default(),
+            }),
+            Err(CommandBufferError::InvalidClipPlane)
+        );
+        commands
+            .push(DrawCommand::DrawPlanarReflection {
+                mesh,
+                material,
+                model: identity(),
+                index_count: 3,
+                reflection_texture: reflection,
+                reflection_view_projection: identity(),
+                clip_plane: [0.0, 1.0, 0.0, 0.0],
+                params: ReflectionSurfaceParams {
+                    tint: [1.0, 1.0, 1.0, 0.8],
+                    distortion: 0.01,
+                    distortion_phase: 1.5,
+                    fresnel: 0.2,
+                },
+            })
+            .unwrap();
+        commands.end().unwrap();
+        assert_eq!(commands.commands().len(), 1);
     }
 }

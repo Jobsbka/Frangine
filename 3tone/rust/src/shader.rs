@@ -662,6 +662,89 @@ void main() {
 }
 ";
 
+/// Build the deterministic GLSL 120 planar reflection surface program.
+///
+/// The vertex stage transforms positions/normals to world and view space and computes
+/// reflected clip coordinates using `u_reflection_vp * world_pos` for projective texture
+/// sampling. The fragment stage discards fragments below `u_clip_plane` (`dot(world, n)+d < 0`),
+/// samples `u_reflection_texture` with perspective divide and optional UV distortion, applies
+/// tint and a simple Fresnel blend toward `u_albedo`, and outputs the resulting color.
+#[must_use]
+pub fn planar_reflection_shader() -> ShaderProgram {
+    ShaderProgram {
+        name: "planar_reflection".to_owned(),
+        vertex: PLANAR_REFLECTION_VERTEX.to_owned(),
+        fragment: PLANAR_REFLECTION_FRAGMENT.to_owned(),
+    }
+}
+
+const PLANAR_REFLECTION_VERTEX: &str = "\
+#version 120
+attribute vec3 a_position;
+attribute vec2 a_uv;
+attribute vec3 a_normal;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+uniform mat4 u_reflection_vp;
+varying vec2 v_uv;
+varying vec3 v_world_pos;
+varying vec3 v_world_normal;
+varying vec4 v_reflect_clip;
+varying vec3 v_view_pos;
+void main() {
+    vec4 world = u_model * vec4(a_position, 1.0);
+    v_world_pos = world.xyz;
+    v_world_normal = mat3(u_model) * a_normal;
+    v_reflect_clip = u_reflection_vp * world;
+    vec4 view_pos = u_view * world;
+    v_view_pos = view_pos.xyz;
+    v_uv = a_uv;
+    gl_Position = u_projection * view_pos;
+}
+";
+
+const PLANAR_REFLECTION_FRAGMENT: &str = "\
+#version 120
+varying vec2 v_uv;
+varying vec3 v_world_pos;
+varying vec3 v_world_normal;
+varying vec4 v_reflect_clip;
+varying vec3 v_view_pos;
+uniform sampler2D u_reflection_texture;
+uniform vec4 u_albedo;
+uniform vec4 u_tint;
+uniform vec4 u_clip_plane;
+uniform vec4 u_params; // x=distortion amplitude, y=phase, z=fresnel, w=reserved
+void main() {
+    if (dot(v_world_pos, u_clip_plane.xyz) + u_clip_plane.w < 0.0) {
+        discard;
+    }
+    float denom = v_reflect_clip.w;
+    if (abs(denom) < 0.0001) {
+        denom = 0.0001;
+    }
+    vec2 uv = v_reflect_clip.xy / denom;
+    uv = uv * 0.5 + vec2(0.5, 0.5);
+    float distortion = max(u_params.x, 0.0);
+    float phase = u_params.y;
+    float fresnel_strength = clamp(u_params.z, 0.0, 1.0);
+    float wave = sin((v_uv.y + phase) * 12.0) * 0.5 + cos((v_uv.x - phase) * 9.0) * 0.5;
+    uv += vec2(wave, sin((v_uv.x + phase) * 10.0)) * distortion;
+    uv = clamp(uv, 0.001, 0.999);
+    vec4 refl = texture2D(u_reflection_texture, uv);
+    vec3 n = normalize(v_world_normal);
+    if (length(v_world_normal) < 0.0001) {
+        n = vec3(0.0, 1.0, 0.0);
+    }
+    vec3 view_dir = normalize(-v_view_pos);
+    float fresnel = fresnel_strength * pow(1.0 - clamp(abs(dot(n, view_dir)), 0.0, 1.0), 2.0);
+    vec4 color = mix(refl * u_tint, u_albedo, clamp(fresnel, 0.0, 1.0));
+    color.a = clamp(refl.a * u_tint.a * u_albedo.a, 0.0, 1.0);
+    gl_FragColor = color;
+}
+";
+
 fn validate_source(source: &str) -> Result<(), ShaderError> {
     if source.trim().is_empty() {
         return Err(ShaderError::EmptySource);
@@ -1070,6 +1153,43 @@ mod tests {
         assert!(textured.fragment.contains("texture2D(u_texture, v_uv)"));
         assert!(textured.vertex.contains("u_projection * u_view * u_model"));
         assert!(textured.fragment.contains("u_use_texture != 0"));
+    }
+
+    #[test]
+    fn planar_reflection_shader_validates_and_reflects() {
+        let program = planar_reflection_shader();
+        assert_eq!(program.name, "planar_reflection");
+        program.validate().unwrap();
+        let reflection = program.reflect().unwrap();
+        assert_eq!(
+            reflection.attributes,
+            vec![
+                "a_normal".to_owned(),
+                "a_position".to_owned(),
+                "a_uv".to_owned(),
+            ]
+        );
+        assert!(reflection.uniforms.contains(&"u_reflection_vp".to_owned()));
+        assert!(reflection
+            .uniforms
+            .contains(&"u_reflection_texture".to_owned()));
+        assert!(reflection.uniforms.contains(&"u_clip_plane".to_owned()));
+        assert!(reflection.uniforms.contains(&"u_params".to_owned()));
+        assert_eq!(
+            reflection.uniform_kind("u_reflection_texture"),
+            Some(ShaderUniformKind::Sampler2D)
+        );
+        assert_eq!(
+            reflection.uniform_kind("u_reflection_vp"),
+            Some(ShaderUniformKind::Mat4)
+        );
+        assert_eq!(
+            reflection.uniform_kind("u_clip_plane"),
+            Some(ShaderUniformKind::Vec4)
+        );
+        assert!(program.fragment.contains("texture2D(u_reflection_texture"));
+        assert!(program.fragment.contains("discard"));
+        assert!(program.vertex.contains("u_reflection_vp * world"));
     }
 
     #[test]

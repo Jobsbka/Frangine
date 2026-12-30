@@ -86,6 +86,19 @@ impl HeadlessRenderer {
     pub fn lighting(&self) -> &RenderLighting {
         &self.lighting
     }
+    fn validate_material_texture(&self, material: ResourceHandle) -> Result<(), String> {
+        let material_data = self
+            .materials
+            .get(&material)
+            .ok_or_else(|| format!("material handle {material:?} was never uploaded"))?;
+        if let Some(texture) = material_data.texture {
+            if !self.uploaded.contains(&texture) {
+                return Err(format!("texture handle {texture:?} was never uploaded"));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_draw_particles(
         &self,
         buffer: ResourceHandle,
@@ -116,6 +129,54 @@ impl HeadlessRenderer {
                 "particle draw count {requested} exceeds uploaded particle count {}",
                 batch.count
             ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_draw_planar_reflection(
+        &self,
+        mesh: ResourceHandle,
+        material: ResourceHandle,
+        model: &crate::render::Mat4,
+        index_count: u32,
+        reflection_texture: ResourceHandle,
+        reflection_view_projection: &crate::render::Mat4,
+        clip_plane: &[f32; 4],
+        params: &crate::render::ReflectionSurfaceParams,
+    ) -> Result<(), String> {
+        if !self.uploaded.contains(&mesh) {
+            return Err(format!("mesh handle {mesh:?} was never uploaded"));
+        }
+        let material_data = self
+            .materials
+            .get(&material)
+            .ok_or_else(|| format!("material handle {material:?} was never uploaded"))?;
+        if let Some(texture) = material_data.texture {
+            if !self.uploaded.contains(&texture) {
+                return Err(format!("texture handle {texture:?} was never uploaded"));
+            }
+        }
+        if !self.uploaded.contains(&reflection_texture) {
+            return Err(format!(
+                "reflection texture handle {reflection_texture:?} was never uploaded"
+            ));
+        }
+        if !model.iter().all(|value| value.is_finite())
+            || !reflection_view_projection
+                .iter()
+                .all(|value| value.is_finite())
+        {
+            return Err("reflection draw matrix contains non-finite values".into());
+        }
+        if !clip_plane.iter().all(|value| value.is_finite()) {
+            return Err("reflection clip plane must be finite".into());
+        }
+        params
+            .validate()
+            .map_err(|error| format!("invalid reflection params: {error}"))?;
+        if index_count == 0 {
+            return Err("draw index count must be nonzero".into());
         }
         Ok(())
     }
@@ -187,14 +248,7 @@ impl Renderer for HeadlessRenderer {
                     if !self.uploaded.contains(mesh) {
                         return Err(format!("mesh handle {mesh:?} was never uploaded"));
                     }
-                    let material_data = self.materials.get(material).ok_or_else(|| {
-                        format!("material handle {material:?} was never uploaded")
-                    })?;
-                    if let Some(texture) = material_data.texture {
-                        if !self.uploaded.contains(&texture) {
-                            return Err(format!("texture handle {texture:?} was never uploaded"));
-                        }
-                    }
+                    self.validate_material_texture(*material)?;
                 }
                 DrawCommand::DrawSkinned {
                     mesh,
@@ -206,14 +260,7 @@ impl Renderer for HeadlessRenderer {
                     let mesh_data = self.skinned_meshes.get(mesh).ok_or_else(|| {
                         format!("skinned mesh handle {mesh:?} was never uploaded")
                     })?;
-                    let material_data = self.materials.get(material).ok_or_else(|| {
-                        format!("material handle {material:?} was never uploaded")
-                    })?;
-                    if let Some(texture) = material_data.texture {
-                        if !self.uploaded.contains(&texture) {
-                            return Err(format!("texture handle {texture:?} was never uploaded"));
-                        }
-                    }
+                    self.validate_material_texture(*material)?;
                     let palette_data = self.palettes.get(palette).ok_or_else(|| {
                         format!("skinned palette handle {palette:?} was never uploaded")
                     })?;
@@ -227,6 +274,28 @@ impl Renderer for HeadlessRenderer {
                             palette_data.joint_count, mesh_data.max_joint_used
                         ));
                     }
+                }
+                DrawCommand::DrawPlanarReflection {
+                    mesh,
+                    material,
+                    model,
+                    index_count,
+                    reflection_texture,
+                    reflection_view_projection,
+                    clip_plane,
+                    params,
+                    ..
+                } => {
+                    self.validate_draw_planar_reflection(
+                        *mesh,
+                        *material,
+                        model,
+                        *index_count,
+                        *reflection_texture,
+                        reflection_view_projection,
+                        clip_plane,
+                        params,
+                    )?;
                 }
                 DrawCommand::DrawParticles {
                     buffer,
@@ -243,7 +312,7 @@ impl Renderer for HeadlessRenderer {
                 _ => {}
             }
         }
-        self.commands.extend(commands.iter().cloned());
+        self.commands.extend(commands.iter().copied());
         Ok(())
     }
     fn end_frame(&mut self) -> Result<(), String> {
