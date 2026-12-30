@@ -93,6 +93,15 @@
     позже/через harness;
   - ключи/секреты никогда не пишутся в репозиторий (только
     `~/.config/opencode/*-key.txt`).
+- **ChatGPT/OpenAI API (проверено 30.12.2026 16:15):** аккаунт ChatGPT
+  Free (`chatgpt.com` план «ChatGPT Free», лимиты Codex/агентов не включают
+  API-ключи). API-ключи OpenAI — отдельно на `platform.openai.com/api-keys`,
+  требуют pay-as-you-go биллинг/кредит; бесплатного API-тарифа для моделей
+  ChatGPT нет. В OpenCode вход «Sign in with ChatGPT» (Codex) рассчитан на
+  ChatGPT Plus/Pro, не Free. Бесплатные альтернативы с GPT-моделями:
+  GitHub Models (нужен GitHub-аккаунт/PAT, лимиты) или Groq
+  `openai/gpt-oss-120b`/`gpt-oss-20b` (уже подключены); web-чат ChatGPT
+  (Free) можно использовать вручную для анализа публичного репозитория.
 - **Публичный репозиторий:** `https://github.com/Jobsbka/Frangine` уже
   **public** (`visibility=public`), `origin/main` синхронизируется с
   локальным main (на 30.12.2026 15:40 — `9b502e7`); поэтому бесплатный
