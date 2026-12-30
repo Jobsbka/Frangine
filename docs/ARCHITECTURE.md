@@ -230,6 +230,7 @@ GPU Motor-прототип, CGA3D-геометрия/зоны, CGA-спайк д
 | ADR-013 | GA-объектная алгебра: GaValue/GaField/GaOperator, доменные роли, кросс-доменные произведения (звук × пространство, свет × материал) | Принято |
 | ADR-014 | Анимация/риг на PGA3D-моторах: SkeletonAsset/Pose/Skinning/AnimationClip, DQS-blend, GPU LBS | Принято |
 | ADR-015 | Обобщённое GA-ядро с предвычисленными алгебрами PGA3D/CGA3D/Minkowski-STA (не жёстко PGA); блейд-проекции, CGA-ткани/порезы как R&D | Принято (30.12.2026) |
+| ADR-016 | GA Object/Operator/Field Architecture: canonical kernel (`ga_precomputed`), typed objects/context, typed unary/binary/multi operations + descriptors/compiled graph, field storage/interpolator split, domain operators (acoustics/lighting), GA UI adapters; legacy schema 1 сохранён | Принято (30.12.2026) |
 
 ## 5. Тестирование и качество
 
