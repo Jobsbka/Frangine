@@ -82,7 +82,41 @@ use threetone::ui_immediate::Ui;
 use threetone::ui_render;
 use threetone::ui_text::{push_shaped_text, shape_text, ShapedText, TextShapeRequest};
 
-const WINDOW_TITLE: &str = "3Tone Arena — DEMO-002";
+const WINDOW_TITLE: &str = "3Tone Арена — DEMO-002";
+const UI_TITLE: &str = "3TONE АРЕНА";
+const UI_SUBTITLE: &str = "DEMO-002 — СОБИРАЙ СФЕРЫ, ИЗБЕГАЙ МИН";
+const UI_MENU_PLAY: &str = "ИГРАТЬ";
+const UI_MENU_CONTROLS: &str = "УПРАВЛЕНИЕ";
+const UI_MENU_QUIT: &str = "ВЫХОД";
+const UI_CONTROLS_BODY: &str = "WASD / СТРЕЛКИ — ДВИЖЕНИЕ\nПРОБЕЛ / SHIFT — УСКОРЕНИЕ\nESC — ПАУЗА\nTAB / SHIFT+TAB — ФОКУС\nENTER / ПРОБЕЛ — ВЫБОР\nМЫШЬ — НАВЕДЕНИЕ / КЛИК";
+const UI_BOOST_ACTIVE: &str = "УСКОРЕНИЕ АКТИВНО";
+const UI_BOOST_READY: &str = "УСКОРЕНИЕ ГОТОВО";
+const UI_HUD_HINT: &str = "WASD: ДВИЖЕНИЕ  ПРОБЕЛ: УСКОРЕНИЕ  ESC: ПАУЗА";
+const UI_PAUSED: &str = "ПАУЗА";
+const UI_RESUME: &str = "ПРОДОЛЖИТЬ";
+const UI_RESTART: &str = "ЗАНОВО";
+const UI_MAIN_MENU: &str = "ГЛАВНОЕ МЕНЮ";
+const UI_PAUSE_HINT: &str = "ESC — ПРОДОЛЖИТЬ";
+const UI_VICTORY: &str = "ПОБЕДА";
+const UI_DEFEAT: &str = "ПОРАЖЕНИЕ";
+const UI_PLAY_AGAIN: &str = "ЕЩЁ РАЗ";
+const UI_RESULT_HINT: &str = "TAB — ФОКУС   ENTER — ВЫБОР";
+
+fn hud_score_text(score: u32, target: u32) -> String {
+    format!("СЧЁТ {score}/{target}")
+}
+
+fn hud_time_text(seconds: u32) -> String {
+    format!("ВРЕМЯ {}", format_clock(seconds))
+}
+
+fn hud_lives_text(lives: u32) -> String {
+    format!("ЖИЗНИ {lives}")
+}
+
+fn result_detail_text(score: u32, target: u32, elapsed: u32) -> String {
+    format!("СЧЁТ {score} / {target}    ВРЕМЯ {}", format_clock(elapsed))
+}
 const WIDTH: u32 = 1100;
 const HEIGHT: u32 = 720;
 const WIDTH_PX: usize = 1100;
@@ -140,7 +174,8 @@ const TEXT_GOLD: [u8; 4] = [255, 226, 128, 255];
 const TEXT_DANGER: [u8; 4] = [255, 122, 122, 255];
 const TEXT_SUCCESS: [u8; 4] = [138, 255, 196, 255];
 
-const FONT_CANDIDATES: [&str; 8] = [
+const FONT_CANDIDATES: [&str; 9] = [
+    "C:/Windows/Fonts/segoeui.ttf",
     "C:/Windows/Fonts/arial.ttf",
     "C:/Windows/Fonts/Arial.ttf",
     "DejaVuSans.ttf",
@@ -402,17 +437,28 @@ impl TextCache {
     }
 }
 
+fn font_supports_cyrillic(font: &Font) -> bool {
+    ['А', 'я', 'Ё', 'ё']
+        .into_iter()
+        .all(|ch| font.glyph_index(ch).is_some())
+}
+
 fn load_system_font() -> Result<Font, String> {
     let mut attempts = Vec::with_capacity(FONT_CANDIDATES.len());
     for path in FONT_CANDIDATES {
         match Font::from_file(path) {
-            Ok(font) => return Ok(font),
+            Ok(font) => {
+                if font_supports_cyrillic(&font) {
+                    return Ok(font);
+                }
+                attempts.push(format!("{path}: нет кириллических глифов"));
+            }
             Err(FontError::Io(error)) => attempts.push(format!("{path}: {error}")),
             Err(error) => attempts.push(format!("{path}: {error}")),
         }
     }
     Err(format!(
-        "no usable system UI font (arial.ttf / DejaVuSans / Helvetica) found; tried: {}",
+        "не найден системный UI-шрифт с кириллицей (segoeui / arial / DejaVu / Helvetica); проверены: {}",
         attempts.join("; ")
     ))
 }
@@ -2094,13 +2140,13 @@ impl ArenaDemoApp {
         )?;
         self.queue_text(
             TextSlot::Title,
-            "3TONE ARENA",
+            UI_TITLE,
             rect(260.0, 82.0, 580.0, 88.0)?,
             TextStyle::centered(66.0, TEXT_ACCENT),
         );
         self.queue_text(
             TextSlot::Subtitle,
-            "DEMO-002 - COLLECT ORBS, AVOID MINES",
+            UI_SUBTITLE,
             rect(260.0, 170.0, 580.0, 34.0)?,
             TextStyle::centered(20.0, TEXT_MUTED),
         );
@@ -2108,21 +2154,21 @@ impl ArenaDemoApp {
         let buttons = [
             (
                 TextSlot::MenuPlay,
-                "PLAY",
+                UI_MENU_PLAY,
                 "menu.play",
                 230.0,
                 UiAction::StartRound,
             ),
             (
                 TextSlot::MenuControls,
-                "CONTROLS",
+                UI_MENU_CONTROLS,
                 "menu.controls",
                 304.0,
                 UiAction::ToggleControls,
             ),
             (
                 TextSlot::MenuQuit,
-                "QUIT",
+                UI_MENU_QUIT,
                 "menu.quit",
                 378.0,
                 UiAction::Quit,
@@ -2143,13 +2189,13 @@ impl ArenaDemoApp {
             )?;
             self.queue_text(
                 TextSlot::ControlsHeader,
-                "CONTROLS",
+                UI_MENU_CONTROLS,
                 rect(360.0, 466.0, 380.0, 28.0)?,
                 TextStyle::centered(20.0, TEXT_ACCENT),
             );
             self.queue_text(
                 TextSlot::ControlsBody,
-                "WASD / ARROWS - MOVE\nSPACE / SHIFT - BOOST\nESC - PAUSE\nTAB / SHIFT+TAB - FOCUS\nENTER / SPACE - ACTIVATE\nMOUSE - HOVER / CLICK",
+                UI_CONTROLS_BODY,
                 rect(378.0, 498.0, 344.0, 134.0)?,
                 TextStyle::left(15.0, TEXT_WHITE),
             );
@@ -2172,20 +2218,20 @@ impl ArenaDemoApp {
         let seconds = whole_seconds(self.run.time_left());
         self.queue_text(
             TextSlot::HudScore,
-            &format!("SCORE {score}/{target}"),
+            &hud_score_text(score, target),
             score_panel,
             TextStyle::centered(26.0, TEXT_ACCENT),
         );
         self.queue_text(
             TextSlot::HudTime,
-            &format!("TIME {}", format_clock(seconds)),
+            &hud_time_text(seconds),
             time_panel,
             TextStyle::centered(26.0, TEXT_WHITE),
         );
         let lives_color = if lives <= 1 { TEXT_DANGER } else { TEXT_WHITE };
         self.queue_text(
             TextSlot::HudLives,
-            &format!("LIVES {lives}"),
+            &hud_lives_text(lives),
             lives_panel,
             TextStyle::centered(26.0, lives_color),
         );
@@ -2199,9 +2245,9 @@ impl ArenaDemoApp {
         self.draw_panel(boost_panel, boost_panel_color)?;
         self.draw_panel(rect(36.0, 678.0, 236.0, 8.0)?, Color::new(20, 34, 52, 220))?;
         let (boost_label, boost_color) = if self.boost_active {
-            ("BOOST ACTIVE", TEXT_ACCENT)
+            (UI_BOOST_ACTIVE, TEXT_ACCENT)
         } else {
-            ("BOOST READY", TEXT_MUTED)
+            (UI_BOOST_READY, TEXT_MUTED)
         };
         if self.boost_active {
             self.draw_panel(
@@ -2220,7 +2266,7 @@ impl ArenaDemoApp {
         self.draw_panel(hint_panel, panel_color)?;
         self.queue_text(
             TextSlot::HudHint,
-            "WASD: MOVE  SPACE: BOOST  ESC: PAUSE",
+            UI_HUD_HINT,
             hint_panel,
             TextStyle::centered(15.0, TEXT_MUTED),
         );
@@ -2242,28 +2288,28 @@ impl ArenaDemoApp {
         )?;
         self.queue_text(
             TextSlot::PauseTitle,
-            "PAUSED",
+            UI_PAUSED,
             rect(310.0, 158.0, 480.0, 66.0)?,
             TextStyle::centered(48.0, TEXT_ACCENT),
         );
         let buttons = [
             (
                 TextSlot::PauseResume,
-                "RESUME",
+                UI_RESUME,
                 "pause.resume",
                 258.0,
                 UiAction::Resume,
             ),
             (
                 TextSlot::PauseRestart,
-                "RESTART",
+                UI_RESTART,
                 "pause.restart",
                 330.0,
                 UiAction::StartRound,
             ),
             (
                 TextSlot::PauseMenu,
-                "MAIN MENU",
+                UI_MAIN_MENU,
                 "pause.menu",
                 402.0,
                 UiAction::MainMenu,
@@ -2278,7 +2324,7 @@ impl ArenaDemoApp {
         }
         self.queue_text(
             TextSlot::PauseHint,
-            "ESC - RESUME",
+            UI_PAUSE_HINT,
             rect(310.0, 486.0, 480.0, 30.0)?,
             TextStyle::centered(17.0, TEXT_MUTED),
         );
@@ -2287,8 +2333,8 @@ impl ArenaDemoApp {
 
     fn layout_result(&mut self, outcome: RoundOutcome) -> Result<Option<UiAction>, String> {
         let (title, title_color, accent) = match outcome {
-            RoundOutcome::Won => ("VICTORY", TEXT_SUCCESS, Color::new(120, 255, 200, 225)),
-            RoundOutcome::Lost => ("DEFEAT", TEXT_DANGER, Color::new(255, 110, 110, 225)),
+            RoundOutcome::Won => (UI_VICTORY, TEXT_SUCCESS, Color::new(120, 255, 200, 225)),
+            RoundOutcome::Lost => (UI_DEFEAT, TEXT_DANGER, Color::new(255, 110, 110, 225)),
         };
         self.draw_panel(
             rect(0.0, 0.0, VIEWPORT_SIZE.x, VIEWPORT_SIZE.y)?,
@@ -2310,21 +2356,21 @@ impl ArenaDemoApp {
         let elapsed = whole_seconds(self.run.elapsed());
         self.queue_text(
             TextSlot::ResultDetail,
-            &format!("SCORE {score} / {target}    TIME {}", format_clock(elapsed)),
+            &result_detail_text(score, target, elapsed),
             rect(280.0, 250.0, 540.0, 44.0)?,
             TextStyle::centered(24.0, TEXT_WHITE),
         );
         let buttons = [
             (
                 TextSlot::ResultAgain,
-                "PLAY AGAIN",
+                UI_PLAY_AGAIN,
                 "result.again",
                 370.0,
                 UiAction::StartRound,
             ),
             (
                 TextSlot::ResultMenu,
-                "MAIN MENU",
+                UI_MAIN_MENU,
                 "result.menu",
                 442.0,
                 UiAction::MainMenu,
@@ -2339,7 +2385,7 @@ impl ArenaDemoApp {
         }
         self.queue_text(
             TextSlot::ResultHint,
-            "TAB - FOCUS   ENTER - ACTIVATE",
+            UI_RESULT_HINT,
             rect(280.0, 528.0, 540.0, 30.0)?,
             TextStyle::centered(15.0, TEXT_MUTED),
         );
@@ -2637,7 +2683,7 @@ impl GameApplication for ArenaDemoApp {
                     renderer.submit_ui(self.ui.draw_list(), &self.text.atlases, self.viewport);
                 if let Err(error) = result {
                     eprintln!(
-                        "arena_demo: GL UI submission unavailable ({error}); using software UI fallback"
+                        "arena_demo: GL UI недоступен ({error}); используется программный fallback UI"
                     );
                     self.ui_mode = UiMode::SoftwareFallback;
                     self.render_ui_fallback(renderer)?;
@@ -2666,12 +2712,12 @@ fn run_demo() -> Result<(), String> {
         Ok(mut output) => match output.start() {
             Ok(()) => Some(output),
             Err(error) => {
-                eprintln!("arena_demo: audio start failed ({error}); continuing without sound");
+                eprintln!("arena_demo: звук не запущен ({error}); продолжаем без звука");
                 None
             }
         },
         Err(error) => {
-            eprintln!("arena_demo: audio unavailable ({error}); continuing without sound");
+            eprintln!("arena_demo: звук недоступен ({error}); продолжаем без звука");
             None
         }
     };
@@ -2681,10 +2727,10 @@ fn run_demo() -> Result<(), String> {
         match output.stop() {
             Ok(()) => {
                 if let Some(error) = output.last_error() {
-                    eprintln!("arena_demo: audio device error: {error}");
+                    eprintln!("arena_demo: ошибка звукового устройства: {error}");
                 }
             }
-            Err(error) => eprintln!("arena_demo: audio stop failed: {error}"),
+            Err(error) => eprintln!("arena_demo: ошибка остановки звука: {error}"),
         }
     }
     result
@@ -2692,7 +2738,7 @@ fn run_demo() -> Result<(), String> {
 
 fn main() {
     if let Err(error) = run_demo() {
-        eprintln!("arena_demo error: {error}");
+        eprintln!("ошибка arena_demo: {error}");
         std::process::exit(1);
     }
 }
@@ -3004,6 +3050,258 @@ mod tests {
                 "block {index} differs between identical processors"
             );
         }
+    }
+
+    #[test]
+    fn russian_ui_labels_and_formatters_are_localized() {
+        assert!(WINDOW_TITLE.contains("Арена"));
+        assert_eq!(UI_TITLE, "3TONE АРЕНА");
+        assert_eq!(UI_SUBTITLE, "DEMO-002 — СОБИРАЙ СФЕРЫ, ИЗБЕГАЙ МИН");
+        assert_eq!(UI_MENU_PLAY, "ИГРАТЬ");
+        assert_eq!(UI_MENU_CONTROLS, "УПРАВЛЕНИЕ");
+        assert_eq!(UI_MENU_QUIT, "ВЫХОД");
+        assert_eq!(UI_BOOST_ACTIVE, "УСКОРЕНИЕ АКТИВНО");
+        assert_eq!(UI_BOOST_READY, "УСКОРЕНИЕ ГОТОВО");
+        assert_eq!(UI_PAUSED, "ПАУЗА");
+        assert_eq!(UI_RESUME, "ПРОДОЛЖИТЬ");
+        assert_eq!(UI_RESTART, "ЗАНОВО");
+        assert_eq!(UI_MAIN_MENU, "ГЛАВНОЕ МЕНЮ");
+        assert_eq!(UI_VICTORY, "ПОБЕДА");
+        assert_eq!(UI_DEFEAT, "ПОРАЖЕНИЕ");
+        assert_eq!(UI_PLAY_AGAIN, "ЕЩЁ РАЗ");
+        assert!(UI_CONTROLS_BODY.contains("ДВИЖЕНИЕ"));
+        assert!(UI_CONTROLS_BODY.contains("УСКОРЕНИЕ"));
+        assert!(UI_CONTROLS_BODY.contains("ПАУЗА"));
+        assert!(UI_HUD_HINT.contains("ПРОБЕЛ"));
+        assert!(UI_PAUSE_HINT.contains("ПРОДОЛЖИТЬ"));
+        assert!(UI_RESULT_HINT.contains("ФОКУС"));
+        assert_eq!(hud_score_text(3, 10), "СЧЁТ 3/10");
+        assert_eq!(hud_time_text(62), "ВРЕМЯ 01:02");
+        assert_eq!(hud_lives_text(2), "ЖИЗНИ 2");
+        assert_eq!(result_detail_text(5, 10, 90), "СЧЁТ 5 / 10    ВРЕМЯ 01:30");
+        // Every visible slot title is non-ASCII Russian (except short numbers/keys).
+        for label in [
+            UI_TITLE,
+            UI_SUBTITLE,
+            UI_MENU_PLAY,
+            UI_MENU_CONTROLS,
+            UI_MENU_QUIT,
+            UI_CONTROLS_BODY,
+            UI_BOOST_ACTIVE,
+            UI_BOOST_READY,
+            UI_HUD_HINT,
+            UI_PAUSED,
+            UI_RESUME,
+            UI_RESTART,
+            UI_MAIN_MENU,
+            UI_PAUSE_HINT,
+            UI_VICTORY,
+            UI_DEFEAT,
+            UI_PLAY_AGAIN,
+            UI_RESULT_HINT,
+        ] {
+            assert!(!label.is_empty());
+            assert!(
+                label
+                    .chars()
+                    .any(|ch| ('А'..='я').contains(&ch) || ch == 'Ё' || ch == 'ё'),
+                "label {label:?} has no Cyrillic"
+            );
+        }
+    }
+
+    #[test]
+    fn russian_ui_shapes_and_draws_through_text_cache_when_font_available() {
+        let Ok(mut app) = ArenaDemoApp::new() else {
+            return;
+        };
+        let snapshot = InputSnapshot::default();
+
+        // Main menu.
+        app.on_update(0.016, &snapshot).unwrap();
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert!(app
+            .ui
+            .draw_list()
+            .batches
+            .iter()
+            .any(|batch| !batch.vertices.is_empty()));
+        let menu_play = app.text.slots.get(TextSlot::MenuPlay.index()).unwrap();
+        assert_eq!(menu_play.text, UI_MENU_PLAY);
+        let shaped = menu_play.shaped.as_ref().unwrap();
+        assert_eq!(shaped.quads.len(), 6);
+        assert!(shaped.width > 0.0 && shaped.height > 0.0);
+        assert!(shaped
+            .quads
+            .iter()
+            .all(|quad| quad.glyph.is_some_and(|g| g != 0)));
+        let title = app.text.slots.get(TextSlot::Title.index()).unwrap();
+        assert_eq!(title.text, UI_TITLE);
+        assert!(title.shaped.as_ref().unwrap().quads.len() >= 9);
+
+        // Controls panel.
+        app.show_controls = true;
+        app.on_update(0.016, &snapshot).unwrap();
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::ControlsHeader.index())
+                .unwrap()
+                .text,
+            UI_MENU_CONTROLS
+        );
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::ControlsBody.index())
+                .unwrap()
+                .text,
+            UI_CONTROLS_BODY
+        );
+        assert!(!app
+            .text
+            .slots
+            .get(TextSlot::ControlsBody.index())
+            .unwrap()
+            .shaped
+            .as_ref()
+            .unwrap()
+            .quads
+            .is_empty());
+
+        // Playing HUD.
+        app.state = AppState::Playing;
+        app.on_update(0.016, &snapshot).unwrap();
+        let hud_score = app.text.slots.get(TextSlot::HudScore.index()).unwrap();
+        assert!(hud_score.text.starts_with("СЧЁТ "));
+        let hud_time = app.text.slots.get(TextSlot::HudTime.index()).unwrap();
+        assert!(hud_time.text.starts_with("ВРЕМЯ "));
+        let hud_lives = app.text.slots.get(TextSlot::HudLives.index()).unwrap();
+        assert!(hud_lives.text.starts_with("ЖИЗНИ "));
+        let hud_boost = app.text.slots.get(TextSlot::HudBoost.index()).unwrap();
+        assert!(hud_boost.text == UI_BOOST_ACTIVE || hud_boost.text == UI_BOOST_READY);
+        assert_eq!(
+            app.text.slots.get(TextSlot::HudHint.index()).unwrap().text,
+            UI_HUD_HINT
+        );
+        for slot in [
+            TextSlot::HudScore,
+            TextSlot::HudTime,
+            TextSlot::HudLives,
+            TextSlot::HudBoost,
+            TextSlot::HudHint,
+        ] {
+            let shaped = app
+                .text
+                .slots
+                .get(slot.index())
+                .unwrap()
+                .shaped
+                .as_ref()
+                .unwrap();
+            assert!(!shaped.quads.is_empty(), "slot {slot:?} produced no quads");
+            assert!(shaped.width > 0.0);
+        }
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // Pause screen.
+        app.state = AppState::Paused;
+        app.on_update(0.016, &snapshot).unwrap();
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::PauseTitle.index())
+                .unwrap()
+                .text,
+            UI_PAUSED
+        );
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::PauseResume.index())
+                .unwrap()
+                .text,
+            UI_RESUME
+        );
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::PauseRestart.index())
+                .unwrap()
+                .text,
+            UI_RESTART
+        );
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::PauseMenu.index())
+                .unwrap()
+                .text,
+            UI_MAIN_MENU
+        );
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::PauseHint.index())
+                .unwrap()
+                .text,
+            UI_PAUSE_HINT
+        );
+
+        // Victory and defeat result screens.
+        app.state = AppState::Result(RoundOutcome::Won);
+        app.on_update(0.016, &snapshot).unwrap();
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::ResultTitle.index())
+                .unwrap()
+                .text,
+            UI_VICTORY
+        );
+        let detail = &app
+            .text
+            .slots
+            .get(TextSlot::ResultDetail.index())
+            .unwrap()
+            .text;
+        assert!(detail.contains("СЧЁТ") && detail.contains("ВРЕМЯ"));
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::ResultAgain.index())
+                .unwrap()
+                .text,
+            UI_PLAY_AGAIN
+        );
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::ResultMenu.index())
+                .unwrap()
+                .text,
+            UI_MAIN_MENU
+        );
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::ResultHint.index())
+                .unwrap()
+                .text,
+            UI_RESULT_HINT
+        );
+        app.state = AppState::Result(RoundOutcome::Lost);
+        app.on_update(0.016, &snapshot).unwrap();
+        assert_eq!(
+            app.text
+                .slots
+                .get(TextSlot::ResultTitle.index())
+                .unwrap()
+                .text,
+            UI_DEFEAT
+        );
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert!(!app.text.atlases.is_empty());
     }
 
     #[test]

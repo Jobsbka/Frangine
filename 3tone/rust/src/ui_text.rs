@@ -1579,6 +1579,120 @@ mod tests {
         assert!(drawn.validate().is_ok());
     }
 
+    fn load_cyrillic_ui_font() -> Option<Font> {
+        const CANDIDATES: [&str; 5] = [
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/DejaVuSans.ttf",
+            "DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ];
+        for path in CANDIDATES {
+            let Ok(font) = Font::from_file(path) else {
+                continue;
+            };
+            if ['А', 'я', 'Ё', 'ё', 'Ж', 'Щ']
+                .into_iter()
+                .all(|ch| font.glyph_index(ch).is_some())
+            {
+                return Some(font);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn shapes_layouts_and_draws_cyrillic_text_with_system_font_when_available() {
+        let Some(font) = load_cyrillic_ui_font() else {
+            return;
+        };
+        let text = "Привет, мир! Ёжик в тумане 123";
+        let non_space = text.chars().filter(|ch| !ch.is_whitespace()).count();
+        assert_eq!(non_space, 25);
+        let mut cyr_request = request(text);
+        cyr_request.font_size = 24.0;
+        cyr_request.atlas_max_width = 512_u32;
+        let shaped = shape_text(&font, &cyr_request).unwrap();
+        assert_eq!(shaped.quads.len(), non_space);
+        assert!(shaped.width > 0.0 && shaped.height > 0.0);
+        assert_eq!(shaped.lines, 1);
+        assert!(shaped.line_height > 0.0);
+        for quad in &shaped.quads {
+            assert!(quad.rect.iter().all(|value| value.is_finite()));
+            assert!(quad.rect[2] > 0.0 && quad.rect[3] > 0.0);
+            assert!(quad.uv.iter().all(|value| (0.0..=1.0).contains(value)));
+            assert!(quad.glyph.is_some_and(|glyph| glyph != 0));
+        }
+        // Determinism and the object-safe trait facade agree.
+        let via_trait = BasicTextShaper::new().shape(&font, &cyr_request).unwrap();
+        assert_shaped_eq(&shaped, &via_trait);
+        assert_shaped_eq(&shaped, &shape_text(&font, &cyr_request).unwrap());
+
+        // Layout keeps every character (spaces included) with nonzero width.
+        let layout = layout_text(&font, text, 24.0, None).unwrap();
+        assert_eq!(layout.glyphs.len(), text.chars().count());
+        assert!(layout.width > 0.0);
+        assert!(layout.glyphs.iter().all(|glyph| glyph.glyph.is_some()));
+        approx(layout.width, shaped.width);
+        approx(layout.height, shaped.height);
+
+        // Wrapping at spaces produces multiple Russian lines without drops.
+        let mut wrapped_request = cyr_request;
+        wrapped_request.max_width = Some(shaped.width * 0.6);
+        let wrapped = shape_text(&font, &wrapped_request).unwrap();
+        assert!(wrapped.lines >= 2, "expected wrapped Russian lines");
+        assert_eq!(wrapped.quads.len(), non_space);
+        assert!(wrapped.height > shaped.height);
+        assert!(wrapped.width <= shaped.width);
+
+        // Drawing registers the atlas and valid text quads (nonempty geometry).
+        let mut list = UiDrawList::new();
+        let drawn = draw_text(&font, &cyr_request, &mut list, [10.0, 12.0]).unwrap();
+        assert_eq!(drawn.quads.len(), non_space);
+        assert_eq!(list.batches.len(), 1);
+        assert_eq!(list.batches[0].vertices.len(), non_space * 4);
+        assert_eq!(list.textures.len(), 1);
+        assert!(list.validate().is_ok());
+
+        // Kerning lookups for Cyrillic pairs stay finite and deterministic.
+        let a = font.glyph_index('А').unwrap();
+        let ya = font.glyph_index('Я').unwrap();
+        let first = font.kerning_scaled(a, ya, 24.0);
+        let second = font.kerning_scaled(a, ya, 24.0);
+        assert!(first.is_finite());
+        assert_eq!(first.to_bits(), second.to_bits());
+    }
+
+    #[test]
+    fn cyrillic_text_on_latin_only_font_advances_without_panicking() {
+        let font = plain_font();
+        let shaped = shape_text(&font, &request("Привет, мир!")).unwrap();
+        assert!(shaped.quads.is_empty());
+        // Only the mapped space glyph may enter the atlas; Cyrillic glyphs are absent.
+        assert!(shaped.atlas.glyphs.keys().all(|ch| *ch == ' '));
+        for ch in ['П', 'р', 'и', 'в', 'е', 'т', 'м', 'и'] {
+            assert!(!shaped.atlas.glyphs.contains_key(&ch));
+        }
+        assert_eq!(shaped.lines, 1);
+        assert!(shaped.width > 0.0);
+        let layout = layout_text(&font, "Привет, мир!", 100.0, None).unwrap();
+        assert_eq!(layout.glyphs.len(), 12);
+        assert!(layout
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.ch != ' ')
+            .all(|glyph| glyph.glyph.is_none()));
+        assert_eq!(
+            layout.glyphs.iter().filter(|glyph| glyph.ch == ' ').count(),
+            1
+        );
+        let mut list = UiDrawList::new();
+        let drawn = draw_text(&font, &request("Привет, мир!"), &mut list, [0.0, 0.0]).unwrap();
+        assert!(drawn.quads.is_empty());
+        assert!(list.is_empty());
+        assert!(list.validate().is_ok());
+    }
+
     #[test]
     fn rendered_shaped_text_is_visible_deterministic_and_preserves_background() {
         let font = kerned_font();

@@ -19,10 +19,11 @@ use threetone::ui_dock_ui::DockUiEvent;
 use threetone::ui_immediate::Ui;
 use threetone::ui_node_editor::{EditorNodeId, LinkId, PortDirection};
 
+use crate::lang::{self, Lang};
 use crate::model::{
-    fill_sparkline, leaf_content_rect, panel_at_point, panel_from_id, ui_theme, ContentKind,
-    EditorCommand, EditorModel, GraphInteraction, Panel, ParamControl, ParamValue, ThemeMode,
-    CONSOLE_CAPACITY, DOCK_TAB_BAR_HEIGHT, SPARKLINE_BARS,
+    fill_sparkline, human_bytes, leaf_content_rect, panel_at_point, panel_from_id, ui_theme,
+    ContentKind, EditorCommand, EditorModel, GraphInteraction, Panel, ParamControl, ParamValue,
+    ThemeMode, CONSOLE_CAPACITY, DOCK_TAB_BAR_HEIGHT, SPARKLINE_BARS,
 };
 use crate::scene::{SceneFrame, ViewportScene};
 use crate::text::TextPainter;
@@ -112,19 +113,30 @@ impl EditorApp {
         window_size: [u32; 2],
     ) -> Result<Self, String> {
         let mut model = EditorModel::new(project_path, content_dir.as_deref());
-        let (text, font_message) = TextPainter::load_best();
+        let lang_code = model.lang;
+        let (text, font_message) = TextPainter::load_best(lang_code);
         if text.has_font() {
             model.log_info(&font_message);
         } else {
             model.log_warn(&font_message);
         }
-        model.log_info(format!("theme: {}", model.theme.as_str()));
-        let ui =
-            Ui::new(ui_theme(model.theme)).map_err(|error| format!("UI theme invalid: {error}"))?;
-        let scene = match ViewportScene::new() {
+        let theme_name = model.theme.display_name(lang_code);
+        model.log_info(lang::theme_log(lang_code, theme_name));
+        let ui = Ui::new(ui_theme(model.theme)).map_err(|error| {
+            lang::msg_with_error(
+                lang_code,
+                lang_code.s().err_ui_theme_invalid,
+                &error.to_string(),
+            )
+        })?;
+        let scene = match ViewportScene::new_for(lang_code) {
             Ok(scene) => Some(scene),
             Err(error) => {
-                model.log_error(format!("3D scene init failed: {error}"));
+                model.log_error(lang::msg_with_error(
+                    lang_code,
+                    lang_code.s().err_scene_init,
+                    &error,
+                ));
                 None
             }
         };
@@ -137,14 +149,16 @@ impl EditorApp {
                 (height as f32 - STATUS_HEIGHT).max(TOOLBAR_HEIGHT + 1.0),
             ),
         )
-        .map_err(|error| format!("invalid window size: {error}"))?;
+        .map_err(|error| {
+            lang::msg_with_error(lang_code, lang_code.s().err_window_size, &error.to_string())
+        })?;
         model.begin_frame(0.0);
-        model.log_info(format!(
-            "3Tone Editor ready: {}x{} · dock panels: {} · font: {}",
+        model.log_info(lang::editor_ready(
+            lang_code,
             width,
             height,
             model.dock.layout().panel_count(),
-            text.label()
+            text.label(),
         ));
         Ok(Self {
             model,
@@ -181,7 +195,13 @@ impl EditorApp {
             Vec2::new(0.0, TOOLBAR_HEIGHT),
             Vec2::new(width as f32, bottom),
         )
-        .map_err(|error| format!("invalid dock viewport: {error}"))?;
+        .map_err(|error| {
+            lang::msg_with_error(
+                self.model.lang,
+                self.model.lang.s().err_dock_viewport,
+                &error.to_string(),
+            )
+        })?;
         self.ppp = 1.0;
         Ok(())
     }
@@ -198,29 +218,48 @@ impl EditorApp {
         if self.model.quit {
             return;
         }
+        self.text.set_lang(self.model.lang);
+        if let Some(scene) = self.scene.as_mut() {
+            scene.set_lang(self.model.lang);
+        }
         let pointer = self.pointer_frame(snapshot);
         self.dispatch_pointer(&pointer);
         self.update_panel_geometry();
+        let lang = self.model.lang;
         let ui_input = match build_ui_input(snapshot, dt, self.window_size, self.ppp) {
             Ok(input) => input,
             Err(error) => {
-                self.model.log_warn(format!("UI input rejected: {error}"));
+                self.model
+                    .log_warn(lang::msg_with_error(lang, lang.s().err_ui_input, &error));
                 return;
             }
         };
         self.text.begin_frame();
         if let Err(error) = self.ui.begin_frame(&ui_input) {
-            self.model
-                .log_warn(format!("UI frame begin failed: {error}"));
+            self.model.log_warn(lang::msg_with_error(
+                lang,
+                lang.s().err_ui_begin,
+                &error.to_string(),
+            ));
             return;
         }
         let result = self.build_frame();
         if let Err(error) = result {
-            self.model.log_error(format!("UI build error: {error}"));
+            self.model.log_error(lang::msg_with_error(
+                self.model.lang,
+                self.model.lang.s().err_ui_build,
+                &error,
+            ));
         }
+        let lang = self.model.lang;
         if let Err(error) = self.ui.end_frame() {
-            self.model.log_warn(format!("UI frame end failed: {error}"));
+            self.model.log_warn(lang::msg_with_error(
+                lang,
+                lang.s().err_ui_end,
+                &error.to_string(),
+            ));
         }
+        self.text.set_lang(self.model.lang);
         self.text.end_frame();
         self.prev_cursor = pointer.cursor;
     }
@@ -268,9 +307,12 @@ impl EditorApp {
             match self.model.dock.pointer_down(dock_viewport, cursor) {
                 Ok(event) => match &event {
                     DockUiEvent::Closed { panel } => {
-                        let title = panel_from_id(*panel)
-                            .map_or("panel".to_string(), |p| p.title().to_string());
-                        self.model.log_info(format!("closed panel '{title}'"));
+                        let lang = self.model.lang;
+                        let title = panel_from_id(*panel).map_or_else(
+                            || lang.s().panel_fallback.to_string(),
+                            |p| p.title(lang).to_string(),
+                        );
+                        self.model.log_info(lang::msg_closed_panel(lang, &title));
                         dock_consumed = true;
                     }
                     DockUiEvent::Activated { .. }
@@ -287,21 +329,39 @@ impl EditorApp {
                     | DockUiEvent::Docked { .. } => {}
                 },
                 Err(error) => {
-                    self.model
-                        .log_warn(format!("dock interaction rejected: {error}"));
+                    let lang = self.model.lang;
+                    self.model.log_warn(lang::msg_with_error(
+                        lang,
+                        lang.s().err_dock_interaction,
+                        &error.to_string(),
+                    ));
                 }
             }
         }
         if self.model.dock.is_dragging() {
             match self.model.dock.pointer_move(dock_viewport, cursor) {
                 Ok(event) => self.log_dock_drag_event(&event),
-                Err(error) => self.model.log_warn(format!("dock drag rejected: {error}")),
+                Err(error) => {
+                    let lang = self.model.lang;
+                    self.model.log_warn(lang::msg_with_error(
+                        lang,
+                        lang.s().err_dock_drag,
+                        &error.to_string(),
+                    ));
+                }
             }
         }
         if frame.primary_released && self.model.dock.is_dragging() {
             match self.model.dock.pointer_up(dock_viewport, cursor) {
                 Ok(event) => self.log_dock_drag_event(&event),
-                Err(error) => self.model.log_warn(format!("dock drop rejected: {error}")),
+                Err(error) => {
+                    let lang = self.model.lang;
+                    self.model.log_warn(lang::msg_with_error(
+                        lang,
+                        lang.s().err_dock_drop,
+                        &error.to_string(),
+                    ));
+                }
             }
             dock_consumed = true;
         }
@@ -436,33 +496,30 @@ impl EditorApp {
     }
 
     fn log_dock_drag_event(&mut self, event: &DockUiEvent) {
+        let lang = self.model.lang;
+        let fallback = lang.s().panel_fallback;
         match event {
             DockUiEvent::MovedTab {
                 panel,
                 target_panel,
             } => {
-                let name =
-                    panel_from_id(*panel).map_or("panel".to_string(), |p| p.title().to_string());
-                let target = panel_from_id(*target_panel)
-                    .map_or("panel".to_string(), |p| p.title().to_string());
+                let name = panel_from_id(*panel).map_or(fallback, |p| p.title(lang));
+                let target = panel_from_id(*target_panel).map_or(fallback, |p| p.title(lang));
                 self.model
-                    .log_info(format!("moved tab '{name}' into '{target}'"));
+                    .log_info(lang::msg_dock_drag_moved(lang, name, target));
             }
             DockUiEvent::Floated { panel, .. } => {
-                let name =
-                    panel_from_id(*panel).map_or("panel".to_string(), |p| p.title().to_string());
-                self.model.log_info(format!("floated panel '{name}'"));
+                let name = panel_from_id(*panel).map_or(fallback, |p| p.title(lang));
+                self.model.log_info(lang::msg_dock_floated(lang, name));
             }
             DockUiEvent::Docked {
                 panel,
                 target_panel,
             } => {
-                let name =
-                    panel_from_id(*panel).map_or("panel".to_string(), |p| p.title().to_string());
-                let target = panel_from_id(*target_panel)
-                    .map_or("panel".to_string(), |p| p.title().to_string());
+                let name = panel_from_id(*panel).map_or(fallback, |p| p.title(lang));
+                let target = panel_from_id(*target_panel).map_or(fallback, |p| p.title(lang));
                 self.model
-                    .log_info(format!("docked panel '{name}' into '{target}'"));
+                    .log_info(lang::msg_dock_docked(lang, name, target));
             }
             DockUiEvent::None
             | DockUiEvent::SplitterDragStarted { .. }
@@ -539,13 +596,14 @@ impl EditorApp {
                 },
             ];
             let _ = renderer.submit(&clear);
-            ("3D scene is unavailable".to_string().into(), true)
+            (Some(lang::msg_3d_scene_unavailable(self.model.lang)), true)
         };
         if let Some(message) = log_message {
             self.model.log_error(message);
         }
+        let lang = self.model.lang;
         if scene_failed {
-            self.model.status = "3D viewport unavailable".to_string();
+            self.model.status = lang.s().status_3d_unavailable.to_string();
         }
         match renderer.submit_ui(self.ui.draw_list(), self.text.atlases(), [width, height]) {
             Ok(()) => {
@@ -553,10 +611,9 @@ impl EditorApp {
             }
             Err(error) => {
                 if self.ui_submit_error.as_deref() != Some(error.as_str()) {
-                    self.model.log_error(format!(
-                        "UI submission failed: {error} (close the window to exit)"
-                    ));
-                    self.model.status = "UI unavailable".to_string();
+                    self.model
+                        .log_error(lang::msg_ui_submit_failed(lang, &error));
+                    self.model.status = lang.s().status_ui_unavailable.to_string();
                     self.ui_submit_error = Some(error);
                 }
             }
@@ -616,7 +673,17 @@ fn graph_button_rects(content: Rect) -> [Rect; 3] {
     let make = |left: f32, width: f32| -> Rect {
         Rect::new(Vec2::new(left, y), Vec2::new(left + width, y + height)).unwrap_or(content)
     };
-    [make(x, 108.0), make(x + 114.0, 88.0), make(x + 208.0, 88.0)]
+    // Wide enough for the longest localized node title in the Add button.
+    let add_width = 220.0;
+    let layout_width = 120.0;
+    let reset_width = 120.0;
+    let layout_x = x + add_width + 6.0;
+    let reset_x = layout_x + layout_width + 6.0;
+    [
+        make(x, add_width),
+        make(layout_x, layout_width),
+        make(reset_x, reset_width),
+    ]
 }
 
 fn build_ui_input(
@@ -938,23 +1005,27 @@ fn draw_wrapped(
 
 fn build_frame(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
     // 1. Dock chrome (leaf tab bars, tabs, close buttons, splitters, floating frames).
+    let lang = ctx.model.lang;
     let dock_list = ctx
         .model
         .dock
         .build_draw_list(ctx.dock_viewport, ctx.ppp)
-        .map_err(|error| format!("dock draw failed: {error}"))?;
+        .map_err(|error| lang::msg_with_error(lang, lang.s().err_dock_draw, &error.to_string()))?;
     ctx.ui.draw_list_mut().batches.extend(dock_list.batches);
 
     // 2. Toolbar.
     draw_toolbar(ctx)?;
 
     // 3. Panel content in z-order: docked leaves, then floating windows.
+    let lang = ctx.model.lang;
     let placements = ctx
         .model
         .dock
         .layout()
         .layout(ctx.dock_viewport)
-        .map_err(|error| format!("dock layout failed: {error}"))?;
+        .map_err(|error| {
+            lang::msg_with_error(lang, lang.s().err_dock_layout, &error.to_string())
+        })?;
     for placement in placements {
         if let Some(panel) = panel_from_id(placement.panel) {
             if let Some(content) = leaf_content_rect(placement.rect, DOCK_TAB_BAR_HEIGHT) {
@@ -1017,15 +1088,8 @@ fn draw_panel(
     result
 }
 
-fn panel_toggle_label(panel: Panel) -> &'static str {
-    match panel {
-        Panel::Viewport => "View",
-        Panel::NodeGraph => "Graph",
-        Panel::Inspector => "Insp",
-        Panel::Console => "Cons",
-        Panel::Content => "Cont",
-        Panel::Profiler => "Prof",
-    }
+fn toolbar_button_width(label: &str) -> f32 {
+    (approx_text_width(label, 12.0) + 14.0).max(44.0)
 }
 
 fn draw_toolbar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
@@ -1039,6 +1103,8 @@ fn draw_toolbar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     let full = make_rect(
         0.0,
         0.0,
@@ -1066,37 +1132,38 @@ fn draw_toolbar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             ui,
             text,
             ppp,
-            "3Tone Editor",
+            s.win_title,
             10.0,
             8.0,
             14.0,
             theme.colors.accent,
         )?;
-        let mut x = 10.0 + approx_text_width("3Tone Editor", 14.0) + 16.0;
+        let mut x = 10.0 + approx_text_width(s.win_title, 14.0) + 16.0;
         let button_y = 5.0;
         let button_h = 24.0;
         let run_label = if model.viewport.running {
-            "Stop"
+            s.cmd_stop
         } else {
-            "Run"
+            s.cmd_run
         };
         let pause_label = if model.viewport.paused {
-            "Resume"
+            s.cmd_resume
         } else {
-            "Pause"
+            s.cmd_pause
         };
-        let commands: [(EditorCommand, &str, f32); 9] = [
-            (EditorCommand::New, "New", 48.0),
-            (EditorCommand::Open, "Open", 54.0),
-            (EditorCommand::Save, "Save", 52.0),
-            (EditorCommand::Validate, "Validate", 70.0),
-            (EditorCommand::RunStop, run_label, 56.0),
-            (EditorCommand::Pause, pause_label, 66.0),
-            (EditorCommand::Step, "Step", 50.0),
-            (EditorCommand::Theme, "Theme", 60.0),
-            (EditorCommand::Quit, "Quit", 50.0),
+        let commands: [(EditorCommand, &str); 9] = [
+            (EditorCommand::New, s.cmd_new),
+            (EditorCommand::Open, s.cmd_open),
+            (EditorCommand::Save, s.cmd_save),
+            (EditorCommand::Validate, s.cmd_validate),
+            (EditorCommand::RunStop, run_label),
+            (EditorCommand::Pause, pause_label),
+            (EditorCommand::Step, s.cmd_step),
+            (EditorCommand::Theme, s.cmd_theme),
+            (EditorCommand::Quit, s.cmd_quit),
         ];
-        for (command, label, width) in commands {
+        for (command, label) in commands {
+            let width = toolbar_button_width(label);
             if x + width > window_size.x - 4.0 {
                 break;
             }
@@ -1109,8 +1176,8 @@ fn draw_toolbar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         }
         x += 8.0;
         for panel in Panel::ALL {
-            let label = panel_toggle_label(panel);
-            let width = approx_text_width(label, 11.0) + 16.0;
+            let label = panel.toggle_label(lang);
+            let width = (approx_text_width(label, 11.0) + 16.0).max(38.0);
             if x + width > window_size.x - 4.0 {
                 break;
             }
@@ -1126,6 +1193,27 @@ fn draw_toolbar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 model.toggle_panel(panel);
             }
             x += width + 3.0;
+        }
+        let lang_label = if lang == Lang::Ru {
+            s.lang_button_ru
+        } else {
+            s.lang_button_en
+        };
+        let lang_width = toolbar_button_width(lang_label);
+        if x + lang_width <= window_size.x - 4.0 {
+            let rect = make_rect(x, button_y, x + lang_width, button_y + button_h, full);
+            if ui_button(
+                ui,
+                text,
+                ppp,
+                "toolbar.lang",
+                rect,
+                lang_label,
+                true,
+                theme.colors.text,
+            )? {
+                model.execute_command(EditorCommand::Language);
+            }
         }
         Ok(())
     })();
@@ -1144,6 +1232,7 @@ fn draw_dock_labels(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
     let tabs = model
         .dock
         .tab_rects(*dock_viewport)
@@ -1165,7 +1254,7 @@ fn draw_dock_labels(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             ui,
             text,
             ppp,
-            panel.title(),
+            panel.title(lang),
             tab.rect.min.x + 8.0,
             tab.rect.min.y + 7.0,
             12.0,
@@ -1197,7 +1286,7 @@ fn draw_dock_labels(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             ui,
             text,
             ppp,
-            panel.title(),
+            panel.title(lang),
             floating.title_rect.min.x + 8.0,
             floating.title_rect.min.y + 7.0,
             12.0,
@@ -1219,13 +1308,15 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     if let Some(error) = *scene_error {
         fill_rect(ui, ppp, content, theme.colors.surface)?;
         draw_text(
             ui,
             text,
             ppp,
-            "3D Viewport unavailable",
+            s.viewport_unavailable,
             content.min.x + 12.0,
             content.min.y + 12.0,
             14.0,
@@ -1261,7 +1352,7 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         ui,
         text,
         ppp,
-        "3D Viewport · lit GL · Renderer",
+        s.viewport_header,
         strip.min.x + 8.0,
         strip.min.y + 6.0,
         12.0,
@@ -1271,19 +1362,30 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         ui,
         text,
         ppp,
-        "LMB orbit · RMB/MMB pan · wheel zoom · WASD/arrows",
+        s.viewport_controls,
         strip.min.x + 8.0,
         strip.min.y + 24.0,
         10.0,
         Color::new(200, 212, 228, 240),
     )?;
+    let visible_text = if model.viewport.applied.visible {
+        s.viewport_yes
+    } else {
+        s.viewport_no
+    };
     let state_line = format!(
-        "mesh {} · tex {} · speed {:.2} · visible {} · phase {:.2} rad",
-        model.viewport.mesh_shape.as_str(),
-        model.viewport.texture_preview.as_str(),
+        "{} {} · {} {} · {} {:.2} · {} {} · {} {:.2} {}",
+        s.viewport_mesh,
+        model.viewport.mesh_shape.display_name(lang),
+        s.viewport_tex,
+        model.viewport.texture_preview.display_name(lang),
+        s.viewport_speed,
         model.viewport.applied.speed,
-        model.viewport.applied.visible,
-        model.viewport.phase
+        s.viewport_visible,
+        visible_text,
+        s.viewport_phase,
+        model.viewport.phase,
+        s.unit_rad
     );
     draw_text(
         ui,
@@ -1296,11 +1398,11 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         Color::new(178, 192, 210, 235),
     )?;
     let hint = if model.viewport.running && !model.viewport.paused {
-        "playback: running"
+        s.playback_running
     } else if model.viewport.running {
-        "playback: paused (step advances)"
+        s.playback_paused
     } else {
-        "playback: stopped"
+        s.playback_stopped
     };
     draw_text(
         ui,
@@ -1333,6 +1435,8 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     let zoom = model.graph.camera().zoom();
     let title_size = (12.0 * zoom).clamp(8.0, 14.0);
     let port_size = (10.0 * zoom).clamp(7.0, 11.0);
@@ -1348,12 +1452,16 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
             content,
         );
         let header_height = (rect.height() * 0.28).clamp(4.0, 26.0);
+        let node_title = model
+            .node_data
+            .get(&node.id())
+            .map_or_else(|| node.title(), |data| data.kind.title(lang));
         if zoom >= 0.2 {
             let _ = draw_text(
                 ui,
                 text,
                 ppp,
-                node.title(),
+                node_title,
                 rect.min.x + 5.0,
                 rect.min.y + ((header_height - title_size) * 0.5).max(1.0),
                 title_size,
@@ -1375,7 +1483,7 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
                             ui,
                             text,
                             ppp,
-                            &spec.name,
+                            lang::port_label(lang, &spec.name),
                             rect.min.x + 9.0,
                             py - port_size * 0.7,
                             port_size,
@@ -1394,12 +1502,13 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
                     };
                     if let Ok(position) = model.graph.port_screen_position(port_ref) {
                         let py = position[1] + content.min.y;
-                        let width = approx_text_width(&spec.name, port_size);
+                        let label = lang::port_label(lang, &spec.name);
+                        let width = approx_text_width(label, port_size);
                         let _ = draw_text(
                             ui,
                             text,
                             ppp,
-                            &spec.name,
+                            label,
                             (rect.max.x - 9.0 - width).max(rect.min.x + 4.0),
                             py - port_size * 0.7,
                             port_size,
@@ -1426,7 +1535,7 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
             ui,
             text,
             ppp,
-            "MINIMAP",
+            s.minimap,
             mapping.min.x + 5.0,
             mapping.min.y + 3.0,
             9.0,
@@ -1437,7 +1546,7 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
     let buttons = graph_button_rects(content);
     let next_kind =
         crate::model::NodeKind::ALL[model.palette_index % crate::model::NodeKind::ALL.len()];
-    let add_label = format!("+ Add {}", next_kind.title());
+    let add_label = format!("{} {}", s.graph_add_prefix, next_kind.title(lang));
     if ui_button(
         ui,
         text,
@@ -1456,7 +1565,7 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
         ppp,
         "graph.layout",
         buttons[1],
-        "Auto Layout",
+        s.graph_auto_layout,
         true,
         theme.colors.text,
     )? {
@@ -1468,7 +1577,7 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
         ppp,
         "graph.reset",
         buttons[2],
-        "Reset Graph",
+        s.graph_reset,
         true,
         theme.colors.text,
     )? {
@@ -1490,6 +1599,8 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     let start_y = content.min.y + 8.0 - **inspector_scroll;
     let mut y = start_y;
     let x = content.min.x + 10.0;
@@ -1506,16 +1617,35 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         let info = model.graph.node(node_id).ok().map(|node| {
             let data = model.node_data.get(&node_id);
             let position = node.position();
+            let title = data.map_or_else(
+                || node.title().to_string(),
+                |d| d.kind.title(lang).to_string(),
+            );
             (
-                node.title().to_string(),
-                format!("position: ({:.1}, {:.1})", position[0], position[1]),
+                title,
+                format!(
+                    "{}: ({:.1}, {:.1})",
+                    s.inspector_position, position[0], position[1]
+                ),
                 node.inputs()
                     .iter()
-                    .map(|spec| format!("{}: {}", spec.name, spec.data_type))
+                    .map(|spec| {
+                        format!(
+                            "{}: {}",
+                            lang::port_label(lang, &spec.name),
+                            lang::type_label(lang, &spec.data_type)
+                        )
+                    })
                     .collect::<Vec<_>>(),
                 node.outputs()
                     .iter()
-                    .map(|spec| format!("{}: {}", spec.name, spec.data_type))
+                    .map(|spec| {
+                        format!(
+                            "{}: {}",
+                            lang::port_label(lang, &spec.name),
+                            lang::type_label(lang, &spec.data_type)
+                        )
+                    })
                     .collect::<Vec<_>>(),
                 data.map(|d| (d.kind, d.params.clone())),
             )
@@ -1525,7 +1655,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                 ui,
                 text,
                 ppp,
-                &format!("Node #{} '{title}'", node_id.get()),
+                &format!("{} #{} '{}'", s.inspector_node, node_id.get(), title),
                 x,
                 y,
                 right - x,
@@ -1537,7 +1667,12 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     ui,
                     text,
                     ppp,
-                    &format!("kind: {} ({})", kind.title(), kind.core_name()),
+                    &format!(
+                        "{}: {} ({})",
+                        s.inspector_kind,
+                        kind.title(lang),
+                        kind.core_name()
+                    ),
                     x,
                     y,
                     11.0,
@@ -1560,7 +1695,10 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     ui,
                     text,
                     ppp,
-                    &format!("links: {in_count} in / {out_count} out"),
+                    &format!(
+                        "{}: {in_count} {} / {out_count} {}",
+                        s.inspector_links, s.inspector_in, s.inspector_out
+                    ),
                     x,
                     y,
                     11.0,
@@ -1572,7 +1710,8 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     text,
                     ppp,
                     &format!(
-                        "inputs: {}",
+                        "{}: {}",
+                        s.inspector_inputs,
                         if inputs.is_empty() {
                             "-".to_string()
                         } else {
@@ -1590,7 +1729,8 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     text,
                     ppp,
                     &format!(
-                        "outputs: {}",
+                        "{}: {}",
+                        s.inspector_outputs,
                         if outputs.is_empty() {
                             "-".to_string()
                         } else {
@@ -1603,7 +1743,16 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     muted,
                 )?;
                 y += 22.0;
-                draw_text(ui, text, ppp, "Parameters:", x, y, 12.0, text_color)?;
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    s.inspector_parameters,
+                    x,
+                    y,
+                    12.0,
+                    text_color,
+                )?;
                 y += 20.0;
 
                 for spec in kind.param_specs() {
@@ -1612,6 +1761,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                         .cloned()
                         .unwrap_or_else(|| spec.default.value());
                     let key_prefix = format!("insp.{}.{}", node_id.get(), spec.name);
+                    let label = lang::param_label(lang, spec.name);
                     match spec.control {
                         ParamControl::Float { .. } | ParamControl::Unit => {
                             let (min, max) = match spec.control {
@@ -1622,7 +1772,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                                 ParamValue::Number(number) => number as f32,
                                 _ => min,
                             };
-                            draw_text(ui, text, ppp, spec.name, x, y + 1.0, 11.0, text_color)?;
+                            draw_text(ui, text, ppp, label, x, y + 1.0, 11.0, text_color)?;
                             let value_label = format!("{value:.2}");
                             let value_width = approx_text_width(&value_label, 10.0);
                             draw_text(
@@ -1657,7 +1807,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                                 ParamValue::Integer(number) => number as f32,
                                 _ => min as f32,
                             };
-                            draw_text(ui, text, ppp, spec.name, x, y + 1.0, 11.0, text_color)?;
+                            draw_text(ui, text, ppp, label, x, y + 1.0, 11.0, text_color)?;
                             let value_label = format!("{}", value.round() as i64);
                             let value_width = approx_text_width(&value_label, 10.0);
                             draw_text(
@@ -1706,7 +1856,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                                 ui,
                                 text,
                                 ppp,
-                                &format!("{} (RGB)", spec.name),
+                                &format!("{label} (RGB)"),
                                 x,
                                 y,
                                 11.0,
@@ -1755,7 +1905,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                         }
                         ParamControl::Bool => {
                             let mut value = matches!(current, ParamValue::Bool(true));
-                            draw_text(ui, text, ppp, spec.name, x, y + 2.0, 11.0, text_color)?;
+                            draw_text(ui, text, ppp, label, x, y + 2.0, 11.0, text_color)?;
                             let check_rect =
                                 make_rect(x + 96.0, y + 2.0, x + 112.0, y + 18.0, content);
                             let response = ui
@@ -1765,7 +1915,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                                 ui,
                                 text,
                                 ppp,
-                                if value { "true" } else { "false" },
+                                if value { s.yes } else { s.no },
                                 x + 120.0,
                                 y + 2.0,
                                 11.0,
@@ -1785,7 +1935,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                                 ParamValue::Text(value) => value,
                                 _ => presets.first().copied().unwrap_or("").to_string(),
                             };
-                            draw_text(ui, text, ppp, spec.name, x, y + 2.0, 11.0, text_color)?;
+                            draw_text(ui, text, ppp, label, x, y + 2.0, 11.0, text_color)?;
                             draw_text(
                                 ui,
                                 text,
@@ -1832,7 +1982,16 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                 }
 
                 y += 6.0;
-                draw_text(ui, text, ppp, "Last result:", x, y, 11.0, text_color)?;
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    s.inspector_last_result,
+                    x,
+                    y,
+                    11.0,
+                    text_color,
+                )?;
                 y += 16.0;
                 let report = model.last_result.clone();
                 if let Some(report) = report {
@@ -1855,7 +2014,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     )?;
                     y += 6.0;
                 } else {
-                    draw_text(ui, text, ppp, "not run yet", x, y, 10.0, muted)?;
+                    draw_text(ui, text, ppp, s.inspector_not_run, x, y, 10.0, muted)?;
                     y += 18.0;
                 }
                 let reset_rect = make_rect(x, y, x + 92.0, y + 24.0, content);
@@ -1867,7 +2026,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     ppp,
                     "insp.reset_params",
                     reset_rect,
-                    "Reset Params",
+                    s.inspector_reset_params,
                     true,
                     text_color,
                 )? {
@@ -1879,7 +2038,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     ppp,
                     "insp.delete",
                     delete_rect,
-                    "Delete",
+                    s.inspector_delete,
                     true,
                     text_color,
                 )? {
@@ -1891,7 +2050,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                     ppp,
                     "insp.add_node",
                     add_rect,
-                    "Add Node",
+                    s.inspector_add_node,
                     true,
                     text_color,
                 )? {
@@ -1907,26 +2066,38 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             let from_spec =
                 from_node.and_then(|node| node.outputs().get(link.from().port as usize));
             let to_spec = to_node.and_then(|node| node.inputs().get(link.to().port as usize));
-            let headline = format!("Link #{}", link_id.get());
+            let from_title = model.node_data.get(&link.from().node).map_or_else(
+                || from_node.map_or("?", |node| node.title()),
+                |data| data.kind.title(lang),
+            );
+            let to_title = model.node_data.get(&link.to().node).map_or_else(
+                || to_node.map_or("?", |node| node.title()),
+                |data| data.kind.title(lang),
+            );
+            let from_type = from_spec.map_or("?", |spec| lang::type_label(lang, &spec.data_type));
+            let to_type = to_spec.map_or("?", |spec| lang::type_label(lang, &spec.data_type));
+            let headline = format!("{} #{}", s.inspector_link, link_id.get());
             let from_line = format!(
-                "from: node #{} '{}' port {} ({})",
+                "{}: {} #{} '{}' {} {} ({})",
+                s.inspector_from,
+                s.inspector_node,
                 link.from().node.get(),
-                from_node.map_or("?", |node| node.title()),
+                from_title,
+                s.word_port,
                 link.from().port,
-                from_spec.map_or("?", |spec| spec.data_type.as_str())
+                from_type
             );
             let to_line = format!(
-                "to: node #{} '{}' port {} ({})",
+                "{}: {} #{} '{}' {} {} ({})",
+                s.inspector_to,
+                s.inspector_node,
                 link.to().node.get(),
-                to_node.map_or("?", |node| node.title()),
+                to_title,
+                s.word_port,
                 link.to().port,
-                to_spec.map_or("?", |spec| spec.data_type.as_str())
+                to_type
             );
-            let type_line = format!(
-                "data type: {} -> {}",
-                from_spec.map_or("?", |spec| spec.data_type.as_str()),
-                to_spec.map_or("?", |spec| spec.data_type.as_str())
-            );
+            let type_line = format!("{}: {} -> {}", s.inspector_data_type, from_type, to_type);
             y += draw_wrapped(ui, text, ppp, &headline, x, y, right - x, 14.0, accent)?;
             y += draw_wrapped(ui, text, ppp, &from_line, x, y, right - x, 11.0, text_color)?;
             y += draw_wrapped(ui, text, ppp, &to_line, x, y, right - x, 11.0, text_color)?;
@@ -1939,7 +2110,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                 ppp,
                 "insp.delete_link",
                 delete_rect,
-                "Delete Link",
+                s.inspector_delete_link,
                 true,
                 text_color,
             )? {
@@ -1952,7 +2123,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             ui,
             text,
             ppp,
-            &format!("Content: {}", item.name),
+            &format!("{}: {}", s.inspector_content, item.name),
             x,
             y,
             right - x,
@@ -1964,9 +2135,10 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             text,
             ppp,
             &format!(
-                "kind: {} ({})",
-                item.kind.label(),
-                content_kind_name(item.kind)
+                "{}: {} ({})",
+                s.inspector_kind,
+                item.kind.label(lang),
+                item.kind.display_name(lang)
             ),
             x,
             y,
@@ -1986,8 +2158,10 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             muted,
         )?;
         let source_line = match &item.source {
-            crate::model::ContentSource::Builtin => "source: built-in procedural asset".to_string(),
-            crate::model::ContentSource::File(path) => format!("source: {}", path.display()),
+            crate::model::ContentSource::Builtin => s.inspector_source_builtin.to_string(),
+            crate::model::ContentSource::File(path) => {
+                format!("{}: {}", s.inspector_source_file, path.display())
+            }
         };
         y = draw_wrapped(
             ui,
@@ -2009,7 +2183,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             ppp,
             "insp.content_apply",
             apply_rect,
-            "Apply / Preview",
+            s.inspector_content_apply,
             true,
             text_color,
         )? {
@@ -2021,7 +2195,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             ppp,
             "insp.content_refresh",
             refresh_rect,
-            "Refresh",
+            s.inspector_content_refresh,
             true,
             text_color,
         )? {
@@ -2029,21 +2203,13 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         }
         y += 32.0;
     } else {
-        draw_text(ui, text, ppp, "Inspector", x, y, 14.0, accent)?;
+        draw_text(ui, text, ppp, s.panel_inspector, x, y, 14.0, accent)?;
         y += 22.0;
-        let help = concat!(
-            "Select a node or link in the Node Graph, or an item in Content. ",
-            "Toolbar: New/Open/Save, Validate, Run/Stop, Pause, Step, Theme, Quit. ",
-            "Keys: Ctrl+S save, Ctrl+L load, Ctrl+N new, F5 validate+run, Space pause, ",
-            "Delete remove selection, Tab/1..6 focus panels, 7 theme, Esc cancel/quit. ",
-            "Graph: LMB select/drag, marquee on empty canvas, drag output port to input port, ",
-            "RMB/MMB pan, wheel zoom. Viewport: LMB orbit, RMB/MMB pan, wheel zoom, WASD/arrows."
-        );
         y = draw_wrapped(
             ui,
             text,
             ppp,
-            help,
+            s.inspector_help,
             x,
             y,
             (right - x).max(40.0),
@@ -2051,7 +2217,11 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             muted,
         )?;
         y += 10.0;
-        let project_line = format!("project file: {}", model.project_path.display());
+        let project_line = format!(
+            "{}: {}",
+            s.inspector_project_file,
+            model.project_path.display()
+        );
         y = draw_wrapped(
             ui,
             text,
@@ -2074,21 +2244,6 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
     Ok(())
 }
 
-fn content_kind_name(kind: ContentKind) -> &'static str {
-    match kind {
-        ContentKind::Texture => "texture",
-        ContentKind::Mesh => "mesh",
-        ContentKind::Material => "material",
-        ContentKind::Graph => "graph",
-        ContentKind::Layout => "layout",
-        ContentKind::Image => "image file",
-        ContentKind::Font => "font file",
-        ContentKind::Data => "data file",
-        ContentKind::File => "file",
-        ContentKind::Folder => "folder",
-    }
-}
-
 fn draw_console_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     let FrameCtx {
         ui,
@@ -2100,10 +2255,14 @@ fn draw_console_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     let header_height = 30.0;
     let title = format!(
-        "Console — {} entries (cap {})",
+        "{} — {} {} ({})",
+        s.console_title,
         model.console.len(),
+        s.console_entries,
         CONSOLE_CAPACITY
     );
     draw_text(
@@ -2117,7 +2276,7 @@ fn draw_console_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         theme.colors.text,
     )?;
     let clear_rect = make_rect(
-        content.max.x - 8.0 - 62.0,
+        content.max.x - 8.0 - 78.0,
         content.min.y + 4.0,
         content.max.x - 8.0,
         content.min.y + 26.0,
@@ -2129,7 +2288,7 @@ fn draw_console_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         ppp,
         "console.clear",
         clear_rect,
-        "Clear",
+        s.console_clear,
         true,
         theme.colors.text,
     )? {
@@ -2170,7 +2329,12 @@ fn draw_console_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
                 crate::model::LogLevel::Warn => theme.colors.warning,
                 crate::model::LogLevel::Error => theme.colors.danger,
             };
-            let line = format!("{:7.2}s {} {}", entry.time, entry.level.tag(), entry.text);
+            let line = format!(
+                "{:7.2}s {} {}",
+                entry.time,
+                entry.level.tag(lang),
+                entry.text
+            );
             draw_text(
                 ui,
                 text,
@@ -2218,17 +2382,19 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     let refresh_rect = make_rect(
         content.min.x + 8.0,
         content.min.y + 5.0,
-        content.min.x + 74.0,
+        content.min.x + 86.0,
         content.min.y + 27.0,
         content,
     );
     let apply_rect = make_rect(
-        content.min.x + 80.0,
+        content.min.x + 92.0,
         content.min.y + 5.0,
-        content.min.x + 164.0,
+        content.min.x + 188.0,
         content.min.y + 27.0,
         content,
     );
@@ -2238,7 +2404,7 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         ppp,
         "content.refresh",
         refresh_rect,
-        "Refresh",
+        s.content_refresh,
         true,
         theme.colors.text,
     )? {
@@ -2250,23 +2416,25 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         ppp,
         "content.apply",
         apply_rect,
-        "Apply",
+        s.content_apply,
         true,
         theme.colors.text,
     )? {
         let _ = model.apply_selected_content();
     }
     let info = format!(
-        "{} items · {} scanned",
+        "{} {} · {} {}",
         model.content.items.len(),
-        model.content.scanned_count()
+        s.content_items,
+        model.content.scanned_count(),
+        s.content_scanned
     );
     draw_text(
         ui,
         text,
         ppp,
         &info,
-        content.min.x + 174.0,
+        content.min.x + 198.0,
         content.min.y + 9.0,
         11.0,
         theme.colors.text_muted,
@@ -2312,7 +2480,7 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
                 ContentKind::Folder | ContentKind::File => theme.colors.text_muted,
                 _ => theme.colors.text,
             };
-            let label = format!("[{}] {}", item.kind.label(), item.name);
+            let label = format!("[{}] {}", item.kind.label(lang), item.name);
             draw_text(
                 ui,
                 text,
@@ -2325,12 +2493,8 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
             )?;
             if item.builtin.is_none() && item.kind != ContentKind::Folder {
                 let size = item
-                    .detail
-                    .split(" bytes")
-                    .next()
-                    .map_or(String::new(), |value| {
-                        crate::model::human_bytes(value.parse::<u64>().unwrap_or(0))
-                    });
+                    .size_bytes
+                    .map_or_else(String::new, |bytes| human_bytes(lang, bytes));
                 let width = approx_text_width(&size, 10.0);
                 if row_rect.width() > width + 220.0 {
                     draw_text(
@@ -2374,6 +2538,7 @@ fn draw_profiler_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
     let FrameCtx {
         ui,
         text,
+        model,
         theme,
         ppp,
         profiler,
@@ -2381,6 +2546,8 @@ fn draw_profiler_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     let summary: ProfileSummary = profiler.summary();
     let latest = profiler.latest();
     let fps = match latest {
@@ -2396,8 +2563,8 @@ fn draw_profiler_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         text,
         ppp,
         &format!(
-            "FPS {fps:6.1}  ·  frame {frame_ms:6.2} ms  ·  frames {}",
-            summary.samples
+            "FPS {fps:6.1}  ·  {} {frame_ms:6.2} {}  ·  {} {}",
+            s.profiler_frame, s.profiler_ms, s.profiler_frames, summary.samples
         ),
         x,
         y,
@@ -2410,10 +2577,16 @@ fn draw_profiler_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         text,
         ppp,
         &format!(
-            "total avg {:.2} ms  min {:.2} ms  max {:.2} ms",
+            "{} {:.2} {}  {} {:.2} {}  {} {:.2} {}",
+            s.profiler_total_avg,
             summary.total.average_milliseconds(),
+            s.profiler_ms,
+            s.profiler_min,
             summary.total.min_milliseconds(),
-            summary.total.max_milliseconds()
+            s.profiler_ms,
+            s.profiler_max,
+            summary.total.max_milliseconds(),
+            s.profiler_ms
         ),
         x,
         y,
@@ -2426,11 +2599,17 @@ fn draw_profiler_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         text,
         ppp,
         &format!(
-            "input {:.2}  update {:.2}  render {:.2}  present {:.2} ms (avg)",
+            "{} {:.2}  {} {:.2}  {} {:.2}  {} {:.2} {} {}",
+            s.profiler_input,
             summary.input.average_milliseconds(),
+            s.profiler_update,
             summary.update.average_milliseconds(),
+            s.profiler_render,
             summary.render.average_milliseconds(),
-            summary.present.average_milliseconds()
+            s.profiler_present,
+            summary.present.average_milliseconds(),
+            s.profiler_ms,
+            s.profiler_avg
         ),
         x,
         y,
@@ -2471,6 +2650,8 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         ..
     } = ctx;
     let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
     let top = window_size.y - STATUS_HEIGHT;
     let bar = make_rect(
         0.0,
@@ -2499,9 +2680,11 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         let mut x = 8.0;
         let text_y = top + 4.0;
         let fps_label = format!(
-            "FPS {fps:5.1} · {:.2} ms · {} frames",
+            "FPS {fps:5.1} · {:.2} {} · {} {}",
             summary.total.average_milliseconds(),
-            summary.samples
+            s.profiler_ms,
+            summary.samples,
+            s.status_frames
         );
         draw_text(
             ui,
@@ -2516,17 +2699,23 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         x += approx_text_width(&fps_label, 11.0) + 14.0;
 
         let selection = if let Some(node) = model.graph.selected_nodes().iter().next() {
-            format!(
-                "sel: node #{} '{}'",
-                node.get(),
-                model.graph.node(*node).map_or("?", |n| n.title())
-            )
+            let title = model.node_data.get(node).map_or_else(
+                || {
+                    model
+                        .graph
+                        .node(*node)
+                        .map_or("?", |n| n.title())
+                        .to_string()
+                },
+                |data| data.kind.title(lang).to_string(),
+            );
+            format!("{} #{} '{}'", s.status_sel_node, node.get(), title)
         } else if let Some(link) = model.graph.selected_links().iter().next() {
-            format!("sel: link #{}", link.get())
+            format!("{} #{}", s.status_sel_link, link.get())
         } else if let Some(item) = model.content.selected_item() {
-            format!("sel: content {}", item.name)
+            format!("{} {}", s.status_sel_content, item.name)
         } else {
-            "sel: none".to_string()
+            s.status_sel_none.to_string()
         };
         draw_text(
             ui,
@@ -2541,9 +2730,11 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         x += approx_text_width(&selection, 11.0) + 14.0;
 
         let zoom_label = format!(
-            "graph zoom {:.2} · theme {}",
+            "{} {:.2} · {} {}",
+            s.status_graph_zoom,
             model.graph.camera().zoom(),
-            model.theme.as_str()
+            s.status_theme,
+            model.theme.display_name(lang)
         );
         draw_text(
             ui,
@@ -2563,7 +2754,7 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             .filter(|entry| entry.level == crate::model::LogLevel::Error)
             .last()
         {
-            let notice_text = format!("last error: {}", notice.text);
+            let notice_text = format!("{}: {}", s.status_last_error, notice.text);
             let max_width = (window_size.x - x - 280.0).max(0.0);
             if max_width > 80.0 {
                 let clipped: String = notice_text
@@ -2587,7 +2778,7 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             .project_path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("project.json");
+            .unwrap_or(s.default_project_name);
         let dirty_mark = if model.dirty { " *" } else { "" };
         let right_label = format!("{} · {}{}", model.status, file_name, dirty_mark);
         let right_width = approx_text_width(&right_label, 11.0);
@@ -2700,17 +2891,20 @@ mod tests {
         assert!(app.ui.draw_list().validate().is_ok());
         assert!(app.model.graph.node_count() >= 7);
         // Click the Theme toolbar button (open dock layout, toolbar coordinates).
-        let theme_x = 10.0
-            + approx_text_width("3Tone Editor", 14.0)
-            + 16.0
-            + (48.0 + 4.0)
-            + (54.0 + 4.0)
-            + (52.0 + 4.0)
-            + (70.0 + 4.0)
-            + (56.0 + 4.0)
-            + (66.0 + 4.0)
-            + (50.0 + 4.0)
-            + 30.0;
+        let s = Lang::Ru.s();
+        let mut theme_x = 10.0 + approx_text_width(s.win_title, 14.0) + 16.0;
+        for label in [
+            s.cmd_new,
+            s.cmd_open,
+            s.cmd_save,
+            s.cmd_validate,
+            s.cmd_run,
+            s.cmd_pause,
+            s.cmd_step,
+        ] {
+            theme_x += toolbar_button_width(label) + 4.0;
+        }
+        theme_x += toolbar_button_width(s.cmd_theme) * 0.5;
         let theme_pos = (theme_x, 16.0);
         let before = app.model.theme;
         let mut input = InputState::new();
@@ -2917,13 +3111,13 @@ mod tests {
             .model
             .console
             .entries()
-            .any(|entry| entry.text.contains("UI submission failed")));
+            .any(|entry| entry.text.contains("ошибка отправки UI")));
         app.render(&mut renderer);
         let count = app
             .model
             .console
             .entries()
-            .filter(|entry| entry.text.contains("UI submission failed"))
+            .filter(|entry| entry.text.contains("ошибка отправки UI"))
             .count();
         assert_eq!(count, 1);
     }
@@ -2935,5 +3129,32 @@ mod tests {
         if let Some(dir) = resolve_content_dir() {
             assert!(dir.is_dir());
         }
+    }
+
+    #[test]
+    fn editor_ui_draws_russian_and_english_labels_without_panicking() {
+        let mut app = new_app();
+        assert_eq!(app.model.lang, Lang::Ru);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert!(app
+            .model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("Редактор 3Tone готов")));
+        // Toggle language via the model command and rebuild both locales.
+        app.model.execute_command(EditorCommand::Language);
+        assert_eq!(app.model.lang, Lang::En);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert!(app
+            .model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("UI language: English")));
+        app.model.execute_command(EditorCommand::Language);
+        assert_eq!(app.model.lang, Lang::Ru);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
     }
 }

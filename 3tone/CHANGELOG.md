@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Russian localization and native Cyrillic (LOC-001a): editor UI fully
+  Russian by default (EN toggle, project language field), Russian 5x7
+  Cyrillic fallback glyphs, localized arena demo UI, Cyrillic TTF shaping/
+  kerning/layout tests, Cyrillic UTF-8 path save/load/content tests.
 - Dynamic lighting (`render.rs`, `shader.rs`, `platform_gl.rs`, `headless.rs`,
   T-064): `RenderLighting`/`PointLight` (ambient + directional + up to 8
   point lights with quadratic range falloff) and `DrawCommand::SetLighting`;

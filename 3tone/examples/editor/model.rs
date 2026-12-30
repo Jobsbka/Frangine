@@ -26,6 +26,8 @@ use threetone::ui_node_editor::{
 };
 use threetone::{Connection, Graph, Node, NodeId};
 
+use crate::lang::{self, Lang};
+
 /// Current project JSON schema version.
 pub const PROJECT_SCHEMA: u64 = 1;
 /// Default fixed animation step for the Step command (seconds).
@@ -98,16 +100,31 @@ impl Panel {
         }
     }
 
-    /// Tab title shown in the dock and View menu.
+    /// Localized tab title shown in the dock and View menu.
     #[must_use]
-    pub const fn title(self) -> &'static str {
+    pub fn title(self, lang: Lang) -> &'static str {
+        let s = lang.s();
         match self {
-            Self::Viewport => "Viewport",
-            Self::NodeGraph => "Node Graph",
-            Self::Inspector => "Inspector",
-            Self::Console => "Console",
-            Self::Content => "Content",
-            Self::Profiler => "Profiler",
+            Self::Viewport => s.panel_viewport,
+            Self::NodeGraph => s.panel_node_graph,
+            Self::Inspector => s.panel_inspector,
+            Self::Console => s.panel_console,
+            Self::Content => s.panel_content,
+            Self::Profiler => s.panel_profiler,
+        }
+    }
+
+    /// Short localized toolbar toggle label.
+    #[must_use]
+    pub fn toggle_label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Viewport => s.toggle_viewport,
+            Self::NodeGraph => s.toggle_node_graph,
+            Self::Inspector => s.toggle_inspector,
+            Self::Console => s.toggle_console,
+            Self::Content => s.toggle_content,
+            Self::Profiler => s.toggle_profiler,
         }
     }
 }
@@ -134,12 +151,22 @@ impl ThemeMode {
         }
     }
 
-    /// Parse a persisted theme name.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// Localized human-readable theme name.
+    #[must_use]
+    pub fn display_name(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Dark => s.theme_dark,
+            Self::Light => s.theme_light,
+        }
+    }
+
+    /// Parse a persisted theme name with localized errors.
+    pub fn parse_for(text: &str, lang: Lang) -> Result<Self, String> {
         match text {
             "dark" => Ok(Self::Dark),
             "light" => Ok(Self::Light),
-            other => Err(format!("unknown theme '{other}'")),
+            other => Err(lang::msg_unknown_theme(lang, other)),
         }
     }
 
@@ -383,13 +410,14 @@ pub enum ParamValue {
 impl ParamValue {
     /// Type name shown in the inspector and in error messages.
     #[must_use]
-    pub const fn type_name(&self) -> &'static str {
+    pub fn type_name(&self, lang: Lang) -> &'static str {
+        let s = lang.s();
         match self {
-            Self::Number(_) => "number",
-            Self::Integer(_) => "integer",
-            Self::Vector3(_) => "vec3",
-            Self::Bool(_) => "bool",
-            Self::Text(_) => "text",
+            Self::Number(_) => s.type_number,
+            Self::Integer(_) => s.type_integer,
+            Self::Vector3(_) => s.type_vec3,
+            Self::Bool(_) => s.type_bool,
+            Self::Text(_) => s.type_text,
         }
     }
 
@@ -429,13 +457,12 @@ impl ParamValue {
 }
 
 /// Validate a parameter value against its control bounds.
-pub fn validate_param(spec: &ParamSpec, value: &ParamValue) -> Result<(), String> {
+pub fn validate_param(spec: &ParamSpec, value: &ParamValue, lang: Lang) -> Result<(), String> {
     match (spec.control, value) {
         (ParamControl::Float { min, max }, ParamValue::Number(number)) => {
             if !number.is_finite() || *number < f64::from(min) || *number > f64::from(max) {
-                Err(format!(
-                    "parameter '{}' must be within {min}..={max}, got {number}",
-                    spec.name
+                Err(lang::msg_param_bounds_float(
+                    lang, spec.name, min, max, *number,
                 ))
             } else {
                 Ok(())
@@ -443,19 +470,15 @@ pub fn validate_param(spec: &ParamSpec, value: &ParamValue) -> Result<(), String
         }
         (ParamControl::Unit, ParamValue::Number(number)) => {
             if !number.is_finite() || !(0.0..=1.0).contains(number) {
-                Err(format!(
-                    "parameter '{}' must be within 0..=1, got {number}",
-                    spec.name
-                ))
+                Err(lang::msg_param_bounds_unit(lang, spec.name, *number))
             } else {
                 Ok(())
             }
         }
         (ParamControl::Integer { min, max }, ParamValue::Integer(number)) => {
             if *number < min || *number > max {
-                Err(format!(
-                    "parameter '{}' must be within {min}..={max}, got {number}",
-                    spec.name
+                Err(lang::msg_param_bounds_int(
+                    lang, spec.name, min, max, *number,
                 ))
             } else {
                 Ok(())
@@ -468,10 +491,7 @@ pub fn validate_param(spec: &ParamSpec, value: &ParamValue) -> Result<(), String
             {
                 Ok(())
             } else {
-                Err(format!(
-                    "parameter '{}' must be an RGB vector within 0..=1",
-                    spec.name
-                ))
+                Err(lang::msg_param_rgb_unit(lang, spec.name))
             }
         }
         (ParamControl::Bool, ParamValue::Bool(_)) => Ok(()),
@@ -479,18 +499,19 @@ pub fn validate_param(spec: &ParamSpec, value: &ParamValue) -> Result<(), String
             if presets.contains(&text.as_str()) {
                 Ok(())
             } else {
-                Err(format!(
-                    "parameter '{}' must be one of {presets:?}, got '{text}'",
-                    spec.name
-                ))
+                let presets_text = format!("{presets:?}");
+                Err(lang::msg_param_preset(lang, spec.name, &presets_text, text))
             }
         }
-        (control, value) => Err(format!(
-            "parameter '{}' expects {:?}, got {}",
-            spec.name,
-            control,
-            value.type_name()
-        )),
+        (control, value) => {
+            let control_text = format!("{control:?}");
+            Err(lang::msg_param_wrong_type(
+                lang,
+                spec.name,
+                &control_text,
+                value.type_name(lang),
+            ))
+        }
     }
 }
 
@@ -535,16 +556,17 @@ impl NodeKind {
         }
     }
 
-    /// Display title shown on graph nodes, the inspector, and the palette.
+    /// Localized display title shown on graph nodes, the inspector, and the palette.
     #[must_use]
-    pub const fn title(self) -> &'static str {
+    pub fn title(self, lang: Lang) -> &'static str {
+        let s = lang.s();
         match self {
-            Self::ConstantFloat => "Number",
-            Self::ConstantVec3 => "Color",
-            Self::Gain => "Gain",
-            Self::CheckerTexture => "Checker",
-            Self::NoiseTexture => "Noise",
-            Self::SceneOutput => "Output",
+            Self::ConstantFloat => s.node_number,
+            Self::ConstantVec3 => s.node_color,
+            Self::Gain => s.node_gain,
+            Self::CheckerTexture => s.node_checker,
+            Self::NoiseTexture => s.node_noise,
+            Self::SceneOutput => s.node_output,
         }
     }
 
@@ -554,12 +576,12 @@ impl NodeKind {
         self.core_name()
     }
 
-    /// Parse a persisted kind name.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// Parse a persisted kind name with localized errors.
+    pub fn parse_for(text: &str, lang: Lang) -> Result<Self, String> {
         Self::ALL
             .into_iter()
             .find(|kind| kind.as_str() == text)
-            .ok_or_else(|| format!("unknown node kind '{text}'"))
+            .ok_or_else(|| lang::msg_unknown_node_kind(lang, text))
     }
 
     /// Input port specifications.
@@ -761,13 +783,14 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    /// Short uppercase tag shown in the console line.
+    /// Short uppercase localized tag shown in the console line.
     #[must_use]
-    pub const fn tag(self) -> &'static str {
+    pub fn tag(self, lang: Lang) -> &'static str {
+        let s = lang.s();
         match self {
-            Self::Info => "INFO",
-            Self::Warn => "WARN",
-            Self::Error => "ERR ",
+            Self::Info => s.log_info,
+            Self::Warn => s.log_warn,
+            Self::Error => s.log_error,
         }
     }
 }
@@ -936,33 +959,35 @@ impl BuiltinAsset {
         Self::DockLayout,
     ];
 
-    /// Display name.
+    /// Display name shown in the content browser and inspector.
     #[must_use]
-    pub const fn name(self) -> &'static str {
+    pub fn name(self, lang: Lang) -> &'static str {
+        let s = lang.s();
         match self {
-            Self::CheckerTexture => "CheckerTexture",
-            Self::NoiseTexture => "NoiseTexture",
-            Self::CubeMesh => "Cube",
-            Self::SphereMesh => "Sphere",
-            Self::QuadMesh => "Quad",
-            Self::Material => "DefaultMaterial",
-            Self::ExampleGraph => "ExampleGraph",
-            Self::DockLayout => "DefaultDockLayout",
+            Self::CheckerTexture => s.builtin_checker_name,
+            Self::NoiseTexture => s.builtin_noise_name,
+            Self::CubeMesh => s.builtin_cube_name,
+            Self::SphereMesh => s.builtin_sphere_name,
+            Self::QuadMesh => s.builtin_quad_name,
+            Self::Material => s.builtin_material_name,
+            Self::ExampleGraph => s.builtin_example_graph_name,
+            Self::DockLayout => s.builtin_dock_layout_name,
         }
     }
 
-    /// Human-readable description.
+    /// Human-readable localized description.
     #[must_use]
-    pub const fn detail(self) -> &'static str {
+    pub fn detail(self, lang: Lang) -> &'static str {
+        let s = lang.s();
         match self {
-            Self::CheckerTexture => "procedural texture 64x64 (CheckerTexture kernel)",
-            Self::NoiseTexture => "procedural texture 64x64 (NoiseTexture kernel)",
-            Self::CubeMesh => "procedural mesh, 24 vertices / 36 indices",
-            Self::SphereMesh => "procedural mesh, UV sphere 16x10",
-            Self::QuadMesh => "procedural mesh, 4 vertices / 6 indices",
-            Self::Material => "lit material, albedo driven by graph tint",
-            Self::ExampleGraph => "sample node graph with 8 nodes / 6 links",
-            Self::DockLayout => "default editor dock layout preset",
+            Self::CheckerTexture => s.builtin_checker_detail,
+            Self::NoiseTexture => s.builtin_noise_detail,
+            Self::CubeMesh => s.builtin_cube_detail,
+            Self::SphereMesh => s.builtin_sphere_detail,
+            Self::QuadMesh => s.builtin_quad_detail,
+            Self::Material => s.builtin_material_detail,
+            Self::ExampleGraph => s.builtin_example_graph_detail,
+            Self::DockLayout => s.builtin_dock_layout_detail,
         }
     }
 }
@@ -993,20 +1018,39 @@ pub enum ContentKind {
 }
 
 impl ContentKind {
-    /// Short label for the browser row.
+    /// Short localized tag for the browser row.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
         match self {
-            Self::Texture => "TEX",
-            Self::Mesh => "MESH",
-            Self::Material => "MAT",
-            Self::Graph => "GRAPH",
-            Self::Layout => "LAYOUT",
-            Self::Image => "IMG",
-            Self::Font => "FONT",
-            Self::Data => "DATA",
-            Self::File => "FILE",
-            Self::Folder => "DIR",
+            Self::Texture => s.kind_tag_texture,
+            Self::Mesh => s.kind_tag_mesh,
+            Self::Material => s.kind_tag_material,
+            Self::Graph => s.kind_tag_graph,
+            Self::Layout => s.kind_tag_layout,
+            Self::Image => s.kind_tag_image,
+            Self::Font => s.kind_tag_font,
+            Self::Data => s.kind_tag_data,
+            Self::File => s.kind_tag_file,
+            Self::Folder => s.kind_tag_folder,
+        }
+    }
+
+    /// Localized human-readable kind name for the inspector.
+    #[must_use]
+    pub fn display_name(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Texture => s.kind_texture,
+            Self::Mesh => s.kind_mesh,
+            Self::Material => s.kind_material,
+            Self::Graph => s.kind_graph,
+            Self::Layout => s.kind_layout,
+            Self::Image => s.kind_image,
+            Self::Font => s.kind_font,
+            Self::Data => s.kind_data,
+            Self::File => s.kind_file,
+            Self::Folder => s.kind_folder,
         }
     }
 }
@@ -1033,6 +1077,8 @@ pub struct ContentItem {
     pub source: ContentSource,
     /// Built-in identity when the entry is procedural.
     pub builtin: Option<BuiltinAsset>,
+    /// File size in bytes for scanned files (`None` for built-ins and folders).
+    pub size_bytes: Option<u64>,
 }
 
 /// Content browser state: built-in items plus a scan of one real folder.
@@ -1052,7 +1098,7 @@ pub struct ContentBrowser {
 pub const MAX_CONTENT_SCAN_ENTRIES: usize = 512;
 
 impl ContentBrowser {
-    /// Create a browser with built-in entries only.
+    /// Create a browser with built-in entries only (Russian default locale).
     #[must_use]
     pub fn new() -> Self {
         let mut browser = Self {
@@ -1062,7 +1108,7 @@ impl ContentBrowser {
             root: None,
             scanned: Vec::new(),
         };
-        browser.rebuild_items(None);
+        browser.rebuild_items(None, Lang::Ru);
         browser
     }
 
@@ -1070,39 +1116,50 @@ impl ContentBrowser {
     ///
     /// Returns a warning string when the folder is missing or unreadable; built-in
     /// entries are still listed and the selection is clamped safely.
-    pub fn refresh(&mut self, root: Option<&Path>) -> Option<String> {
+    pub fn refresh(&mut self, root: Option<&Path>, lang: Lang) -> Option<String> {
         self.root = root.map(Path::to_path_buf);
         let mut warning = None;
         match root {
             None => {
                 self.scanned.clear();
-                warning =
-                    Some("content folder not configured; showing built-in assets only".to_string());
+                warning = Some(lang::msg_content_not_configured(lang));
             }
             Some(dir) => {
                 if dir.is_dir() {
-                    match scan_content_dir(dir) {
+                    match scan_content_dir(dir, lang) {
                         Ok(entries) => self.scanned = entries,
                         Err(error) => {
                             self.scanned.clear();
-                            warning = Some(format!("content scan failed: {error}"));
+                            warning = Some(lang::msg_with_error(
+                                lang,
+                                lang.s().err_content_scan,
+                                &error,
+                            ));
                         }
                     }
                 } else {
                     self.scanned.clear();
-                    warning = Some(format!(
-                        "content folder '{}' not found; showing built-in assets only",
-                        dir.display()
-                    ));
+                    let path = dir.display().to_string();
+                    warning = Some(lang::msg_content_missing(lang, &path));
                 }
             }
         }
         let previous = self.selected_item().cloned();
-        self.rebuild_items(previous.as_ref());
+        self.rebuild_items(previous.as_ref(), lang);
         warning
     }
 
-    fn rebuild_items(&mut self, previous: Option<&ContentItem>) {
+    /// Re-localize built-in entries and rescan the current root for the new locale.
+    pub fn set_lang(&mut self, lang: Lang) {
+        let previous = self.selected_item().cloned();
+        self.scanned = match self.root.clone() {
+            Some(root) => scan_content_dir(&root, lang).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.rebuild_items(previous.as_ref(), lang);
+    }
+
+    fn rebuild_items(&mut self, previous: Option<&ContentItem>, lang: Lang) {
         let mut items = Vec::new();
         for builtin in BuiltinAsset::ALL {
             let kind = match builtin {
@@ -1115,11 +1172,12 @@ impl ContentBrowser {
                 BuiltinAsset::DockLayout => ContentKind::Layout,
             };
             items.push(ContentItem {
-                name: builtin.name().to_string(),
+                name: builtin.name(lang).to_string(),
                 kind,
-                detail: builtin.detail().to_string(),
+                detail: builtin.detail(lang).to_string(),
                 source: ContentSource::Builtin,
                 builtin: Some(builtin),
+                size_bytes: None,
             });
         }
         items.extend(self.scanned.iter().cloned());
@@ -1127,7 +1185,10 @@ impl ContentBrowser {
             .and_then(|prev| {
                 items
                     .iter()
-                    .position(|item| item.name == prev.name && item.source == prev.source)
+                    .position(|item| match (prev.builtin, item.builtin) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => item.name == prev.name && item.source == prev.source,
+                    })
             })
             .or_else(|| (!items.is_empty()).then_some(0));
         self.items = items;
@@ -1159,7 +1220,7 @@ impl Default for ContentBrowser {
     }
 }
 
-fn scan_content_dir(dir: &Path) -> Result<Vec<ContentItem>, String> {
+fn scan_content_dir(dir: &Path, lang: Lang) -> Result<Vec<ContentItem>, String> {
     let read_dir = fs::read_dir(dir).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for entry in read_dir {
@@ -1172,8 +1233,13 @@ fn scan_content_dir(dir: &Path) -> Result<Vec<ContentItem>, String> {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        let (kind, detail) = if metadata.is_dir() {
-            (ContentKind::Folder, format!("folder: {}", path.display()))
+        let path_text = path.display().to_string();
+        let (kind, detail, size_bytes) = if metadata.is_dir() {
+            (
+                ContentKind::Folder,
+                lang::msg_content_folder_detail(lang, &path_text),
+                None,
+            )
         } else {
             let extension = path
                 .extension()
@@ -1189,7 +1255,8 @@ fn scan_content_dir(dir: &Path) -> Result<Vec<ContentItem>, String> {
             };
             (
                 kind,
-                format!("{} bytes · {}", metadata.len(), path.display()),
+                lang::msg_content_file_detail(lang, metadata.len(), &path_text),
+                Some(metadata.len()),
             )
         };
         entries.push(ContentItem {
@@ -1198,6 +1265,7 @@ fn scan_content_dir(dir: &Path) -> Result<Vec<ContentItem>, String> {
             detail,
             source: ContentSource::File(path),
             builtin: None,
+            size_bytes,
         });
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1220,13 +1288,13 @@ pub enum MeshShape {
 }
 
 impl MeshShape {
-    /// Parse persisted name.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// Parse persisted name with localized errors.
+    pub fn parse_for(text: &str, lang: Lang) -> Result<Self, String> {
         match text {
             "cube" => Ok(Self::Cube),
             "sphere" => Ok(Self::Sphere),
             "quad" => Ok(Self::Quad),
-            other => Err(format!("unknown mesh shape '{other}'")),
+            other => Err(lang::msg_unknown_mesh_shape(lang, other)),
         }
     }
 
@@ -1237,6 +1305,17 @@ impl MeshShape {
             Self::Cube => "cube",
             Self::Sphere => "sphere",
             Self::Quad => "quad",
+        }
+    }
+
+    /// Localized display name for UI labels.
+    #[must_use]
+    pub fn display_name(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Cube => s.mesh_cube,
+            Self::Sphere => s.mesh_sphere,
+            Self::Quad => s.mesh_quad,
         }
     }
 }
@@ -1253,13 +1332,13 @@ pub enum TexturePreview {
 }
 
 impl TexturePreview {
-    /// Parse persisted name.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// Parse persisted name with localized errors.
+    pub fn parse_for(text: &str, lang: Lang) -> Result<Self, String> {
         match text {
             "graph" => Ok(Self::Graph),
             "checker" => Ok(Self::Checker),
             "noise" => Ok(Self::Noise),
-            other => Err(format!("unknown texture preview '{other}'")),
+            other => Err(lang::msg_unknown_texture_preview(lang, other)),
         }
     }
 
@@ -1270,6 +1349,17 @@ impl TexturePreview {
             Self::Graph => "graph",
             Self::Checker => "checker",
             Self::Noise => "noise",
+        }
+    }
+
+    /// Localized display name for UI labels.
+    #[must_use]
+    pub fn display_name(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Graph => s.preview_graph,
+            Self::Checker => s.preview_checker,
+            Self::Noise => s.preview_noise,
         }
     }
 }
@@ -1305,7 +1395,18 @@ impl Default for AppliedScene {
             texture: None,
             checker: None,
             noise: None,
-            summary: "not executed yet".to_string(),
+            summary: Lang::Ru.s().default_summary.to_string(),
+        }
+    }
+}
+
+impl AppliedScene {
+    /// Create a scene with a localized "not executed yet" summary.
+    #[must_use]
+    pub fn with_defaults(lang: Lang) -> Self {
+        Self {
+            summary: lang.s().default_summary.to_string(),
+            ..Self::default()
         }
     }
 }
@@ -1460,48 +1561,57 @@ impl ViewportState {
 // Graph runtime (core Graph / Executor / Value)
 // ---------------------------------------------------------------------------
 
-struct SceneOutputKernel;
+struct SceneOutputKernel {
+    lang: Lang,
+}
 
 impl NodeKernel for SceneOutputKernel {
     fn evaluate(&self, _inputs: &[Value]) -> Result<Vec<Value>, String> {
-        Err("SceneOutput requires node parameters and typed inputs".to_string())
+        Err(lang::msg_scene_kernel_needs_params(self.lang))
     }
 
     fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
         let [Value::Texture(texture), Value::Number(speed), Value::Number(brightness), Value::Vector3(tint)] =
             inputs
         else {
-            return Err("SceneOutput expects (texture, number, number, vec3) inputs".to_string());
+            return Err(lang::msg_scene_kernel_inputs(self.lang));
         };
         if !speed.is_finite() || !brightness.is_finite() {
-            return Err("SceneOutput received non-finite numeric inputs".to_string());
+            return Err(lang::msg_scene_kernel_nonfinite_numbers(self.lang));
         }
         if tint.iter().any(|component| !component.is_finite()) {
-            return Err("SceneOutput received a non-finite tint".to_string());
+            return Err(lang::msg_scene_kernel_nonfinite_tint(self.lang));
         }
         let visible = match node.parameter("visible") {
             Some(Value::Bool(value)) => *value,
             None => true,
             Some(other) => {
-                return Err(format!(
-                    "SceneOutput 'visible' must be bool, got {}",
-                    other.type_name()
-                ));
+                return Err(lang::msg_scene_kernel_bool(self.lang, other.type_name()));
             }
         };
         let label = match node.parameter("label") {
             Some(Value::Text(text)) => text.as_str(),
             None => "3Tone",
             Some(other) => {
-                return Err(format!(
-                    "SceneOutput 'label' must be text, got {}",
-                    other.type_name()
-                ));
+                return Err(lang::msg_scene_kernel_text(self.lang, other.type_name()));
             }
         };
-        Ok(vec![Value::Text(format!(
-            "{label}: tex {}x{}, visible={visible}, speed={speed:.2}, brightness={brightness:.2}, tint=({:.2},{:.2},{:.2})",
-            texture.width, texture.height, tint[0], tint[1], tint[2]
+        let visible_text = if visible {
+            self.lang.s().yes
+        } else {
+            self.lang.s().no
+        };
+        Ok(vec![Value::Text(lang::msg_scene_output_summary(
+            self.lang,
+            label,
+            texture.width,
+            texture.height,
+            visible_text,
+            *speed,
+            *brightness,
+            tint[0],
+            tint[1],
+            tint[2],
         ))])
     }
 }
@@ -1583,6 +1693,8 @@ pub enum EditorCommand {
     Step,
     /// Toggle dark/light theme.
     Theme,
+    /// Toggle Russian/English UI locale.
+    Language,
     /// Request application exit.
     Quit,
 }
@@ -1597,6 +1709,8 @@ pub struct EditorModel {
     pub dock: DockUiState,
     /// Active theme.
     pub theme: ThemeMode,
+    /// Active UI locale (Russian by default).
+    pub lang: Lang,
     /// Node editor document and view.
     pub graph: NodeEditor,
     /// Per-node kind and parameters (one entry per graph node).
@@ -1641,16 +1755,23 @@ impl EditorModel {
             Ok(state) => state,
             Err(_) => DockUiState::new(DockLayout::new()),
         };
-        let content_dir_display =
-            content_dir.map_or_else(|| "(none)".to_string(), |path| path.display().to_string());
+        let lang = Lang::Ru;
+        let content_dir_display = content_dir.map_or_else(
+            || lang.s().content_dir_none.to_string(),
+            |path| path.display().to_string(),
+        );
         let mut model = Self {
             dock,
             theme: ThemeMode::Dark,
+            lang,
             graph: NodeEditor::new(),
             node_data: BTreeMap::new(),
             console: ConsoleLog::default(),
             graph_interaction: GraphInteraction::None,
-            viewport: ViewportState::default(),
+            viewport: ViewportState {
+                applied: AppliedScene::with_defaults(lang),
+                ..ViewportState::default()
+            },
             content: ContentBrowser::new(),
             last_result: None,
             frame: 0,
@@ -1658,23 +1779,80 @@ impl EditorModel {
             quit: false,
             project_path,
             dirty: false,
-            status: "ready".to_string(),
+            status: lang.s().status_ready.to_string(),
             palette_index: 0,
             last_auto_error: None,
             content_dir_display,
         };
         model.reset_sample_graph();
-        if let Some(warning) = model.content.refresh(content_dir) {
+        if let Some(warning) = model.content.refresh(content_dir, lang) {
             model.log_warn(&warning);
         } else {
             let scanned = model.content.scanned_count();
-            model.log_info(format!(
-                "content browser scanned {} file(s) in {}",
-                scanned, model.content_dir_display
+            model.log_info(lang::msg_content_scanned_at_start(
+                lang,
+                scanned,
+                &model.content_dir_display,
             ));
         }
-        model.log_info(format!("project path: {}", model.project_path.display()));
+        let project_path = model.project_path.display().to_string();
+        model.log_info(lang::msg_project_path(lang, &project_path));
         model
+    }
+
+    /// Localized title of a graph node kind, falling back to its stored title.
+    #[must_use]
+    pub fn node_title(&self, id: EditorNodeId) -> &str {
+        if let Some(data) = self.node_data.get(&id) {
+            data.kind.title(self.lang)
+        } else {
+            self.graph
+                .node(id)
+                .map_or("?", threetone::ui_node_editor::EditorNode::title)
+        }
+    }
+
+    /// Switch the UI locale, refreshing dynamic labels and logging the change.
+    pub fn set_language(&mut self, lang: Lang) {
+        if self.lang == lang {
+            return;
+        }
+        let old = self.lang;
+        self.lang = lang;
+        let s_old = old.s();
+        let s_new = lang.s();
+        let old_summary = self.viewport.applied.summary.clone();
+        if let Some(report) = self.last_result.as_mut() {
+            if report.title == s_old.report_auto {
+                report.title = s_new.report_auto.to_string();
+            } else if report.title == s_old.report_validate {
+                report.title = s_new.report_validate.to_string();
+            } else if report.title == s_old.report_run {
+                report.title = s_new.report_run.to_string();
+            }
+        }
+        if self.viewport.applied.summary == s_old.default_summary {
+            self.viewport.applied.summary = s_new.default_summary.to_string();
+        } else if let Ok(outcome) = self.evaluate_graph() {
+            if self.apply_outcome(&outcome).is_ok() {
+                if let Some(report) = self.last_result.as_mut() {
+                    if report.detail == old_summary {
+                        report.detail = outcome.summary;
+                    }
+                }
+            }
+        }
+        if self.content_dir_display == s_old.content_dir_none {
+            self.content_dir_display = s_new.content_dir_none.to_string();
+        }
+        self.content.set_lang(lang);
+        self.status = s_new.status_ready.to_string();
+        self.log_info(lang::msg_language_notice(lang));
+    }
+
+    /// Toggle between Russian and English UI locales.
+    pub fn toggle_language(&mut self) {
+        self.set_language(self.lang.toggled());
     }
 
     /// Push an informational console message.
@@ -1718,24 +1896,31 @@ impl EditorModel {
             dock_style(ThemeMode::Dark),
         ) {
             Ok(state) => self.dock = state,
-            Err(error) => self.log_error(format!("dock layout reset failed: {error}")),
+            Err(error) => self.log_error(lang::msg_with_error(
+                self.lang,
+                self.lang.s().err_dock_reset,
+                &error.to_string(),
+            )),
         }
         self.theme = ThemeMode::Dark;
-        self.viewport = ViewportState::default();
+        self.viewport = ViewportState {
+            applied: AppliedScene::with_defaults(self.lang),
+            ..ViewportState::default()
+        };
         self.reset_sample_graph();
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
         self.console.clear();
-        self.log_info("New project: sample graph and default dock layout restored");
+        self.log_info(lang::msg_new_project(self.lang));
         self.dirty = false;
-        self.status = "new project".to_string();
+        self.status = self.lang.s().status_new_project.to_string();
     }
 
     /// Reset the graph to the built-in sample project (Reset Graph button).
     pub fn reset_graph_to_sample(&mut self) {
         self.reset_sample_graph();
         self.graph_interaction = GraphInteraction::None;
-        self.log_info("sample graph reset");
+        self.log_info(lang::msg_sample_graph_reset(self.lang));
         self.dirty = true;
     }
 
@@ -1821,7 +2006,11 @@ impl EditorModel {
                 direction: PortDirection::Input,
             };
             if let Err(error) = self.graph.connect(from, to) {
-                self.log_error(format!("sample link creation failed: {error}"));
+                self.log_error(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_sample_link,
+                    &error.to_string(),
+                ));
             }
         }
         self.graph.clear_selection();
@@ -1835,7 +2024,7 @@ impl EditorModel {
         overrides: &[(&str, ParamValue)],
     ) -> EditorNodeId {
         let spec = NodeSpec::new(
-            kind.title(),
+            kind.title(self.lang),
             position,
             kind.node_size(),
             kind.inputs(),
@@ -1851,7 +2040,11 @@ impl EditorModel {
                 id
             }
             Err(error) => {
-                self.log_error(format!("failed to create sample node: {error}"));
+                self.log_error(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_sample_node,
+                    &error.to_string(),
+                ));
                 EditorNodeId::new(0)
             }
         }
@@ -1863,7 +2056,7 @@ impl EditorModel {
     pub fn add_node(&mut self, kind: NodeKind) -> Option<EditorNodeId> {
         let position = self.free_node_position();
         let spec = NodeSpec::new(
-            kind.title(),
+            kind.title(self.lang),
             position,
             kind.node_size(),
             kind.inputs(),
@@ -1879,16 +2072,28 @@ impl EditorModel {
                     },
                 );
                 if let Err(error) = self.graph.select_only_node(id) {
-                    self.log_warn(format!("select new node failed: {error}"));
+                    self.log_warn(lang::msg_with_error(
+                        self.lang,
+                        self.lang.s().err_select_new_node,
+                        &error.to_string(),
+                    ));
                 }
                 self.graph_interaction = GraphInteraction::None;
-                self.log_info(format!("added node #{} '{}'", id.get(), kind.title()));
+                self.log_info(lang::msg_added_node(
+                    self.lang,
+                    id.get(),
+                    kind.title(self.lang),
+                ));
                 self.dirty = true;
                 self.sync_runtime_silent();
                 Some(id)
             }
             Err(error) => {
-                self.log_error(format!("add node failed: {error}"));
+                self.log_error(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_add_node,
+                    &error.to_string(),
+                ));
                 None
             }
         }
@@ -1927,19 +2132,19 @@ impl EditorModel {
     pub fn connect_ports(&mut self, from: PortRef, to: PortRef) -> Result<LinkId, EditorError> {
         match self.graph.connect(from, to) {
             Ok(link) => {
-                self.log_info(format!(
-                    "connected node #{} port {} -> node #{} port {}",
+                self.log_info(lang::msg_connected_ports(
+                    self.lang,
                     from.node.get(),
                     from.port,
                     to.node.get(),
-                    to.port
+                    to.port,
                 ));
                 self.dirty = true;
                 self.sync_runtime_silent();
                 Ok(link)
             }
             Err(error) => {
-                self.log_error(format!("link failed: {error}"));
+                self.log_error(lang::msg_graph_link_context(self.lang, &error.to_string()));
                 Err(error)
             }
         }
@@ -1954,16 +2159,20 @@ impl EditorModel {
             match self.graph.disconnect(link) {
                 Ok(()) => {
                     removed += 1;
-                    self.log_info(format!("deleted link #{}", link.get()));
+                    self.log_info(lang::msg_deleted_link(self.lang, link.get()));
                 }
-                Err(error) => self.log_warn(format!("delete link failed: {error}")),
+                Err(error) => self.log_warn(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_delete_link,
+                    &error.to_string(),
+                )),
             }
         }
         for node in nodes {
-            let title = self
-                .node_data
-                .get(&node)
-                .map_or_else(|| "node".to_string(), |data| data.kind.title().to_string());
+            let title = self.node_data.get(&node).map_or_else(
+                || self.lang.s().panel_fallback,
+                |data| data.kind.title(self.lang),
+            );
             match self.graph.remove_node(node) {
                 Ok(()) => {
                     self.node_data.remove(&node);
@@ -1973,9 +2182,13 @@ impl EditorModel {
                             self.graph_interaction = GraphInteraction::None;
                         }
                     }
-                    self.log_info(format!("deleted node #{} '{}'", node.get(), title));
+                    self.log_info(lang::msg_deleted_node(self.lang, node.get(), title));
                 }
-                Err(error) => self.log_warn(format!("delete node failed: {error}")),
+                Err(error) => self.log_warn(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_delete_node,
+                    &error.to_string(),
+                )),
             }
         }
         if removed > 0 {
@@ -1988,13 +2201,13 @@ impl EditorModel {
     /// Reset a node's parameters to the template defaults.
     pub fn reset_node_params(&mut self, node: EditorNodeId) {
         let Some(kind) = self.node_data.get(&node).map(|data| data.kind) else {
-            self.log_warn("reset parameters: node has no metadata");
+            self.log_warn(lang::msg_reset_node_metadata_missing(self.lang));
             return;
         };
         if let Some(data) = self.node_data.get_mut(&node) {
             data.params = kind.default_params();
         }
-        self.log_info(format!("reset parameters on node #{}", node.get()));
+        self.log_info(lang::msg_reset_node_params(self.lang, node.get()));
         self.dirty = true;
         self.sync_runtime_silent();
     }
@@ -2010,15 +2223,15 @@ impl EditorModel {
             .node_data
             .get(&node)
             .map(|data| data.kind)
-            .ok_or_else(|| format!("node #{} has no metadata", node.get()))?;
+            .ok_or_else(|| lang::msg_node_no_metadata(self.lang, node.get()))?;
         let spec = kind
             .param_spec(name)
-            .ok_or_else(|| format!("node #{} has no parameter '{name}'", node.get()))?;
-        validate_param(spec, &value)?;
+            .ok_or_else(|| lang::msg_node_no_parameter(self.lang, node.get(), name))?;
+        validate_param(spec, &value, self.lang)?;
         let data = self
             .node_data
             .get_mut(&node)
-            .ok_or_else(|| format!("node #{} has no metadata", node.get()))?;
+            .ok_or_else(|| lang::msg_node_no_metadata(self.lang, node.get()))?;
         data.params.insert(name.to_string(), value);
         self.dirty = true;
         self.sync_runtime_silent();
@@ -2048,11 +2261,9 @@ impl EditorModel {
         if let Ok(camera) = EditorCamera::new([10.0, 40.0], 0.62) {
             *self.graph.camera_mut() = camera;
         }
-        self.log_info("auto-layout applied");
+        self.log_info(lang::msg_auto_layout_applied(self.lang));
         if failed > 0 {
-            self.log_warn(format!(
-                "auto-layout skipped {failed} invalid node position(s)"
-            ));
+            self.log_warn(lang::msg_auto_layout_skipped(self.lang, failed));
         }
         self.dirty = true;
     }
@@ -2071,10 +2282,14 @@ impl EditorModel {
                     match self.graph.begin_link_drag(port, world) {
                         Ok(()) => {
                             self.graph_interaction = GraphInteraction::LinkDrag;
-                            self.status = format!("dragging link from node #{}", port.node.get());
+                            self.status = lang::msg_dragging_link(self.lang, port.node.get());
                             return;
                         }
-                        Err(error) => self.log_warn(format!("link drag failed: {error}")),
+                        Err(error) => self.log_warn(lang::msg_with_error(
+                            self.lang,
+                            self.lang.s().err_link_drag,
+                            &error.to_string(),
+                        )),
                     }
                 }
             }
@@ -2086,7 +2301,11 @@ impl EditorModel {
                 self.graph.select_only_node(node)
             };
             if let Err(error) = result {
-                self.log_warn(format!("select node failed: {error}"));
+                self.log_warn(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_select_node,
+                    &error.to_string(),
+                ));
                 return;
             }
             if let Ok(world) = self.graph.camera().screen_to_world(screen) {
@@ -2096,16 +2315,16 @@ impl EditorModel {
                     }
                     Err(error) => {
                         self.graph_interaction = GraphInteraction::None;
-                        self.log_warn(format!("node drag failed: {error}"));
+                        self.log_warn(lang::msg_with_error(
+                            self.lang,
+                            self.lang.s().err_node_drag,
+                            &error.to_string(),
+                        ));
                     }
                 }
             }
-            let title = self
-                .graph
-                .node(node)
-                .map_or("?", |entry| entry.title())
-                .to_string();
-            self.log_info(format!("selected node #{} '{title}'", node.get()));
+            let title = self.node_title(node).to_string();
+            self.log_info(lang::msg_selected_node(self.lang, node.get(), &title));
             self.dirty = false;
             return;
         }
@@ -2116,9 +2335,13 @@ impl EditorModel {
                 self.graph.select_only_link(link)
             };
             if let Err(error) = result {
-                self.log_warn(format!("select link failed: {error}"));
+                self.log_warn(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_select_link,
+                    &error.to_string(),
+                ));
             } else {
-                self.log_info(format!("selected link #{}", link.get()));
+                self.log_info(lang::msg_selected_link(self.lang, link.get()));
             }
             return;
         }
@@ -2146,19 +2369,31 @@ impl EditorModel {
             GraphInteraction::NodeDrag { .. } => {
                 if let Ok(world) = self.graph.camera().screen_to_world(screen) {
                     if let Err(error) = self.graph.update_node_drag(world) {
-                        self.log_warn(format!("node drag update failed: {error}"));
+                        self.log_warn(lang::msg_with_error(
+                            self.lang,
+                            self.lang.s().err_node_drag_update,
+                            &error.to_string(),
+                        ));
                     }
                 }
             }
             GraphInteraction::Marquee => {
                 if let Err(error) = self.graph.update_marquee(screen) {
-                    self.log_warn(format!("marquee update failed: {error}"));
+                    self.log_warn(lang::msg_with_error(
+                        self.lang,
+                        self.lang.s().err_marquee_update,
+                        &error.to_string(),
+                    ));
                 }
             }
             GraphInteraction::LinkDrag => {
                 if let Ok(world) = self.graph.camera().screen_to_world(screen) {
                     if let Err(error) = self.graph.update_link_drag(world) {
-                        self.log_warn(format!("link drag update failed: {error}"));
+                        self.log_warn(lang::msg_with_error(
+                            self.lang,
+                            self.lang.s().err_link_drag_update,
+                            &error.to_string(),
+                        ));
                     }
                 }
             }
@@ -2186,36 +2421,48 @@ impl EditorModel {
                         .graph
                         .node(node)
                         .map_or([0.0, 0.0], threetone::ui_node_editor::EditorNode::position);
-                    self.log_info(format!(
-                        "moved node #{} to ({:.1}, {:.1})",
+                    self.log_info(lang::msg_moved_node(
+                        self.lang,
                         node.get(),
                         position[0],
-                        position[1]
+                        position[1],
                     ));
                     self.dirty = true;
                 }
                 Ok(None) => {}
-                Err(error) => self.log_warn(format!("node drag end failed: {error}")),
+                Err(error) => self.log_warn(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_node_drag_end,
+                    &error.to_string(),
+                )),
             },
             GraphInteraction::Marquee => match self.graph.end_marquee() {
                 Ok(selected) => {
-                    self.log_info(format!("marquee selected {} node(s)", selected.len()));
+                    self.log_info(lang::msg_marquee_selected(self.lang, selected.len()));
                 }
-                Err(error) => self.log_warn(format!("marquee end failed: {error}")),
+                Err(error) => self.log_warn(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_marquee_end,
+                    &error.to_string(),
+                )),
             },
             GraphInteraction::LinkDrag => {
                 let target = self.graph.hit_port(screen, PORT_PICK_RADIUS);
                 match self.graph.end_link_drag(target) {
                     Ok(Some(link)) => {
-                        self.log_info(format!("created link #{}", link.get()));
+                        self.log_info(lang::msg_created_link(self.lang, link.get()));
                         self.dirty = true;
                         self.sync_runtime_silent();
                     }
                     Ok(None) => {
-                        self.status = "link drag cancelled".to_string();
+                        self.status = self.lang.s().status_link_drag_cancelled.to_string();
                     }
                     Err(error) => {
-                        self.log_error(format!("link rejected: {error}"));
+                        self.log_error(lang::msg_with_error(
+                            self.lang,
+                            self.lang.s().err_link_rejected,
+                            &error.to_string(),
+                        ));
                     }
                 }
             }
@@ -2261,7 +2508,7 @@ impl EditorModel {
 
     fn evaluate_graph(&self) -> Result<EvalOutcome, String> {
         if self.graph.node_count() != self.node_data.len() {
-            return Err("graph document and node metadata are out of sync".to_string());
+            return Err(lang::msg_graph_out_of_sync(self.lang));
         }
         let mut graph = Graph::new();
         let mut id_map: BTreeMap<EditorNodeId, NodeId> = BTreeMap::new();
@@ -2270,7 +2517,7 @@ impl EditorModel {
             let data = self
                 .node_data
                 .get(&editor_id)
-                .ok_or_else(|| format!("node #{} has no metadata", editor_id.get()))?;
+                .ok_or_else(|| lang::msg_node_no_metadata(self.lang, editor_id.get()))?;
             let inputs: Vec<String> = node
                 .inputs()
                 .iter()
@@ -2285,31 +2532,33 @@ impl EditorModel {
             for (name, value) in &data.params {
                 core_node.set_parameter(name.clone(), value.to_graph_value());
             }
-            let core_id = graph
-                .add_node(core_node)
-                .map_err(|error| format!("add node #{}: {error}", editor_id.get()))?;
+            let core_id = graph.add_node(core_node).map_err(|error| {
+                lang::msg_add_core_node(self.lang, editor_id.get(), &error.to_string())
+            })?;
             id_map.insert(editor_id, core_id);
         }
         for link in self.graph.links() {
-            let source = id_map.get(&link.from().node).copied().ok_or_else(|| {
-                format!("link #{} references a missing source node", link.id().get())
-            })?;
-            let destination = id_map.get(&link.to().node).copied().ok_or_else(|| {
-                format!("link #{} references a missing target node", link.id().get())
-            })?;
+            let source = id_map
+                .get(&link.from().node)
+                .copied()
+                .ok_or_else(|| lang::msg_link_missing_source(self.lang, link.id().get()))?;
+            let destination = id_map
+                .get(&link.to().node)
+                .copied()
+                .ok_or_else(|| lang::msg_link_missing_target(self.lang, link.id().get()))?;
             let connection = Connection {
                 source,
                 source_port: link.from().port,
                 destination,
                 destination_port: link.to().port,
             };
-            graph
-                .connect(connection)
-                .map_err(|error| format!("link #{}: {error}", link.id().get()))?;
+            graph.connect(connection).map_err(|error| {
+                lang::msg_link_context(self.lang, link.id().get(), &error.to_string())
+            })?;
         }
         let mut executor = Executor::new(&graph);
         register_core_kernels(&mut executor);
-        executor.register_kind("SceneOutput", SceneOutputKernel);
+        executor.register_kind("SceneOutput", SceneOutputKernel { lang: self.lang });
         let mut roots = Vec::new();
         let mut output_node: Option<EditorNodeId> = None;
         for (editor_id, data) in &self.node_data {
@@ -2331,11 +2580,11 @@ impl EditorModel {
         let results = if roots.is_empty() {
             executor
                 .run()
-                .map_err(|error| format!("execution failed: {error}"))?
+                .map_err(|error| lang::msg_execution_failed(self.lang, &error.to_string()))?
         } else {
             executor
                 .run_to(&roots)
-                .map_err(|error| format!("execution failed: {error}"))?
+                .map_err(|error| lang::msg_execution_failed(self.lang, &error.to_string()))?
         };
 
         let mut checker = None;
@@ -2358,7 +2607,7 @@ impl EditorModel {
 
         let Some(output_id) = output_node else {
             return Ok(EvalOutcome {
-                summary: format!("{} node(s) executed; no SceneOutput node", results.len()),
+                summary: lang::msg_no_scene_output(self.lang, results.len()),
                 checker,
                 noise,
                 texture: None,
@@ -2371,7 +2620,7 @@ impl EditorModel {
         let output_data = self
             .node_data
             .get(&output_id)
-            .ok_or_else(|| "SceneOutput metadata is missing".to_string())?;
+            .ok_or_else(|| lang::msg_scene_output_metadata_missing(self.lang))?;
         let visible = match output_data.params.get("visible") {
             Some(ParamValue::Bool(value)) => *value,
             _ => true,
@@ -2417,15 +2666,23 @@ impl EditorModel {
                 _ => {}
             }
         }
-        let speed = speed.ok_or_else(|| "SceneOutput speed input is not connected".to_string())?;
-        let brightness = brightness
-            .ok_or_else(|| "SceneOutput brightness input is not connected".to_string())?;
-        let tint = tint.ok_or_else(|| "SceneOutput tint input is not connected".to_string())?;
+        let speed = speed.ok_or_else(|| {
+            lang::msg_scene_input_not_connected(self.lang, lang::port_label(self.lang, "speed"))
+        })?;
+        let brightness = brightness.ok_or_else(|| {
+            lang::msg_scene_input_not_connected(
+                self.lang,
+                lang::port_label(self.lang, "brightness"),
+            )
+        })?;
+        let tint = tint.ok_or_else(|| {
+            lang::msg_scene_input_not_connected(self.lang, lang::port_label(self.lang, "tint"))
+        })?;
         if !speed.is_finite() || !brightness.is_finite() {
-            return Err("SceneOutput received non-finite numbers".to_string());
+            return Err(lang::msg_scene_kernel_nonfinite_values(self.lang));
         }
         if tint.iter().any(|component| !component.is_finite()) {
-            return Err("SceneOutput received a non-finite tint".to_string());
+            return Err(lang::msg_scene_kernel_nonfinite_tint(self.lang));
         }
         let summary = results
             .get(&id_map[&output_id])
@@ -2434,7 +2691,7 @@ impl EditorModel {
                 Value::Text(text) => Some(text.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| format!("{} node(s) executed", results.len()));
+            .unwrap_or_else(|| lang::msg_nodes_executed(self.lang, results.len()));
         Ok(EvalOutcome {
             summary,
             checker,
@@ -2452,7 +2709,7 @@ impl EditorModel {
             || !outcome.brightness.is_finite()
             || outcome.tint.iter().any(|component| !component.is_finite())
         {
-            return Err("execution produced non-finite scene parameters".to_string());
+            return Err(lang::msg_execution_nonfinite_params(self.lang));
         }
         self.viewport.applied = AppliedScene {
             speed: outcome.speed,
@@ -2473,17 +2730,21 @@ impl EditorModel {
                 if let Err(error) = self.apply_outcome(&outcome) {
                     self.last_result = Some(RunReport {
                         ok: false,
-                        title: "Auto".to_string(),
+                        title: self.lang.s().report_auto.to_string(),
                         detail: error.clone(),
                     });
                     if self.last_auto_error.as_deref() != Some(error.as_str()) {
-                        self.log_warn(format!("graph auto-run failed: {error}"));
+                        self.log_warn(lang::msg_with_error(
+                            self.lang,
+                            self.lang.s().err_auto_run,
+                            &error,
+                        ));
                         self.last_auto_error = Some(error);
                     }
                 } else {
                     self.last_result = Some(RunReport {
                         ok: true,
-                        title: "Auto".to_string(),
+                        title: self.lang.s().report_auto.to_string(),
                         detail: outcome.summary.clone(),
                     });
                     self.last_auto_error = None;
@@ -2492,12 +2753,16 @@ impl EditorModel {
             Err(error) => {
                 self.last_result = Some(RunReport {
                     ok: false,
-                    title: "Auto".to_string(),
+                    title: self.lang.s().report_auto.to_string(),
                     detail: error.clone(),
                 });
                 if self.last_auto_error.as_deref() != Some(error.as_str()) {
-                    self.log_warn(format!("graph auto-run: {error}"));
-                    self.status = "graph error".to_string();
+                    self.log_warn(lang::msg_with_error(
+                        self.lang,
+                        self.lang.s().err_auto_run_detail,
+                        &error,
+                    ));
+                    self.status = self.lang.s().status_graph_error.to_string();
                     self.last_auto_error = Some(error);
                 }
             }
@@ -2513,8 +2778,8 @@ impl EditorModel {
                         title: label.to_string(),
                         detail: outcome.summary.clone(),
                     });
-                    self.log_info(format!("{label} OK: {}", outcome.summary));
-                    self.status = format!("{label} OK");
+                    self.log_info(lang::msg_validated(self.lang, label, &outcome.summary));
+                    self.status = lang::msg_validate_status_ok(self.lang, label);
                     self.last_auto_error = None;
                     true
                 }
@@ -2524,8 +2789,8 @@ impl EditorModel {
                         title: label.to_string(),
                         detail: error.clone(),
                     });
-                    self.log_error(format!("{label} failed: {error}"));
-                    self.status = format!("{label} failed");
+                    self.log_error(lang::msg_validate_failed(self.lang, label, &error));
+                    self.status = lang::msg_validate_status_failed(self.lang, label);
                     false
                 }
             },
@@ -2535,8 +2800,8 @@ impl EditorModel {
                     title: label.to_string(),
                     detail: error.clone(),
                 });
-                self.log_error(format!("{label} failed: {error}"));
-                self.status = format!("{label} failed");
+                self.log_error(lang::msg_validate_failed(self.lang, label, &error));
+                self.status = lang::msg_validate_status_failed(self.lang, label);
                 false
             }
         }
@@ -2551,20 +2816,22 @@ impl EditorModel {
             EditorCommand::Open => self.load_project(),
             EditorCommand::Save => self.save_project(),
             EditorCommand::Validate => {
-                let _ = self.run_validate("Validate");
+                let label = self.lang.s().report_validate;
+                let _ = self.run_validate(label);
             }
             EditorCommand::RunStop => {
                 if self.viewport.running {
                     self.viewport.running = false;
                     self.viewport.paused = false;
-                    self.status = "stopped".to_string();
-                    self.log_info("Run stopped");
+                    self.status = self.lang.s().status_stopped.to_string();
+                    self.log_info(lang::msg_run_stopped(self.lang));
                 } else {
-                    let ok = self.run_validate("Run");
+                    let label = self.lang.s().report_run;
+                    let ok = self.run_validate(label);
                     if ok {
                         self.viewport.running = true;
                         self.viewport.paused = false;
-                        self.log_info("Run started");
+                        self.log_info(lang::msg_run_started(self.lang));
                     }
                 }
             }
@@ -2572,14 +2839,14 @@ impl EditorModel {
                 if self.viewport.running {
                     self.viewport.paused = !self.viewport.paused;
                     if self.viewport.paused {
-                        self.log_info("Animation paused");
-                        self.status = "paused".to_string();
+                        self.log_info(lang::msg_animation_paused(self.lang));
+                        self.status = self.lang.s().status_paused.to_string();
                     } else {
-                        self.log_info("Animation resumed");
-                        self.status = "running".to_string();
+                        self.log_info(lang::msg_animation_resumed(self.lang));
+                        self.status = self.lang.s().status_running.to_string();
                     }
                 } else {
-                    self.log_warn("Pause ignored: graph playback is stopped");
+                    self.log_warn(lang::msg_pause_ignored(self.lang));
                 }
             }
             EditorCommand::Step => {
@@ -2588,16 +2855,18 @@ impl EditorModel {
                     self.viewport.paused = true;
                 }
                 self.viewport.step();
-                self.log_info(format!("Step: phase {:.3} rad", self.viewport.phase));
+                self.log_info(lang::msg_step_phase(self.lang, self.viewport.phase));
             }
             EditorCommand::Theme => {
                 self.theme = self.theme.toggled();
                 self.dock.set_style(dock_style(self.theme));
-                self.log_info(format!("theme switched to {}", self.theme.as_str()));
+                let theme_name = self.theme.display_name(self.lang);
+                self.log_info(lang::msg_theme_switched(self.lang, theme_name));
             }
+            EditorCommand::Language => self.toggle_language(),
             EditorCommand::Quit => {
                 self.quit = true;
-                self.log_info("Quit requested");
+                self.log_info(lang::msg_quit_requested(self.lang));
             }
         }
     }
@@ -2606,15 +2875,26 @@ impl EditorModel {
     pub fn focus_panel(&mut self, panel: Panel) {
         let id = panel.id();
         let layout = self.dock.layout_mut();
+        let title = panel.title(self.lang);
         if layout.is_open(id) {
             if let Err(error) = layout.focus_panel(id) {
-                self.log_warn(format!("focus panel '{}' failed: {error}", panel.title()));
+                self.log_warn(lang::msg_panel_error(
+                    self.lang,
+                    self.lang.s().err_panel_focus,
+                    title,
+                    &error.to_string(),
+                ));
             }
         } else {
             match layout.open_panel(id) {
-                Ok(()) => self.log_info(format!("opened panel '{}'", panel.title())),
+                Ok(()) => self.log_info(lang::msg_opened_panel(self.lang, title)),
                 Err(error) => {
-                    self.log_error(format!("open panel '{}' failed: {error}", panel.title()));
+                    self.log_error(lang::msg_panel_error(
+                        self.lang,
+                        self.lang.s().err_panel_open,
+                        title,
+                        &error.to_string(),
+                    ));
                 }
             }
         }
@@ -2623,11 +2903,17 @@ impl EditorModel {
     /// Close a panel if it is open.
     pub fn close_panel(&mut self, panel: Panel) {
         let id = panel.id();
+        let title = panel.title(self.lang);
         if self.dock.layout().is_open(id) {
             if let Err(error) = self.dock.layout_mut().close_panel(id) {
-                self.log_warn(format!("close panel '{}' failed: {error}", panel.title()));
+                self.log_warn(lang::msg_panel_error(
+                    self.lang,
+                    self.lang.s().err_panel_close,
+                    title,
+                    &error.to_string(),
+                ));
             } else {
-                self.log_info(format!("closed panel '{}'", panel.title()));
+                self.log_info(lang::msg_closed_panel(self.lang, title));
             }
         }
     }
@@ -2660,7 +2946,11 @@ impl EditorModel {
         };
         if let Some(next_id) = open.get(next_index).copied() {
             if let Err(error) = self.dock.layout_mut().focus_panel(next_id) {
-                self.log_warn(format!("panel cycle failed: {error}"));
+                self.log_warn(lang::msg_with_error(
+                    self.lang,
+                    self.lang.s().err_panel_cycle,
+                    &error.to_string(),
+                ));
             }
         }
     }
@@ -2727,7 +3017,8 @@ impl EditorModel {
             self.execute_command(EditorCommand::New);
         }
         if pressed(KEY_F5) {
-            let ok = self.run_validate("Validate");
+            let label = self.lang.s().report_validate;
+            let ok = self.run_validate(label);
             if ok {
                 self.viewport.running = true;
                 self.viewport.paused = false;
@@ -2756,7 +3047,7 @@ impl EditorModel {
         }
         if pressed(KEY_HOME) {
             self.viewport.reset_camera();
-            self.log_info("viewport camera reset");
+            self.log_info(lang::msg_viewport_camera_reset(self.lang));
         }
         if pressed(KEY_ESCAPE) {
             if matches!(
@@ -2771,7 +3062,7 @@ impl EditorModel {
                 if self.dock.is_dragging() {
                     let _ = self.dock.cancel_drag();
                 }
-                self.status = "cancelled".to_string();
+                self.status = self.lang.s().status_cancelled.to_string();
             } else {
                 self.execute_command(EditorCommand::Quit);
             }
@@ -2782,11 +3073,12 @@ impl EditorModel {
 
     /// Refresh the content browser folder scan.
     pub fn refresh_content(&mut self, root: Option<&Path>) {
-        match self.content.refresh(root) {
+        let lang = self.lang;
+        match self.content.refresh(root, lang) {
             Some(warning) => self.log_warn(warning),
-            None => self.log_info(format!(
-                "content refresh: {} file(s) scanned",
-                self.content.scanned_count()
+            None => self.log_info(lang::msg_content_refresh(
+                lang,
+                self.content.scanned_count(),
             )),
         }
         self.dirty = true;
@@ -2797,27 +3089,24 @@ impl EditorModel {
         self.content.select(index);
         if let Some(item) = self.content.selected_item() {
             let detail = item.detail.clone();
-            let kind = item.kind.label().to_string();
+            let kind = item.kind.label(self.lang).to_string();
             let name = item.name.clone();
-            self.log_info(format!("content selected: {name} [{kind}] {detail}"));
+            self.log_info(lang::msg_content_selected(self.lang, &name, &kind, &detail));
         }
     }
 
     /// Apply the selected built-in content item (mesh/texture/graph/layout).
     pub fn apply_selected_content(&mut self) -> ApplyOutcome {
+        let lang = self.lang;
         let Some(item) = self.content.selected_item().cloned() else {
             return ApplyOutcome {
                 applied: false,
-                message: "content apply: no selection".to_string(),
+                message: lang::msg_content_no_selection(lang),
             };
         };
         let Some(builtin) = item.builtin else {
-            let message = format!(
-                "content '{}' ({}) is a file entry: {} (preview not loaded; use an external loader)",
-                item.name,
-                item.kind.label(),
-                item.detail
-            );
+            let message =
+                lang::msg_content_apply_file(lang, &item.name, item.kind.label(lang), &item.detail);
             self.log_info(&message);
             return ApplyOutcome {
                 applied: false,
@@ -2827,32 +3116,31 @@ impl EditorModel {
         let message = match builtin {
             BuiltinAsset::CubeMesh => {
                 self.viewport.mesh_shape = MeshShape::Cube;
-                "mesh shape -> Cube".to_string()
+                lang::msg_mesh_shape_changed(lang, MeshShape::Cube.display_name(lang))
             }
             BuiltinAsset::SphereMesh => {
                 self.viewport.mesh_shape = MeshShape::Sphere;
-                "mesh shape -> Sphere".to_string()
+                lang::msg_mesh_shape_changed(lang, MeshShape::Sphere.display_name(lang))
             }
             BuiltinAsset::QuadMesh => {
                 self.viewport.mesh_shape = MeshShape::Quad;
-                "mesh shape -> Quad".to_string()
+                lang::msg_mesh_shape_changed(lang, MeshShape::Quad.display_name(lang))
             }
             BuiltinAsset::CheckerTexture => {
                 self.viewport.texture_preview = TexturePreview::Checker;
-                "texture preview -> Checker".to_string()
+                lang::msg_texture_preview_changed(lang, TexturePreview::Checker.display_name(lang))
             }
             BuiltinAsset::NoiseTexture => {
                 self.viewport.texture_preview = TexturePreview::Noise;
-                "texture preview -> Noise".to_string()
+                lang::msg_texture_preview_changed(lang, TexturePreview::Noise.display_name(lang))
             }
             BuiltinAsset::Material => {
                 self.viewport.texture_preview = TexturePreview::Graph;
-                "texture preview -> Graph output; viewport material follows tint/brightness"
-                    .to_string()
+                lang::msg_material_preview_changed(lang)
             }
             BuiltinAsset::ExampleGraph => {
                 self.reset_sample_graph();
-                "sample graph reset from ExampleGraph".to_string()
+                lang::msg_sample_graph_from_example(lang)
             }
             BuiltinAsset::DockLayout => {
                 match DockUiState::with_config_and_style(
@@ -2862,7 +3150,11 @@ impl EditorModel {
                 ) {
                     Ok(state) => self.dock = state,
                     Err(error) => {
-                        let message = format!("dock layout preset failed: {error}");
+                        let message = lang::msg_with_error(
+                            lang,
+                            lang.s().err_dock_preset,
+                            &error.to_string(),
+                        );
                         self.log_error(&message);
                         return ApplyOutcome {
                             applied: false,
@@ -2871,10 +3163,10 @@ impl EditorModel {
                     }
                 }
                 self.dock.set_style(dock_style(self.theme));
-                "dock layout reset to DefaultDockLayout".to_string()
+                lang::msg_dock_layout_reset(lang)
             }
         };
-        self.log_info(format!("content apply: {message}"));
+        self.log_info(lang::msg_content_apply(lang, &message));
         self.dirty = true;
         ApplyOutcome {
             applied: true,
@@ -2887,15 +3179,17 @@ impl EditorModel {
     /// Save the project to `self.project_path` and log the outcome.
     pub fn save_project(&mut self) {
         let path = self.project_path.clone();
+        let path_text = path.display().to_string();
+        let lang = self.lang;
         match self.save_to_path(&path) {
             Ok(()) => {
                 self.dirty = false;
-                self.status = format!("saved {}", path.display());
-                self.log_info(format!("project saved: {}", path.display()));
+                self.status = lang::msg_product_saved_status(lang, &path_text);
+                self.log_info(lang::msg_project_saved(lang, &path_text));
             }
             Err(error) => {
-                self.status = "save failed".to_string();
-                self.log_error(format!("save failed: {error}"));
+                self.status = lang.s().status_save_failed.to_string();
+                self.log_error(lang::msg_save_failed(lang, &error));
             }
         }
     }
@@ -2903,15 +3197,17 @@ impl EditorModel {
     /// Load the project from `self.project_path` and log the outcome.
     pub fn load_project(&mut self) {
         let path = self.project_path.clone();
+        let path_text = path.display().to_string();
+        let lang = self.lang;
         match self.load_from_path(&path) {
             Ok(()) => {
                 self.dirty = false;
-                self.status = format!("loaded {}", path.display());
-                self.log_info(format!("project loaded: {}", path.display()));
+                self.status = lang::msg_project_loaded_status(lang, &path_text);
+                self.log_info(lang::msg_project_loaded(lang, &path_text));
             }
             Err(error) => {
-                self.status = "load failed".to_string();
-                self.log_error(format!("load failed: {error}"));
+                self.status = lang.s().status_load_failed.to_string();
+                self.log_error(lang::msg_load_failed(lang, &error));
             }
         }
     }
@@ -2919,46 +3215,69 @@ impl EditorModel {
     /// Serialize the editor project to a pretty JSON string.
     pub fn project_json_string(&self) -> Result<String, String> {
         let value = self.project_to_json()?;
-        json::to_string_pretty(&value).map_err(|error| format!("serialize project: {error}"))
+        let lang = self.lang;
+        json::to_string_pretty(&value).map_err(|error| {
+            lang::msg_with_error(lang, lang.s().err_serialize_project, &error.to_string())
+        })
     }
 
     /// Build the project JSON document.
     pub fn project_to_json(&self) -> Result<JsonValue, String> {
+        let lang = self.lang;
         let mut root = JsonValue::object();
         insert_json(
+            lang,
             &mut root,
             "schema",
             JsonValue::number(PROJECT_SCHEMA as f64).map_err(|e| e.to_string())?,
         )?;
-        insert_json(&mut root, "theme", JsonValue::string(self.theme.as_str()))?;
+        insert_json(
+            lang,
+            &mut root,
+            "language",
+            JsonValue::string(self.lang.as_str()),
+        )?;
+        insert_json(
+            lang,
+            &mut root,
+            "theme",
+            JsonValue::string(self.theme.as_str()),
+        )?;
         let dock = self
             .dock
             .layout()
             .to_json()
-            .map_err(|error| format!("dock layout: {error}"))?;
-        insert_json(&mut root, "dock", dock)?;
-        insert_json(&mut root, "graph", self.graph_to_json()?)?;
-        insert_json(&mut root, "viewport", self.viewport_to_json()?)?;
+            .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+        insert_json(lang, &mut root, "dock", dock)?;
+        insert_json(lang, &mut root, "graph", self.graph_to_json()?)?;
+        insert_json(lang, &mut root, "viewport", self.viewport_to_json()?)?;
         Ok(root)
     }
 
     fn graph_to_json(&self) -> Result<JsonValue, String> {
+        let lang = self.lang;
         let mut graph = JsonValue::object();
         let mut nodes = Vec::with_capacity(self.node_data.len());
         for (id, data) in &self.node_data {
-            let node = self
-                .graph
-                .node(*id)
-                .map_err(|error| format!("node #{}: {error}", id.get()))?;
+            let node = self.graph.node(*id).map_err(|error| {
+                lang::msg_node_param_context(lang, id.get(), &error.to_string())
+            })?;
             let mut record = JsonValue::object();
             insert_json(
+                lang,
                 &mut record,
                 "id",
                 JsonValue::number(id.get() as f64).map_err(|e| e.to_string())?,
             )?;
-            insert_json(&mut record, "kind", JsonValue::string(data.kind.as_str()))?;
+            insert_json(
+                lang,
+                &mut record,
+                "kind",
+                JsonValue::string(data.kind.as_str()),
+            )?;
             let position = node.position();
             insert_json(
+                lang,
                 &mut record,
                 "position",
                 vector_json(&[position[0], position[1]])?,
@@ -2966,82 +3285,100 @@ impl EditorModel {
             let mut params = JsonValue::object();
             for spec in data.kind.param_specs() {
                 let value = data.params.get(spec.name).ok_or_else(|| {
-                    format!("node #{} is missing parameter '{}'", id.get(), spec.name)
+                    lang::msg_project_parameter_missing(lang, id.get(), spec.name)
                 })?;
-                insert_json(&mut params, spec.name, value.to_json()?)?;
+                insert_json(lang, &mut params, spec.name, value.to_json()?)?;
             }
-            insert_json(&mut record, "parameters", params)?;
+            insert_json(lang, &mut record, "parameters", params)?;
             nodes.push(record);
         }
         let mut links = Vec::new();
         for link in self.graph.links() {
             let mut record = JsonValue::object();
             insert_json(
+                lang,
                 &mut record,
                 "from_node",
                 JsonValue::number(link.from().node.get() as f64).map_err(|e| e.to_string())?,
             )?;
             insert_json(
+                lang,
                 &mut record,
                 "from_port",
                 JsonValue::number(f64::from(link.from().port)).map_err(|e| e.to_string())?,
             )?;
             insert_json(
+                lang,
                 &mut record,
                 "to_node",
                 JsonValue::number(link.to().node.get() as f64).map_err(|e| e.to_string())?,
             )?;
             insert_json(
+                lang,
                 &mut record,
                 "to_port",
                 JsonValue::number(f64::from(link.to().port)).map_err(|e| e.to_string())?,
             )?;
             links.push(record);
         }
-        insert_json(&mut graph, "nodes", JsonValue::Array(nodes))?;
-        insert_json(&mut graph, "links", JsonValue::Array(links))?;
+        insert_json(lang, &mut graph, "nodes", JsonValue::Array(nodes))?;
+        insert_json(lang, &mut graph, "links", JsonValue::Array(links))?;
         Ok(graph)
     }
 
     fn viewport_to_json(&self) -> Result<JsonValue, String> {
+        let lang = self.lang;
         let mut viewport = JsonValue::object();
         insert_json(
+            lang,
             &mut viewport,
             "yaw",
             JsonValue::number(f64::from(self.viewport.yaw)).map_err(|e| e.to_string())?,
         )?;
         insert_json(
+            lang,
             &mut viewport,
             "pitch",
             JsonValue::number(f64::from(self.viewport.pitch)).map_err(|e| e.to_string())?,
         )?;
         insert_json(
+            lang,
             &mut viewport,
             "distance",
             JsonValue::number(f64::from(self.viewport.distance)).map_err(|e| e.to_string())?,
         )?;
-        insert_json(&mut viewport, "target", vector_json(&self.viewport.target)?)?;
         insert_json(
+            lang,
+            &mut viewport,
+            "target",
+            vector_json(&self.viewport.target)?,
+        )?;
+        insert_json(
+            lang,
             &mut viewport,
             "running",
             JsonValue::Bool(self.viewport.running),
         )?;
         insert_json(
+            lang,
             &mut viewport,
             "paused",
             JsonValue::Bool(self.viewport.paused),
         )?;
         insert_json(
+            lang,
             &mut viewport,
             "phase",
             JsonValue::number(f64::from(self.viewport.phase)).map_err(|e| e.to_string())?,
         )?;
         insert_json(
+            lang,
             &mut viewport,
             "mesh_shape",
             JsonValue::string(self.viewport.mesh_shape.as_str()),
         )?;
         insert_json(
+            lang,
             &mut viewport,
             "texture_preview",
             JsonValue::string(self.viewport.texture_preview.as_str()),
@@ -3050,35 +3387,66 @@ impl EditorModel {
     }
 
     /// Parse and validate a project JSON document without mutating any editor.
+    #[cfg(test)]
     pub fn parse_project_json(root: &JsonValue) -> Result<LoadedProject, String> {
-        check_keys(
+        Self::parse_project_json_for(root, Lang::Ru)
+    }
+
+    /// Parse and validate a project JSON document with a fallback error locale.
+    pub fn parse_project_json_for(
+        root: &JsonValue,
+        error_lang: Lang,
+    ) -> Result<LoadedProject, String> {
+        check_keys_optional(
             root,
             &["schema", "theme", "dock", "graph", "viewport"],
+            &["language"],
             "project",
+            error_lang,
         )?;
-        let schema = json_u64(require_field(root, "schema", "project")?, "project.schema")?;
+        let schema = json_u64(
+            require_field(root, "schema", "project", error_lang)?,
+            "project.schema",
+            error_lang,
+        )?;
         if schema != PROJECT_SCHEMA {
-            return Err(format!("unsupported project schema {schema}"));
+            return Err(lang::msg_unsupported_schema(error_lang, schema));
         }
-        let theme = ThemeMode::parse(json_str(
-            require_field(root, "theme", "project")?,
-            "project.theme",
-        )?)?;
-        let dock_value = require_field(root, "dock", "project")?;
-        let dock_layout =
-            DockLayout::from_json(dock_value).map_err(|error| format!("dock layout: {error}"))?;
+        let lang = match root.get("language") {
+            Some(value) => {
+                let text = json_str(value, "project.language", error_lang)?;
+                Lang::parse(text)?
+            }
+            None => Lang::Ru,
+        };
+        let theme = ThemeMode::parse_for(
+            json_str(
+                require_field(root, "theme", "project", error_lang)?,
+                "project.theme",
+                error_lang,
+            )?,
+            lang,
+        )?;
+        let dock_value = require_field(root, "dock", "project", error_lang)?;
+        let dock_layout = DockLayout::from_json(dock_value)
+            .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
         dock_layout
             .validate()
-            .map_err(|error| format!("dock layout: {error}"))?;
-        let (graph, node_data) = parse_graph(require_field(root, "graph", "project")?)?;
-        let viewport = parse_viewport(require_field(root, "viewport", "project")?)?;
+            .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+        let (graph, node_data) =
+            parse_graph(require_field(root, "graph", "project", error_lang)?, lang)?;
+        let viewport = parse_viewport(
+            require_field(root, "viewport", "project", error_lang)?,
+            lang,
+        )?;
         let dock = DockUiState::with_config_and_style(
             dock_layout,
             DockUiConfig::default(),
             dock_style(theme),
         )
-        .map_err(|error| format!("dock layout: {error}"))?;
+        .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
         Ok(LoadedProject {
+            lang,
             theme,
             dock,
             graph,
@@ -3089,41 +3457,54 @@ impl EditorModel {
 
     /// Replace the editor state from a validated project document.
     pub fn apply_project(&mut self, loaded: LoadedProject) {
+        self.lang = loaded.lang;
         self.theme = loaded.theme;
         self.dock = loaded.dock;
         self.dock.set_style(dock_style(self.theme));
         self.graph = loaded.graph;
         self.node_data = loaded.node_data;
         self.viewport = loaded.viewport;
+        if self.viewport.applied.summary == Lang::Ru.s().default_summary
+            || self.viewport.applied.summary == Lang::En.s().default_summary
+        {
+            self.viewport.applied.summary = self.lang.s().default_summary.to_string();
+        }
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
+        self.status = self.lang.s().status_ready.to_string();
         self.console.clamp_scroll(0);
         self.sync_runtime_silent();
     }
 
     /// Serialize and write the project to `path`.
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        let lang = self.lang;
         if path.as_os_str().is_empty() {
-            return Err("project path is empty".to_string());
+            return Err(lang.s().err_project_path_empty.to_string());
         }
         let text = self.project_json_string()?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
+                let parent_text = parent.display().to_string();
                 fs::create_dir_all(parent).map_err(|error| {
-                    format!("create project folder '{}': {error}", parent.display())
+                    lang::msg_create_project_folder(lang, &parent_text, &error.to_string())
                 })?;
             }
         }
-        fs::write(path, text).map_err(|error| format!("write '{}': {error}", path.display()))
+        let path_text = path.display().to_string();
+        fs::write(path, text)
+            .map_err(|error| lang::msg_write_file(lang, &path_text, &error.to_string()))
     }
 
     /// Read, validate, and apply a project file transactionally.
     pub fn load_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let lang = self.lang;
+        let path_text = path.display().to_string();
         let text = fs::read_to_string(path)
-            .map_err(|error| format!("read '{}': {error}", path.display()))?;
-        let root =
-            json::parse(&text).map_err(|error| format!("parse '{}': {error}", path.display()))?;
-        let loaded = Self::parse_project_json(&root)?;
+            .map_err(|error| lang::msg_read_file(lang, &path_text, &error.to_string()))?;
+        let root = json::parse(&text)
+            .map_err(|error| lang::msg_parse_file(lang, &path_text, &error.to_string()))?;
+        let loaded = Self::parse_project_json_for(&root, lang)?;
         self.apply_project(loaded);
         Ok(())
     }
@@ -3131,6 +3512,8 @@ impl EditorModel {
 
 /// Validated project contents ready to commit to an [`EditorModel`].
 pub struct LoadedProject {
+    /// UI locale persisted in the project (Russian when absent in old files).
+    pub lang: Lang,
     /// Theme mode.
     pub theme: ThemeMode,
     /// Rebuilt dock state with theme style.
@@ -3166,10 +3549,15 @@ const KEY_F5: i32 = 294;
 const KEY_1: i32 = 49;
 const KEY_7: i32 = 55;
 
-fn insert_json(object: &mut JsonValue, key: &str, value: JsonValue) -> Result<(), String> {
+fn insert_json(
+    lang: Lang,
+    object: &mut JsonValue,
+    key: &str,
+    value: JsonValue,
+) -> Result<(), String> {
     object
         .insert(key, value)
-        .map_err(|error| format!("project JSON field '{key}': {error}"))
+        .map_err(|error| lang::msg_json_field(lang, key, &error.to_string()))
 }
 
 fn vector_json(values: &[f32]) -> Result<JsonValue, String> {
@@ -3180,82 +3568,99 @@ fn vector_json(values: &[f32]) -> Result<JsonValue, String> {
     Ok(JsonValue::Array(items))
 }
 
-fn check_keys(value: &JsonValue, expected: &[&str], context: &str) -> Result<(), String> {
+fn check_keys_optional(
+    value: &JsonValue,
+    required: &[&str],
+    optional: &[&str],
+    context: &str,
+    lang: Lang,
+) -> Result<(), String> {
     let object = value
         .as_object()
-        .ok_or_else(|| format!("{context}: expected JSON object"))?;
+        .ok_or_else(|| lang::msg_json_expected_object(lang, context))?;
     for (key, _) in object {
-        if !expected.contains(&key.as_str()) {
-            return Err(format!("{context}: unknown field '{key}'"));
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+            return Err(lang::msg_json_unknown_field(lang, context, key));
         }
     }
-    for key in expected {
+    for key in required {
         if value.get(key).is_none() {
-            return Err(format!("{context}: missing field '{key}'"));
+            return Err(lang::msg_json_missing_field(lang, context, key));
         }
     }
     Ok(())
+}
+
+fn check_keys(
+    value: &JsonValue,
+    expected: &[&str],
+    context: &str,
+    lang: Lang,
+) -> Result<(), String> {
+    check_keys_optional(value, expected, &[], context, lang)
 }
 
 fn require_field<'a>(
     value: &'a JsonValue,
     key: &str,
     context: &str,
+    lang: Lang,
 ) -> Result<&'a JsonValue, String> {
     value
         .get(key)
-        .ok_or_else(|| format!("{context}: missing field '{key}'"))
+        .ok_or_else(|| lang::msg_json_missing_field(lang, context, key))
 }
 
-fn json_f64(value: &JsonValue, context: &str) -> Result<f64, String> {
+fn json_f64(value: &JsonValue, context: &str, lang: Lang) -> Result<f64, String> {
     match value {
         JsonValue::Number(number) if number.is_finite() => Ok(*number),
-        _ => Err(format!("{context}: expected finite number")),
+        _ => Err(lang::msg_json_expected_number(lang, context)),
     }
 }
 
-fn json_f32(value: &JsonValue, context: &str) -> Result<f32, String> {
-    let number = json_f64(value, context)?;
+fn json_f32(value: &JsonValue, context: &str, lang: Lang) -> Result<f32, String> {
+    let number = json_f64(value, context, lang)?;
     let converted = number as f32;
     if converted.is_finite() {
         Ok(converted)
     } else {
-        Err(format!("{context}: number out of f32 range"))
+        Err(lang::msg_json_out_of_range(lang, context))
     }
 }
 
-fn json_u64(value: &JsonValue, context: &str) -> Result<u64, String> {
+fn json_u64(value: &JsonValue, context: &str, lang: Lang) -> Result<u64, String> {
     value
         .as_u64()
-        .ok_or_else(|| format!("{context}: expected non-negative integer"))
+        .ok_or_else(|| lang::msg_json_expected_u64(lang, context))
 }
 
-fn json_bool(value: &JsonValue, context: &str) -> Result<bool, String> {
+fn json_bool(value: &JsonValue, context: &str, lang: Lang) -> Result<bool, String> {
     match value {
         JsonValue::Bool(flag) => Ok(*flag),
-        _ => Err(format!("{context}: expected boolean")),
+        _ => Err(lang::msg_json_expected_bool(lang, context)),
     }
 }
 
-fn json_str<'a>(value: &'a JsonValue, context: &str) -> Result<&'a str, String> {
+fn json_str<'a>(value: &'a JsonValue, context: &str, lang: Lang) -> Result<&'a str, String> {
     value
         .as_str()
-        .ok_or_else(|| format!("{context}: expected string"))
+        .ok_or_else(|| lang::msg_json_expected_string(lang, context))
 }
 
-fn json_f32_array<const N: usize>(value: &JsonValue, context: &str) -> Result<[f32; N], String> {
+fn json_f32_array<const N: usize>(
+    value: &JsonValue,
+    context: &str,
+    lang: Lang,
+) -> Result<[f32; N], String> {
     let array = value
         .as_array()
-        .ok_or_else(|| format!("{context}: expected array of {N} numbers"))?;
+        .ok_or_else(|| lang::msg_json_expected_array(lang, context, N))?;
     if array.len() != N {
-        return Err(format!(
-            "{context}: expected {N} numbers, got {}",
-            array.len()
-        ));
+        return Err(lang::msg_json_array_len(lang, context, N, array.len()));
     }
     let mut out = [0.0_f32; N];
     for (index, item) in array.iter().enumerate() {
-        out[index] = json_f32(item, context)?;
+        out[index] = json_f32(item, context, lang)?;
     }
     Ok(out)
 }
@@ -3264,24 +3669,27 @@ type NodeRecord = (u64, NodeKind, [f32; 2], BTreeMap<String, ParamValue>);
 
 fn parse_graph(
     value: &JsonValue,
+    lang: Lang,
 ) -> Result<(NodeEditor, BTreeMap<EditorNodeId, EditorNodeData>), String> {
-    check_keys(value, &["nodes", "links"], "graph")?;
-    let nodes = require_field(value, "nodes", "graph")?
+    check_keys(value, &["nodes", "links"], "graph", lang)?;
+    let nodes = require_field(value, "nodes", "graph", lang)?
         .as_array()
-        .ok_or_else(|| "graph.nodes: expected array".to_string())?;
-    let links = require_field(value, "links", "graph")?
+        .ok_or_else(|| lang::msg_json_expected_array_plain(lang, "graph.nodes"))?;
+    let links = require_field(value, "links", "graph", lang)?
         .as_array()
-        .ok_or_else(|| "graph.links: expected array".to_string())?;
+        .ok_or_else(|| lang::msg_json_expected_array_plain(lang, "graph.links"))?;
     if nodes.len() > MAX_PROJECT_NODES {
-        return Err(format!(
-            "graph.nodes: {} nodes exceed limit {MAX_PROJECT_NODES}",
-            nodes.len()
+        return Err(lang::msg_graph_nodes_limit(
+            lang,
+            nodes.len(),
+            MAX_PROJECT_NODES,
         ));
     }
     if links.len() > MAX_PROJECT_LINKS {
-        return Err(format!(
-            "graph.links: {} links exceed limit {MAX_PROJECT_LINKS}",
-            links.len()
+        return Err(lang::msg_graph_links_limit(
+            lang,
+            links.len(),
+            MAX_PROJECT_LINKS,
         ));
     }
     let mut records: Vec<NodeRecord> = Vec::new();
@@ -3290,38 +3698,49 @@ fn parse_graph(
             record,
             &["id", "kind", "position", "parameters"],
             "graph node",
+            lang,
         )?;
-        let id = json_u64(require_field(record, "id", "graph node")?, "graph node id")?;
+        let id = json_u64(
+            require_field(record, "id", "graph node", lang)?,
+            "graph node id",
+            lang,
+        )?;
         if id == 0 {
-            return Err("graph node id must be nonzero".to_string());
+            return Err(lang::msg_graph_node_id_zero(lang));
         }
         if records.iter().any(|(existing, ..)| *existing == id) {
-            return Err(format!("duplicate graph node id {id}"));
+            return Err(lang::msg_graph_node_id_duplicate(lang, id));
         }
-        let kind = NodeKind::parse(json_str(
-            require_field(record, "kind", "graph node")?,
-            "graph node kind",
-        )?)?;
-        let position = json_f32_array::<2>(
-            require_field(record, "position", "graph node")?,
-            "graph node position",
+        let kind = NodeKind::parse_for(
+            json_str(
+                require_field(record, "kind", "graph node", lang)?,
+                "graph node kind",
+                lang,
+            )?,
+            lang,
         )?;
-        let params_value = require_field(record, "parameters", "graph node")?;
+        let position = json_f32_array::<2>(
+            require_field(record, "position", "graph node", lang)?,
+            "graph node position",
+            lang,
+        )?;
+        let params_value = require_field(record, "parameters", "graph node", lang)?;
         let params_object = params_value
             .as_object()
-            .ok_or_else(|| "graph node parameters: expected object".to_string())?;
+            .ok_or_else(|| lang::msg_graph_node_params_expected_object(lang))?;
         let mut params = BTreeMap::new();
         for (name, raw) in params_object {
             let spec = kind
                 .param_spec(name)
-                .ok_or_else(|| format!("node {id}: unknown parameter '{name}'"))?;
-            let parsed = parse_param_value(spec, raw, id)?;
-            validate_param(spec, &parsed).map_err(|error| format!("node {id}: {error}"))?;
+                .ok_or_else(|| lang::msg_graph_node_unknown_param(lang, id, name))?;
+            let parsed = parse_param_value(spec, raw, id, lang)?;
+            validate_param(spec, &parsed, lang)
+                .map_err(|error| lang::msg_graph_node_context(lang, id, &error))?;
             params.insert(name.clone(), parsed);
         }
         for spec in kind.param_specs() {
             if !params.contains_key(spec.name) {
-                return Err(format!("node {id}: missing parameter '{}'", spec.name));
+                return Err(lang::msg_graph_node_missing_param(lang, id, spec.name));
             }
         }
         records.push((id, kind, position, params));
@@ -3335,7 +3754,7 @@ fn parse_graph(
     let mut node_data = BTreeMap::new();
     for (old_id, kind, position, params) in records {
         let spec = NodeSpec::new(
-            kind.title(),
+            kind.title(lang),
             position,
             kind.node_size(),
             kind.inputs(),
@@ -3343,7 +3762,7 @@ fn parse_graph(
         );
         let new_id = editor
             .add_node(spec)
-            .map_err(|error| format!("node {old_id}: {error}"))?;
+            .map_err(|error| lang::msg_graph_node_context(lang, old_id, &error.to_string()))?;
         id_map.insert(old_id, new_id);
         node_data.insert(new_id, EditorNodeData { kind, params });
     }
@@ -3352,33 +3771,38 @@ fn parse_graph(
             record,
             &["from_node", "from_port", "to_node", "to_port"],
             "graph link",
+            lang,
         )?;
         let from_old = json_u64(
-            require_field(record, "from_node", "graph link")?,
+            require_field(record, "from_node", "graph link", lang)?,
             "graph link from_node",
+            lang,
         )?;
         let to_old = json_u64(
-            require_field(record, "to_node", "graph link")?,
+            require_field(record, "to_node", "graph link", lang)?,
             "graph link to_node",
+            lang,
         )?;
         let from_port = u32::try_from(json_u64(
-            require_field(record, "from_port", "graph link")?,
+            require_field(record, "from_port", "graph link", lang)?,
             "graph link from_port",
+            lang,
         )?)
-        .map_err(|_| "graph link from_port is out of range".to_string())?;
+        .map_err(|_| lang::msg_graph_link_port_out_of_range(lang, "from_port"))?;
         let to_port = u32::try_from(json_u64(
-            require_field(record, "to_port", "graph link")?,
+            require_field(record, "to_port", "graph link", lang)?,
             "graph link to_port",
+            lang,
         )?)
-        .map_err(|_| "graph link to_port is out of range".to_string())?;
+        .map_err(|_| lang::msg_graph_link_port_out_of_range(lang, "to_port"))?;
         let from_node = id_map
             .get(&from_old)
             .copied()
-            .ok_or_else(|| format!("graph link references unknown node {from_old}"))?;
+            .ok_or_else(|| lang::msg_graph_link_unknown_node(lang, from_old))?;
         let to_node = id_map
             .get(&to_old)
             .copied()
-            .ok_or_else(|| format!("graph link references unknown node {to_old}"))?;
+            .ok_or_else(|| lang::msg_graph_link_unknown_node(lang, to_old))?;
         editor
             .connect(
                 PortRef {
@@ -3392,7 +3816,7 @@ fn parse_graph(
                     direction: PortDirection::Input,
                 },
             )
-            .map_err(|error| format!("graph link: {error}"))?;
+            .map_err(|error| lang::msg_graph_link_context(lang, &error.to_string()))?;
     }
     Ok((editor, node_data))
 }
@@ -3401,25 +3825,30 @@ fn parse_param_value(
     spec: &ParamSpec,
     raw: &JsonValue,
     node_id: u64,
+    lang: Lang,
 ) -> Result<ParamValue, String> {
-    let context = format!("node {node_id} parameter '{}'", spec.name);
+    let context = lang::msg_param_context(lang, node_id, spec.name);
     match spec.control {
         ParamControl::Float { .. } | ParamControl::Unit => {
-            Ok(ParamValue::Number(json_f64(raw, &context)?))
+            Ok(ParamValue::Number(json_f64(raw, &context, lang)?))
         }
         ParamControl::Integer { .. } => {
-            let value = json_u64(raw, &context)?;
+            let value = json_u64(raw, &context, lang)?;
             let value =
-                i64::try_from(value).map_err(|_| format!("{context}: integer out of range"))?;
+                i64::try_from(value).map_err(|_| lang::msg_param_integer_range(lang, &context))?;
             Ok(ParamValue::Integer(value))
         }
-        ParamControl::Vec3Unit => Ok(ParamValue::Vector3(json_f32_array::<3>(raw, &context)?)),
-        ParamControl::Bool => Ok(ParamValue::Bool(json_bool(raw, &context)?)),
-        ParamControl::TextCycle(_) => Ok(ParamValue::Text(json_str(raw, &context)?.to_string())),
+        ParamControl::Vec3Unit => Ok(ParamValue::Vector3(json_f32_array::<3>(
+            raw, &context, lang,
+        )?)),
+        ParamControl::Bool => Ok(ParamValue::Bool(json_bool(raw, &context, lang)?)),
+        ParamControl::TextCycle(_) => {
+            Ok(ParamValue::Text(json_str(raw, &context, lang)?.to_string()))
+        }
     }
 }
 
-fn parse_viewport(value: &JsonValue) -> Result<ViewportState, String> {
+fn parse_viewport(value: &JsonValue, lang: Lang) -> Result<ViewportState, String> {
     check_keys(
         value,
         &[
@@ -3434,43 +3863,72 @@ fn parse_viewport(value: &JsonValue) -> Result<ViewportState, String> {
             "texture_preview",
         ],
         "viewport",
+        lang,
     )?;
-    let yaw = json_f32(require_field(value, "yaw", "viewport")?, "viewport.yaw")?;
-    let pitch = json_f32(require_field(value, "pitch", "viewport")?, "viewport.pitch")?;
+    let yaw = json_f32(
+        require_field(value, "yaw", "viewport", lang)?,
+        "viewport.yaw",
+        lang,
+    )?;
+    let pitch = json_f32(
+        require_field(value, "pitch", "viewport", lang)?,
+        "viewport.pitch",
+        lang,
+    )?;
     if !(-1.25..=1.45).contains(&pitch) {
-        return Err(format!("viewport.pitch {pitch} is out of range"));
+        return Err(lang::msg_viewport_range(lang, "viewport.pitch", pitch));
     }
     let distance = json_f32(
-        require_field(value, "distance", "viewport")?,
+        require_field(value, "distance", "viewport", lang)?,
         "viewport.distance",
+        lang,
     )?;
     if !(1.5..=30.0).contains(&distance) {
-        return Err(format!("viewport.distance {distance} is out of range"));
+        return Err(lang::msg_viewport_range(
+            lang,
+            "viewport.distance",
+            distance,
+        ));
     }
     let target = json_f32_array::<3>(
-        require_field(value, "target", "viewport")?,
+        require_field(value, "target", "viewport", lang)?,
         "viewport.target",
+        lang,
     )?;
     if target.iter().any(|component| component.abs() > 100.0) {
-        return Err("viewport.target is out of range".to_string());
+        return Err(lang::msg_viewport_target_range(lang));
     }
     let running = json_bool(
-        require_field(value, "running", "viewport")?,
+        require_field(value, "running", "viewport", lang)?,
         "viewport.running",
+        lang,
     )?;
     let paused = json_bool(
-        require_field(value, "paused", "viewport")?,
+        require_field(value, "paused", "viewport", lang)?,
         "viewport.paused",
+        lang,
     )?;
-    let phase = json_f32(require_field(value, "phase", "viewport")?, "viewport.phase")?;
-    let mesh_shape = MeshShape::parse(json_str(
-        require_field(value, "mesh_shape", "viewport")?,
-        "viewport.mesh_shape",
-    )?)?;
-    let texture_preview = TexturePreview::parse(json_str(
-        require_field(value, "texture_preview", "viewport")?,
-        "viewport.texture_preview",
-    )?)?;
+    let phase = json_f32(
+        require_field(value, "phase", "viewport", lang)?,
+        "viewport.phase",
+        lang,
+    )?;
+    let mesh_shape = MeshShape::parse_for(
+        json_str(
+            require_field(value, "mesh_shape", "viewport", lang)?,
+            "viewport.mesh_shape",
+            lang,
+        )?,
+        lang,
+    )?;
+    let texture_preview = TexturePreview::parse_for(
+        json_str(
+            require_field(value, "texture_preview", "viewport", lang)?,
+            "viewport.texture_preview",
+            lang,
+        )?,
+        lang,
+    )?;
     Ok(ViewportState {
         yaw,
         pitch,
@@ -3481,7 +3939,7 @@ fn parse_viewport(value: &JsonValue) -> Result<ViewportState, String> {
         phase,
         mesh_shape,
         texture_preview,
-        applied: AppliedScene::default(),
+        applied: AppliedScene::with_defaults(lang),
     })
 }
 
@@ -3514,19 +3972,20 @@ pub fn fill_sparkline(profiler: &FrameProfiler, out: &mut Vec<f32>, max_bars: us
 
 /// Format a byte count for the content browser/inspector.
 #[must_use]
-pub fn human_bytes(bytes: u64) -> String {
+pub fn human_bytes(lang: Lang, bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let s = lang.s();
     let value = bytes as f64;
     if value >= GIB {
-        format!("{:.2} GiB", value / GIB)
+        format!("{:.2} {}", value / GIB, s.unit_gib)
     } else if value >= MIB {
-        format!("{:.2} MiB", value / MIB)
+        format!("{:.2} {}", value / MIB, s.unit_mib)
     } else if value >= KIB {
-        format!("{:.1} KiB", value / KIB)
+        format!("{:.1} {}", value / KIB, s.unit_kib)
     } else {
-        format!("{bytes} B")
+        format!("{bytes} {}", s.unit_bytes)
     }
 }
 
@@ -3585,9 +4044,9 @@ mod tests {
         let node = model.graph.node(output).unwrap();
         assert_eq!(node.inputs().len(), 4);
         let summary = model.viewport.applied.summary.clone();
-        assert!(summary.contains("tex 64x64"), "summary: {summary}");
-        assert!(summary.contains("speed=0.70"), "summary: {summary}");
-        assert!(summary.contains("brightness=0.77"), "summary: {summary}");
+        assert!(summary.contains("текстура 64x64"), "summary: {summary}");
+        assert!(summary.contains("скорость=0.70"), "summary: {summary}");
+        assert!(summary.contains("яркость=0.77"), "summary: {summary}");
         assert!(model.viewport.applied.texture.is_some());
         assert!(model.viewport.applied.checker.is_some());
         assert!(model.viewport.applied.noise.is_some());
@@ -3844,7 +4303,11 @@ mod tests {
         let report = model.last_result.clone().unwrap();
         assert!(!report.ok);
         assert!(model.viewport.running);
-        assert!(report.detail.to_lowercase().contains("input"));
+        assert!(
+            report.detail.contains("ошибка выполнения")
+                || report.detail.contains("вход")
+                || report.detail.to_lowercase().contains("input")
+        );
         assert!(model.console.count_level(LogLevel::Error) >= 1);
         // Stop/run toggle still reports errors cleanly without panic.
         model.execute_command(EditorCommand::RunStop);
@@ -3918,7 +4381,7 @@ mod tests {
         // Applying a file entry is honest and does not fabricate a preview.
         let outcome = model.apply_selected_content();
         assert!(!outcome.applied);
-        assert!(outcome.message.contains("file entry"));
+        assert!(outcome.message.contains("файл"));
         // Applying built-in mesh changes viewport shape.
         let cube_index = model
             .content
@@ -3976,7 +4439,8 @@ mod tests {
         fill_sparkline(&profiler, &mut bars, 10);
         assert_eq!(bars.len(), 10);
         assert!(bars.capacity() >= capacity);
-        assert!(human_bytes(2048).contains("KiB"));
+        assert!(human_bytes(Lang::Ru, 2048).contains("КиБ"));
+        assert!(human_bytes(Lang::En, 2048).contains("KiB"));
     }
 
     #[test]
@@ -4241,5 +4705,360 @@ mod tests {
         assert_eq!(model.palette_index, 1);
         assert!(model.graph.selected_nodes().contains(&added));
         assert!(model.graph.node(added).is_ok());
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join("opencode").join(format!(
+                "3tone_loc_{label}_{}_{counter}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn russian_labels_are_default_and_bilingual_tables_are_complete() {
+        let model = model();
+        assert_eq!(model.lang, Lang::Ru);
+        assert_eq!(model.status, "готов");
+        assert_eq!(Panel::Viewport.title(Lang::Ru), "Вьюпорт");
+        assert_eq!(Panel::NodeGraph.title(Lang::Ru), "Граф узлов");
+        assert_eq!(Panel::Inspector.title(Lang::Ru), "Инспектор");
+        assert_eq!(Panel::Console.title(Lang::Ru), "Консоль");
+        assert_eq!(Panel::Content.title(Lang::Ru), "Ресурсы");
+        assert_eq!(Panel::Profiler.title(Lang::Ru), "Профайлер");
+        for panel in Panel::ALL {
+            for lang in Lang::ALL {
+                assert!(!panel.title(lang).is_empty());
+                assert!(!panel.toggle_label(lang).is_empty());
+            }
+        }
+        for kind in NodeKind::ALL {
+            for lang in Lang::ALL {
+                assert!(!kind.title(lang).is_empty());
+            }
+            assert_ne!(kind.title(Lang::Ru), kind.title(Lang::En));
+        }
+        assert_eq!(NodeKind::ConstantFloat.title(Lang::Ru), "Константа (число)");
+        assert_eq!(NodeKind::NoiseTexture.title(Lang::Ru), "Шум");
+        assert_eq!(NodeKind::SceneOutput.title(Lang::Ru), "Вывод сцены");
+        for builtin in BuiltinAsset::ALL {
+            for lang in Lang::ALL {
+                assert!(!builtin.name(lang).is_empty());
+                assert!(!builtin.detail(lang).is_empty());
+            }
+        }
+        assert_eq!(
+            BuiltinAsset::CheckerTexture.name(Lang::Ru),
+            "Шахматная текстура"
+        );
+        assert_eq!(
+            BuiltinAsset::Material.name(Lang::Ru),
+            "Материал по умолчанию"
+        );
+        assert_eq!(ContentKind::Texture.label(Lang::Ru), "ТЕК");
+        assert_eq!(ContentKind::Texture.display_name(Lang::Ru), "текстура");
+        assert_eq!(LogLevel::Info.tag(Lang::Ru), "ИНФО");
+        assert_eq!(LogLevel::Warn.tag(Lang::Ru), "ВНИМ");
+        assert_eq!(LogLevel::Error.tag(Lang::Ru), "ОШИБ");
+        assert_eq!(ThemeMode::Dark.display_name(Lang::Ru), "Тёмная");
+        assert_eq!(ThemeMode::Light.display_name(Lang::Ru), "Светлая");
+        assert_eq!(MeshShape::Quad.display_name(Lang::Ru), "квад");
+        assert_eq!(TexturePreview::Noise.display_name(Lang::Ru), "шум");
+        assert_eq!(
+            AppliedScene::with_defaults(Lang::Ru).summary,
+            "ещё не выполнялось"
+        );
+        assert_eq!(
+            AppliedScene::with_defaults(Lang::En).summary,
+            "not executed yet"
+        );
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("путь проекта")));
+    }
+
+    #[test]
+    fn language_toggle_persists_optional_field_and_old_projects_default_to_russian() {
+        let guard = TempDirGuard::new("lang");
+        let path = guard.path.join("проект_3tone.json");
+        let mut model = EditorModel::new(path.clone(), None);
+        assert_eq!(model.lang, Lang::Ru);
+        let report_title_before = model.last_result.clone().unwrap().title;
+        assert_eq!(report_title_before, "Авто");
+        assert!(model
+            .content
+            .items
+            .iter()
+            .any(|item| item.name == "Шахматная текстура" && item.detail.contains("процедурная")));
+        let default_selected_builtin = model.content.selected_item().and_then(|item| item.builtin);
+        model.execute_command(EditorCommand::Language);
+        assert_eq!(model.lang, Lang::En);
+        assert_eq!(model.status, "ready");
+        assert_eq!(model.last_result.clone().unwrap().title, "Auto");
+        assert!(model
+            .last_result
+            .clone()
+            .unwrap()
+            .detail
+            .contains("tex 64x64"));
+        assert!(model
+            .content
+            .items
+            .iter()
+            .any(|item| item.name == "CheckerTexture" && item.detail.contains("procedural")));
+        assert_eq!(
+            model.content.selected_item().and_then(|item| item.builtin),
+            default_selected_builtin
+        );
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text == "UI language: English"));
+        let node = model.node_data.keys().next().copied().unwrap();
+        let title_en = model.node_title(node).to_string();
+        assert!(title_en.is_ascii());
+        model.set_language(Lang::Ru);
+        assert_eq!(model.status, "готов");
+        assert_eq!(model.last_result.clone().unwrap().title, "Авто");
+        model.set_language(Lang::En);
+        let saved = model.project_json_string().unwrap();
+        assert!(saved.contains("\"language\": \"en\""));
+        assert!(saved.contains("\"schema\": 1"));
+        model.save_to_path(&path).unwrap();
+        let mut loaded = EditorModel::new(guard.path.join("other.json"), None);
+        loaded.load_from_path(&path).unwrap();
+        assert_eq!(loaded.lang, Lang::En);
+        assert_eq!(loaded.status, "ready");
+        assert_eq!(Panel::Viewport.title(loaded.lang), "Viewport");
+        assert_eq!(loaded.project_json_string().unwrap(), saved);
+
+        // Old projects without a `language` field load with Russian default.
+        let mut legacy = json::parse(&saved).unwrap();
+        if let JsonValue::Object(entries) = &mut legacy {
+            entries.retain(|(key, _)| key != "language");
+        }
+        let legacy_text = json::to_string_pretty(&legacy).unwrap();
+        assert!(!legacy_text.contains("\"language\""));
+        let legacy_path = guard.path.join("старый_проект.json");
+        fs::write(&legacy_path, &legacy_text).unwrap();
+        let mut legacy_model = EditorModel::new(guard.path.join("legacy_out.json"), None);
+        legacy_model.set_language(Lang::En);
+        legacy_model.load_from_path(&legacy_path).unwrap();
+        assert_eq!(legacy_model.lang, Lang::Ru);
+        assert_eq!(legacy_model.status, "готов");
+        assert_eq!(
+            legacy_model.dock.layout().to_json_str().unwrap(),
+            loaded.dock.layout().to_json_str().unwrap()
+        );
+
+        // Invalid language codes are rejected transactionally.
+        let mut invalid = json::parse(&legacy_text).unwrap();
+        if let JsonValue::Object(entries) = &mut invalid {
+            entries.push(("language".to_string(), JsonValue::String("xx".to_string())));
+        }
+        let before = legacy_model.project_json_string().unwrap();
+        assert!(legacy_model.load_from_path(&legacy_path).is_ok());
+        let invalid_text = json::to_string_pretty(&invalid).unwrap();
+        fs::write(&legacy_path, invalid_text).unwrap();
+        let error = legacy_model.load_from_path(&legacy_path).unwrap_err();
+        assert!(error.contains("язык") || error.contains("language"));
+        assert_eq!(legacy_model.project_json_string().unwrap(), before);
+    }
+
+    #[test]
+    fn cyrillic_project_path_round_trip_in_temp_opencode() {
+        let guard = TempDirGuard::new("project_path");
+        let nested = guard.path.join("Папка проекта");
+        let path = nested.join("проект_3tone.json");
+        let mut model = EditorModel::new(path.clone(), None);
+        model.set_language(Lang::Ru);
+        let speed = model
+            .node_data
+            .iter()
+            .find(|(_, data)| data.kind == NodeKind::ConstantFloat)
+            .map(|(id, _)| *id)
+            .unwrap();
+        model
+            .set_node_param(speed, "value", ParamValue::Number(-0.25))
+            .unwrap();
+        model.execute_command(EditorCommand::Theme);
+        model.save_to_path(&path).unwrap();
+        assert!(path.is_file());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"schema\": 1"));
+        assert!(text.contains("\"language\": \"ru\""));
+        assert!(!text.is_empty());
+
+        model.save_project();
+        assert_eq!(model.status, format!("сохранено {}", path.display()));
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("проект сохранён")
+                && entry.text.contains("проект_3tone.json")));
+
+        let mut loaded = EditorModel::new(guard.path.join("другой_проект.json"), None);
+        loaded.set_language(Lang::En);
+        loaded.load_from_path(&path).unwrap();
+        assert_eq!(loaded.lang, Lang::Ru);
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(
+            loaded.project_json_string().unwrap(),
+            model.project_json_string().unwrap()
+        );
+
+        loaded.project_path = path.clone();
+        loaded.load_project();
+        assert_eq!(loaded.status, format!("загружено {}", path.display()));
+        assert!(loaded
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("проект загружен")
+                && entry.text.contains("проект_3tone.json")));
+
+        let empty = loaded.save_to_path(Path::new(""));
+        assert!(empty.is_err());
+        // Missing Cyrillic file fails cleanly with a localized error.
+        let missing = guard.path.join("нет_файла.json");
+        let error = loaded.load_from_path(&missing).unwrap_err();
+        assert!(error.contains("чтение") || error.contains("read"));
+    }
+
+    #[test]
+    fn content_browser_scans_cyrillic_files_and_folders_and_logs_utf8() {
+        let guard = TempDirGuard::new("content_cyr");
+        let folder = guard.path.join("Текстуры");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("вложенный.txt"), b"nested").unwrap();
+        fs::write(guard.path.join("ёжик_текстура.png"), b"png-data").unwrap();
+        fs::write(guard.path.join("Проект.json"), b"{}").unwrap();
+        fs::write(guard.path.join("яблоко.txt"), b"hello").unwrap();
+        fs::write(guard.path.join("шум.bin"), b"1234").unwrap();
+
+        let mut model = model_with_content(&guard.path);
+        for name in [
+            "Текстуры",
+            "ёжик_текстура.png",
+            "Проект.json",
+            "яблоко.txt",
+            "шум.bin",
+        ] {
+            let item = model
+                .content
+                .items
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap_or_else(|| panic!("missing Cyrillic content item {name}"));
+            if name == "Текстуры" {
+                assert_eq!(item.kind, ContentKind::Folder);
+                assert!(item.size_bytes.is_none());
+                assert!(item.detail.contains("папка:"));
+            } else {
+                assert!(item.size_bytes.is_some());
+                assert!(item.detail.contains("байт"));
+                assert!(matches!(item.source, ContentSource::File(_)));
+            }
+        }
+        let folder_index = model
+            .content
+            .items
+            .iter()
+            .position(|item| item.name == "Текстуры")
+            .unwrap();
+        model.select_content(Some(folder_index));
+        assert!(model.console.entries().any(|entry| {
+            entry.text.contains("выбран ресурс") && entry.text.contains("Текстуры")
+        }));
+        let png_index = model
+            .content
+            .items
+            .iter()
+            .position(|item| item.name == "ёжик_текстура.png")
+            .unwrap();
+        model.select_content(Some(png_index));
+        let outcome = model.apply_selected_content();
+        assert!(!outcome.applied);
+        assert!(outcome.message.contains("ёжик_текстура.png"));
+        assert!(outcome.message.contains("файл"));
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("ёжик_текстура.png") && entry.text.contains("байт")));
+
+        // Refresh picks up another Cyrillic file without breaking UTF-8.
+        fs::write(guard.path.join("Яблоко_2.json"), b"{\"a\":1}").unwrap();
+        model.refresh_content(Some(&guard.path));
+        let added = model
+            .content
+            .items
+            .iter()
+            .find(|item| item.name == "Яблоко_2.json")
+            .unwrap();
+        assert_eq!(added.kind, ContentKind::Data);
+        assert_eq!(added.size_bytes, Some(7));
+        assert!(model.console.entries().any(|entry| {
+            entry.text.contains("обновление ресурсов") && entry.text.contains("просканировано")
+        }));
+
+        // Built-in display names are Russian by default.
+        let builtin_names: Vec<&str> = model
+            .content
+            .items
+            .iter()
+            .filter(|item| item.builtin.is_some())
+            .map(|item| item.name.as_str())
+            .collect();
+        assert!(builtin_names.contains(&"Шахматная текстура"));
+        assert!(builtin_names.contains(&"Материал по умолчанию"));
+    }
+
+    #[test]
+    fn console_log_preserves_cyrillic_and_truncates_by_chars() {
+        let mut log = ConsoleLog::new(4);
+        log.push(LogLevel::Info, 1, 0.0, "Проверка: Ёжик в тумане 123");
+        assert_eq!(log.get(0).unwrap().text, "Проверка: Ёжик в тумане 123");
+        assert_eq!(log.get(0).unwrap().text.chars().count(), 27);
+        log.push(LogLevel::Warn, 2, 0.5, "строка\nс\tпереносом");
+        assert!(log.get(1).unwrap().text.contains("строка с переносом"));
+        let long_cyr = "Ёжик".repeat(200);
+        log.push(LogLevel::Error, 3, 1.0, &long_cyr);
+        let stored = &log.get(2).unwrap().text;
+        assert_eq!(stored.chars().count(), CONSOLE_TEXT_LIMIT);
+        assert!(stored
+            .chars()
+            .all(|ch| ch == 'Ё' || ch == 'ж' || ch == 'и' || ch == 'к'));
+        log.scroll_by(2, 3);
+        assert_eq!(log.scroll, 2);
+        log.clear();
+        assert!(log.is_empty());
+        assert_eq!(log.scroll, 0);
+    }
+
+    #[test]
+    fn content_browser_without_folder_reports_russian_warning() {
+        let mut browser = ContentBrowser::new();
+        assert!(browser
+            .items
+            .iter()
+            .any(|item| item.name == "Шахматная текстура"));
+        let warning = browser.refresh(None, Lang::Ru).unwrap();
+        assert!(warning.contains("папка ресурсов не задана"));
+        let warning_en = browser.refresh(None, Lang::En).unwrap();
+        assert!(warning_en.contains("built-in assets only"));
     }
 }

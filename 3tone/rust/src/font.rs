@@ -1641,6 +1641,85 @@ mod tests {
         }
     }
 
+    fn load_cyrillic_test_font() -> Option<Font> {
+        const CANDIDATES: [&str; 5] = [
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/DejaVuSans.ttf",
+            "DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ];
+        for path in CANDIDATES {
+            let Ok(font) = Font::from_file(path) else {
+                continue;
+            };
+            if ['А', 'Я', 'Ё', 'ё', 'Ж', 'Щ']
+                .into_iter()
+                .all(|ch| font.glyph_index(ch).is_some())
+            {
+                return Some(font);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn maps_and_rasterizes_cyrillic_with_system_font_when_available() {
+        let Some(font) = load_cyrillic_test_font() else {
+            return;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for ch in ['А', 'Я', 'Ё', 'ё', 'Ж', 'Щ', 'й', 'ю', 'я'] {
+            let glyph = font
+                .glyph_index(ch)
+                .unwrap_or_else(|| panic!("system font missing Cyrillic glyph {ch:?}"));
+            assert_ne!(glyph, 0, "glyph id for {ch:?} must be nonzero");
+            seen.insert(glyph);
+            assert!(font.advance_width(glyph) > 0, "zero advance for {ch:?}");
+            let bitmap = font.rasterize_glyph(glyph, 32.0).unwrap();
+            assert!(bitmap.width > 0 && bitmap.height > 0, "blank {ch:?}");
+            assert!(bitmap.coverage.iter().any(|&value| value > 0));
+            assert!(bitmap.advance.is_finite() && bitmap.advance > 0.0);
+        }
+        assert!(
+            seen.len() >= 8,
+            "distinct Cyrillic letters must map to distinct glyphs"
+        );
+        // Representative UTF-8 string shapes, rasterizes and renders without panics.
+        let text = "Привет, мир! Ёжик в тумане 123";
+        let texture = font.render_text(text, 24.0, [240, 240, 240, 255]).unwrap();
+        assert!(texture.width > 0 && texture.height > 0);
+        assert!(texture.rgba8.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        let alphabet = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
+        let atlas = font.build_atlas(24.0, alphabet, 512).unwrap();
+        assert_eq!(atlas.glyphs.len(), 33);
+        assert!(atlas
+            .texture
+            .rgba8
+            .chunks_exact(4)
+            .any(|pixel| pixel[3] > 0));
+        for glyph in atlas.glyphs.values() {
+            assert!(glyph.width > 0 && glyph.height > 0, "blank {}", glyph.ch);
+            assert!(glyph.x + glyph.width <= atlas.width);
+            assert!(glyph.y + glyph.height <= atlas.height);
+        }
+        let a = font.glyph_index('А').unwrap();
+        let ya = font.glyph_index('Я').unwrap();
+        assert!(font.kerning_scaled(a, ya, 24.0).is_finite());
+    }
+
+    #[test]
+    fn synthetic_latin_only_font_reports_missing_cyrillic() {
+        let font = Font::parse(build_test_font()).unwrap();
+        for ch in ['А', 'я', 'Ё', 'ё'] {
+            assert_eq!(font.glyph_index(ch), None);
+            assert!(matches!(
+                font.rasterize(ch, 24.0),
+                Err(FontError::MissingGlyph)
+            ));
+        }
+    }
+
     #[test]
     fn parses_arial_kerning_when_available() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("include/fonts/arial.ttf");

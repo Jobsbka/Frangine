@@ -70,6 +70,7 @@
 )]
 
 mod app;
+mod lang;
 mod model;
 mod scene;
 mod text;
@@ -82,7 +83,7 @@ use threetone::platform::{platform, Platform};
 
 use app::{default_project_path, resolve_content_dir, EditorApp};
 
-const WINDOW_TITLE: &str = "3Tone Editor — EDITOR-001";
+const WINDOW_TITLE: &str = "3Tone Редактор — EDITOR-001";
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 
@@ -90,7 +91,7 @@ fn run_editor() -> Result<(), String> {
     let native = platform();
     let (mut window, mut graphics) = native
         .create_render_target(WINDOW_TITLE, WIDTH, HEIGHT)
-        .map_err(|error| format!("cannot create native window/GL context: {error}"))?;
+        .map_err(|error| format!("не удалось создать окно/GL-контекст: {error}"))?;
     let content_dir = resolve_content_dir();
     let mut app = EditorApp::new(default_project_path(), content_dir, window.size())?;
     let max_frames: Option<usize> = std::env::var("THREETONE_EDITOR_MAX_FRAMES")
@@ -106,7 +107,7 @@ fn run_editor() -> Result<(), String> {
         let frame_start = Instant::now();
         let events: Vec<InputEvent> = window
             .poll_events()
-            .map_err(|error| format!("window event poll failed: {error}"))?;
+            .map_err(|error| format!("ошибка опроса событий окна: {error}"))?;
         let snapshot = input.update(events);
         let now = Instant::now();
         let mut dt = now.duration_since(previous).as_secs_f32();
@@ -125,19 +126,19 @@ fn run_editor() -> Result<(), String> {
         let render_start = Instant::now();
         graphics
             .begin_frame([size[0].max(1), size[1].max(1)])
-            .map_err(|error| format!("begin_frame failed: {error}"))?;
+            .map_err(|error| format!("ошибка begin_frame: {error}"))?;
         with_context_renderer(&mut *graphics, false, |renderer| {
             app.render(renderer);
         });
         let end_result = graphics
             .end_frame()
-            .map_err(|error| format!("end_frame failed: {error}"));
+            .map_err(|error| format!("ошибка end_frame: {error}"));
         let render_seconds = render_start.elapsed().as_secs_f32();
         end_result?;
         let present_start = Instant::now();
         graphics
             .swap_buffers()
-            .map_err(|error| format!("swap_buffers failed: {error}"))?;
+            .map_err(|error| format!("ошибка swap_buffers: {error}"))?;
         let present_seconds = present_start.elapsed().as_secs_f32();
         app.profiler.record(
             dt,
@@ -153,14 +154,14 @@ fn run_editor() -> Result<(), String> {
         app.shutdown(renderer);
     });
     if let Err(error) = graphics.release_all() {
-        eprintln!("3Tone Editor: renderer release reported: {error}");
+        eprintln!("3Tone Редактор: рендерер сообщил при освобождении: {error}");
     }
     Ok(())
 }
 
 fn main() {
     if let Err(error) = run_editor() {
-        eprintln!("3Tone Editor error: {error}");
+        eprintln!("Ошибка 3Tone Редактор: {error}");
         std::process::exit(1);
     }
 }
@@ -174,6 +175,7 @@ mod tests {
         assert_eq!(WIDTH, 1280);
         assert_eq!(HEIGHT, 800);
         assert!(WINDOW_TITLE.contains("3Tone"));
+        assert!(WINDOW_TITLE.contains("Редактор"));
         assert!(WINDOW_TITLE.contains("EDITOR-001"));
     }
 }

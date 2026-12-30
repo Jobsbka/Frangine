@@ -10,6 +10,7 @@ use threetone::assets::{MeshAsset, TextureAsset, Vertex3};
 use threetone::render::{identity, Camera, CommandBuffer, DrawCommand, Mat4, Material, Renderer};
 use threetone::resource::{ResourceArena, ResourceHandle};
 
+use crate::lang::{self, Lang};
 use crate::model::MeshShape;
 
 const FALLBACK_TEXTURE_SIZE: u32 = 64;
@@ -72,11 +73,18 @@ pub struct ViewportScene {
     pending: Vec<DrawCommand>,
     error: Option<String>,
     pending_log: Option<String>,
+    lang: Lang,
 }
 
 impl ViewportScene {
     /// Create the scene resources (CPU-side meshes/texture and resource handles).
+    #[cfg(test)]
     pub fn new() -> Result<Self, String> {
+        Self::new_for(Lang::Ru)
+    }
+
+    /// Create the scene resources with a localized diagnostics locale.
+    pub fn new_for(lang: Lang) -> Result<Self, String> {
         let mut arena = ResourceArena::new();
         let insert = |arena: &mut ResourceArena<()>| -> Result<ResourceHandle, String> {
             arena.insert(()).map_err(|error| error.to_string())
@@ -87,13 +95,13 @@ impl ViewportScene {
         let texture = insert(&mut arena)?;
         let object_material = insert(&mut arena)?;
         let floor_material = insert(&mut arena)?;
-        let cube_data = build_cube_mesh()?;
-        let sphere_data = build_sphere_mesh()?;
-        let plane_data = build_plane_mesh()?;
-        let fallback_texture = build_fallback_texture()?;
-        let cube_indices = index_count(&cube_data)?;
-        let sphere_indices = index_count(&sphere_data)?;
-        let plane_indices = index_count(&plane_data)?;
+        let cube_data = build_cube_mesh(lang)?;
+        let sphere_data = build_sphere_mesh(lang)?;
+        let plane_data = build_plane_mesh(lang)?;
+        let fallback_texture = build_fallback_texture(lang)?;
+        let cube_indices = index_count(&cube_data, lang)?;
+        let sphere_indices = index_count(&sphere_data, lang)?;
+        let plane_indices = index_count(&plane_data, lang)?;
         let _ = arena;
         Ok(Self {
             cube_mesh,
@@ -120,7 +128,13 @@ impl ViewportScene {
             pending: Vec::with_capacity(16),
             error: None,
             pending_log: None,
+            lang,
         })
+    }
+
+    /// Update the locale used for newly generated diagnostics.
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
     }
 
     /// Latest scene error, if the 3D pass is currently unavailable.
@@ -144,7 +158,7 @@ impl ViewportScene {
 
     fn clear_error(&mut self) {
         if self.error.is_some() {
-            self.pending_log = Some("3D viewport recovered".to_string());
+            self.pending_log = Some(lang::msg_scene_recovered(self.lang));
         }
         self.error = None;
     }
@@ -159,9 +173,10 @@ impl ViewportScene {
         renderer: &mut dyn Renderer,
         frame: &SceneFrame<'_>,
     ) -> Result<(), String> {
+        let lang = self.lang;
         let [fb_width, fb_height] = frame.framebuffer;
         if fb_width == 0 || fb_height == 0 {
-            return Err(self.fail("framebuffer size is zero".to_string()));
+            return Err(self.fail(lang.s().err_scene_framebuffer_zero.to_string()));
         }
         self.pending.clear();
         self.pending.push(DrawCommand::SetViewport {
@@ -211,16 +226,25 @@ impl ViewportScene {
         fb_width: u32,
         fb_height: u32,
     ) -> Result<(), String> {
+        let lang = self.lang;
         let albedo = object_albedo(frame.tint, frame.brightness);
         let floor_albedo = [0.20_f32, 0.23, 0.29, 1.0];
         self.ensure_uploaded(renderer, frame.texture, albedo, floor_albedo)?;
         let aspect = viewport.width as f32 / viewport.height as f32;
         self.camera
             .set_perspective(0.85, aspect, 0.1, 100.0)
-            .map_err(|error| format!("camera projection failed: {error}"))?;
+            .map_err(|error| {
+                lang::msg_with_error(
+                    lang,
+                    lang.s().err_scene_camera_projection,
+                    &error.to_string(),
+                )
+            })?;
         self.camera
             .look_at(frame.eye, frame.target, [0.0, 1.0, 0.0])
-            .map_err(|error| format!("camera view failed: {error}"))?;
+            .map_err(|error| {
+                lang::msg_with_error(lang, lang.s().err_scene_camera_view, &error.to_string())
+            })?;
         self.pending.push(DrawCommand::SetViewport {
             x: viewport.x,
             y: viewport.y,
@@ -297,25 +321,42 @@ impl ViewportScene {
     }
 
     fn submit_pending(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
-        self.commands
-            .begin()
-            .map_err(|error| self.fail(format!("command buffer begin failed: {error}")))?;
+        let lang = self.lang;
+        self.commands.begin().map_err(|error| {
+            self.fail(lang::msg_with_error(
+                lang,
+                lang.s().err_scene_cmd_begin,
+                &error.to_string(),
+            ))
+        })?;
         for index in 0..self.pending.len() {
             let command = self.pending[index].clone();
             if let Err(error) = self.commands.push(command) {
                 let _ = self.commands.end();
-                return Err(self.fail(format!("command rejected: {error}")));
+                return Err(self.fail(lang::msg_with_error(
+                    lang,
+                    lang.s().err_scene_cmd_push,
+                    &error.to_string(),
+                )));
             }
         }
         if let Err(error) = self.commands.end() {
-            return Err(self.fail(format!("command buffer end failed: {error}")));
+            return Err(self.fail(lang::msg_with_error(
+                lang,
+                lang.s().err_scene_cmd_end,
+                &error.to_string(),
+            )));
         }
         match renderer.submit(self.commands.commands()) {
             Ok(()) => {
                 self.clear_error();
                 Ok(())
             }
-            Err(error) => Err(self.fail(format!("3D render failed: {error}"))),
+            Err(error) => Err(self.fail(lang::msg_with_error(
+                lang,
+                lang.s().err_scene_render,
+                &error,
+            ))),
         }
     }
 
@@ -326,6 +367,8 @@ impl ViewportScene {
         object_albedo: [f32; 4],
         floor_albedo: [f32; 4],
     ) -> Result<(), String> {
+        let lang = self.lang;
+        let s = lang.s();
         let texture = match texture {
             Some(texture) => texture,
             None => &self.fallback_texture,
@@ -333,26 +376,26 @@ impl ViewportScene {
         if !self.meshes_uploaded {
             renderer
                 .upload_mesh(self.cube_mesh, &self.cube_data)
-                .map_err(|error| format!("mesh upload failed: {error}"))?;
+                .map_err(|error| lang::msg_with_error(lang, s.err_scene_mesh_upload, &error))?;
             renderer
                 .upload_mesh(self.sphere_mesh, &self.sphere_data)
-                .map_err(|error| format!("mesh upload failed: {error}"))?;
+                .map_err(|error| lang::msg_with_error(lang, s.err_scene_mesh_upload, &error))?;
             renderer
                 .upload_mesh(self.plane_mesh, &self.plane_data)
-                .map_err(|error| format!("mesh upload failed: {error}"))?;
+                .map_err(|error| lang::msg_with_error(lang, s.err_scene_mesh_upload, &error))?;
             self.meshes_uploaded = true;
         }
         let checksum = texture_checksum(texture);
         if self.texture_checksum != Some(checksum) {
             if self.texture_uploaded {
-                renderer
-                    .release_resource(self.texture)
-                    .map_err(|error| format!("texture release failed: {error}"))?;
+                renderer.release_resource(self.texture).map_err(|error| {
+                    lang::msg_with_error(lang, s.err_scene_texture_release, &error)
+                })?;
                 self.texture_uploaded = false;
             }
             renderer
                 .upload_texture(self.texture, texture)
-                .map_err(|error| format!("texture upload failed: {error}"))?;
+                .map_err(|error| lang::msg_with_error(lang, s.err_scene_texture_upload, &error))?;
             self.texture_uploaded = true;
             self.texture_checksum = Some(checksum);
         }
@@ -360,26 +403,33 @@ impl ViewportScene {
             if self.materials_uploaded {
                 renderer
                     .release_resource(self.object_material)
-                    .map_err(|error| format!("material release failed: {error}"))?;
+                    .map_err(|error| {
+                        lang::msg_with_error(lang, s.err_scene_material_release, &error)
+                    })?;
             }
-            let material = Material::with_texture(object_albedo, self.texture)
-                .map_err(|error| format!("material validation failed: {error}"))?;
+            let material =
+                Material::with_texture(object_albedo, self.texture).map_err(|error| {
+                    lang::msg_with_error(lang, s.err_scene_material_validate, &error)
+                })?;
             renderer
                 .upload_material(self.object_material, &material)
-                .map_err(|error| format!("material upload failed: {error}"))?;
+                .map_err(|error| lang::msg_with_error(lang, s.err_scene_material_upload, &error))?;
             self.object_albedo = Some(object_albedo);
         }
         if self.floor_albedo != Some(floor_albedo) || !self.materials_uploaded {
             if self.materials_uploaded && self.floor_albedo.is_some() {
                 renderer
                     .release_resource(self.floor_material)
-                    .map_err(|error| format!("material release failed: {error}"))?;
+                    .map_err(|error| {
+                        lang::msg_with_error(lang, s.err_scene_material_release, &error)
+                    })?;
             }
-            let material = Material::with_texture(floor_albedo, self.texture)
-                .map_err(|error| format!("material validation failed: {error}"))?;
+            let material = Material::with_texture(floor_albedo, self.texture).map_err(|error| {
+                lang::msg_with_error(lang, s.err_scene_material_validate, &error)
+            })?;
             renderer
                 .upload_material(self.floor_material, &material)
-                .map_err(|error| format!("material upload failed: {error}"))?;
+                .map_err(|error| lang::msg_with_error(lang, s.err_scene_material_upload, &error))?;
             self.floor_albedo = Some(floor_albedo);
         }
         if self.texture_uploaded {
@@ -391,9 +441,10 @@ impl ViewportScene {
     /// Release all backend resources owned by the scene (called during shutdown).
     pub fn release(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
         if self.meshes_uploaded || self.texture_uploaded || self.materials_uploaded {
-            renderer
-                .release_all()
-                .map_err(|error| format!("renderer release failed: {error}"))?;
+            let lang = self.lang;
+            renderer.release_all().map_err(|error| {
+                lang::msg_with_error(lang, lang.s().err_scene_renderer_release, &error)
+            })?;
             self.meshes_uploaded = false;
             self.texture_uploaded = false;
             self.materials_uploaded = false;
@@ -484,8 +535,8 @@ fn physical_viewport(
     })
 }
 
-fn index_count(mesh: &MeshAsset) -> Result<u32, String> {
-    u32::try_from(mesh.indices.len()).map_err(|_| "mesh index count exceeds u32".to_string())
+fn index_count(mesh: &MeshAsset, lang: Lang) -> Result<u32, String> {
+    u32::try_from(mesh.indices.len()).map_err(|_| lang.s().err_scene_mesh_indices.to_string())
 }
 
 fn make_mesh(
@@ -493,22 +544,25 @@ fn make_mesh(
     normals: &[[f32; 3]],
     uvs: &[[f32; 2]],
     indices: &[u32],
+    lang: Lang,
 ) -> Result<MeshAsset, String> {
     if positions.len() != normals.len() || positions.len() != uvs.len() {
-        return Err("mesh attribute arrays have different lengths".to_string());
+        return Err(lang.s().err_scene_mesh_arrays.to_string());
     }
     let vertices: Vec<Vertex3> = positions
         .iter()
         .zip(uvs.iter())
         .map(|(position, uv)| Vertex3::new(*position, *uv))
         .collect();
-    let mesh = MeshAsset::new(vertices, indices.to_vec())
-        .map_err(|error| format!("mesh validation failed: {error}"))?;
-    mesh.with_normals(normals.to_vec())
-        .map_err(|error| format!("mesh normal validation failed: {error}"))
+    let mesh = MeshAsset::new(vertices, indices.to_vec()).map_err(|error| {
+        lang::msg_with_error(lang, lang.s().err_scene_mesh_validate, &error.to_string())
+    })?;
+    mesh.with_normals(normals.to_vec()).map_err(|error| {
+        lang::msg_with_error(lang, lang.s().err_scene_mesh_normals, &error.to_string())
+    })
 }
 
-fn build_cube_mesh() -> Result<MeshAsset, String> {
+fn build_cube_mesh(lang: Lang) -> Result<MeshAsset, String> {
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
         (
             [0.0, 0.0, 1.0],
@@ -579,10 +633,10 @@ fn build_cube_mesh() -> Result<MeshAsset, String> {
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    make_mesh(&positions, &normals, &uvs, &indices)
+    make_mesh(&positions, &normals, &uvs, &indices, lang)
 }
 
-fn build_sphere_mesh() -> Result<MeshAsset, String> {
+fn build_sphere_mesh(lang: Lang) -> Result<MeshAsset, String> {
     let segments = SPHERE_SEGMENTS;
     let rings = SPHERE_RINGS;
     let mut positions = Vec::new();
@@ -611,10 +665,10 @@ fn build_sphere_mesh() -> Result<MeshAsset, String> {
             indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
         }
     }
-    make_mesh(&positions, &normals, &uvs, &indices)
+    make_mesh(&positions, &normals, &uvs, &indices, lang)
 }
 
-fn build_plane_mesh() -> Result<MeshAsset, String> {
+fn build_plane_mesh(lang: Lang) -> Result<MeshAsset, String> {
     let positions = [
         [-0.5, 0.0, -0.5],
         [0.5, 0.0, -0.5],
@@ -623,10 +677,10 @@ fn build_plane_mesh() -> Result<MeshAsset, String> {
     ];
     let normals = [[0.0, 1.0, 0.0]; 4];
     let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    make_mesh(&positions, &normals, &uvs, &[0, 2, 1, 0, 3, 2])
+    make_mesh(&positions, &normals, &uvs, &[0, 2, 1, 0, 3, 2], lang)
 }
 
-fn build_fallback_texture() -> Result<TextureAsset, String> {
+fn build_fallback_texture(lang: Lang) -> Result<TextureAsset, String> {
     let size = FALLBACK_TEXTURE_SIZE;
     let cells = FALLBACK_CHECKER_CELLS;
     let cell_size = (size / cells).max(1);
@@ -641,8 +695,13 @@ fn build_fallback_texture() -> Result<TextureAsset, String> {
             }
         }
     }
-    TextureAsset::new(size, size, rgba)
-        .map_err(|error| format!("fallback texture invalid: {error}"))
+    TextureAsset::new(size, size, rgba).map_err(|error| {
+        lang::msg_with_error(
+            lang,
+            lang.s().err_scene_fallback_texture,
+            &error.to_string(),
+        )
+    })
 }
 
 fn translation_matrix(x: f32, y: f32, z: f32) -> Mat4 {
@@ -923,19 +982,19 @@ mod tests {
         );
         let camera = Camera::default();
         assert_eq!(camera.view().len(), 16);
-        let cube = build_cube_mesh().unwrap();
+        let cube = build_cube_mesh(Lang::Ru).unwrap();
         assert_eq!(cube.vertices.len(), 24);
         assert_eq!(cube.indices.len(), 36);
         assert!(cube.has_normals());
-        let sphere = build_sphere_mesh().unwrap();
+        let sphere = build_sphere_mesh(Lang::Ru).unwrap();
         assert_eq!(
             sphere.indices.len(),
             (SPHERE_SEGMENTS * SPHERE_RINGS * 6) as usize
         );
         assert!(sphere.has_normals());
-        let plane = build_plane_mesh().unwrap();
+        let plane = build_plane_mesh(Lang::Ru).unwrap();
         assert_eq!(plane.indices.len(), 6);
-        let fallback = build_fallback_texture().unwrap();
+        let fallback = build_fallback_texture(Lang::Ru).unwrap();
         assert_eq!(fallback.width, FALLBACK_TEXTURE_SIZE);
         assert_eq!(
             fallback.rgba8.len(),
