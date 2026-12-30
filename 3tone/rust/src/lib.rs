@@ -33,6 +33,7 @@ pub mod audio_nodes;
 pub mod baking;
 pub mod dsp;
 pub mod examples;
+pub mod execution;
 pub mod factory;
 pub mod font;
 pub mod ga;

@@ -1,6 +1,44 @@
 # T-035 — Execution backends: fixed-step / frame-barrier / adaptive scheduler + guards
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:14). P2.
+Статус: done (T-035a принят 30.12.2026 после ревью; process-sandbox/вытесняющие
+таймауты — T-035b, не-цель; полные гейты — в конце смены). Получено:
+2026-12-30 13:13 GMT+3. Возвращено: 2026-12-30 13:15 GMT+3. Длительность
+(факт): 2 мин.
+
+## Результат приёмки (T-035a)
+- `execution.rs`: `StepMode` (FixedStep/FrameBarrier/Adaptive), валидация
+  step_seconds `0.0001..=1.0`, max_steps `1..=64`, workers/max_workers
+  `1..=64` -> `InvalidPolicy`; `ExecutionLimits` (Default 4096/16384/65536,
+  верхние границы `MAX_*_LIMIT`, validate -> `InvalidLimits`);
+  `ExecutionScheduler` (new/with_limits/mode/limits/accumulator_seconds/
+  frame_count/reset/execute_frame), `FrameExecution` (steps,
+  simulated_seconds, dropped_seconds, workers, outputs), `ScheduleError`
+  (Display+Error+source+From<ExecutionError>).
+- `execute_frame(&mut self, graph:&Graph, executor:&Executor<'_>, dt)`:
+  валидация dt finite `0..=1`; guards до исполнения (nodes/connections/
+  output_values по объявленным output_types) -> `LimitExceeded` без
+  исполнения/мутации; FixedStep: f64-аккумулятор, steps=floor((acc+dt)/step)
+  cap max, при cap остаток срезается до `<step`, dropped_seconds = срезанное
+  кратное шага; 0 шагов -> граф не исполняется, outputs/workers пусты;
+  FrameBarrier: ровно 1 `run_parallel(workers)` (включая dt=0), simulated=0,
+  аккумулятор не используется; Adaptive: план как FixedStep,
+  workers=((nodes+7)/8).clamp(1,max_workers) детерминированно, каждый шаг
+  run_parallel, workers per-step; outputs последнего шага; состояние
+  коммитится только после успешного выполнения всех шагов (при ошибке
+  executor'а accumulator/frame не меняются, outputs не возвращаются;
+  side-effects уже выполненных kernel'ов не откатываются — задокументировано).
+- 15 тестов `execution::` (валидация политик/лимитов, FixedStep dt=0/
+  накопление/кап/dropped/стабильность/reset/детерминизм/сравнение с
+  executor.run, FrameBarrier 1 шаг/dt=0/ошибки dt без мутации/workers 1 vs 4,
+  Adaptive workers 1/3/4/план=Fixed/outputs=run, guards nodes/connections/
+  outputs без исполнения/мутации, ошибка kernel с сохранением состояния,
+  Display/Error/source/From); `cargo test --lib` — 613 passed; `cargo clippy
+  --lib --tests -- -D warnings` — 0 ошибок.
+- Принятые ограничения/риски: step_seconds=1/60 как f32 чуть больше точной
+  1/60 (dt=1.0 даёт 59 шагов до cap — точность f32-политики); output_values
+  guard статический по объявленным типам; `graph`/`executor` не связаны
+  типом (ограничение публичного API Executor; контракт «тот же граф»
+  задокументирован); process-sandbox/вытесняющие таймауты — T-035b.
 Основание: легаси `ArxCore` (`fixed_step_backend`, `frame_barrier_backend`,
 `adaptive_policy`, sandbox/performance monitor — см. `docs/LEGACY_ANALYSIS.md`
 §2), `runtime.rs` (`Executor::run/run_parallel/run_to`, `ExecutionError`,

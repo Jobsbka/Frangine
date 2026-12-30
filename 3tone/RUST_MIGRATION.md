@@ -53,6 +53,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Node editor view (`ui_node_editor.rs`, UI-057): typed graph view with cycle-checked links, GA pan/zoom camera, hit-testing, drag/marquee/link-drag and minimap.
 - Dock UI (`ui_dock_ui.rs`, UI-053b): dock draw list, splitter resize, tab activate/close/move, drag-to-dock/float and floating drag.
 - Typed material descriptions (`material.rs`, `shader.rs`, T-058a): named typed parameters/texture slots validated against typed shader reflection with strict schema-1 JSON (GL binding T-058b remains).
+- Execution scheduler (`execution.rs`, T-035a): FixedStep/FrameBarrier/Adaptive frame execution over core `Executor` with deterministic guards and errors.
 - UI GL adapter (`render.rs`, `native.rs`, `platform_gl.rs`, UI-054b): `Renderer::submit_ui` with GLSL 120 UI shader, premultiplied blend, scissor and temporary atlases; Win32/X11 wrappers forward it (live GL check done).
 - Arena demo logic (`arena_demo.rs`, DEMO-002a): deterministic 3D arena game state built on GA points/motors (movement, orbs, hazards, lives/cooldown, timer, win/lose).
 - Content kernels and asset packs: `CheckerTexture` and `TextTexture` graph kernels, `AssetNode` types `"image"`/`"obj"`, and a deterministic versioned `3PAK` archive (`pack.rs`) with CRC-32 validated blob/texture/mesh entries.

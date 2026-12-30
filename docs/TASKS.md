@@ -70,7 +70,8 @@
 | T-032 | Mesh v3: нормали, OBJ vn, lit-шейдеры и GL lit-путь с fallback | P1 | done | `docs/tasks/T-032-mesh-normals-lighting.md` | Принято 30.12.2026; native GL подтверждён 02:40 (render-check + DEMO-002b) |
 | T-033 | Spatial audio: Doppler + скорость звука | P2 | done | \docs/tasks/T-042-spatial-doppler.md\ | Закрыто в T-042 (30.12.2026); авторесемплинг — отдельная задача |
 | T-034 | AssetManager: search paths, unified auto-load, cache management | P2 | done | `docs/tasks/T-034-asset-pipeline.md` | Принято 29.12.2026; 18 тестов assets |
-| T-035 | Execution backends: fixed-step/frame-barrier/adaptive + sandbox/timeouts | P2 | in-progress | `docs/tasks/T-035-execution-scheduler.md` | Субагент 30.12.2026 13:14: T-035a планировщик+guards; process-sandbox/timeout — T-035b |
+| T-035 | Execution backends: fixed-step/frame-barrier/adaptive + sandbox/timeouts | P2 | done | `docs/tasks/T-035-execution-scheduler.md` | T-035a принят 30.12.2026 (613 lib-тестов); process-sandbox/timeouts — T-035b |
+| T-035b | Process-sandbox/вытесняющие таймауты kernel'ов (отдельные процессы/кооперация; вне one-process Rust) | P2 | todo | — | После T-035a; не блокирует DAG |
 | T-036 | DSL/скриптовый слой графов | P2 | todo | — | Идея ArxCore/GenThree; ADR |
 | T-037 | Собственный shader DSL/компилятор в духе .asc/altona | P2 | todo | — | ADR-009 |
 | T-038 | Плагины/extension API | P2 | todo | — | Идея ArxCore |

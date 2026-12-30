@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Execution scheduler (`execution.rs`, T-035a): deterministic frame scheduler
+  over `Executor` with FixedStep accumulator/cap/dropped, FrameBarrier parallel
+  workers and Adaptive deterministic worker selection, plus graph/output
+  guards and typed errors.
 - Typed material descriptions (`shader.rs`, `material.rs`, T-058a): typed
   shader reflection (`ShaderUniformKind`/`uniform_types`, conflict errors),
   `MaterialDesc` with validated named scalar/vector/matrix parameters and
