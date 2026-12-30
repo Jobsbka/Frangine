@@ -720,6 +720,169 @@ impl RenderScene {
     }
 }
 
+/// Maximum number of point lights supported by [`RenderLighting`].
+///
+/// This is the initial bounded limit for the GLSL 120 point-light uniform arrays;
+/// larger limits require the UBO or texture extension (T-064, not-MVP).
+pub const MAX_RENDER_POINT_LIGHTS: usize = 8;
+
+/// Default ambient term so unlit sides remain visible.
+pub const DEFAULT_AMBIENT: [f32; 3] = [0.15, 0.15, 0.15];
+
+/// Default directional light direction: the unit vector along `[1.0, 1.0, 1.0]`.
+pub const DEFAULT_LIGHT_DIRECTION: [f32; 3] = [0.577_350_3, 0.577_350_3, 0.577_350_3];
+
+/// Default directional light colour (white).
+pub const DEFAULT_DIRECTION_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// A point light source in world space.
+///
+/// `position` is the light position, `color` is the linear RGB contribution
+/// (`0..=1`; the intensity is folded into the colour by the caller), and
+/// `range` is the distance at which the smooth quadratic falloff
+/// `max(0, 1 - dist / range)^2` reaches zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointLight {
+    /// World-space light position.
+    pub position: [f32; 3],
+    /// Linear RGB contribution of the light (finite, each component `>= 0`).
+    pub color: [f32; 3],
+    /// Finite range `> 0` in world units.
+    pub range: f32,
+}
+
+impl Default for PointLight {
+    /// A disabled point light: black colour and unit range.
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            color: [0.0; 3],
+            range: 1.0,
+        }
+    }
+}
+
+/// Complete dynamic lighting state: ambient, one directional light, and up to
+/// [`MAX_RENDER_POINT_LIGHTS`] point lights.
+///
+/// The default matches the previous fixed-function lighting (no point lights).
+/// `direction` follows the shader Lambert semantics: it is normalized and
+/// dotted with the surface normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderLighting {
+    /// Ambient term added to every lit fragment.
+    pub ambient: [f32; 3],
+    /// Directional light direction (normalized at upload).
+    pub direction: [f32; 3],
+    /// Directional light colour.
+    pub direction_color: [f32; 3],
+    /// Point light slots; only the first `point_light_count` are active.
+    pub point_lights: [PointLight; MAX_RENDER_POINT_LIGHTS],
+    /// Number of active point lights (`<= MAX_RENDER_POINT_LIGHTS`).
+    pub point_light_count: u8,
+}
+
+impl Default for RenderLighting {
+    /// Default matches the previous fixed-function lighting (0 point lights).
+    fn default() -> Self {
+        Self {
+            ambient: DEFAULT_AMBIENT,
+            direction: DEFAULT_LIGHT_DIRECTION,
+            direction_color: DEFAULT_DIRECTION_COLOR,
+            point_lights: [PointLight::default(); MAX_RENDER_POINT_LIGHTS],
+            point_light_count: 0,
+        }
+    }
+}
+
+impl RenderLighting {
+    /// Create the default lighting state (previous directional/ambient, no point lights).
+    #[must_use]
+    pub fn new_default() -> Self {
+        Self::default()
+    }
+
+    /// Validate the ambient, direction, direction colour, point light count, and
+    /// every active point light.
+    ///
+    /// Ambient and direction colour must be finite and `>= 0`; the direction must
+    /// be finite and non-zero (it is normalized by [`Self::normalized_direction`]);
+    /// every active point light needs a finite position, a finite `color >= 0`,
+    /// and a finite `range > 0`. Inactive point light slots are not validated.
+    pub fn validate(&self) -> Result<(), String> {
+        for value in &self.ambient {
+            if !value.is_finite() || *value < 0.0 {
+                return Err("ambient must be finite and >= 0".into());
+            }
+        }
+        if normalize_direction(self.direction).is_none() {
+            return Err("direction must be finite and non-zero".into());
+        }
+        for value in &self.direction_color {
+            if !value.is_finite() || *value < 0.0 {
+                return Err("direction_color must be finite and >= 0".into());
+            }
+        }
+        if usize::from(self.point_light_count) > MAX_RENDER_POINT_LIGHTS {
+            return Err(format!(
+                "point light count {} exceeds the limit {MAX_RENDER_POINT_LIGHTS}",
+                self.point_light_count
+            ));
+        }
+        for index in 0..usize::from(self.point_light_count) {
+            validate_point_light(&self.point_lights[index])?;
+        }
+        Ok(())
+    }
+
+    /// The normalized `direction`, or `None` when it is zero or non-finite.
+    #[must_use]
+    pub fn normalized_direction(&self) -> Option<[f32; 3]> {
+        normalize_direction(self.direction)
+    }
+
+    /// Add a point light in the first free slot, making it active.
+    ///
+    /// The light must pass [`validate_point_light`]; once added it is active
+    /// because `point_light_count` is advanced.
+    pub fn with_point_light(&mut self, light: PointLight) -> Result<(), String> {
+        if self.point_light_count >= MAX_RENDER_POINT_LIGHTS as u8 {
+            return Err(format!(
+                "point light count {} exceeds the limit {MAX_RENDER_POINT_LIGHTS}",
+                self.point_light_count
+            ));
+        }
+        validate_point_light(&light)?;
+        self.point_lights[self.point_light_count as usize] = light;
+        self.point_light_count += 1;
+        Ok(())
+    }
+}
+
+/// Validate one point light: finite position, finite `color >= 0`, finite `range > 0`.
+fn validate_point_light(light: &PointLight) -> Result<(), String> {
+    for value in &light.position {
+        if !value.is_finite() {
+            return Err("point light position must be finite".into());
+        }
+    }
+    for value in &light.color {
+        if !value.is_finite() || *value < 0.0 {
+            return Err("point light color must be finite and >= 0".into());
+        }
+    }
+    if !light.range.is_finite() || light.range <= 0.0 {
+        return Err("point light range must be finite and > 0".into());
+    }
+    Ok(())
+}
+
+/// Normalize a direction vector; `None` when the vector is zero or non-finite.
+#[must_use]
+pub fn normalize_direction(direction: Vec3) -> Option<Vec3> {
+    normalize(direction)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawCommand {
     SetRenderTarget(Option<ResourceHandle>),
@@ -743,6 +906,11 @@ pub enum DrawCommand {
         model: Mat4,
         index_count: u32,
     },
+    /// Set the dynamic lighting state for subsequent lit draws.
+    ///
+    /// The state persists until the next `SetLighting` command; renderers keep the
+    /// default lighting on creation and do not reset it on `begin_frame`.
+    SetLighting(RenderLighting),
     /// Draw a GPU-skinned mesh with a joint palette handle.
     ///
     /// `mesh` and `palette` must have been uploaded with the skinned resource methods;
@@ -766,6 +934,7 @@ pub enum CommandBufferError {
     NonFiniteColor,
     InvalidDepth,
     InvalidIndexCount,
+    InvalidLighting,
 }
 impl fmt::Display for CommandBufferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -838,6 +1007,11 @@ impl CommandBuffer {
                 }
             }
             DrawCommand::SetRenderTarget(_) => {}
+            DrawCommand::SetLighting(lighting) => {
+                if lighting.validate().is_err() {
+                    return Err(CommandBufferError::InvalidLighting);
+                }
+            }
         }
         self.commands.push(command);
         Ok(())
@@ -1682,5 +1856,168 @@ mod tests {
             TransformError::NonFiniteMatrix.to_string(),
             "motor pose produces a non-finite model matrix"
         );
+    }
+
+    fn lighting_point_light(position: [f32; 3], color: [f32; 3], range: f32) -> PointLight {
+        PointLight {
+            position,
+            color,
+            range,
+        }
+    }
+
+    fn lighting_with_point_light(light: PointLight, count: u8) -> RenderLighting {
+        let mut lighting = RenderLighting::default();
+        lighting.point_lights[0] = light;
+        lighting.point_light_count = count;
+        lighting
+    }
+
+    #[test]
+    fn render_lighting_default_matches_previous_fixed_function_lighting() {
+        let lighting = RenderLighting::default();
+        assert_eq!(lighting, RenderLighting::new_default());
+        assert_eq!(lighting.ambient, DEFAULT_AMBIENT);
+        assert_eq!(lighting.direction, DEFAULT_LIGHT_DIRECTION);
+        assert_eq!(lighting.direction_color, DEFAULT_DIRECTION_COLOR);
+        assert_eq!(lighting.point_light_count, 0);
+        assert!(lighting
+            .point_lights
+            .iter()
+            .all(|light| light == &PointLight::default()));
+        assert!(lighting.validate().is_ok());
+        assert!(lighting.normalized_direction().is_some());
+    }
+
+    #[test]
+    fn normalize_direction_rejects_zero_and_non_finite_and_normalizes() {
+        assert_eq!(normalize_direction([0.0; 3]), None);
+        assert_eq!(normalize_direction([f32::NAN, 0.0, 1.0]), None);
+        assert_eq!(normalize_direction([f32::INFINITY, 0.0, 1.0]), None);
+        let normalized = normalize_direction([1.0, 2.0, 2.0]).unwrap();
+        let length = (normalized[0] * normalized[0]
+            + normalized[1] * normalized[1]
+            + normalized[2] * normalized[2])
+            .sqrt();
+        assert!((length - 1.0).abs() < 1e-6, "length {length} is not unit");
+    }
+
+    #[test]
+    fn render_lighting_validate_accepts_valid_state_and_rejects_bad_inputs() {
+        assert!(RenderLighting::default().validate().is_ok());
+
+        let zero_direction = RenderLighting {
+            direction: [0.0; 3],
+            ..RenderLighting::default()
+        };
+        assert!(zero_direction.validate().is_err());
+
+        let non_finite_direction = RenderLighting {
+            direction: [f32::NAN, 0.0, 1.0],
+            ..RenderLighting::default()
+        };
+        assert!(non_finite_direction.validate().is_err());
+
+        let negative_ambient = RenderLighting {
+            ambient: [-0.1, 0.0, 0.0],
+            ..RenderLighting::default()
+        };
+        assert!(negative_ambient.validate().is_err());
+
+        let nan_ambient = RenderLighting {
+            ambient: [f32::NAN, 0.0, 0.0],
+            ..RenderLighting::default()
+        };
+        assert!(nan_ambient.validate().is_err());
+
+        let negative_direction_color = RenderLighting {
+            direction_color: [1.0, -1.0, 0.0],
+            ..RenderLighting::default()
+        };
+        assert!(negative_direction_color.validate().is_err());
+
+        let too_many = RenderLighting {
+            point_light_count: MAX_RENDER_POINT_LIGHTS as u8 + 1,
+            ..RenderLighting::default()
+        };
+        assert!(too_many.validate().is_err());
+
+        assert!(
+            lighting_with_point_light(lighting_point_light([0.0; 3], [1.0; 3], 0.0), 1)
+                .validate()
+                .is_err()
+        );
+        assert!(lighting_with_point_light(
+            lighting_point_light([0.0; 3], [-1.0, 0.0, 0.0], 1.0),
+            1
+        )
+        .validate()
+        .is_err());
+        assert!(lighting_with_point_light(
+            lighting_point_light([f32::NAN, 0.0, 0.0], [1.0; 3], 1.0),
+            1
+        )
+        .validate()
+        .is_err());
+
+        // Inactive point light slots are not validated.
+        let inactive = lighting_with_point_light(lighting_point_light([0.0; 3], [0.0; 3], 0.0), 0);
+        assert!(inactive.validate().is_ok());
+    }
+
+    #[test]
+    fn render_lighting_with_point_light_adds_active_light() {
+        let mut lighting = RenderLighting::default();
+        let light = lighting_point_light([1.0, 2.0, 3.0], [1.0, 0.5, 0.25], 10.0);
+        lighting.with_point_light(light).unwrap();
+        assert_eq!(lighting.point_light_count, 1);
+        assert_eq!(lighting.point_lights[0], light);
+        assert!(lighting.validate().is_ok());
+
+        let before = lighting;
+        assert!(lighting
+            .with_point_light(lighting_point_light([0.0; 3], [0.0; 3], 0.0))
+            .is_err());
+        assert_eq!(lighting, before);
+
+        for index in 1..MAX_RENDER_POINT_LIGHTS {
+            let light = lighting_point_light([index as f32, 0.0, 0.0], [1.0, 1.0, 1.0], 5.0);
+            lighting.with_point_light(light).unwrap();
+        }
+        assert_eq!(lighting.point_light_count, MAX_RENDER_POINT_LIGHTS as u8);
+        assert!(lighting.validate().is_ok());
+        assert!(lighting
+            .with_point_light(lighting_point_light([0.0; 3], [1.0; 3], 1.0))
+            .is_err());
+    }
+
+    #[test]
+    fn command_buffer_validates_set_lighting_without_recording_it() {
+        let mut buffer = CommandBuffer::default();
+        buffer.begin().unwrap();
+        let zero_direction = RenderLighting {
+            direction: [0.0; 3],
+            ..RenderLighting::default()
+        };
+        assert_eq!(
+            buffer.push(DrawCommand::SetLighting(zero_direction)),
+            Err(CommandBufferError::InvalidLighting)
+        );
+        assert!(buffer.commands().is_empty());
+
+        let invalid_count = RenderLighting {
+            point_light_count: MAX_RENDER_POINT_LIGHTS as u8 + 1,
+            ..RenderLighting::default()
+        };
+        assert_eq!(
+            buffer.push(DrawCommand::SetLighting(invalid_count)),
+            Err(CommandBufferError::InvalidLighting)
+        );
+        assert!(buffer.commands().is_empty());
+
+        let valid = DrawCommand::SetLighting(RenderLighting::default());
+        assert!(buffer.push(valid).is_ok());
+        assert_eq!(buffer.commands().len(), 1);
+        assert!(matches!(buffer.commands()[0], DrawCommand::SetLighting(_)));
     }
 }

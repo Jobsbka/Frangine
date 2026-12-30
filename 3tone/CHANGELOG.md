@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Dynamic lighting (`render.rs`, `shader.rs`, `platform_gl.rs`, `headless.rs`,
+  T-064): `RenderLighting`/`PointLight` (ambient + directional + up to 8
+  point lights with quadratic range falloff) and `DrawCommand::SetLighting`;
+  lit and skinned-lit GLSL 120 shaders updated with world position and point
+  light uniforms; GL and headless backends; default rendering unchanged.
 - Universal editor (`examples/editor`, EDITOR-001): runnable native GUI
   (`cargo run --example editor`) with dock panels (3D Viewport, Node Graph,
   Inspector, Console, Content Browser, Profiler), real graph execution,

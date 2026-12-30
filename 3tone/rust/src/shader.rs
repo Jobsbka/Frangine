@@ -392,12 +392,17 @@ void main() {
 ///
 /// The program keeps the [`standard_material_shader`] contract (attributes `a_position`,
 /// `a_uv`; uniforms `u_projection`, `u_view`, `u_model`, `u_albedo`, and for textured
-/// variants `u_texture`/`u_use_texture`) and adds attribute `a_normal` (`vec3`), varying
-/// `v_normal`, and the Lambert uniforms `u_light_dir`, `u_light_color`, and `u_ambient`
-/// (`vec3`). The vertex stage transforms normals with `mat3(u_model)`, which assumes a
-/// rigid model matrix (rotation and translation from GA motors, without scale). The
-/// fragment stage modulates RGB by
-/// `u_ambient + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color`.
+/// variants `u_texture`/`u_use_texture`) and adds attribute `a_normal` (`vec3`), varyings
+/// `v_normal` and `v_world_pos`, and the Lambert uniforms `u_light_dir`, `u_light_color`,
+/// and `u_ambient` (`vec3`). The vertex stage transforms normals with `mat3(u_model)`,
+/// which assumes a rigid model matrix (rotation and translation from GA motors, without
+/// scale), and passes the model-space position as `v_world_pos` for point-light
+/// attenuation. The fragment stage modulates RGB by
+/// `u_ambient + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color`
+/// plus the point-light contributions, and additionally declares the point light
+/// uniforms `u_point_pos[8]` (`vec4`, xyz + range), `u_point_color[8]` (`vec4`, rgb +
+/// 1.0), and `u_point_light_count` (`int`). The loop is the fixed GLSL 120 form
+/// `for (int i = 0; i < 8; i++) { if (i < u_point_light_count) { ... } }`.
 /// The names are `standard_lit_untextured` and `standard_lit_textured`.
 #[must_use]
 pub fn standard_material_shader_lit(use_texture: bool) -> ShaderProgram {
@@ -423,9 +428,11 @@ uniform mat4 u_view;
 uniform mat4 u_model;
 varying vec2 v_uv;
 varying vec3 v_normal;
+varying vec3 v_world_pos;
 void main() {
     v_uv = a_uv;
     v_normal = mat3(u_model) * a_normal;
+    v_world_pos = (u_model * vec4(a_position, 1.0)).xyz;
     gl_Position = u_projection * u_view * u_model * vec4(a_position, 1.0);
 }
 ";
@@ -434,19 +441,35 @@ const LIT_TEXTURED_FRAGMENT: &str = "\
 #version 120
 varying vec2 v_uv;
 varying vec3 v_normal;
+varying vec3 v_world_pos;
 uniform vec4 u_albedo;
 uniform sampler2D u_texture;
 uniform int u_use_texture;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
+uniform vec4 u_point_pos[8];
+uniform vec4 u_point_color[8];
+uniform int u_point_light_count;
 void main() {
     vec4 color = u_albedo;
     if (u_use_texture != 0) {
         color *= texture2D(u_texture, v_uv);
     }
-    float diff = max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0);
-    color.rgb *= u_ambient + diff * u_light_color;
+    vec3 lit = u_ambient
+        + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
+    for (int i = 0; i < 8; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            float diff = max(dot(normalize(v_normal), to / max(dist, 1e-5)), 0.0);
+            lit += diff * u_point_color[i].rgb * att;
+        }
+    }
+    color.rgb *= lit;
     gl_FragColor = color;
 }
 ";
@@ -455,14 +478,30 @@ const LIT_UNTEXTURED_FRAGMENT: &str = "\
 #version 120
 varying vec2 v_uv;
 varying vec3 v_normal;
+varying vec3 v_world_pos;
 uniform vec4 u_albedo;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
+uniform vec4 u_point_pos[8];
+uniform vec4 u_point_color[8];
+uniform int u_point_light_count;
 void main() {
     vec4 color = u_albedo;
-    float diff = max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0);
-    color.rgb *= u_ambient + diff * u_light_color;
+    vec3 lit = u_ambient
+        + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
+    for (int i = 0; i < 8; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            float diff = max(dot(normalize(v_normal), to / max(dist, 1e-5)), 0.0);
+            lit += diff * u_point_color[i].rgb * att;
+        }
+    }
+    color.rgb *= lit;
     gl_FragColor = color;
 }
 ";
@@ -478,9 +517,12 @@ void main() {
 /// fallback for zero-length blends), and `u_model` is applied exactly once in both the
 /// normal (`mat3(u_model)`) and clip position (`u_projection * u_view * u_model`). Joint
 /// indices are clamped to the palette range so malformed vertex attributes cannot cause
-/// out-of-bounds uniform fetches. Fragment lighting and texture handling are identical to
-/// [`standard_material_shader_lit`]. The names are `standard_skinned_lit_untextured` and
-/// `standard_skinned_lit_textured`.
+/// out-of-bounds uniform fetches. The shared vertex and fragment also pass the
+/// model-space position as the `v_world_pos` varying for point-light attenuation and
+/// declare the point light uniforms `u_point_pos[8]`, `u_point_color[8]`,
+/// and `u_point_light_count` (`int`). Fragment lighting and texture handling are
+/// identical to [`standard_material_shader_lit`]. The names are
+/// `standard_skinned_lit_untextured` and `standard_skinned_lit_textured`.
 #[must_use]
 pub fn standard_material_shader_skinned_lit(use_texture: bool) -> ShaderProgram {
     let (name, fragment) = if use_texture {
@@ -508,6 +550,7 @@ uniform mat4 u_model;
 uniform mat4 u_bone[64];
 varying vec2 v_uv;
 varying vec3 v_normal;
+varying vec3 v_world_pos;
 void main() {
     v_uv = a_uv;
     mat4 m0 = u_bone[int(clamp(a_joints.x, 0.0, 63.0))];
@@ -527,6 +570,7 @@ void main() {
         ? normalize(blended_normal)
         : vec3(0.0, 1.0, 0.0);
     v_normal = mat3(u_model) * skinned_normal;
+    v_world_pos = (u_model * vec4(skinned.xyz, 1.0)).xyz;
     gl_Position = u_projection * u_view * u_model * vec4(skinned.xyz, 1.0);
 }
 ";
@@ -975,6 +1019,9 @@ mod tests {
                 "u_light_color".to_owned(),
                 "u_light_dir".to_owned(),
                 "u_model".to_owned(),
+                "u_point_color".to_owned(),
+                "u_point_light_count".to_owned(),
+                "u_point_pos".to_owned(),
                 "u_projection".to_owned(),
                 "u_view".to_owned(),
             ]
@@ -983,12 +1030,26 @@ mod tests {
         assert!(untextured
             .vertex
             .contains("v_normal = mat3(u_model) * a_normal;"));
+        assert!(untextured.vertex.contains("varying vec3 v_world_pos;"));
+        assert!(untextured
+            .vertex
+            .contains("v_world_pos = (u_model * vec4(a_position, 1.0)).xyz;"));
         assert!(untextured
             .fragment
             .contains("normalize(v_normal), normalize(u_light_dir)"));
+        assert!(untextured.fragment.contains("uniform vec4 u_point_pos[8];"));
+        assert!(untextured.fragment.contains("uniform vec4 u_point_color[8];"));
+        assert!(untextured.fragment.contains("uniform int u_point_light_count;"));
+        assert!(untextured.fragment.contains("for (int i = 0; i < 8; i++)"));
         assert!(untextured
             .fragment
-            .contains("color.rgb *= u_ambient + diff * u_light_color;"));
+            .contains("if (i < u_point_light_count)"));
+        assert!(untextured.fragment.contains("float att = max(0.0, 1.0 - dist / range);"));
+        assert!(untextured.fragment.contains("att = att * att;"));
+        assert!(untextured
+            .fragment
+            .contains("vec3 to = u_point_pos[i].xyz - v_world_pos;"));
+        assert!(untextured.fragment.contains("color.rgb *= lit;"));
         assert!(!untextured.fragment.contains("texture2D"));
         assert!(!untextured.fragment.contains("u_texture"));
 
@@ -1012,6 +1073,9 @@ mod tests {
                 "u_light_color".to_owned(),
                 "u_light_dir".to_owned(),
                 "u_model".to_owned(),
+                "u_point_color".to_owned(),
+                "u_point_light_count".to_owned(),
+                "u_point_pos".to_owned(),
                 "u_projection".to_owned(),
                 "u_texture".to_owned(),
                 "u_use_texture".to_owned(),
@@ -1022,7 +1086,12 @@ mod tests {
         assert!(textured.fragment.contains("u_use_texture != 0"));
         assert!(textured
             .fragment
-            .contains("color.rgb *= u_ambient + diff * u_light_color;"));
+            .contains("uniform vec4 u_point_pos[8];"));
+        assert!(textured
+            .fragment
+            .contains("uniform vec4 u_point_color[8];"));
+        assert!(textured.fragment.contains("uniform int u_point_light_count;"));
+        assert!(textured.fragment.contains("color.rgb *= lit;"));
     }
 
     #[test]
@@ -1365,6 +1434,9 @@ void main() {
                 ("u_light_color".to_owned(), ShaderUniformKind::Vec3),
                 ("u_light_dir".to_owned(), ShaderUniformKind::Vec3),
                 ("u_model".to_owned(), ShaderUniformKind::Mat4),
+                ("u_point_color".to_owned(), ShaderUniformKind::Vec4),
+                ("u_point_light_count".to_owned(), ShaderUniformKind::Int),
+                ("u_point_pos".to_owned(), ShaderUniformKind::Vec4),
                 ("u_projection".to_owned(), ShaderUniformKind::Mat4),
                 ("u_view".to_owned(), ShaderUniformKind::Mat4),
             ]
@@ -1379,6 +1451,9 @@ void main() {
                 ("u_light_color".to_owned(), ShaderUniformKind::Vec3),
                 ("u_light_dir".to_owned(), ShaderUniformKind::Vec3),
                 ("u_model".to_owned(), ShaderUniformKind::Mat4),
+                ("u_point_color".to_owned(), ShaderUniformKind::Vec4),
+                ("u_point_light_count".to_owned(), ShaderUniformKind::Int),
+                ("u_point_pos".to_owned(), ShaderUniformKind::Vec4),
                 ("u_projection".to_owned(), ShaderUniformKind::Mat4),
                 ("u_texture".to_owned(), ShaderUniformKind::Sampler2D),
                 ("u_use_texture".to_owned(), ShaderUniformKind::Int),
@@ -1415,6 +1490,9 @@ void main() {
                 "u_light_color".to_owned(),
                 "u_light_dir".to_owned(),
                 "u_model".to_owned(),
+                "u_point_color".to_owned(),
+                "u_point_light_count".to_owned(),
+                "u_point_pos".to_owned(),
                 "u_projection".to_owned(),
                 "u_view".to_owned(),
             ]
@@ -1446,6 +1524,9 @@ void main() {
                 "u_light_color".to_owned(),
                 "u_light_dir".to_owned(),
                 "u_model".to_owned(),
+                "u_point_color".to_owned(),
+                "u_point_light_count".to_owned(),
+                "u_point_pos".to_owned(),
                 "u_projection".to_owned(),
                 "u_texture".to_owned(),
                 "u_use_texture".to_owned(),
@@ -1489,11 +1570,23 @@ void main() {
             .vertex
             .contains("gl_Position = u_projection * u_view * u_model * vec4(skinned.xyz, 1.0);"));
         assert!(program
+            .vertex
+            .contains("varying vec3 v_world_pos;"));
+        assert!(program
+            .vertex
+            .contains("v_world_pos = (u_model * vec4(skinned.xyz, 1.0)).xyz;"));
+        assert!(program
             .fragment
             .contains("normalize(v_normal), normalize(u_light_dir)"));
         assert!(program
             .fragment
-            .contains("color.rgb *= u_ambient + diff * u_light_color;"));
+            .contains("color.rgb *= lit;"));
+        assert!(program
+            .fragment
+            .contains("uniform vec4 u_point_pos[8];"));
+        assert!(program
+            .fragment
+            .contains("for (int i = 0; i < 8; i++)"));
     }
 
     #[test]

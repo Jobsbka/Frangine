@@ -21,8 +21,9 @@ use std::ptr;
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::Motor;
 use crate::render::{
-    identity, motor_to_palette_matrix, skinned_max_joint_used, validate_skinned_mesh, DrawCommand,
-    Mat4, Material, Renderer,
+    identity, motor_to_palette_matrix, normalize_direction, skinned_max_joint_used,
+    validate_skinned_mesh, DrawCommand, Mat4, Material, RenderLighting, Renderer,
+    MAX_RENDER_POINT_LIGHTS,
 };
 use crate::resource::ResourceHandle;
 use crate::shader::{
@@ -72,10 +73,6 @@ const GL_MAX_VERTEX_UNIFORM_COMPONENTS: u32 = 0x8B4A;
 const SKINNED_UNIFORM_RESERVED_COMPONENTS: usize = 64;
 /// Default directional light direction: `normalize([1, 1, 1])`.
 const DEFAULT_LIGHT_DIR: [f32; 3] = [0.577_350_3, 0.577_350_3, 0.577_350_3];
-/// Default directional light colour (white).
-const DEFAULT_LIGHT_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
-/// Default ambient term so unlit sides remain visible.
-const DEFAULT_AMBIENT: [f32; 3] = [0.15, 0.15, 0.15];
 
 #[cfg(target_os = "windows")]
 #[link(name = "opengl32")]
@@ -285,6 +282,7 @@ struct ShaderApi {
     uniform_matrix_4fv: unsafe extern "system" fn(c_int, c_int, u8, *const f32),
     uniform_4f: unsafe extern "system" fn(c_int, f32, f32, f32, f32),
     uniform_3f: unsafe extern "system" fn(c_int, f32, f32, f32),
+    uniform_4fv: unsafe extern "system" fn(c_int, c_int, *const f32),
     uniform_2f: unsafe extern "system" fn(c_int, f32, f32),
     uniform_1i: unsafe extern "system" fn(c_int, c_int),
     vertex_attrib_pointer: unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void),
@@ -344,6 +342,10 @@ impl ShaderApi {
                 "glUniform3f",
                 unsafe extern "system" fn(c_int, f32, f32, f32)
             ),
+            uniform_4fv: load_proc!(
+                "glUniform4fv",
+                unsafe extern "system" fn(c_int, c_int, *const f32)
+            ),
             uniform_2f: load_proc!("glUniform2f", unsafe extern "system" fn(c_int, f32, f32)),
             uniform_1i: load_proc!("glUniform1i", unsafe extern "system" fn(c_int, c_int)),
             vertex_attrib_pointer: load_proc!(
@@ -378,6 +380,9 @@ struct GlShaderProgram {
     u_light_dir: c_int,
     u_light_color: c_int,
     u_ambient: c_int,
+    u_point_pos: c_int,
+    u_point_color: c_int,
+    u_point_light_count: c_int,
     a_position: c_int,
     a_uv: c_int,
     a_normal: c_int,
@@ -538,15 +543,26 @@ fn resolve_shader_locations(
         } else {
             (-1, -1)
         };
-        let (u_light_dir, u_light_color, u_ambient, a_normal) = if lit {
+        let (
+            u_light_dir,
+            u_light_color,
+            u_ambient,
+            u_point_pos,
+            u_point_color,
+            u_point_light_count,
+            a_normal,
+        ) = if lit {
             (
                 (api.get_uniform_location)(program, b"u_light_dir\0".as_ptr().cast()),
                 (api.get_uniform_location)(program, b"u_light_color\0".as_ptr().cast()),
                 (api.get_uniform_location)(program, b"u_ambient\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_point_pos\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_point_color\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_point_light_count\0".as_ptr().cast()),
                 (api.get_attrib_location)(program, b"a_normal\0".as_ptr().cast()),
             )
         } else {
-            (-1, -1, -1, -1)
+            (-1, -1, -1, -1, -1, -1, -1)
         };
         let (u_bone, a_joints, a_weights) = if skinned {
             (
@@ -566,7 +582,13 @@ fn resolve_shader_locations(
             && a_position >= 0
             && (!textured || (u_texture >= 0 && u_use_texture >= 0 && a_uv >= 0))
             && (!lit
-                || (u_light_dir >= 0 && u_light_color >= 0 && u_ambient >= 0 && a_normal >= 0))
+                || (u_light_dir >= 0
+                    && u_light_color >= 0
+                    && u_ambient >= 0
+                    && u_point_pos >= 0
+                    && u_point_color >= 0
+                    && u_point_light_count >= 0
+                    && a_normal >= 0))
             && (!skinned || (u_bone >= 0 && a_joints >= 0 && a_weights >= 0));
         if !valid {
             (api.delete_program)(program);
@@ -585,6 +607,9 @@ fn resolve_shader_locations(
             u_light_dir,
             u_light_color,
             u_ambient,
+            u_point_pos,
+            u_point_color,
+            u_point_light_count,
             a_position,
             a_uv,
             a_normal,
@@ -1508,6 +1533,49 @@ fn write_palette_matrices(palette: &[Motor], out: &mut [f32]) -> Result<(), Stri
     Ok(())
 }
 
+/// Packed point-light uniforms for the GLSL 120 lit/skinned programs.
+///
+/// `positions[i]` is `[x, y, z, range]` and `colors[i]` is `[r, g, b, 1.0]` for
+/// active lights; inactive slots are zeroed. `direction` is normalized; if the
+/// lighting state was not validated (the command path validates), the default
+/// direction is used as a safe fallback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PackedLighting {
+    pub ambient: [f32; 3],
+    pub direction: [f32; 3],
+    pub direction_color: [f32; 3],
+    pub point_positions: [f32; MAX_RENDER_POINT_LIGHTS * 4],
+    pub point_colors: [f32; MAX_RENDER_POINT_LIGHTS * 4],
+    pub point_light_count: c_int,
+}
+
+/// Convert a validated [`RenderLighting`] into packed GL uniform arrays.
+pub(crate) fn pack_lighting(lighting: &RenderLighting) -> PackedLighting {
+    let direction = normalize_direction(lighting.direction).unwrap_or(DEFAULT_LIGHT_DIR);
+    let mut point_positions = [0.0_f32; MAX_RENDER_POINT_LIGHTS * 4];
+    let mut point_colors = [0.0_f32; MAX_RENDER_POINT_LIGHTS * 4];
+    let count = usize::from(lighting.point_light_count).min(MAX_RENDER_POINT_LIGHTS);
+    for (index, light) in lighting.point_lights.iter().take(count).enumerate() {
+        let base = index * 4;
+        point_positions[base] = light.position[0];
+        point_positions[base + 1] = light.position[1];
+        point_positions[base + 2] = light.position[2];
+        point_positions[base + 3] = light.range;
+        point_colors[base] = light.color[0];
+        point_colors[base + 1] = light.color[1];
+        point_colors[base + 2] = light.color[2];
+        point_colors[base + 3] = 1.0;
+    }
+    PackedLighting {
+        ambient: lighting.ambient,
+        direction,
+        direction_color: lighting.direction_color,
+        point_positions,
+        point_colors,
+        point_light_count: count as c_int,
+    }
+}
+
 /// Renderer state shared by WGL and GLX contexts. Native context objects stay in the
 /// platform modules; the `unsafe` calls inside this type are valid while that context is
 /// current on the calling thread.
@@ -1525,6 +1593,7 @@ pub struct GlRenderer {
     ui_shader: UiShaderState,
     view: Mat4,
     projection: Mat4,
+    lighting: RenderLighting,
 }
 
 impl Default for GlRenderer {
@@ -1557,6 +1626,7 @@ impl GlRenderer {
             ui_shader: UiShaderState::Unloaded,
             view: identity(),
             projection: identity(),
+            lighting: RenderLighting::default(),
         }
     }
 
@@ -1614,24 +1684,36 @@ impl GlRenderer {
             material.albedo[3],
         );
         if lit {
+            let packed = pack_lighting(&self.lighting);
             (api.uniform_3f)(
                 program.u_light_dir,
-                DEFAULT_LIGHT_DIR[0],
-                DEFAULT_LIGHT_DIR[1],
-                DEFAULT_LIGHT_DIR[2],
+                packed.direction[0],
+                packed.direction[1],
+                packed.direction[2],
             );
             (api.uniform_3f)(
                 program.u_light_color,
-                DEFAULT_LIGHT_COLOR[0],
-                DEFAULT_LIGHT_COLOR[1],
-                DEFAULT_LIGHT_COLOR[2],
+                packed.direction_color[0],
+                packed.direction_color[1],
+                packed.direction_color[2],
             );
             (api.uniform_3f)(
                 program.u_ambient,
-                DEFAULT_AMBIENT[0],
-                DEFAULT_AMBIENT[1],
-                DEFAULT_AMBIENT[2],
+                packed.ambient[0],
+                packed.ambient[1],
+                packed.ambient[2],
             );
+            (api.uniform_4fv)(
+                program.u_point_pos,
+                MAX_RENDER_POINT_LIGHTS as c_int,
+                packed.point_positions.as_ptr(),
+            );
+            (api.uniform_4fv)(
+                program.u_point_color,
+                MAX_RENDER_POINT_LIGHTS as c_int,
+                packed.point_colors.as_ptr(),
+            );
+            (api.uniform_1i)(program.u_point_light_count, packed.point_light_count);
         }
         if let Some(texture_id) = texture {
             glBindTexture(GL_TEXTURE_2D, texture_id);
@@ -1879,6 +1961,12 @@ impl Renderer for GlRenderer {
                     DrawCommand::SetCamera { view, projection } => {
                         self.view = view;
                         self.projection = projection;
+                    }
+                    DrawCommand::SetLighting(lighting) => {
+                        lighting
+                            .validate()
+                            .map_err(|error| format!("invalid lighting: {error}"))?;
+                        self.lighting = lighting;
                     }
                     DrawCommand::SetViewport {
                         x,
@@ -2740,5 +2828,73 @@ mod tests {
         assert!(build_skinned_mesh_data(&skinned_mesh(true), &bad_weights)
             .unwrap_err()
             .contains("vertex 2"));
+    }
+
+    #[test]
+    fn pack_lighting_default_matches_previous_constants() {
+        let packed = pack_lighting(&RenderLighting::default());
+        let default = RenderLighting::default();
+        let expected_dir = crate::render::normalize_direction(DEFAULT_LIGHT_DIR).unwrap();
+        assert_eq!(packed.ambient, default.ambient);
+        assert_eq!(packed.direction, expected_dir);
+        assert_eq!(packed.direction_color, default.direction_color);
+        assert_eq!(packed.point_light_count, 0);
+        assert_eq!(
+            packed.point_positions,
+            [0.0_f32; MAX_RENDER_POINT_LIGHTS * 4]
+        );
+        assert_eq!(packed.point_colors, [0.0_f32; MAX_RENDER_POINT_LIGHTS * 4]);
+        // RenderLighting defaults must stay in sync with the GL constants.
+        assert_eq!(default.ambient, [0.15, 0.15, 0.15]);
+        assert_eq!(default.direction, DEFAULT_LIGHT_DIR);
+        assert_eq!(default.direction_color, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn pack_lighting_packs_active_point_lights_and_normalizes_direction() {
+        let mut lighting = RenderLighting {
+            direction: [2.0, 0.0, 0.0],
+            ambient: [0.1, 0.2, 0.3],
+            direction_color: [0.4, 0.5, 0.6],
+            ..RenderLighting::default()
+        };
+        lighting
+            .with_point_light(crate::render::PointLight {
+                position: [1.0, 2.0, 3.0],
+                color: [0.7, 0.8, 0.9],
+                range: 5.0,
+            })
+            .unwrap();
+        let packed = pack_lighting(&lighting);
+        assert_eq!(packed.direction, [1.0, 0.0, 0.0]);
+        assert_eq!(packed.ambient, [0.1, 0.2, 0.3]);
+        assert_eq!(packed.direction_color, [0.4, 0.5, 0.6]);
+        assert_eq!(packed.point_light_count, 1);
+        assert_eq!(&packed.point_positions[0..4], &[1.0, 2.0, 3.0, 5.0]);
+        assert_eq!(&packed.point_colors[0..4], &[0.7, 0.8, 0.9, 1.0]);
+        assert_eq!(&packed.point_positions[4..8], &[0.0; 4]);
+        assert_eq!(&packed.point_colors[4..8], &[0.0; 4]);
+    }
+
+    #[test]
+    fn pack_lighting_ignores_inactive_slots_and_clamps_count() {
+        let mut lighting = RenderLighting::default();
+        lighting.point_lights[0] = crate::render::PointLight {
+            position: [9.0, 9.0, 9.0],
+            color: [1.0, 1.0, 1.0],
+            range: 2.0,
+        };
+        // count is 0, so slot must not be packed
+        let packed = pack_lighting(&lighting);
+        assert_eq!(packed.point_light_count, 0);
+        assert_eq!(packed.point_positions[0], 0.0);
+
+        lighting.point_light_count = MAX_RENDER_POINT_LIGHTS as u8;
+        let packed = pack_lighting(&lighting);
+        assert_eq!(
+            packed.point_light_count,
+            MAX_RENDER_POINT_LIGHTS as c_int
+        );
+        assert_eq!(&packed.point_positions[0..4], &[9.0, 9.0, 9.0, 2.0]);
     }
 }

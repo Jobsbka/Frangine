@@ -1,6 +1,41 @@
 # T-064 — Динамический свет: несколько point/directional источников в GL/CPU pipeline
 
-Статус: todo (готово к передаче бесплатному субагенту 30.12.2026 15:30). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Исполнитель: `opencode/iceman-free` (после неудач на free/Groq/OpenRouter),
+получено ~16:24, возвращено 16:31 GMT+3 (7 мин фактической доработки;
+частичный каркас ранее писался T-064 на flint до лимита).
+
+## Результат приёмки (T-064)
+- `render.rs`: `MAX_RENDER_POINT_LIGHTS=8`, `PointLight`, `RenderLighting`
+  (ambient/direction/direction_color + `[PointLight;8]` + count; Default =
+  прежнее освещение, 0 point; validate/normalized_direction/with_point_light),
+  `DrawCommand::SetLighting` + `CommandBufferError::InvalidLighting`
+  (валидация до добавления команды, состояние сохраняется до следующего
+  SetLighting); тесты 42 passed.
+- `shader.rs`: lit и skinned-lit (textured/untextured) GLSL 120:
+  `varying v_world_pos`, `u_point_pos[8]` vec4 (xyz+range),
+  `u_point_color[8]` vec4 (rgb), `u_point_light_count` int; фиксированный
+  цикл 0..8 с `if (i < count)`, затухание `max(0,1-dist/range)^2`,
+  diffuse; ambient+directional+points; unlit не затронут; reflection/тесты
+  20 passed.
+- `platform_gl.rs`: `lighting: RenderLighting` в GlRenderer (default, не
+  сбрасывается в begin_frame); загрузка uniform locations point-lights для
+  lit/skinned, `glUniform4fv` в ShaderApi, `pack_lighting` helper + тесты;
+  `SetLighting` в submit с валидацией; загрузка массивов/счёта в
+  bind_shader_draw_state; тесты 14 passed.
+- `headless.rs`: хранение/валидация/применение SetLighting, getter, тесты
+  19 passed.
+- Проверки: `cargo check` ok, `cargo build --bin threetone` ok,
+  `native-render-check` ok (default путь без SetLighting: center
+  rgba(64,255,64,255), corner rgba(5,5,13,255)); `cargo test --lib` —
+  900 passed, 2 failed только в чужих незавершённых FBX-тестах T-062d
+  (`control_point_indices_uv_split_and_fan`,
+  `skin_synthetic_file_with_uv_split_fan_two_clusters`); clippy в изменённых
+  T-064 участках чист (остаются чужие fbx.rs и старый UiShaderState lint).
+- Риски/замечания: лимит 8 point lights — начальный bounded-лимит GLSL 120
+  (расширение UBO/texture/больше источников — отдельная задача); point lights
+  только в lit/skinned lit (unlit/fixed-function не получают); визуальная
+  проверка нескольких источников в сцене — при интеграции DEMO-003/позже.
 Основание: обратная связь владельца по DEMO-002/003 (динамический свет:
 факелы/лампы/день-ночь), `docs/ANIMATION_RESEARCH.md` (не-MVP), T-049
 (`ga_lighting.rs` CPU GA-освещение — эталон), T-032/T-074 (lit/skinned GL

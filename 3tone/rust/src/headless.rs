@@ -20,7 +20,7 @@ use crate::platform::{
 use crate::profile::AudioStatsCell;
 use crate::render::{
     skinned_max_joint_used, validate_skinned_mesh, validate_skinned_palette, CommandBuffer,
-    DrawCommand, Material, RenderScene, Renderer,
+    DrawCommand, Material, RenderLighting, RenderScene, Renderer,
 };
 use crate::resource::ResourceHandle;
 use crate::skinning::SkinWeights;
@@ -49,6 +49,7 @@ pub struct HeadlessRenderer {
     render_targets: BTreeMap<ResourceHandle, [u32; 2]>,
     skinned_meshes: BTreeMap<ResourceHandle, HeadlessSkinnedMesh>,
     palettes: BTreeMap<ResourceHandle, HeadlessPalette>,
+    lighting: RenderLighting,
 }
 
 impl HeadlessRenderer {
@@ -71,6 +72,11 @@ impl HeadlessRenderer {
     pub fn viewport(&self) -> Option<[u32; 2]> {
         self.viewport
     }
+    /// The current lighting state (default when no `SetLighting` was submitted).
+    #[must_use]
+    pub fn lighting(&self) -> &RenderLighting {
+        &self.lighting
+    }
     pub fn reset(&mut self) {
         self.frames = 0;
         self.commands.clear();
@@ -81,6 +87,7 @@ impl HeadlessRenderer {
         self.render_targets.clear();
         self.skinned_meshes.clear();
         self.palettes.clear();
+        self.lighting = RenderLighting::default();
     }
 
     #[must_use]
@@ -113,6 +120,15 @@ impl Renderer for HeadlessRenderer {
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String> {
         if self.viewport.is_none() {
             return Err("submit outside of a frame".into());
+        }
+        // Validate SetLighting commands before applying any of them so an invalid
+        // command leaves the lighting state unchanged.
+        for command in commands {
+            if let DrawCommand::SetLighting(lighting) = command {
+                lighting
+                    .validate()
+                    .map_err(|error| format!("invalid lighting: {error}"))?;
+            }
         }
         for command in commands {
             match command {
@@ -167,6 +183,9 @@ impl Renderer for HeadlessRenderer {
                             palette_data.joint_count, mesh_data.max_joint_used
                         ));
                     }
+                }
+                DrawCommand::SetLighting(lighting) => {
+                    self.lighting = *lighting;
                 }
                 _ => {}
             }
@@ -1383,5 +1402,73 @@ mod tests {
             bindings.is_active("jump", &snapshot),
             Err(BindingError::UnknownAction)
         );
+    }
+
+    #[test]
+    fn headless_renderer_lighting_default_and_set_lighting() {
+        let mut renderer = HeadlessRenderer::default();
+        renderer.begin_frame([64, 64]).unwrap();
+        assert_eq!(*renderer.lighting(), RenderLighting::default());
+
+        let mut lighting = RenderLighting::default();
+        let light = crate::render::PointLight {
+            position: [1.0, 2.0, 3.0],
+            color: [1.0, 1.0, 1.0],
+            range: 5.0,
+        };
+        lighting.with_point_light(light).unwrap();
+        renderer
+            .submit(&[DrawCommand::SetLighting(lighting)])
+            .unwrap();
+        assert_eq!(*renderer.lighting(), lighting);
+        assert_eq!(renderer.commands().len(), 1);
+        assert!(matches!(
+            renderer.commands()[0],
+            DrawCommand::SetLighting(_)
+        ));
+        renderer.end_frame().unwrap();
+    }
+
+    #[test]
+    fn headless_renderer_rejects_invalid_set_lighting_without_mutation() {
+        let mut renderer = HeadlessRenderer::default();
+        renderer.begin_frame([64, 64]).unwrap();
+        let invalid = RenderLighting {
+            direction: [0.0; 3],
+            ..RenderLighting::default()
+        };
+        assert!(renderer
+            .submit(&[DrawCommand::SetLighting(invalid)])
+            .is_err());
+        assert_eq!(*renderer.lighting(), RenderLighting::default());
+        assert!(renderer.commands().is_empty());
+        renderer.end_frame().unwrap();
+    }
+
+    #[test]
+    fn headless_renderer_applies_last_set_lighting_across_commands() {
+        let mut renderer = HeadlessRenderer::default();
+        renderer.begin_frame([64, 64]).unwrap();
+
+        let first = RenderLighting::default();
+        let mut second = RenderLighting::default();
+        let light = crate::render::PointLight {
+            position: [0.0, 4.0, 0.0],
+            color: [0.5, 0.5, 0.5],
+            range: 2.0,
+        };
+        second.with_point_light(light).unwrap();
+        let commands = vec![
+            DrawCommand::SetLighting(first),
+            DrawCommand::SetLighting(second),
+            DrawCommand::Clear {
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+            },
+        ];
+        renderer.submit(&commands).unwrap();
+        assert_eq!(*renderer.lighting(), second);
+        assert_eq!(renderer.commands().len(), 3);
+        renderer.end_frame().unwrap();
     }
 }
