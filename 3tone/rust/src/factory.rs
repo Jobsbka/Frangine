@@ -288,7 +288,7 @@ mod tests {
             outputs: vec![PortDefinition::required("value", "number")],
             parameters: BTreeMap::new(),
         };
-        bad_key.parameters.insert("".into(), Value::Number(1.0));
+        bad_key.parameters.insert(String::new(), Value::Number(1.0));
         assert!(matches!(
             factory.register(bad_key),
             Err(FactoryError::InvalidParameter(_))

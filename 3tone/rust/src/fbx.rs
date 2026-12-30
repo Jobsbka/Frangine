@@ -5035,47 +5035,26 @@ fn parse_animation_connections(
     Ok(links)
 }
 
-fn parse_anim_curve(
-    id: i64,
-    node: &FbxNode,
-    axis: FbxAnimAxis,
-    warnings: &mut Vec<String>,
-    total_keys: &mut usize,
-) -> Result<FbxAnimationCurve, FbxError> {
-    let default = match node.child("Default") {
+fn parse_anim_default(node: &FbxNode) -> Result<f32, FbxError> {
+    match node.child("Default") {
         Some(child) => {
             let mut numeric = child.properties.iter().filter_map(FbxProperty::as_f64);
             let value = numeric.next().ok_or(FbxError::InvalidAnimationCurve)?;
             if numeric.next().is_some() {
                 return Err(FbxError::InvalidAnimationCurve);
             }
-            finite_f32(value)?
+            finite_f32(value)
         }
-        None => 0.0,
-    };
-    let times = node
-        .child("KeyTime")
-        .and_then(FbxNode::first_i64_array)
-        .ok_or(FbxError::InvalidAnimationCurve)?;
-    let values = node
-        .child("KeyValueFloat")
-        .and_then(|child| match child.properties.first() {
-            Some(FbxProperty::ArrayF32(data)) => Some(data),
-            _ => None,
-        })
-        .ok_or(FbxError::InvalidAnimationCurve)?;
-    if times.is_empty() || times.len() != values.len() {
-        return Err(FbxError::InvalidAnimationCurve);
+        None => Ok(0.0),
     }
-    if times.len() > MAX_FBX_ANIMATION_KEYS_PER_CURVE {
-        return Err(FbxError::TooManyAnimationKeys);
-    }
-    let added = total_keys
-        .checked_add(times.len())
-        .ok_or(FbxError::TooManyAnimationKeys)?;
-    if added > MAX_FBX_ANIMATION_KEYS_TOTAL {
-        return Err(FbxError::TooManyAnimationKeys);
-    }
+}
+
+struct AnimKeyAttrs<'a> {
+    flags: Option<&'a [i32]>,
+    ref_counts: Option<&'a [i32]>,
+}
+
+fn parse_anim_key_attrs(node: &FbxNode, key_count: usize) -> Result<AnimKeyAttrs<'_>, FbxError> {
     let flags = match node.child("KeyAttrFlags") {
         Some(child) => Some(
             child
@@ -5111,10 +5090,10 @@ fn parse_anim_curve(
                     .checked_add(count)
                     .ok_or(FbxError::InvalidAnimationCurve)?;
             }
-            if sum != times.len() {
+            if sum != key_count {
                 return Err(FbxError::InvalidAnimationCurve);
             }
-        } else if flags.len() != times.len() {
+        } else if flags.len() != key_count {
             return Err(FbxError::InvalidAnimationCurve);
         }
         if let Some(child) = node.child("KeyAttrDataFloat") {
@@ -5132,13 +5111,87 @@ fn parse_anim_curve(
     } else if ref_counts.is_some() || node.child("KeyAttrDataFloat").is_some() {
         return Err(FbxError::InvalidAnimationCurve);
     }
+    Ok(AnimKeyAttrs { flags, ref_counts })
+}
+
+struct AnimKeyCursor<'a> {
+    attrs: AnimKeyAttrs<'a>,
+    group_index: usize,
+    group_remaining: usize,
+    has_cubic: bool,
+    has_weighted: bool,
+}
+
+impl AnimKeyCursor<'_> {
+    fn interpolation(&mut self, index: usize) -> Result<FbxAnimInterpolation, FbxError> {
+        let Some(flags) = self.attrs.flags else {
+            return Ok(FbxAnimInterpolation::Linear);
+        };
+        let flag = if let Some(ref_counts) = self.attrs.ref_counts {
+            if self.group_remaining == 0 {
+                let count = ref_counts
+                    .get(self.group_index)
+                    .ok_or(FbxError::InvalidAnimationCurve)?;
+                self.group_remaining =
+                    usize::try_from(*count).map_err(|_| FbxError::InvalidAnimationCurve)?;
+            }
+            let value = *flags
+                .get(self.group_index)
+                .ok_or(FbxError::InvalidAnimationCurve)?;
+            self.group_remaining -= 1;
+            if self.group_remaining == 0 {
+                self.group_index = self.group_index.saturating_add(1);
+            }
+            value
+        } else {
+            flags[index]
+        };
+        parse_anim_key_flags(flag, &mut self.has_cubic, &mut self.has_weighted)
+    }
+}
+
+fn parse_anim_curve(
+    id: i64,
+    node: &FbxNode,
+    axis: FbxAnimAxis,
+    warnings: &mut Vec<String>,
+    total_keys: &mut usize,
+) -> Result<FbxAnimationCurve, FbxError> {
+    let default = parse_anim_default(node)?;
+    let times = node
+        .child("KeyTime")
+        .and_then(FbxNode::first_i64_array)
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    let values = node
+        .child("KeyValueFloat")
+        .and_then(|child| match child.properties.first() {
+            Some(FbxProperty::ArrayF32(data)) => Some(data),
+            _ => None,
+        })
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    if times.is_empty() || times.len() != values.len() {
+        return Err(FbxError::InvalidAnimationCurve);
+    }
+    if times.len() > MAX_FBX_ANIMATION_KEYS_PER_CURVE {
+        return Err(FbxError::TooManyAnimationKeys);
+    }
+    let added = total_keys
+        .checked_add(times.len())
+        .ok_or(FbxError::TooManyAnimationKeys)?;
+    if added > MAX_FBX_ANIMATION_KEYS_TOTAL {
+        return Err(FbxError::TooManyAnimationKeys);
+    }
+    let attrs = parse_anim_key_attrs(node, times.len())?;
+    let mut cursor = AnimKeyCursor {
+        attrs,
+        group_index: 0,
+        group_remaining: 0,
+        has_cubic: false,
+        has_weighted: false,
+    };
     let mut keys: Vec<FbxAnimKey> = Vec::new();
     keys.try_reserve(times.len())
         .map_err(|_| FbxError::AllocationFailed)?;
-    let mut has_cubic = false;
-    let mut has_weighted = false;
-    let mut flag_group_index: usize = 0;
-    let mut flag_group_remaining: usize = 0;
     for (index, (&ticks, &value)) in times.iter().zip(values.iter()).enumerate() {
         if ticks < 0 {
             return Err(FbxError::InvalidAnimationTime(ticks));
@@ -5149,33 +5202,9 @@ fn parse_anim_curve(
         if index > 0 && ticks <= keys[index - 1].time_ticks {
             return Err(FbxError::InvalidAnimationCurve);
         }
-        let interpolation = match flags {
-            Some(flags) => {
-                let flag = if let Some(ref_counts) = ref_counts {
-                    if flag_group_remaining == 0 {
-                        let count = ref_counts
-                            .get(flag_group_index)
-                            .ok_or(FbxError::InvalidAnimationCurve)?;
-                        flag_group_remaining =
-                            usize::try_from(*count).map_err(|_| FbxError::InvalidAnimationCurve)?;
-                    }
-                    let value = *flags
-                        .get(flag_group_index)
-                        .ok_or(FbxError::InvalidAnimationCurve)?;
-                    flag_group_remaining -= 1;
-                    if flag_group_remaining == 0 {
-                        flag_group_index = flag_group_index.saturating_add(1);
-                    }
-                    value
-                } else {
-                    flags[index]
-                };
-                parse_anim_key_flags(flag, &mut has_cubic, &mut has_weighted)?
-            }
-            None => FbxAnimInterpolation::Linear,
-        };
+        let interpolation = cursor.interpolation(index)?;
         if interpolation == FbxAnimInterpolation::Cubic {
-            has_cubic = true;
+            cursor.has_cubic = true;
         }
         keys.push(FbxAnimKey {
             time_ticks: ticks,
@@ -5184,18 +5213,18 @@ fn parse_anim_curve(
             interpolation,
         });
     }
-    if let Some(ref_counts) = ref_counts {
-        if flag_group_index != ref_counts.len() || flag_group_remaining != 0 {
+    if let Some(ref_counts) = cursor.attrs.ref_counts {
+        if cursor.group_index != ref_counts.len() || cursor.group_remaining != 0 {
             return Err(FbxError::InvalidAnimationCurve);
         }
     }
     *total_keys = added;
-    if has_cubic {
+    if cursor.has_cubic {
         warnings.push(format!(
             "animation curve {id} {axis} uses cubic interpolation; sampled with linear chord approximation"
         ));
     }
-    if has_weighted {
+    if cursor.has_weighted {
         warnings.push(format!(
             "animation curve {id} {axis} uses weighted tangents; sampled with linear chord approximation"
         ));

@@ -33,7 +33,7 @@ fn main() -> ExitCode {
 
 fn help_text() -> String {
     format!(
-        r#"3Tone — консольный инструмент движка (версия {})
+        r"3Tone — консольный инструмент движка (версия {})
 
 Использование: threetone <команда> [аргументы]
 
@@ -56,7 +56,7 @@ fn help_text() -> String {
   inspect-pack <pack.3pak>                       показать содержимое .3pak
   unpack <pack.3pak> <dir>                       распаковать .3pak в каталог
   render-audio <preset.json> <out.wav> <seconds> отрендерить аудиопресет в WAV
-  validate-audio-preset <preset.json>            проверить аудиопресет"#,
+  validate-audio-preset <preset.json>            проверить аудиопресет",
         env!("CARGO_PKG_VERSION")
     )
 }

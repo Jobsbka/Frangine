@@ -765,6 +765,12 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
     executor.register_kind("CheckerTexture", CheckerTextureKernel);
     executor.register_kind("NoiseTexture", NoiseTextureKernel);
     executor.register_kind("TextTexture", TextTextureKernel::new());
+    register_vector_kernels(executor);
+    register_quaternion_kernels(executor);
+    register_pga_kernels(executor);
+}
+
+fn register_vector_kernels(executor: &mut Executor<'_>) {
     executor.register_kind("Vector3Add", |inputs: &[Value]| match inputs {
         [Value::Vector3(a), Value::Vector3(b)] => {
             if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
@@ -824,6 +830,9 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
         }
         _ => Err("Vector3Normalize expects one vec3 input".into()),
     });
+}
+
+fn register_quaternion_kernels(executor: &mut Executor<'_>) {
     executor.register_kind("QuaternionSlerp", |inputs: &[Value]| match inputs {
         [Value::Quaternion(a), Value::Quaternion(b), Value::Number(t)] => Quaternion {
             x: a[0],
@@ -844,6 +853,9 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
         .map_err(|e| e.to_string()),
         _ => Err("QuaternionSlerp expects quaternion, quaternion, number".into()),
     });
+}
+
+fn register_pga_kernels(executor: &mut Executor<'_>) {
     executor.register_kind("ConstantMultivectorPGA", ConstantMultivectorPgaKernel);
     executor.register_kind("GeometricProductPGA", GeometricProductPgaKernel);
     executor.register_kind("WedgePGA", WedgePgaKernel);
@@ -1127,8 +1139,7 @@ mod tests {
         assert_eq!(executor.run().unwrap()[&add], vec![Value::Integer(42)]);
     }
 
-    #[test]
-    fn rejects_non_finite_and_add_contract_mismatches() {
+    fn assert_non_finite_and_gain_rejected() {
         let mut graph = Graph::new();
         let c = graph
             .add_node(Node::new("ConstantFloat", vec![], vec!["number".into()]))
@@ -1173,7 +1184,9 @@ mod tests {
         register_core_kernels(&mut executor);
         let err = executor.run().unwrap_err().to_string();
         assert!(err.contains("finite"));
+    }
 
+    fn assert_add_contract_mismatches_rejected() {
         let mut graph = Graph::new();
         let left = graph
             .add_node(Node::new("ConstantFloat", vec![], vec!["number".into()]))
@@ -1249,6 +1262,12 @@ mod tests {
         register_core_kernels(&mut executor);
         let err = executor.run().unwrap_err().to_string();
         assert!(err.contains("finite"));
+    }
+
+    #[test]
+    fn rejects_non_finite_and_add_contract_mismatches() {
+        assert_non_finite_and_gain_rejected();
+        assert_add_contract_mismatches_rejected();
     }
 
     #[test]

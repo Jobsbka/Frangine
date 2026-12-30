@@ -389,8 +389,70 @@ pub enum FbxRigError {
     AllocationFailed,
 }
 
+/// Write the verbose error variants that would make `Display::fmt` too long.
+///
+/// Returns `Ok(true)` when the variant was handled here.
+fn write_verbose_rig_error(
+    error: &FbxRigError,
+    f: &mut fmt::Formatter<'_>,
+) -> Result<bool, fmt::Error> {
+    match error {
+        FbxRigError::UnsupportedJointModel {
+            cluster,
+            model,
+            subtype,
+        } => {
+            write!(
+                f,
+                "FBX cluster {cluster} links model {model} subtype {subtype:?}"
+            )?;
+            Ok(true)
+        }
+        FbxRigError::MissingAncestorBind { model, reason } => {
+            write!(
+                f,
+                "FBX joint model {model} has no cluster and no computable bind: {reason}"
+            )?;
+            Ok(true)
+        }
+        FbxRigError::DisconnectedJointHierarchy {
+            selected,
+            reachable,
+        } => {
+            write!(
+                f,
+                "FBX joint hierarchy is disconnected: selected {selected} joints but reachable {reachable} from root"
+            )?;
+            Ok(true)
+        }
+        FbxRigError::TooManyJoints { joints, limit } => {
+            write!(
+                f,
+                "FBX rig has {joints} joints exceeding the {limit}-joint GPU palette; \
+                 use UBO/texture or JOINTS_1"
+            )?;
+            Ok(true)
+        }
+        FbxRigError::BindPoseMismatch {
+            bind_check_max_error,
+            target_bind_max_error,
+            limit,
+        } => {
+            write!(
+                f,
+                "FBX bind pose check failed (W_rest*inv_bind error {bind_check_max_error}, target bind error {target_bind_max_error}, limit {limit})"
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 impl fmt::Display for FbxRigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if write_verbose_rig_error(self, f)? {
+            return Ok(());
+        }
         match self {
             Self::Fbx(error) => write!(f, "FBX parse error: {error}"),
             Self::InvalidImportOptions(error) => write!(f, "invalid mesh import options: {error}"),
@@ -408,46 +470,25 @@ impl fmt::Display for FbxRigError {
             Self::UnknownJointModel { cluster, model } => {
                 write!(f, "FBX cluster {cluster} references unknown model {model}")
             }
-            Self::UnsupportedJointModel {
-                cluster,
-                model,
-                subtype,
-            } => write!(
-                f,
-                "FBX cluster {cluster} links model {model} subtype {subtype:?}"
-            ),
+            Self::UnsupportedJointModel { .. }
+            | Self::MissingAncestorBind { .. }
+            | Self::DisconnectedJointHierarchy { .. }
+            | Self::TooManyJoints { .. }
+            | Self::BindPoseMismatch { .. } => Ok(()),
             Self::DuplicateClusterForJoint { model } => {
                 write!(f, "multiple FBX clusters link model {model}")
             }
             Self::MissingJointCluster { model } => {
                 write!(f, "FBX joint model {model} has no cluster")
             }
-            Self::MissingAncestorBind { model, reason } => {
-                write!(
-                    f,
-                    "FBX joint model {model} has no cluster and no computable bind: {reason}"
-                )
-            }
             Self::UnknownParentModel { model, parent } => {
                 write!(f, "FBX model {model} references unknown parent {parent}")
             }
             Self::DuplicateModelId { model } => write!(f, "duplicate FBX model id {model}"),
             Self::HierarchyCycle => f.write_str("FBX joint hierarchy contains a cycle"),
-            Self::DisconnectedJointHierarchy {
-                selected,
-                reachable,
-            } => write!(
-                f,
-                "FBX joint hierarchy is disconnected: selected {selected} joints but reachable {reachable} from root"
-            ),
             Self::MultipleRootJoints { roots } => {
                 write!(f, "FBX skin selects {roots} roots; expected one")
             }
-            Self::TooManyJoints { joints, limit } => write!(
-                f,
-                "FBX rig has {joints} joints exceeding the {limit}-joint GPU palette; \
-                 use UBO/texture or JOINTS_1"
-            ),
             Self::TooManyInfluences { entries, limit } => {
                 write!(f, "FBX rig has {entries} influences over limit {limit}")
             }
@@ -474,14 +515,6 @@ impl fmt::Display for FbxRigError {
             Self::InconsistentMeshBind { cluster, max_error } => write!(
                 f,
                 "FBX cluster {cluster} bind disagrees with mesh bind (error {max_error})"
-            ),
-            Self::BindPoseMismatch {
-                bind_check_max_error,
-                target_bind_max_error,
-                limit,
-            } => write!(
-                f,
-                "FBX bind pose check failed (W_rest*inv_bind error {bind_check_max_error}, target bind error {target_bind_max_error}, limit {limit})"
             ),
             Self::UnsupportedLinkMode { cluster, mode } => {
                 write!(f, "FBX cluster {cluster} uses unsupported mode {mode}")

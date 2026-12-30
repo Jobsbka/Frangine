@@ -181,7 +181,7 @@ mod tests {
             ResourceError::GenerationExhausted { slot: exhausted } if exhausted == slot
         ));
         assert_eq!(arena.len(), 1);
-        assert_eq!(arena.slots[slot as usize].value.as_deref(), Some("value"));
+        assert_eq!(arena.slots[slot as usize].value, Some("value"));
         assert!(arena.free.is_empty());
     }
 
