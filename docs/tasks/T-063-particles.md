@@ -1,7 +1,11 @@
 # T-063 — Система частиц: детерминированная CPU-симуляция на GA/моторах
 
-Статус: todo (готово к передаче Arena Agent 30.12.2026 14:37; бесплатный
-внешний агент). P1. Основание: обратная связь владельца по DEMO-002/003
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Исполнитель: Arena Agent (внешний бесплатный, ветка
+`arena/b4801730-frangine`, коммит `6daa9f5`), запущен 30.12.2026 14:39,
+ветка запушена 15:04 GMT+3 (были повторные отклонения сервиса AI;
+файлы созданы в ветке и забраны/проверены владельцем). P1. Основание:
+обратная связь владельца по DEMO-002/003
 («система частиц … надо расширять и довозить»), `docs/DEMOS.md` DEMO-003,
 `docs/ANIMATION_RESEARCH.md` (не-MVP, production-grade).
 
@@ -118,6 +122,42 @@ math path. Рендер-билборды/интеграция в DEMO — отд
      rustfmt `rust/src/particles.rs rust/src/lib.rs`. Полные гейты не
      запускай; commit не делай; отчёт по Agents.md с временем, API/
      формулами/тестами и рисками.
+
+## Результат приёмки (T-063)
+- `particles.rs` (новый модуль, `pub mod particles;` в `lib.rs`):
+  `MAX_PARTICLES=65_536`, `DEFAULT_CAPACITY=1024`; `ParticleError`
+  (Display+Error, все `Invalid*`/`NonFiniteDelta`/`CapacityExceeded`/
+  `InvalidPose`/`InvalidConfig`); `ParticleConfig` + `validate`/`is_valid`
+  (capacity, emit_rate, burst_count, lifetime/speed/size/rotation ranges,
+  cone, jitter, gravity, drag, directions, color, seed — finite/диапазоны).
+- Собственный детерминированный SplitMix64 RNG (`next_u64`/`next_f32`,
+  диапазоны, solid-angle cone sampling, pole-safe basis; без rand/времени/
+  HashMap); `Particle { alive, position, velocity, age, lifetime, size,
+  rotation, angular_velocity, color }`; `ParticleInstance`, `UpdateStats`.
+- `ParticleSystem::new(config)` — единственная аллокация (preallocate пул
+  ровно capacity); `emit_burst`/`spawn`/`burst`, `set_emitter_pose(Motor)`
+  (GA `Motor::apply_point`/`transform_direction`), `update(dt)` (dt finite
+  >=0; paused no-op; semi-implicit Euler `v += (gravity - drag*v)*dt`,
+  `p += v*dt`; age/lifetime; интерполяция size/color/rotation; удаление
+  по lifetime; переиспользование слотов; rate accumulator; переполнение ->
+  dropped-счётчик, не паника; без аллокаций/Vec::push/String/HashMap в
+  update), `reset` (RNG/seed/accumulator/counters/paused; pose/config
+  сохраняются), `pause`/`resume`, геттеры particles/alive_count/capacity/
+  config/emitter_pose/счётчики, `fill_render_instances(&mut [ParticleInstance])`
+  без аллокаций (CapacityExceeded без частичной записи).
+- 22 теста `particles::` (валидация всех ошибок, детерминизм 1000 фикс-
+  шагов/разные seed/reset, rate 60/сек ~60, burst/переполнение/lifetime/
+  переиспользование, аналитика gravity/drag, cone/direction/pose Motor,
+  кривые size/color/rotation, fill_render_instances, capacity 4096/1000
+  шагов, NaN/Inf/negative dt, Display/Error/source);
+  `cargo test --lib particles::` — 22 passed; `cargo test --lib` — 828
+  passed; `cargo clippy --lib --tests -- -D warnings` — 0; rustfmt ok.
+- Источник: Arena Agent PR/ветка `arena/b4801730-frangine` (6daa9f5);
+  локально перенесены `particles.rs` и строка `pub mod particles;` в
+  `lib.rs`, проверено владельцем.
+- Не сделано/дальше: рендер-билборды/инстансинг/шейдер частиц и
+  интеграция в `arena_demo.rs`/DEMO-003 (T-063b — отдельная задача);
+  коллизии/материалы/JSON-сериализация — позже.
 
 ## Признаки игрушечной реализации (не принимать)
 - Заглушки/`TODO`/`unwrap()`/`expect()`/`panic!`/`unsafe`/`#[allow]`/

@@ -56,6 +56,7 @@ pub mod mesh_import;
 pub mod native;
 pub mod nodes;
 pub mod pack;
+pub mod particles;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod platform_alsa;

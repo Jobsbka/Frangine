@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Particle system (`particles.rs`, T-063, Arena Agent): deterministic
+  SplitMix64 RNG, preallocated `ParticleSystem` with allocation-free
+  `update`, GA emitter pose (`Motor::apply_point`/`transform_direction`),
+  gravity/drag integration, lifecycle/size/color/rotation curves, burst/rate
+  emission, render-instance fill helper, typed limits/errors and 22 tests.
 - Dialogue system (`dialogue.rs`, T-065): strict JSON schema via own
   `json.rs`, `DialogueGraph`/`DialogueSession`/`DialogueState` with
   conditions (`flag`/`not`/`all`/`any`/`var_compare`/`has_item`), effects
