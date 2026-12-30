@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use threetone::animation::LoopMode;
 use threetone::assets::MeshAsset;
 use threetone::audio::AudioSpec;
 use threetone::audio_graph::AudioPreset;
@@ -13,7 +14,9 @@ use threetone::audio_nodes::SineOscillator;
 use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
 use threetone::image;
+use threetone::mesh_import::MeshImportOptions;
 use threetone::native::{with_context_renderer, NativeHost, SceneApp};
+use threetone::native_asset::NativeAsset;
 use threetone::pack::{PackKind, PackReader, PackWriter};
 use threetone::platform::{platform, Platform};
 use threetone::profile::FrameProfiler;
@@ -52,6 +55,7 @@ fn help_text() -> String {
   import-texture <image> <out.3tex>              импортировать PNG/BMP/TGA в .3tex
   export-texture <in.3tex> <out.png>             экспортировать .3tex в PNG
   import-mesh <mesh.obj> <out.3msh>              импортировать OBJ в .3msh
+  import-fbx <model.fbx> <out.native.json|.3pak> импортировать FBX в native-ассет (офлайн)
   pack <out.3pak> [name=path ...]                упаковать ассеты в .3pak
   inspect-pack <pack.3pak>                       показать содержимое .3pak
   unpack <pack.3pak> <dir>                       распаковать .3pak в каталог
@@ -121,6 +125,7 @@ fn run(args: &[String]) -> Result<(), String> {
             run_import_texture(input, output)
         }
         [command, input, output] if command == "import-mesh" => run_import_mesh(input, output),
+        [command, input, output] if command == "import-fbx" => run_import_fbx(input, output),
         [command, input, output] if command == "export-texture" => {
             run_export_texture(input, output)
         }
@@ -164,6 +169,59 @@ fn run_import_mesh(input: &str, output: &str) -> Result<(), String> {
         "меш импортирован: {} вершин, {} индексов -> {output}",
         mesh.vertices.len(),
         mesh.indices.len()
+    );
+    Ok(())
+}
+
+fn run_import_fbx(input: &str, output: &str) -> Result<(), String> {
+    let data =
+        fs::read(input).map_err(|error| format!("не удалось прочитать FBX {input}: {error}"))?;
+    let stem = Path::new(input)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("fbx_asset");
+    let asset_id: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let asset_id = if asset_id.is_empty() {
+        "fbx_asset".to_owned()
+    } else {
+        asset_id
+    };
+    let asset = NativeAsset::from_fbx_bytes(
+        &data,
+        MeshImportOptions::identity(),
+        asset_id,
+        format!("Импорт FBX: {stem}"),
+        LoopMode::Loop,
+    )
+    .map_err(|error| format!("не удалось импортировать FBX {input}: {error}"))?;
+    let json = threetone::json::to_string(
+        &asset
+            .to_json_value()
+            .map_err(|error| format!("не удалось сериализовать native-ассет: {error}"))?,
+    )
+    .map_err(|error| format!("не удалось сериализовать native-ассет: {error}"))?;
+    let is_pack = Path::new(output)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("3pak"));
+    if is_pack {
+        let mut writer = PackWriter::new();
+        writer
+            .add_blob("native.json", json.into_bytes())
+            .map_err(|error| format!("не удалось добавить native-ассет в архив: {error}"))?;
+        writer
+            .write_to_file(output)
+            .map_err(|error| format!("не удалось записать архив {output}: {error}"))?;
+    } else {
+        fs::write(output, json)
+            .map_err(|error| format!("не удалось записать native-ассет {output}: {error}"))?;
+    }
+    println!(
+        "FBX импортирован в native-ассет: анимаций — {}, -> {output}",
+        asset.animations.len()
     );
     Ok(())
 }
@@ -611,6 +669,7 @@ mod tests {
             "import-texture",
             "export-texture",
             "import-mesh",
+            "import-fbx",
             "pack",
             "inspect-pack",
             "unpack",

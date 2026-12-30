@@ -205,11 +205,21 @@ native-ассетов (работает в чистом checkout без untracke
   `Idle`/`Walk`, извлечение `knight_{albedo,normal,roughness,metallic}.png`
   (1024), экспорт `examples/3d/knight_rigged.fbx` (untracked, 1.27 МБ).
 - `transfer_cat_rig.py` — перенос рига старого кота на нового
-  `котенок.fbx`: 22 кости, масштаб 0.340 м, DataTransfer весов
-  (POLYINTERP_NEAREST + geometric fallback, 0 uncovered), Idle/Walk
-  ретаргет, композит `kitten_*_fur.png` (авто-маска шерсти по тёплым
-  пикселям, 39% UV), экспорт `examples/3d/kitten_rigged.fbx` (untracked,
-  1.49 МБ); отказывается от меша-рыцаря.
+  `котенок.fbx`: 22 кости, масштаб **0.500 м** (решение владельца:
+  0.34 м слишком мелко, Котёнок должен быть примерно по колено Рыцарю;
+  колено в `rig_knight.py` — z≈0.50 м; предварительные размеры GDD
+  скорректированы), DataTransfer весов (POLYINTERP_NEAREST + geometric
+  fallback, 0 uncovered), Idle/Walk ретаргет, композит `kitten_*_fur.png`
+  (авто-маска шерсти по тёплым пикселям, 39% UV), экспорт
+  `examples/3d/kitten_rigged.fbx` (untracked, 1.49 МБ); отказывается от
+  меша-рыцаря.
+- **FBX → внутренний native-артефакт (граница импорта):** CLI
+  `threetone import-fbx <model.fbx> <out.native.json|out.3pak>` офлайн
+  конвертирует риг+анимации в `NativeAsset` (постоянные unit-scale каналы
+  Blender игнорируются, non-unit scale отклоняется); в рантайме DEMO-004
+  нельзя парсить FBX — загружаются `knight_rigged.native.json/.3pak` и
+  `kitten_rigged.native.json/.3pak` (в 3PAK blob `native.json`).
+  Третье демо (`examples/iso_rpg`) по указанию владельца не трогаем.
 - `kitten_fur_textures.py` — детерминированные (seed 20261230) бесшовные
   карты `kitten_fur_{albedo,normal,roughness}.png`, референсный атлас
   `kitten_fur_pattern.png/.json` (оранжево-белые полосы, белые грудка/

@@ -47,8 +47,9 @@ use crate::animation::{
 };
 use crate::assets::{AssetError, MeshAsset, Vertex3};
 use crate::fbx::{
-    FbxAnimInterpolation, FbxAnimation, FbxAnimationChannel, FbxAnimationCurve,
-    FbxAnimationProperty, FbxAnimationStack, FbxError, FbxHierarchy, FbxRotationOrder,
+    parse_fbx_animation, parse_fbx_hierarchy, FbxAnimInterpolation, FbxAnimation,
+    FbxAnimationChannel, FbxAnimationCurve, FbxAnimationProperty, FbxAnimationStack, FbxError,
+    FbxHierarchy, FbxRotationOrder,
 };
 use crate::fbx_rig::{parse_fbx_rig, FbxRig};
 use crate::ga::{GaError, Motor};
@@ -1911,6 +1912,28 @@ impl NativeAsset {
         Self::from_fbx_rig(&rig, asset_id, name)
     }
 
+    /// Complete offline FBX import: rig + hierarchy + animation clips in one
+    /// validated native asset. Runtime code must load the resulting native
+    /// asset instead of parsing FBX again.
+    pub fn from_fbx_bytes(
+        data: &[u8],
+        options: MeshImportOptions,
+        asset_id: impl Into<String>,
+        name: impl Into<String>,
+        loop_mode: LoopMode,
+    ) -> Result<Self, NativeAssetError> {
+        let rig = parse_fbx_rig(data, options)
+            .map_err(|error| NativeAssetError::Fbx(error.to_string()))?;
+        let mut asset = Self::from_fbx_rig(&rig, asset_id, name)?;
+        let animation =
+            parse_fbx_animation(data).map_err(|error| NativeAssetError::Fbx(error.to_string()))?;
+        let hierarchy =
+            parse_fbx_hierarchy(data).map_err(|error| NativeAssetError::Fbx(error.to_string()))?;
+        asset.animations = animations_from_fbx(&animation, &hierarchy, &rig.skeleton, loop_mode)?;
+        asset.validate()?;
+        Ok(asset)
+    }
+
     /// Build a native asset from parsed FBX animation and hierarchy data.
     ///
     /// The skeleton is imported alongside the converted animation clips; pass
@@ -1936,9 +1959,10 @@ impl NativeAsset {
 /// Each stack becomes one animation whose ID and clip name are the stack name.
 /// Model names in `hierarchy` are matched to skeleton joint names; channels
 /// for non-skeleton targets are ignored. Stacks must have exactly one layer
-/// (multi-layer blending is deferred to EDITOR-010), and scaling channels are
-/// rejected because rigid [`Motor`] transforms cannot represent non-uniform
-/// scale. Rotation channels are sampled with
+/// (multi-layer blending is deferred to EDITOR-010). Constant unit scaling
+/// channels (including Blender's baked `Lcl Scaling = 1`) are ignored because
+/// rigid [`Motor`] transforms cannot represent scale; non-unit or animated
+/// scaling channels are rejected. Rotation channels are sampled with
 /// [`FbxAnimationChannel::sample_euler_motor_at`] using each model's rotation
 /// order; translation channels are scaled by the hierarchy unit scale and
 /// composed after rotation. Key times are converted to stack-local seconds.
@@ -2067,6 +2091,9 @@ fn fbx_collect_channels<'a>(
                 }
             }
             FbxAnimationProperty::Scaling => {
+                if fbx_scaling_is_constant_unit(channel) {
+                    continue;
+                }
                 return Err(NativeAssetError::InvalidValue {
                     path,
                     reason: "канал масштаба не представим жёстким Motor".into(),
@@ -2075,6 +2102,22 @@ fn fbx_collect_channels<'a>(
         }
     }
     Ok(per_joint)
+}
+
+/// Blender bakes constant `Lcl Scaling = (1,1,1)` channels into FBX even for
+/// rigid rigs. A rigid Motor cannot represent scale, so constant unit scaling
+/// is ignored; any non-unit or animated scaling stays rejected.
+fn fbx_scaling_is_constant_unit(channel: &FbxAnimationChannel) -> bool {
+    if channel.curves.iter().all(Option::is_none) {
+        return true;
+    }
+    channel.curves.iter().flatten().all(|curve| {
+        !curve.keys.is_empty()
+            && curve
+                .keys
+                .iter()
+                .all(|key| key.value.is_finite() && (key.value - 1.0).abs() <= 1.0e-4)
+    })
 }
 
 fn fbx_joint_track(
@@ -4237,8 +4280,27 @@ mod tests {
                 property: FbxAnimationProperty::Scaling,
                 curves: [None, None, None],
             });
+        let clips = animations_from_fbx(&animation, &hierarchy, &skeleton, LoopMode::Clamp)
+            .expect("empty/unit scaling channel is ignored");
+        assert!(!clips.is_empty());
+
+        let (mut non_unit, hierarchy, skeleton) = synthetic_animation();
+        non_unit.stacks[0].layers[0]
+            .channels
+            .push(FbxAnimationChannel {
+                target_model_id: 10,
+                property: FbxAnimationProperty::Scaling,
+                curves: [
+                    Some(fbx_curve(
+                        FbxAnimAxis::X,
+                        vec![(0, 2.0, FbxAnimInterpolation::Linear)],
+                    )),
+                    None,
+                    None,
+                ],
+            });
         assert!(matches!(
-            animations_from_fbx(&animation, &hierarchy, &skeleton, LoopMode::Clamp),
+            animations_from_fbx(&non_unit, &hierarchy, &skeleton, LoopMode::Clamp),
             Err(NativeAssetError::InvalidValue { path, .. })
                 if path.contains("channels[2]")
         ));

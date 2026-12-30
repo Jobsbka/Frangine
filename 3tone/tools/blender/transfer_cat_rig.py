@@ -13,7 +13,7 @@ Options (everything after ``--``):
     --textures-dir DIR    extracted/composed texture directory
                           (default: 3tone/examples/3d)
     --texture-size N      extracted/composed map size, 256..4096 (default: 1024)
-    --target-height F     normalized height in metres (default: 0.34;
+    --target-height F     normalized height in metres (default: 0.50;
                           GDD range 0.32..0.35)
     --uv-scale F          fur detail tiling repeat across the albedo (default: 4)
     --fur-strength F      fur overlay strength 0..1 (default: 0.75)
@@ -80,7 +80,7 @@ FPS = 30
 MAX_INFLUENCES = 4
 MIN_WEIGHT = 0.005
 DIST_EPS = 0.01
-TARGET_HEIGHT_DEFAULT = 0.34
+TARGET_HEIGHT_DEFAULT = 0.50
 GDD_HEIGHT_RANGE = (0.32, 0.35)
 MAX_FBX_BYTES = 150 * 1024 * 1024
 MAX_SOURCE_VERTS = 1_500_000
@@ -187,7 +187,7 @@ def parse_args(argv: list[str]) -> dict:
                 fail(f"{arg} must be finite")
             if arg == "--target-height":
                 if not 0.20 <= value <= 0.60:
-                    fail(f"--target-height out of range 0.20..0.60: {value}")
+                    fail(f"--target-height out of range 0.20..0.80: {value}")
                 opts["target_height"] = value
             elif arg == "--uv-scale":
                 if not 0.25 <= value <= 64.0:
