@@ -1238,6 +1238,92 @@ impl Pga3d {
         checked_f32(clamped.acos())
     }
 
+    /// Intersect a ray (`origin + t * direction`, `t >= 0`) with a plane.
+    ///
+    /// Returns `(point, t)`. Parallel rays or intersections behind the origin
+    /// return [`GaError::NoIntersection`]. Degenerate direction/plane or
+    /// non-finite inputs return typed errors.
+    pub fn ray_plane_intersection(
+        origin: [f32; 3],
+        direction: [f32; 3],
+        plane: &Self,
+        epsilon: f32,
+    ) -> Result<(Self, f32), GaError> {
+        validate_epsilon(epsilon)?;
+        if origin.iter().any(|v| !v.is_finite()) || direction.iter().any(|v| !v.is_finite()) {
+            return Err(GaError::NonFinite);
+        }
+        let [a, b, c, d] = plane.extract_plane()?;
+        let denom = f64::from(a) * f64::from(direction[0])
+            + f64::from(b) * f64::from(direction[1])
+            + f64::from(c) * f64::from(direction[2]);
+        if !denom.is_finite() || denom.abs() <= f64::from(epsilon) {
+            return Err(GaError::NoIntersection);
+        }
+        let numer = -(f64::from(a) * f64::from(origin[0])
+            + f64::from(b) * f64::from(origin[1])
+            + f64::from(c) * f64::from(origin[2])
+            + f64::from(d));
+        let t = numer / denom;
+        if !t.is_finite() || t < -f64::from(epsilon) {
+            return Err(GaError::NoIntersection);
+        }
+        let t = if t < 0.0 { 0.0 } else { t };
+        let p = [
+            checked_f32(f64::from(origin[0]) + t * f64::from(direction[0]))?,
+            checked_f32(f64::from(origin[1]) + t * f64::from(direction[1]))?,
+            checked_f32(f64::from(origin[2]) + t * f64::from(direction[2]))?,
+        ];
+        Ok((Self::point(p[0], p[1], p[2])?, checked_f32(t)?))
+    }
+
+    /// Intersect a segment `[a, b]` with a plane.
+    ///
+    /// Returns `(point, t)` where `point = a + t*(b-a)`, `t` in `[0,1]`.
+    /// Parallel/non-intersecting segments return [`GaError::NoIntersection`].
+    pub fn segment_plane_intersection(
+        start: [f32; 3],
+        end: [f32; 3],
+        plane: &Self,
+        epsilon: f32,
+    ) -> Result<(Self, f32), GaError> {
+        validate_epsilon(epsilon)?;
+        let dir = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+        let (point, t) = Self::ray_plane_intersection(start, dir, plane, epsilon)?;
+        if f64::from(t) > 1.0 + f64::from(epsilon) {
+            return Err(GaError::NoIntersection);
+        }
+        let t = if t > 1.0 { 1.0 } else { t };
+        Ok((point, t))
+    }
+
+    /// Distance from an affine point to a line.
+    pub fn point_line_distance(point: [f32; 3], line: &Self, epsilon: f32) -> Result<f32, GaError> {
+        validate_epsilon(epsilon)?;
+        if point.iter().any(|v| !v.is_finite()) {
+            return Err(GaError::NonFinite);
+        }
+        let dir = line.line_direction();
+        let dir_norm =
+            Self::vector_norm3([f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])]);
+        if !dir_norm.is_finite() || dir_norm <= f64::from(epsilon) {
+            return Err(GaError::DegenerateLine);
+        }
+        // Use moment: m = p0 x d for a point p0 on line, with d = direction.
+        // distance(point, line) = ||(point - p0) x d|| / ||d|| = ||point x d - m|| / ||d||.
+        let m = line.line_moment();
+        let px = f64::from(point[0]);
+        let py = f64::from(point[1]);
+        let pz = f64::from(point[2]);
+        let dx = f64::from(dir[0]);
+        let dy = f64::from(dir[1]);
+        let dz = f64::from(dir[2]);
+        let cx = py * dz - pz * dy - f64::from(m[0]);
+        let cy = pz * dx - px * dz - f64::from(m[1]);
+        let cz = px * dy - py * dx - f64::from(m[2]);
+        checked_f32(Self::vector_norm3([cx, cy, cz]) / dir_norm)
+    }
+
     /// Convert a `math::Vector3` affine point into the canonical point
     /// trivector (`w = 1`).
     ///
@@ -2103,6 +2189,142 @@ fn validate_rigid_matrix(matrix: &[f32; 16]) -> Result<(), GaError> {
 /// Free-function form of [`Motor::apply_point`].
 pub fn apply_motor_to_point(motor: &Motor, point: [f32; 3]) -> Result<[f32; 3], GaError> {
     motor.apply_point(point)
+}
+
+/// Frustum represented by 6 planes in canonical order:
+/// `[near, far, left, right, bottom, top]`.
+///
+/// Convention: a point is inside the frustum when its signed distance to each
+/// plane is `>= -epsilon` (plane normals point inward). Planes should be
+/// normalized for Euclidean distance tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PgaFrustum {
+    planes: [Pga3d; 6],
+}
+
+impl PgaFrustum {
+    /// Create a frustum from 6 planes in canonical order
+    /// `[near, far, left, right, bottom, top]`.
+    pub fn from_planes(planes: [Pga3d; 6]) -> Self {
+        Self { planes }
+    }
+
+    /// Returns the frustum planes in canonical order.
+    pub fn planes(&self) -> &[Pga3d; 6] {
+        &self.planes
+    }
+
+    /// Returns true when the point is inside or on all planes.
+    pub fn contains_point(&self, point: [f32; 3], epsilon: f32) -> Result<bool, GaError> {
+        validate_epsilon(epsilon)?;
+        let p = Pga3d::point(point[0], point[1], point[2])?;
+        let mut i = 0usize;
+        while i < 6 {
+            let d = p.point_plane_signed_distance(&self.planes[i], epsilon)?;
+            if d < -epsilon {
+                return Ok(false);
+            }
+            i += 1;
+        }
+        Ok(true)
+    }
+
+    /// Classifies a sphere against the frustum.
+    pub fn classify_sphere(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        epsilon: f32,
+    ) -> Result<FrustumContainment, GaError> {
+        validate_epsilon(epsilon)?;
+        if !radius.is_finite() || radius < 0.0 || center.iter().any(|v| !v.is_finite()) {
+            return Err(GaError::NonFinite);
+        }
+        let p = Pga3d::point(center[0], center[1], center[2])?;
+        let mut fully_inside = true;
+        let mut i = 0usize;
+        while i < 6 {
+            let d = p.point_plane_signed_distance(&self.planes[i], epsilon)?;
+            if d < -radius - epsilon {
+                return Ok(FrustumContainment::Outside);
+            }
+            if d < radius - epsilon {
+                fully_inside = false;
+            }
+            i += 1;
+        }
+        Ok(if fully_inside {
+            FrustumContainment::Inside
+        } else {
+            FrustumContainment::Intersecting
+        })
+    }
+
+    /// Returns true when a sphere intersects or is inside the frustum.
+    pub fn intersects_sphere(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        epsilon: f32,
+    ) -> Result<bool, GaError> {
+        Ok(self.classify_sphere(center, radius, epsilon)? != FrustumContainment::Outside)
+    }
+
+    /// Classifies an axis-aligned bounding box against the frustum.
+    pub fn classify_aabb(
+        &self,
+        min: [f32; 3],
+        max: [f32; 3],
+        epsilon: f32,
+    ) -> Result<FrustumContainment, GaError> {
+        validate_epsilon(epsilon)?;
+        if min.iter().any(|v| !v.is_finite()) || max.iter().any(|v| !v.is_finite()) {
+            return Err(GaError::NonFinite);
+        }
+        if min[0] > max[0] || min[1] > max[1] || min[2] > max[2] {
+            return Err(GaError::NonFinite);
+        }
+        let mut fully_inside = true;
+        let mut i = 0usize;
+        while i < 6 {
+            let plane = self.planes[i].extract_plane()?;
+            let n = [plane[0], plane[1], plane[2]];
+            let mut p = [min[0], min[1], min[2]];
+            let mut npt = [max[0], max[1], max[2]];
+            let mut axis = 0usize;
+            while axis < 3 {
+                if n[axis] >= 0.0 {
+                    p[axis] = max[axis];
+                    npt[axis] = min[axis];
+                }
+                axis += 1;
+            }
+            let p_point = Pga3d::point(p[0], p[1], p[2])?;
+            let n_point = Pga3d::point(npt[0], npt[1], npt[2])?;
+            let dp = p_point.point_plane_signed_distance(&self.planes[i], epsilon)?;
+            if dp < -epsilon {
+                return Ok(FrustumContainment::Outside);
+            }
+            let dn = n_point.point_plane_signed_distance(&self.planes[i], epsilon)?;
+            if dn < -epsilon {
+                fully_inside = false;
+            }
+            i += 1;
+        }
+        Ok(if fully_inside {
+            FrustumContainment::Inside
+        } else {
+            FrustumContainment::Intersecting
+        })
+    }
+}
+
+/// Frustum containment classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrustumContainment {
+    Outside,
+    Intersecting,
+    Inside,
 }
 
 #[cfg(test)]
@@ -4512,5 +4734,146 @@ mod tests {
 
         let bad = Pga3d::point(f32::NAN, 0.0, 0.0);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn pga_join_meet_invariants() {
+        let a = Pga3d::point(0.0, 0.0, 0.0).unwrap();
+        let b = Pga3d::point(1.0, 0.0, 0.0).unwrap();
+        let c = Pga3d::point(0.0, 1.0, 0.0).unwrap();
+        let line = Pga3d::line_from_points(&a, &b, EPSILON).unwrap();
+        let plane = line.join(&c).unwrap();
+        let [nx, ny, nz, d] = plane.extract_plane().unwrap();
+        let n = ((nx as f64) * (nx as f64) + (ny as f64) * (ny as f64) + (nz as f64) * (nz as f64))
+            .sqrt();
+        assert!(n > 1.0e-4);
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            let v = (nx as f64) * (p[0] as f64)
+                + (ny as f64) * (p[1] as f64)
+                + (nz as f64) * (p[2] as f64)
+                + (d as f64);
+            assert!(v.abs() < 1.0e-3, "point {:?} not on join plane: {v}", p);
+        }
+
+        let on_line = Pga3d::point(2.0, 0.0, 0.0).unwrap();
+        let degen = line.join(&on_line).unwrap();
+        let norm = degen
+            .coefficients()
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum::<f64>()
+            .sqrt();
+        assert!(norm < 1.0e-3);
+
+        let p1 = Pga3d::plane(0.0, 0.0, 1.0, 0.0).unwrap();
+        let p2 = Pga3d::plane(0.0, 1.0, 0.0, 0.0).unwrap();
+        let meet_line = p1.meet(&p2).unwrap().normalize_line(EPSILON).unwrap();
+        let on = Pga3d::point(5.0, 0.0, 0.0).unwrap();
+        let join2 = meet_line.join(&on).unwrap();
+        let norm2 = join2
+            .coefficients()
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum::<f64>()
+            .sqrt();
+        assert!(norm2 < 1.0e-3);
+    }
+
+    #[test]
+    fn pga_ray_and_segment_plane_intersection() {
+        let plane = Pga3d::plane(0.0, 0.0, 1.0, -1.0).unwrap(); // z=1
+        let (hit, t) =
+            Pga3d::ray_plane_intersection([0.0, 0.0, 0.0], [0.0, 0.0, 2.0], &plane, EPSILON)
+                .unwrap();
+        let p = hit.extract_point(EPSILON).unwrap();
+        assert!((p[2] - 1.0).abs() < 1.0e-4);
+        assert!((t - 0.5).abs() < 1.0e-4);
+
+        let err = Pga3d::ray_plane_intersection([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &plane, EPSILON)
+            .unwrap_err();
+        assert!(matches!(err, GaError::NoIntersection));
+
+        let (hit_s, ts) =
+            Pga3d::segment_plane_intersection([0.0, 0.0, 0.0], [0.0, 0.0, 2.0], &plane, EPSILON)
+                .unwrap();
+        let ps = hit_s.extract_point(EPSILON).unwrap();
+        assert!((ps[2] - 1.0).abs() < 1.0e-4);
+        assert!((ts - 0.5).abs() < 1.0e-4);
+
+        let miss =
+            Pga3d::segment_plane_intersection([0.0, 0.0, 0.0], [0.0, 0.0, 0.5], &plane, EPSILON)
+                .unwrap_err();
+        assert!(matches!(miss, GaError::NoIntersection));
+    }
+
+    #[test]
+    fn pga_point_line_distance() {
+        let a = Pga3d::point(0.0, 0.0, 0.0).unwrap();
+        let b = Pga3d::point(2.0, 0.0, 0.0).unwrap();
+        let line = Pga3d::line_from_points(&a, &b, EPSILON).unwrap();
+        let d = Pga3d::point_line_distance([1.0, 3.0, 4.0], &line, EPSILON).unwrap();
+        assert!((d - 5.0).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn pga_frustum_contains_and_classifies() {
+        // Unit-ish box frustum: x>= -1, x<=1, y>=-1,y<=1,z>=-1,z<=1
+        let planes = [
+            Pga3d::plane(0.0, 0.0, 1.0, 1.0).unwrap(),  // near z >= -1
+            Pga3d::plane(0.0, 0.0, -1.0, 1.0).unwrap(), // far  z <= 1
+            Pga3d::plane(1.0, 0.0, 0.0, 1.0).unwrap(),  // left x >= -1
+            Pga3d::plane(-1.0, 0.0, 0.0, 1.0).unwrap(), // right x <= 1
+            Pga3d::plane(0.0, 1.0, 0.0, 1.0).unwrap(),  // bottom y >= -1
+            Pga3d::plane(0.0, -1.0, 0.0, 1.0).unwrap(), // top y <= 1
+        ];
+        let frustum = PgaFrustum::from_planes(planes);
+        assert!(frustum.contains_point([0.0, 0.0, 0.0], EPSILON).unwrap());
+        assert!(!frustum.contains_point([2.0, 0.0, 0.0], EPSILON).unwrap());
+
+        assert_eq!(
+            frustum
+                .classify_sphere([0.0, 0.0, 0.0], 0.2, EPSILON)
+                .unwrap(),
+            FrustumContainment::Inside
+        );
+        assert_eq!(
+            frustum
+                .classify_sphere([2.0, 0.0, 0.0], 0.2, EPSILON)
+                .unwrap(),
+            FrustumContainment::Outside
+        );
+        assert_eq!(
+            frustum
+                .classify_sphere([1.2, 0.0, 0.0], 0.5, EPSILON)
+                .unwrap(),
+            FrustumContainment::Intersecting
+        );
+        assert!(frustum
+            .intersects_sphere([1.2, 0.0, 0.0], 0.5, EPSILON)
+            .unwrap());
+
+        assert_eq!(
+            frustum
+                .classify_aabb([-0.2, -0.2, -0.2], [0.2, 0.2, 0.2], EPSILON)
+                .unwrap(),
+            FrustumContainment::Inside
+        );
+        assert_eq!(
+            frustum
+                .classify_aabb([2.0, 2.0, 2.0], [3.0, 3.0, 3.0], EPSILON)
+                .unwrap(),
+            FrustumContainment::Outside
+        );
+        assert_eq!(
+            frustum
+                .classify_aabb([0.5, 0.5, 0.5], [1.5, 1.5, 1.5], EPSILON)
+                .unwrap(),
+            FrustumContainment::Intersecting
+        );
+
+        assert!(matches!(
+            frustum.classify_sphere([0.0, 0.0, 0.0], -1.0, EPSILON),
+            Err(GaError::NonFinite)
+        ));
     }
 }
