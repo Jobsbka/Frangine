@@ -584,10 +584,11 @@ void main() {
 /// added to the view-space particle center. This keeps the billboard facing the camera
 /// plane (no world-space lighting). `u_model` is applied to the center before the view
 /// transform so emitters can be instanced/moved as a whole. Uniforms: `u_projection`,
-/// `u_view`, `u_model`, and for textured variants `u_texture`/`u_use_texture`.
-/// The fragment stage outputs premultiplied-unaware straight-alpha color: textured uses
-/// `texture2D * a_color`; untextured uses a smooth circular soft disc
-/// (`smoothstep`-equivalent polynomial) with no division by zero or NaN branches.
+/// `u_view`, `u_model`, `u_albedo`, and for textured variants `u_texture`/`u_use_texture`.
+/// The fragment stage outputs premultiplied-unaware straight-alpha color multiplied by
+/// material albedo: textured uses `texture2D * a_color * u_albedo`; untextured uses a smooth
+/// circular soft disc (`smoothstep`-equivalent polynomial) with no division by zero or NaN
+/// branches, also multiplied by `u_albedo`.
 #[must_use]
 pub fn particle_billboard_shader(use_texture: bool) -> ShaderProgram {
     let (name, fragment) = if use_texture {
@@ -638,12 +639,13 @@ varying vec2 v_uv;
 varying vec4 v_color;
 uniform sampler2D u_texture;
 uniform int u_use_texture;
+uniform vec4 u_albedo;
 void main() {
     vec4 texel = texture2D(u_texture, v_uv);
     if (u_use_texture == 0) {
         texel = vec4(1.0, 1.0, 1.0, 1.0);
     }
-    gl_FragColor = vec4(v_color.rgb * texel.rgb, v_color.a * texel.a);
+    gl_FragColor = vec4(v_color.rgb * texel.rgb * u_albedo.rgb, v_color.a * texel.a * u_albedo.a);
 }
 ";
 
@@ -651,11 +653,12 @@ const PARTICLE_UNTEXTURED_FRAGMENT: &str = "\
 #version 120
 varying vec2 v_uv;
 varying vec4 v_color;
+uniform vec4 u_albedo;
 void main() {
     float d = length(v_uv - vec2(0.5, 0.5)) * 2.0;
     float alpha = clamp(1.0 - d, 0.0, 1.0);
     alpha = alpha * alpha * (3.0 - 2.0 * alpha);
-    gl_FragColor = vec4(v_color.rgb, v_color.a * alpha);
+    gl_FragColor = vec4(v_color.rgb * u_albedo.rgb, v_color.a * alpha * u_albedo.a);
 }
 ";
 
@@ -1848,16 +1851,19 @@ void main() {
         assert_eq!(
             ur.uniforms,
             vec![
+                "u_albedo".to_owned(),
                 "u_model".to_owned(),
                 "u_projection".to_owned(),
                 "u_view".to_owned()
             ]
         );
+        assert_eq!(ur.uniform_kind("u_albedo"), Some(ShaderUniformKind::Vec4));
         let tr = textured.reflect().unwrap();
         assert_eq!(tr.attributes, ur.attributes);
         assert_eq!(
             tr.uniforms,
             vec![
+                "u_albedo".to_owned(),
                 "u_model".to_owned(),
                 "u_projection".to_owned(),
                 "u_texture".to_owned(),
@@ -1865,6 +1871,7 @@ void main() {
                 "u_view".to_owned()
             ]
         );
+        assert_eq!(tr.uniform_kind("u_albedo"), Some(ShaderUniformKind::Vec4));
         assert_eq!(
             tr.uniform_kind("u_texture"),
             Some(ShaderUniformKind::Sampler2D)
@@ -1914,18 +1921,24 @@ void main() {
             );
         }
         let uf = &untextured.fragment;
+        assert!(uf.contains("uniform vec4 u_albedo;"));
         assert!(uf.contains("length(v_uv - vec2(0.5, 0.5)) * 2.0"));
         assert!(uf.contains("clamp(1.0 - d, 0.0, 1.0)"));
         assert!(uf.contains("alpha * alpha * (3.0 - 2.0 * alpha)"));
-        assert!(uf.contains("gl_FragColor = vec4(v_color.rgb, v_color.a * alpha);"));
+        assert!(uf.contains(
+            "gl_FragColor = vec4(v_color.rgb * u_albedo.rgb, v_color.a * alpha * u_albedo.a);"
+        ));
         assert!(!uf.contains("texture2D"));
         assert!(!uf.contains('/'));
         let tf = &textured.fragment;
         assert!(tf.contains("uniform sampler2D u_texture;"));
         assert!(tf.contains("uniform int u_use_texture;"));
+        assert!(tf.contains("uniform vec4 u_albedo;"));
         assert!(tf.contains("texture2D(u_texture, v_uv)"));
         assert!(tf.contains("u_use_texture == 0"));
-        assert!(tf.contains("gl_FragColor = vec4(v_color.rgb * texel.rgb, v_color.a * texel.a);"));
+        assert!(tf.contains(
+            "gl_FragColor = vec4(v_color.rgb * texel.rgb * u_albedo.rgb, v_color.a * texel.a * u_albedo.a);"
+        ));
     }
 
     #[test]
