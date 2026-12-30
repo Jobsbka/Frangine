@@ -49,6 +49,7 @@ pub mod game;
 pub mod headless;
 pub mod image;
 pub mod input;
+pub mod iso_world;
 pub mod json;
 pub mod material;
 pub mod math;
