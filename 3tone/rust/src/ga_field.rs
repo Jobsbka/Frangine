@@ -135,6 +135,232 @@ impl fmt::Display for DomainRole {
     }
 }
 
+/// Algebra kind for typed GA values.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum AlgebraKind {
+    /// 3D Projective GA `(3,0,1)`, 16 coefficients.
+    Pga3d,
+    /// 3D Conformal GA `(4,1,0)`, 32 coefficients.
+    Cga3d,
+    /// Minkowski/STA-like `(3,1,0)`, 16 coefficients.
+    Minkowski3p1,
+    /// 2D split algebra `(1,1,0)`.
+    Ga11,
+    /// 1D algebra `(1,0,0)`.
+    Ga10,
+}
+
+impl AlgebraKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pga3d => "pga3d",
+            Self::Cga3d => "cga3d",
+            Self::Minkowski3p1 => "minkowski3p1",
+            Self::Ga11 => "ga11",
+            Self::Ga10 => "ga10",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, GaFieldError> {
+        match text {
+            "pga3d" => Ok(Self::Pga3d),
+            "cga3d" => Ok(Self::Cga3d),
+            "minkowski3p1" => Ok(Self::Minkowski3p1),
+            "ga11" => Ok(Self::Ga11),
+            "ga10" => Ok(Self::Ga10),
+            other => Err(GaFieldError::InvalidAlgebra(other.to_owned())),
+        }
+    }
+
+    /// Expected coefficient count for the algebra.
+    #[must_use]
+    pub const fn coefficient_count(self) -> usize {
+        match self {
+            Self::Pga3d | Self::Minkowski3p1 => 16,
+            Self::Cga3d => 32,
+            Self::Ga11 => 4,
+            Self::Ga10 => 2,
+        }
+    }
+}
+
+impl fmt::Display for AlgebraKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Geometric/semantic kind of a GA object.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GeometryKind {
+    Scalar,
+    Point,
+    Direction,
+    Plane,
+    Line,
+    Sphere,
+    Circle,
+    Motor,
+    Field,
+    Unknown,
+}
+
+impl GeometryKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Point => "point",
+            Self::Direction => "direction",
+            Self::Plane => "plane",
+            Self::Line => "line",
+            Self::Sphere => "sphere",
+            Self::Circle => "circle",
+            Self::Motor => "motor",
+            Self::Field => "field",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, GaFieldError> {
+        match text {
+            "scalar" => Ok(Self::Scalar),
+            "point" => Ok(Self::Point),
+            "direction" => Ok(Self::Direction),
+            "plane" => Ok(Self::Plane),
+            "line" => Ok(Self::Line),
+            "sphere" => Ok(Self::Sphere),
+            "circle" => Ok(Self::Circle),
+            "motor" => Ok(Self::Motor),
+            "field" => Ok(Self::Field),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(GaFieldError::InvalidGeometryKind(other.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for GeometryKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Grade mask bitset (`bit g` set means grade `g` is allowed/present).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GradeMask(pub u16);
+
+impl GradeMask {
+    pub const ANY: Self = Self(u16::MAX);
+    pub const SCALAR: Self = Self(1 << 0);
+
+    #[must_use]
+    pub const fn contains_grade(self, grade: u8) -> bool {
+        if grade >= 16 {
+            return false;
+        }
+        (self.0 & (1u16 << grade)) != 0
+    }
+
+    #[must_use]
+    pub const fn from_grades(grades: &[u8]) -> Self {
+        let mut bits = 0u16;
+        let mut i = 0usize;
+        while i < grades.len() {
+            let g = grades[i];
+            if g < 16 {
+                bits |= 1u16 << g;
+            }
+            i += 1;
+        }
+        Self(bits)
+    }
+}
+
+impl fmt::Display for GradeMask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:04x}", self.0)
+    }
+}
+
+/// Optional unit/scale metadata. This is descriptive metadata, not automatic
+/// unit conversion.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Default)]
+pub enum UnitDimension {
+    #[default]
+    Dimensionless,
+    Meter,
+    Second,
+    MeterPerSecond,
+    Radian,
+}
+
+impl UnitDimension {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dimensionless => "dimensionless",
+            Self::Meter => "meter",
+            Self::Second => "second",
+            Self::MeterPerSecond => "meter_per_second",
+            Self::Radian => "radian",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, GaFieldError> {
+        match text {
+            "dimensionless" => Ok(Self::Dimensionless),
+            "meter" => Ok(Self::Meter),
+            "second" => Ok(Self::Second),
+            "meter_per_second" => Ok(Self::MeterPerSecond),
+            "radian" => Ok(Self::Radian),
+            other => Err(GaFieldError::InvalidUnit(other.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for UnitDimension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed descriptor for a GA value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GaValueDescriptor {
+    pub algebra: AlgebraKind,
+    pub geometry: GeometryKind,
+    pub grade_mask: GradeMask,
+    pub unit: UnitDimension,
+}
+
+impl GaValueDescriptor {
+    #[must_use]
+    pub const fn new(
+        algebra: AlgebraKind,
+        geometry: GeometryKind,
+        grade_mask: GradeMask,
+        unit: UnitDimension,
+    ) -> Self {
+        Self {
+            algebra,
+            geometry,
+            grade_mask,
+            unit,
+        }
+    }
+
+    #[must_use]
+    pub const fn pga3d_unknown() -> Self {
+        Self {
+            algebra: AlgebraKind::Pga3d,
+            geometry: GeometryKind::Unknown,
+            grade_mask: GradeMask::ANY,
+            unit: UnitDimension::Dimensionless,
+        }
+    }
+}
+
 /// Typed errors returned by GA value, field, operator, and JSON operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GaFieldError {
@@ -142,6 +368,12 @@ pub enum GaFieldError {
     NonFinite,
     /// A domain role name is unknown or invalid.
     InvalidRole(String),
+    /// Algebra kind name is unknown or invalid.
+    InvalidAlgebra(String),
+    /// Geometry kind name is unknown or invalid.
+    InvalidGeometryKind(String),
+    /// Unit dimension name is unknown or invalid.
+    InvalidUnit(String),
     /// Field dimensions are zero or exceed [`MAX_FIELD_DIM`].
     InvalidDims([u32; 3]),
     /// The requested field volume exceeds [`MAX_FIELD_SAMPLES`] or overflows.
@@ -157,6 +389,23 @@ pub enum GaFieldError {
         expected: DomainRole,
         actual: DomainRole,
     },
+    /// An operator received a value with the wrong algebra.
+    OperatorAlgebraMismatch {
+        expected: AlgebraKind,
+        actual: AlgebraKind,
+    },
+    /// An operator received a value with the wrong geometry kind.
+    OperatorGeometryMismatch {
+        expected: GeometryKind,
+        actual: GeometryKind,
+    },
+    /// A value does not satisfy the required grade mask.
+    GradeMismatch {
+        expected: GradeMask,
+        actual: GradeMask,
+    },
+    /// A value has an invalid descriptor for the current multivector.
+    InvalidDescriptor(String),
     /// A motor was degenerate or not a valid unit versor; the inner error is
     /// available via [`std::error::Error::source`].
     InvalidMotor(GaError),
@@ -175,6 +424,11 @@ impl fmt::Display for GaFieldError {
         match self {
             Self::NonFinite => f.write_str("non-finite GA field value"),
             Self::InvalidRole(role) => write!(f, "invalid domain role '{role}'"),
+            Self::InvalidAlgebra(kind) => write!(f, "неизвестный тип алгебры GA: '{kind}'"),
+            Self::InvalidGeometryKind(kind) => {
+                write!(f, "неизвестный геометрический тип GA: '{kind}'")
+            }
+            Self::InvalidUnit(unit) => write!(f, "неизвестная единица измерения GA: '{unit}'"),
             Self::InvalidDims(dims) => write!(
                 f,
                 "invalid field dimensions [{}, {}, {}]: each axis must be in 1..={}",
@@ -198,6 +452,22 @@ impl fmt::Display for GaFieldError {
             Self::OperatorRoleMismatch { expected, actual } => {
                 write!(f, "operator expects role '{expected}', got '{actual}'")
             }
+            Self::OperatorAlgebraMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "несовместимая алгебра GA: ожидалась '{expected}', получена '{actual}'"
+                )
+            }
+            Self::OperatorGeometryMismatch { expected, actual } => {
+                write!(f, "несовместимый геометрический тип GA: ожидался '{expected}', получен '{actual}'")
+            }
+            Self::GradeMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "несовместимая града GA: ожидалась маска {expected}, получена {actual}"
+                )
+            }
+            Self::InvalidDescriptor(message) => write!(f, "недопустимый дескриптор GA: {message}"),
             Self::InvalidMotor(error) => write!(f, "invalid GA motor: {error}"),
             Self::NumericOverflow => f.write_str("numeric overflow in GA field operation"),
             Self::AllocationFailed => f.write_str("failed to allocate GA field samples"),
@@ -247,13 +517,41 @@ fn validate_sample(sample: &Pga3d) -> Result<(), GaFieldError> {
 pub struct GaValue {
     value: Pga3d,
     role: DomainRole,
+    descriptor: GaValueDescriptor,
 }
 
 impl GaValue {
     /// Construct a value, rejecting non-finite coefficients.
+    ///
+    /// Backward-compatible constructor: descriptor defaults to PGA3D/Unknown.
     pub fn new(value: Pga3d, role: DomainRole) -> Result<Self, GaFieldError> {
         validate_sample(&value)?;
-        Ok(Self { value, role })
+        Ok(Self {
+            value,
+            role,
+            descriptor: GaValueDescriptor::pga3d_unknown(),
+        })
+    }
+
+    /// Construct a typed value with explicit descriptor.
+    pub fn typed(
+        value: Pga3d,
+        role: DomainRole,
+        descriptor: GaValueDescriptor,
+    ) -> Result<Self, GaFieldError> {
+        validate_sample(&value)?;
+        if descriptor.algebra != AlgebraKind::Pga3d {
+            return Err(GaFieldError::InvalidDescriptor(format!(
+                "алгебра {} несовместима с Pga3d-хранилищем GaValue (нужно {} коэффициентов, поддерживается только pga3d)",
+                descriptor.algebra,
+                Pga3d::COEFFICIENT_COUNT
+            )));
+        }
+        Ok(Self {
+            value,
+            role,
+            descriptor,
+        })
     }
 
     /// Borrow the underlying multivector.
@@ -280,18 +578,52 @@ impl GaValue {
         self.role
     }
 
+    /// Typed descriptor (algebra/geometry/grade/unit metadata).
+    #[must_use]
+    pub const fn descriptor(&self) -> GaValueDescriptor {
+        self.descriptor
+    }
+
+    #[must_use]
+    pub const fn algebra(&self) -> AlgebraKind {
+        self.descriptor.algebra
+    }
+
+    #[must_use]
+    pub const fn geometry_kind(&self) -> GeometryKind {
+        self.descriptor.geometry
+    }
+
+    #[must_use]
+    pub const fn grade_mask(&self) -> GradeMask {
+        self.descriptor.grade_mask
+    }
+
+    #[must_use]
+    pub const fn unit(&self) -> UnitDimension {
+        self.descriptor.unit
+    }
+
     /// Return the same multivector with a different domain role.
     #[must_use]
     pub const fn with_role(self, role: DomainRole) -> Self {
         Self {
             value: self.value,
             role,
+            descriptor: self.descriptor,
         }
+    }
+
+    /// Explicit role remap (keeps descriptor). Use when role transition is intentional.
+    #[must_use]
+    pub const fn map_role(self, role: DomainRole) -> Self {
+        self.with_role(role)
     }
 
     /// Approximate component-wise equality of multivector and role.
     ///
     /// Returns `false` for different roles or a negative/non-finite tolerance.
+    /// Descriptor is not compared for backward compatibility.
     #[must_use]
     pub fn approx_eq(&self, rhs: &Self, tolerance: f32) -> bool {
         self.role == rhs.role && self.value.approx_eq(&rhs.value, tolerance)
@@ -300,7 +632,8 @@ impl GaValue {
     /// Serialize to the schema-1 JSON representation.
     ///
     /// The object contains exactly `schema` (`1`), `role`, and `coeffs` (16
-    /// numbers in [`Pga3d::coefficients()`] order).
+    /// numbers in [`Pga3d::coefficients()`] order). Descriptor metadata is not
+    /// included for backward compatibility; use [`Self::to_typed_json_value`].
     pub fn to_json_value(&self) -> Result<json::Value, GaFieldError> {
         use json::Value as Json;
         self.value.validate().map_err(|_| GaFieldError::NonFinite)?;
@@ -326,79 +659,196 @@ impl GaValue {
         Ok(object)
     }
 
-    /// Parse the strict schema-1 JSON representation produced by
-    /// [`Self::to_json_value`].
+    /// Serialize to schema-2 JSON representation including typed descriptor.
+    pub fn to_typed_json_value(&self) -> Result<json::Value, GaFieldError> {
+        use json::Value as Json;
+        self.value.validate().map_err(|_| GaFieldError::NonFinite)?;
+        let mut object = Json::object();
+        object
+            .insert("schema", Json::number(2.0).map_err(map_json_error)?)
+            .map_err(map_json_error)?;
+        object
+            .insert("role", Json::string(self.role.as_str()))
+            .map_err(map_json_error)?;
+        let coeffs = self
+            .value
+            .coefficients()
+            .iter()
+            .map(|coefficient| Json::number(f64::from(*coefficient)).map_err(map_json_error))
+            .collect::<Result<Vec<_>, GaFieldError>>()?;
+        object
+            .insert("coeffs", Json::Array(coeffs))
+            .map_err(map_json_error)?;
+        let mut desc = Json::object();
+        desc.insert("algebra", Json::string(self.descriptor.algebra.as_str()))
+            .map_err(map_json_error)?;
+        desc.insert("geometry", Json::string(self.descriptor.geometry.as_str()))
+            .map_err(map_json_error)?;
+        desc.insert(
+            "grade_mask",
+            Json::number(f64::from(self.descriptor.grade_mask.0)).map_err(map_json_error)?,
+        )
+        .map_err(map_json_error)?;
+        desc.insert("unit", Json::string(self.descriptor.unit.as_str()))
+            .map_err(map_json_error)?;
+        object.insert("descriptor", desc).map_err(map_json_error)?;
+        Ok(object)
+    }
+
+    /// Parse schema-1 (legacy) or schema-2 (typed) JSON representation.
     ///
     /// Unknown keys, missing keys, wrong types, non-finite coefficients or
     /// coefficients outside `f32` range, and invalid roles are rejected.
     pub fn from_json_value(value: &json::Value) -> Result<Self, GaFieldError> {
-        use json::Value as Json;
         let entries = value
             .as_object()
             .ok_or_else(|| GaFieldError::InvalidJson("expected a JSON object".into()))?;
         for (key, _) in entries {
-            if !matches!(key.as_str(), "schema" | "role" | "coeffs") {
+            if !matches!(key.as_str(), "schema" | "role" | "coeffs" | "descriptor") {
                 return Err(GaFieldError::InvalidJson(format!("unknown field '{key}'")));
             }
         }
-        let schema = value
-            .get("schema")
-            .ok_or_else(|| GaFieldError::InvalidJson("missing field 'schema'".into()))?;
-        let Json::Number(version) = schema else {
-            return Err(GaFieldError::InvalidJson(
-                "'schema' must be a number".into(),
-            ));
-        };
-        if !version.is_finite() {
-            return Err(GaFieldError::InvalidJson("'schema' must be finite".into()));
+        let version_u64 = parse_schema_version(value)?;
+        let role = DomainRole::parse(
+            value
+                .get("role")
+                .and_then(json::Value::as_str)
+                .ok_or_else(|| GaFieldError::InvalidJson("'role' must be a string".into()))?,
+        )?;
+        let multivector = parse_ga_value_coeffs(value)?;
+        let descriptor = parse_ga_value_descriptor(value, version_u64)?;
+        if version_u64 == 1 {
+            Self::new(multivector, role)
+        } else {
+            Self::typed(multivector, role, descriptor)
         }
-        if *version != GA_VALUE_SCHEMA as f64 {
-            if *version >= 0.0 && version.fract() == 0.0 && *version <= u64::MAX as f64 {
-                return Err(GaFieldError::UnsupportedSchema(*version as u64));
-            }
-            return Err(GaFieldError::InvalidJson(
-                "'schema' must be a non-negative integer".into(),
-            ));
-        }
-        let role_value = value
-            .get("role")
-            .ok_or_else(|| GaFieldError::InvalidJson("missing field 'role'".into()))?;
-        let role_text = role_value
-            .as_str()
-            .ok_or_else(|| GaFieldError::InvalidJson("'role' must be a string".into()))?;
-        let role = DomainRole::parse(role_text)?;
-        let coeffs_value = value
-            .get("coeffs")
-            .ok_or_else(|| GaFieldError::InvalidJson("missing field 'coeffs'".into()))?;
-        let coeffs_array = coeffs_value
-            .as_array()
-            .ok_or_else(|| GaFieldError::InvalidJson("'coeffs' must be an array".into()))?;
-        if coeffs_array.len() != Pga3d::COEFFICIENT_COUNT {
+    }
+}
+
+fn parse_schema_version(value: &json::Value) -> Result<u64, GaFieldError> {
+    let schema = value
+        .get("schema")
+        .ok_or_else(|| GaFieldError::InvalidJson("missing field 'schema'".into()))?;
+    let json::Value::Number(version) = schema else {
+        return Err(GaFieldError::InvalidJson(
+            "'schema' must be a number".into(),
+        ));
+    };
+    if !version.is_finite() {
+        return Err(GaFieldError::InvalidJson("'schema' must be finite".into()));
+    }
+    let version_u64 = if *version >= 0.0 && version.fract() == 0.0 && *version <= u64::MAX as f64 {
+        *version as u64
+    } else {
+        return Err(GaFieldError::InvalidJson(
+            "'schema' must be a non-negative integer".into(),
+        ));
+    };
+    if version_u64 != GA_VALUE_SCHEMA && version_u64 != 2 {
+        return Err(GaFieldError::UnsupportedSchema(version_u64));
+    }
+    Ok(version_u64)
+}
+
+fn parse_ga_value_coeffs(value: &json::Value) -> Result<Pga3d, GaFieldError> {
+    let coeffs_value = value
+        .get("coeffs")
+        .ok_or_else(|| GaFieldError::InvalidJson("missing field 'coeffs'".into()))?;
+    let coeffs_array = coeffs_value
+        .as_array()
+        .ok_or_else(|| GaFieldError::InvalidJson("'coeffs' must be an array".into()))?;
+    if coeffs_array.len() != Pga3d::COEFFICIENT_COUNT {
+        return Err(GaFieldError::InvalidJson(format!(
+            "'coeffs' must contain {} numbers, got {}",
+            Pga3d::COEFFICIENT_COUNT,
+            coeffs_array.len()
+        )));
+    }
+    let mut coefficients = [0.0f32; Pga3d::COEFFICIENT_COUNT];
+    for (index, item) in coeffs_array.iter().enumerate() {
+        let json::Value::Number(number) = item else {
             return Err(GaFieldError::InvalidJson(format!(
-                "'coeffs' must contain {} numbers, got {}",
-                Pga3d::COEFFICIENT_COUNT,
-                coeffs_array.len()
+                "coefficient {index} must be a number"
+            )));
+        };
+        if !number.is_finite() {
+            return Err(GaFieldError::NonFinite);
+        }
+        let coefficient = *number as f32;
+        if !coefficient.is_finite() {
+            return Err(GaFieldError::NonFinite);
+        }
+        coefficients[index] = coefficient;
+    }
+    Pga3d::from_coefficients(coefficients).map_err(GaFieldError::from)
+}
+
+fn parse_ga_value_descriptor(
+    value: &json::Value,
+    version_u64: u64,
+) -> Result<GaValueDescriptor, GaFieldError> {
+    if version_u64 == 1 {
+        if value.get("descriptor").is_some() {
+            return Err(GaFieldError::InvalidJson(
+                "schema 1 must not contain 'descriptor'".into(),
+            ));
+        }
+        return Ok(GaValueDescriptor::pga3d_unknown());
+    }
+    let desc_value = value
+        .get("descriptor")
+        .ok_or_else(|| GaFieldError::InvalidJson("missing field 'descriptor'".into()))?;
+    let desc_obj = desc_value
+        .as_object()
+        .ok_or_else(|| GaFieldError::InvalidJson("'descriptor' must be an object".into()))?;
+    for (key, _) in desc_obj {
+        if !matches!(key.as_str(), "algebra" | "geometry" | "grade_mask" | "unit") {
+            return Err(GaFieldError::InvalidJson(format!(
+                "unknown descriptor field '{key}'"
             )));
         }
-        let mut coefficients = [0.0f32; Pga3d::COEFFICIENT_COUNT];
-        for (index, item) in coeffs_array.iter().enumerate() {
-            let Json::Number(number) = item else {
-                return Err(GaFieldError::InvalidJson(format!(
-                    "coefficient {index} must be a number"
-                )));
-            };
-            if !number.is_finite() {
-                return Err(GaFieldError::NonFinite);
-            }
-            let coefficient = *number as f32;
-            if !coefficient.is_finite() {
-                return Err(GaFieldError::NonFinite);
-            }
-            coefficients[index] = coefficient;
-        }
-        let multivector = Pga3d::from_coefficients(coefficients)?;
-        Self::new(multivector, role)
     }
+    let algebra = AlgebraKind::parse(
+        desc_value
+            .get("algebra")
+            .and_then(json::Value::as_str)
+            .ok_or_else(|| {
+                GaFieldError::InvalidJson("'descriptor.algebra' must be a string".into())
+            })?,
+    )?;
+    let geometry = GeometryKind::parse(
+        desc_value
+            .get("geometry")
+            .and_then(json::Value::as_str)
+            .ok_or_else(|| {
+                GaFieldError::InvalidJson("'descriptor.geometry' must be a string".into())
+            })?,
+    )?;
+    let grade_mask_num = desc_value
+        .get("grade_mask")
+        .and_then(json::Value::as_u64)
+        .ok_or_else(|| {
+            GaFieldError::InvalidJson("'descriptor.grade_mask' must be an unsigned integer".into())
+        })?;
+    if grade_mask_num > u64::from(u16::MAX) {
+        return Err(GaFieldError::InvalidJson(
+            "'descriptor.grade_mask' is out of range".into(),
+        ));
+    }
+    let unit = UnitDimension::parse(
+        desc_value
+            .get("unit")
+            .and_then(json::Value::as_str)
+            .ok_or_else(|| {
+                GaFieldError::InvalidJson("'descriptor.unit' must be a string".into())
+            })?,
+    )?;
+    Ok(GaValueDescriptor::new(
+        algebra,
+        geometry,
+        GradeMask(grade_mask_num as u16),
+        unit,
+    ))
 }
 
 fn validate_field_geometry(
@@ -823,6 +1273,151 @@ impl GaOperator for MotorOperator {
 /// Apply an object-safe GA operator to a tagged value.
 pub fn apply_operator(operator: &dyn GaOperator, value: &GaValue) -> Result<GaValue, GaFieldError> {
     operator.apply(value)
+}
+
+/// Object-safe binary operator over typed GA values.
+pub trait GaBinaryOperator {
+    /// Role required for left operand.
+    fn left_role(&self) -> DomainRole;
+    /// Role required for right operand.
+    fn right_role(&self) -> DomainRole;
+    /// Role assigned to output.
+    fn output_role(&self) -> DomainRole;
+
+    /// Apply operator after compatibility checks.
+    fn apply(&self, lhs: &GaValue, rhs: &GaValue) -> Result<GaValue, GaFieldError>;
+}
+
+/// Binary operator: apply PGA motor (left) to value (right) via sandwich product.
+///
+/// Compatibility checks:
+/// - roles match configured roles;
+/// - both operands are PGA3D;
+/// - left operand is a motor-like multivector (grade mask contains even grades 0/2/4);
+/// - right operand grade mask is accepted by configured mask.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotorSandwichBinaryOperator {
+    left_role: DomainRole,
+    right_role: DomainRole,
+    output_role: DomainRole,
+    right_grade_mask: GradeMask,
+    output_descriptor: GaValueDescriptor,
+}
+
+impl MotorSandwichBinaryOperator {
+    pub const fn new(
+        left_role: DomainRole,
+        right_role: DomainRole,
+        output_role: DomainRole,
+        right_grade_mask: GradeMask,
+        output_descriptor: GaValueDescriptor,
+    ) -> Self {
+        Self {
+            left_role,
+            right_role,
+            output_role,
+            right_grade_mask,
+            output_descriptor,
+        }
+    }
+}
+
+fn ensure_binary_compat(
+    lhs: &GaValue,
+    rhs: &GaValue,
+    left_role: DomainRole,
+    right_role: DomainRole,
+    right_grade_mask: GradeMask,
+) -> Result<(), GaFieldError> {
+    if lhs.role() != left_role {
+        return Err(GaFieldError::OperatorRoleMismatch {
+            expected: left_role,
+            actual: lhs.role(),
+        });
+    }
+    if rhs.role() != right_role {
+        return Err(GaFieldError::OperatorRoleMismatch {
+            expected: right_role,
+            actual: rhs.role(),
+        });
+    }
+    if lhs.algebra() != AlgebraKind::Pga3d {
+        return Err(GaFieldError::OperatorAlgebraMismatch {
+            expected: AlgebraKind::Pga3d,
+            actual: lhs.algebra(),
+        });
+    }
+    if rhs.algebra() != AlgebraKind::Pga3d {
+        return Err(GaFieldError::OperatorAlgebraMismatch {
+            expected: AlgebraKind::Pga3d,
+            actual: rhs.algebra(),
+        });
+    }
+    if lhs.geometry_kind() != GeometryKind::Motor && lhs.geometry_kind() != GeometryKind::Unknown {
+        return Err(GaFieldError::OperatorGeometryMismatch {
+            expected: GeometryKind::Motor,
+            actual: lhs.geometry_kind(),
+        });
+    }
+    let motor_grades = GradeMask::from_grades(&[0, 2, 4]);
+    let lhs_grades = lhs.grade_mask().0;
+    if lhs_grades != GradeMask::ANY.0 && (lhs_grades & !motor_grades.0) != 0 {
+        return Err(GaFieldError::GradeMismatch {
+            expected: motor_grades,
+            actual: lhs.grade_mask(),
+        });
+    }
+    let allowed_right = right_grade_mask.0;
+    let actual_right = rhs.grade_mask().0;
+    if allowed_right != GradeMask::ANY.0 && (actual_right & !allowed_right) != 0 {
+        return Err(GaFieldError::GradeMismatch {
+            expected: right_grade_mask,
+            actual: rhs.grade_mask(),
+        });
+    }
+    Ok(())
+}
+
+impl GaBinaryOperator for MotorSandwichBinaryOperator {
+    fn left_role(&self) -> DomainRole {
+        self.left_role
+    }
+
+    fn right_role(&self) -> DomainRole {
+        self.right_role
+    }
+
+    fn output_role(&self) -> DomainRole {
+        self.output_role
+    }
+
+    fn apply(&self, lhs: &GaValue, rhs: &GaValue) -> Result<GaValue, GaFieldError> {
+        ensure_binary_compat(
+            lhs,
+            rhs,
+            self.left_role,
+            self.right_role,
+            self.right_grade_mask,
+        )?;
+        let motor =
+            Motor::from_multivector(lhs.into_value()).map_err(GaFieldError::InvalidMotor)?;
+        let transformed = motor
+            .apply_multivector(rhs.value())
+            .map_err(|error| match error {
+                GaError::NonFinite => GaFieldError::NumericOverflow,
+                other => GaFieldError::InvalidMotor(other),
+            })?;
+        GaValue::typed(transformed, self.output_role, self.output_descriptor)
+    }
+}
+
+/// Apply an object-safe binary GA operator.
+pub fn apply_binary_operator(
+    operator: &dyn GaBinaryOperator,
+    lhs: &GaValue,
+    rhs: &GaValue,
+) -> Result<GaValue, GaFieldError> {
+    operator.apply(lhs, rhs)
 }
 
 #[cfg(test)]
@@ -1440,10 +2035,10 @@ mod tests {
             object
         };
 
-        let future = with("schema", json::Value::Number(2.0));
+        let future = with("schema", json::Value::Number(3.0));
         assert_eq!(
             GaValue::from_json_value(&future),
-            Err(GaFieldError::UnsupportedSchema(2))
+            Err(GaFieldError::UnsupportedSchema(3))
         );
         let string_schema = with("schema", json::Value::string("1"));
         assert!(matches!(
@@ -1663,5 +2258,158 @@ mod tests {
         }
         let boxed: Box<dyn std::error::Error> = Box::new(GaFieldError::NonFinite);
         assert!(boxed.to_string().contains("non-finite"));
+    }
+
+    #[test]
+    fn typed_ga_value_descriptor_round_trip_and_legacy_json_compat() {
+        let mv = point(1.0, 2.0, 3.0);
+        let desc = GaValueDescriptor::new(
+            AlgebraKind::Pga3d,
+            GeometryKind::Point,
+            GradeMask::from_grades(&[3]),
+            UnitDimension::Meter,
+        );
+        let typed = GaValue::typed(mv, DomainRole::Geometry, desc).unwrap();
+        assert_eq!(typed.algebra(), AlgebraKind::Pga3d);
+        assert_eq!(typed.geometry_kind(), GeometryKind::Point);
+        assert_eq!(typed.grade_mask(), GradeMask::from_grades(&[3]));
+        assert_eq!(typed.unit(), UnitDimension::Meter);
+
+        let json2 = typed.to_typed_json_value().unwrap();
+        let parsed2 = GaValue::from_json_value(&json2).unwrap();
+        assert_eq!(parsed2.role(), DomainRole::Geometry);
+        assert_eq!(parsed2.descriptor(), desc);
+        assert!(parsed2.value().approx_eq(&mv, 0.0));
+
+        // Legacy schema 1 has no descriptor and must still parse.
+        let legacy = GaValue::new(mv, DomainRole::Geometry)
+            .unwrap()
+            .to_json_value()
+            .unwrap();
+        let parsed_legacy = GaValue::from_json_value(&legacy).unwrap();
+        assert_eq!(parsed_legacy.algebra(), AlgebraKind::Pga3d);
+        assert_eq!(parsed_legacy.geometry_kind(), GeometryKind::Unknown);
+        assert_eq!(parsed_legacy.grade_mask(), GradeMask::ANY);
+        assert_eq!(parsed_legacy.unit(), UnitDimension::Dimensionless);
+    }
+
+    #[test]
+    fn typed_ga_value_rejects_incompatible_descriptor() {
+        let mv = point(0.0, 0.0, 0.0);
+        let bad = GaValueDescriptor::new(
+            AlgebraKind::Cga3d,
+            GeometryKind::Point,
+            GradeMask::ANY,
+            UnitDimension::Meter,
+        );
+        let err = GaValue::typed(mv, DomainRole::Geometry, bad).unwrap_err();
+        assert!(matches!(err, GaFieldError::InvalidDescriptor(_)));
+
+        // Same coefficient count does not make a different algebra compatible.
+        let same_len = GaValueDescriptor::new(
+            AlgebraKind::Minkowski3p1,
+            GeometryKind::Point,
+            GradeMask::ANY,
+            UnitDimension::Meter,
+        );
+        let err = GaValue::typed(mv, DomainRole::Geometry, same_len).unwrap_err();
+        assert!(matches!(err, GaFieldError::InvalidDescriptor(_)));
+    }
+
+    #[test]
+    fn with_role_and_map_role_preserve_descriptor() {
+        let desc = GaValueDescriptor::new(
+            AlgebraKind::Pga3d,
+            GeometryKind::Point,
+            GradeMask::from_grades(&[3]),
+            UnitDimension::Meter,
+        );
+        let value = GaValue::typed(point(1.0, 0.0, 0.0), DomainRole::Geometry, desc).unwrap();
+        let remapped = value.map_role(DomainRole::Animation);
+        assert_eq!(remapped.role(), DomainRole::Animation);
+        assert_eq!(remapped.descriptor(), desc);
+        let same = remapped.with_role(DomainRole::Ui);
+        assert_eq!(same.role(), DomainRole::Ui);
+        assert_eq!(same.descriptor(), desc);
+    }
+
+    #[test]
+    fn binary_motor_sandwich_operator_success_and_role_mismatch() {
+        let motor = *Motor::translation(1.0, 2.0, 3.0).unwrap().multivector();
+        let motor_desc = GaValueDescriptor::new(
+            AlgebraKind::Pga3d,
+            GeometryKind::Motor,
+            GradeMask::from_grades(&[0, 2, 4]),
+            UnitDimension::Dimensionless,
+        );
+        let point_desc = GaValueDescriptor::new(
+            AlgebraKind::Pga3d,
+            GeometryKind::Point,
+            GradeMask::from_grades(&[3]),
+            UnitDimension::Meter,
+        );
+        let lhs = GaValue::typed(motor, DomainRole::Animation, motor_desc).unwrap();
+        let rhs = GaValue::typed(point(0.0, 0.0, 0.0), DomainRole::Geometry, point_desc).unwrap();
+        let op = MotorSandwichBinaryOperator::new(
+            DomainRole::Animation,
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+            GradeMask::from_grades(&[3]),
+            point_desc,
+        );
+        let out = apply_binary_operator(&op, &lhs, &rhs).unwrap();
+        assert_eq!(out.role(), DomainRole::Geometry);
+        assert_eq!(out.geometry_kind(), GeometryKind::Point);
+        assert_point_close(out.value(), [1.0, 2.0, 3.0], 1.0e-4);
+
+        let bad_role = GaValue::typed(point(0.0, 0.0, 0.0), DomainRole::Ui, point_desc).unwrap();
+        let err = op.apply(&lhs, &bad_role).unwrap_err();
+        assert!(matches!(err, GaFieldError::OperatorRoleMismatch { .. }));
+    }
+
+    #[test]
+    fn binary_motor_sandwich_operator_rejects_grade_and_geometry_mismatch() {
+        let motor = *Motor::translation(1.0, 0.0, 0.0).unwrap().multivector();
+        let motor_desc = GaValueDescriptor::new(
+            AlgebraKind::Pga3d,
+            GeometryKind::Motor,
+            GradeMask::from_grades(&[0, 2, 4]),
+            UnitDimension::Dimensionless,
+        );
+        let point_desc = GaValueDescriptor::new(
+            AlgebraKind::Pga3d,
+            GeometryKind::Point,
+            GradeMask::from_grades(&[3]),
+            UnitDimension::Meter,
+        );
+        let lhs = GaValue::typed(motor, DomainRole::Animation, motor_desc).unwrap();
+        let rhs = GaValue::typed(point(0.0, 0.0, 0.0), DomainRole::Geometry, point_desc).unwrap();
+        let op = MotorSandwichBinaryOperator::new(
+            DomainRole::Animation,
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+            GradeMask::from_grades(&[1]),
+            point_desc,
+        );
+        let err = op.apply(&lhs, &rhs).unwrap_err();
+        assert!(matches!(err, GaFieldError::GradeMismatch { .. }));
+
+        let bad_lhs_desc = GaValueDescriptor::new(
+            AlgebraKind::Pga3d,
+            GeometryKind::Point,
+            GradeMask::from_grades(&[3]),
+            UnitDimension::Meter,
+        );
+        let bad_lhs =
+            GaValue::typed(point(0.0, 0.0, 0.0), DomainRole::Animation, bad_lhs_desc).unwrap();
+        let op2 = MotorSandwichBinaryOperator::new(
+            DomainRole::Animation,
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+            GradeMask::ANY,
+            point_desc,
+        );
+        let err = op2.apply(&bad_lhs, &rhs).unwrap_err();
+        assert!(matches!(err, GaFieldError::OperatorGeometryMismatch { .. }));
     }
 }
