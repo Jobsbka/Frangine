@@ -101,7 +101,14 @@
     `opencode.json` (baseURL `https://api.z.ai/api/paas/v4`); прямой тест
     `glm-4.7-flash` пока `429 code 1305` («service temporarily overloaded»),
     каталог также показывает бесплатную `zai/glm-4.6v-flash` — проверить
-    позже/через harness;
+    позже/через harness; повторная проверка 30.12.2026 17:10–17:12:
+    `GET /models` работает (13 моделей), `glm-4.5-flash` один раз ответил
+    `200`, но весь лимит ушёл в `reasoning_content` (content пуст при
+    max_tokens 64), остальные запросы к `glm-4.5-flash`/`glm-4.6v-flash`/
+    `glm-4.7-flash` — `429 code 1305` на `api.z.ai`, `open.bigmodel.cn` и
+    coding-эндпоинте; платные `glm-4.7`/`glm-5.3-flash*` — `429 code 1113`
+    (нет баланса). Прямой API нестабилен; проверка через OpenCode-субагентов
+    `zai/glm-4.5-flash` и `zai/glm-4.7-flash` запущена 17:14;
   - ключи/секреты никогда не пишутся в репозиторий (только
     `~/.config/opencode/*-key.txt`).
 - **ChatGPT/OpenAI API (проверено 30.12.2026 16:15):** аккаунт ChatGPT
