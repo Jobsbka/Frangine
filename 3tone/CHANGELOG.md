@@ -108,6 +108,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   `euler_degrees_to_motor` (6 Euler orders on GA motors), `FbxTransform`/
   `FbxModel`/`FbxHierarchy` with cycle detection and `local_rigid_motor`,
   `parse_fbx_global_settings`/`parse_fbx_hierarchy`, typed errors.
+- FBX skinning extraction (`fbx.rs`, T-062d): `parse_fbx_skinning` with
+  `FbxSkin`/`FbxCluster`/`FbxSkinningType`/`FbxLinkMode` (weights per
+  control point, bind matrices, link mode, OO connections), and
+  `FbxMesh::control_point_indices` mapping output vertices back to control
+  points across UV/normal splits and fans.
 - FBX materials and embedded textures (`fbx.rs`, T-062b): `FbxMaterial`,
   `FbxMaterialTexture`, zero-copy `FbxBlobRef`/`blob_bytes`,
   `parse_fbx_materials` with Material/Texture/Video/Content parsing,

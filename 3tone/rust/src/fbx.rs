@@ -1,16 +1,22 @@
-//! Strict binary FBX 7.x mesh, material, hierarchy, and global-settings importer.
+//! Strict binary FBX 7.x mesh, material, skinning, hierarchy, and
+//! global-settings importer.
 //!
 //! This module parses a documented subset of the binary FBX container (magic
 //! `Kaydara FBX Binary  \x00\x1a\x00`, versions `7100..=7700`).
 //! [`parse_fbx_meshes`] extracts `Objects/Geometry` nodes whose subtype is
-//! `"Mesh"` into [`MeshAsset`]s. [`parse_fbx_materials`] extracts `Material`,
-//! `Texture`, and `Video` objects, their connections, and zero-copy references
-//! to embedded `Video/Content` blobs. [`parse_fbx_global_settings`] reads
+//! `"Mesh"` into [`MeshAsset`]s with a control-point-to-output-vertex mapping.
+//! [`parse_fbx_materials`] extracts `Material`, `Texture`, and `Video` objects,
+//! their connections, and zero-copy references to embedded `Video/Content`
+//! blobs. [`parse_fbx_skinning`] extracts `Deformer` nodes with subtypes
+//! `"Skin"` and `"Cluster"` (weights per control point, bind matrices, link
+//! modes, and owning geometry/model links). [`parse_fbx_global_settings`] reads
 //! units, axes, and time span, and [`parse_fbx_hierarchy`] extracts every
 //! `Objects/Model` object with its parent link and transform metadata. ASCII
-//! FBX, FBX 6.x, skeletons, animations, skins, and embedded media other than
+//! FBX, FBX 6.x, skeletons, animations, morphs, and embedded media other than
 //! `Video/Content` are intentionally unsupported (model transforms and the
-//! hierarchy are extracted as data, but not evaluated into vertex data).
+//! hierarchy are extracted as data, but not evaluated into vertex data;
+//! skinning data is extracted but not converted into runtime
+//! `SkinWeights`/`SkeletonAsset` values).
 //!
 //! # Supported binary layout
 //!
@@ -29,6 +35,13 @@
 //!   `PolygonVertexIndex` (`int[]`; a negative value `v` terminates a polygon
 //!   and denotes control point `-v - 1`). Polygons are fan-triangulated from
 //!   their first corner; every polygon corner becomes one output vertex.
+//!   [`FbxMesh::control_point_indices`] stores the control point index of each
+//!   output vertex in the same order as `mesh.vertices` (length equal to the
+//!   vertex count); every value is below `Vertices.len() / 3`. A control point
+//!   reused by multiple polygons or split by a UV/normal seam therefore maps
+//!   to several output vertices that all share the same control point index and
+//!   skinning weights. Fan triangulation adds indices, not new output vertices;
+//!   [`FbxMesh::control_point_of_vertex`] returns the mapping for one vertex.
 //! - Normals: optional `LayerElementNormal` with `Normal`/`Normals`
 //!   (`double[]`, multiple of 3) and mapping `ByPolygonVertex` or
 //!   `ByControlPoint`/`ByVertice`, reference `Direct` or `IndexToDirect`
@@ -71,6 +84,77 @@
 //!   `texture_<i>` (zero-based object order), while missing or empty video
 //!   names yield `None`.
 //!
+//! # Skinning (`Skin`/`Cluster` deformers) and control-point mapping
+//!
+//! [`parse_fbx_skinning`] reads `Objects/Deformer` nodes whose subtype string
+//! is `"Skin"` or `"Cluster"`; other `Deformer` subtypes (for example
+//! `"BlendShape"`) are ignored, and a valid file without skin/cluster
+//! deformers yields an empty vector. A `Skin` node's `SkinningType` may be a
+//! direct child string, a `Properties70`/`Properties60` record, or an integer
+//! enum code (`0` = `Linear`, `1` = `Rigid`, `2` = `DualQuaternion`); when the
+//! property is absent it defaults to [`FbxSkinningType::Linear`], and any
+//! other value returns [`FbxError::UnsupportedSkinningType`]. `SkinningType`
+//! and `LinkMode` values are stored as parsed; runtime skinning behavior is
+//! outside this module.
+//!
+//! Each `Cluster` stores `Indexes` (`int[]`, control point indices),
+//! `Weights` (`double[]`), `Transform` (`double[16]`), `TransformLink`
+//! (`double[16]`), and optional `TransformAssociateModel` (`double[16]`). Both
+//! `Indexes` and `Weights` must be present with equal lengths; indices must be
+//! non-negative, unique within the cluster, and below the owning `Geometry`'s
+//! control point count (`Vertices.len() / 3`); weights must be finite and
+//! non-negative (values above one are preserved for `Normalize` handling
+//! later, while non-finite or out-of-`f32`-range values return
+//! [`FbxError::NonFinite`] and negative values return [`FbxError::InvalidCluster`]).
+//! Duplicate control point indices in one cluster are rejected with
+//! [`FbxError::DuplicateClusterIndex`]. Matrices are stored column-major as
+//! `[f32; 16]` (`m[col * 4 + row]`, matching FBX/OpenGL and
+//! [`crate::ga::Motor::from_matrix`]) after checked `f64` to `f32`
+//! conversion; a missing `Transform` or `TransformLink` returns
+//! [`FbxError::MissingClusterTransform`], a wrong type or element count
+//! returns [`FbxError::InvalidClusterTransform`], and non-finite or
+//! out-of-range entries return [`FbxError::NonFinite`]. `TransformAssociateModel`
+//! is `None` when absent.
+//!
+//! `Transform` is the global bind transform of the mesh/model node containing
+//! the geometry, `TransformLink` is the global bind transform of the linked
+//! joint (`Model`, usually subtype `"LimbNode"`), and
+//! `TransformAssociateModel` is the optional global bind transform of the
+//! associate model (used by `Additive` mode). The parser extracts these
+//! matrices verbatim; it does not evaluate motives or invert them. `LinkMode`
+//! comes from the cluster's `Properties70`/`Properties60` `P` record named
+//! `"Mode"` (a string `"Normalize"`, `"TotalOne"`, or `"Additive"`, or an
+//! integer enum code `0` = `Normalize`, `1` = `Additive`, `2` = `TotalOne`) or
+//! a direct child `Mode`; it defaults to [`FbxLinkMode::Normalize`] and
+//! unknown values return [`FbxError::UnsupportedLinkMode`]. All three modes
+//! are preserved as data; `TotalOne` and `Additive` runtime semantics are not
+//! implemented here. [`FbxCluster::weight_for`] performs a deterministic
+//! linear lookup, and [`FbxSkin::control_point_influences`] lists matching
+//! clusters in `clusters` order. Skinning weights are indexed by control
+//! point, never by output/polygon vertex: use
+//! [`FbxMesh::control_point_of_vertex`] to map an output vertex to its
+//! control point before looking up weights, so UV/normal splits and polygon
+//! fans inherit the same weights.
+//!
+//! Connections are `Connections` `C` records of kind `"OO"`:
+//! `Skin -> Geometry`, `Cluster -> Skin`, and `Cluster -> Model` (child id ->
+//! parent id). Other `OO` links and all non-`OO` links are ignored. Exact
+//! duplicate `OO` links are idempotent; distinct multiple parents for one
+//! `Skin` or `Cluster`, a link to a known object of the wrong type, or a
+//! `Skin` link to an unknown parent return [`FbxError::InvalidSkinConnection`];
+//! a `Cluster` link to an unknown id returns [`FbxError::UnknownClusterLink`].
+//! A `Skin` without a `Geometry` link returns
+//! [`FbxError::SkinMissingGeometry`], a `Cluster` without a `Skin` link
+//! returns [`FbxError::ClusterMissingSkin`], and two `Skin` objects linked to
+//! the same `Geometry` return [`FbxError::DuplicateSkinForGeometry`]. A
+//! `Cluster` with no `Model` link is valid and stores `link_model_id = None`;
+//! a linked `Model` must exist in `Objects`. A `Skin` with zero clusters is
+//! valid. Skins are returned in `Objects` order and each skin's clusters in
+//! `Objects` order; duplicate deformer object ids return
+//! [`FbxError::InvalidFormat`]. Index range validation uses the owning
+//! `Geometry`'s `Vertices` array, which must be a `double[]` with length
+//! divisible by three, otherwise [`FbxError::InvalidGeometry`] is returned.
+//!
 //! # Conversion and limits
 //!
 //! Extracted meshes are validated by [`MeshAsset::new`] /
@@ -90,8 +174,13 @@
 //! [`FbxError::TooManyMaterials`]) and [`MAX_FBX_TEXTURES`] /
 //! [`MAX_FBX_VIDEOS`] (1024 each, [`FbxError::LimitExceeded`]), model count
 //! [`MAX_FBX_MODELS`] (4096, [`FbxError::TooManyModels`]), model/subtype name
-//! length [`MAX_FBX_MODEL_NAME_CHARS`] (128), and the asset vertex/index
-//! limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`).
+//! length [`MAX_FBX_MODEL_NAME_CHARS`] (128), skin count [`MAX_FBX_SKINS`] (64,
+//! [`FbxError::TooManySkins`]), clusters per skin
+//! [`MAX_FBX_CLUSTERS_PER_SKIN`] (256) and total cluster objects
+//! `MAX_FBX_SKINS * MAX_FBX_CLUSTERS_PER_SKIN` (16 384) both reported as
+//! [`FbxError::TooManyClusters`], `Indexes`/`Weights` pairs per cluster
+//! [`MAX_FBX_CLUSTER_WEIGHTS`] (1 000 000, [`FbxError::LimitExceeded`]), and
+//! the asset vertex/index limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`).
 //! Raw `R` properties (embedded media such as `Video/Content`) are bounds-checked
 //! against the property region and represented by an [`FbxBlobRef`] offset and
 //! length in the original input without copying, so large blobs do not allocate
@@ -199,6 +288,14 @@ pub const MAX_FBX_VIDEOS: usize = 1024;
 pub const MAX_FBX_MODELS: usize = 4096;
 /// Maximum sanitized model name and subtype length in Unicode scalar values.
 pub const MAX_FBX_MODEL_NAME_CHARS: usize = 128;
+/// Maximum number of `Skin` deformers extracted by [`parse_fbx_skinning`].
+pub const MAX_FBX_SKINS: usize = 64;
+/// Maximum number of `Cluster` deformers attached to one skin.
+pub const MAX_FBX_CLUSTERS_PER_SKIN: usize = 256;
+/// Maximum number of `Indexes`/`Weights` pairs in one cluster.
+pub const MAX_FBX_CLUSTER_WEIGHTS: usize = 1_000_000;
+/// Maximum number of `Cluster` deformer objects scanned in one file.
+const MAX_FBX_CLUSTER_OBJECTS: usize = MAX_FBX_SKINS * MAX_FBX_CLUSTERS_PER_SKIN;
 /// FBX `KTime` ticks per second (`1 s = 46_186_158_000` ticks).
 pub const FBX_KTIME_TICKS_PER_SECOND: i64 = 46_186_158_000;
 
@@ -206,18 +303,39 @@ pub const FBX_KTIME_TICKS_PER_SECOND: i64 = 46_186_158_000;
 ///
 /// `translation`, `rotation_degrees` (XYZ Euler degrees) and `scale` are raw
 /// metadata from the connected `Model` node; they are not applied to `mesh`.
+/// `control_point_indices` maps each output vertex of `mesh.vertices` to its
+/// FBX control point index; see [`FbxMesh::control_point_of_vertex`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct FbxMesh {
     /// Sanitized geometry object name (`mesh_<index>` when absent).
     pub name: String,
     /// Converted mesh in the canonical engine frame.
     pub mesh: MeshAsset,
+    /// One control point index per output vertex of `mesh.vertices` (same
+    /// length). Every value is strictly below `Vertices.len() / 3` from the
+    /// source `Geometry`. Control points reused across polygons or split by
+    /// UV/normal seams map to multiple output vertices with the same index;
+    /// skinning weights are looked up by this control point index.
+    pub control_point_indices: Vec<u32>,
     /// `Lcl Translation` of the connected model, default `[0, 0, 0]`.
     pub translation: [f32; 3],
     /// `Lcl Rotation` in degrees (XYZ order) of the connected model, default `[0, 0, 0]`.
     pub rotation_degrees: [f32; 3],
     /// `Lcl Scaling` of the connected model, default `[1, 1, 1]`.
     pub scale: [f32; 3],
+}
+
+impl FbxMesh {
+    /// Control point index for output vertex `vertex`.
+    ///
+    /// Returns `None` when `vertex >= self.control_point_indices.len()` (which
+    /// normally equals `self.mesh.vertices.len()`). The returned index can be
+    /// passed to [`FbxCluster::weight_for`] and
+    /// [`FbxSkin::control_point_influences`].
+    #[must_use]
+    pub fn control_point_of_vertex(&self, vertex: usize) -> Option<u32> {
+        self.control_point_indices.get(vertex).copied()
+    }
 }
 
 /// Zero-copy reference to a raw (`R`) FBX property payload.
@@ -275,7 +393,212 @@ pub struct FbxMaterial {
     pub textures: Vec<FbxMaterialTexture>,
 }
 
-/// Typed errors returned by [`parse_fbx_meshes`] and [`parse_fbx_materials`].
+/// FBX `Skin` skinning algorithm (`SkinningType` property).
+///
+/// The value is parsed and preserved as data; linear, rigid, and dual
+/// quaternion runtime skinning are implemented elsewhere. Missing
+/// `SkinningType` defaults to [`FbxSkinningType::Linear`]. Unknown names or
+/// enum codes return [`FbxError::UnsupportedSkinningType`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FbxSkinningType {
+    /// Linear blend skinning (`"Linear"`, code `0`).
+    #[default]
+    Linear,
+    /// Rigid binding (`"Rigid"`, code `1`).
+    Rigid,
+    /// Dual-quaternion skinning (`"DualQuaternion"`, code `2`).
+    DualQuaternion,
+}
+
+impl FbxSkinningType {
+    /// Parse a `SkinningType` name (`"Linear"`, `"Rigid"`,
+    /// `"DualQuaternion"`, ASCII case-insensitive, surrounding whitespace
+    /// ignored).
+    ///
+    /// An empty or whitespace-only value means "not set" and yields
+    /// [`FbxSkinningType::Linear`], matching the missing-property default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::UnsupportedSkinningType`] for any other string.
+    pub fn parse(text: &str) -> Result<Self, FbxError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Linear") {
+            Ok(Self::Linear)
+        } else if trimmed.eq_ignore_ascii_case("Rigid") {
+            Ok(Self::Rigid)
+        } else if trimmed.eq_ignore_ascii_case("DualQuaternion") {
+            Ok(Self::DualQuaternion)
+        } else {
+            Err(FbxError::UnsupportedSkinningType(trimmed.to_owned()))
+        }
+    }
+
+    /// Canonical FBX name (`"Linear"`, `"Rigid"`, `"DualQuaternion"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Rigid => "Rigid",
+            Self::DualQuaternion => "DualQuaternion",
+        }
+    }
+}
+
+impl fmt::Display for FbxSkinningType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// FBX cluster link mode (`Mode` property).
+///
+/// All three modes are parsed and preserved in [`FbxCluster::link_mode`].
+/// Only `Normalize` has a planned runtime path; `TotalOne` and `Additive`
+/// are kept as data and must not be silently treated as `Normalize` by
+/// callers. Missing `Mode` defaults to [`FbxLinkMode::Normalize`]; unknown
+/// names or enum codes return [`FbxError::UnsupportedLinkMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FbxLinkMode {
+    /// Normalized weights (`"Normalize"`, code `0`).
+    #[default]
+    Normalize,
+    /// Weights total to one (`"TotalOne"`, code `2`).
+    TotalOne,
+    /// Additive deformation (`"Additive"`, code `1`).
+    Additive,
+}
+
+impl FbxLinkMode {
+    /// Parse a link mode name (`"Normalize"`, `"TotalOne"`, `"Additive"`,
+    /// ASCII case-insensitive, surrounding whitespace ignored).
+    ///
+    /// An empty or whitespace-only value means "not set" and yields
+    /// [`FbxLinkMode::Normalize`], matching the missing-property default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::UnsupportedLinkMode`] for any other string.
+    pub fn parse(text: &str) -> Result<Self, FbxError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Normalize") {
+            Ok(Self::Normalize)
+        } else if trimmed.eq_ignore_ascii_case("TotalOne") {
+            Ok(Self::TotalOne)
+        } else if trimmed.eq_ignore_ascii_case("Additive") {
+            Ok(Self::Additive)
+        } else {
+            Err(FbxError::UnsupportedLinkMode(trimmed.to_owned()))
+        }
+    }
+
+    /// Canonical FBX name (`"Normalize"`, `"TotalOne"`, `"Additive"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normalize => "Normalize",
+            Self::TotalOne => "TotalOne",
+            Self::Additive => "Additive",
+        }
+    }
+}
+
+impl fmt::Display for FbxLinkMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One FBX `Deformer (Cluster)` with control-point weights and bind matrices.
+///
+/// Indices are control point indices into the owning `Geometry`, never output
+/// vertex indices. The parser rejects duplicate indices in a cluster, so
+/// `indexes` and `weights` have equal lengths, `indexes` are unique and below
+/// the owning geometry's control point count, and `weights` are finite and
+/// non-negative. `transform`, `transform_link`, and
+/// `transform_associate_model` are column-major `[f32; 16]` matrices
+/// (`m[col * 4 + row]`) converted from FBX `double[16]` with finite checks:
+/// `transform` is the global bind transform of the mesh/model node,
+/// `transform_link` is the global bind transform of the linked joint model,
+/// and `transform_associate_model` is the optional associate-model bind
+/// transform. Matrices are preserved verbatim and not interpreted here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxCluster {
+    /// Linked `Objects/Model` id, or `None` when the cluster has no model
+    /// `OO` connection. Any existing model subtype is accepted (typically
+    /// `"LimbNode"`).
+    pub link_model_id: Option<i64>,
+    /// Control point indices; unique and `< control_point_count`.
+    pub indexes: Vec<u32>,
+    /// Weights matching `indexes` one-to-one; finite and non-negative.
+    pub weights: Vec<f32>,
+    /// Column-major bind transform of the mesh/model node (`Transform`).
+    pub transform: [f32; 16],
+    /// Column-major bind transform of the linked joint (`TransformLink`).
+    pub transform_link: [f32; 16],
+    /// Optional column-major associate-model bind transform
+    /// (`TransformAssociateModel`).
+    pub transform_associate_model: Option<[f32; 16]>,
+    /// Cluster link mode (default [`FbxLinkMode::Normalize`]).
+    pub link_mode: FbxLinkMode,
+}
+
+impl FbxCluster {
+    /// Weight assigned to control point `control_point`, if present.
+    ///
+    /// Duplicate indices are rejected by the parser, so at most one weight
+    /// matches. The lookup is a linear scan (`O(indexes.len())`) and returns
+    /// `None` for control points not influenced by this cluster or if a
+    /// manually constructed cluster has fewer weights than index entries.
+    #[must_use]
+    pub fn weight_for(&self, control_point: u32) -> Option<f32> {
+        self.indexes
+            .iter()
+            .position(|index| *index == control_point)
+            .and_then(|slot| self.weights.get(slot).copied())
+    }
+}
+
+/// One FBX `Deformer (Skin)` owning a geometry's clusters.
+///
+/// `geometry_id` is the id of the `Geometry` object linked by the
+/// `Skin -> Geometry` `OO` connection. `clusters` are in `Objects` order and
+/// may be empty. [`Self::control_point_influences`] lists the
+/// `(cluster_index, weight)` pairs affecting one control point in cluster
+/// order; output vertices are mapped to control points with
+/// [`FbxMesh::control_point_of_vertex`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxSkin {
+    /// Owning `Geometry` object id.
+    pub geometry_id: i64,
+    /// Parsed skinning algorithm.
+    pub skinning_type: FbxSkinningType,
+    /// Clusters attached to this skin, in `Objects` order (may be empty).
+    pub clusters: Vec<FbxCluster>,
+}
+
+impl FbxSkin {
+    /// All cluster influences on `control_point`, in `self.clusters` order.
+    ///
+    /// Returns `(cluster_index, weight)` pairs where `cluster_index` indexes
+    /// `self.clusters`; the weight comes from
+    /// [`FbxCluster::weight_for`]. The result is empty when no cluster
+    /// influences the control point. Deterministic and allocation-safe for
+    /// valid skins; no weights are merged or normalized here.
+    #[must_use]
+    pub fn control_point_influences(&self, control_point: u32) -> Vec<(usize, f32)> {
+        let mut influences = Vec::new();
+        for (cluster_index, cluster) in self.clusters.iter().enumerate() {
+            if let Some(weight) = cluster.weight_for(control_point) {
+                influences.push((cluster_index, weight));
+            }
+        }
+        influences
+    }
+}
+
+/// Typed errors returned by the FBX parsers ([`parse_fbx_meshes`],
+/// [`parse_fbx_materials`], [`parse_fbx_skinning`], and others).
 #[derive(Debug)]
 pub enum FbxError {
     /// The file does not start with [`FBX_BINARY_MAGIC`].
@@ -341,6 +664,50 @@ pub enum FbxError {
     HierarchyCycle,
     /// More than [`MAX_FBX_MODELS`] models were present.
     TooManyModels,
+    /// A `Skin` `SkinningType` value is not `Linear`, `Rigid`, or
+    /// `DualQuaternion`.
+    UnsupportedSkinningType(String),
+    /// A `Cluster` `Mode`/link mode value is not `Normalize`, `TotalOne`, or
+    /// `Additive`.
+    UnsupportedLinkMode(String),
+    /// Malformed cluster data (missing `Indexes`/`Weights`, unequal lengths,
+    /// wrong property types, or a negative weight).
+    InvalidCluster,
+    /// A cluster repeats a control point index.
+    DuplicateClusterIndex,
+    /// A cluster index is negative or not below the owning geometry's
+    /// control point count.
+    ClusterIndexOutOfRange,
+    /// A cluster is missing its required `Transform` or `TransformLink`.
+    MissingClusterTransform,
+    /// A cluster matrix is not a `double[16]` array.
+    InvalidClusterTransform,
+    /// More than [`MAX_FBX_SKINS`] skin deformers were present.
+    TooManySkins,
+    /// More than [`MAX_FBX_CLUSTERS_PER_SKIN`] clusters belong to one skin, or
+    /// too many cluster deformer objects were present.
+    TooManyClusters,
+    /// A skin or cluster `OO` connection has an invalid, conflicting, or
+    /// wrong-type parent.
+    InvalidSkinConnection {
+        /// Skin or cluster object id that owns the rejected link.
+        object: i64,
+        /// Rejected parent object id.
+        parent: i64,
+    },
+    /// A cluster `OO` connection references an id that is not any object.
+    UnknownClusterLink {
+        /// Cluster object id owning the link.
+        cluster: i64,
+        /// Unknown referenced model id.
+        model: i64,
+    },
+    /// Two distinct skin deformers are linked to the same geometry.
+    DuplicateSkinForGeometry(i64),
+    /// A skin deformer has no `Geometry` link.
+    SkinMissingGeometry(i64),
+    /// A cluster deformer has no `Skin` link.
+    ClusterMissingSkin(i64),
     /// A geometric-algebra conversion failed.
     Ga(GaError),
 }
@@ -404,6 +771,47 @@ impl fmt::Display for FbxError {
             Self::MultipleParents(id) => write!(f, "FBX model {id} has multiple parent links"),
             Self::HierarchyCycle => f.write_str("FBX model hierarchy contains a cycle"),
             Self::TooManyModels => write!(f, "FBX file contains more than {MAX_FBX_MODELS} models"),
+            Self::UnsupportedSkinningType(value) => {
+                write!(f, "unsupported FBX skinning type {value:?}")
+            }
+            Self::UnsupportedLinkMode(value) => {
+                write!(f, "unsupported FBX cluster link mode {value:?}")
+            }
+            Self::InvalidCluster => f.write_str("invalid FBX cluster data"),
+            Self::DuplicateClusterIndex => f.write_str("duplicate control point index in FBX cluster"),
+            Self::ClusterIndexOutOfRange => {
+                f.write_str("FBX cluster control point index is out of range")
+            }
+            Self::MissingClusterTransform => {
+                f.write_str("FBX cluster is missing Transform or TransformLink")
+            }
+            Self::InvalidClusterTransform => f.write_str("invalid FBX cluster transform matrix"),
+            Self::TooManySkins => write!(
+                f,
+                "FBX file contains more than {MAX_FBX_SKINS} skin deformers"
+            ),
+            Self::TooManyClusters => write!(
+                f,
+                "FBX file contains more than {MAX_FBX_CLUSTERS_PER_SKIN} clusters per skin or too many clusters"
+            ),
+            Self::InvalidSkinConnection { object, parent } => write!(
+                f,
+                "FBX skin/cluster {object} has invalid connection to parent {parent}"
+            ),
+            Self::UnknownClusterLink { cluster, model } => write!(
+                f,
+                "FBX cluster {cluster} references unknown model {model}"
+            ),
+            Self::DuplicateSkinForGeometry(geometry) => write!(
+                f,
+                "multiple FBX skin deformers reference geometry {geometry}"
+            ),
+            Self::SkinMissingGeometry(skin) => {
+                write!(f, "FBX skin deformer {skin} has no geometry link")
+            }
+            Self::ClusterMissingSkin(cluster) => {
+                write!(f, "FBX cluster deformer {cluster} has no skin link")
+            }
             Self::Ga(error) => write!(f, "FBX geometric algebra error: {error}"),
         }
     }
@@ -1813,7 +2221,27 @@ fn convert_control_points(geometry: &FbxNode) -> Result<(Vec<[f32; 3]>, usize), 
     Ok((points, control_count))
 }
 
-fn build_mesh(geometry: &FbxNode, options: MeshImportOptions) -> Result<MeshAsset, FbxError> {
+fn validate_control_point_indices(
+    indices: &[u32],
+    vertex_count: usize,
+    control_count: usize,
+) -> Result<(), FbxError> {
+    if indices.len() != vertex_count {
+        return Err(FbxError::InvalidGeometry);
+    }
+    for &index in indices {
+        let index = usize::try_from(index).map_err(|_| FbxError::InvalidGeometry)?;
+        if index >= control_count {
+            return Err(FbxError::InvalidGeometry);
+        }
+    }
+    Ok(())
+}
+
+fn build_mesh(
+    geometry: &FbxNode,
+    options: MeshImportOptions,
+) -> Result<(MeshAsset, Vec<u32>), FbxError> {
     let (control_points, control_count) = convert_control_points(geometry)?;
     let polygon_node = geometry
         .child("PolygonVertexIndex")
@@ -1864,7 +2292,9 @@ fn build_mesh(geometry: &FbxNode, options: MeshImportOptions) -> Result<MeshAsse
         Some(values) => mesh.with_normals(values).map_err(FbxError::Asset)?,
         None => mesh,
     };
-    mesh.converted(options).map_err(FbxError::Asset)
+    let mesh = mesh.converted(options).map_err(FbxError::Asset)?;
+    validate_control_point_indices(&corner_points, mesh.vertices.len(), control_count)?;
+    Ok((mesh, corner_points))
 }
 
 fn first_integer(node: &FbxNode) -> Option<i64> {
@@ -2850,7 +3280,7 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
         .try_reserve(geometries.len())
         .map_err(|_| FbxError::AllocationFailed)?;
     for (index, geometry) in geometries.into_iter().enumerate() {
-        let mesh = build_mesh(geometry.node, options)?;
+        let (mesh, control_point_indices) = build_mesh(geometry.node, options)?;
         let clean_name = sanitize_mesh_name(geometry.name, index)?;
         let transform = geometry
             .id
@@ -2860,6 +3290,7 @@ pub fn parse_fbx_meshes(data: &[u8], options: MeshImportOptions) -> Result<Vec<F
         meshes.push(FbxMesh {
             name: clean_name,
             mesh,
+            control_point_indices,
             translation: transform.translation,
             rotation_degrees: transform.rotation_degrees,
             scale: transform.scale,
@@ -3016,20 +3447,514 @@ pub fn parse_fbx_hierarchy(data: &[u8]) -> Result<FbxHierarchy, FbxError> {
     Ok(FbxHierarchy { global, models })
 }
 
+enum FbxEnumValue {
+    Code(i64),
+    Text(String),
+}
+
+fn decode_enum_text(bytes: &[u8]) -> String {
+    let cut = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    let prefix = bytes.get(..cut).unwrap_or(bytes);
+    String::from_utf8_lossy(prefix).trim().to_owned()
+}
+
+fn parse_enum_properties(properties: &[FbxProperty]) -> Result<Option<FbxEnumValue>, FbxError> {
+    let mut numeric = None;
+    for property in properties {
+        if property.as_f64().is_some() {
+            if numeric.is_some() {
+                return Err(FbxError::InvalidFormat);
+            }
+            numeric = Some(property);
+        }
+    }
+    if let Some(property) = numeric {
+        return Ok(Some(FbxEnumValue::Code(property_i64(property)?)));
+    }
+    // A direct child value is its first string; a `Properties70` `P` record
+    // stores the name, type, label, and flags before the enum value string,
+    // so the trailing string is the value there. In both layouts the value is
+    // the last string property.
+    let Some(last) = properties.last() else {
+        return Ok(None);
+    };
+    let bytes = last.as_string_bytes().ok_or(FbxError::InvalidFormat)?;
+    Ok(Some(FbxEnumValue::Text(decode_enum_text(bytes))))
+}
+
+fn map_skinning_type(value: FbxEnumValue) -> Result<FbxSkinningType, FbxError> {
+    match value {
+        FbxEnumValue::Code(0) => Ok(FbxSkinningType::Linear),
+        FbxEnumValue::Code(1) => Ok(FbxSkinningType::Rigid),
+        FbxEnumValue::Code(2) => Ok(FbxSkinningType::DualQuaternion),
+        FbxEnumValue::Code(code) => Err(FbxError::UnsupportedSkinningType(code.to_string())),
+        FbxEnumValue::Text(text) => FbxSkinningType::parse(&text),
+    }
+}
+
+fn parse_skinning_type_node(node: &FbxNode) -> Result<FbxSkinningType, FbxError> {
+    if let Some(child) = node.child("SkinningType") {
+        return match parse_enum_properties(&child.properties)? {
+            Some(value) => map_skinning_type(value),
+            None => Ok(FbxSkinningType::default()),
+        };
+    }
+    if let Some(record) = property70_record(node, "SkinningType") {
+        return match parse_enum_properties(&record.properties)? {
+            Some(value) => map_skinning_type(value),
+            None => Ok(FbxSkinningType::default()),
+        };
+    }
+    Ok(FbxSkinningType::default())
+}
+
+fn map_link_mode(value: FbxEnumValue) -> Result<FbxLinkMode, FbxError> {
+    match value {
+        FbxEnumValue::Code(0) => Ok(FbxLinkMode::Normalize),
+        FbxEnumValue::Code(1) => Ok(FbxLinkMode::Additive),
+        FbxEnumValue::Code(2) => Ok(FbxLinkMode::TotalOne),
+        FbxEnumValue::Code(code) => Err(FbxError::UnsupportedLinkMode(code.to_string())),
+        FbxEnumValue::Text(text) => FbxLinkMode::parse(&text),
+    }
+}
+
+fn parse_link_mode_node(node: &FbxNode) -> Result<FbxLinkMode, FbxError> {
+    if let Some(child) = node.child("Mode") {
+        return match parse_enum_properties(&child.properties)? {
+            Some(value) => map_link_mode(value),
+            None => Ok(FbxLinkMode::default()),
+        };
+    }
+    if let Some(record) = property70_record(node, "Mode") {
+        return match parse_enum_properties(&record.properties)? {
+            Some(value) => map_link_mode(value),
+            None => Ok(FbxLinkMode::default()),
+        };
+    }
+    Ok(FbxLinkMode::default())
+}
+
+fn parse_cluster_matrix_node(node: &FbxNode) -> Result<[f32; 16], FbxError> {
+    let values = node
+        .first_f64_array()
+        .ok_or(FbxError::InvalidClusterTransform)?;
+    if values.len() != 16 {
+        return Err(FbxError::InvalidClusterTransform);
+    }
+    let mut matrix = [0.0_f32; 16];
+    for (slot, &value) in matrix.iter_mut().zip(values) {
+        *slot = finite_f32(value)?;
+    }
+    Ok(matrix)
+}
+
+fn parse_cluster_weights(node: &FbxNode) -> Result<(Vec<u32>, Vec<f32>), FbxError> {
+    let indexes_node = node.child("Indexes").ok_or(FbxError::InvalidCluster)?;
+    let raw_indexes = indexes_node
+        .first_i32_array()
+        .ok_or(FbxError::InvalidCluster)?;
+    let weights_node = node.child("Weights").ok_or(FbxError::InvalidCluster)?;
+    let raw_weights = weights_node
+        .first_f64_array()
+        .ok_or(FbxError::InvalidCluster)?;
+    if raw_indexes.len() != raw_weights.len() {
+        return Err(FbxError::InvalidCluster);
+    }
+    if raw_indexes.len() > MAX_FBX_CLUSTER_WEIGHTS {
+        return Err(FbxError::LimitExceeded);
+    }
+    let mut indexes = Vec::new();
+    indexes
+        .try_reserve(raw_indexes.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    let mut weights = Vec::new();
+    weights
+        .try_reserve(raw_weights.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    let mut seen = BTreeSet::new();
+    for &raw in raw_indexes {
+        let index = u32::try_from(raw).map_err(|_| FbxError::ClusterIndexOutOfRange)?;
+        if !seen.insert(index) {
+            return Err(FbxError::DuplicateClusterIndex);
+        }
+        indexes.push(index);
+    }
+    for &raw in raw_weights {
+        let weight = finite_f32(raw)?;
+        if weight < 0.0 {
+            return Err(FbxError::InvalidCluster);
+        }
+        weights.push(weight);
+    }
+    Ok((indexes, weights))
+}
+
+struct SkinObject {
+    id: i64,
+    skinning_type: FbxSkinningType,
+    geometry_id: Option<i64>,
+}
+
+struct ClusterObject {
+    id: i64,
+    indexes: Vec<u32>,
+    weights: Vec<f32>,
+    transform: [f32; 16],
+    transform_link: [f32; 16],
+    transform_associate_model: Option<[f32; 16]>,
+    link_mode: FbxLinkMode,
+    skin_id: Option<i64>,
+    link_model_id: Option<i64>,
+}
+
+fn parse_cluster_object(id: i64, node: &FbxNode) -> Result<ClusterObject, FbxError> {
+    let (indexes, weights) = parse_cluster_weights(node)?;
+    let transform_node = node
+        .child("Transform")
+        .ok_or(FbxError::MissingClusterTransform)?;
+    let transform = parse_cluster_matrix_node(transform_node)?;
+    let link_node = node
+        .child("TransformLink")
+        .ok_or(FbxError::MissingClusterTransform)?;
+    let transform_link = parse_cluster_matrix_node(link_node)?;
+    let transform_associate_model = match node.child("TransformAssociateModel") {
+        Some(child) => Some(parse_cluster_matrix_node(child)?),
+        None => None,
+    };
+    let link_mode = parse_link_mode_node(node)?;
+    Ok(ClusterObject {
+        id,
+        indexes,
+        weights,
+        transform,
+        transform_link,
+        transform_associate_model,
+        link_mode,
+        skin_id: None,
+        link_model_id: None,
+    })
+}
+
+fn node_subtype(node: &FbxNode) -> Option<&[u8]> {
+    node.properties
+        .iter()
+        .rev()
+        .find_map(FbxProperty::as_string_bytes)
+}
+
+struct SkinningObjects<'a> {
+    geometry_nodes: BTreeMap<i64, &'a FbxNode>,
+    model_ids: BTreeSet<i64>,
+    object_ids: BTreeSet<i64>,
+    skin_by_id: BTreeMap<i64, usize>,
+    cluster_by_id: BTreeMap<i64, usize>,
+    skins: Vec<SkinObject>,
+    clusters: Vec<ClusterObject>,
+}
+
+fn collect_deformer<'a>(node: &'a FbxNode, data: &mut SkinningObjects<'a>) -> Result<(), FbxError> {
+    let Some(subtype) = node_subtype(node) else {
+        return Ok(());
+    };
+    if subtype == b"Skin" {
+        if data.skins.len() >= MAX_FBX_SKINS {
+            return Err(FbxError::TooManySkins);
+        }
+        let id = first_integer(node).ok_or(FbxError::InvalidFormat)?;
+        if data.skin_by_id.contains_key(&id) || data.cluster_by_id.contains_key(&id) {
+            return Err(FbxError::InvalidFormat);
+        }
+        let skinning_type = parse_skinning_type_node(node)?;
+        let index = data.skins.len();
+        push_checked(
+            &mut data.skins,
+            SkinObject {
+                id,
+                skinning_type,
+                geometry_id: None,
+            },
+        )?;
+        data.skin_by_id.insert(id, index);
+    } else if subtype == b"Cluster" {
+        if data.clusters.len() >= MAX_FBX_CLUSTER_OBJECTS {
+            return Err(FbxError::TooManyClusters);
+        }
+        let id = first_integer(node).ok_or(FbxError::InvalidFormat)?;
+        if data.skin_by_id.contains_key(&id) || data.cluster_by_id.contains_key(&id) {
+            return Err(FbxError::InvalidFormat);
+        }
+        let cluster = parse_cluster_object(id, node)?;
+        let index = data.clusters.len();
+        push_checked(&mut data.clusters, cluster)?;
+        data.cluster_by_id.insert(id, index);
+    }
+    Ok(())
+}
+
+fn collect_skinning_objects(objects: &FbxNode) -> Result<SkinningObjects<'_>, FbxError> {
+    let mut data = SkinningObjects {
+        geometry_nodes: BTreeMap::new(),
+        model_ids: BTreeSet::new(),
+        object_ids: BTreeSet::new(),
+        skin_by_id: BTreeMap::new(),
+        cluster_by_id: BTreeMap::new(),
+        skins: Vec::new(),
+        clusters: Vec::new(),
+    };
+    for child in &objects.children {
+        if let Some(id) = first_integer(child) {
+            data.object_ids.insert(id);
+        }
+        match child.name.as_str() {
+            "Geometry" => {
+                if let Some(id) = first_integer(child) {
+                    data.geometry_nodes.entry(id).or_insert(child);
+                }
+            }
+            "Model" => {
+                if let Some(id) = first_integer(child) {
+                    data.model_ids.insert(id);
+                }
+            }
+            "Deformer" => collect_deformer(child, &mut data)?,
+            _ => {}
+        }
+    }
+    Ok(data)
+}
+
+fn set_single_parent(slot: &mut Option<i64>, parent: i64, object: i64) -> Result<(), FbxError> {
+    match *slot {
+        Some(existing) if existing != parent => {
+            Err(FbxError::InvalidSkinConnection { object, parent })
+        }
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(parent);
+            Ok(())
+        }
+    }
+}
+
+fn apply_skinning_link(
+    data: &mut SkinningObjects<'_>,
+    child: i64,
+    parent: i64,
+) -> Result<(), FbxError> {
+    if let Some(&index) = data.skin_by_id.get(&child) {
+        if !data.geometry_nodes.contains_key(&parent) {
+            return Err(FbxError::InvalidSkinConnection {
+                object: child,
+                parent,
+            });
+        }
+        let skin = data.skins.get_mut(index).ok_or(FbxError::InvalidFormat)?;
+        return set_single_parent(&mut skin.geometry_id, parent, child);
+    }
+    let Some(&index) = data.cluster_by_id.get(&child) else {
+        return Ok(());
+    };
+    if data.skin_by_id.contains_key(&parent) {
+        let cluster = data
+            .clusters
+            .get_mut(index)
+            .ok_or(FbxError::InvalidFormat)?;
+        return set_single_parent(&mut cluster.skin_id, parent, child);
+    }
+    if data.model_ids.contains(&parent) {
+        let cluster = data
+            .clusters
+            .get_mut(index)
+            .ok_or(FbxError::InvalidFormat)?;
+        return set_single_parent(&mut cluster.link_model_id, parent, child);
+    }
+    if parent == 0 || data.object_ids.contains(&parent) {
+        return Err(FbxError::InvalidSkinConnection {
+            object: child,
+            parent,
+        });
+    }
+    Err(FbxError::UnknownClusterLink {
+        cluster: child,
+        model: parent,
+    })
+}
+
+fn parse_skinning_connections(
+    roots: &[FbxNode],
+    data: &mut SkinningObjects<'_>,
+) -> Result<(), FbxError> {
+    let Some(connections) = roots.iter().find(|node| node.name == "Connections") else {
+        return Ok(());
+    };
+    for connection in &connections.children {
+        if connection.name != "C" {
+            continue;
+        }
+        let kind = connection
+            .first_string_bytes()
+            .ok_or(FbxError::InvalidFormat)?;
+        if kind != b"OO" {
+            continue;
+        }
+        let child = connection
+            .properties
+            .get(1)
+            .and_then(FbxProperty::as_i64)
+            .ok_or(FbxError::InvalidFormat)?;
+        let parent = connection
+            .properties
+            .get(2)
+            .and_then(FbxProperty::as_i64)
+            .ok_or(FbxError::InvalidFormat)?;
+        apply_skinning_link(data, child, parent)?;
+    }
+    Ok(())
+}
+
+fn geometry_control_point_count(node: &FbxNode) -> Result<usize, FbxError> {
+    let vertices = node.child("Vertices").ok_or(FbxError::InvalidGeometry)?;
+    let values = vertices
+        .first_f64_array()
+        .ok_or(FbxError::InvalidGeometry)?;
+    if values.len() % 3 != 0 {
+        return Err(FbxError::InvalidGeometry);
+    }
+    Ok(values.len() / 3)
+}
+
+fn finalize_skins(data: &mut SkinningObjects<'_>) -> Result<Vec<FbxSkin>, FbxError> {
+    let mut geometry_owner: BTreeMap<i64, i64> = BTreeMap::new();
+    for skin in &data.skins {
+        let geometry_id = skin
+            .geometry_id
+            .ok_or(FbxError::SkinMissingGeometry(skin.id))?;
+        if geometry_owner.insert(geometry_id, skin.id).is_some() {
+            return Err(FbxError::DuplicateSkinForGeometry(geometry_id));
+        }
+    }
+    for cluster in &data.clusters {
+        if cluster.skin_id.is_none() {
+            return Err(FbxError::ClusterMissingSkin(cluster.id));
+        }
+    }
+    let mut result = Vec::new();
+    result
+        .try_reserve(data.skins.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    let mut skin_index_by_id = BTreeMap::new();
+    for (index, skin) in data.skins.iter().enumerate() {
+        let geometry_id = skin
+            .geometry_id
+            .ok_or(FbxError::SkinMissingGeometry(skin.id))?;
+        skin_index_by_id.insert(skin.id, index);
+        result.push(FbxSkin {
+            geometry_id,
+            skinning_type: skin.skinning_type,
+            clusters: Vec::new(),
+        });
+    }
+    let mut control_counts: BTreeMap<i64, usize> = BTreeMap::new();
+    let clusters = std::mem::take(&mut data.clusters);
+    for cluster in clusters {
+        let skin_id = cluster
+            .skin_id
+            .ok_or(FbxError::ClusterMissingSkin(cluster.id))?;
+        let Some(&skin_index) = skin_index_by_id.get(&skin_id) else {
+            return Err(FbxError::InvalidSkinConnection {
+                object: cluster.id,
+                parent: skin_id,
+            });
+        };
+        let target = result.get_mut(skin_index).ok_or(FbxError::InvalidFormat)?;
+        if target.clusters.len() >= MAX_FBX_CLUSTERS_PER_SKIN {
+            return Err(FbxError::TooManyClusters);
+        }
+        let geometry_id = target.geometry_id;
+        let cp_count = if let Some(&count) = control_counts.get(&geometry_id) {
+            count
+        } else {
+            let geometry_node = data.geometry_nodes.get(&geometry_id).copied().ok_or(
+                FbxError::InvalidSkinConnection {
+                    object: skin_id,
+                    parent: geometry_id,
+                },
+            )?;
+            let count = geometry_control_point_count(geometry_node)?;
+            control_counts.insert(geometry_id, count);
+            count
+        };
+        for &index in &cluster.indexes {
+            let cp = usize::try_from(index).map_err(|_| FbxError::ClusterIndexOutOfRange)?;
+            if cp >= cp_count {
+                return Err(FbxError::ClusterIndexOutOfRange);
+            }
+        }
+        push_checked(
+            &mut target.clusters,
+            FbxCluster {
+                link_model_id: cluster.link_model_id,
+                indexes: cluster.indexes,
+                weights: cluster.weights,
+                transform: cluster.transform,
+                transform_link: cluster.transform_link,
+                transform_associate_model: cluster.transform_associate_model,
+                link_mode: cluster.link_mode,
+            },
+        )?;
+    }
+    Ok(result)
+}
+
+/// Parse binary FBX `data` into `Skin`/`Cluster` deformers grouped by skin.
+///
+/// See the [module documentation](self) for the supported subset, link rules,
+/// validation, limits, and error policy. Every returned [`FbxSkin`] has an
+/// owning `Geometry` id, a parsed [`FbxSkinningType`], and its clusters in
+/// `Objects` order. Cluster weights are indexed by control point; map output
+/// vertices with [`FbxMesh::control_point_indices`] /
+/// [`FbxMesh::control_point_of_vertex`].
+///
+/// A valid FBX file without `Objects` or without `Skin`/`Cluster` deformers
+/// yields an empty vector. Container errors ([`FbxError::InvalidMagic`],
+/// [`FbxError::Truncated`], ...) are still reported for empty or invalid
+/// input. Malformed connections, broken or conflicting skin/cluster links,
+/// missing owning geometry/skin, duplicate skins per geometry, invalid
+/// cluster data, unsupported skinning/link-mode values, and exceeded limits
+/// return typed [`FbxError`] variants.
+pub fn parse_fbx_skinning(data: &[u8]) -> Result<Vec<FbxSkin>, FbxError> {
+    let roots = parse_fbx_roots(data)?;
+    let Some(objects) = roots.iter().find(|node| node.name == "Objects") else {
+        return Ok(Vec::new());
+    };
+    let mut catalog = collect_skinning_objects(objects)?;
+    if catalog.skins.is_empty() && catalog.clusters.is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_skinning_connections(&roots, &mut catalog)?;
+    finalize_skins(&mut catalog)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         blob_bytes, euler_degrees_to_motor, parse_fbx_global_settings, parse_fbx_hierarchy,
-        parse_fbx_materials, parse_fbx_meshes, FbxAxisSystem, FbxBlobRef, FbxError,
-        FbxGlobalSettings, FbxHierarchy, FbxMaterial, FbxMesh, FbxModel, FbxRotationOrder,
+        parse_fbx_materials, parse_fbx_meshes, parse_fbx_skinning, validate_control_point_indices,
+        FbxAxisSystem, FbxBlobRef, FbxCluster, FbxError, FbxGlobalSettings, FbxHierarchy,
+        FbxLinkMode, FbxMaterial, FbxMesh, FbxModel, FbxRotationOrder, FbxSkin, FbxSkinningType,
         FbxTransform, FBX_BINARY_MAGIC, FBX_KTIME_TICKS_PER_SECOND, MAX_FBX_ARRAY_BYTES,
-        MAX_FBX_BLOB_BYTES, MAX_FBX_DEPTH, MAX_FBX_MATERIALS, MAX_FBX_MESHES, MAX_FBX_MODELS,
-        MAX_FBX_MODEL_NAME_CHARS, MAX_FBX_NAME_CHARS, MAX_FBX_NODES, MAX_FBX_PROPERTIES_PER_NODE,
+        MAX_FBX_BLOB_BYTES, MAX_FBX_CLUSTERS_PER_SKIN, MAX_FBX_CLUSTER_WEIGHTS, MAX_FBX_DEPTH,
+        MAX_FBX_MATERIALS, MAX_FBX_MESHES, MAX_FBX_MODELS, MAX_FBX_MODEL_NAME_CHARS,
+        MAX_FBX_NAME_CHARS, MAX_FBX_NODES, MAX_FBX_PROPERTIES_PER_NODE, MAX_FBX_SKINS,
         MAX_FBX_TEXTURES, MAX_FBX_VIDEOS,
     };
     use crate::assets::{AssetError, MeshAsset};
     use crate::ga::{GaError, Motor};
     use crate::mesh_import::{CoordinateSystem, MeshImportError, MeshImportOptions};
+    use std::collections::BTreeSet;
 
     const TOL: f32 = 1e-5;
 
@@ -3544,6 +4469,882 @@ mod tests {
         assert_error(
             parse_fbx_meshes(&bytes, MeshImportOptions::identity()),
             expected,
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // T-062d skinning / cluster test helpers
+    // ------------------------------------------------------------------
+
+    fn fbx_matrix(offset: f64) -> [f64; 16] {
+        let mut values = [0.0_f64; 16];
+        for (index, slot) in values.iter_mut().enumerate() {
+            *slot = offset + index as f64;
+        }
+        values
+    }
+
+    fn fbx_matrix_f32(offset: f64) -> [f32; 16] {
+        fbx_matrix(offset).map(|value| value as f32)
+    }
+
+    fn fbx_matrix_child(name: &str, values: &[f64]) -> TestNode {
+        tnode(name, vec![f64_arr(values, false)], vec![])
+    }
+
+    fn fbx_indexes_child(values: &[i32]) -> TestNode {
+        tnode("Indexes", vec![i32_arr(values, false)], vec![])
+    }
+
+    fn fbx_weights_child(values: &[f64]) -> TestNode {
+        tnode("Weights", vec![f64_arr(values, false)], vec![])
+    }
+
+    fn fbx_mode_child(text: &str) -> TestNode {
+        tnode("Mode", vec![s(text)], vec![])
+    }
+
+    fn fbx_skin_node(id: i64, children: Vec<TestNode>) -> TestNode {
+        tnode("Deformer", vec![i64_prop(id), s("Skin")], children)
+    }
+
+    fn fbx_cluster_node(id: i64, children: Vec<TestNode>) -> TestNode {
+        tnode("Deformer", vec![i64_prop(id), s("Cluster")], children)
+    }
+
+    fn assert_cluster_error(children: Vec<TestNode>, expected: &FbxError) {
+        let cluster = fbx_cluster_node(301, children);
+        assert_parse_error(
+            parse_fbx_skinning(&skinning_cluster_file(cluster)),
+            expected,
+        );
+    }
+
+    fn base_cluster_children() -> Vec<TestNode> {
+        let identity = fbx_matrix(0.0);
+        vec![
+            fbx_indexes_child(&[0]),
+            fbx_weights_child(&[1.0]),
+            fbx_matrix_child("Transform", &identity),
+            fbx_matrix_child("TransformLink", &identity),
+        ]
+    }
+
+    fn skinning_file_with_skin(skin: TestNode) -> Vec<u8> {
+        let geometry = geometry_node(100, b"G", &[0.0, 0.0, 0.0], &[], vec![]);
+        let objects = tnode("Objects", vec![], vec![geometry, skin]);
+        let connections = connections_node(&[(300, 100)]);
+        build_fbx(7400, &[objects, connections])
+    }
+
+    fn skinning_cluster_file(cluster: TestNode) -> Vec<u8> {
+        let geometry = geometry_node(100, b"G", &[0.0, 0.0, 0.0], &[], vec![]);
+        let skin = fbx_skin_node(300, vec![]);
+        let objects = tnode("Objects", vec![], vec![geometry, skin, cluster]);
+        let connections = connections_node(&[(300, 100), (301, 300)]);
+        build_fbx(7400, &[objects, connections])
+    }
+
+    fn skinning_file(objects: Vec<TestNode>, links: &[(i64, i64)]) -> Vec<u8> {
+        let objects_node = tnode("Objects", vec![], objects);
+        let connections = connections_node(links);
+        build_fbx(7400, &[objects_node, connections])
+    }
+
+    #[test]
+    fn control_point_indices_uv_split_and_fan() {
+        let vertices = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+        let polygons = [0, 1, -3, 0, 2, 3, -2];
+        let uv = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let uv_layer = layer_node(
+            "LayerElementUV",
+            "ByControlPoint",
+            "Direct",
+            "UV",
+            &uv,
+            None,
+        );
+        let geometry = geometry_node(1, b"G", &vertices, &polygons, vec![uv_layer]);
+        let roots = [
+            tnode("Objects", vec![], vec![geometry]),
+            tnode("Connections", vec![], vec![]),
+        ];
+        let bytes = build_fbx(7400, &roots);
+        let meshes = parse_fbx_meshes(&bytes, MeshImportOptions::identity()).unwrap();
+        assert_eq!(meshes.len(), 1);
+        let mesh = &meshes[0];
+        assert_eq!(mesh.control_point_indices, vec![0, 1, 2, 0, 2, 3, 1]);
+        assert_eq!(mesh.control_point_indices.len(), mesh.mesh.vertices.len());
+        assert_eq!(mesh.mesh.vertices.len(), 7);
+        for index in &mesh.control_point_indices {
+            assert!(*index < 4, "control point index {index} out of range");
+        }
+        assert_eq!(
+            mesh.control_point_indices
+                .iter()
+                .filter(|&&c| c == 0)
+                .count(),
+            2
+        );
+        assert_eq!(
+            mesh.control_point_indices
+                .iter()
+                .filter(|&&c| c == 2)
+                .count(),
+            2
+        );
+        assert_eq!(mesh.control_point_of_vertex(0), Some(0));
+        assert_eq!(mesh.control_point_of_vertex(3), Some(0));
+        assert_eq!(mesh.control_point_of_vertex(6), Some(1));
+        assert_eq!(mesh.control_point_of_vertex(7), None);
+        assert_eq!(mesh.mesh.indices, vec![0, 1, 2, 3, 4, 5, 3, 5, 6]);
+        assert_close2(mesh.mesh.vertices[3].uv, [0.1, 0.2]);
+    }
+
+    #[test]
+    fn skin_synthetic_file_with_uv_split_fan_two_clusters() {
+        let vertices = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+        let polygons = [0, 1, -3, 0, 2, 3, -2];
+        let uv = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let uv_layer = layer_node(
+            "LayerElementUV",
+            "ByControlPoint",
+            "Direct",
+            "UV",
+            &uv,
+            None,
+        );
+        let geometry = geometry_node(100, b"G", &vertices, &polygons, vec![uv_layer]);
+        let model = model_node(200, "Limb", None, None, None);
+        let skin = fbx_skin_node(300, vec![tnode("SkinningType", vec![s("Rigid")], vec![])]);
+        let cluster_a = fbx_cluster_node(
+            301,
+            vec![
+                fbx_indexes_child(&[0, 2]),
+                fbx_weights_child(&[0.5, 0.25]),
+                fbx_matrix_child("Transform", &fbx_matrix(1.0)),
+                fbx_matrix_child("TransformLink", &fbx_matrix(2.0)),
+                fbx_matrix_child("TransformAssociateModel", &fbx_matrix(3.0)),
+                fbx_mode_child("Additive"),
+            ],
+        );
+        let cluster_b = fbx_cluster_node(
+            302,
+            vec![
+                fbx_indexes_child(&[1]),
+                fbx_weights_child(&[1.0]),
+                fbx_matrix_child("Transform", &fbx_matrix(4.0)),
+                fbx_matrix_child("TransformLink", &fbx_matrix(5.0)),
+            ],
+        );
+        let objects = tnode(
+            "Objects",
+            vec![],
+            vec![geometry, model, skin, cluster_a, cluster_b],
+        );
+        let connections = connections_node(&[(300, 100), (301, 300), (301, 200), (302, 300)]);
+        for version in [7400_u32, 7500] {
+            let bytes = build_fbx(version, &[objects.clone(), connections.clone()]);
+            let skins = parse_fbx_skinning(&bytes).unwrap();
+            assert_eq!(skins.len(), 1);
+            let skin = &skins[0];
+            assert_eq!(skin.geometry_id, 100);
+            assert_eq!(skin.skinning_type, FbxSkinningType::Rigid);
+            assert_eq!(skin.clusters.len(), 2);
+            let cluster_a = &skin.clusters[0];
+            assert_eq!(cluster_a.indexes, vec![0, 2]);
+            assert_eq!(cluster_a.weights, vec![0.5, 0.25]);
+            assert_eq!(cluster_a.transform, fbx_matrix_f32(1.0));
+            assert_eq!(cluster_a.transform_link, fbx_matrix_f32(2.0));
+            assert_eq!(
+                cluster_a.transform_associate_model,
+                Some(fbx_matrix_f32(3.0))
+            );
+            assert_eq!(cluster_a.link_mode, FbxLinkMode::Additive);
+            assert_eq!(cluster_a.link_model_id, Some(200));
+            assert_eq!(cluster_a.weight_for(0), Some(0.5));
+            assert_eq!(cluster_a.weight_for(2), Some(0.25));
+            assert_eq!(cluster_a.weight_for(1), None);
+            let cluster_b = &skin.clusters[1];
+            assert_eq!(cluster_b.indexes, vec![1]);
+            assert_eq!(cluster_b.weights, vec![1.0]);
+            assert_eq!(cluster_b.transform, fbx_matrix_f32(4.0));
+            assert_eq!(cluster_b.transform_link, fbx_matrix_f32(5.0));
+            assert_eq!(cluster_b.transform_associate_model, None);
+            assert_eq!(cluster_b.link_mode, FbxLinkMode::Normalize);
+            assert_eq!(cluster_b.link_model_id, None);
+            assert_eq!(skin.control_point_influences(0), vec![(0, 0.5)]);
+            assert_eq!(skin.control_point_influences(1), vec![(1, 1.0)]);
+            assert_eq!(skin.control_point_influences(2), vec![(0, 0.25)]);
+            assert!(skin.control_point_influences(3).is_empty());
+            let meshes = parse_fbx_meshes(&bytes, MeshImportOptions::identity()).unwrap();
+            assert_eq!(meshes.len(), 1);
+            let mesh = &meshes[0];
+            assert_eq!(mesh.control_point_indices, vec![0, 1, 2, 0, 2, 3, 1]);
+            assert_eq!(mesh.control_point_indices.len(), mesh.mesh.vertices.len());
+            for index in &mesh.control_point_indices {
+                assert!(*index < 4);
+            }
+            assert_eq!(mesh.mesh.indices, vec![0, 1, 2, 3, 4, 5, 3, 5, 6]);
+        }
+    }
+
+    #[test]
+    fn skinning_type_parsing_variants() {
+        let skin = fbx_skin_node(300, vec![tnode("SkinningType", vec![s("Rigid")], vec![])]);
+        let skins = parse_fbx_skinning(&skinning_file_with_skin(skin)).unwrap();
+        assert_eq!(skins[0].skinning_type, FbxSkinningType::Rigid);
+
+        let skin = fbx_skin_node(
+            300,
+            vec![tnode(
+                "Properties70",
+                vec![],
+                vec![p_string_record("SkinningType", "DualQuaternion")],
+            )],
+        );
+        let skins = parse_fbx_skinning(&skinning_file_with_skin(skin)).unwrap();
+        assert_eq!(skins[0].skinning_type, FbxSkinningType::DualQuaternion);
+
+        let record = tnode(
+            "P",
+            vec![s("SkinningType"), s("KString"), s(""), s(""), i64_prop(1)],
+            vec![],
+        );
+        let skin = fbx_skin_node(300, vec![tnode("Properties70", vec![], vec![record])]);
+        let skins = parse_fbx_skinning(&skinning_file_with_skin(skin)).unwrap();
+        assert_eq!(skins[0].skinning_type, FbxSkinningType::Rigid);
+
+        let skin = fbx_skin_node(300, vec![]);
+        let skins = parse_fbx_skinning(&skinning_file_with_skin(skin)).unwrap();
+        assert_eq!(skins[0].skinning_type, FbxSkinningType::Linear);
+
+        let skin = fbx_skin_node(300, vec![tnode("SkinningType", vec![s("Banana")], vec![])]);
+        let result = parse_fbx_skinning(&skinning_file_with_skin(skin));
+        assert_parse_error(
+            result,
+            &FbxError::UnsupportedSkinningType("Banana".to_owned()),
+        );
+
+        let record = tnode(
+            "P",
+            vec![s("SkinningType"), s("KString"), s(""), s(""), i64_prop(7)],
+            vec![],
+        );
+        let skin = fbx_skin_node(300, vec![tnode("Properties70", vec![], vec![record])]);
+        let result = parse_fbx_skinning(&skinning_file_with_skin(skin));
+        assert_parse_error(result, &FbxError::UnsupportedSkinningType("7".to_owned()));
+    }
+
+    #[test]
+    fn link_mode_parsing_variants() {
+        let mut children = base_cluster_children();
+        children.push(fbx_mode_child("TotalOne"));
+        let cluster = fbx_cluster_node(301, children);
+        let skins = parse_fbx_skinning(&skinning_cluster_file(cluster)).unwrap();
+        assert_eq!(skins[0].clusters[0].link_mode, FbxLinkMode::TotalOne);
+
+        let record = p_string_record("Mode", "Additive");
+        let mut children = base_cluster_children();
+        children.push(tnode("Properties70", vec![], vec![record]));
+        let cluster = fbx_cluster_node(301, children);
+        let skins = parse_fbx_skinning(&skinning_cluster_file(cluster)).unwrap();
+        assert_eq!(skins[0].clusters[0].link_mode, FbxLinkMode::Additive);
+
+        let record = tnode(
+            "P",
+            vec![s("Mode"), s("KString"), s(""), s(""), i64_prop(0)],
+            vec![],
+        );
+        let mut children = base_cluster_children();
+        children.push(tnode("Properties70", vec![], vec![record]));
+        let cluster = fbx_cluster_node(301, children);
+        let skins = parse_fbx_skinning(&skinning_cluster_file(cluster)).unwrap();
+        assert_eq!(skins[0].clusters[0].link_mode, FbxLinkMode::Normalize);
+
+        let cluster = fbx_cluster_node(301, base_cluster_children());
+        let skins = parse_fbx_skinning(&skinning_cluster_file(cluster)).unwrap();
+        assert_eq!(skins[0].clusters[0].link_mode, FbxLinkMode::Normalize);
+
+        let mut children = base_cluster_children();
+        children.push(fbx_mode_child("Banana"));
+        let cluster = fbx_cluster_node(301, children);
+        let result = parse_fbx_skinning(&skinning_cluster_file(cluster));
+        assert_parse_error(result, &FbxError::UnsupportedLinkMode("Banana".to_owned()));
+    }
+
+    #[test]
+    fn skinning_type_and_link_mode_parse_helpers() {
+        assert_eq!(
+            FbxSkinningType::parse("Rigid").unwrap(),
+            FbxSkinningType::Rigid
+        );
+        assert_eq!(
+            FbxSkinningType::parse("  DualQuaternion ").unwrap(),
+            FbxSkinningType::DualQuaternion
+        );
+        assert_eq!(FbxSkinningType::parse("").unwrap(), FbxSkinningType::Linear);
+        assert_eq!(FbxSkinningType::Linear.as_str(), "Linear");
+        assert_eq!(FbxSkinningType::DualQuaternion.as_str(), "DualQuaternion");
+        assert!(matches!(
+            FbxSkinningType::parse("banana"),
+            Err(FbxError::UnsupportedSkinningType(_))
+        ));
+        assert_eq!(
+            FbxLinkMode::parse("TotalOne").unwrap(),
+            FbxLinkMode::TotalOne
+        );
+        assert_eq!(
+            FbxLinkMode::parse("Additive").unwrap(),
+            FbxLinkMode::Additive
+        );
+        assert_eq!(FbxLinkMode::parse("").unwrap(), FbxLinkMode::Normalize);
+        assert_eq!(FbxLinkMode::Normalize.as_str(), "Normalize");
+        assert_eq!(FbxLinkMode::TotalOne.as_str(), "TotalOne");
+        assert_eq!(FbxLinkMode::Additive.as_str(), "Additive");
+        assert!(matches!(
+            FbxLinkMode::parse("banana"),
+            Err(FbxError::UnsupportedLinkMode(_))
+        ));
+    }
+
+    #[test]
+    fn skinning_empty_inputs_and_multiple_skins() {
+        assert!(parse_fbx_skinning(&[]).is_err());
+        assert!(matches!(
+            parse_fbx_skinning(FBX_BINARY_MAGIC),
+            Err(FbxError::Truncated)
+        ));
+        assert!(parse_fbx_skinning(&build_fbx(7400, &[]))
+            .unwrap()
+            .is_empty());
+        assert!(
+            parse_fbx_skinning(&build_fbx(7400, &[tnode("Objects", vec![], vec![])]))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_fbx_skinning(&skinning_file(vec![], &[]))
+            .unwrap()
+            .is_empty());
+        let blend = tnode(
+            "Deformer",
+            vec![i64_prop(1), s("BlendShape")],
+            vec![tnode("Weights", vec![f64_arr(&[1.0], false)], vec![])],
+        );
+        assert!(parse_fbx_skinning(&skinning_file(vec![blend], &[]))
+            .unwrap()
+            .is_empty());
+
+        let geometry_a = geometry_node(100, b"GA", &[0.0, 0.0, 0.0], &[], vec![]);
+        let geometry_b = geometry_node(101, b"GB", &[0.0; 6], &[], vec![]);
+        let skin_a = fbx_skin_node(300, vec![]);
+        let skin_b = fbx_skin_node(
+            301,
+            vec![tnode("SkinningType", vec![s("DualQuaternion")], vec![])],
+        );
+        let bytes = skinning_file(
+            vec![geometry_a, geometry_b, skin_a, skin_b],
+            &[(300, 100), (301, 101)],
+        );
+        let skins = parse_fbx_skinning(&bytes).unwrap();
+        assert_eq!(skins.len(), 2);
+        assert_eq!(skins[0].geometry_id, 100);
+        assert_eq!(skins[0].skinning_type, FbxSkinningType::Linear);
+        assert!(skins[0].clusters.is_empty());
+        assert_eq!(skins[1].geometry_id, 101);
+        assert_eq!(skins[1].skinning_type, FbxSkinningType::DualQuaternion);
+        assert!(skins[1].clusters.is_empty());
+    }
+
+    #[test]
+    fn skinning_missing_and_duplicate_errors() {
+        let geometry = geometry_node(100, b"G", &[0.0, 0.0, 0.0], &[], vec![]);
+        let skin = fbx_skin_node(300, vec![]);
+        let cluster = fbx_cluster_node(301, base_cluster_children());
+
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(vec![geometry.clone(), skin.clone()], &[])),
+            Err(FbxError::SkinMissingGeometry(300))
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![geometry.clone(), skin.clone(), fbx_skin_node(301, vec![])],
+                &[(300, 100), (301, 100)]
+            )),
+            Err(FbxError::DuplicateSkinForGeometry(100))
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(vec![geometry.clone(), cluster], &[])),
+            Err(FbxError::ClusterMissingSkin(301))
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![geometry, skin, fbx_skin_node(300, vec![])],
+                &[]
+            )),
+            Err(FbxError::InvalidFormat)
+        ));
+    }
+
+    #[test]
+    fn skinning_connection_errors_and_idempotence() {
+        let geometry = geometry_node(100, b"G", &[0.0, 0.0, 0.0], &[], vec![]);
+        let geometry_b = geometry_node(101, b"G2", &[0.0, 0.0, 0.0], &[], vec![]);
+        let model_a = model_node(200, "A", None, None, None);
+        let model_b = model_node(201, "B", None, None, None);
+        let skin = fbx_skin_node(300, vec![]);
+        let cluster = fbx_cluster_node(301, base_cluster_children());
+
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![geometry.clone(), skin.clone(), cluster.clone()],
+                &[(300, 100), (301, 300), (301, 999)]
+            )),
+            Err(FbxError::UnknownClusterLink {
+                cluster: 301,
+                model: 999
+            })
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![geometry.clone(), skin.clone(), cluster.clone()],
+                &[(300, 100), (301, 300), (301, 100)]
+            )),
+            Err(FbxError::InvalidSkinConnection {
+                object: 301,
+                parent: 100
+            })
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![
+                    geometry.clone(),
+                    model_a.clone(),
+                    model_b,
+                    skin.clone(),
+                    cluster
+                ],
+                &[(300, 100), (301, 300), (301, 200), (301, 201)]
+            )),
+            Err(FbxError::InvalidSkinConnection {
+                object: 301,
+                parent: 201
+            })
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![geometry.clone(), geometry_b, skin.clone()],
+                &[(300, 100), (300, 101)]
+            )),
+            Err(FbxError::InvalidSkinConnection {
+                object: 300,
+                parent: 101
+            })
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![geometry.clone(), skin.clone()],
+                &[(300, 999)]
+            )),
+            Err(FbxError::InvalidSkinConnection {
+                object: 300,
+                parent: 999
+            })
+        ));
+        assert!(matches!(
+            parse_fbx_skinning(&skinning_file(
+                vec![geometry.clone(), model_a.clone(), skin.clone()],
+                &[(300, 200)]
+            )),
+            Err(FbxError::InvalidSkinConnection {
+                object: 300,
+                parent: 200
+            })
+        ));
+
+        let bytes = skinning_file(
+            vec![
+                geometry,
+                model_a,
+                skin,
+                fbx_cluster_node(301, base_cluster_children()),
+            ],
+            &[
+                (300, 100),
+                (300, 100),
+                (301, 300),
+                (301, 300),
+                (301, 200),
+                (301, 200),
+            ],
+        );
+        let skins = parse_fbx_skinning(&bytes).unwrap();
+        assert_eq!(skins.len(), 1);
+        assert_eq!(skins[0].clusters.len(), 1);
+        assert_eq!(skins[0].clusters[0].link_model_id, Some(200));
+    }
+
+    #[test]
+    fn cluster_index_and_weight_errors() {
+        let transform = fbx_matrix_child("Transform", &fbx_matrix(0.0));
+        let link = fbx_matrix_child("TransformLink", &fbx_matrix(0.0));
+        let good = || (transform.clone(), link.clone());
+
+        let (t, l) = good();
+        assert_cluster_error(
+            vec![fbx_indexes_child(&[0, 1]), fbx_weights_child(&[1.0]), t, l],
+            &FbxError::InvalidCluster,
+        );
+        let (t, l) = good();
+        assert_cluster_error(
+            vec![fbx_weights_child(&[1.0]), t, l],
+            &FbxError::InvalidCluster,
+        );
+        let (t, l) = good();
+        assert_cluster_error(
+            vec![fbx_indexes_child(&[-1]), fbx_weights_child(&[1.0]), t, l],
+            &FbxError::ClusterIndexOutOfRange,
+        );
+        let (t, l) = good();
+        assert_cluster_error(
+            vec![fbx_indexes_child(&[1]), fbx_weights_child(&[1.0]), t, l],
+            &FbxError::ClusterIndexOutOfRange,
+        );
+        let (t, l) = good();
+        assert_cluster_error(
+            vec![
+                fbx_indexes_child(&[0, 0]),
+                fbx_weights_child(&[0.5, 0.5]),
+                t,
+                l,
+            ],
+            &FbxError::DuplicateClusterIndex,
+        );
+        let (t, l) = good();
+        assert_cluster_error(
+            vec![fbx_indexes_child(&[0]), fbx_weights_child(&[-0.1]), t, l],
+            &FbxError::InvalidCluster,
+        );
+        for weight in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (t, l) = good();
+            assert_cluster_error(
+                vec![fbx_indexes_child(&[0]), fbx_weights_child(&[weight]), t, l],
+                &FbxError::NonFinite,
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_transform_errors() {
+        let transform = fbx_matrix_child("Transform", &fbx_matrix(0.0));
+        let link = fbx_matrix_child("TransformLink", &fbx_matrix(0.0));
+        let mut nan_matrix = fbx_matrix(0.0);
+        nan_matrix[5] = f64::NAN;
+        let cases: Vec<(Vec<TestNode>, FbxError)> = vec![
+            (
+                vec![
+                    fbx_indexes_child(&[0]),
+                    fbx_weights_child(&[1.0]),
+                    link.clone(),
+                ],
+                FbxError::MissingClusterTransform,
+            ),
+            (
+                vec![
+                    fbx_indexes_child(&[0]),
+                    fbx_weights_child(&[1.0]),
+                    transform.clone(),
+                ],
+                FbxError::MissingClusterTransform,
+            ),
+            (
+                vec![
+                    fbx_indexes_child(&[0]),
+                    fbx_weights_child(&[1.0]),
+                    fbx_matrix_child("Transform", &[0.0; 15]),
+                    link,
+                ],
+                FbxError::InvalidClusterTransform,
+            ),
+            (
+                vec![
+                    fbx_indexes_child(&[0]),
+                    fbx_weights_child(&[1.0]),
+                    tnode("Transform", vec![i64_prop(1)], vec![]),
+                    fbx_matrix_child("TransformLink", &fbx_matrix(0.0)),
+                ],
+                FbxError::InvalidClusterTransform,
+            ),
+            (
+                vec![
+                    fbx_indexes_child(&[0]),
+                    fbx_weights_child(&[1.0]),
+                    fbx_matrix_child("Transform", &nan_matrix),
+                    fbx_matrix_child("TransformLink", &fbx_matrix(0.0)),
+                ],
+                FbxError::NonFinite,
+            ),
+            (
+                vec![
+                    fbx_indexes_child(&[0]),
+                    fbx_weights_child(&[1.0]),
+                    transform,
+                    fbx_matrix_child("TransformLink", &fbx_matrix(0.0)),
+                    fbx_matrix_child("TransformAssociateModel", &[0.0; 17]),
+                ],
+                FbxError::InvalidClusterTransform,
+            ),
+        ];
+        for (children, expected) in cases {
+            assert_cluster_error(children, &expected);
+        }
+    }
+
+    #[test]
+    fn cluster_geometry_validation_and_positive_weights() {
+        let bad_vertices = geometry_node(100, b"G", &[0.0, 1.0], &[], vec![]);
+        let bytes = skinning_file(
+            vec![
+                bad_vertices,
+                fbx_skin_node(300, vec![]),
+                fbx_cluster_node(301, base_cluster_children()),
+            ],
+            &[(300, 100), (301, 300)],
+        );
+        assert_parse_error(parse_fbx_skinning(&bytes), &FbxError::InvalidGeometry);
+        let missing_vertices = tnode("Geometry", vec![i64_prop(100), s("G"), s("Mesh")], vec![]);
+        let bytes = skinning_file(
+            vec![
+                missing_vertices,
+                fbx_skin_node(300, vec![]),
+                fbx_cluster_node(301, base_cluster_children()),
+            ],
+            &[(300, 100), (301, 300)],
+        );
+        assert_parse_error(parse_fbx_skinning(&bytes), &FbxError::InvalidGeometry);
+
+        let cluster = fbx_cluster_node(
+            301,
+            vec![
+                fbx_indexes_child(&[0]),
+                fbx_weights_child(&[1.5]),
+                fbx_matrix_child("Transform", &fbx_matrix(0.0)),
+                fbx_matrix_child("TransformLink", &fbx_matrix(0.0)),
+            ],
+        );
+        let skins = parse_fbx_skinning(&skinning_cluster_file(cluster)).unwrap();
+        assert_eq!(skins[0].clusters[0].weights, vec![1.5]);
+        assert_eq!(skins[0].clusters[0].weight_for(0), Some(1.5));
+    }
+
+    #[test]
+    fn skinning_limits_are_enforced() {
+        let skins: Vec<TestNode> = (0..=MAX_FBX_SKINS)
+            .map(|index| fbx_skin_node(1000 + index as i64, vec![]))
+            .collect();
+        assert_parse_error(
+            parse_fbx_skinning(&skinning_file(skins, &[])),
+            &FbxError::TooManySkins,
+        );
+
+        let geometry = geometry_node(100, b"G", &[0.0, 0.0, 0.0], &[], vec![]);
+        let mut objects = vec![geometry, fbx_skin_node(300, vec![])];
+        let mut links = vec![(300, 100)];
+        for index in 0..=MAX_FBX_CLUSTERS_PER_SKIN {
+            let id = 1000 + index as i64;
+            objects.push(fbx_cluster_node(id, base_cluster_children()));
+            links.push((id, 300));
+        }
+        assert_parse_error(
+            parse_fbx_skinning(&skinning_file(objects, &links)),
+            &FbxError::TooManyClusters,
+        );
+
+        let too_many = MAX_FBX_CLUSTER_WEIGHTS + 1;
+        let indexes = vec![0_i32; too_many];
+        let weights = vec![0.5_f64; too_many];
+        let cluster = fbx_cluster_node(
+            301,
+            vec![
+                fbx_indexes_child(&indexes),
+                fbx_weights_child(&weights),
+                fbx_matrix_child("Transform", &fbx_matrix(0.0)),
+                fbx_matrix_child("TransformLink", &fbx_matrix(0.0)),
+            ],
+        );
+        assert_parse_error(
+            parse_fbx_skinning(&skinning_file(vec![cluster], &[])),
+            &FbxError::LimitExceeded,
+        );
+    }
+
+    #[test]
+    fn weight_influences_helpers_and_cp_mapping_validation() {
+        let cluster_a = FbxCluster {
+            link_model_id: Some(200),
+            indexes: vec![2, 0],
+            weights: vec![0.25, 0.75],
+            transform: [0.0; 16],
+            transform_link: [0.0; 16],
+            transform_associate_model: None,
+            link_mode: FbxLinkMode::Normalize,
+        };
+        assert_eq!(cluster_a.weight_for(2), Some(0.25));
+        assert_eq!(cluster_a.weight_for(0), Some(0.75));
+        assert_eq!(cluster_a.weight_for(1), None);
+        assert_eq!(cluster_a.weight_for(u32::MAX), None);
+        let truncated = FbxCluster {
+            indexes: vec![1, 2],
+            weights: vec![0.5],
+            ..cluster_a.clone()
+        };
+        assert_eq!(truncated.weight_for(1), Some(0.5));
+        assert_eq!(truncated.weight_for(2), None);
+        let cluster_b = FbxCluster {
+            link_model_id: None,
+            indexes: vec![0],
+            weights: vec![1.0],
+            transform: [0.0; 16],
+            transform_link: [0.0; 16],
+            transform_associate_model: None,
+            link_mode: FbxLinkMode::Normalize,
+        };
+        let skin = FbxSkin {
+            geometry_id: 100,
+            skinning_type: FbxSkinningType::Linear,
+            clusters: vec![cluster_a, cluster_b],
+        };
+        assert_eq!(skin.control_point_influences(0), vec![(0, 0.75), (1, 1.0)]);
+        assert_eq!(skin.control_point_influences(2), vec![(0, 0.25)]);
+        assert!(skin.control_point_influences(1).is_empty());
+        assert!(skin.control_point_influences(u32::MAX).is_empty());
+
+        assert!(validate_control_point_indices(&[0, 1, 2, 0], 4, 3).is_ok());
+        assert!(validate_control_point_indices(&[], 0, 0).is_ok());
+        assert_parse_error(
+            validate_control_point_indices(&[0, 1], 3, 3),
+            &FbxError::InvalidGeometry,
+        );
+        assert_parse_error(
+            validate_control_point_indices(&[0, 3, 1], 3, 3),
+            &FbxError::InvalidGeometry,
+        );
+    }
+
+    #[test]
+    fn skinning_truncations_and_mutations_never_panic() {
+        let bytes = skinning_file(
+            vec![
+                geometry_node(
+                    100,
+                    b"G",
+                    &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    &[0, 1, -3],
+                    vec![],
+                ),
+                model_node(200, "Joint", None, None, None),
+                fbx_skin_node(300, vec![tnode("SkinningType", vec![s("Rigid")], vec![])]),
+                fbx_cluster_node(301, base_cluster_children()),
+            ],
+            &[(300, 100), (301, 300), (301, 200)],
+        );
+        assert!(parse_fbx_skinning(&bytes).is_ok());
+        for length in 0..bytes.len() {
+            assert!(
+                parse_fbx_skinning(&bytes[..length]).is_err(),
+                "skinning truncation at {length} should fail"
+            );
+        }
+        let mut seed = 0x51A7_0B1D_u32;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let index = (seed as usize) % bytes.len();
+            let mut mutated = bytes.clone();
+            mutated[index] ^= (seed >> 16) as u8;
+            let _ = parse_fbx_skinning(&mutated);
+        }
+    }
+
+    #[test]
+    fn skinning_error_display_and_sources() {
+        let variants: Vec<(FbxError, &str)> = vec![
+            (
+                FbxError::UnsupportedSkinningType("x".to_owned()),
+                "skinning type",
+            ),
+            (FbxError::UnsupportedLinkMode("x".to_owned()), "link mode"),
+            (FbxError::InvalidCluster, "cluster"),
+            (FbxError::DuplicateClusterIndex, "duplicate"),
+            (FbxError::ClusterIndexOutOfRange, "out of range"),
+            (FbxError::MissingClusterTransform, "Transform"),
+            (FbxError::InvalidClusterTransform, "matrix"),
+            (FbxError::TooManySkins, "skin deformers"),
+            (FbxError::TooManyClusters, "clusters"),
+            (
+                FbxError::InvalidSkinConnection {
+                    object: 1,
+                    parent: 2,
+                },
+                "connection",
+            ),
+            (
+                FbxError::UnknownClusterLink {
+                    cluster: 1,
+                    model: 2,
+                },
+                "unknown model",
+            ),
+            (FbxError::DuplicateSkinForGeometry(1), "geometry"),
+            (FbxError::SkinMissingGeometry(1), "geometry link"),
+            (FbxError::ClusterMissingSkin(1), "skin link"),
+        ];
+        for (error, needle) in variants {
+            let text = error.to_string();
+            assert!(text.contains(needle), "message {text:?} lacks {needle:?}");
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn real_cat_fbx_skinning_when_available() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            manifest.join("examples/3d/cat.fbx"),
+            manifest.join("../../examples/3d/cat.fbx"),
+        ];
+        let Some(path) = candidates.iter().find(|path| path.is_file()) else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read cat.fbx");
+        let skins = parse_fbx_skinning(&data).expect("parse cat skinning");
+        assert!(skins.is_empty());
+        let meshes =
+            parse_fbx_meshes(&data, MeshImportOptions::identity()).expect("parse cat mesh");
+        assert_eq!(meshes.len(), 1);
+        let mesh = &meshes[0];
+        assert_eq!(mesh.mesh.vertices.len(), 1_470_774);
+        assert_eq!(mesh.control_point_indices.len(), 1_470_774);
+        assert_eq!(mesh.control_point_indices.len(), mesh.mesh.vertices.len());
+        assert!(mesh
+            .control_point_indices
+            .iter()
+            .all(|&index| index < 382_588));
+        let unique: BTreeSet<u32> = mesh.control_point_indices.iter().copied().collect();
+        assert_eq!(unique.len(), 382_588);
+        let first = mesh.control_point_indices[0];
+        let last = mesh.control_point_indices[1_470_774 - 1];
+        assert_eq!(first, 6108);
+        assert_eq!(last, 374_611);
+        assert_eq!(mesh.control_point_of_vertex(0), Some(first));
+        assert_eq!(mesh.control_point_of_vertex(1_470_773), Some(last));
+        assert_eq!(mesh.control_point_of_vertex(1_470_774), None);
+        eprintln!(
+            "cat.fbx skinning: {} skin(s), {} vertices, first cp {}, last cp {}, {} unique cp(s)",
+            skins.len(),
+            mesh.mesh.vertices.len(),
+            first,
+            last,
+            unique.len()
         );
     }
 

@@ -1,6 +1,50 @@
 # T-062d — FBX Skin/Cluster: Deformer, веса control points, bind-матрицы и CP→vertex mapping
 
-Статус: todo (готово к передаче бесплатному субагенту 30.12.2026 15:24). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 16:36 GMT+3. Возвращено: 2026-12-30 16:46 GMT+3.
+Длительность (факт): 10 мин (платный субагент; каркас ранее писался
+бесплатными моделями).
+
+## Результат приёмки (T-062d)
+- `fbx.rs`: `FbxMesh.control_point_indices` (CP→vertex remap для fan/UV-
+  разрезов; длина == vertices; значения < CP count; helper
+  `control_point_of_vertex`/`validate_control_point_indices`),
+  `FbxSkinningType {Linear,Rigid,DualQuaternion}` (Default Linear, parse/as_str),
+  `FbxLinkMode {Normalize,TotalOne,Additive}` (Default Normalize, parse),
+  `FbxCluster { link_model_id, indexes, weights, transform, transform_link,
+  transform_associate_model, link_mode }` (column-major [f32;16], checked
+  double→f32, длины/индексы/веса/уникальность индексов, `weight_for`),
+  `FbxSkin { geometry_id, skinning_type, clusters,
+  control_point_influences }`, `parse_fbx_skinning(data)` (Deformer Skin/
+  Cluster, OO Skin→Geometry/Cluster→Skin/Cluster→Model, ошибки
+  SkinMissingGeometry/DuplicateSkinForGeometry/ClusterMissingSkin/
+  UnknownClusterLink/InvalidSkinConnection/MultipleParents/дубли id,
+  идемпотентные дубли OO, лимиты MAX_FBX_SKINS/MAX_FBX_CLUSTERS_PER_SKIN/
+  MAX_FBX_CLUSTER_WEIGHTS, пусто/без Deformer -> Ok(vec![])); FbxError новые
+  варианты Display/Error/source; `parse_fbx_meshes`/`materials`/`hierarchy`
+  не сломаны.
+- Исправлен баг в синтетических тестах (неверное кодирование последнего
+  индекса квада `-4` → CP 3 вместо завершения; заменено на корректный
+  `[0,1,-3,0,2,3,-2]`, 7 вершин, `control_point_indices == [0,1,2,0,2,3,1]`);
+  clippy-замечания fbx.rs устранены без `#[allow]` (derive Default +
+  задействованы импорты/helper в тестах); добавлены недостающие тесты по ТЗ
+  (ошибки/лимиты/мутации/усечения/пустой файл/несколько Skin/BlendShape
+  игнор/weight_for/control_point_influences/Display/source).
+- Проверки (в изолированной temp-копии с HEAD-версиями чужих файлов, т.к.
+  T-063b параллельно правил render/shader/platform_gl/headless):
+  `cargo test --lib fbx::` — 83 passed (включая реальный cat.fbx);
+  `cargo test --lib` — 913 passed; `cargo check --all-targets` — ok;
+  rustfmt ok; clippy — в fbx.rs 0, остаётся pre-existing large_enum_variant
+  в platform_gl.rs (чинить в полных гейтах/отдельно).
+- Реальный cat.fbx: `parse_fbx_skinning` — 0 скинов; `parse_fbx_meshes` —
+  1 меш, 1 470 774 вершины, control_point_indices.len == 1 470 774, все
+  < 382 588, 382 588 уникальных CP (первый 6108, последний 374 611).
+- Риски/замечания: глобальный лимит MAX_FBX_CLUSTER_OBJECTS=16384
+  практически недостижим раньше MAX_FBX_NODES (защитный); полная
+  конвертация FBX-весов в `skinning::SkinWeights`/`SkeletonAsset` и
+  bind-палитру — следующий интеграционный этап; в основном дереве на
+  момент возврата временно не собиралось из-за T-063b (проверено в
+  temp-копии; после T-063b повторить локальные проверки).
 Основание: `docs/ANIMATION_RESEARCH.md` §2.1/§7.1 (T-062d),
 T-062a/T-062c (`fbx.rs`: парсер, mesh/model/material/hierarchy), T-071/
 T-072 (`skeleton.rs`/`skinning.rs` — целевые структуры для интеграции).
