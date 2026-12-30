@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::ga::{GaError, Motor, EPSILON as GA_EPSILON};
 use crate::image::{self, ImageError};
+use crate::mesh_import::{convert_mesh, MeshImportError, MeshImportOptions};
 use crate::pack::{PackError, PackKind, PackReader};
 
 const TEXTURE_MAGIC: &[u8; 8] = b"3TEX\0\0\0\x01";
@@ -21,8 +22,8 @@ const MESH_HEADER_BYTES_V2: usize = 16;
 const MESH_HEADER_BYTES_V3: usize = 20;
 const MESH_FLAG_NORMALS: u32 = 1;
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
-const MAX_MESH_VERTICES: usize = MAX_ASSET_BYTES / 20;
-const MAX_MESH_INDICES: usize = MAX_ASSET_BYTES / 4;
+pub(crate) const MAX_MESH_VERTICES: usize = MAX_ASSET_BYTES / 20;
+pub(crate) const MAX_MESH_INDICES: usize = MAX_ASSET_BYTES / 4;
 /// Maximum number of `3PAK` archives that may be mounted on one [`AssetManager`].
 pub const MAX_MOUNTED_PACKS: usize = 64;
 
@@ -212,6 +213,16 @@ impl MeshAsset {
         Ok(())
     }
 
+    /// Return an engine-canonical copy of this mesh converted with `options`.
+    ///
+    /// Delegates to [`crate::mesh_import::convert_mesh`], which documents the
+    /// canonical engine frame, per-system formulas, winding reversal, unit
+    /// scaling, UV orientation, and error policy. The source mesh is never
+    /// mutated.
+    pub fn converted(&self, options: MeshImportOptions) -> Result<MeshAsset, AssetError> {
+        convert_mesh(self, options)
+    }
+
     /// Return a copy translated by `translation`, using [`Motor::translation`].
     pub fn translate(&self, translation: [f32; 3]) -> Result<MeshAsset, AssetError> {
         let motor = Motor::translation(translation[0], translation[1], translation[2])?;
@@ -236,7 +247,21 @@ impl MeshAsset {
     /// across faces) is rejected with `InvalidMesh`. Comments and unknown directives
     /// are ignored; an OBJ without faces yields an empty mesh.
     pub fn from_obj(text: &str) -> Result<Self, AssetError> {
-        Self::from_obj_limited(text, MAX_ASSET_BYTES)
+        Self::from_obj_with_options(text, MeshImportOptions::identity())
+    }
+
+    /// Parse a Wavefront OBJ text mesh and convert it with `options`.
+    ///
+    /// Parsing follows [`Self::from_obj`]; the parsed mesh is then converted
+    /// by [`Self::converted`]. Parse errors are reported unchanged before
+    /// option validation. Invalid import options return
+    /// [`AssetError::MeshImport`].
+    pub fn from_obj_with_options(
+        text: &str,
+        options: MeshImportOptions,
+    ) -> Result<Self, AssetError> {
+        let mesh = Self::from_obj_limited(text, MAX_ASSET_BYTES)?;
+        mesh.converted(options)
     }
 
     fn from_obj_limited(text: &str, max_bytes: usize) -> Result<Self, AssetError> {
@@ -510,7 +535,7 @@ fn parse_mesh_header(bytes: &[u8]) -> Result<(usize, bool), AssetError> {
     ))
 }
 
-fn validate_mesh_data(vertices: &[Vertex3], indices: &[u32]) -> Result<(), AssetError> {
+pub(crate) fn validate_mesh_data(vertices: &[Vertex3], indices: &[u32]) -> Result<(), AssetError> {
     if vertices
         .iter()
         .flat_map(|v| v.position.into_iter().chain(v.uv))
@@ -527,7 +552,10 @@ fn validate_mesh_data(vertices: &[Vertex3], indices: &[u32]) -> Result<(), Asset
     Ok(())
 }
 
-fn validate_normals(normals: &[[f32; 3]], vertex_count: usize) -> Result<(), AssetError> {
+pub(crate) fn validate_normals(
+    normals: &[[f32; 3]],
+    vertex_count: usize,
+) -> Result<(), AssetError> {
     if normals.len() != vertex_count
         || normals
             .iter()
@@ -538,7 +566,7 @@ fn validate_normals(normals: &[[f32; 3]], vertex_count: usize) -> Result<(), Ass
     Ok(())
 }
 
-fn normalize_direction(direction: [f32; 3]) -> Result<[f32; 3], GaError> {
+pub(crate) fn normalize_direction(direction: [f32; 3]) -> Result<[f32; 3], GaError> {
     if direction.iter().any(|component| !component.is_finite()) {
         return Err(GaError::NonFinite);
     }
@@ -576,6 +604,7 @@ pub enum AssetError {
     InvalidSearchPath(PathBuf),
     Ga(GaError),
     Pack(PackError),
+    MeshImport(MeshImportError),
 }
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -585,6 +614,7 @@ impl fmt::Display for AssetError {
             Self::Image(e) => write!(f, "asset image error: {e}"),
             Self::Ga(e) => write!(f, "asset geometry error: {e}"),
             Self::Pack(e) => write!(f, "asset pack error: {e}"),
+            Self::MeshImport(e) => write!(f, "asset mesh import error: {e}"),
             Self::InvalidSearchPath(path) => {
                 write!(
                     f,
@@ -603,6 +633,7 @@ impl std::error::Error for AssetError {
             Self::Image(error) => Some(error),
             Self::Ga(error) => Some(error),
             Self::Pack(error) => Some(error),
+            Self::MeshImport(error) => Some(error),
             _ => None,
         }
     }
@@ -625,6 +656,11 @@ impl From<GaError> for AssetError {
 impl From<PackError> for AssetError {
     fn from(value: PackError) -> Self {
         Self::Pack(value)
+    }
+}
+impl From<MeshImportError> for AssetError {
+    fn from(value: MeshImportError) -> Self {
+        Self::MeshImport(value)
     }
 }
 

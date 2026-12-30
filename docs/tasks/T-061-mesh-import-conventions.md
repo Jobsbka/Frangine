@@ -1,6 +1,43 @@
 # T-061 — Конвертация осей/единиц/рук/UV для импорта мешей (OBJ/FBX-фундамент, GA)
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:31). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 13:30 GMT+3 (в задании ~13:32). Возвращено: 2026-12-30
+13:33 GMT+3. Длительность (факт): 3 мин.
+
+## Результат приёмки
+- Канонические соглашения 3Tone (module docs `mesh_import.rs`): RH, +Y up,
+  +X right, -Z forward, метры; UV top-left (v вниз); front-face CCW.
+- `CoordinateSystem {RightHandedYUp, RightHandedZUp, LeftHandedYUp,
+  LeftHandedZUp}` (`is_left_handed`, `up_axis`, `as_str`, строгий parse);
+  `MeshImportOptions {source, unit_scale, flip_v}` (`identity`/Default:
+  RH YUp/1.0/false; `obj_default`: flip_v=true; validate unit_scale finite
+  1e-6..=1e6).
+- Формулы source->engine: RH YUp identity; RH ZUp `Motor::rotation(X,-90°)`
+  -> (x,z,-y) det+1; LH YUp отражение через GA-плоскость z=0 (plane(0,0,1,0)
+  сэндвич) -> (x,y,-z) det-1; LH ZUp сначала rotation(X,-90°), затем
+  отражение канонической z=0 -> (x,z,y) det-1; winding reverse при det<0;
+  позиции PGA3D point + GA rotation/reflection + unit_scale (f64->f32
+  checked); нормали ideal-point/GA направление без масштаба + нормализация
+  (zero/near-zero -> Ga(DegenerateNorm), NaN/Inf -> InvalidMesh); UV
+  flip_v ? [u,1-v] : [u,v]; лимиты/try_reserve; исходник не мутируется;
+  пустой меш/без нормалей поддержаны.
+- `assets.rs`: `MeshAsset::converted(options)`, `from_obj_with_options(text,
+  options)`, `from_obj` делегирует identity-конверсию; `AssetError::
+  MeshImport(MeshImportError)` (+Display/Error::source/From),
+  `MeshImportError::{InvalidUnitScale, UnknownCoordinateSystem}`.
+- 16 тестов `mesh_import::` (все 4 системы точки/направления/нормали/оси,
+  нормализация, winding/CCW/геометрическая нормаль, scale 0.01/2.54 без
+  масштабирования нормалей, flip_v, obj_default, ошибки scale/нормалей/NaN/
+  overflow/индексов, пустой/без нормалей, детерминизм/неизменность, from_obj
+  vs from_obj_with_options для всех систем, ошибки парсинга OBJ); `cargo
+  test --lib` — 646 passed; `cargo clippy --lib --tests -- -D warnings` — 0
+  ошибок.
+- Замечания/риски: `from_obj` теперь нормализует vn и отклоняет нулевые vn
+  (DegenerateNorm) — для валидных unit-нормалей поведение совместимо;
+  неполный хвост индексов (не кратный 3) копируется без разворота (mesh
+  всё равно отклоняется валидацией); реальные ассеты `3tone/examples/3d/
+  cat_obj` (OBJ 40MB, 382k verts/490k faces, MTL с PBR-картами 8192²) —
+  проверить импорт/производительность отдельно (T-061b/T-062).
 Основание: обратная связь владельца по DEMO-002 (30.12.2026: «сложная
 геометрия… fbx/obj… правильно конвертить с учётом мат. движка нашего»),
 `docs/DEMOS.md` DEMO-003; текущий `assets.rs` (`MeshAsset::from_obj` —

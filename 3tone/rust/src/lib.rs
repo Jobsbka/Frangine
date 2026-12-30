@@ -49,6 +49,7 @@ pub mod input;
 pub mod json;
 pub mod material;
 pub mod math;
+pub mod mesh_import;
 pub mod native;
 pub mod nodes;
 pub mod pack;

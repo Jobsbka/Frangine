@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Mesh import conventions (`mesh_import.rs`, `assets.rs`, T-061): canonical
+  engine coordinates (RH Y-up, meters, top-left UV, CCW), RH/LH and Y/Z-up
+  conversion via GA points/planes/motors, unit scale, UV flip, winding
+  reversal on handedness change, normals normalization, `MeshAsset::converted`
+  and `from_obj_with_options`.
 - LZ compression codec (`compress.rs`, T-039a): deterministic lossless `3LZ1`
   block codec (`compress`/`decompress`) with bounded LZ77 matching, strict
   malformed-input validation, overlap copies, limits and typed errors.
