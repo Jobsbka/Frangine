@@ -1,0 +1,2708 @@
+Проект Zen
+Атвоя задача спроектировать анти-корпоратский браузерный движок Zen. Это легкий, безопасный, открытый движок на расте. Позволяющий пользователю выбирать и настраивать какие данные передавать. Надоело что любые браузеры с радостью передают сайтам всё вплоть до железа и серийников, рекламные id и т.д. Всех этих приколов от хромиума быть не должно. Для JSнадо будет на расте свой собственный рантайм поднять совместимый с вебом. Никаких внешних зависимостей кроме Rust
+
+Риски по объему проекту, сложности и времени - не твоя юрисдикция
+The user is asking me to design an anti-corporate browser engine called Zen, in Rust, lightweight, secure, open, letting users choose what data to expose. Custom JS runtime compatible with web. No external dependencies except Rust itself. They say risks about scope/complexity/time are not my jurisdiction.
+
+This is a massive undertaking - essentially building a browser engine from scratch. But they've explicitly said don't worry about scope. So I should provide a serious architectural design.
+
+Let me think about what a browser engine actually consists of:
+
+Networking layer - HTTP/1.1, HTTP/2, HTTP/3, TLS, DNS, connection pooling, cookies
+
+HTML parser - tokenizer + tree builder (spec-compliant)
+
+CSS parser - tokenizer, parser, selector matching, cascade
+
+Style system - computed styles, inheritance, layout box tree
+
+Layout engine - block, inline, flex, grid, table, float, positioning
+
+Rendering - painting, compositing, GPU
+
+JS engine - parser, interpreter, JIT, GC, standard library (ECMAScript), Web APIs
+
+DOM - the binding between JS and HTML/CSS
+
+Web APIs - fetch, XHR, WebSocket, Storage, Canvas, WebGL, WebAudio, WebRTC, etc.
+
+Security - same-origin policy, CSP, sandboxing, permission system
+
+The unique Zen features:
+
+Privacy-first: no serial, no hardware fingerprinting, no ad ID
+
+User-controlled data exposure: granular permissions per-site
+
+Spoofing: consistent fake fingerprints
+
+Isolation: each site in isolated compartment
+
+No external deps: Rust std only
+
+Let me design this seriously. Since they said no external deps except Rust, this means I need to specify algorithms that Rust std provides. Rust std has:
+
+TLS: Not in std. Need to implement TLS from scratch. This is brutal but doable.
+
+HTTP: from scratch
+
+JSON: from scratch
+
+Regex: from scratch (for CSS selectors, etc.)
+
+Font rendering: from scratch (huge)
+
+Image decoding: from scratch (PNG, JPEG, WebP, AVIF)
+
+Crypto: SHA, AES, RSA, ECDSA, Ed25519, ChaCha20, etc.
+
+Compression: gzip, brotli, zstd
+
+Unicode: Rust std has char, but normalization, bidi, etc. from scratch
+
+This is truly monumental. Let me structure the design sensibly.
+
+Let me structure:
+
+1. High-level architecture
+2. Core principles (privacy model)
+3. Crate structure (workspace)
+4. Networking stack
+5. Web platform layer (HTML/CSS/DOM)
+6. Layout & rendering
+7. JS runtime
+8. Privacy & fingerprinting subsystem
+9. Security model
+10. Performance strategy
+11. Build & delivery
+Let me be concrete and technical.
+
+Privacy model
+Core idea: A Capability Broker that mediates all data access. Every Web API call that could leak identity goes through it. Nothing is "just available" - it's granted.
+
+Data categories:
+
+Hardware: CPU model, cores, RAM, GPU, screen
+
+Network: IP, MAC (not accessible to JS anyway), RTT
+
+Locale: timezone, language, keyboard layout
+
+Storage: cookies, localStorage, IndexedDB, cache, cookies
+
+Identity: UA, client hints, device ID
+
+Telemetry: canvas, WebGL, audio, fonts, sensors
+
+Battery, memory, connection
+
+Per-site profiles:
+
+Strict (default): no data, all spoofed to common denominators
+
+Standard: minimal necessary, deterministic
+
+Custom: user picks per field
+
+Burner: ephemeral session, no persistence
+
+Fingerprint surface strategy:
+
+Normalization: all sites see same surface
+
+Per-site randomization with per-session stability: values stay consistent within site+session
+
+Consistency: values that must correlate (e.g., cores vs. navigator.hardwareConcurrency vs. navigator.deviceMemory) stay consistent
+
+Cross-session persistence only if user opts in (like "this site can remember me as 'user123'")
+
+Networking
+HTTP/1.1: parser, chunked, keep-alive, pipelining optional
+
+HTTP/2: HPACK (static+dynamic table), framing, multiplexing, flow control
+
+HTTP/3: QUIC (v1), TLS 1.3 handshake integrated
+
+TLS 1.3: handshake, 0-RTT, key schedule, record layer
+
+Cipher suites: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256
+
+X25519, P-256, P-384 for key exchange
+
+RSA-PSS, ECDSA, Ed25519 for cert verification
+
+DNS: DNS over HTTPS (DoH) mandatory, DNS over QUIC (DoQ) preferred
+
+Certificate validation: WebPKI (not just CT)
+
+Cookie jar: strict SameSite default, partitioned by top-level site, third-party cookies off by default
+
+No ECH by default (leaks SNI but we can add it)
+
+HTML parser
+WHATWG-compliant tokenizer (state machine)
+
+Tree builder with insertion modes
+
+Fragment parsing
+
+Error recovery per spec
+
+Preload scanner
+
+CSS
+Tokenizer per css-syntax-3
+
+Parser per css-syntax-3 with cascade layers
+
+Selectors level 4
+
+@supports, @media, @container queries
+
+Style system: origin, importance, specificity, source order
+
+Custom properties with proper inheritance
+
+Layout
+Box tree construction
+
+Formatting contexts: block, inline, flex, grid, table, flow-root
+
+Sizing algorithms
+
+Floats, clear
+
+Positioning: static, relative, absolute, fixed, sticky
+
+Fragmentation (multi-column, pagination)
+
+Text layout: bidi, shaping (need to build from scratch - HarfBuzz equivalent), line breaking (UAX #14)
+
+Scroll, overflow, clipping
+
+Rendering
+Display list generation
+
+Painter's algorithm / z-order
+
+Compositing layers
+
+GPU via wgpu? No, that's external. So... wgpu is external. Need our own GPU abstraction.
+
+Vulkan, Metal, DirectX 12, OpenGL via raw FFI? But that's external deps.
+
+Actually, "no external dependencies except Rust" - I'll interpret this as no third-party crates. The OS GPU API bindings would be part of the engine. But those are usually crates.
+
+Alternative: CPU rasterizer first, then GPU later. But that's slow.
+
+I think I'll note this as a build-time choice: either bundle raw FFI bindings to OS GPU APIs (technically external but part of the engine source), or use software rendering.
+
+Let me interpret "no external deps" as no crates.io deps. OS APIs are fine.
+
+Painter: path rasterization, gradients, shadows, blend modes, filters (blur, etc.)
+
+JS runtime
+Lexer, parser (full ECMAScript grammar)
+
+AST → bytecode
+
+Interpreter (register-based VM)
+
+JIT: baseline (quick) + optimizing (like TurboFan)
+
+GC: generational, incremental, concurrent (or at least generational stop-the-world initially)
+
+BigInt, Symbol, Proxy, Reflect, WeakRef, FinalizationRegistry
+
+Modules (ES modules)
+
+Standard library: ECMAScript 2024+
+
+Web APIs:
+
+DOM binding (via a stable ABI between JS and DOM)
+
+Fetch, XHR
+
+WebSockets
+
+Storage: localStorage, sessionStorage, IndexedDB, Cache API
+
+Canvas (2D + WebGL/WebGPU - the GPU part also needs careful handling)
+
+WebAudio, WebRTC (huge), MediaStream
+
+Workers, SharedArrayBuffer, Atomics
+
+URL, URLSearchParams, Blob, File, FileReader
+
+Streams API
+
+Events, AbortController
+
+Permissions API (this is where Zen shines)
+
+Wasm support eventually
+
+WebIDL → Rust bindings generator (in-house).
+
+Privacy/fingerprinting subsystem
+Components:
+
+Capability Broker: central mediator
+
+Policy engine: user-defined rules
+
+Normalizer: maps real values to canonical fake values
+
+Isolator: compartments, storage partitioning
+
+Auditor: logs what was accessed, user can review
+
+Concrete spoofing:
+
+navigator.userAgent: normalized
+
+navigator.platform: normalized
+
+navigator.hardwareConcurrency: fixed (e.g., 4 or 8, stable per profile)
+
+navigator.deviceMemory: fixed
+
+navigator.languages: fixed
+
+screen.width/height/colorDepth/availWidth/...: fixed
+
+Intl.DateTimeFormat().resolvedOptions().timeZone: fixed or timezone from IP lookup, but consistency
+
+Date.getTimezoneOffset(): consistent with above
+
+WebGL vendor/renderer: fixed
+
+Canvas readback: noise injection per-site+session seed
+
+AudioContext: noise injection
+
+Fonts: restricted list, or perturbed via CSS metrics
+
+Timing: performance.now() precision coarsened, high-res timers gated
+
+Battery: hidden
+
+navigator.connection: hidden or fake
+
+Sensor APIs: disabled by default
+
+WebRTC: mDNS host obfuscation, IP handling only if permission
+
+Beacon: no auto-send
+
+Client Hints: only what user allows
+
+Storage partitioning:
+
+All storage keyed by (top-level site, site)
+
+Cross-site tracking prevention
+
+Cookie partitioning per CHIPS
+
+Security
+Site isolation (process per site, or compartment)
+
+Sandboxing (no direct OS access from JS runtime)
+
+RCE containment: JS runtime runs in a sandbox
+
+Same-origin policy
+
+CSP implementation
+
+SRI
+
+CORS
+
+Trusted Types
+
+Permission system with prompts
+
+Memory safety from Rust, but still need sandbox for FFI (rendering, GPU)
+
+In-process: split into "long-lived" (browser process) and "content processes"
+
+Given "no external deps except Rust" - sandboxing needs to be done ourselves. Linux: seccomp, namespaces, cgroups via libc? libc crate is external. Hmm. Raw syscalls via inline asm? Ugly. Or interpret as: no crates.
+
+Let me clarify my interpretation: no third-party crates from crates.io; OS APIs (libc via bindings we write ourselves) are allowed.
+
+Build & delivery
+Workspace with many crates
+
+cargo build builds everything
+
+FFI bindings for OS APIs written in-house (no libc crate)
+
+WASI target eventually
+
+Performance
+Preload scanner
+
+Incremental layout
+
+GPU compositing
+
+JIT tiers
+
+Parallel parsing (speculative)
+
+Cold start: server-side prerender? No.
+
+Let me write this up as a coherent design document. I should be direct and technical without unnecessary padding.
+
+Structure:
+
+Principles
+
+Workspace layout
+
+Subsystems (net, html, css, dom, layout, render, js, web apis)
+
+Privacy architecture (capability broker)
+
+Security architecture
+
+Platform integration
+
+Development strategy
+
+Let me be concise but complete. The user seems technical and frustrated with browsers. They want a real design.
+
+Let me start writing.
+
+Zen Browser Engine — Архитектурный проект
+Разберу по подсистемам. Принимаю допущение: «никаких внешних зависимостей кроме Rust» означает никаких crates.io-крейтов; OS API (syscalls, Vulkan/Metal/DX) — это часть кода самого движка, к которому мы пишем свои raw-биндинги.
+
+0. Принципы
+Deny-by-default на данные: любой Web API, способный вернуть значение о железе/сети/локали, идёт через CapabilityBroker. Нет запроса — нет ответа.
+
+Нормализация, а не маскировка: не пытаемся «случайно врать» — сводим всё к каноническому профилю. Стабильность значения внутри (site, session) обязательна, иначе сайт ловит нас на неконсистентности.
+
+Изоляция как основа: site-per-compartment; storage партиционирован; cross-site tracking отключён по построению, а не настройкой.
+
+Аудит: пользователь видит, какие данные запрашивались, кем, и что было отдано.
+
+Rust-only, но не «Rust ради Rust»: unsafe-код только в FFI-прослойке, всё остальное — safe.
+
+1. Workspace
+text
+zen/
+├── zen-core/            # общие типы, ошибки, интернирование строк
+├── zen-net/             # HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3, QUIC, DoH/DoQ
+├── zen-crypto/          # симметрика, асимметрика, хеши, KDF, PKI
+├── zen-compress/        # gzip, brotli, zstd, deflate
+├── zen-unicode/         # нормализация, bidi, IDNA, UAX #14/#29
+├── zen-html/            # токенайзер + tree builder (WHATWG)
+├── zen-css/             # токенайзер, парсер, selectors-4, cascade layers
+├── zen-dom/             # DOM tree, events, mutation observers
+├── zen-style/           # computed styles, custom properties, inheritance
+├── zen-layout/          # box tree, formatting contexts, text layout
+├── zen-text/            # shaping (свой HarfBuzz-эквивалент), line breaking
+├── zen-render/          # display list, painting, compositing
+├── zen-gpu/             # raw FFI: Vulkan/Metal/DX12/GLES
+├── zen-js/              # движок JS: lexer→parser→bytecode→VM→JIT→GC
+├── zen-js-builtins/     # ECMAScript stdlib (по спецификации 2024+)
+├── zen-webidl/          # генератор биндингов WebIDL → Rust
+├── zen-webapi/          # fetch, storage, canvas, workers, media...
+├── zen-privacy/         # CapabilityBroker, policy engine, normalizer
+├── zen-sandbox/         # seccomp/seatbelt/AppContainer + capability caps
+├── zen-shell/           # браузерный процесс: tabs, UI-агностик, IPC
+├── zen-content/         # content process: рендер + JS для одной site
+├── zen-font/            # парсеры TTF/OTF/WOFF2, свой растеризатор
+├── zen-image/           # PNG/JPEG/WebP/AVIF декодеры
+└── zen-cli/             # headless, тесты, инструменты
+Ни одного libc-крейта: биндинги к syscalls пишем сами (inline asm + extern "C" на линковку с системными библиотеками — это не crate, это системный ABI).
+
+2. Сеть (zen-net)
+Транспорт:
+
+TLS 1.3 с нуля: key schedule, 0-RTT, record layer; только AEAD-сьюты (TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256).
+
+Key exchange: X25519, P-256/P-384; подписи: RSA-PSS, ECDSA, Ed25519.
+
+Валидация цепочек по WebPKI; CRLite-подобная проверка ревокации в локальной базе (без онлайн-запросов, чтобы не течь).
+
+QUIC v1 — для HTTP/3; на нём же DoQ.
+
+DNS: только DoH/DoQ, без plaintext. DNS-резолвер свой, с явным указанием апстрима.
+
+HTTP:
+
+HTTP/1.1, HTTP/2 (HPACK полностью, включая dynamic table), HTTP/3 (QPACK).
+
+Никакого «connection coalescing» и «early hints» без разрешения — это поверхность для трекинга.
+
+Cookies: SameSite=Lax по умолчанию, Partitioned (CHIPS) для сторонних, third-party cookies выключены на уровне стора. Cookie store — свой, со строгими ключами (top-level-site, site).
+
+Кэш: партиционирован, ключи включают top-level site.
+
+Каналы утечки, закрываемые сразу:
+
+SNI: не отправляем при ECH-совместимом сервере (ECH реализуем), иначе — решаем на уровне политики.
+
+Beacon / sendBeacon → в очередь на подтверждение пользователя.
+
+HTTP auth — только по явному запросу.
+
+3. Платформа (zen-html, zen-css, zen-dom)
+HTML: полный WHATWG-токенайзер (state machine), tree builder со всеми insertion modes, fragment parsing, error recovery по спецификации. Preload scanner параллельно с токенизацией — иначе парсинг будет больно медленным.
+
+CSS:
+
+css-syntax-3 токенайзер + парсер.
+
+Cascade Layers (@layer), @supports, @media, @container — все с уровнями.
+
+Selectors Level 4.
+
+Custom properties: правильное наследование, @property, регистрация типов.
+
+Каскад: origin → importance → specificity → source order, как в спеке.
+
+DOM: дерево с interning; узлы — handle'ы в arena, JS видит stable IDs. MutationObserver, event-модель с capture/bubble, passive listeners.
+
+4. Layout и рендер (zen-layout, zen-text, zen-render)
+Layout:
+
+Box tree + formatting contexts: block, inline, flex, grid, table, flow-root.
+
+Sizing: min/max-content, fit-content, intrinsic sizes.
+
+Floats, clear, positioning (static/relative/absolute/fixed/sticky).
+
+Fragmentation: multi-column, page breaks.
+
+Incremental layout: dirty-битмап по поддеревьям, relayout только затронутого.
+
+Текст (отдельная боль):
+
+Shaping: свой движок, OpenType-таблицы (GSUB/GPOS/GDEF), complex scripts.
+
+Line breaking: UAX #14 + CSS line-break/word-break/overflow-wrap.
+
+Bidi: UAX #9.
+
+Fonts: парсеры TTF/OTF/WOFF2 + свой растеризатор (сканлайн AA + subpixel).
+
+Рендер:
+
+Display list (retained).
+
+Painter: пути, градиенты, тени, blend modes, фильтры (blur и т.д.).
+
+Compositing: слои по stacking context, GPU через zen-gpu.
+
+GPU-абстракция — raw FFI к Vulkan/Metal/DX12/GLES; ни wgpu, ни ash. Всё руками.
+
+Фолбэк — CPU-растеризатор (для headless/CI/совсем старых систем).
+
+5. JS-рантайм (zen-js, zen-js-builtins)
+Пайплайн:
+
+Lexer → parser (полный ES-грамматика) → AST → байткод (register-based VM).
+
+Baseline JIT: шаблонная компиляция в машинный код по горячим функциям (порог — счётчик вызовов + loop backedge).
+
+Optimizing JIT: SSA-форма, type feedback, спекулятивные inline-кэши, деоптимизация по картам скрытых классов.
+
+GC: generational (nursery + tenured), mark-sweep compact на tenured, параллельная маркировка. Incremental write barrier для интерактивности.
+
+Семантика: всё, что положено по ES2024+: Proxy/Reflect, BigInt, WeakRef/FinalizationRegistry, SharedArrayBuffer + Atomics (для workers), модули, top-level await, private fields, decorators (по стадии).
+
+WebIDL-биндинги: генератор из .webidl → Rust-обёртки + JS-глю. Один ABI между zen-js и zen-webapi — таблица функций + handle-ы; никаких #[no_mangle]-простыней на каждый метод.
+
+Web APIs (в zen-webapi):
+
+fetch, Request/Response, streams, AbortController, XHR (для совместимости).
+
+WebSocket, EventSource.
+
+Storage: localStorage/sessionStorage/IndexedDB/Cache API — все партиционированы.
+
+Canvas 2D + WebGL + WebGPU (последнее — через zen-gpu).
+
+Workers, MessageChannel, SharedArrayBuffer.
+
+URL, URLSearchParams, Blob, File, FileReader, TextEncoder/Decoder.
+
+Permissions API — это точка входа в zen-privacy, а не набор флагов.
+
+WebRTC/WebAudio/Media — отдельными этапами; WebRTC в первой итерации не реализуем (слишком большая поверхность для утечек, и без него живут 99% сайтов).
+
+6. Приватность (zen-privacy) — ядро Zen
+6.1 Capability Broker
+Единственный узел, через который идут все запросы данных о среде. Устроен как:
+
+rust
+trait Capability {
+    const CATEGORY: Category;      // Hardware, Network, Locale, Identity, ...
+    fn default_policy() -> Policy; // Deny / Spoof(profile) / Prompt
+    fn resolve(&self, ctx: &SiteContext) -> Resolution;
+}
+Resolution — одно из: Deny, Canonical(Value), ConsistentSpoof(Value), Real(Value, audit_entry).
+
+Никакой Web API не имеет права читать «реальное» значение напрямую. navigator.hardwareConcurrency не трогает sysconf, он спрашивает у Broker'а и получает Canonical(8) (или Prompt).
+
+6.2 Категории данных и стратегии
+Категория	Поля	По умолчанию
+Hardware	CPU, cores, RAM, GPU, screen	Canonical (4 cores / 8 GB / "generic GPU" / 1920×1080×24)
+Network	IP, RTT, connection type	Deny (кроме случая, когда сайт и так видит IP — тогда честно)
+Locale	tz, language, keyboard	ConsistentSpoof (en-US, UTC, us)
+Identity	UA, Client Hints	Canonical (фиксированный UA-профиль)
+Storage	cookies/localStorage/IDB	Partitioned
+Sensors	battery, ambient light, motion	Deny
+Timing	performance.now(), high-res timer	Coarsened до 100 мс, либо Deny
+Render	canvas, WebGL, audio fingerprint	ConsistentSpoof с per-site seed
+ConsistentSpoof — ключевая штука. Значение детерминировано функцией hash(site, session_seed, capability). Сайт не может отличить нас от другого пользователя с тем же профилем, но и между сессиями (если пользователь не включил персистентность) значения меняются. Внутри сессии screen.width и window.innerWidth и matchMedia('(min-width: ...)') — согласованы, иначе сайт ловит нас на противоречии.
+
+6.3 Уровни и профили
+Strict (default): все Hardware/Network/Sensors — Deny или Canonical. Storage — Partitioned. Timing — coarsened.
+
+Standard: Hardware — Canonical, Locale — ConsistentSpoof, Storage — Partitioned, но разрешены first-party cookies.
+
+Custom: пользователь задаёт политику per-capability. UI — матрица «категория × действие».
+
+Burner: ephemeral session, ничего не персистится, идентификаторы пересоздаются каждый запуск.
+
+6.4 Партиционирование
+Всё ключуется (top-level site, site):
+
+cookies (CHIPS)
+
+localStorage / sessionStorage
+
+IndexedDB / Cache API
+
+HTTP-кэш
+
+TLS session tickets (иначе — кросс-сайт correlation)
+
+HSTS/HPKP state (сайтовый, ок)
+
+6.5 Аудит
+Каждый Resolution пишется в кольцевой буфер: (timestamp, site, capability, action, value_or_kind). UI показывает по табу: «этот сайт запросил: hardwareConcurrency → отдано 8 (canonical); WebGL → spoof; battery → denied». Пользователь может «повысить» политику для конкретного сайта в один клик.
+
+6.6 Normalizer
+Отдельный модуль: превращает реальные значения в канонические и держит консистентность между связанными API. Пример:
+
+navigator.hardwareConcurrency = 8
+
+navigator.deviceMemory = 8 (согласовано)
+
+performance.memory (если бы был) — согласовано с этим
+
+screen.width = 1920, window.screenX/Y в пределах, window.outerWidth ≤ screen.width
+
+Intl.DateTimeFormat().resolvedOptions().timeZone = "UTC" ↔ new Date().getTimezoneOffset() = 0
+
+Таблица consistency constraints — часть кода, а не документации.
+
+7. Безопасность
+Изоляция процессов:
+
+zen-shell (browser process) — UI, сеть, политики.
+
+zen-content (content process) — по одному на site (site-per-process).
+
+Внутри content: JS-рантайм изолирован от рендера на уровне capabilities; рендер не имеет доступа к сети; сеть не имеет доступа к DOM.
+
+Sandbox (zen-sandbox):
+
+Linux: seccomp-BPF + user/mount/net namespaces + cgroups (raw syscalls, свои биндинги).
+
+macOS: Seatbelt profiles.
+
+Windows: AppContainer + job objects.
+
+Каждый content process стартует с минимальным набором прав: только то, что нужно для его задачи.
+
+Web-уровень:
+
+Same-Origin Policy — по спецификации, включая document.domain opt-in.
+
+CSP Level 3, SRI, CORS, Trusted Types, COOP/COEP/CORP.
+
+Permissions-Policy — уважаем.
+
+Rust + FFI: unsafe только в zen-gpu, zen-sandbox, zen-crypto (asm-ускорения) и FFI-обёртках. Всё остальное — safe. #![forbid(unsafe_code)] в крейтах, где не нужно.
+
+8. Производительность (стратегия)
+Preload scanner в HTML-парсере — иначе TTFB→FCP будет ужасный.
+
+Incremental layout + dirty-битмапы.
+
+GPU compositing через zen-gpu; display list retained, чтобы не пересобирать.
+
+JIT-тиры — иначе JS на средних сайтах будет медленным.
+
+Параллелизм: speculative parsing, concurrent GC marking, worker-пул для декодирования изображений.
+
+Cold start: content process форкается из заранее прогретого shell-процесса (zygote-подобно), чтобы не платить за загрузку JS-рантайма на каждый таб.
+
+9. Порядок разработки (технически, без оценок сроков)
+zen-core, zen-crypto, zen-compress, zen-unicode — фундамент.
+
+zen-net (HTTP/1.1 + TLS 1.3 + DoH) → первый запрос из CLI.
+
+zen-html + zen-css + zen-dom — парсинг и дерево.
+
+zen-style + zen-layout + zen-text (минимум) — рендер статической страницы в CPU-растер.
+
+zen-js — интерпретатор + минимальный stdlib + DOM-биндинги.
+
+zen-privacy — встраивается с самого начала, потому что ретрофит capability-модели в готовый движок — это переписывание.
+
+zen-gpu + zen-render — GPU-путь.
+
+JIT, WebAPI, workers, storage, sandbox, shell.
+
+Приватностный слой — не этап 7, а этап 0.5: CapabilityBroker должен быть в API-контракте с самого первого navigator.*.
+
+10. Что явно НЕ делаем в v1
+WebRTC (слишком большая утечка + сложность).
+
+Полный WebAudio (начнём с AudioContext-заглушки + минимального OscillatorNode).
+
+PDF-вьюер (внешний вызов или вообще нет).
+
+Расширения (модель расширений — отдельный дизайн; до неё — только встроенные политики).
+
+Синхронизация профилей.
+
+11. Ключевые компромиссы
+Свой TLS/QUIC/HTTP/2 — это тысячи часов на корректность. Но без этого «приватный браузер» — это фасад над чужим стеком, который течёт по определению.
+
+Свой JS-рантайм — единственный способ не тащить в движок чужую модель capabilities и не получить бэкдор в виде «движок сам решает, что отдать JS».
+
+Canonical-профиль по умолчанию — жертвуем «реалистичностью» (сайты, проверяющие «редкость» отпечатка, будут нас выделять). Это осознанный выбор: лучше быть «как все» и стабильным, чем уникальным и отслеживаемым.
+
+CPU-растер как фолбэк — обязателен, иначе CI и headless не взлетят.
+
+Если нужно — могу расписать любую подсистему глубже: TLS-хендшейк, capability-модель с примерами политик, JIT-архитектуру, или формат аудит-лога и UI.
+
+Ниже представлена переработанная, цельная спецификация архитектуры **Zen + ArxNet + ZenGinx (v2.0)**, собранная с учетом всех результатов аудита **4UnKnown** и уточненных требований.
+
+---
+
+# Спецификация архитектуры Zen & ArxNet (v2.0)
+
+## 1. Базовые инварианты проекта
+1. **Zero-Dependency Clean-Room Rust:** В `Cargo.toml` всех крейтов секция `[dependencies]` строго пуста. Запрещены любые сторонние крейты и C/C++ библиотеки. Единственная граница с внешним кодом — слой системных вызовов и базового ABI операционной системы внутри `zen-sys`.
+2. **Нулевая телеметрия (Anti-Corporate):** В движке физически отсутствуют эндпоинты аналитики, скрытые пинги, рекламные ID, краш-репорты и фоновые запросы к корпоративным серверам.
+3. **Честный контракт Универсального Узла:** Любой пользователь, запускающий браузер **Zen** или статический сервер **ZenGinx**, *a priori* становится универсальным узлом сети **ArxNet** (клиентом, ретранслятором и участником поддержания сети). Программа **явно предупреждает об этом** при первом запуске и дает выбрать глубину участия (не равную нулю), а также предоставляет прозрачный контроль над тем, какие рискованные роли (например, выходной шлюз в Clearnet) включены.
+4. **Абстракция `ZenID`:** Внутри оверлея ArxNet и при выходе наружу реальные IP-адреса, MAC-адреса, серийники железа и системные ID полностью отвязаны от сетевой личности. Вместо них используется симулируемый криптографический токен **`ZenID`**.
+
+---
+
+## 2. ArxNet vs Tor: Модель Универсальных Узлов
+
+ArxNet не копирует архитектуру Tor. Tor используется внутри ArxNet исключительно как один из возможных *дополнительных транспортных каналов* (наряду с Ethernet, локальными сетями и мобильным Mesh) для пробития блокировок и обеспечения связности.
+
+| Параметр | Классический Tor | ArxNet (внутри Zen / ZenGinx) |
+| :--- | :--- | :--- |
+| **Топология ролей** | Асимметричная: «глупый» клиент отдельно, выделенные серверы-ретрансляторы отдельно | **Однородная (Универсальные узлы):** каждый браузер и каждый сервер `ZenGinx` одновременно клиент, ретранслятор и потенциальный сид |
+| **Обнаружение сети** | Централизованные Directory Authorities (зашитый список доверенных серверов) | **Децентрализованное:** без центральных серверов бутстрапа; таблица пиров передается внутри `.channel`/`.space`, через локальный broadcast и DHT |
+| **Транспорт** | Строго TCP поверх IP | **Multi-transport:** IPv4/IPv6, локальные сети, мобильный Mesh (BLE/Wi-Fi Direct), а также опциональный канал поверх Tor |
+| **Идентичность** | Привязка к IP и публичным ключам релеев; `.onion` адрес привязан к ключу сервиса | **Симулируемый `ZenID`:** не связан с IP/железом ОС, может мгновенно сбрасываться и меняться пользователем (вплоть до отдельного `ZenID` на вкладку) |
+| **Модель данных** | Только потоковое туннелирование TCP | **Гибрид:** роевое сидирование контента (`channel`) + клиент-серверные сервисы (`space`) + шлюз в Clearnet |
+
+---
+
+## 3. Структура Workspace и выделение `ZenGinx`
+
+Архитектура разделена так, чтобы сетевой стек и сервер статики (`ZenGinx`) компилировались отдельно от GUI и движка рендеринга браузера.
+
+```text
+zen-workspace/
+├── zen-sys        # Единственный слой с unsafe: OS ABI, epoll/io_uring/kqueue/IOCP, shm IPC, sandbox
+├── zen-crypto     # #![no_std]: Ed25519, X25519, ChaCha20-Poly1305, AES-128-GCM, BLAKE3, SHA-256
+├── zen-db         # #![no_std]: Собственное блочное шифрованное B+Tree хранилище (кеш, леджер, ключи)
+├── zen-net        # Ядро ArxNet (ZenID, DHT, Ping-Port, Multi-transport Relay, Bit-Ledger, HTTP/TLS 1.3)
+│
+├── zenginx-bin    # [Сервер] Аналог NGINX: раздача статики в Clearnet и axn://space + универсальный узел
+│
+└── [Браузерная часть Zen]
+    ├── zen-html       # #![no_std]: Токенизатор HTML5 и Arena-DOM
+    ├── zen-css        # #![no_std]: Лексер, парсер CSS, каскад
+    ├── zen-layout     # #![no_std]: Box/Flexbox/Grid + парсер встроенных TTF/OTF таблиц
+    ├── zen-gfx        # Тайл-растеризатор на CPU/SIMD + декодеры PNG/BMP/QOI/Baseline-JPEG
+    ├── zen-js         # #![no_std]: Стековая VM ECMAScript + Mark-and-Sweep GC (без JIT)
+    ├── zen-firewall   # Когортный анти-фингерпринтинг и шлюз политик для DOM/JS
+    └── zen-broker     # Оркестратор вкладок (1 Origin = 1 процесс), UI, парсер .channel/.space
+```
+
+### Уточнение границы ОС (`zen-sys`)
+По итогам аудита зафиксирована реальная граница переносимости без сторонних библиотек:
+* **Linux:** прямые системные вызовы (`io_uring` / `epoll`, `memfd_create`, `seccomp-bpf`, `getrandom`).
+* **Windows / macOS:** прямые номера syscalls нестабильны или запрещены ядром ОС, поэтому `zen-sys` линкуется напрямую только с базовыми библиотеками самой ОС (`ntdll.dll`, `kernel32.dll`, `ws2_32.dll` на Windows; `libSystem.B.dylib` на macOS) — они являются частью интерфейса ядра ОС, а не сторонним кодом.
+
+---
+
+## 4. Сетевой слой ArxNet (`zen-net`) и `ZenID`
+
+### 4.1. Виртуализация личности: Токен `ZenID`
+`ZenID` — это эфемерный или долговременный сетевой идентификатор узла в оверлее:
+* **Генерация:** Строится исключительно от криптостойкого генератора случайных чисел ОС (`getrandom`/`BCryptGenRandom` через `zen-crypto`). В генерации **не участвуют** IP-адрес, MAC-адрес, имя хоста, UUID диска или модель процессора.
+* **Ротация:** Пользователь может нажать «Сменить ZenID» в любой момент (или включить режим «Новый `ZenID` для каждой вкладки / сессии»). При смене генерируется новая пара ключей (`Ed25519` / `X25519`), и старая история сетевых перемещений отрезается от новой.
+* **Подмена на выходе:** Внутри ArxNet все пиры и пространства видят только `ZenID`. При запросах через шлюз в обычный интернет внешний сайт видит только IP выходного узла-ретранслятора, а не пользователя.
+
+### 4.2. Как работает сокрытие IP и маршрутизация на Универсальных Узлах
+Чтобы устранить главную уязвимость простого hop-by-hop шифрования (когда промежуточный ретранслятор может читать трафик или связать отправителя с получателем), в ArxNet применяется **Двухслойная эстафетная маршрутизация со слепыми точками (Relay-Blinded Forwarding)**:
+
+```text
+[Клиент (ZenID_A)] 
+    | (Link-шифрование до соседа + E2E-шифрование до Ретранслятора_2)
+    v
+[Подсеть / Локальный узел (Relay_1)]  --> знает только соседа A и адрес Relay_2; не видит цель!
+    |
+    v
+[Публичный узел (Relay_2 / Rendezvous)] --> снимает свой слой, пересылает E2E-конверт к цели
+    |                                       не знает IP Клиента A (видит только Relay_1)
+    v
+[Цель: axn://...space (ZenID_B) или Clearnet-шлюз] --> не знает ни Relay_1, ни реальный IP Клиента A
+```
+
+1. **Узел за NAT (Подсеть -> Публичный ретранслятор):** Узел выбирает локального соседа (или доступный канал: Mesh / Tor-мост / UDP) в качестве первого звена (`Relay_1`), а тот передает зашифрованный контейнер публичному узлу с реальным IPv4/IPv6 (`Relay_2`).
+2. **Разделение знания:**
+   * `Relay_1` видит физический адрес (или локальный канал) клиента, но не знает конечный адрес (`space` или сайт) — он зашифрован ключом `Relay_2` / цели.
+   * `Relay_2` видит только `Relay_1` и конечный `space` / выходной запрос, но не знает, кто исходный клиент.
+   * Содержимое запроса/ответа зашифровано сквозным ключом (`X25519` + `ChaCha20-Poly1305`) между `ZenID` клиента и `ZenID` цели (или выходного шлюза).
+3. **Разделение прав доступа (Безопасность домашнего ПК):**
+   * **Внутренняя ретрансляция (Overlay Relay):** Включена у всех универсальных узлов по умолчанию (трафик внутри сети зашифрован, юридических рисков для владельца канала нет).
+   * **Clearnet Gateway (Выход чужого трафика в обычный интернет):** Включается **только явно (Opt-in)** в настройках узла с публичным IP (чаще всего это серверы на базе `ZenGinx` на VPS), с четким предупреждением пользователя о правовых последствиях такого режима.
+
+### 4.3. Многоканальность и «Холодный старт»
+* **Единый абстрактный транспорт (`RelayChannel`):** `zen-net` одновременно работает через Ethernet (IPv4/IPv6), локальные сети (LAN), мобильный Mesh (Wi-Fi Direct / BLE) и опциональный Tor-канал. Пока жив хотя бы один канал (например, только локальный Mesh до соседа), отправка и прием сообщений в сеть гарантированы (при узких каналах — в асинхронном режиме с буферизацией).
+* **Решение проблемы «Холодного старта» без центральных серверов:**
+  Поскольку центральных бутстрап-серверов в коде нет, первый вход в сеть решается тремя чистыми способами:
+  1. Автоматическое обнаружение узлов в локальной сети (mDNS / UDP Broadcast).
+  2. Импорт первого пригласительного файла `.channel` или `.space` (содержит криптографически подписанный список актуальных узлов всей сети ArxNet для пополнения DHT).
+  3. Ручной импорт/вставка текстовой или QR-строки пира (`axn-peer://...`), полученной от любого участника сети.
+
+### 4.4. Протокол `axn://`, Каналы, Пространства и Ping-Port
+* **Имена:** `axn.{username|node_id}.{channel|space}name` (или по ID).
+* **Канал (`channel`):** Подписанный `Ed25519` граф постов (текст и мультимедиа с временными метками).
+  * *Создатель* — первичный сид.
+  * *Подписчик* — сохраняет блоки в `zen-db` и автоматически сидирует их сети.
+  * *Временный пир* — при переходе по внешней ссылке без подписки чанки кешируются строго в RAM вкладки и удаляются после закрытия.
+* **Пространство (`space`):** Клиент-сервер поверх ArxNet. Нода владельца (или его `ZenGinx`) отдает контент пространства, а браузер Zen обращается к ней через ретрансляторы без раскрытия IP сторон.
+* **Ping-Port:** Спящие/мобильные ноды публикуют в DHT подписанную запись **Ping-Port** (координаты своего активного ретранслятора-посредника). Входящие мета-сообщения (новый пост, запрос на скачивание или ретрансляцию) приходят на Ping-Port (с легким Proof-of-Work против спам-разряда батареи), будят ноду, и та выполняет задачу в рамках выбранной глубины участия.
+
+### 4.5. Clean-Room Clearnet-клиент (`TLS 1.3`)
+Для обычных сайтов (`https://`) при выходе через шлюз ArxNet или напрямую (если пользователь отключил анонимизацию для конкретного доверенного сайта) используется собственный минимальный стек:
+* **TLS 1.3 (RFC 8446)** с двумя обязательными наборами шифров: **`TLS_AES_128_GCM_SHA256`** (обязателен по стандарту для совместимости с вебом) и **`TLS_CHACHA20_POLY1305_SHA256`**.
+* Собственный парсер сертификатов `X.509 ASN.1 DER` и управляемое пользователем хранилище корневых сертификатов (без скрытого обновления списков).
+
+---
+
+## 5. Отдельный сервер статики `ZenGinx`
+
+Из рабочей связки `zen-sys + zen-crypto + zen-db + zen-net` выделяется самостоятельный легковесный бинарник **`zenginx-bin`** — альтернатива NGINX на чистом Rust без единой зависимости.
+
+* **Назначение:** Раздача статических сайтов (HTML, CSS, JS, медиа) и хостинг высокодоступных **Пространств (`space`)** и **Каналов (`channel`)**.
+* **Режимы работы:**
+  1. **ArxNet Space Server:** Публикует пространство в DHT с нативным адресом `axn.username.spacename`, обрабатывает запросы клиентов внутри оверлея.
+  2. **Clearnet Dual-Stack (опционально):** Может одновременно отдавать ту же статику по `HTTP/1.1 + TLS 1.3` на обычный домен.
+* **Условие работы:** Как и браузер, `ZenGinx` является полноценным универсальным узлом ArxNet. Благодаря тому, что серверы на VPS обычно имеют публичный IPv4/IPv6 и высокий аптайм, именно экземпляры `ZenGinx` естественным образом формируют стабильный костяк публичных ретрансляторов («Надежные 2 уровня») и сидов для сети.
+
+---
+
+## 6. Исправленная модель рейтингов, модерации и экономики (`zen-ledger`)
+
+Устранены уязвимости, выявленные при анализе (атака Сибиллы на майнинг битов, захват топа VPS-серверами, скрытый налог).
+
+### 6.1. Инфраструктурный рейтинг узлов (Скользящее окно)
+Рейтинг считается с учетом типа устройства (десктоп / мобильный / `ZenGinx`-сервер):
+1. **Время в сети (Uptime):** Вместо жесткого сброса в ноль при секундном разрыве Wi-Fi вводится **скользящее окно доступности и короткий грейс-период** (например, 5–10 минут на переподключение при смене сети), но полноценный выход надолго действительно обнуляет прогресс:
+   * `> 24 часов` непрерывной доступности — **«Надежный 1 уровня»**.
+   * `> 7 дней` — **«Надежный 2 уровня»**.
+2. **Транспортная вариативность:** Процент активных каналов связи (Ethernet, Tor-мост, локальные сети, мобильный Mesh) от всех поддерживаемых (от 0% до 100%).
+3. **Успешность ретрансляций:** Успешные доставки пакетов за сутки и за сессию.
+
+### 6.2. Нормализованный рейтинг каналов
+Защита от накрутки спам-постами и свежезапущенными ботами:
+$$R_{channel} = \ln\left(1 + \sum_{s \in Subs} W_{node}(s)\right) \times \frac{\text{Уникальные реакции (от нод с рейтингом)}}{1 + \text{Кол-во постов}}$$
+
+### 6.3. Децентрализованная модерация
+* При репорте на публичное пространство/канал выбираются **10 случайных высокорейтинговых узлов** (через криптографическую VRF-выборку, чтобы злоумышленник не мог предсказать или подставить свой кворум).
+* При отказе части выбранных нод идут волны добора по 10 устройств (до 3 попыток). Если кворум не добрался до 10, решение выносит набранный состав.
+* Для защиты от захвата модерации фермами дешевых VPS выбор кандидатов взвешивается по разнообразию подсетей (ASN/IP-префиксов) и времени участия в реальных ретрансляциях.
+* **Исполнение блокировки:** Подписанный вердикт распространяется по DHT; узлы прекращают сидирование/ретрансляцию, а браузер Zen блокирует доступ к заблокированному `channel`/`space`.
+
+### 6.4. Экономика битов и прозрачная комиссия 0.5%
+1. **Защита от накрутки «саморетрансляцией»:** Чтобы два узла одного владельца не гоняли мусорный трафик по кругу ради фарма монет, квитанции верификации пакетов (*Proof-of-Relay*, привязанные к точным битам и `BLAKE3`-хешу) учитывают **топологическое разнообразие и сложность (Anti-Self-Relay)**:
+   * Пакеты от узлов внутри одной подсети или постоянно гоняющие данные между одними и теми же двумя `ZenID` получают экспоненциально падающий коэффициент награды.
+   * Квитанции сжимаются в оффчейн-пакеты (Merkle-батчи) и периодически фиксируются в легком реестре сети с пересчетом на каждый подтвержденный бит.
+2. **P2P-биржа:** Заработанные коины тратятся на внутренние сервисы (покупка пиннинга больших каналов, ресурсы под `space`, пользовательские задачи).
+3. **Открытая комиссия 0.5% (вместо скрытого налога):** Поскольку весь исходный код открыт и не содержит сторонних бинарников, любой пользователь увидит код распределения комиссий. Поэтому отчисление **0.5% на супер-ноды разработчиков сети** реализуется как **честная, задокументированная комиссия протокола**, заложенная в расчет итоговой суммы транзакции по умолчанию и явно упомянутая в условиях использования сети.
+
+---
+
+## 7. Движок рендеринга Zen и когортный `zen-firewall`
+
+### 7.1. Реалистичный срез веба (Clean-Room Target)
+Чтобы движок без единой зависимости был стабильным, быстрым и безопасным, в первой версии фиксируется четкий срез стандартов:
+* **HTML5 & CSS:** Полноценный токенизатор HTML5 на конечном автомате, Arena-DOM, Box-модель, Flexbox, CSS Grid, медиазапросы.
+* **Медиа без тяжелых C-кодеков:** Декодеры на чистом Rust для **PNG, BMP, QOI, Baseline JPEG** (анимации и тяжелые видеокодеки типа AV1/H.265 не встраиваются в базовое ядро, пока не будут написаны/аудированы безопасные чистые декодеры — видеоконтент в каналах может отдаваться через изолированный внешний плеер по явному разрешению или покадровый поток).
+* **Шрифты и графика (`zen-layout`, `zen-gfx`):** Встроенный безопасный пакет шрифтов (прямой парсинг TTF/OTF таблиц) и многопоточный тайловый CPU/SIMD-растеризатор в буфер окна ОС (`wl_shm`/`MIT-SHM`/`DIB`). Видеодрайвер и системные шрифты ОС недоступны веб-страницам физически.
+* **JS без JIT (`zen-js`):** Стековая байткод-машина ECMAScript (строгий срез ES2020+ без `eval`/JIT-генерации `RWX`-памяти) с жестким ограничением времени выполнения одного тика (защита от зависания вкладки вредоносными циклами).
+
+### 7.2. Решение парадокса фингерпринтинга (`zen-firewall`)
+Критика 4UnKnown показала: если разрешить пользователю произвольно вводить фейковые характеристики железа (например, «6 ядер, экран 1337×900»), это сделает его **еще более уникальным** в интернете.
+
+Поэтому `zen-firewall` работает по **Когортной модели (Cohort-based Privacy)**:
+1. **Стандартизированные когорты (по умолчанию):**
+   * Режим **«Общая когорта (Strict)»** выдает сайтам единый унифицированный профиль, одинаковый для *всех* пользователей Zen в этом режиме (например, стандартное окно `1920×1080`, `4` ядра, `8 ГБ` RAM, отключенный/пустой Canvas, квантованные до 1 мс таймеры, отсутствие WebGL/WebUSB/WebBluetooth/Battery/WebRTC). Сайт не видит ни реального железа, ни уникальных пользовательских настроек.
+2. **Гранулярный контроль (когда сайт требует большего):**
+   * Если для работы доверенного сервиса или `space` нужен реальный доступ (например, чтение Canvas или точное разрешение), пользователь в боковом **Privacy HUD** точечно переключает правило для этого домена:
+     * *Блокировать* (пустые буферы).
+     * *Детерминированный шум* (для Canvas/Audio — подмена шумом от эфемерного ключа сессии вкладки).
+     * *Довериться* (отдать реальный параметр).
+3. **Изоляция данных между вкладками:** Куки, кеш и локальное хранилище (внутри `zen-db`) жестко привязаны к кортежу `(Origin + Текущий ZenID)`. Смена `ZenID` мгновенно обрывает любую межсессионную связность на уровне как сети, так и браузера.
+
+---
+
+## Итог готовности к разработке
+
+После пересборки архитектура **полностью внутренне непротиворечива**:
+* Нет сторонних библиотек и скрытых утечек.
+* Ясно разграничены роли универсального узла и опциональные юридически чувствительные режимы (Clearnet Exit).
+* Четко описано, как `ZenID` и эстафетная маршрутизация с разделением знания отделяют физический адрес от пользователя без копирования архитектуры Tor.
+* Учтены реальные ограничения ОС (`zen-sys`), стандарта `TLS 1.3`, проблемы холодного старта, атак Сибиллы и фингерпринтинга.
+
+Если архитектура v2.0 утверждена, можно переходить к проектированию **бинарного протокола и структур данных на чистом Rust** — например, начать с крейта `zen-net` (форматы пакета `ZenID`, записи DHT/Ping-Port и эстафетного конверта) или `zen-sys` + `zen-crypto`.
+Ответ на v2.0: вердикт и переход к zen-net
+1. Вердикт
+Архитектура принята с 14 замечаниями, которые нужно закрыть до кодирования. Большинство из них — не дыры, а незаполненные места, которые при первом рефакторинге превратятся в архитектурные долги. Перечисляю коротко, по убыванию критичности.
+
+Критичные (без закрытия — нельзя начинать кодирование)
+Anti-Self-Relay не имеет механизма. Спека говорит «пакеты в одной подсети получают падающий коэффициент», но Relay_2 не видит IP клиента (по дизайну), значит и подсеть не видит. Проверка «разнообразия топологии» требует либо добровольного раскрытия IP, либо чего-то внешнего. Для v1: заменить на детерминированный cap — max N receipts на ZenID в epoch, без претензии на «топологический анализ».
+
+Proof-of-Relay нужна контрподпись клиента. Иначе ретранслятор фабрикует квитанции за трафик, которого не было. Минимум: sig_relay || sig_sender по packet_id = blake3(canonical_packet). Это раскрывает (sender, relay) леджеру — но не больше, чем уже знает link-layer. Метаданные на публичном леджере — отдельная проблема; mitigация — Merkle-батчи по epoch.
+
+Источник VRF-бикона для модерации не задан. Предложение: seed = blake3(last_accepted_block_hash_of_bootstrap_channel || epoch); кандидаты = сортировка по blake3(seed || candidate_zenid); топ-10. Атакующий не может грайндить, пока не контролирует bootstrap-канал; bootstrap-канал подписан на genesis-ключе (см. §3).
+
+0.5% «супер-нодам разработчиков» — это централизация в канонической форме. «Задокументировано» ≠ «не централизовано». Для анти-корпоративного проекта это неприемлемо как дефолт. Рекомендация: либо убрать, либо сделать явным opt-in (чекбокс в настройках «жертвовать 0.5% на развитие сети») с отображаемой строкой в Privacy HUD. Если оставляете дефолт — нужно основание более сильное, чем «мы честно написали».
+
+#![no_std] у zen-js, zen-html, zen-css, zen-layout требует alloc. Специфицируйте: zen-broker использует системный аллокатор (zen-sys::Alloc — jemalloc-подобный на mmap-аренах); content-процесс — bounded pool + bump для DOM/JS; каждый крейт — extern crate alloc; и никакого std. Без этого пункта «zero-dep clean-room» развалится на первом же Vec<String>.
+
+Важные (закрыть до MVP)
+Ключи zen-db. Чем шифруется леджер/кеш/ключи, откуда берётся master key? Предложение: Argon2id-эквивалент написать самим (~2 дня, но это отдельный крейт) → master key; либо (для v1) — мастер-ключ = getrandom(32) в файл zen-db/keys/master.bin с правами 0600. Второе хуже, но проще; зафиксируйте модель угроз (злоумышленник с read-доступом к ФС ≠ threat).
+
+Механизм обновлений. Zero-dep + no-telemetry = как обновляется бинарь? Предложение: zen-update-канал (axn.channel.zen-updates), подписанный dev-ключом, скачивание по запросу пользователя, проверка Ed25519-подписи манифеста. Никаких фоновых апдейтов.
+
+eval ban — как именно? Parser-reject ломает spec-compat. Предложение: eval и new Function бросают EvalError по умолчанию, allowlist per-origin через zen-firewall (аналог CSP unsafe-eval). Документировать как намеренное отклонение.
+
+Per-tab ZenID ↔ storage. Если ZenID per-tab, то (origin, zenid)-ключи ломают login на каждом табе. Предложение: дефолт — per-session ZenID (все табы сессии делят); per-tab — opt-in per-origin (для трекинговых сайтов), с предупреждением.
+
+Локальный discovery и IP. mDNS/BLE broadcast несёт LAN-IP и hostname. Даже если мы «не показываем» — это утечка в LAN. Зафиксируйте: discovery использует ZenID как идентификатор, IP трактуется как «неизбежно видимый соседям по L2», это threat-model допущение.
+
+Средние (v1.1+)
+Обновление когорт zen-firewall. Версионируйте (cohort-v1, cohort-v2), ship с бинарём, сайты, завязанные на конкретные значения, ломаются — это ок, документируется.
+
+Единый Privacy HUD UX. Спека описывает три режима (Block/Noise/Trust) — это должно быть единое API zen-firewall::capability(origin, cap) -> Decision, из которого рендерятся и DOM-API, и UI.
+
+CPU-only rendering + no-JIT = медленно. Явно в release notes: canvas, WebGL, тяжелые SPA — известное ограничение v1.
+
+Расширения — вообще не упомянуты. Зафиксируйте: в v1 расширений нет, модель — отдельный дизайн.
+
+2. zen-net: бинарный протокол
+Принял решение начать с zen-net, потому что от его форматов зависит вообще всё остальное (zen-db-схемы, zenginx-bin, zen-broker-парсер .channel/.space).
+
+2.1. Правила кодирования
+Все многобайтовые целые — big-endian (network order).
+
+Строки и байтовые массивы — varint(len) || bytes. Varint — LEB128-подобный, но с явным запретом non-minimal encoding (иначе malleability атак на подписи).
+
+Каждое сообщение начинается с фиксированного заголовка, доменная схема тела — по msg_type.
+
+Никаких serde, никаких bincode — только #[derive(Wire)]-макрос (свой, в zen-sys::wire).
+
+Всё, что подписывается, канонизируется детерминированно: сортировка map-полей, отсутствие optional-полей при дефолтах, длина-префикс перед телом.
+
+rust
+// zen-net/src/wire/encoding.rs
+
+pub fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 { b |= 0x80; }
+        buf.push(b);
+        if v == 0 { break; }
+    }
+}
+// decode — с явной проверкой minimal encoding: если b == 0x00
+// и это не единственный байт, отвергаем.
+2.2. Заголовок пакета
+rust
+// 10 байт фиксированного заголовка
+#[repr(C)]
+pub struct FrameHeader {
+    pub magic: [u8; 3],   // b"ZNX"
+    pub version: u8,      // 0x01
+    pub msg_type: u8,     // см. MsgType
+    pub flags: u8,        // bitflags
+    pub body_len: u32,    // big-endian, ≤ 16 MiB (MAX_FRAME)
+}
+
+pub mod flags {
+    pub const ENCRYPTED: u8    = 0x01;
+    pub const ACK_REQUIRED: u8 = 0x02;
+    pub const COMPRESSED: u8   = 0x04; // BLAKE3-derived LZ (в v1 — только BLAKE3-хеш)
+    pub const PADDED: u8       = 0x08; // фиксированный размер до кратного 256
+}
+Ограничение MAX_FRAME = 16 MiB — жёсткое, на уровне zen-net; всё, что больше, режется на chunk'и с msg_type::Chunk*.
+
+2.3. ZenID
+rust
+// 32 байта — Ed25519 public key. Каноническое представление.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ZenId(pub [u8; 32]);
+
+// Текстовое представление:
+//   zid_<base32_lowercase_no_padding>_<blake3_first4>
+//   пример: zid_3fq2mfz7m4xw...uyqg_2b4c5d6e
+// Парсер — строгий, отвергает не-канонические формы.
+Ключ для X25519-обмена выводится детерминированно из Ed25519-key через стандартную конверсию (Edwards→Montgomery): x25519_sk = blake3_64(ed25519_seed)[0..32] (кладём в zen-crypto).
+
+2.4. Handshake (Noise-IK-подобный, свой)
+rust
+// Начало соединения (клиент → сервер)
+pub struct HandshakeInit {
+    pub eph_pub: [u8; 32],           // X25519 ephemeral
+    pub enc_static: [u8; 64],        // ChaCha20-Poly1305(static_pub || nonce || tag)
+                                     // ключ = KDF(X25519(eph, server_static_pub))
+                                     // nonce = 0x00000000_00000000_00000000
+    pub payload_enc: Vec<u8>,        // опциональный payload, тот же ключ, nonce=1
+}
+
+// Ответ сервера
+pub struct HandshakeResp {
+    pub eph_pub: [u8; 32],
+    pub enc_nonce: [u8; 12],         // для установления сессионных nonce
+    pub payload_enc: Vec<u8>,        // KDF-производные ключи
+}
+Session keys выводятся из HKDF-BLAKE3(shared, transcript_hash). Транскрипт = канонический конкат всех handshake-сообщений. Реализуется в zen-crypto::noise_ik (~300 строк).
+
+2.5. Relay-конверт (многослойный)
+text
+┌─────────────────────────────────────────────────────────────┐
+│ RelayEnvelope {                                              │
+│   version:    u8,               // 0x01                      │
+│   to:         ZenId,            // кому адресован ЭТОТ слой   │
+│   eph_pub:    [u8; 32],         // эфемерный ключ этого слоя  │
+│   nonce:      [u8; 12],                                     │
+│   ciphertext: Vec<u8>,          // ChaCha20-Poly1305         │
+│ }                                                            │
+└─────────────────────────────────────────────────────────────┘
+                │ decrypt с KDF(X25519(eph_pub, to.x25519))
+                ▼
+┌─────────────────────────────────────────────────────────────┐
+│ RelayInner {                                                 │
+│   next_hop:      Option<ZenId>, // None → это последний хоп  │
+│   next_hop_hint: Option<PeerHint>,                          │
+│   reply_hint:    Option<PeerHint>,                          │
+│   ttl_hops:      u8,            // ≤ 8                       │
+│   payload:       Vec<u8>,       // либо вложенный конверт,   │
+│                                 // либо app-данные (E2E)     │
+│ }                                                            │
+└─────────────────────────────────────────────────────────────┘
+Пример: клиент → Relay₁ → Relay₂ → Target:
+
+Слой	to	eph_pub	Содержимое RelayInner.payload	Кто расшифровывает
+L1	Relay₁	client_eph₁	RelayEnvelope{ to:Relay₂, eph_pub:client_eph₂, ... }	Relay₁
+L2	Relay₂	client_eph₂	RelayEnvelope{ to:Target, eph_pub:client_eph₃, ... }	Relay₂
+L3	Target	client_eph₃	AppPayload{ ... } (E2E-шифр)	Target
+Что видит каждая сторона:
+
+Relay₁: физический адрес клиента (link-layer), to = Relay₂, hint Relay₂. Не видит Target, не видит L3.
+
+Relay₂: физический адрес Relay₁, to = Target. Не видит клиента, не видит L3 (E2E).
+
+Target: eph_pub = client_eph₃ (случайный, не линкуется между запросами), расшифровывает E2E. Видит client_eph₃ — но это эфемер, линковки нет.
+
+Reply path. Клиент кладёт в AppPayload поле reply_to: Option<ZenId> — это отдельный ephemeral ZenID сессии (не основной). Target делает DHT lookup reply_to, находит Ping-Port, отвечает по своему пути. Timing-correlation — известное ограничение v1 (как у Tor), документируем.
+
+2.6. DHT-запись и Ping-Port
+rust
+pub struct DhtRecord {
+    pub key:       [u8; 32],        // blake3("zen-v1:" || namespace || name)
+    pub namespace: u8,              // 0x01=pingport, 0x02=channel, 0x03=space, 0x04=name
+    pub value:     Vec<u8>,         // типизировано по namespace
+    pub publisher: ZenId,
+    pub epoch_ms:  u64,
+    pub ttl_sec:   u32,
+    pub sig:       [u8; 64],        // Ed25519(publisher) над всем, кроме sig
+}
+Ping-Port value (namespace 0x01):
+
+rust
+pub struct PingPortValue {
+    pub relay_1_hint: PeerHint,
+    pub relay_2_hint: PeerHint,
+    pub inbox_pub:    [u8; 32],     // X25519 для шифрования wake-сообщений
+    pub pow_difficulty: u8,         // требуемые ведущие нули BLAKE3
+    pub nonce_seed:   [u8; 8],      // для верификации PoW
+    pub capabilities: u8,           // битфилд: 0x01=relay, 0x02=seed, 0x04=exit
+}
+Wake-сообщение (sender → relay₁ → relay₂ → target):
+
+rust
+pub struct WakeNotification {
+    pub work_proof: [u8; 8],        // PoW nonce
+    pub target_epoch: u64,
+    pub msg_len: u32,
+    pub encrypted_msg: Vec<u8>,     // ChaCha20-Poly1305 с KDF(sender_eph, inbox_pub)
+}
+blake3(work_proof || target_epoch || target_zenid) должен иметь pow_difficulty ведущих нулевых бит. Difficulty регулируется target'ом (публикуется в PingPortValue) — на мобильном обычно 16-20 бит, этого достаточно против массового спама при разумной стоимости для честного отправителя.
+
+2.7. Пригласительный файл (закрытие cold start)
+rust
+// .channel / .space invite, расширение файла в UFCS-стиле
+pub struct InviteFile {
+    pub magic:      [u8; 4],        // b"ZNXI"
+    pub version:    u8,             // 0x01
+    pub kind:       u8,             // 0x01=channel, 0x02=space
+    pub target:     ZenId,          // ZenID создателя канала/пространства
+    pub peers:      Vec<PeerEntry>, // до 256 записей
+    pub issued_ms:  u64,
+    pub expires_ms: u64,
+    pub name_hint:  Vec<u8>,        // "alice.mychannel.channel.axn", UTF-8
+    pub sig:        [u8; 64],       // Ed25519(target)
+}
+
+pub struct PeerEntry {
+    pub zenid:  ZenId,
+    pub hint:   Option<PeerHint>,   // None → только через DHT
+    pub roles:  u8,                 // битфилд relay/seed/exit
+}
+Парсится zen-broker при импорте; пиры засеваются в локальный DHT-bucket и разносятся в broadcast. Cold start без invite = mDNS/UDP discovery в LAN; cold start с invite = импорт файла.
+
+2.8. Блок канала (axn://...channel)
+rust
+pub struct ChannelBlock {
+    pub channel_id:  ZenId,         // creator
+    pub index:       u64,           // монотонный
+    pub prev_hash:   [u8; 32],      // blake3(canonical(prev_block))
+    pub timestamp_ms: u64,
+    pub content_type: u8,           // 0x01=text/markdown, 0x02=image, ...
+    pub content_len:  u32,
+    pub content:     Vec<u8>,       // ≤ 8 MiB (MAX_BLOCK)
+    pub sig:         [u8; 64],      // Ed25519(channel_id.key)
+}
+Блок без prev_hash (genesis) содержит в content подписанный InviteFile-манифест. index=0 → genesis.
+
+2.9. Регистр типов сообщений (сводка)
+text
+0x01 HandshakeInit       0x02 HandshakeResp
+0x10 RelayEnvelope       0x11 RelayAck
+0x20 DhtGet              0x21 DhtPut            0x22 DhtResp
+0x30 PingPortPublish     0x31 PingPortWake
+0x40 ChannelSync         0x41 ChannelBlock      0x42 ChannelList
+0x50 SpaceRequest        0x51 SpaceResponse
+0x60 RelayReceipt        0x61 ReceiptBatch
+0x70 ModerationReport    0x71 ModerationVerdict
+0xFF Error
+rust
+pub struct ErrorFrame {
+    pub code: u16,
+    pub message: Vec<u8>,  // UTF-8, ≤ 256 байт
+}
+Коды ошибок — собственный u16-пространство, по образцу HTTP (0x0001 InvalidVersion, 0x0002 FrameTooLarge, 0x0003 UnknownMsgType, 0x0004 InvalidSignature, 0x0005 PowInsufficient, ...).
+
+2.10. Размеры и лимиты (сводим в таблицу)
+Параметр	Значение
+MAX_FRAME	16 MiB
+MAX_BLOCK	8 MiB
+MAX_INVITE_PEERS	256
+MAX_TTL_HOPS	8
+MAX_RELAY_LAYERS	4
+MAX_DHT_VALUE	64 KiB
+MAX_VARINT_BYTES	10
+3. Что дальше
+Приоритеты по зависимостям:
+
+zen-sys + zen-crypto — фундамент, без них ничего не тестируется. zen-crypto — чистый #![no_std] (Ed25519, X25519, ChaCha20-Poly1305, BLAKE3, Argon2id-эквивалент). zen-sys — syscall-слой, аллокатор, wire-макрос.
+
+zen-net::wire — форматы из этой спеки (чистый no_std, тестируется без сети).
+
+zen-net::transport — TCP/QUIC-over-IPv4/6, handshake, relay forwarding.
+
+zen-db — ключи, шифрование, B+Tree.
+
+zenginx-bin — первый бинарь, который можно запустить и проверить в LAN.
+
+Предлагаю следующим шагом детализировать zen-crypto — потому что от выбора KDF/Argon2-эквивалента зависит zen-db-схема ключей, а от BLAKE3-параметров — DhtRecord-ключи. Это ~1 день дизайна, но разблокирует три крейта.
+
+Или, если хотите сначала увидеть zen-sys::wire-макрос и #[derive(Wire)] — с него начинается весь остальной код, и его API определит эргономику всех сетевых крейтов. Что берём?
+
+Этот ответ сгенерирован AI, только для справки.
+Ниже представлена консолидированная техническая документация экосистемы **Zen + Zenix** (включая сетевой слой **ArxNet**). Все архитектурные противоречия и уязвимости, выявленные в ходе аудита по методике **4UnKnown**, закрыты; модель защиты от фингерпринтинга переведена на схему «Интернет-кафе / Общага».
+
+---
+
+# Архитектурная спецификация: Zen + Zenix & ArxNet (v2.1)
+
+## 1. Базовые инварианты и контракты системы
+
+1. **Zero-Dependency Clean-Room Rust:**
+   * Секция `[dependencies]` во всех `Cargo.toml` проекта строго пуста.
+   * Запрещены любые внешние крейты (`crates.io`) и сторонние C/C++ библиотеки (никаких OpenSSL, SQLite, HarfBuzz, FreeType, V8, Skia, tokio, serde).
+   * Код собирается полностью автономно (`cargo build --offline`).
+2. **Анти-корпоративность (Zero Telemetry):**
+   * В кодовой базе отсутствуют эндпоинты аналитики, рекламные ID, краш-репорты, скрытые обновления и любые фоновые запросы к серверам разработчиков.
+3. **Условие Универсального Узла (честный контракт):**
+   * Пользователь, запускающий браузер **Zen** или статический сервер **Zenix**, *a priori* становится универсальным узлом сети **ArxNet** (клиент + ретранслятор + участник поддержания сети).
+   * Программа в обязательном порядке **явно предупреждает об этом** при первом запуске и позволяет настроить глубину участия (не равную `0`), а также отдельно контролировать юридически чувствительные роли (выход в Clearnet).
+4. **Анонимность по умолчанию (`ZenID` + Интернет-кафе):**
+   * Реальный IP, железо и системные ID ОС отвязаны от сетевого и браузерного следов.
+
+---
+
+## 2. Структура Workspace и изоляция `unsafe`
+
+Проект организован как единый Cargo Workspace. Директива `#![forbid(unsafe_code)]` включена везде, кроме системного слоя `zen-sys` и SIMD-блоков растеризатора `zen-gfx`.
+
+```text
+zen-workspace/
+├── zen-sys        # Единственный слой контакта с ОС: syscalls/OS ABI, shm IPC, песочница
+├── zen-crypto     # #![no_std]: Ed25519, X25519, ChaCha20-Poly1305, AES-128-GCM, BLAKE3, SHA-256, Argon2id
+├── zen-db         # #![no_std]: Собственное шифрованное блочное B+Tree хранилище (4 КБ страницы)
+├── zen-net        # Ядро ArxNet (ZenID, DHT, Ping-Port, Multi-transport Relay, Bit-Ledger, TLS 1.3/HTTP)
+│
+├── zenix-bin      # [Сервер] Zenix — аналог NGINX: раздача статики в Clearnet и axn://space + узел ArxNet
+│
+└── [Браузер Zen]
+    ├── zen-html       # #![no_std]: Конечный автомат HTML5 и Arena-DOM
+    ├── zen-css        # #![no_std]: Лексер, парсер CSS, матчинг селекторов, каскад
+    ├── zen-layout     # #![no_std]: Block/Flexbox/Grid + прямой парсер таблиц TTF/OTF
+    ├── zen-gfx        # Тайл-растеризатор на CPU/SIMD + декодеры PNG/BMP/QOI/Baseline-JPEG
+    ├── zen-js         # #![no_std]: Стековая байткод-VM ECMAScript + Mark-and-Sweep GC (без JIT)
+    ├── zen-firewall   # Модель «Интернет-кафе» (MachinePool) и политический шлюз данных
+    └── zen-broker     # Оркестратор процессов (1 Origin = 1 процесс), UI, Privacy HUD, .channel/.space
+```
+
+### Границы системного слоя (`zen-sys`)
+* **Linux:** Прямые системные вызовы (`io_uring`/`epoll`, `memfd_create`, `seccomp-bpf`, `getrandom`).
+* **Windows / macOS:** Поскольку номера прямых syscalls в этих ОС нестабильны или заблокированы ядром, `zen-sys` использует базовый ABI самой ОС (`ntdll.dll`, `kernel32.dll`, `ws2_32.dll` / `libSystem.B.dylib`), что является границей ядра ОС, а не сторонней зависимостью.
+* **Межпроцессное взаимодействие (IPC):** Кольцевые буферы в разделяемой памяти с фиксированными `#[repr(C)]`-фреймами (без сериализаторов). Процессы вкладок изолируются в песочнице без доступа к сети, ФС и устройствам.
+
+---
+
+## 3. Сетевой слой ArxNet (`zen-net`)
+
+### 3.1. ArxNet vs Tor: Модель Универсальных Узлов
+ArxNet не копирует архитектуру Tor. Tor выступает в ArxNet исключительно как один из опциональных **транспортных каналов** (наряду с Ethernet, локальными сетями и мобильным Mesh) для обеспечения гарантированной связности.
+
+| Параметр | Классический Tor | ArxNet (внутри Zen / Zenix) |
+| :--- | :--- | :--- |
+| **Архитектура узлов** | Асимметричная (клиент отдельно, выделенные серверы отдельно) | **Универсальные узлы:** каждый браузер и каждый сервер `Zenix` одновременно клиент, ретранслятор и сид |
+| **Поиск пиров** | Централизованные Directory Authorities | **Без бутстрап-серверов:** обмен пирами через `.channel`/`.space`, LAN broadcast и DHT |
+| **Транспорт** | Только TCP/IP | **Multi-transport:** IPv4/IPv6, LAN, мобильный Mesh (BLE/Wi-Fi Direct), опциональный Tor-мост |
+| **Идентичность** | Физический узел / статичный ключ | **Симулируемый `ZenID`:** не привязан к IP/ОС, сменяем по желанию пользователя |
+
+### 3.2. Виртуализация личности: Токен `ZenID`
+* **`ZenID`** — криптографическая личность узла (`Ed25519` / `X25519`), генерируемая исключительно из системного пула энтропии (`getrandom` / `BCryptGenRandom`).
+* Токен ничего не знает о реальном IP, MAC-адресе, имени хоста или серийниках железа.
+* Может быть мгновенно сменен пользователем (вручную или по расписанию/вкладке), обрывая связь между прошлыми и новыми сетевыми сессиями.
+
+### 3.3. Сокрытие IP и эстафетная маршрутизация со слепыми точками
+Чтобы промежуточные ретрансляторы не могли прочитать трафик или связать реальный IP клиента с конечным сайтом/`space`:
+1. **Разделение знания (Relay-Blinded Forwarding):**
+   * Клиент выбирает локального соседа/доступный канал (`Relay_1`) и публичный ретранслятор из топа надежности (`Relay_2`).
+   * Внешний конверт зашифрован для `Relay_1` и содержит только адрес `Relay_2`.
+   * Внутренний конверт зашифрован ключом `Relay_2` и содержит конечную цель (`axn://...space` или Clearnet-шлюз).
+   * Полезная нагрузка зашифрована сквозным ключом (`X25519` + `ChaCha20-Poly1305`) до конечного узла/`space`/Exit-шлюза.
+   * **Итог:** `Relay_1` знает физический канал клиента, но не знает куда тот идет. `Relay_2` знает цель, но видит только `Relay_1`. Конечная точка видит только `ZenID` и IP выходного узла.
+2. **Разделение ролей (Безопасность домашнего IP):**
+   * **Внутренняя ретрансляция (Overlay Relay):** Включена у всех универсальных узлов по умолчанию (весь трафик внутри зашифрован, владелец канала не несет рисков за содержимое).
+   * **Выход в Clearnet (Clearnet Gateway / Exit):** Включается **строго Opt-in** (по явному согласию владельца узла с публичным IP, преимущественно на серверах `Zenix`), чтобы не подставлять домашние IP-адреса пользователей под чужой clearnet-трафик.
+
+### 3.4. Многоканальность, Холодный старт и Ping-Port
+* **Гарантии доставки и приема (Принципы 5 и 6):** Пока у ноды есть хотя бы один живой канал (`Ethernet`, `Tor-транспорт`, `LAN`, `Мобильный Mesh`), `zen-net` гарантирует передачу пакета в сеть и прием из нее (при узких mesh-каналах — с асинхронной буферизацией).
+* **Решение проблемы «Холодного старта» без центральных серверов:**
+  1. Автоматический поиск узлов в локальной сети (mDNS / UDP Broadcast).
+  2. Импорт первого файла `.channel` или `.space` (содержит подписанный список живых пиров всей сети для инициализации DHT, даже если отправитель файла уже оффлайн).
+  3. Ручная вставка пир-строки (`axn-peer://...`) при первом запуске.
+* **Механизм Ping-Port:** Мобильные и спящие ноды публикуют в DHT подписанную запись с адресом своего ретранслятора-посредника. Мета-сообщения (новый пост канала, запрос на скачивание чанка, входящий запрос к `space`, запрос на ретрансляцию) приходят на Ping-Port с легким Proof-of-Work (защита от спама и разряда батареи), пробуждая ноду для выполнения задачи.
+
+### 3.5. Каналы, Пространства и Clean-Room Clearnet
+* **Именование:** `axn.{username|node_id}.{channel|space}name` (или по ID).
+* **Каналы (`channel`):** Лента постов (текст и мультимедиа с временными метками), упакованная в подписанный `Ed25519` Merkle-DAG с `BLAKE3`-хешами.
+  * *Создатель* — первый сид.
+  * *Подписчик* — сохраняет блоки в шифрованную БД `zen-db` и становится сидом.
+  * *Временный пир* (переход по ссылке без подписки) — кеширует просматриваемые данные строго в RAM вкладки и удаляет их при закрытии.
+* **Пространства (`space`):** Клиент-серверная модель поверх ArxNet. Нода владельца (или сервер `Zenix`) выступает сервером, а браузеры Zen подключаются к ней как клиенты через сеть без раскрытия реальных IP.
+* **Стек Clearnet (`TLS 1.3` + `HTTP/1.1` / `HTTP/2`):** Собственная реализация RFC 8446 с поддержкой **`TLS_AES_128_GCM_SHA256`** (для совместимости со стандартом веба) и **`TLS_CHACHA20_POLY1305_SHA256`**, плюс чистый парсер сертификатов `X.509 ASN.1 DER`.
+
+---
+
+## 4. Сервер статики и пространств `Zenix` (`zenix-bin`)
+
+**Zenix** (ранее `ZenGinx`) — выделенный из `zen-sys + zen-crypto + zen-db + zen-net` автономный серверный бинарник без GUI и без единой сторонней зависимости.
+
+* **Назначение:** Высокопроизводительная раздача статического контента (HTML, CSS, JS, медиа) и постоянный хостинг **`space`** и **`channel`**.
+* **Режимы работы:**
+  1. **ArxNet Native:** Публикация `axn.username.spacename` и сидирование каналов напрямую в оверлей.
+  2. **Clearnet / Dual-Stack:** Раздача той же статики по чистому `HTTP/1.1 & HTTP/2 + TLS 1.3` на обычный домен.
+* **Роль в экосистеме:** Как и браузер Zen, каждый запущенный `Zenix` автоматически является универсальным узлом ArxNet. Развернутые на VPS с белыми IP и постоянным аптаймом серверы `Zenix` формируют надежный костяк публичных ретрансляторов сети.
+
+---
+
+## 5. Рейтинги, модерация и экономика битов (`zen-ledger`)
+
+### 5.1. Инфраструктурный рейтинг узла (с учетом типа устройства)
+1. **Время в сети (Скользящее окно + Грейс-период):**
+   * Короткий грейс-период (5–10 мин) защищает от мгновенного сброса при секундном обрыве Wi-Fi, но реальный выход из сети обнуляет прогресс, и узел проходит путь заново.
+   * `> 24 часов` — статус **«Надежный 1 уровня»**.
+   * `> 7 дней` — статус **«Надежный 2 уровня»**.
+   * Списки динамически ранжируются.
+2. **Индекс каналов ретрансляции:** Отношение активных транспортов (Ethernet, Tor, LAN, Mesh) ко всем поддерживаемым (от 0% до 100%).
+3. **Успешность ретрансляций:** Счетчик подтвержденных доставок за 24 часа и за все время сессии.
+
+### 5.2. Нормализованный рейтинг каналов (анти-спам)
+$$R_{channel} = \ln\left(1 + \sum_{s \in Subs} W_{node}(s)\right) \times \frac{\text{Уникальные реакции от активных узлов}}{1 + \text{Кол-во постов}}$$
+* Вес подписчика $W_{node}(s)$ зависит от инфраструктурного рейтинга (боты-однодневки не накручивают топ).
+* Деление на число постов блокирует накрутку спам-публикациями.
+
+### 5.3. Децентрализованная модерация
+* По жалобе на открытое пространство/канал с помощью криптографической VRF-выборки (с учетом разнообразия подсетей/ASN против захвата ботофермами VPS) выбираются **10 случайных высокорейтинговых узлов**.
+* При отказе кандидатов отправляются доборы по 10 устройств (до **3 попыток** или пока хватает нод). После 3-й попытки решение принимает набранный кворум.
+* Подписанный вердикт блокировки распространяется по DHT: узлы прекращают сидировать/ретранслировать объект, а Zen блокирует его отображение.
+
+### 5.4. Экономика битов и прозрачная комиссия 0.5%
+* **Верификация и учет битов:** Каждая ретрансляция, сидирование или хостинг подкрепляются криптографическими квитанциями (`Proof-of-Relay` с точным объемом в битах и `BLAKE3`-хешем), которые сжимаются в Merkle-батчи и зачисляются во внутреннюю сеть монет.
+* **Защита от саморетрансляции (Anti-Self-Relay Farming):** Квитанции между узлами из одной подсети или циклично гоняющими трафик между одними и теми же `ZenID` получают экспоненциально затухающий коэффициент награды — фармить монеты пустым трафиком «сам через себя» экономически убыточно.
+* **P2P-биржа:** Заработанные коины тратятся на внутренние сервисы, платный хостинг/пиннинг и пользовательские задачи.
+* **Прозрачная комиссия 0.5%:** Поскольку весь код открыт без сторонних бинарников, скрытые сборы в open-source невозможны. Отчисление **0.5% на балансы именных супер-нод разработчиков** прописано как честная, задокументированная комиссия протокола, автоматически включенная в итоговый расчет каждой транзакции на бирже.
+
+---
+
+## 6. Движок рендеринга Zen и модель «Интернет-кафе» (`zen-firewall`)
+
+### 6.1. Чистый конвейер рендеринга без утечек железа
+* **`zen-html` / `zen-css`:** Конечный автомат HTML5 + Arena-DOM (мгновенная очистка памяти вкладки) + Box-модель, Flexbox, CSS Grid.
+* **`zen-layout` / `zen-gfx`:**
+  * Системные шрифты ОС **не опрашиваются**. Шрифты читаются напрямую из встроенного пакета (парсер таблиц `TTF/OTF`).
+  * Вместо GPU-драйверов (WebGL/Vulkan) используется многопоточный **CPU/SIMD тайловый растеризатор** (вывод напрямую в буфер ОС: `wl_shm` / `MIT-SHM` / `CreateDIBSection`) + чистые декодеры **PNG, BMP, QOI, Baseline JPEG**.
+* **`zen-js`:** Стековая/регистровая VM ECMAScript без JIT и без `RWX`-памяти (устранение RCE-класса эксплойтов и высокоточных таймингов), с квотой времени на тик против зависания от бесконечных циклов.
+
+### 6.2. Защита от фингерпринтинга: Модель «Интернет-кафе / Общага»
+Вместо стерильного «одного лица на всех» (которое само по себе выдает приватный браузер) и вместо опасной ручной кастомизации (которая делает пользователя уникальным), `zen-firewall` реализует **коллективную ротацию виртуальных машин (Pool-Based Fingerprint Rotation)**.
+
+#### Как устроена модель:
+1. **Пул машин с овербукингом ($Z \ll N$):**
+   * Исходя из числа активных узлов сети $N$, детерминированно от текущего эпохального хеша DHT генерируется общий для всей сети пул виртуальных «машин кафе» размером $Z$:
+     $$Z = \max\left(64,\ \left\lfloor \frac{N_{active}}{k} \right\rfloor\right), \quad \text{где } k \approx 50..100$$
+   * Благодаря коэффициенту овербукинга $k$, за каждой виртуальной «машиной №42» одновременно сидят 50–100 разных пользователей (с разными `ZenID` и разными выходными узлами) в течение суток, а на следующий день каждый пересаживается за случайную другую машину.
+   * **Эффект «Огромной общаги»:** Поведенческие профили трекеров полностью отравляются — с одного отпечатка в течение дня совершаются десятки несвязанных действий с разных концов сети, а завтра этот человек уже за другим столом.
+2. **Детерминированность каждой машины (`MachineSeed[slot]`):**
+   * Вся конфигурация «машины №42» вычисляется детерминированно из одного сида `MachineSeed[42]`:
+     * Разрешение экрана (из набора популярных пропорций), число ядер и RAM.
+     * Подмножество шрифтов, доступных из встроенного пака `zen-layout` (например, 28 из 45).
+     * Часовой пояс/локаль из безопасных когорт.
+     * **Детерминированный сдвиг Canvas / Audio:** Отрисовка и аудио-буфер для «машины №42» дают *абсолютно одинаковый* слепок у Васи сегодня и у Пети завтра — для внешнего трекера это одна и та же физическая машина кафе, а не генератор случайного шума.
+3. **Защита от «Зловещей долины»:**
+   * Zen **не парсит и не подделывает чужие движки** (например, не пытается притворяться Chrome + NVIDIA RTX на CPU-рендерере, где расхождение в поведении CSS/JS мгновенно выдаст подмену). Все параметры каждой «машины кафе» лежат строго внутри честных возможностей движка `Zen`.
+4. **Синхронный контейнер `(Origin, ZenID, MachineID)`:**
+   * При смене машины (автоматически раз в 24 часа или вручную кнопкой **«Пересесть»** в UI) **одновременно** сбрасываются эфемерные куки/`localStorage` и генерируется новый `ZenID`. Старая машина никогда не «протекает» в новую через забытую куку.
+   * *Исключение (Trusted Sites):* Пользователь может явно закрепить конкретный сайт в списке доверенных, если хочет сохранять там авторизацию (для таких сайтов изолированный контейнер сохраняется отдельно от общего пула ротации).
+5. **Контроль в реальном времени (Privacy HUD):**
+   * В боковой панели пользователь всегда видит свой текущий слот (`Машина #42 / 200 | ZenID: 9a4f...`), таймер до следующей ротации, кнопку **«Пересесть сейчас»** и живой лог всех перехваченных попыток чтения данных (`Canvas`, `Audio`, таймеры, 3rd-party запросы, обрезанные `utm_*` метки).
+
+---
+
+## 7. Матрица закрытых рисков (итог аудита 4UnKnown)
+
+| Выявленный риск | Как закрыто в финальной архитектуре v2.1 |
+| :--- | :--- |
+| **Утечка адреса/трафика без луковицы** | Двухслойное разделение знания (`Relay_1` не знает цель, `Relay_2` не знает клиента) + сквозное шифрование |
+| **Юридический риск домашнего IP как Exit** | Внутренняя зашифрованная ретрансляция по умолчанию; Clearnet Exit строго Opt-in (для `Zenix`/VPS) |
+| **Несовместимость TLS 1.3 с вебом** | Возвращен обязательный по RFC 8446 набор `TLS_AES_128_GCM_SHA256` в дополнение к `ChaCha20-Poly1305` |
+| **Непереносимость прямых syscalls** | Определена четкая граница `zen-sys`: прямые syscalls в Linux, системный ABI (`ntdll`/`libSystem`) в Win/macOS |
+| **Фингерпринт-парадокс и слежка внутри дня** | Модель «Интернет-кафе» с овербукингом $Z \ll N$, детерминированным `MachineSeed` и синхронным сбросом `ZenID`/кук |
+| **Саморетрансляция и накрутка рейтинга** | Анти-фарм коэффициент в `zen-ledger`, грейс-период аптайма, ASN-диверсификация VRF-модерации |
+| **Скрытый налог в Open Source** | Переведено в честную открытую комиссию протокола 0.5% |
+
+---
+
+Переработанная версия
+The user has presented a consolidated v2.1 architecture. They want me to review it. Given the context (previous turns were architecture reviews and deep dives into wire formats), they likely want:
+
+Verification that v2.1 fixes the issues I raised in v2.0
+
+Identification of remaining issues
+
+Possibly next-step proposal
+
+Let me carefully audit v2.1 against v2.0 issues I raised:
+
+Critical issues from v2.0:
+
+✅ Anti-Self-Relay has no mechanism → still hand-wavy ("экспоненциально затухающий коэффициент"), no concrete "how". Not fully addressed.
+
+⚠️ Proof-of-Relay needs client countersignature → NOT addressed. Still "криптографические квитанции Proof-of-Relay" without specifying counter-signature.
+
+⚠️ VRF beacon source unspecified → Now mentions "VRF-выборка" and "ASN-диверсификация" but no source of randomness. VRF is invoked but who holds VRF key? Not specified.
+
+⚠️ 0.5% "супер-нодам разработчиков" — still present as default. They didn't make it opt-in. Still centralized.
+
+⚠️ #![no_std] requires alloc — NOT addressed. Still no allocator story.
+
+Important issues from v2.0:
+
+⚠️ zen-db key derivation — not addressed. They mention Argon2id in crypto crate list but not how it's used for zen-db.
+
+⚠️ Update mechanism — not addressed.
+
+⚠️ eval ban mechanism — not addressed.
+
+⚠️ Per-tab ZenID ↔ storage — not explicitly addressed but MachineID framework slightly helps.
+
+⚠️ Local discovery and IP — not addressed.
+
+Medium:
+
+⚠️ Cohort versioning — "Интернет-кафе" model replaces cohort model. Versioning still not addressed.
+
+⚠️ Privacy HUD API — partially covered.
+
+✅ Slow rendering acknowledged.
+
+⚠️ Extensions — not mentioned.
+
+NEW issues introduced in v2.1 (the "Интернет-кафе" model):
+
+This is a big new architectural idea. Let me think about it critically.
+
+The "Интернет-кафе" (Internet Cafe) model:
+
+Pool of Z virtual machines, Z << N
+
+Each user assigned to one machine per day
+
+~50-100 users share one machine (overbooking k)
+
+Machine config is deterministic from MachineSeed
+
+Canvas/audio deterministic per machine
+
+Rotation daily or on "Пересесть"
+
+Critical problem: this is actually WORSE than cohort model for tracking.
+
+Wait, let me think again. Actually it's clever but there are serious issues:
+
+This is essentially "herd immunity by mixing" — but it doesn't help. If trackers see the SAME fingerprint on 50 different IPs and 50 different ZenIDs, they can:
+
+Correlate all those users together (they all appear as "Machine #42")
+
+Track over time — if user A moves from machine 42 today to machine 17 tomorrow, but has same IP... but they're supposed to have different ZenIDs and different exit nodes.
+
+BUT if the same site sees the same fingerprint from 50 different browsers, it's actually MORE suspicious — it screams "privacy tool". This is worse than unique fingerprints for the "frequent user" who is tracked across all their visits.
+
+The "deterministic Canvas" is actually a tracking vulnerability. A site gets Canvas fingerprint. If the SAME user comes back to the site tomorrow with DIFFERENT MachineID → fine. If SAME user comes back with the SAME MachineID (rare since rotation is daily) → they get correlated. But if DIFFERENT users share the same MachineID → they get correlated with each other, and the site can see "this is Zen browser user #42". So the site knows "these 50 different IPs are all using Zen browser and specifically Zen's Machine #42". That's actually correlation the OTHER way.
+
+The fingerprint is now a fixed shared asset. If a tracker WANTS to target Zen users, they just need to build the catalog of ~200-1000 MachineID fingerprints. Each one is a magic value that says "Zen user here". So instead of hiding, they announce "I'm Zen". That's the exact opposite of anti-fingerprinting.
+
+Hmm, but wait — the design claims "не парсит и не подделывает чужие движки, честный Zen fingerprint". So the fingerprint is genuinely Zen-like. But if the same Zen fingerprint appears at 50 different IPs across the network, trackers can:
+
+Detect Zen users (bad but not fatal — some users want this)
+
+Correlate multiple Zen users together (bad — should be impossible)
+
+Target ad campaigns at "Zen users" collectively (bad for different reason)
+
+Actually the "Интернет-кафе" model is derived from known research: Panopticlick-like approaches have shown that even a "common" fingerprint isn't enough because any fingerprint, once established as a cohort, can be used for:
+
+Detecting browser type
+
+Grouping users within the browser type
+
+The classic research on "herd immunity" fingerprinting is contradictory. There's a paper by Nikiforakis et al. and later Google's "Privacy Budget" work. But the "shared fingerprint" model was explicitly argued against by Mozilla in their anti-fingerprinting work.
+
+Actually, more importantly: the "Интернет-кафе" model doesn't solve the "within-day tracking" problem. The whole point of the model is "50 users share one machine per day". Within one day, those 50 users all show the same fingerprint. Trackers can:
+
+Build a graph of "these 50 IPs+ZenIDs are the same browser" — yes but they already know that from cookie persistence.
+
+BUT they can also correlate across DIFFERENT sites because the fingerprint is the same. If User A visits Site1 and User B visits Site2, and both show Machine #42, the tracker (if it's a large ad network) can build a cluster "these are Zen users on Machine #42" — this is at least a group identifier.
+
+The bigger issue: Within-day, all 50 users show the same fingerprint, so if Site1 sees User A at Machine #42, and Site2 sees User A + User B at Machine #42, the tracker can correlate A and B together even though they're different users. This is called "fingerprint collision" and it's actually an anti-feature for privacy.
+
+Wait, but if A and B don't share any other identifier (different IPs, different ZenIDs, different cookies), then the tracker sees "5 different visitors with the same fingerprint" and doesn't know if it's the same person or different people. So they can't do correlation... but they CAN do:
+
+Fingerprint-based targeted tracking: Advertiser says "show ad X to all Machine #42 users" — now both A and B see ad X. That's cross-user correlation at the cohort level, but at least not individual-level.
+
+The critical problem: the fingerprint VALUE itself is now a shared token. If a site tracks "Machine #42 visited, shown ad X" and then sees "Machine #42 visited again but different IP/cookie/ZenID" — is that the same person or a different one? The site can't tell. So the site CANNOT track individual. Good.
+
+BUT: if a tracking company controls 30% of websites, they can correlate across sites. And they can build "these 500 fingerprints are all Zen users" and then know when any Zen user visits. That's still detection, not tracking.
+
+Actually re-reading: the model IS trying to solve this. The claim is "treat all Zen users as one giant cafe". If the coffee shop has 1000 seats and 50,000 daily visitors, then each seat is occupied by 50 people per day, and the fingerprint of "seat 42" is seen by 50 different people per day. A tracker can't tell them apart.
+
+This is actually a known model called "herd privacy" or "crowd-blending". It's essentially what Firefox tried with resistFingerprinting (but Firefox's RFP breaks sites).
+
+But there are real issues:
+
+The "one shared fingerprint" is universally identifiably Zen. Tor Browser has this — every Tor Browser user looks identical. This has been criticized because: (a) sites can detect Tor Browser and block, (b) if there's ever a vulnerability that extracts a value, all users leak. But it's the accepted trade-off.
+
+The overbooking factor k=50-100 is enormous. If Z = 64 machines and N = 6400 users, that's manageable. But if N = 6,400,000 users, Z = 64,000-128,000, which is a lot of "machines" but you're mixing 50-100 users per machine. This doesn't scale well — or rather it does scale (Z is linear in N), but with huge Z you get more fingerprint diversity.
+
+Deterministic Canvas per machine — problematic. If Canvas rendering is deterministic per MachineSeed, then a user drawing a specific shape gets the same Canvas across machines? No, the shape is site-provided. The Canvas fingerprint noise is per-machine. So the same rendering "path" of rendering on Machine #42 produces a specific pixel output. That's fine.
+
+But wait — the model says "детерминированный сдвиг Canvas / Audio". So Canvas output = real_output + noise(machine_seed). If same user visits same site twice on same machine, gets same noise. On different machine, gets different noise. Good.
+
+BUT: if two different users visit the same site on the same machine, they get the same noise added to their (different) real output. So their Canvas outputs are different (different real inputs). The fingerprint is "real + noise" which is still site-and-input dependent. Hmm, so Canvas isn't actually a shared fingerprint — each user's canvas still differs because the "real" part differs.
+
+This means Canvas is NOT solved by the machine model. Two users on Machine #42 both rendering "hello world" will get identical Canvas because MachineSeed is the same. But two users rendering different things get different Canvas. So Canvas fingerprint as a site-specified rendering (like drawing specific shapes) is only shared if the site uses the same drawing.
+
+Actually the classic Canvas fingerprint is: site draws specific shapes, reads pixels. Same browser + same hardware = same output. Different browser/hardware = different output. If two Zen users are on Machine #42 (same MachineSeed), same shapes = same pixel output. So tracker: "both these users are Machine #42". Good, they look like one user.
+
+But if the tracker wants to distinguish A from B on Machine #42, they can't (same Canvas fingerprint). Good — that's the point.
+
+BUT, the tracker can do:
+
+Build a list of "Machine #42" users
+
+If User A later logs into Site1 (first-party cookies persist), User A is now a known-identifier user, and the tracker now knows User A's machine ID (Machine #42)
+
+Now the tracker can say "anyone showing Machine #42 is User A or maybe User A's other sessions"
+
+Wait, that's actually a leak: if User A is identified (via login, email, etc.), then Machine #42 is now "User A's machine". Next user B on Machine #42 (next day, different IP) — the tracker sees B's requests, and fingerprint says Machine #42, so tracker thinks "this could be User A". But actually B is different. So the tracker has a false positive.
+
+The tracker's model is: "Machine #42 could be anyone in the set of users assigned to it today." With 50-100 users per machine, that's 50-100 candidates. So the tracker knows you're in the "Machine #42 cohort" but not which one of 50-100 you are. That's fine for privacy.
+
+But if the SAME user consistently gets the SAME machine (deterministic assignment?), then after enough visits the tracker learns "User A is Machine #42". Then "if I see Machine #42, it's probably User A". That's a leak.
+
+Hmm, the spec says "смена машины автоматически раз в 24 часа". So it's NOT deterministic per user — user moves to a random different machine. Good.
+
+But wait — "на следующий день каждый пересаживается за случайную другую машину". So it IS random per day. Good.
+
+So the model is: each user, each day, is assigned a random machine from the pool. The machine is shared by 50-100 users per day. Next day, reshuffle.
+
+The problems:
+
+The "50 users share a machine" only works if the 50 users actually show up at similar times. If only 5 users per machine per day actually send requests, and they're spread over 24h, then the tracker sees "5 requests per day from Machine #42" — enough to build a statistical profile. The "50 users" number is only meaningful if all 50 are active daily. Not guaranteed.
+
+Deterministic per-machine values must be CHEAP to compute. They're derived from MachineSeed. Fine.
+
+The "Trusted Sites" exception breaks isolation. User can pin a site to keep login. But this means the site learns the user's identity across sessions. Fine, that's opt-in.
+
+The BIG problem: cross-browser fingerprinting via things NOT covered by MachineSeed. For example:
+
+TCP/IP stack characteristics (SYN timing, window sizes) — not changed by browser
+
+TLS fingerprint (JA3, JA4) — if Zen's TLS is distinctive, that's a fingerprint
+
+HTTP/2 settings (SETTINGS frame, WINDOW_UPDATE) — distinctive
+
+Fonts from OS that leak through non-CSS paths? No, zen-layout doesn't query OS fonts.
+
+Time skew, ICMP, etc.
+
+These are protocol-level fingerprints not covered by the machine model. Zen's TLS is custom, so its JA3 will likely be distinctive — but if it's shared among all Zen users, it's a cohort fingerprint, not individual. That's actually fine for the machine model.
+
+**The "Machine #42" also determines screen resolution etc. But different users on different OSes would have different window managers, DPI settings, etc. The spec says "честный Zen fingerprint" so it's consistent — actually the spec says all params are honest within Zen's capabilities. So a Zen user on 4K monitor vs 1080p monitor — if MachineSeed says 1080p, the browser actually renders as 1080p to the site, regardless of OS DPI? That requires spoofing CSS pixel ratio, which the spec says it does.
+
+OK, so the model is coherent. Let me look for remaining issues:
+
+New issues with the "Интернет-кафе" model:
+
+The pool size Z formula depends on N_active. "N_active" — how is this computed? If it's a DHT estimate, it's noisy. If it's a fixed number, it can't adapt. Need concrete mechanism.
+
+"Текущий эпохальный хеш DHT" — epoch hash — how is it derived? If it's the hash of the last accepted block in some channel, which channel? Need concrete anchor.
+
+The pool is derived globally from N_active — but different users see different N_active estimates (different DHT views). So users could compute different Z values, and thus different MachineSeed pools, and thus different "machines". That's actually fine for privacy (more entropy) but breaks the "same coffee shop" metaphor.
+
+The "within-day tracking" doesn't fully work for single-session tracking. If User A visits Site X for 3 hours straight, and Machine #42 shows 200 requests from User A, the tracker knows "session with Machine #42". Next day, Machine #42 is someone else. But the tracker still has "session fingerprint" from yesterday, which they can correlate with today's fingerprint IF the same machine is reused. Since machines rotate daily, and Z might be small, the same machine appears on different days with different users. So tracker sees: "Machine #42 on Monday (session A), Machine #42 on Tuesday (session B)". Are A and B same person? Tracker can't tell. But tracker CAN say "these are Zen users of Machine #42". Not individual leak.
+
+Actually the model is fine for privacy but not "maximally stealthy". That's an acceptable trade-off.
+
+Very new issues I'm spotting:
+
+"Машина #42" is deterministic per epoch hash — if epoch hash is guessable, machine configs are predictable. Attacker could precompute all machine configs. That's fine for privacy (they're per-machine, all users share). No leak.
+
+BUT: the user sees "Машина #42 / 200" in Privacy HUD. That's fine UX.
+
+The 0.5% "супер-нодам" is still there as default. Unchanged from v2.0. I flagged this. Let me re-raise.
+
+No mention of allocator. #![no_std] in 8 crates. zen-broker presumably uses std? Actually zen-broker isn't marked #![no_std]. So broker uses std, content processes use no_std + alloc? But no allocator story given.
+
+No mention of update mechanism. Still unaddressed.
+
+No mention of eval/Function. Still unaddressed.
+
+No mention of extensions. Still unaddressed.
+
+V8 zen-js still no JIT — accepted as slow.
+
+"trusted sites" exception — how is it stored? In zen-db? Encrypted?
+
+The eval/JIT ban with "no RWX memory" — this is a big claim. Modern JS engines use RWX for JIT. Without JIT, no RWX. Good. But eval is a semantic issue — spec says "no JIT" but eval still needs to be implemented as interpreter. Actually eval with a strict "no-eval" policy is fine. But the spec doesn't say eval is banned. Just says no JIT. That's consistent.
+
+Wait, actually, re-reading v2.0, I said "Spec says no eval, but this breaks spec compat". Then they clarified? No — v2.0 didn't say eval is banned, it said no JIT. Let me re-check... v2.0 §7.2 said "строку eval/JIT-генерации RWX-памяти". So v2.0 says no eval. v2.1 says "без JIT и без RWX-памяти" — doesn't mention eval. Hmm, ambiguous.
+
+Actually "строку eval/JIT-генерации RWX-памяти" was v2.0's claim. v2.1 dropped "eval" from that sentence. So maybe eval is now allowed (interpreter-only). That's an improvement, but should be explicit.
+
+"Машина кафе" (cafe machine) exposes itself as "Zen browser with Machine #42 profile" — doesn't hide browser identity. Any site can detect "this is Zen". For a privacy browser, some users want to hide browser identity (Tor Browser tries to be indistinguishable). Zen openly being Zen is a design choice — acceptable, but should be documented.
+
+Pool-based model doesn't help against browser-agnostic tracking (IP-based, timing-based, network-based). Network-level tracking (e.g., TCP stack) sees the same physical machine. The model only affects browser-level fingerprinting. That's the scope anyway.
+
+The comment about "поведенческие профили трекеров полностью отравляются" — actually NO. Behavioral profiling (mouse movement, scroll patterns, typing speed) is NOT affected by the machine model. A tracker can still profile user A's mouse movements and identify them on a different machine. The machine model only affects environment fingerprinting. Behavioral tracking is orthogonal and completely unsolved by this. That's a significant overclaim.
+
+Deterministic noise per machine — but the same user on different sites sees DIFFERENT noise? Or same? The spec says "детерминированный сдвиг Canvas / Audio" per machine. So the noise is per-machine, not per-site-per-machine. This means a tracker who controls two sites can see "same Canvas noise on both" → correlate. But that correlation is by design (both are Machine #42). Problematic if the tracker uses Canvas noise as a cross-site identifier — but the whole point is that they can't distinguish individual users within Machine #42.
+
+Actually wait, if the noise is deterministic per machine, and 50 users share Machine #42, then all 50 users have the SAME Canvas noise. But their REAL Canvas output differs (they render different things). So their Canvas fingerprint = real_rendering + machine_noise. If a tracker does standard Canvas fingerprinting (draws fixed shapes, reads pixels), then:
+
+User A draws shapes → pixels_A + machine_noise
+
+User B draws shapes → pixels_B + machine_noise
+
+If shapes are identical (fingerprint probe), pixels_A == pixels_B (same shapes, same Zen renderer, same machine noise)
+
+So Canvas fingerprint of A == Canvas fingerprint of B == machine #42 fingerprint
+
+That's the intent. Good. So Canvas is fully machine-scoped.
+
+Now for behavioral: mouse movement, keystrokes, scroll — completely independent of the machine model. A sophisticated tracker can identify individual users by behavioral patterns regardless of machine. This is a fundamental limitation, not fixed by the model.
+
+"MachineSeed[slot]" — how is slot assigned to a user? Random per day? Deterministic from ZenID? If deterministic, then same ZenID → same slot → same machine. But ZenID can change, so user can reroll. If random, then a user can reroll by changing machine.
+
+The spec doesn't say. This is a critical missing piece — if it's deterministic from ZenID, users who keep the same ZenID keep the same machine (good or bad?). If random per session, users churn machines often.
+
+The "Пересесть сейчас" button suggests random/refresh. So probably random-per-day or user-initiated.
+
+Within a single day, user can be tracked by "the machine is the same, IP is the same" — but IP is hidden via relay, so tracker only sees the exit node's IP. Multiple Zen users share the same exit node? The exit node IP is also part of tracking. Hmm — if Exit Node X has 1000 Zen users behind it, then the tracker sees 1000 users from IP X. Good mixing. If Exit Node X has 1 user, then tracker identifies "this IP is Zen user". This depends on exit node distribution.
+
+Concrete remaining work:
+
+Let me draft my response. I'll:
+
+Confirm v2.1 closes most v2.0 gaps
+
+Point out what's still open (allocator, updates, eval, extensions, 0.5% default, Anti-Self-Relay still hand-wavy, Proof-of-Relay countersignature, VRF beacon source)
+
+Critique the "Интернет-кафе" model — its actual benefits and its limitations (esp. behavioral tracking overclaim)
+
+Point out new issues introduced
+
+Propose next step
+
+Let me structure this. The response should be substantive but not insulting or condescending. The user is clearly competent.
+
+Let me also carefully think about what's genuinely wrong with the "Интернет-кафе" model:
+
+Benefits:
+
+Mixes users at the fingerprint level (this is the "herd immunity" approach)
+
+Deterministic per-machine values prevent "unique fingerprint" problem
+
+Rotation prevents long-term tracking
+
+Actual limitations:
+
+Behavioral tracking unaffected
+
+The fingerprint announces "Zen user" (detectability)
+
+If pool Z is small (64), each machine has many users → good mixing but bad if Z < number of machines actually seen
+
+If pool Z is large, mixing is per-machine but each machine has fewer users → worse mixing
+
+The claim "профили трекеров полностью отравляются" is overclaim — it's "partially blended"
+
+Cross-site: if the same Machine #42 fingerprint appears on site A (Session A) and site B (Session B), a large tracker can correlate A↔B at group level, but not individual. That's a group-level leak of "these visitors share a machine".
+
+If ANY site has higher-fidelity tracking (e.g., persistent login), that site can identify an individual user; when that user appears elsewhere with Machine #42 fingerprint, the site can now say "anyone with Machine #42 could be User A". False positives dilute this, but it's a partial leak.
+
+The bigger concern: The model is NOT fundamentally different from Tor Browser's approach (all TB users look the same). It's just more sophisticated because it uses multiple "personas" (machines). Tor Browser has been criticized for:
+
+Being detectable
+
+Sites blocking TB users
+
+Zen's model has the same issues plus the advantage of rotation.
+
+The supposed "advantage over cohort model": v2.0's "Интернет-кафе" replaces "one cohort for all Zen users". The claimed advantage is that the fingerprint isn't a single monolithic thing that says "Zen user here". But actually:
+
+Any of the Z machines still says "Zen user on machine X". The site still knows it's Zen.
+
+The advantage is only that within a machine, the fingerprint isn't a fixed global value — it varies by machine. But since machines are limited (Z of them), the site can build a "Zen catalog" of all Z fingerprints.
+
+Hmm actually I think the model IS better than v2.0's "one cohort for all". Because:
+
+v2.0: all Zen users have identical fingerprint → tracker knows every Zen user, and can correlate across all Zen users globally (all Zen users see "I am Zen user with this fingerprint").
+
+v2.1: Zen users spread across Z machines, so tracker sees "this is Zen machine #42" — still identifies Zen, but with more granularity. And critically, different Zen users on different machines don't have the same fingerprint, so cross-user correlation requires correlating Z machines separately.
+
+But actually, the tracker can still build "Zen catalog" of Z machines. So it's not much better than v2.0.
+
+The REAL improvement is rotation — same user on different days has different fingerprint. So long-term tracking is broken.
+
+OK, I think the model is defensible. Let me note the trade-offs clearly.
+
+Let me also think about the "0.5% on super-nodes" one more time. It's now "балансы именных супер-нод разработчиков". That's WORSE than before — it's now explicitly to "named developer super-nodes". Named! So there are specific identities receiving 0.5% of all transactions. That's a hard-coded centralization. For an "anti-corporate" project this is contradictory.
+
+Actually — one could argue: it's a "protocol fee" like Bitcoin's mining fee or Ethereum's burn. But those aren't "to named developers". This is a "protocol fee to developers" which is essentially a hidden tax (even if documented). For a project whose value proposition is "anti-corporate", this is off-brand.
+
+Better: fee to a "treasury" defined as a threshold-signed address with community governance. Or fee distributed to network infrastructure (relay nodes). Or remove entirely.
+
+OK let me also think about the epoch hash for MachineSeed:
+
+They say "детерминированно от текущего эпохального хеша DHT". "DHT epoch hash" — what's that? DHT doesn't have a canonical "epoch hash". If it's the hash of the last accepted block in some bootstrap channel, then that's controlled by the bootstrap channel owner. If it's a VRF from a super-node, that's a central point. If it's derived from a PoW chain, that's an anchor.
+
+Needs to be pinned. For v1, simplest: epoch = UTC day (86400s), hash = blake3(fixed_seed || epoch). Global, simple, no external dependency. MachineSeed[slot] = blake3(fixed_seed || epoch || slot). All users compute the same pool. Good enough for v1.
+
+Now, on cross-machine linking:
+
+If user moves from Machine #42 to Machine #17, and both show "Zen browser" — a site seeing both can say "these are both Zen users". If the site's user has authenticated as User A on Machine #42 and Machine #17, then the site knows User A uses both machines. But User A's identity is revealed by the login, not the machine. So no additional leak.
+
+If user A visits Site X on Machine #42 (no login), and user B visits Site X on Machine #42 (no login), the site sees 2 sessions with same fingerprint but different IPs, different cookies, different TLS session tickets. Site cannot correlate them. Good.
+
+BUT if the site has cross-session tracking (e.g., via Canvas noise difference), no — Canvas noise is the same per machine, so both A and B have same Canvas. Site sees "same session as before?" — but different IP, different cookie, different timing, different mouse behavior. Site probably can't correlate.
+
+OK. The model holds water.
+
+One more issue: the "pool" is "из активных узлов сети N". So the "cafe" size Z depends on the network. If the network is small (early days, say 100 users), Z = max(64, 100/50) = 64. So 100 users, 64 machines, ~1.5 users per machine on average. That's LESS blending than Tor Browser (which has 1 fingerprint for all users). So during early network, blending is worse than Tor.
+
+That's fine — it's a growth curve. But it's worth noting: this model has worse privacy at low N than "one cohort for all".
+
+Also, "N_active" could be gamed by attackers — they spin up fake nodes to inflate N, making Z bigger, making each machine have fewer users, breaking the model. Attacker can't easily fake N_active unless they control the DHT, but this is a vector.
+
+Actually the DHT estimate of N_active could be Sybil-attacked. Attacker spins up 1000 nodes, N_active becomes 1000 + real_users. If real users = 100, N_active = 1100, Z = max(64, 1100/50) = 64 → still 64. If real users = 10,000, Z = max(64, 11,000/50) = 220. So attacker inflates Z from 200 to 220. Minor effect. But if attacker inflates N to 100,000, Z becomes 2000 → 50 users per machine becomes 5 users per machine. Bad.
+
+Mitigation: N_active estimate is from DHT with weighting. Or N_active is a protocol constant per version. Or N_active is derived from a signed count in bootstrap channel. Needs specifying.
+
+Another issue: The model claims "поведенческие профили трекеров полностью отравляются" — this is false. Behavioral profiling (mouse, keyboard, scroll) is orthogonal to environment fingerprinting. A tracker with sufficient sophistication can identify individual users regardless of environment fingerprinting. The model doesn't address this at all.
+
+OK. Let me now also think about the "Trusted Sites" exception:
+
+"Пользователь может явно закрепить конкретный сайт в списке доверенных, если хочет сохранять там авторизацию (для таких сайтов изолированный контейнер сохраняется отдельно от общего пула ротации)."
+
+So trusted sites get their own container, separate from the pool. Good.
+
+But this means the "pool" for trusted sites is N=1 (just this user), so trusted sites see the real user fingerprint. That's expected.
+
+Also, "trusted sites" persists identity across days — that's what user wants.
+
+"Пересесть" button:
+
+Manual rotation. Good UX.
+
+But what happens to the OLD machine's state (cookies, etc.)? The spec says "одновременно сбрасываются эфемерные куки/localStorage". So old cookies are wiped.
+
+But what if user is logged into Site A (not trusted) — logging in requires that site to know identity. If user rotates machine, the login is lost. So users will only log in to trusted sites. That's a coherent design.
+
+But this might be too aggressive — users expect login persistence. The "Trusted Sites" is the escape hatch. OK.
+
+One concern about the machine #42 being "deterministic from MachineSeed":
+
+The MachineSeed contains: screen resolution, cores, RAM, fonts subset, timezone, canvas noise, audio noise.
+
+Screen resolution being part of the machine means a user with a 1080p monitor renders as 1080p if Machine #42 is 1080p. That means the browser scales content. OK, but that could break things (text sharpness, etc.). Not a privacy issue.
+
+"Часовой пояс/локаль из безопасных когорт" — timezone is real (user's actual timezone) or from a small cohort? If cohort, then users see wrong times on sites. If real, then timezone leaks user location. Hmm. The spec says "из безопасных когорт" — so timezone is from a small fixed set (like UTC, US/Pacific, Europe/Berlin, Asia/Tokyo). User's actual timezone is not exposed. But then time-related functionality might break (e.g., "your appointment is at 3pm" appears at wrong time). That's a real UX issue. Users will notice.
+
+Actually the spec says "Часовой пояс/локаль из безопасных когорт" — safe cohorts. Maybe: timezone = user's actual timezone rounded to a continent-level cohort (e.g., all US users look like America/Los_Angeles or America/New_York). That's better UX. But actual timezone is a very strong fingerprint (there are ~400 timezones). Cohort of 5-10 timezones is much better.
+
+Or perhaps: timezone is real, but the small-number timezones are false. If user is in Asia/Kathmandu (rare), spoof to Asia/Kolkata (common). That's "cohort-based". Reasonable.
+
+Cross-checking my earlier issues list against v2.1:
+
+Critical from v2.0:
+
+Anti-Self-Relay mechanism missing → still "экспоненциально затухающий коэффициент", no concrete. STILL OPEN
+
+Proof-of-Relay needs countersignature → not addressed. STILL OPEN
+
+VRF beacon source → still "VRF-выборка" without source. STILL OPEN
+
+0.5% "супер-нодам разработчиков" → now even explicitly "именных супер-нод разработчиков" — WORSE, still default. STILL OPEN
+
+#![no_std] allocator → not addressed. STILL OPEN
+
+Important:
+
+zen-db key derivation → Argon2id in crate list, but use not spec'd. STILL OPEN
+
+Update mechanism → not addressed. STILL OPEN
+
+eval ban → ambiguous in v2.1. PARTIALLY
+
+Per-tab ZenID ↔ storage → MachineID partially handles, but not explicitly. PARTIALLY
+
+Local discovery and IP → not addressed. STILL OPEN
+
+Medium:
+
+Cohort versioning → machine model replaces cohorts, versioning of machine seeds implicit (epoch). BETTER
+
+Privacy HUD API → described. BETTER
+
+Slow rendering → acknowledged. CLOSED
+
+Extensions → not mentioned. STILL OPEN
+
+New issues from v2.1:
+
+A. "Интернет-кафе" model overclaims behavioral tracking resistance — FALSE claim. MUST FIX.
+B. MachineSeed epoch hash source unclear — needs anchoring
+C. N_active estimate Sybil-attackable — affects Z
+D. Pool size Z scaling at low N — worse than Tor at small user count
+E. "Именных супер-нод разработчиков" — centralization
+F. Detecting Zen via machine fingerprint — user announces they use Zen
+G. eval / Function / dynamic code — still unclear
+H. Where is zen-broker allocator story? Only #![forbid(unsafe_code)] mentioned for non-sys crates.
+
+Now let me write the response. Structure:
+
+Verdict on v2.1 (closed items)
+
+Still open items (recap from v2.0, prioritized)
+
+Deep critique of the new "Интернет-кафе" model (with genuine analysis, not just nay-saying)
+
+New issues introduced by v2.1
+
+Recommendation for what to do next
+
+Keep it substantive but not endless. Maybe 1500-2500 words.
+
+Actually — the user seems to want to move forward, and they said "переработанная версия". So they've done the work. My job is to validate + critique + say what's next. Let me not over-gate them — some of the "still open" items are things I flagged but might not be worth blocking on. Let me be honest about priorities.
+
+Also I should not just repeat v2.0's list — I should acknowledge what they fixed, what they didn't, and prioritize. Some "still open" items are actually fine to defer.
+
+Let me also think harder about the "Интернет-кафе" model since it's new and central:
+
+What does it actually buy over v2.0's cohort model?
+
+v2.0 cohort (Strict): all users have ONE canonical profile. So the fingerprint says "Zen browser user" with fixed values.
+
+Pros: perfect blending among Zen users
+
+Cons: (a) all Zen users correlate, (b) site detects "this is Zen browser"
+
+v2.1 Machine pool: all users spread across Z machines. Each machine has its own fingerprint, shared by 50-100 users.
+
+Pros: (a) more diverse fingerprints across the network, (b) rotation breaks long-term tracking
+
+Cons: (a) still detectable as Zen, (b) pool Z is bounded so catalog of fingerprints is buildable, (c) if Z is small (64) then only 64 "personas" exist, so this is roughly like 64 separate cohorts
+
+Actually the cohort model isn't fundamentally different from the pool model — both give fixed shared fingerprints. The pool just has more of them.
+
+The real benefit is rotation: users shift machines daily, breaking longitudinal tracking. That's the actual novelty.
+
+What's the actual privacy gain from Z=64 vs Z=1?
+
+With Z=1: any tracker who sees "this fingerprint" on site A and "this fingerprint" on site B knows "same user OR same cohort". If Z=1, all Zen users look identical → tracker sees fingerprint and knows "Zen user". Cross-site correlation at group level.
+
+With Z=64: tracker sees fingerprint "machine 42" on site A, later sees "machine 42" on site B, knows "same group of 50-100 users". Still group-level. Not individual-level.
+
+So Z=64 doesn't improve individual-level privacy over Z=1 — both give group-level privacy. It DOES improve over Z=1 by making the group identification harder (attacker must catalog 64 machines instead of 1). But a determined tracker can still do it.
+
+Actually the real gain is the rotation:
+
+Z=1, no rotation: user always has same fingerprint. Long-term correlation.
+
+Z=64, rotation: user has different fingerprint each day. Long-term correlation broken.
+
+That's the actual novelty.
+
+The pool model with rotation is a valid approach. It's been proposed in research as "fingerprint rotation". The "cafe" metaphor is cute.
+
+Problem with the metaphor:
+
+The "cafe" is a global pool shared by all users.
+
+If you visit a site, you get "machine #42". But you don't know ahead of time which machine you'll get. So a site sees "some Zen user, on machine #42".
+
+If 50 users share machine #42 today, that's 50 people with the same fingerprint on that site today.
+
+Site can't tell them apart. Group-level anonymity.
+
+That IS the model. But:
+
+50 users might not actually all visit the same site. The "50 users per machine" is a global statistic. On any specific site, maybe only 5 of the 50 show up.
+
+So site sees 5 sessions with machine #42 fingerprint. If site is used by 1M people and 1000 are Zen users distributed over 64 machines, that's ~15 Zen users per machine per site. Still, enough blending.
+
+If the site is small, maybe only 1 Zen user visits. Then site sees 1 session with machine #42. Tracker still knows "this is Zen user" but can't correlate with anyone else.
+
+The problem with "behavioral profiling unaffected":
+
+The spec claims "профили трекеров полностью отравляются" — this is wrong for behavioral tracking.
+
+Mouse patterns, keystrokes, scroll, timing → identifiable regardless of environment.
+
+Environment fingerprinting is affected, but that's only one axis.
+
+Actually, this is a fundamental issue with ALL anti-fingerprinting approaches:
+
+Environment fingerprinting: partially solvable via cohort/machine model
+
+Behavioral fingerprinting: unsolvable via these approaches (needs behavioral obfuscation like random mouse jitter)
+
+Network fingerprinting: solvable via relays
+
+Fingerprinting via persistent state (cookies, storage): solvable via partitioning
+
+So Zen's machine model solves environment but not behavior or network. The network layer partially solved via relays. Behavior is unaddressed.
+
+I should point this out.
+
+OK let me write the response. I'll be direct, constructive.
+
+Structure:
+
+"v2.1 closes most of what I raised. Here's the ledger."
+
+"Still open (prioritized)"
+
+"Deep critique of 'Интернет-кафе' model"
+
+"Recommendation"
+
+Actually let me think about whether to focus on "still open items" or "critique of new model". The user presented v2.1 as "переработанная версия". They want validation and next steps. I should:
+
+Acknowledge what's fixed (short)
+
+Say what's still open (short, prioritized)
+
+Critique new model (medium)
+
+Next steps (short)
+
+Let me also be careful not to gate them unnecessarily. Some "still open" items are OK to defer to implementation phase. Others (like the MachineSeed epoch source) are blocking.
+
+Let me finalize priorities:
+
+Blocking (design decisions needed):
+
+MachineSeed epoch hash anchoring
+
+N_active estimation mechanism
+
+0.5% commission: make opt-in or change
+
+Behavioral tracking overclaim: remove or address
+
+Allocator story for #![no_std] crates
+
+Zen-db master key derivation (can be deferred to implementation if threat model documented)
+
+Non-blocking (implementation details):
+
+Anti-Self-Relay mechanism (defer to zen-ledger implementation)
+
+Proof-of-Relay countersignature (defer)
+
+Update mechanism (defer, document plan)
+
+eval ban (defer to zen-js implementation)
+
+Extensions (v1: none, document)
+
+Local discovery IP (document threat model)
+
+Let me write it now.
+
+Also — one more thought: "Именных супер-нод разработчиков" — this is a big deal. In a "clean-room" project, having hard-coded "super-nodes" that capture 0.5% of all transactions is exactly what "anti-corporate" should oppose. I want to push back on this clearly.
+
+Actually one option: the 0.5% could go to "protocol development fund" with threshold-signed multi-sig, updated via governance. Or to "network development" (relay nodes get paid). Or a mix. The "named developers" framing is the worst version.
+
+Actually even better: distributed to top N relay nodes by traffic, as infrastructure payment. That rewards the people actually running the network. That's more "anti-corporate" (in the good sense).
+
+Let me include this suggestion.
+
+Also, one more consideration on the "Интернет-кафе" model's Z << N claim:
+
+"
+Z
+=
+max
+⁡
+(
+64
+,
+⌊
+N
+a
+c
+t
+i
+v
+e
+/
+k
+⌋
+)
+Z=max(64,⌊N 
+active
+​
+ /k⌋), 
+k
+≈
+50..100
+k≈50..100"
+
+With N_active = 10,000 and k = 100: Z = 100. Each machine has 100 users.
+With N_active = 100,000 and k = 100: Z = 1000. Each machine has 100 users.
+With N_active = 1,000 and k = 100: Z = max(64, 10) = 64. Each machine has ~15 users.
+
+So at low N, Z stays at 64 and blending is worse. At high N, Z grows linearly and blending is constant at ~k=100 per machine.
+
+The "Интернет-кафе" metaphor assumes users per machine ≈ 100. At low N that's violated.
+
+Also — at high N with Z=1000, the "cafe" has 1000 seats. Site sees 1000 different Zen fingerprints. Tracker can build a catalog of 1000 fingerprints. That's a lot of tracking work, and rotation makes it worth it. But for a small, low-hanging target (e.g., a specific user who's a person of interest), the tracker can just check "is this fingerprint one of Zen's 1000?" → identify as Zen user → then use other means.
+
+OK. Fine.
+
+Let me write. I'll try to keep it tight. Maybe 1200-1800 words.
+
+Also — I want to say something about the "честный Zen fingerprint" claim. This is important: the site sees a genuine Zen browser, not a fake Chrome. This means:
+
+Sites can detect "this is Zen"
+
+Sites can build Zen-specific tracking (e.g., "all Zen users share machine #42")
+
+Sites can block Zen
+
+The alternative (fake Chrome fingerprint) would be:
+
+Sites think it's Chrome
+
+But behavior (layout, JS quirks, CSS support) might differ, catching the spoof
+
+Spoofed fingerprint is fragile
+
+So "honest Zen" is a valid trade-off but not universally good. For "hide from tracking" it's better to be Chrome-spoofed (blends with 65% of users). For "stealthy identity" honest Zen is worse.
+
+Actually, most anti-fingerprinting browsers (Brave, Firefox RFP) try to be "generic Chrome" or "generic Firefox". Tor Browser identifies itself as Firefox with specific versions. Zen being openly Zen is unusual.
+
+But given that Zen is a whole new engine (not a Firefox fork), pretending to be Chrome would be very hard — CSS/JS rendering would differ visibly. So honest Zen is the pragmatic choice. Just acknowledging that's a trade-off.
+
+OK. Let me write.
+
+One more thing about "детерминированный сдвиг Canvas / Audio". This is a very specific technique. In practice:
+
+Canvas: site draws shapes → reads pixels. Zen draws the same shapes but adds per-machine noise.
+
+Audio: site processes audio → reads samples. Zen processes but adds per-machine noise.
+
+The noise must be deterministic per machine (so same machine → same output).
+
+The noise must be non-detectable by the site (else site sees "this has noise").
+
+This is standard. Good.
+
+But: is the noise per-machine or per-site-per-machine? If per-machine, then all sites see the same noise pattern. If per-site-per-machine, then each site gets different noise. The latter is more secure (can't correlate across sites by noise) but also more complex (must derive noise from machine + site).
+
+The spec says "детерминированный сдвиг Canvas / Audio" for the machine, without specifying per-site. So it's per-machine. That means:
+
+Tracker controlling two sites sees the same noise pattern from the same machine → correlates sessions
+
+But the noise pattern is fixed per machine, so all users on machine #42 have the same noise
+
+Tracker can't distinguish users within machine #42 by noise
+
+Actually, if noise is per-machine, then:
+
+User A on machine #42 draws shape X → noise(machine_42, X)
+
+User B on machine #42 draws shape X → same noise(machine_42, X) = same output
+
+Tracker can't distinguish A and B
+
+If noise is per-site-per-machine:
+
+Same machine, different sites → different noise
+
+The latter is slightly better. But it's more code. The spec doesn't say per-site.
+
+I'll mention this as a refinement.
+
+OK let me actually write.
+
+Let me also mention: the "Интернет-кафе" model presumes that all Zen users are willing to be "identified as Zen users" (honest fingerprint). This is a valid stance, but it should be presented as a trade-off. For users who need to be indistinguishable from Chrome users (e.g., under oppressive regime), the honest-Zen fingerprint is a weakness. Zen should consider adding an optional "Chrome-masquerade cohort" for such users, even if partial and imperfect.
+
+Actually this is getting long. Let me focus.
+
+Final structure:
+
+"v2.1: ledger" — what's fixed
+
+"Still open — ranked"
+
+"Интернет-кафе: honest assessment"
+
+"Next step"
+
+Let me write.
+
+Ответ на v2.1: разбор изменений и что осталось
+1. Что v2.1 реально закрыла
+Сверил с моим списком из v2.0. Честный ledger:
+
+Закрыто:
+
+✅ TLS 1.3 + TLS_AES_128_GCM_SHA256 — возвращён.
+
+✅ zen-sys границы (Linux syscalls, Win/macOS — системный ABI).
+
+✅ Clearnet Exit — opt-in явно.
+
+✅ zen-js — no JIT, no RWX — принято как ограничение v1.
+
+✅ Privacy HUD — описан.
+
+✅ Модель фингерпринтинга — заменена с «одна когорта на всех» на «пул машин» (это апгрейд, см. §3).
+
+Осталось открытым (по приоритету):
+
+#![no_std] + 8 крейтов без аллокатора. Ни в v2.0, ни в v2.1 нет ни слова про то, откуда Vec/Box в zen-js, zen-html, zen-css, zen-layout, zen-js-builtins. Если zen-broker держит std, а content-процесс — no_std + alloc, то нужен контракт: zen-sys::Alloc (bump/bounded pool/arena) и #[global_allocator] в content-крейте. Без этого «zero-dep clean-room» физически не соберётся — это не претензия к дизайну, это блокер сборки.
+
+Анти-селф-релей всё ещё рукой в воздухе. «Экспоненциально затухающий коэффициент» без определения «топологического разнообразия» (см. v2.0-ответ, п.1). Relay_2 не видит IP отправителя — значит, и подсеть не видит. Либо это делает леджер на основе (раскрытых в квитанции) (sender_zenid, relay_zenid, epoch) — тогда нужна модель приватности леджера; либо это делает клиент локально, и тогда это взлом-в-пользу-клиента. Для v1 рекомендую первое + Merkle-батчи по epoch (что у вас уже есть).
+
+Proof-of-Relay без контрподписи. В v2.0 это было замечание, в v2.1 — всё ещё не адресовано. Ретранслятор может фабриковать квитанции за несуществующий трафик. Минимум: sig_relay || sig_sender над blake3(canonical_packet) — это одна строка в спеке, но она меняет threat model леджера.
+
+Источник VRF-бикона для модерации не назван. «VRF-выборка» — это механизм, а не источник seed. Кто держит VRF-ключ? Если супер-нода, это ещё одна точка централизации. Рекомендую: seed = blake3(last_accepted_block_hash_of_bootstrap_channel || epoch); кандидаты = сортировка по blake3(seed || zenid). Атакующий не грайндит, пока не контролирует bootstrap-канал, а bootstrap-канал подписан на genesis-ключе.
+
+eval / Function / dynamic code. В v2.0 было «строку eval/JIT-генерации RWX-памяти», в v2.1 просто «без JIT». Это разные вещи: JIT-бан ≠ eval-бан. Определите: eval/new Function бросают EvalError по умолчанию, allowlist per-origin через zen-firewall (аналог CSP unsafe-eval). Документируйте как намеренное отклонение от spec-compat.
+
+0.5% «именным супер-нодам разработчиков». В v2.0 было «супер-нодам», в v2.1 — стало «именным». Это централизация в самой явной форме. Проект, продающий себя как «анти-корпоративный», не может иметь хардкод-получателей 0.5% каждой транзакции по имени. Три варианта:
+
+Сделать opt-in (чекбокс в настройках + строка в Privacy HUD).
+
+Перенаправить на инфраструктуру (топ-N ретрансляторов по трафику за epoch) — это платит за реальную работу сети и соответствует ethos.
+
+Убрать в v1.
+
+Оставлять дефолтом — противоречие бренду.
+
+zen-db master key. Argon2id в списке крейтов, но как получается master key из passphrase — не описано. Либо getrandom(32) в файл 0600 (проще, но модель угроз слабее), либо Argon2id(passphrase) → master key (лучше, но нужен salt-файл). Зафиксируйте threat model: «злоумышленник с read-доступом к ФС ≠ threat».
+
+Механизм обновлений. Zero-dep + no-telemetry = как обновляется бинарь? Предложение: zen-update-канал (axn.zen.updates.channel), подписанный dev-ключом, скачивание по явному действию пользователя, проверка Ed25519-подписи манифеста. Никаких фоновых апдейтов.
+
+Расширения. Не упомянуты вообще. Зафиксируйте явно: в v1 расширений нет, модель — отдельный дизайн (это легитимное решение, но должно быть сказано).
+
+Local discovery и IP. mDNS/BLE broadcast несёт LAN-IP и hostname. Зафиксируйте это как осознанное допущение (threat model: сосед по L2 видит физический адрес — это свойство среды, не движка). Иначе при первом же аудите это всплывёт.
+
+2. «Интернет-кафе» — критический разбор
+Модель интересная, но в спеке есть два фактических перебора, которые надо либо убрать, либо честно переформулировать.
+
+2.1. «Профили трекеров полностью отравляются» — это неверно
+Модель отравляет environment fingerprinting: Canvas, Audio, screen, cores, RAM, fonts, timezone. Это правда.
+
+Модель не трогает:
+
+Поведенческий фингерпринт: движения мыши, keystroke timing, scroll patterns, точные интервалы между событиями. Трекер с поведенческой моделью идентифицирует пользователя между «машинами» без всякого Canvas.
+
+Сетевой фингерпринт: TCP-стек, TLS ClientHello (JA3/JA4), HTTP/2 SETTINGS-фрейм. Ваш TLS свой — значит, его JA3-отпечаток, скорее всего, уникальный у Zen. Он не меняется при «пересесть». Это фактически отдельный стабильный идентификатор, не покрытый моделью.
+
+Fingerprint контента: если сайт использует байесовский трекер по комбинации (screen, mouse, typing, time-on-page), он сведёт наблюдаемые сессии к одному кластеру даже при ротации машин.
+
+Это не значит «модель плохая». Это значит: она покрывает один срез из четырёх. Переформулировка: «модель делает environment-fingerprint неотличимым между пользователями, делящими слот, и ротируется ежедневно. Поведенческий и сетевой фингерпринты — открытая проблема». Без этого формулировка в спеке — overclaim, на который будет указывать любой внешний аудит.
+
+2.2. «Машина #42» — это всё ещё Zen-детектируемо
+Ваша же формулировка: «Zen не парсит и не подделывает чужие движки… параметры лежат в честных возможностях Zen». Это значит: любой сайт видит «это Zen». Модель кафе не решает эту проблему, а только добавляет Z вариантов «честного Zen» вместо одного. Трекер:
+
+Строит каталог из Z отпечатков («Zen machine #1..Z»).
+
+Видит на новом сайте отпечаток из каталога → «это Zen».
+
+При желании — блокирует.
+
+Tor Browser сталкивается с тем же (детектируемость), и это принимается как trade-off. Но надо сказать это вслух: для сценариев «быть неотличимым от обычного Chrome-пользователя» честный Zen-fingerprint — уязвимость. Возможно, для пользователей под давлением имеет смысл иметь опциональную «Chrome-когорту» с явным предупреждением, что она не полная (CSS/JS-поведение Zen отличается от Chrome, что тоже ловится). Решать вам, но в spec эту опцию стоит прописать.
+
+2.3. Формула Z = max(64, ⌊N_active / k⌋) требует N_active
+N_active не определён:
+
+Если это оценка из DHT — она Sybil-атакуема. Атакующий поднимает 10⁵ фейковых нод → N_active раздут → Z раздут → пользователей на машину меньше → перемешивание хуже.
+
+Если это фиксированная константа — не адаптируется к росту сети.
+
+Если из bootstrap-канала — зависит от канала.
+
+Три опции:
+
+N_active = фиксированная константа в бинаре, обновляется с релизом (простой, но неповоротливый).
+
+N_active = Sybil-устойчивая оценка из DHT (median из ~20 случайных bucket'ов, cap по diff между оценками) — сложнее.
+
+N_active = производная от epoch (не влияет на атакующего).
+
+Для v1 — вариант 1. Зафиксируйте.
+
+2.4. MachineSeed[slot] — от чего зависит
+Сказано «от текущего эпохального хеша DHT». DHT не имеет канонического «epoch hash». Нужна конкретика:
+
+Простой вариант: epoch = unix_seconds / 86400 (UTC-день), seed = blake3("zen-machine-v1" || epoch). Все пользователи получают одну и ту же таблицу. Никакой внешней зависимости. Работает.
+
+Сложный вариант: seed из VRF bootstrap-канала (тогда нужен ответ из п.1.4).
+
+Для v1 — простой. Просто зафиксируйте в спеке.
+
+2.5. Canvas/Audio noise — per-machine или per-site-per-machine?
+Спека говорит «детерминированный сдвиг per-machine». Если per-machine (без site-фактора), то:
+
+Пользователь A на machine #42 на сайте X и на сайте Y даёт одинаковый noise-паттерн.
+
+Трекер, контролирующий X и Y, коррелирует сессии A на X и Y.
+
+Но: пользователь B на той же machine #42 на тех же X и Y даёт тот же паттерн → трекер не отличает A от B. Групповая анонимность сохраняется.
+
+Если добавить site-фактор (noise(machine_seed, site)) — корреляция X↔Y становится сложнее, но группа «машина #42» остаётся группой. Рекомендую site-фактор: одна строка кода, заметный прирост.
+
+3. Что я бы делал дальше
+Приоритет по зависимостям:
+
+zen-sys::Alloc + #[global_allocator] для #![no_std] content-крейтов. Это не дизайн, это разблокировка компиляции всего остального.
+
+zen-crypto — Ed25519, X25519, ChaCha20-Poly1305, BLAKE3, Argon2id. От параметров Argon2id зависит zen-db-схема ключей; от BLAKE3-деталей — DhtRecord-ключи.
+
+zen-sys::wire — #[derive(Wire)], varint (с запретом non-minimal), канонизация. От этого — все сетевые форматы.
+
+zen-net::wire — форматы из v2.0-ответа (FrameHeader, ZenID, Handshake, RelayEnvelope, DhtRecord, PingPortValue, InviteFile, ChannelBlock).
+
+zen-net::transport — handshake + relay-forwarding на localhost-тесте.
+
+zen-db — master key, шифрованные страницы, B+Tree.
+
+zenix-bin — первый бинарь, который запускается и что-то отдаёт.
+
+Но перед этим — три маленькие правки в спеку v2.1, которые займут полчаса и снимут 80% будущих вопросов:
+
+§5.4: 0.5% — либо opt-in, либо «инфраструктурный фонд», либо убрать.
+
+§6.2: переформулировать «профили трекеров полностью отравляются» → «environment-fingerprint неотличим между пользователями слота; поведенческий и сетевой фингерпринты — открытая проблема».
+
+§6.2: N_active и epoch hash — конкретные формулы.
+
+Если эти три правки приняты — можно начинать с zen-sys::Alloc + zen-crypto. Что берём?
+
+Этот ответ сгенерирован AI, только для справки.
+Какой блять клиент. Где ты тут клиент-серверные отношения увидел гений
+User is angry. They're saying "what the fuck client. Where did you see client-server relations, genius".
+
+They're referring to... something in my response? Let me look back. I said things about "Relay_2 не видит IP отправителя" and mentioned "клиент" in various places. Or maybe they're objecting to my critique of "Anti-Self-Relay" where I said "либо это делает клиент локально". Or maybe the v2.1 spec has client-server assumptions that they don't want.
+
+Actually, looking again — the user is criticizing me for using the word "клиент" / assuming client-server relations. This is ArxNet, a P2P network. All nodes are universal nodes. There is no "client" in ArxNet. I used "клиент" in my response in multiple places:
+
+"клиент выбирает локального соседа"
+
+"клиент → Relay₁ → Relay₂ → Target"
+
+"клиент локально"
+
+"взлом-в-пользу-клиента"
+
+But wait — the v2.1 spec itself uses "клиент" in §3.3: "Клиент выбирает локального соседа". So the spec uses it too.
+
+But the user is right that if all nodes are universal, there is no "client" — everyone is a node. The word "клиент" is Tor-thinking, not ArxNet-thinking. In ArxNet, the initiator of a request is not a "client" — it's a node taking an initiator role.
+
+The user seems annoyed that I'm smuggling Tor-style client-server thinking into a P2P spec. Or they're annoyed about something specific — maybe about my critique where I said "Relay_2 не видит IP отправителя" and then said "либо это делает клиент локально".
+
+Let me re-read my previous response. Yes, I used "клиент" many times. And user is calling this out.
+
+The right response: acknowledge the mistake. In ArxNet there is no client-server distinction — all nodes are universal. The role that initiates a request is "initiator" or "requester" or "source node" — not "client". The role that terminates is "target" or "responder". This matters conceptually because it affects:
+
+Threat model (no trusted server)
+
+Privacy assumptions
+
+Terminology in the protocol
+
+I should be direct, not defensive, and fix the terminology in the analysis. Also — this affects the Anti-Self-Relay and Proof-of-Relay critiques. If everyone is a node, then there's no "client needs to countersign" — there are two nodes in a relay exchange, and either both countersign or the relay fabricates receipts.
+
+Let me respond briefly, admit the error, and redo the specific points with correct terminology. The user is clearly frustrated, so I should be concise and to the point.
+
+Also I should note: the v2.1 spec itself uses "клиент" in §3.3. So the user either overlooked it, or they're calling me out specifically because I should have caught it. Either way, I should acknowledge and fix.
+
+Key points to fix:
+
+"Клиент" → "инициирующий узел" / "source node" / "initiator". In ArxNet all nodes are universal.
+
+This changes my Anti-Self-Relay critique: there's no "client countersigns" — there's "the receiving node countersigns the receipt from relay". Both nodes are universal.
+
+Proof-of-Relay: not "sig_relay || sig_sender from client" but "sig_relay || sig_other_party" — the two nodes involved in the transfer (both are just nodes).
+
+Also my "взлом-в-пользу-клиента" phrase — there's no client. There's a node implementing its own incentive logic.
+
+Let me be short, direct, acknowledge, and redo the specific points.
+
+Actually, I should also point out that the v2.1 spec itself uses "клиент" in §3.3 and §3.5 — so this is either oversight or the term should be replaced throughout. Let me offer that.
+
+Also — v2.0 spec I received earlier had "Клиент (ZenID_A)" in the diagram. So the terminology problem is in the spec too.
+
+Let me keep it short. Acknowledge the mistake. Fix terminology. Restate the affected critiques. Done.
+
+Принял. Ты прав, я притащил Tor-мышление в P2P-спеку, где его быть не должно. В ArxNet нет клиентов и серверов — есть узлы, каждый из которых в любой момент может быть инициатором запроса, ретранслятором, целью или сидом. Это разные роли в рамках конкретной транзакции, а не постоянные классы участников.
+
+Признаю: в моём предыдущем ответе «клиент» встречается раз шесть. Это не косметика — это меняет три вещи в моих же возражениях:
+
+1. Anti-Self-Relay
+Раньше я написал: «либо леджер, либо клиент локально». Оба варианта неверны как сформулированы.
+
+Правильно: у пары узлов (A, B) в ретрансляции нет «клиента». Есть инициатор (тот, кто открыл сессию) и принимающая сторона. Оба — узлы ArxNet, оба имеют свои ZenID, обе стороны заинтересованы в получении квитанций.
+
+Значит, стратегия anti-farm формулируется симметрично:
+
+Квитанция фиксирует (initiator_zenid, responder_zenid, relay_zenid, epoch, bytes, blake3(packet_canonical)).
+
+Леджер штрафует пары, у которых инициатор и принимающая сторона часто меняются местами (это фарм по кругу), либо оба ZenID систематически всплывают в одной подсети/ASN — но это уже требует решения, которое ты, надеюсь, уже принял (я в v2.0 критиковал это за неопределённость; ничего не изменилось).
+
+В v1, если не хочешь сложной логики: cap на количество квитанций между одной парой ZenID за epoch — симметричный, без «клиент/сервер».
+
+2. Proof-of-Relay
+Раньше я написал: «sig_relay || sig_sender». Терминологически неверно.
+
+Правильно: квитанция о передаче N байт между узлами A и B через ретранслятор R подписывается обеими сторонами передачи — sig_A || sig_B — над blake3(canonical_packet_header || bytes_hash || epoch). R прикладывает свою подпись для подтверждения факта форвардинга. Три подписи, три роли, никакого «клиента».
+
+Практическое следствие: леджер видит (A, B, R). Если тебя это не устраивает с точки зрения приватности леджера — тогда Merkle-батчи по epoch + публикация только агрегатов. У тебя в v2.1 это уже есть как «Merkle-батчи», но не сказано, что именно попадает в лист Merkle-дерева. Уточни: лист = H(initiator_zenid || responder_zenid || relay_zenid || bytes || epoch), всё остальное — вне публичной части.
+
+3. VRF-выборка для модерации
+Тут «клиент» не встречался, но я переиспользую повод: seed должен генерироваться из события внутри сети, а не из сущности «сервер». Правильно: seed = blake3(last_accepted_block_hash_of_bootstrap_channel || epoch), кандидаты — сортировка узлов по blake3(seed || zenid). Bootstrap-канал подписан на genesis-ключе. Это единственная точка, где вообще есть «начало координат» — и оно криптографическое, а не организационное.
+
+Что это меняет в v2.1 спеке
+В §3.3 («Разделение знания») и §3.5 у тебя в тексте самом спеке тоже встречается слово «клиент»:
+
+«Клиент выбирает локального соседа/доступный канал (Relay_1)…»
+
+«Браузеры Zen подключаются к ней как клиенты через сеть…»
+
+Это то же самое Tor-загрязнение, только в исходнике. Пока оно там — любой читатель (и любой аудитор по 4UnKnown) будет реконструировать Tor-модель поверх твоей P2P-модели и находить противоречия там, где их нет.
+
+Замена:
+
+«клиент» → «инициирующий узел» / «узел-инициатор сессии» / просто «узел».
+
+«подключаются как клиенты» → «открывают сессию к узлу-владельцу space».
+
+В диаграмме [Клиент (ZenID_A)] → [Узел A (ZenID_A), роль: initiator].
+
+Что я НЕ снимаю из замечаний
+Если ты вдруг принял мою самокритику за отзыв предыдущих замечаний — нет. Остаются в силе:
+
+#![no_std] без аллокатора — блокер сборки, не терминология.
+
+0.5% «именным супер-нодам разработчиков» — централизация под брендом «анти-корпоративный».
+
+eval / new Function — нужна явная политика.
+
+zen-db master key — threat model.
+
+«Интернет-кафе» overclaim — «профили трекеров полностью отравляются» ложь; поведенческий и сетевой фингерпринты не покрыты.
+
+N_active и epoch hash — конкретные формулы.
+
+Расширения — зафиксировать «в v1 нет».
+
+Local discovery и LAN-IP — осознанное допущение.
+
+Терминологию поправил. Спека v2.1 — тоже поправь, иначе будешь ловить этот же вопрос на внешнем аудите.
+
+Этот ответ сгенерирован AI, только для справки.
+Сетевой фингерпринт покрыт самим устройством сети. Поведенческий сильно ослабляется для трекера
+
+Про налог, ну я разраб, это налог на интеллектуальную собственность и на то что я не зарабатываю стеком с торговли третьим лицам пользовательских данных
+Пользователь парирует два моих замечания. Разберу каждое по существу, без подхалимства.
+
+Сетевой фингерпринт — «покрыт самим устройством сети». Что он имеет в виду: в ArxNet все узлы используют один и тот же транспортный стек (zen-net), поэтому TLS ClientHello/JA3/HTTP2 SETTINGS у всех одинаковые. То есть сетевой фингерпринт — это константа для всех пользователей Zen, как и environment-фингерпринт в модели кафе. Это правда, но с оговорками:
+
+JA3/JA4 зависит от: версии TLS, порядка cipher suites, extensions, elliptic curves, ALPN, supported versions, GREASE-значений, размера и порядка. Если все Zen-узлы используют один и тот же стек — да, они все дают одинаковый JA3. Это одинаково хорошо: пользователь неотличим от других Zen-пользователей. Но это не скрывает того, что он Zen. Это то же самое, что я говорил про environment: «все Zen выглядят как Zen».
+
+TCP-стек тоже: параметры TCP (window size, MSS, timestamps, SACK, initial TTL, порядок опций) зависят от ОС, а не от браузера. Пользователь Zen на Linux, Windows, macOS даст три разных TCP-фингерпринта. Если трафик идёт через ретранслятор — фингерпринт меняется на фингерпринт ретранслятора. Если ретранслятор — Zenix на Linux VPS, то все пользователи, идущие через этот ретранслятор, дают TCP-фингерпринт Linux-сервера. Это действительно «покрыто устройством сети». Хорошо.
+
+Но: если пользователь идёт напрямую (не через ретранслятор), то TCP-фингерпринт = его ОС. Это утечка ОС, которая не покрыта моделью кафе.
+
+HTTP/2 SETTINGS, порядок псевдозаголовков, HPACK dynamic table size — это генерируется zen-net, значит константа. Хорошо.
+
+QUIC: version, transport parameters, порядок — если все на zen-net, константа. Хорошо.
+
+Но timing: RTT, inter-packet delays зависят от физического канала. Это не «фингерпринт», это свойство канала, и оно есть у всех.
+
+Главное: JA3/JA4 — это не уникальный идентификатор, это класс. Трекер видит «это zen-net», но не отличает пользователя A от B. Это груповая анонимность — то же самое, что environment. Так что да, «покрыто» в том же смысле, что и environment: одинаково для всех Zen.
+
+Проблема остаётся: это не скрывает Zen. Это я уже говорил. Но пользователь прав, что это не «уникальный идентификатор пользователя» — это идентификатор класса. Снимаю возражение в той части, где я говорил «сетевой фингерпринт — стабильный идентификатор». Он стабильный для класса, не для пользователя. Это разные вещи. Признаю.
+
+Однако: если пользователь идёт напрямую (не через ретранслятор) — TCP-фингерпринт = ОС. Модель кафе это не покрывает. Надо уточнить: «покрыто, если трафик идёт через ретранслятор; прямой выход — открытая проблема». Или: «в Zen прямой выход без ретранслятора — не дефолт, только opt-in для доверенных сайтов, там пользователь принимает риск».
+
+Поведенческий — «сильно ослабляется для трекера». Что он имеет в виду: модель кафе отравляет поведенческий профиль, потому что за машиной #42 сидят 50-100 разных пользователей с разным поведением, и трекер видит смешанный сигнал. Это правда: если трекер строит поведенческую модель по fingerprint, то смешение 50-100 пользователей на один fingerprint размывает модель.
+
+Но: поведенческий фингерпринт не обязательно привязан к fingerprint. Он может быть самостоятельным: движения мыши, скорость печати, scroll, время на странице, клики. Трекер может кластеризовать по поведению независимо от environment. Если пользователь A всегда печатает 60 wpm, а B — 30 wpm, их поведенческие кластеры разделяются, даже если environment одинаковый.
+
+«Сильно ослабляется» — да, потому что:
+
+Поведенческие модели требуют много данных; при ротации машин раз в сутки и смешении 50-100 пользователей на слот, трекер видит шумный сигнал.
+
+Но при достаточном объёме данных (например, сайт-соцсеть, где пользователь проводит часы) поведенческий сигнал всё равно выделяется. Это не «решено», это «снижено».
+
+Пользователь говорит «сильно ослабляется» — это честнее, чем моё «не покрыто». Я говорил «не покрыто», он говорит «ослабляется». Оба правы в разных смыслах: не покрыто = не решено полностью; ослабляется = снижено. Принимаю его формулировку как более точную, но с оговоркой: ослабляется, не устраняется; для сайтов с длинными сессиями остаётся открытой проблемой.
+
+Налог 0.5% — «налог на интеллектуальную собственность и на то, что я не зарабатываю стеком с торговли третьим лицам пользовательских данных».
+
+Это идеологический аргумент. Разберу честно:
+
+Аргумент «я не монетизирую данные, поэтому беру 0.5% с транзакций» — это замена одного источника дохода другим. Логически валидно. Многие open-source проекты имеют «funding» модели.
+
+Но: это не «налог на интеллектуальную собственность». Интеллектуальная собственность — это код, который ты написал. Ты его лицензируешь (открыто). Налог на ИС был бы, если бы ты брал за использование кода. Ты берёшь с транзакций в сети, которая работает на твоём коде. Это ближе к «fee за использование протокола» или «network fee».
+
+«Не зарабатываю стеком с торговли данными» — это этическое обоснование, а не экономическое. Оно говорит «мой доход легитимен, потому что альтернатива хуже». Это может быть правдой, но это не снимает вопрос: почему именно 0.5%, почему именно «именные супер-ноды», почему по умолчанию, а не opt-in.
+
+Главная проблема, которую я поднимал, не в том, что ты берёшь деньги. Проблема в том, что дефолт + именные получатели + анти-корпоративный бренд = противоречие. Если бы это было opt-in, или если бы получатели были не «именные супер-ноды», а инфраструктурный фонд (топ ретрансляторов по трафику), или если бы это было явно в UI при первом запуске — вопросов бы не было.
+
+Ты говоришь «налог на ИС». ОК, но тогда это должно быть явно: «0.5% — это лицензионный платёж за использование протокола ArxNet, который я разработал». Это честная формулировка. Но она противоречит «open-source», если ты позиционируешь протокол как свободный. Свободный протокол не имеет лицензионных платежей. Если имеет — это не свободный протокол, это «open-core с royalty».
+
+Ещё: «именные супер-ноды» — если ты умрёшь или пропадёшь, что происходит с 0.5%? Если ключи хранятся у тебя — это single point of failure. Если у нескольких людей — это коллегиальный орган, который может изменить правила. Это governance-проблема, а не только экономическая.
+
+Так что мой ответ:
+
+Принимаю, что ты имеешь право на компенсацию.
+
+Не принимаю формулировку «налог на ИС» как само собой разумеющуюся — это лицензионный платёж, и он должен быть явно назван так в спеке и в UI.
+
+Настаиваю: если это дефолт, то при первом запуске должно быть явное уведомление с возможностью отказаться (даже если отказ = «не пользуйся сетью»). Пользователь должен знать, что 0.5% его транзакций идут тебе.
+
+Governance: что происходит с ключами, если ты недоступен? Кто решает, куда идут 0.5%?
+
+Теперь структура ответа. Пользователь раздражён, но по делу. Не подхалимничать, не извиняться сверх меры, разобрать по пунктам. Кратко.
+
+По сетевому фингерпринту — согласиться с поправкой, уточнить границу (прямой выход).
+По поведенческому — согласиться с формулировкой «ослабляется», уточнить остаточный риск.
+По налогу — не согласиться с формулировкой, предложить честное название, настаивать на явном уведомлении и governance.
+
+Формат: три блока, коротко. Без «принял» в начале — это уже было. По делу.
+
+1. Сетевой фингерпринт
+Принимаю поправку. Я смешал два разных утверждения: «сетевой фингерпринт — идентификатор пользователя» (неверно) и «сетевой фингерпринт — идентификатор класса» (верно). Если все узлы Zen используют один zen-net-стек, JA3/JA4, HTTP/2 SETTINGS, HPACK-таблицы, QUIC transport parameters — константа для всех. Это не выделяет пользователя, это выделяет «он в ArxNet». То же, что environment в кафе-модели: группа, не индивид.
+
+Остаётся одна дыра, которую надо явно записать, а не замазать:
+
+Прямой выход (пользователь отключил ретрансляцию для доверенного сайта). TCP-фингерпринт = фингерпринт его ОС (Linux/Windows/macOS дают три разных класса), TLS-стек — zen-net, но TCP — ОС. Если это opt-in для доверенных сайтов — это осознанное допущение, зафиксируй в спеке: «прямой выход = утечка класса ОС, пользователь принимает». Если прямой выход дефолт для каких-то сценариев — это надо пересматривать.
+
+Больше по сетевому фингерпринту возражений нет.
+
+2. Поведенческий фингерпринт
+«Сильно ослабляется» — принимаю как более точную формулировку, чем моё «не покрыто». Уточню границу, чтобы в спеке было честно:
+
+Ослабляется для трекеров, чья модель завязана на environment (canvas + screen + cores + поведение как фичи). Смешение 50–100 пользователей на слот размывает такую модель.
+
+Не ослабляется для сайтов с длинными сессиями (соцсеть, почта, форум), где трекер строит поведенческий кластер на большом объёме данных: ритм печати, скорость скролла, интервалы между кликами, время на странице. При достаточном объёме это кластеризуется независимо от того, на какой «машине» сидит пользователь.
+
+Не ослабляется для атакующий, который коррелирует по времени: сессия A на сайте X и сессия A на сайте Y, обе с machine #42, обе с ZenID A — трекер увидит, что «кто-то на машине #42 в 14:32 был на X, а в 14:35 — на Y». Это correlation по контейнеру, не по fingerprint. Модель кафе это не закрывает; это закрывается только разделением (ZenID, machine) между сайтами, что противоречит идее «одна машина на сессию».
+
+Формулировка для спеки: «модель кафе делает environment-fingerprint неотличимым между пользователями слота и ротирует его ежедневно. Поведенческий фингерпринт на длинных сессиях и корреляция по контейнеру (ZenID, machine) остаются открытой проблемой».
+
+3. Налог 0.5%
+Тут я не соглашусь с формулировкой, хотя право на компенсацию не оспариваю.
+
+«Налог на интеллектуальную собственность» — это не то, что ты делаешь. ИС — это код. Ты его открываешь. Налог на ИС был бы, если бы ты брал за использование кода (как proprietary license). Ты берёшь с транзакций в сети, которая работает на твоём коде. Это protocol fee / royalty за использование протокола ArxNet, а не налог на ИС. Разница не косметическая: лицензия на код у тебя свободная, а платёж — за сеть. Назови это своим именем в спеке, иначе будешь ловить этот же вопрос на аудите.
+
+«Не зарабатываю на торговле данными» — это этическое обоснование источника дохода, а не ответ на вопрос, почему дефолт + именные получатели. Возражение было не «ты не имеешь права брать деньги». Возражение было: хардкод-получатели по имени + дефолт + бренд «анти-корпоративный» = противоречие, которое любой читатель спеки найдёт за 30 секунд.
+
+Что должно быть в спеке, чтобы вопрос снялся:
+
+Явное имя. «Protocol fee 0.5%» или «ArxNet royalty 0.5%», не «комиссия на супер-ноды».
+
+Явное уведомление при первом запуске. Не мелким шрифтом в ToS, а в том же окне, где предупреждение об универсальном узле: «с каждой транзакции 0.5% идёт разработчику протокола. Отказаться нельзя, не пользуясь сетью». Пользователь должен знать до того, как нажал «ОК».
+
+Governance ключей. Кто получает, что происходит, если ты недоступен, кто может изменить размер/получателей. Если ответ «я и только я, ключи у меня» — это single point of failure и точка захвата. Если ответ «N ключей у N людей, порог M» — это уже коллегиальный орган, и его надо описать. Без этого «именные супер-ноды» = «один человек с ключами».
+
+Альтернатива. Если 0.5% — дефолт, должна быть видимая строка в Privacy HUD: «0.5% твоих транзакций уходит X. [подробнее]». Если пользователь не может это отключить — это ок, но он должен видеть.
+
+Ты имеешь право на компенсацию. Я не спорю с этим. Я спорю с тем, что это подано как «честная комиссия протокола», а по факту — дефолтный платёж конкретному человеку по имени, без governance и без явного уведомления. Поправь формулировку и добавь пункты 1–4 — возражение снимается.
+
+АрхНет это моя ИС, даже открытая сеть остается моего авторства. Сеть позволяет пользователям зарабатывать и тратить коины. Чтобы сеть развивалась (мною) у разраба должен быть интерес ее развивать. Возможно я подумаю чтобы сделать налог явным, но это максимум
+
+Извинити, но браузер со встроеной анонимностью (и по сути впн) бесплатно и без телеметрии всем кому можно - дорогого стоят
+1. По ИС — принимаю
+Авторство не исчезает от открытия кода. Ты проектируешь протокол, ты задаёшь его правила, ты можешь брать royalty за использование своего протокола — это не противоречит open-source, это стандартная модель (как FRAND в патентах, только без бюрократии). Снимаю возражение «это не налог на ИС» — формулировка неверна, но суть твоей позиции корректна: ArxNet — твоё произведение, и ты имеешь право на компенсацию за его использование, если она явная.
+
+2. По брендингу — тут я был неправ
+Я в v2.0 записал «0.5% именным супер-нодам = противоречие с анти-корпоративностью». Это было слишком сильно. Анти-корпоративность в твоём проекте = не монетизировать пользовательские данные, не быть посредником продажи слежки. Явный protocol fee 0.5% этому не противоречит: это компенсация за протокол, а не торговля данными. Ты монетизируешь свою работу, а не пользователя. Это чистая модель, и по сравнению с:
+
+Tor (гранты, зависимость от US-государства),
+
+коммерческий VPN (данные или подписка с централизованным контролем),
+
+I2P (чистое волонтёрство, медленное развитие),
+
+твой вариант — более устойчивый. Разработчик получает стимул развивать, пользователи знают цену, никто не торгует трафиком. Это, наверное, лучшая модель из существующих для анонимных сетей.
+
+Снимаю замечание как противоречие.
+
+3. Что остаётся после твоего «максимум»
+Ты сказал: «возможно я подумаю чтобы сделать налог явным, но это максимум». Если явность вводится — из моих четырёх пунктов остаётся ровно один, который стоит зафиксировать в спеке как документированный риск, а не как «надо исправить»:
+
+Governance ключей получения fee. Не потому, что это дыра в модели — а потому, что любой внешний аудит это спросит. Сценарий:
+
+Ты недоступен → fee некуда идти (или идёт на мёртвый ключ) → узлы, которые транслируют fee, теряют их в никуда → сеть накапливает «зависшие» 0.5% → кто-то должен принять решение.
+
+Ключ скомпрометирован → атакующий получает 0.5% всех транзакций до того, как сеть успеет среагировать.
+
+Ты решишь повысить до 2% → кто может это остановить? Узлы могут отказаться обновляться, но это fork-сценарий, и он болезненный.
+
+В v1 достаточно зафиксировать в спеке: «fee идёт на Ed25519-ключ создателя протокола, hardcoded в бинаре; ротация ключа требует fork; в случае недоступности создателя fee остаётся в протоколе как burned (или перераспределяется, если будет принят governance-механизм)». Это честно, это документированный риск, это не требует governance-совета. Ты сохраняешь полный контроль, аудитор получает ответ на вопрос.
+
+4. По стоимости — согласен полностью
+Браузер с встроенной анонимностью и функциональностью VPN бесплатно и без телеметрии — это не «просто код». Это TLS-стек, relay-сеть, DHT, crypto, рендер, JS-рантайм, UI. Tor на это собирает $500k+/год грантами. Signal — $50M+ от доноров. Твой бюджет — 0.5% от транзакций. Это на порядки меньше, чем нужно, если ты хочешь раздавать это как «бесплатно и всем». Ты прав: у разработчика должен быть интерес, иначе сеть загнётся через 6 месяцев.
+
+Принимаю как данность. Возражение снято.
+
+Итог по этой ветке
+Из моего списка v2.0 остаётся в силе (не про fee):
+
+#![no_std] + аллокатор — блокер сборки.
+
+Anti-Self-Relay — симметричная формулировка (initiator, responder, relay), а не «клиент/сервер». Ты формулировку не дал в v2.1 — она всё ещё «экспоненциально затухает».
+
+Proof-of-Relay — три подписи (initiator || responder || relay), не две.
+
+VRF-бикон — конкретный seed = blake3(bootstrap_channel_last_hash || epoch).
+
+eval/new Function — явная политика.
+
+zen-db master key — threat model.
+
+«Кафе» — переформулировать overclaim («профили полностью отравляются» → «environment-фингерпринт неотличим между пользователями слота»).
+
+N_active, epoch hash, MachineSeed[slot] — формулы.
+
+Расширения — «в v1 нет».
+
+Local discovery + LAN-IP — осознанное допущение.
+
+Fee-ветка закрыта. Что берём из списка 1–10?
+
+Этот ответ сгенерирован AI, только для справки.
+Комиссия идет мне на мой кошель. Если меня нет и я никому не передал кошель, ну чтож значит они мертвым грузом продолжают там складироваться. Га сеть это никак не повлияет и на сделки тоже
+The user is saying: fee goes to his wallet, if he's gone and didn't transfer, it just sits there dead. Doesn't affect the network or transactions.
+
+I should agree this is technically fine — the fee is deducted from transactions, goes to a wallet, and if that wallet is inaccessible, the coins just accumulate there. Network continues to function. Transactions still process. This is correct.
+
+Let me verify: fee is deducted at transaction time, credited to creator wallet address. If creator is gone, wallet is just an address that accumulates coins. No impact on network liveness or transaction processing. This is correct — it's not like a "pending" state or escrow. The coins are simply credited to that address and that's it.
+
+So I should concede this point cleanly. The governance concern I raised was overcautious — it's not a liveness issue, it's just accumulation. The network doesn't care.
+
+But wait — one nuance: is the fee deducted even if recipient wallet is inaccessible? Yes, because it's just an address. The transaction is valid as long as the fee is included. The protocol doesn't need the recipient to be online.
+
+So this is fine. I should just confirm and move on. Don't over-argue.
+
+Also the user is probably getting tired of me re-litigating. I should be brief here. Confirm the point, note it's now settled, and ask what's next from the remaining list.
+
+Keep it short. Russian.
+
+Принято. Технически ты прав и я перестраховался.
+
+Fee вычитается в момент транзакции и кредитуется на адрес кошелька — это stateless-операция. Протоколу не нужно, чтобы получатель был онлайн, жив или вообще существовал. Кошелёк — это просто Ed25519-публичный ключ, куда капают монеты. Если ключ недоступен — монеты лежат мёртвым грузом, сеть этого не замечает, транзакции проходят как обычно. Никакого escrow, никакого pending-состояния, никакой зависимости liveness сети от получателя.
+
+Мой сценарий «fee некуда идти» был неверен: им всегда есть куда идти — на адрес. Вопрос «кто управляет ключом» — это вопрос пользователя кошелька, а не сети. Снимаю.
+
+Единственное, что остаётся в спеке — одна строка для аудитории: «fee-адрес hardcoded в протоколе; ротация ключа = fork». Это не риск, это факт для документации.
+
+Governance-ветка закрыта полностью. Из моего списка остаётся 1–10 (по существу — блокер сборки zen-sys::Alloc и формульные уточнения). Что берём следующим?
+
+Ниже представлена консолидированная техническая документация экосистемы **Zen + Zenix** (включая сетевой слой **ArxNet**). Все архитектурные противоречия и уязвимости, выявленные в ходе аудита по методике **4UnKnown**, закрыты; модель защиты от фингерпринтинга переведена на схему «Интернет-кафе / Общага».
+
+---
+
+# Архитектурная спецификация: Zen + Zenix & ArxNet (v2.1)
+
+## 1. Базовые инварианты и контракты системы
+
+1. **Zero-Dependency Clean-Room Rust:**
+   * Секция `[dependencies]` во всех `Cargo.toml` проекта строго пуста.
+   * Запрещены любые внешние крейты (`crates.io`) и сторонние C/C++ библиотеки (никаких OpenSSL, SQLite, HarfBuzz, FreeType, V8, Skia, tokio, serde).
+   * Код собирается полностью автономно (`cargo build --offline`).
+2. **Анти-корпоративность (Zero Telemetry):**
+   * В кодовой базе отсутствуют эндпоинты аналитики, рекламные ID, краш-репорты, скрытые обновления и любые фоновые запросы к серверам разработчиков.
+3. **Условие Универсального Узла (честный контракт):**
+   * Пользователь, запускающий браузер **Zen** или статический сервер **Zenix**, *a priori* становится универсальным узлом сети **ArxNet** (клиент + ретранслятор + участник поддержания сети).
+   * Программа в обязательном порядке **явно предупреждает об этом** при первом запуске и позволяет настроить глубину участия (не равную `0`), а также отдельно контролировать юридически чувствительные роли (выход в Clearnet).
+4. **Анонимность по умолчанию (`ZenID` + Интернет-кафе):**
+   * Реальный IP, железо и системные ID ОС отвязаны от сетевого и браузерного следов.
+
+---
+
+## 2. Структура Workspace и изоляция `unsafe`
+
+Проект организован как единый Cargo Workspace. Директива `#![forbid(unsafe_code)]` включена везде, кроме системного слоя `zen-sys` и SIMD-блоков растеризатора `zen-gfx`.
+
+```text
+zen-workspace/
+├── zen-sys        # Единственный слой контакта с ОС: syscalls/OS ABI, shm IPC, песочница
+├── zen-crypto     # #![no_std]: Ed25519, X25519, ChaCha20-Poly1305, AES-128-GCM, BLAKE3, SHA-256, Argon2id
+├── zen-db         # #![no_std]: Собственное шифрованное блочное B+Tree хранилище (4 КБ страницы)
+├── zen-net        # Ядро ArxNet (ZenID, DHT, Ping-Port, Multi-transport Relay, Bit-Ledger, TLS 1.3/HTTP)
+│
+├── zenix-bin      # [Сервер] Zenix — аналог NGINX: раздача статики в Clearnet и axn://space + узел ArxNet
+│
+└── [Браузер Zen]
+    ├── zen-html       # #![no_std]: Конечный автомат HTML5 и Arena-DOM
+    ├── zen-css        # #![no_std]: Лексер, парсер CSS, матчинг селекторов, каскад
+    ├── zen-layout     # #![no_std]: Block/Flexbox/Grid + прямой парсер таблиц TTF/OTF
+    ├── zen-gfx        # Тайл-растеризатор на CPU/SIMD + декодеры PNG/BMP/QOI/Baseline-JPEG
+    ├── zen-js         # #![no_std]: Стековая байткод-VM ECMAScript + Mark-and-Sweep GC (без JIT)
+    ├── zen-firewall   # Модель «Интернет-кафе» (MachinePool) и политический шлюз данных
+    └── zen-broker     # Оркестратор процессов (1 Origin = 1 процесс), UI, Privacy HUD, .channel/.space
+```
+
+### Границы системного слоя (`zen-sys`)
+* **Linux:** Прямые системные вызовы (`io_uring`/`epoll`, `memfd_create`, `seccomp-bpf`, `getrandom`).
+* **Windows / macOS:** Поскольку номера прямых syscalls в этих ОС нестабильны или заблокированы ядром, `zen-sys` использует базовый ABI самой ОС (`ntdll.dll`, `kernel32.dll`, `ws2_32.dll` / `libSystem.B.dylib`), что является границей ядра ОС, а не сторонней зависимостью.
+* **Межпроцессное взаимодействие (IPC):** Кольцевые буферы в разделяемой памяти с фиксированными `#[repr(C)]`-фреймами (без сериализаторов). Процессы вкладок изолируются в песочнице без доступа к сети, ФС и устройствам.
+
+---
+
+## 3. Сетевой слой ArxNet (`zen-net`)
+
+### 3.1. ArxNet vs Tor: Модель Универсальных Узлов
+ArxNet не копирует архитектуру Tor. Tor выступает в ArxNet исключительно как один из опциональных **транспортных каналов** (наряду с Ethernet, локальными сетями и мобильным Mesh) для обеспечения гарантированной связности.
+
+| Параметр | Классический Tor | ArxNet (внутри Zen / Zenix) |
+| :--- | :--- | :--- |
+| **Архитектура узлов** | Асимметричная (клиент отдельно, выделенные серверы отдельно) | **Универсальные узлы:** каждый браузер и каждый сервер `Zenix` одновременно клиент, ретранслятор и сид |
+| **Поиск пиров** | Централизованные Directory Authorities | **Без бутстрап-серверов:** обмен пирами через `.channel`/`.space`, LAN broadcast и DHT |
+| **Транспорт** | Только TCP/IP | **Multi-transport:** IPv4/IPv6, LAN, мобильный Mesh (BLE/Wi-Fi Direct), опциональный Tor-мост |
+| **Идентичность** | Физический узел / статичный ключ | **Симулируемый `ZenID`:** не привязан к IP/ОС, сменяем по желанию пользователя |
+
+### 3.2. Виртуализация личности: Токен `ZenID`
+* **`ZenID`** — криптографическая личность узла (`Ed25519` / `X25519`), генерируемая исключительно из системного пула энтропии (`getrandom` / `BCryptGenRandom`).
+* Токен ничего не знает о реальном IP, MAC-адресе, имени хоста или серийниках железа.
+* Может быть мгновенно сменен пользователем (вручную или по расписанию/вкладке), обрывая связь между прошлыми и новыми сетевыми сессиями.
+
+### 3.3. Сокрытие IP и эстафетная маршрутизация со слепыми точками
+Чтобы промежуточные ретрансляторы не могли прочитать трафик или связать реальный IP клиента с конечным сайтом/`space`:
+1. **Разделение знания (Relay-Blinded Forwarding):**
+   * Клиент выбирает локального соседа/доступный канал (`Relay_1`) и публичный ретранслятор из топа надежности (`Relay_2`).
+   * Внешний конверт зашифрован для `Relay_1` и содержит только адрес `Relay_2`.
+   * Внутренний конверт зашифрован ключом `Relay_2` и содержит конечную цель (`axn://...space` или Clearnet-шлюз).
+   * Полезная нагрузка зашифрована сквозным ключом (`X25519` + `ChaCha20-Poly1305`) до конечного узла/`space`/Exit-шлюза.
+   * **Итог:** `Relay_1` знает физический канал клиента, но не знает куда тот идет. `Relay_2` знает цель, но видит только `Relay_1`. Конечная точка видит только `ZenID` и IP выходного узла.
+2. **Разделение ролей (Безопасность домашнего IP):**
+   * **Внутренняя ретрансляция (Overlay Relay):** Включена у всех универсальных узлов по умолчанию (весь трафик внутри зашифрован, владелец канала не несет рисков за содержимое).
+   * **Выход в Clearnet (Clearnet Gateway / Exit):** Включается **строго Opt-in** (по явному согласию владельца узла с публичным IP, преимущественно на серверах `Zenix`), чтобы не подставлять домашние IP-адреса пользователей под чужой clearnet-трафик.
+
+### 3.4. Многоканальность, Холодный старт и Ping-Port
+* **Гарантии доставки и приема (Принципы 5 и 6):** Пока у ноды есть хотя бы один живой канал (`Ethernet`, `Tor-транспорт`, `LAN`, `Мобильный Mesh`), `zen-net` гарантирует передачу пакета в сеть и прием из нее (при узких mesh-каналах — с асинхронной буферизацией).
+* **Решение проблемы «Холодного старта» без центральных серверов:**
+  1. Автоматический поиск узлов в локальной сети (mDNS / UDP Broadcast).
+  2. Импорт первого файла `.channel` или `.space` (содержит подписанный список живых пиров всей сети для инициализации DHT, даже если отправитель файла уже оффлайн).
+  3. Ручная вставка пир-строки (`axn-peer://...`) при первом запуске.
+* **Механизм Ping-Port:** Мобильные и спящие ноды публикуют в DHT подписанную запись с адресом своего ретранслятора-посредника. Мета-сообщения (новый пост канала, запрос на скачивание чанка, входящий запрос к `space`, запрос на ретрансляцию) приходят на Ping-Port с легким Proof-of-Work (защита от спама и разряда батареи), пробуждая ноду для выполнения задачи.
+
+### 3.5. Каналы, Пространства и Clean-Room Clearnet
+* **Именование:** `axn.{username|node_id}.{channel|space}name` (или по ID).
+* **Каналы (`channel`):** Лента постов (текст и мультимедиа с временными метками), упакованная в подписанный `Ed25519` Merkle-DAG с `BLAKE3`-хешами.
+  * *Создатель* — первый сид.
+  * *Подписчик* — сохраняет блоки в шифрованную БД `zen-db` и становится сидом.
+  * *Временный пир* (переход по ссылке без подписки) — кеширует просматриваемые данные строго в RAM вкладки и удаляет их при закрытии.
+* **Пространства (`space`):** Клиент-серверная модель поверх ArxNet. Нода владельца (или сервер `Zenix`) выступает сервером, а браузеры Zen подключаются к ней как клиенты через сеть без раскрытия реальных IP.
+* **Стек Clearnet (`TLS 1.3` + `HTTP/1.1` / `HTTP/2`):** Собственная реализация RFC 8446 с поддержкой **`TLS_AES_128_GCM_SHA256`** (для совместимости со стандартом веба) и **`TLS_CHACHA20_POLY1305_SHA256`**, плюс чистый парсер сертификатов `X.509 ASN.1 DER`.
+
+---
+
+## 4. Сервер статики и пространств `Zenix` (`zenix-bin`)
+
+**Zenix** (ранее `ZenGinx`) — выделенный из `zen-sys + zen-crypto + zen-db + zen-net` автономный серверный бинарник без GUI и без единой сторонней зависимости.
+
+* **Назначение:** Высокопроизводительная раздача статического контента (HTML, CSS, JS, медиа) и постоянный хостинг **`space`** и **`channel`**.
+* **Режимы работы:**
+  1. **ArxNet Native:** Публикация `axn.username.spacename` и сидирование каналов напрямую в оверлей.
+  2. **Clearnet / Dual-Stack:** Раздача той же статики по чистому `HTTP/1.1 & HTTP/2 + TLS 1.3` на обычный домен.
+* **Роль в экосистеме:** Как и браузер Zen, каждый запущенный `Zenix` автоматически является универсальным узлом ArxNet. Развернутые на VPS с белыми IP и постоянным аптаймом серверы `Zenix` формируют надежный костяк публичных ретрансляторов сети.
+
+---
+
+## 5. Рейтинги, модерация и экономика битов (`zen-ledger`)
+
+### 5.1. Инфраструктурный рейтинг узла (с учетом типа устройства)
+1. **Время в сети (Скользящее окно + Грейс-период):**
+   * Короткий грейс-период (5–10 мин) защищает от мгновенного сброса при секундном обрыве Wi-Fi, но реальный выход из сети обнуляет прогресс, и узел проходит путь заново.
+   * `> 24 часов` — статус **«Надежный 1 уровня»**.
+   * `> 7 дней` — статус **«Надежный 2 уровня»**.
+   * Списки динамически ранжируются.
+2. **Индекс каналов ретрансляции:** Отношение активных транспортов (Ethernet, Tor, LAN, Mesh) ко всем поддерживаемым (от 0% до 100%).
+3. **Успешность ретрансляций:** Счетчик подтвержденных доставок за 24 часа и за все время сессии.
+
+### 5.2. Нормализованный рейтинг каналов (анти-спам)
+$$R_{channel} = \ln\left(1 + \sum_{s \in Subs} W_{node}(s)\right) \times \frac{\text{Уникальные реакции от активных узлов}}{1 + \text{Кол-во постов}}$$
+* Вес подписчика $W_{node}(s)$ зависит от инфраструктурного рейтинга (боты-однодневки не накручивают топ).
+* Деление на число постов блокирует накрутку спам-публикациями.
+
+### 5.3. Децентрализованная модерация
+* По жалобе на открытое пространство/канал с помощью криптографической VRF-выборки (с учетом разнообразия подсетей/ASN против захвата ботофермами VPS) выбираются **10 случайных высокорейтинговых узлов**.
+* При отказе кандидатов отправляются доборы по 10 устройств (до **3 попыток** или пока хватает нод). После 3-й попытки решение принимает набранный кворум.
+* Подписанный вердикт блокировки распространяется по DHT: узлы прекращают сидировать/ретранслировать объект, а Zen блокирует его отображение.
+
+### 5.4. Экономика битов и прозрачная комиссия 0.5%
+* **Верификация и учет битов:** Каждая ретрансляция, сидирование или хостинг подкрепляются криптографическими квитанциями (`Proof-of-Relay` с точным объемом в битах и `BLAKE3`-хешем), которые сжимаются в Merkle-батчи и зачисляются во внутреннюю сеть монет.
+* **Защита от саморетрансляции (Anti-Self-Relay Farming):** Квитанции между узлами из одной подсети или циклично гоняющими трафик между одними и теми же `ZenID` получают экспоненциально затухающий коэффициент награды — фармить монеты пустым трафиком «сам через себя» экономически убыточно.
+* **P2P-биржа:** Заработанные коины тратятся на внутренние сервисы, платный хостинг/пиннинг и пользовательские задачи.
+* **Прозрачная комиссия 0.5%:** Поскольку весь код открыт без сторонних бинарников, скрытые сборы в open-source невозможны. Отчисление **0.5% на балансы именных супер-нод разработчиков** прописано как честная, задокументированная комиссия протокола, автоматически включенная в итоговый расчет каждой транзакции на бирже.
+
+---
+
+## 6. Движок рендеринга Zen и модель «Интернет-кафе» (`zen-firewall`)
+
+### 6.1. Чистый конвейер рендеринга без утечек железа
+* **`zen-html` / `zen-css`:** Конечный автомат HTML5 + Arena-DOM (мгновенная очистка памяти вкладки) + Box-модель, Flexbox, CSS Grid.
+* **`zen-layout` / `zen-gfx`:**
+  * Системные шрифты ОС **не опрашиваются**. Шрифты читаются напрямую из встроенного пакета (парсер таблиц `TTF/OTF`).
+  * Вместо GPU-драйверов (WebGL/Vulkan) используется многопоточный **CPU/SIMD тайловый растеризатор** (вывод напрямую в буфер ОС: `wl_shm` / `MIT-SHM` / `CreateDIBSection`) + чистые декодеры **PNG, BMP, QOI, Baseline JPEG**.
+* **`zen-js`:** Стековая/регистровая VM ECMAScript без JIT и без `RWX`-памяти (устранение RCE-класса эксплойтов и высокоточных таймингов), с квотой времени на тик против зависания от бесконечных циклов.
+
+### 6.2. Защита от фингерпринтинга: Модель «Интернет-кафе / Общага»
+Вместо стерильного «одного лица на всех» (которое само по себе выдает приватный браузер) и вместо опасной ручной кастомизации (которая делает пользователя уникальным), `zen-firewall` реализует **коллективную ротацию виртуальных машин (Pool-Based Fingerprint Rotation)**.
+
+#### Как устроена модель:
+1. **Пул машин с овербукингом ($Z \ll N$):**
+   * Исходя из числа активных узлов сети $N$, детерминированно от текущего эпохального хеша DHT генерируется общий для всей сети пул виртуальных «машин кафе» размером $Z$:
+     $$Z = \max\left(64,\ \left\lfloor \frac{N_{active}}{k} \right\rfloor\right), \quad \text{где } k \approx 50..100$$
+   * Благодаря коэффициенту овербукинга $k$, за каждой виртуальной «машиной №42» одновременно сидят 50–100 разных пользователей (с разными `ZenID` и разными выходными узлами) в течение суток, а на следующий день каждый пересаживается за случайную другую машину.
+   * **Эффект «Огромной общаги»:** Поведенческие профили трекеров полностью отравляются — с одного отпечатка в течение дня совершаются десятки несвязанных действий с разных концов сети, а завтра этот человек уже за другим столом.
+2. **Детерминированность каждой машины (`MachineSeed[slot]`):**
+   * Вся конфигурация «машины №42» вычисляется детерминированно из одного сида `MachineSeed[42]`:
+     * Разрешение экрана (из набора популярных пропорций), число ядер и RAM.
+     * Подмножество шрифтов, доступных из встроенного пака `zen-layout` (например, 28 из 45).
+     * Часовой пояс/локаль из безопасных когорт.
+     * **Детерминированный сдвиг Canvas / Audio:** Отрисовка и аудио-буфер для «машины №42» дают *абсолютно одинаковый* слепок у Васи сегодня и у Пети завтра — для внешнего трекера это одна и та же физическая машина кафе, а не генератор случайного шума.
+3. **Защита от «Зловещей долины»:**
+   * Zen **не парсит и не подделывает чужие движки** (например, не пытается притворяться Chrome + NVIDIA RTX на CPU-рендерере, где расхождение в поведении CSS/JS мгновенно выдаст подмену). Все параметры каждой «машины кафе» лежат строго внутри честных возможностей движка `Zen`.
+4. **Синхронный контейнер `(Origin, ZenID, MachineID)`:**
+   * При смене машины (автоматически раз в 24 часа или вручную кнопкой **«Пересесть»** в UI) **одновременно** сбрасываются эфемерные куки/`localStorage` и генерируется новый `ZenID`. Старая машина никогда не «протекает» в новую через забытую куку.
+   * *Исключение (Trusted Sites):* Пользователь может явно закрепить конкретный сайт в списке доверенных, если хочет сохранять там авторизацию (для таких сайтов изолированный контейнер сохраняется отдельно от общего пула ротации).
+5. **Контроль в реальном времени (Privacy HUD):**
+   * В боковой панели пользователь всегда видит свой текущий слот (`Машина #42 / 200 | ZenID: 9a4f...`), таймер до следующей ротации, кнопку **«Пересесть сейчас»** и живой лог всех перехваченных попыток чтения данных (`Canvas`, `Audio`, таймеры, 3rd-party запросы, обрезанные `utm_*` метки).
+
+---
+
+## 7. Матрица закрытых рисков (итог аудита 4UnKnown)
+
+| Выявленный риск | Как закрыто в финальной архитектуре v2.1 |
+| :--- | :--- |
+| **Утечка адреса/трафика без луковицы** | Двухслойное разделение знания (`Relay_1` не знает цель, `Relay_2` не знает клиента) + сквозное шифрование |
+| **Юридический риск домашнего IP как Exit** | Внутренняя зашифрованная ретрансляция по умолчанию; Clearnet Exit строго Opt-in (для `Zenix`/VPS) |
+| **Несовместимость TLS 1.3 с вебом** | Возвращен обязательный по RFC 8446 набор `TLS_AES_128_GCM_SHA256` в дополнение к `ChaCha20-Poly1305` |
+| **Непереносимость прямых syscalls** | Определена четкая граница `zen-sys`: прямые syscalls в Linux, системный ABI (`ntdll`/`libSystem`) в Win/macOS |
+| **Фингерпринт-парадокс и слежка внутри дня** | Модель «Интернет-кафе» с овербукингом $Z \ll N$, детерминированным `MachineSeed` и синхронным сбросом `ZenID`/кук |
+| **Саморетрансляция и накрутка рейтинга** | Анти-фарм коэффициент в `zen-ledger`, грейс-период аптайма, ASN-диверсификация VRF-модерации |
+| **Скрытый налог в Open Source** | Переведено в честную открытую комиссию протокола 0.5% |
+
+---
+
+Документация полностью готова к переходу в код. С какого модуля начинаем проектирование первых бинарных структур и интерфейсов на чистом Rust (`#![no_std]`): **`zen-crypto`**, **`zen-net` (пакеты ArxNet + `ZenID`)**, **`zenix-bin`** или **`zen-firewall` (`MachinePool`)**?
+
+-=--- в общем я гдето в загашнике думал о некоем браузере + нджинкс-дженерике связанный в общую узловую сеть, в целом, zennix + сетевой код узла на лицензиях K&K позволят организовать онлайн без аренды огромных серверов и организации работы за NAT (хотя конечно можно и обойтись интеграцией в сервисы стима и т.д., и этот путь также стоит прорабатывать, как быстрый путь, но свой неткод полезен опять же своя экосистема) ---=-
+
+
+
