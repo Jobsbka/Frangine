@@ -63,6 +63,170 @@ fn next_id(current: u32, what: &str) -> Result<u32, MeshEditError> {
     }
     Ok(current + 1)
 }
+
+fn vec3_add(a: [f32; 3], b: [f32; 3], what: &str) -> Result<[f32; 3], MeshEditError> {
+    Ok([
+        checked_add_f32(a[0], b[0], what)?,
+        checked_add_f32(a[1], b[1], what)?,
+        checked_add_f32(a[2], b[2], what)?,
+    ])
+}
+
+fn vec3_sub(a: [f32; 3], b: [f32; 3], what: &str) -> Result<[f32; 3], MeshEditError> {
+    Ok([
+        checked_add_f32(a[0], -b[0], what)?,
+        checked_add_f32(a[1], -b[1], what)?,
+        checked_add_f32(a[2], -b[2], what)?,
+    ])
+}
+
+fn vec3_scale(v: [f32; 3], s: f32, what: &str) -> Result<[f32; 3], MeshEditError> {
+    ensure_finite_f32(s, what)?;
+    Ok([
+        checked_mul_f32(v[0], s, what)?,
+        checked_mul_f32(v[1], s, what)?,
+        checked_mul_f32(v[2], s, what)?,
+    ])
+}
+
+fn vec3_cross_f64(a: [f32; 3], b: [f32; 3]) -> [f64; 3] {
+    [
+        f64::from(a[1]) * f64::from(b[2]) - f64::from(a[2]) * f64::from(b[1]),
+        f64::from(a[2]) * f64::from(b[0]) - f64::from(a[0]) * f64::from(b[2]),
+        f64::from(a[0]) * f64::from(b[1]) - f64::from(a[1]) * f64::from(b[0]),
+    ]
+}
+
+fn vec3_len_f64(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn normalize_vec3_f64(v: [f64; 3], what: &str) -> Result<[f32; 3], MeshEditError> {
+    let len = vec3_len_f64(v);
+    if !len.is_finite() || len <= f64::from(crate::ga::EPSILON) {
+        return Err(MeshEditError::InvalidMesh(format!("degenerate {what}")));
+    }
+    let mut out = [0.0f32; 3];
+    for (index, component) in v.iter().copied().enumerate() {
+        let value = component / len;
+        if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
+            return Err(MeshEditError::Overflow(what.to_owned()));
+        }
+        out[index] = value as f32;
+    }
+    Ok(out)
+}
+
+fn face_positions(mesh: &EditableMesh, face: &MeshFace) -> Result<Vec<[f32; 3]>, MeshEditError> {
+    let mut positions = Vec::new();
+    positions
+        .try_reserve(face.vertices().len())
+        .map_err(|_| MeshEditError::LimitExceeded("face positions buffer".to_owned()))?;
+    for &vertex_id in face.vertices() {
+        positions.push(mesh.vertex_position(vertex_id)?);
+    }
+    Ok(positions)
+}
+
+fn polygon_normal(positions: &[[f32; 3]], what: &str) -> Result<[f32; 3], MeshEditError> {
+    if positions.len() < 3 {
+        return Err(MeshEditError::InvalidFace(format!(
+            "{what}: face has < 3 vertices"
+        )));
+    }
+    let mut normal = [0.0f64; 3];
+    for index in 0..positions.len() {
+        let p0 = positions[index];
+        let p1 = positions[(index + 1) % positions.len()];
+        normal[0] += f64::from(p0[1] - p1[1]) * f64::from(p0[2] + p1[2]);
+        normal[1] += f64::from(p0[2] - p1[2]) * f64::from(p0[0] + p1[0]);
+        normal[2] += f64::from(p0[0] - p1[0]) * f64::from(p0[1] + p1[1]);
+    }
+    let len = vec3_len_f64(normal);
+    if !len.is_finite() || len <= f64::from(crate::ga::EPSILON) {
+        let p0 = positions[0];
+        let p1 = positions[1];
+        let p2 = positions[2];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = vec3_cross_f64(e1, e2);
+        return normalize_vec3_f64(cross, what);
+    }
+    normalize_vec3_f64(normal, what)
+}
+
+fn face_normal(mesh: &EditableMesh, face: &MeshFace) -> Result<[f32; 3], MeshEditError> {
+    let positions = face_positions(mesh, face)?;
+    polygon_normal(&positions, "face normal")
+}
+
+fn polygon_centroid(positions: &[[f32; 3]]) -> Result<[f32; 3], MeshEditError> {
+    if positions.is_empty() {
+        return Err(MeshEditError::InvalidFace(
+            "centroid of empty face".to_owned(),
+        ));
+    }
+    let mut sum = [0.0f64; 3];
+    for position in positions {
+        ensure_finite_vec3(*position, "face position")?;
+        sum[0] += f64::from(position[0]);
+        sum[1] += f64::from(position[1]);
+        sum[2] += f64::from(position[2]);
+    }
+    let count = positions.len() as f64;
+    let mut out = [0.0f32; 3];
+    for axis in 0..3 {
+        let value = sum[axis] / count;
+        if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
+            return Err(MeshEditError::Overflow("face centroid".to_owned()));
+        }
+        out[axis] = value as f32;
+    }
+    Ok(out)
+}
+
+fn lerp_vec3(a: [f32; 3], b: [f32; 3], t: f32) -> Result<[f32; 3], MeshEditError> {
+    ensure_finite_f32(t, "interpolation t")?;
+    let mut out = [0.0f32; 3];
+    for axis in 0..3 {
+        let value = f64::from(a[axis]) + (f64::from(b[axis]) - f64::from(a[axis])) * f64::from(t);
+        if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
+            return Err(MeshEditError::Overflow("interpolated position".to_owned()));
+        }
+        out[axis] = value as f32;
+    }
+    Ok(out)
+}
+
+fn lerp_vec2(a: [f32; 2], b: [f32; 2], t: f32) -> Result<[f32; 2], MeshEditError> {
+    ensure_finite_f32(t, "interpolation t")?;
+    let mut out = [0.0f32; 2];
+    for axis in 0..2 {
+        let value = f64::from(a[axis]) + (f64::from(b[axis]) - f64::from(a[axis])) * f64::from(t);
+        if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
+            return Err(MeshEditError::Overflow("interpolated uv".to_owned()));
+        }
+        out[axis] = value as f32;
+    }
+    Ok(out)
+}
+
+fn normalize_optional_normal(normal: Option<[f32; 3]>) -> Result<Option<[f32; 3]>, MeshEditError> {
+    let Some(normal) = normal else {
+        return Ok(None);
+    };
+    let value = [
+        f64::from(normal[0]),
+        f64::from(normal[1]),
+        f64::from(normal[2]),
+    ];
+    let len = vec3_len_f64(value);
+    if !len.is_finite() || len <= f64::from(crate::ga::EPSILON) {
+        return Err(MeshEditError::InvalidMesh("degenerate normal".to_owned()));
+    }
+    Ok(Some(normalize_vec3_f64(value, "normal")?))
+}
+
 /// Стабильный идентификатор вершины. Не переиспользуется после удаления.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct VertexId(pub u32);
@@ -807,20 +971,25 @@ impl EditableMesh {
         Ok(Some((face, removed_edges)))
     }
     /// Добавляет грань (полигон). Вершины должны существовать.
-    pub fn add_face(&mut self, vertices: Vec<VertexId>) -> Result<FaceId, MeshEditError> {
+    fn add_face_in_place(&mut self, vertices: Vec<VertexId>) -> Result<FaceId, MeshEditError> {
         let face = MeshFace::new(vertices)?;
         self.ensure_face_references_valid(face.vertices())?;
         if self.faces.len() >= MAX_EDIT_FACES {
             return Err(MeshEditError::LimitExceeded(format!(
-                "число граней {} >= {MAX_EDIT_FACES}",
+                "face limit {} >= {MAX_EDIT_FACES}",
                 self.faces.len()
             )));
         }
-        // Transactional: work on clone.
+        let id = self.allocate_face_id()?;
+        self.add_face_edges(&face)?;
+        self.faces.insert(id, face);
+        Ok(id)
+    }
+
+    /// Adds a polygon face. Vertices must exist.
+    pub fn add_face(&mut self, vertices: Vec<VertexId>) -> Result<FaceId, MeshEditError> {
         let mut snapshot = self.clone();
-        let id = snapshot.allocate_face_id()?;
-        snapshot.add_face_edges(&face)?;
-        snapshot.faces.insert(id, face);
+        let id = snapshot.add_face_in_place(vertices)?;
         *self = snapshot;
         Ok(id)
     }
@@ -1285,6 +1454,841 @@ impl EditableMesh {
         }
         Ok(mesh)
     }
+    fn selected_face_set(&self, face_ids: &[FaceId]) -> Result<BTreeSet<FaceId>, MeshEditError> {
+        validate_id_list_faces(face_ids)?;
+        let mut selected: BTreeSet<FaceId> = BTreeSet::new();
+        for &id in face_ids {
+            if !self.faces.contains_key(&id) {
+                return Err(MeshEditError::MissingFace(id));
+            }
+            selected.insert(id);
+        }
+        Ok(selected)
+    }
+
+    fn extrude_offsets(
+        &self,
+        selected: &BTreeSet<FaceId>,
+        distance: f32,
+        direction: Option<[f32; 3]>,
+    ) -> Result<BTreeMap<VertexId, [f32; 3]>, MeshEditError> {
+        let mut vertex_offset: BTreeMap<VertexId, [f32; 3]> = BTreeMap::new();
+        if let Some(offset) = direction {
+            for &face_id in selected {
+                let face = self
+                    .faces
+                    .get(&face_id)
+                    .ok_or(MeshEditError::MissingFace(face_id))?;
+                for &vid in face.vertices() {
+                    vertex_offset.entry(vid).or_insert(offset);
+                }
+            }
+            return Ok(vertex_offset);
+        }
+        let mut accum: BTreeMap<VertexId, [f64; 3]> = BTreeMap::new();
+        for &face_id in selected {
+            let face = self
+                .faces
+                .get(&face_id)
+                .ok_or(MeshEditError::MissingFace(face_id))?
+                .clone();
+            let normal = face_normal(self, &face)?;
+            for &vid in face.vertices() {
+                let entry = accum.entry(vid).or_insert([0.0, 0.0, 0.0]);
+                entry[0] += f64::from(normal[0]);
+                entry[1] += f64::from(normal[1]);
+                entry[2] += f64::from(normal[2]);
+            }
+        }
+        for (vid, acc) in accum {
+            let normal = normalize_vec3_f64(acc, "extrude vertex normal")?;
+            let offset = vec3_scale(normal, distance, "extrude offset")?;
+            vertex_offset.insert(vid, offset);
+        }
+        Ok(vertex_offset)
+    }
+
+    fn selected_boundary_edges(
+        &self,
+        selected: &BTreeSet<FaceId>,
+    ) -> Result<Vec<(VertexId, VertexId)>, MeshEditError> {
+        let mut edge_use_count: BTreeMap<EdgeKey, u32> = BTreeMap::new();
+        for &face_id in selected {
+            let face = self
+                .faces
+                .get(&face_id)
+                .ok_or(MeshEditError::MissingFace(face_id))?;
+            let verts = face.vertices();
+            for index in 0..verts.len() {
+                let a = verts[index];
+                let b = verts[(index + 1) % verts.len()];
+                let key = EdgeKey::new(a, b);
+                let count = edge_use_count.entry(key).or_insert(0);
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| MeshEditError::Overflow("edge use count".to_owned()))?;
+            }
+        }
+        let mut boundary_edges: Vec<(VertexId, VertexId)> = Vec::new();
+        let mut seen_boundary: BTreeSet<EdgeKey> = BTreeSet::new();
+        for &face_id in selected {
+            let face = self
+                .faces
+                .get(&face_id)
+                .ok_or(MeshEditError::MissingFace(face_id))?;
+            let verts = face.vertices();
+            for index in 0..verts.len() {
+                let a = verts[index];
+                let b = verts[(index + 1) % verts.len()];
+                let key = EdgeKey::new(a, b);
+                if edge_use_count.get(&key).copied().unwrap_or(0) == 1 && seen_boundary.insert(key)
+                {
+                    boundary_edges.push((a, b));
+                }
+            }
+        }
+        Ok(boundary_edges)
+    }
+
+    /// Extrude selected faces as a region. Original faces are replaced by cap faces
+    /// offset by normal/direction, and side walls are created only on region boundary.
+    pub fn extrude_faces(
+        &mut self,
+        face_ids: &[FaceId],
+        distance: f32,
+        direction: Option<[f32; 3]>,
+    ) -> Result<(), MeshEditError> {
+        validate_id_list_faces(face_ids)?;
+        ensure_finite_f32(distance, "extrude distance")?;
+        if let Some(dir) = direction {
+            ensure_finite_vec3(dir, "extrude direction")?;
+        }
+        let selected = self.selected_face_set(face_ids)?;
+        let vertex_offset = self.extrude_offsets(&selected, distance, direction)?;
+        let new_vertex_count = vertex_offset.len();
+        let total_vertices = self
+            .vertices
+            .len()
+            .checked_add(new_vertex_count)
+            .ok_or_else(|| MeshEditError::Overflow("vertex count".to_owned()))?;
+        if total_vertices > MAX_EDIT_VERTICES {
+            return Err(MeshEditError::LimitExceeded(format!(
+                "extrude would exceed MAX_EDIT_VERTICES: {total_vertices}"
+            )));
+        }
+        let boundary_edges = self.selected_boundary_edges(&selected)?;
+        let total_faces = self
+            .faces
+            .len()
+            .checked_add(boundary_edges.len())
+            .ok_or_else(|| MeshEditError::Overflow("face count".to_owned()))?;
+        if total_faces > MAX_EDIT_FACES {
+            return Err(MeshEditError::LimitExceeded(format!(
+                "extrude would exceed MAX_EDIT_FACES: {total_faces}"
+            )));
+        }
+
+        let mut snapshot = self.clone();
+        let mut original_faces: Vec<(FaceId, MeshFace)> = Vec::new();
+        for &face_id in &selected {
+            let (face, _removed_edges) = snapshot
+                .remove_face_internal(face_id)?
+                .ok_or(MeshEditError::MissingFace(face_id))?;
+            original_faces.push((face_id, face));
+        }
+
+        let mut cap_vertex: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+        for (&old_vid, &offset) in &vertex_offset {
+            let old_vertex = snapshot
+                .vertices
+                .get(&old_vid)
+                .ok_or(MeshEditError::MissingVertex(old_vid))?
+                .clone();
+            let new_pos = vec3_add(old_vertex.position, offset, "extrude vertex position")?;
+            let new_normal = normalize_optional_normal(old_vertex.normal)?;
+            let new_vertex = MeshVertex::new(new_pos, old_vertex.uv, new_normal)?;
+            let new_id = snapshot.add_vertex(new_vertex)?;
+            cap_vertex.insert(old_vid, new_id);
+        }
+
+        for (_old_face_id, face) in &original_faces {
+            let mut new_verts: Vec<VertexId> = Vec::new();
+            new_verts
+                .try_reserve(face.vertices().len())
+                .map_err(|_| MeshEditError::LimitExceeded("cap face vertices".to_owned()))?;
+            for &old_vid in face.vertices() {
+                let new_vid = cap_vertex.get(&old_vid).copied().ok_or_else(|| {
+                    MeshEditError::InvalidMesh("missing cap vertex mapping".to_owned())
+                })?;
+                new_verts.push(new_vid);
+            }
+            snapshot.add_face_in_place(new_verts)?;
+        }
+
+        for (a, b) in &boundary_edges {
+            let a2 = cap_vertex
+                .get(a)
+                .copied()
+                .ok_or_else(|| MeshEditError::InvalidMesh("missing cap vertex".to_owned()))?;
+            let b2 = cap_vertex
+                .get(b)
+                .copied()
+                .ok_or_else(|| MeshEditError::InvalidMesh("missing cap vertex".to_owned()))?;
+            snapshot.add_face_in_place(vec![*a, *b, b2, a2])?;
+        }
+
+        snapshot.validate_invariants()?;
+        *self = snapshot;
+        Ok(())
+    }
+
+    /// Inset selected faces: creates an inner face and side ring faces.
+    pub fn inset_faces(
+        &mut self,
+        face_ids: &[FaceId],
+        thickness: f32,
+        depth: f32,
+    ) -> Result<(), MeshEditError> {
+        validate_id_list_faces(face_ids)?;
+        ensure_finite_f32(thickness, "inset thickness")?;
+        ensure_finite_f32(depth, "inset depth")?;
+        if !(0.0..=1.0).contains(&thickness) {
+            return Err(MeshEditError::InvalidMesh(
+                "inset thickness must be in [0.0, 1.0]".to_owned(),
+            ));
+        }
+        let selected = self.selected_face_set(face_ids)?;
+
+        // Preflight limits: each face adds N vertices and N+1 faces (replace 1 with 1+N).
+        let mut new_vertices_total: usize = 0;
+        let mut new_faces_total: usize = 0;
+        for &face_id in &selected {
+            let face = self
+                .faces
+                .get(&face_id)
+                .ok_or(MeshEditError::MissingFace(face_id))?;
+            let n = face.vertices().len();
+            new_vertices_total = new_vertices_total
+                .checked_add(n)
+                .ok_or_else(|| MeshEditError::Overflow("inset vertices".to_owned()))?;
+            new_faces_total = new_faces_total
+                .checked_add(n)
+                .ok_or_else(|| MeshEditError::Overflow("inset faces".to_owned()))?;
+        }
+        let total_vertices = self
+            .vertices
+            .len()
+            .checked_add(new_vertices_total)
+            .ok_or_else(|| MeshEditError::Overflow("vertex count".to_owned()))?;
+        if total_vertices > MAX_EDIT_VERTICES {
+            return Err(MeshEditError::LimitExceeded(format!(
+                "inset would exceed MAX_EDIT_VERTICES: {total_vertices}"
+            )));
+        }
+        let total_faces = self
+            .faces
+            .len()
+            .checked_add(new_faces_total)
+            .ok_or_else(|| MeshEditError::Overflow("face count".to_owned()))?;
+        if total_faces > MAX_EDIT_FACES {
+            return Err(MeshEditError::LimitExceeded(format!(
+                "inset would exceed MAX_EDIT_FACES: {total_faces}"
+            )));
+        }
+
+        let mut snapshot = self.clone();
+        for &face_id in &selected {
+            let (face, _removed_edges) = snapshot
+                .remove_face_internal(face_id)?
+                .ok_or(MeshEditError::MissingFace(face_id))?;
+            let positions = face_positions(&snapshot, &face)?;
+            let centroid = polygon_centroid(&positions)?;
+            let normal = polygon_normal(&positions, "inset face normal")?;
+            let mut inner_ids: Vec<VertexId> = Vec::new();
+            inner_ids
+                .try_reserve(face.vertices().len())
+                .map_err(|_| MeshEditError::LimitExceeded("inset inner vertices".to_owned()))?;
+            for (index, &old_vid) in face.vertices().iter().enumerate() {
+                let old_vertex = snapshot
+                    .vertices
+                    .get(&old_vid)
+                    .ok_or(MeshEditError::MissingVertex(old_vid))?
+                    .clone();
+                let p = positions[index];
+                // p' = centroid + (p-centroid)*(1-thickness) + normal*depth
+                let rel = vec3_sub(p, centroid, "inset relative position")?;
+                let scale = 1.0f32 - thickness;
+                let scaled = vec3_scale(rel, scale, "inset scale")?;
+                let base = vec3_add(centroid, scaled, "inset base position")?;
+                let depth_offset = vec3_scale(normal, depth, "inset depth")?;
+                let new_pos = vec3_add(base, depth_offset, "inset position")?;
+                let new_normal = normalize_optional_normal(old_vertex.normal)?;
+                let new_vertex = MeshVertex::new(new_pos, old_vertex.uv, new_normal)?;
+                let new_id = snapshot.add_vertex(new_vertex)?;
+                inner_ids.push(new_id);
+            }
+            // Validate no degenerate duplicate positions in inner ring
+            for i in 0..inner_ids.len() {
+                for j in (i + 1)..inner_ids.len() {
+                    let pi = snapshot.vertex_position(inner_ids[i])?;
+                    let pj = snapshot.vertex_position(inner_ids[j])?;
+                    if pi == pj {
+                        return Err(MeshEditError::InvalidFace(
+                            "inset produced degenerate duplicate vertex positions".to_owned(),
+                        ));
+                    }
+                }
+            }
+            // inner face keeps same winding
+            snapshot.add_face_in_place(inner_ids.clone())?;
+            // side faces
+            let verts = face.vertices();
+            for index in 0..verts.len() {
+                let a = verts[index];
+                let b = verts[(index + 1) % verts.len()];
+                let b2 = inner_ids[(index + 1) % verts.len()];
+                let a2 = inner_ids[index];
+                snapshot.add_face_in_place(vec![a, b, b2, a2])?;
+            }
+        }
+        snapshot.validate_invariants()?;
+        *self = snapshot;
+        Ok(())
+    }
+
+    /// Split an edge by inserting a vertex at parameter t in (0, 1).
+    pub fn split_edge(&mut self, edge_id: EdgeId, t: f32) -> Result<VertexId, MeshEditError> {
+        if edge_id.0 == 0 {
+            return Err(MeshEditError::InvalidId("edge ID must not be 0".to_owned()));
+        }
+        ensure_finite_f32(t, "split edge t")?;
+        if t <= 0.0 || t >= 1.0 {
+            return Err(MeshEditError::InvalidMesh(
+                "split edge t must be in (0.0, 1.0)".to_owned(),
+            ));
+        }
+        let edge = *self
+            .edges
+            .get(&edge_id)
+            .ok_or(MeshEditError::MissingEdge(edge_id))?;
+        let va = self
+            .vertices
+            .get(&edge.a)
+            .ok_or(MeshEditError::MissingVertex(edge.a))?
+            .clone();
+        let vb = self
+            .vertices
+            .get(&edge.b)
+            .ok_or(MeshEditError::MissingVertex(edge.b))?
+            .clone();
+        let position = lerp_vec3(va.position, vb.position, t)?;
+        let uv = lerp_vec2(va.uv, vb.uv, t)?;
+        let normal = match (va.normal, vb.normal) {
+            (Some(na), Some(nb)) => {
+                let interp = lerp_vec3(na, nb, t)?;
+                Some(normalize_vec3_f64(
+                    [
+                        f64::from(interp[0]),
+                        f64::from(interp[1]),
+                        f64::from(interp[2]),
+                    ],
+                    "split edge normal",
+                )?)
+            }
+            (Some(na), None) => Some(na),
+            (None, Some(nb)) => Some(nb),
+            (None, None) => None,
+        };
+        if self
+            .vertices
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| MeshEditError::Overflow("vertex count".to_owned()))?
+            > MAX_EDIT_VERTICES
+        {
+            return Err(MeshEditError::LimitExceeded(
+                "split_edge would exceed MAX_EDIT_VERTICES".to_owned(),
+            ));
+        }
+
+        let mut snapshot = self.clone();
+        let new_vertex = MeshVertex::new(position, uv, normal)?;
+        let new_id = snapshot.add_vertex(new_vertex)?;
+
+        let affected_faces: Vec<(FaceId, MeshFace)> = snapshot
+            .faces
+            .iter()
+            .filter_map(|(fid, face)| {
+                let verts = face.vertices();
+                let has = verts.windows(2).any(|w| {
+                    (w[0] == edge.a && w[1] == edge.b) || (w[0] == edge.b && w[1] == edge.a)
+                }) || (verts.len() >= 2
+                    && ((verts[verts.len() - 1] == edge.a && verts[0] == edge.b)
+                        || (verts[verts.len() - 1] == edge.b && verts[0] == edge.a)));
+                if has {
+                    Some((*fid, face.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (face_id, face) in &affected_faces {
+            snapshot.remove_face_internal(*face_id)?;
+            let verts = face.vertices();
+            let mut new_verts: Vec<VertexId> = Vec::new();
+            new_verts
+                .try_reserve(verts.len() + 1)
+                .map_err(|_| MeshEditError::LimitExceeded("split_edge face".to_owned()))?;
+            let mut index = 0usize;
+            while index < verts.len() {
+                let a = verts[index];
+                let b = verts[(index + 1) % verts.len()];
+                new_verts.push(a);
+                if (a == edge.a && b == edge.b) || (a == edge.b && b == edge.a) {
+                    new_verts.push(new_id);
+                }
+                index += 1;
+            }
+            snapshot.add_face_in_place(new_verts)?;
+        }
+
+        snapshot.validate_invariants()?;
+        *self = snapshot;
+        Ok(new_id)
+    }
+
+    /// Split a face into two faces by connecting two of its vertices.
+    pub fn split_face(
+        &mut self,
+        face_id: FaceId,
+        vertex_a: VertexId,
+        vertex_b: VertexId,
+    ) -> Result<(FaceId, FaceId), MeshEditError> {
+        if face_id.0 == 0 || vertex_a.0 == 0 || vertex_b.0 == 0 {
+            return Err(MeshEditError::InvalidId(
+                "split_face IDs must not be 0".to_owned(),
+            ));
+        }
+        if vertex_a == vertex_b {
+            return Err(MeshEditError::InvalidFace(
+                "split face vertices must be different".to_owned(),
+            ));
+        }
+        let face = self
+            .faces
+            .get(&face_id)
+            .ok_or(MeshEditError::MissingFace(face_id))?
+            .clone();
+        let verts = face.vertices();
+        let mut index_a: Option<usize> = None;
+        let mut index_b: Option<usize> = None;
+        for (index, &vid) in verts.iter().enumerate() {
+            if vid == vertex_a {
+                index_a = Some(index);
+            }
+            if vid == vertex_b {
+                index_b = Some(index);
+            }
+        }
+        let ia = index_a.ok_or_else(|| {
+            MeshEditError::InvalidFace(format!("vertex {vertex_a} not in face {face_id}"))
+        })?;
+        let ib = index_b.ok_or_else(|| {
+            MeshEditError::InvalidFace(format!("vertex {vertex_b} not in face {face_id}"))
+        })?;
+        if ia == ib {
+            return Err(MeshEditError::InvalidFace(
+                "split vertices resolve to same index".to_owned(),
+            ));
+        }
+        let n = verts.len();
+        let adj_forward = (ia + 1) % n == ib;
+        let adj_backward = (ib + 1) % n == ia;
+        if adj_forward || adj_backward {
+            return Err(MeshEditError::InvalidFace(
+                "split vertices must not be adjacent in the face".to_owned(),
+            ));
+        }
+
+        // Build two polygons.
+        let mut poly1: Vec<VertexId> = Vec::new();
+        let mut i = ia;
+        loop {
+            poly1.push(verts[i]);
+            if i == ib {
+                break;
+            }
+            i = (i + 1) % n;
+            if poly1.len() > n + 1 {
+                return Err(MeshEditError::InvalidFace(
+                    "split_face cycle detected".to_owned(),
+                ));
+            }
+        }
+        let mut poly2: Vec<VertexId> = Vec::new();
+        let mut j = ib;
+        loop {
+            poly2.push(verts[j]);
+            if j == ia {
+                break;
+            }
+            j = (j + 1) % n;
+            if poly2.len() > n + 1 {
+                return Err(MeshEditError::InvalidFace(
+                    "split_face cycle detected".to_owned(),
+                ));
+            }
+        }
+        if poly1.len() < 3 || poly2.len() < 3 {
+            return Err(MeshEditError::InvalidFace(
+                "split_face would create degenerate face".to_owned(),
+            ));
+        }
+        if self
+            .faces
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| MeshEditError::Overflow("face count".to_owned()))?
+            > MAX_EDIT_FACES
+        {
+            return Err(MeshEditError::LimitExceeded(
+                "split_face would exceed MAX_EDIT_FACES".to_owned(),
+            ));
+        }
+
+        let mut snapshot = self.clone();
+        snapshot.remove_face_internal(face_id)?;
+        let f1 = snapshot.add_face_in_place(poly1)?;
+        let f2 = snapshot.add_face_in_place(poly2)?;
+        snapshot.validate_invariants()?;
+        *self = snapshot;
+        Ok((f1, f2))
+    }
+
+    fn weld_target_position(
+        &self,
+        vertex_ids: &[VertexId],
+        target_position: Option<[f32; 3]>,
+    ) -> Result<[f32; 3], MeshEditError> {
+        if let Some(position) = target_position {
+            return Ok(position);
+        }
+        let mut sum = [0.0f64; 3];
+        for &id in vertex_ids {
+            let p = self.vertex_position(id)?;
+            sum[0] += f64::from(p[0]);
+            sum[1] += f64::from(p[1]);
+            sum[2] += f64::from(p[2]);
+        }
+        let count = vertex_ids.len() as f64;
+        let mut out = [0.0f32; 3];
+        for axis in 0..3 {
+            let value = sum[axis] / count;
+            if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
+                return Err(MeshEditError::Overflow("weld centroid".to_owned()));
+            }
+            out[axis] = value as f32;
+        }
+        Ok(out)
+    }
+
+    fn rebuild_faces_after_weld(
+        &mut self,
+        kept: VertexId,
+        removed: &BTreeSet<VertexId>,
+    ) -> Result<(), MeshEditError> {
+        let face_ids: Vec<FaceId> = self.faces.keys().copied().collect();
+        for face_id in face_ids {
+            let Some(face) = self.faces.get(&face_id).cloned() else {
+                continue;
+            };
+            let mut changed = false;
+            let mut new_verts: Vec<VertexId> = Vec::new();
+            new_verts
+                .try_reserve(face.vertices().len())
+                .map_err(|_| MeshEditError::LimitExceeded("weld face".to_owned()))?;
+            for &vid in face.vertices() {
+                if removed.contains(&vid) {
+                    new_verts.push(kept);
+                    changed = true;
+                } else {
+                    new_verts.push(vid);
+                }
+            }
+            if !changed {
+                continue;
+            }
+            self.remove_face_internal(face_id)?;
+            let mut dedup: Vec<VertexId> = Vec::new();
+            for vid in &new_verts {
+                if dedup.last().copied() == Some(*vid) {
+                    continue;
+                }
+                dedup.push(*vid);
+            }
+            if dedup.len() > 1 && dedup.first().copied() == dedup.last().copied() {
+                dedup.pop();
+            }
+            let mut seen: BTreeSet<VertexId> = BTreeSet::new();
+            let mut unique = true;
+            for &vid in &dedup {
+                if !seen.insert(vid) {
+                    unique = false;
+                    break;
+                }
+            }
+            if !unique || dedup.len() < 3 {
+                continue;
+            }
+            let is_duplicate = self.faces.values().any(|existing| {
+                let ev = existing.vertices();
+                if ev.len() != dedup.len() {
+                    return false;
+                }
+                if let Some(pos) = ev.iter().position(|v| *v == dedup[0]) {
+                    ev.iter()
+                        .cycle()
+                        .skip(pos)
+                        .take(ev.len())
+                        .copied()
+                        .eq(dedup.iter().copied())
+                } else {
+                    false
+                }
+            });
+            if !is_duplicate {
+                self.add_face_in_place(dedup)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Weld/merge vertices into the first vertex ID in the list.
+    pub fn weld_vertices(
+        &mut self,
+        vertex_ids: &[VertexId],
+        target_position: Option<[f32; 3]>,
+    ) -> Result<VertexId, MeshEditError> {
+        validate_id_list_vertices(vertex_ids)?;
+        if vertex_ids.len() < 2 {
+            return Err(MeshEditError::InvalidMesh(
+                "weld requires at least 2 vertices".to_owned(),
+            ));
+        }
+        if let Some(position) = target_position {
+            ensure_finite_vec3(position, "weld target position")?;
+        }
+        for &id in vertex_ids {
+            if !self.vertices.contains_key(&id) {
+                return Err(MeshEditError::MissingVertex(id));
+            }
+        }
+        let kept = vertex_ids[0];
+        let mut removed: BTreeSet<VertexId> = BTreeSet::new();
+        for &id in &vertex_ids[1..] {
+            removed.insert(id);
+        }
+        if removed.contains(&kept) {
+            return Err(MeshEditError::DuplicateId(
+                "kept vertex cannot also be removed".to_owned(),
+            ));
+        }
+
+        let target = self.weld_target_position(vertex_ids, target_position)?;
+        let mut snapshot = self.clone();
+        snapshot.set_vertex_position(kept, target)?;
+        snapshot.rebuild_faces_after_weld(kept, &removed)?;
+
+        for vid in &removed {
+            if snapshot
+                .faces
+                .values()
+                .any(|face| face.vertices().contains(vid))
+            {
+                return Err(MeshEditError::InvalidMesh(format!(
+                    "vertex {vid} is still referenced after weld"
+                )));
+            }
+            snapshot
+                .vertices
+                .remove(vid)
+                .ok_or(MeshEditError::MissingVertex(*vid))?;
+        }
+
+        snapshot.validate_invariants()?;
+        *self = snapshot;
+        Ok(kept)
+    }
+
+    /// Merge selected vertices that are within `distance` of each other.
+    /// Deterministic greedy clustering by vertex ID order.
+    pub fn merge_vertices_by_distance(
+        &mut self,
+        vertex_ids: &[VertexId],
+        distance: f32,
+    ) -> Result<usize, MeshEditError> {
+        validate_id_list_vertices(vertex_ids)?;
+        ensure_finite_f32(distance, "merge distance")?;
+        if distance < 0.0 {
+            return Err(MeshEditError::InvalidMesh(
+                "merge distance must be >= 0.0".to_owned(),
+            ));
+        }
+        for &id in vertex_ids {
+            if !self.vertices.contains_key(&id) {
+                return Err(MeshEditError::MissingVertex(id));
+            }
+        }
+        let mut ids: Vec<VertexId> = vertex_ids.to_vec();
+        ids.sort();
+        ids.dedup();
+        let mut used: BTreeSet<VertexId> = BTreeSet::new();
+        let mut merge_count: usize = 0;
+        let mut snapshot = self.clone();
+        for i in 0..ids.len() {
+            let a = ids[i];
+            if used.contains(&a) || !snapshot.vertices.contains_key(&a) {
+                continue;
+            }
+            let mut cluster: Vec<VertexId> = vec![a];
+            let pa = snapshot.vertex_position(a)?;
+            for j in (i + 1)..ids.len() {
+                let b = ids[j];
+                if used.contains(&b) || !snapshot.vertices.contains_key(&b) {
+                    continue;
+                }
+                let pb = snapshot.vertex_position(b)?;
+                let dx = f64::from(pa[0]) - f64::from(pb[0]);
+                let dy = f64::from(pa[1]) - f64::from(pb[1]);
+                let dz = f64::from(pa[2]) - f64::from(pb[2]);
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist <= f64::from(distance) {
+                    cluster.push(b);
+                }
+            }
+            if cluster.len() < 2 {
+                continue;
+            }
+            for &vid in &cluster {
+                used.insert(vid);
+            }
+            snapshot.weld_vertices(&cluster, None)?;
+            merge_count = merge_count
+                .checked_add(1)
+                .ok_or_else(|| MeshEditError::Overflow("merge count".to_owned()))?;
+        }
+        snapshot.validate_invariants()?;
+        *self = snapshot;
+        Ok(merge_count)
+    }
+
+    /// Recalculate vertex normals from incident face geometry.
+    pub fn recalculate_normals(
+        &mut self,
+        vertex_ids: &[VertexId],
+        smoothing_angle_radians: f32,
+    ) -> Result<(), MeshEditError> {
+        if vertex_ids.len() > MAX_COMMAND_VERTICES {
+            return Err(MeshEditError::LimitExceeded(format!(
+                "vertex count in command {} > {MAX_COMMAND_VERTICES}",
+                vertex_ids.len()
+            )));
+        }
+        ensure_finite_f32(smoothing_angle_radians, "smoothing angle")?;
+        if !(0.0..=std::f32::consts::PI).contains(&smoothing_angle_radians) {
+            return Err(MeshEditError::InvalidMesh(
+                "smoothing angle must be in [0.0, PI]".to_owned(),
+            ));
+        }
+        let mut seen: BTreeSet<VertexId> = BTreeSet::new();
+        for &id in vertex_ids {
+            if id.0 == 0 {
+                return Err(MeshEditError::InvalidId(
+                    "vertex ID must not be 0".to_owned(),
+                ));
+            }
+            if !seen.insert(id) {
+                return Err(MeshEditError::DuplicateId(format!(
+                    "vertex {id} repeated in command"
+                )));
+            }
+            if !self.vertices.contains_key(&id) {
+                return Err(MeshEditError::MissingVertex(id));
+            }
+        }
+
+        let target_vertices: Vec<VertexId> = if vertex_ids.is_empty() {
+            self.vertices.keys().copied().collect()
+        } else {
+            vertex_ids.to_vec()
+        };
+
+        // Precompute face normals.
+        let mut face_normals: BTreeMap<FaceId, [f32; 3]> = BTreeMap::new();
+        for (face_id, face) in &self.faces {
+            let normal = face_normal(self, face)?;
+            face_normals.insert(*face_id, normal);
+        }
+        // Build vertex -> incident faces.
+        let mut incident: BTreeMap<VertexId, Vec<FaceId>> = BTreeMap::new();
+        for (face_id, face) in &self.faces {
+            for &vid in face.vertices() {
+                incident.entry(vid).or_default().push(*face_id);
+            }
+        }
+        let cos_threshold = f64::from(smoothing_angle_radians.cos());
+
+        let mut snapshot = self.clone();
+        for vid in target_vertices {
+            let Some(faces) = incident.get(&vid) else {
+                // isolated vertex: keep existing normal
+                continue;
+            };
+            if faces.is_empty() {
+                continue;
+            }
+            // Deterministic: faces are in BTreeMap order already.
+            let mut accum = [0.0f64; 3];
+            let mut used_any = false;
+            // Use first face as reference for smoothing group.
+            let ref_normal = face_normals
+                .get(&faces[0])
+                .copied()
+                .ok_or_else(|| MeshEditError::InvalidMesh("missing face normal".to_owned()))?;
+            for face_id in faces {
+                let n = face_normals
+                    .get(face_id)
+                    .copied()
+                    .ok_or_else(|| MeshEditError::InvalidMesh("missing face normal".to_owned()))?;
+                let dot = f64::from(ref_normal[0]) * f64::from(n[0])
+                    + f64::from(ref_normal[1]) * f64::from(n[1])
+                    + f64::from(ref_normal[2]) * f64::from(n[2]);
+                // angle <= threshold => dot >= cos(threshold) (for angles in [0,pi])
+                if dot >= cos_threshold - 1e-6 {
+                    accum[0] += f64::from(n[0]);
+                    accum[1] += f64::from(n[1]);
+                    accum[2] += f64::from(n[2]);
+                    used_any = true;
+                }
+            }
+            if !used_any {
+                accum[0] = f64::from(ref_normal[0]);
+                accum[1] = f64::from(ref_normal[1]);
+                accum[2] = f64::from(ref_normal[2]);
+            }
+            let normal = normalize_vec3_f64(accum, "recalculated normal")?;
+            let vertex = snapshot
+                .vertices
+                .get_mut(&vid)
+                .ok_or(MeshEditError::MissingVertex(vid))?;
+            vertex.normal = Some(normal);
+        }
+
+        snapshot.validate_invariants()?;
+        *self = snapshot;
+        Ok(())
+    }
     /// Проверяет внутренние инварианты сетки.
     pub fn validate_invariants(&self) -> Result<(), MeshEditError> {
         if self.vertices.len() > MAX_EDIT_VERTICES {
@@ -1413,23 +2417,13 @@ pub struct VertexState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MeshEditCommand {
     /// Добавить вершину. `desired_id` не поддерживается (ID стабильно выделяются).
-    AddVertex {
-        vertex: MeshVertex,
-    },
+    AddVertex { vertex: MeshVertex },
     /// Удалить вершину (с очисткой инцидентных граней/рёбер).
-    RemoveVertex {
-        id: VertexId,
-    },
+    RemoveVertex { id: VertexId },
     /// Установить позицию вершины.
-    SetVertexPosition {
-        id: VertexId,
-        position: [f32; 3],
-    },
+    SetVertexPosition { id: VertexId, position: [f32; 3] },
     /// Переместить выделенные вершины.
-    TranslateVertices {
-        ids: Vec<VertexId>,
-        delta: [f32; 3],
-    },
+    TranslateVertices { ids: Vec<VertexId>, delta: [f32; 3] },
     /// Повернуть выделенные вершины вокруг pivot.
     RotateVertices {
         ids: Vec<VertexId>,
@@ -1444,30 +2438,54 @@ pub enum MeshEditCommand {
         pivot: [f32; 3],
     },
     /// Жёсткая трансформация мотора для выделенных вершин.
-    TransformVerticesRigid {
-        ids: Vec<VertexId>,
-        motor: Motor,
-    },
+    TransformVerticesRigid { ids: Vec<VertexId>, motor: Motor },
     /// Добавить грань (треугольник/полигон).
-    AddFace {
-        vertices: Vec<VertexId>,
-    },
+    AddFace { vertices: Vec<VertexId> },
     /// Удалить грань.
-    RemoveFace {
-        id: FaceId,
-    },
+    RemoveFace { id: FaceId },
     /// Зарезервировано для ч.2: extrude/bevel/inset/loop-cut.
-    ExtrudePlaceholder {
+    /// Extrude selected faces as a region.
+    ExtrudeFaces {
         face_ids: Vec<FaceId>,
+        /// Extrusion distance along per-face/per-vertex normals when `direction` is None.
+        distance: f32,
+        /// Optional explicit offset vector applied to all cap vertices.
+        direction: Option<[f32; 3]>,
     },
-    BevelPlaceholder {
-        edge_ids: Vec<EdgeId>,
-    },
-    InsetPlaceholder {
+    /// Inset selected faces.
+    InsetFaces {
         face_ids: Vec<FaceId>,
+        /// Inset amount in [0.0, 1.0] relative to centroid-to-vertex distance.
+        thickness: f32,
+        /// Optional depth offset along face normal.
+        depth: f32,
     },
-    LoopCutPlaceholder {
-        edge_id: EdgeId,
+    /// Split an edge by inserting a vertex at parameter t in (0, 1).
+    SplitEdge { edge_id: EdgeId, t: f32 },
+    /// Split a face by inserting an edge between two non-adjacent vertices of the face.
+    SplitFace {
+        face_id: FaceId,
+        vertex_a: VertexId,
+        vertex_b: VertexId,
+    },
+    /// Weld/merge vertices into one vertex. First vertex is the stable kept ID.
+    WeldVertices {
+        vertex_ids: Vec<VertexId>,
+        /// Optional target position; when None uses centroid of merged vertices.
+        target_position: Option<[f32; 3]>,
+    },
+    /// Merge selected vertices that are within `distance` of each other.
+    MergeVerticesByDistance {
+        vertex_ids: Vec<VertexId>,
+        distance: f32,
+    },
+    /// Recalculate vertex normals from face geometry.
+    RecalculateNormals {
+        /// Vertices to update. Empty means all vertices.
+        vertex_ids: Vec<VertexId>,
+        /// Smoothing angle threshold in radians. Adjacent face normals are averaged
+        /// when the angle between them is <= threshold.
+        smoothing_angle_radians: f32,
     },
 }
 
@@ -1484,14 +2502,38 @@ impl MeshEditCommand {
             Self::TransformVerticesRigid { .. } => "transform_vertices_rigid",
             Self::AddFace { .. } => "add_face",
             Self::RemoveFace { .. } => "remove_face",
-            Self::ExtrudePlaceholder { .. } => "extrude_placeholder",
-            Self::BevelPlaceholder { .. } => "bevel_placeholder",
-            Self::InsetPlaceholder { .. } => "inset_placeholder",
-            Self::LoopCutPlaceholder { .. } => "loop_cut_placeholder",
+            Self::ExtrudeFaces { .. } => "extrude_faces",
+            Self::InsetFaces { .. } => "inset_faces",
+            Self::SplitEdge { .. } => "split_edge",
+            Self::SplitFace { .. } => "split_face",
+            Self::WeldVertices { .. } => "weld_vertices",
+            Self::MergeVerticesByDistance { .. } => "merge_vertices_by_distance",
+            Self::RecalculateNormals { .. } => "recalculate_normals",
         }
     }
 
     fn validate(&self) -> Result<(), MeshEditError> {
+        match self {
+            Self::AddVertex { .. }
+            | Self::RemoveVertex { .. }
+            | Self::SetVertexPosition { .. }
+            | Self::TranslateVertices { .. }
+            | Self::RotateVertices { .. }
+            | Self::ScaleVertices { .. }
+            | Self::TransformVerticesRigid { .. } => self.validate_vertex_command(),
+            Self::AddFace { .. }
+            | Self::RemoveFace { .. }
+            | Self::ExtrudeFaces { .. }
+            | Self::InsetFaces { .. }
+            | Self::SplitEdge { .. }
+            | Self::SplitFace { .. } => self.validate_face_command(),
+            Self::WeldVertices { .. }
+            | Self::MergeVerticesByDistance { .. }
+            | Self::RecalculateNormals { .. } => self.validate_weld_normal_command(),
+        }
+    }
+
+    fn validate_vertex_command(&self) -> Result<(), MeshEditError> {
         match self {
             Self::AddVertex { vertex } => {
                 ensure_finite_vec3(vertex.position, "позиция вершины")?;
@@ -1534,6 +2576,12 @@ impl MeshEditCommand {
                 ensure_finite_vec3(*pivot, "центр масштаба")
             }
             Self::TransformVerticesRigid { ids, .. } => validate_id_list_vertices(ids),
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_face_command(&self) -> Result<(), MeshEditError> {
+        match self {
             Self::AddFace { vertices } => {
                 validate_face_vertices(vertices)?;
                 Ok(())
@@ -1544,12 +2592,132 @@ impl MeshEditCommand {
                 }
                 Ok(())
             }
-            Self::ExtrudePlaceholder { .. }
-            | Self::BevelPlaceholder { .. }
-            | Self::InsetPlaceholder { .. }
-            | Self::LoopCutPlaceholder { .. } => Err(MeshEditError::InvalidMesh(
-                "операция зарезервирована для ч.2".to_owned(),
-            )),
+            Self::ExtrudeFaces {
+                face_ids,
+                distance,
+                direction,
+            } => {
+                validate_id_list_faces(face_ids)?;
+                ensure_finite_f32(*distance, "extrude distance")?;
+                if let Some(direction) = direction {
+                    ensure_finite_vec3(*direction, "extrude direction")?;
+                }
+                Ok(())
+            }
+            Self::InsetFaces {
+                face_ids,
+                thickness,
+                depth,
+            } => {
+                validate_id_list_faces(face_ids)?;
+                ensure_finite_f32(*thickness, "inset thickness")?;
+                ensure_finite_f32(*depth, "inset depth")?;
+                if !(0.0..=1.0).contains(thickness) {
+                    return Err(MeshEditError::InvalidMesh(
+                        "inset thickness must be in [0.0, 1.0]".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::SplitEdge { edge_id, t } => {
+                if edge_id.0 == 0 {
+                    return Err(MeshEditError::InvalidId("edge ID must not be 0".to_owned()));
+                }
+                ensure_finite_f32(*t, "split edge t")?;
+                if *t <= 0.0 || *t >= 1.0 {
+                    return Err(MeshEditError::InvalidMesh(
+                        "split edge t must be in (0.0, 1.0)".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::SplitFace {
+                face_id,
+                vertex_a,
+                vertex_b,
+            } => {
+                if face_id.0 == 0 {
+                    return Err(MeshEditError::InvalidId("face ID must not be 0".to_owned()));
+                }
+                if vertex_a.0 == 0 || vertex_b.0 == 0 {
+                    return Err(MeshEditError::InvalidId(
+                        "split face vertex ID must not be 0".to_owned(),
+                    ));
+                }
+                if vertex_a == vertex_b {
+                    return Err(MeshEditError::InvalidFace(
+                        "split face vertices must be different".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_weld_normal_command(&self) -> Result<(), MeshEditError> {
+        match self {
+            Self::WeldVertices {
+                vertex_ids,
+                target_position,
+            } => {
+                validate_id_list_vertices(vertex_ids)?;
+                if vertex_ids.len() < 2 {
+                    return Err(MeshEditError::InvalidMesh(
+                        "weld requires at least 2 vertices".to_owned(),
+                    ));
+                }
+                if let Some(position) = target_position {
+                    ensure_finite_vec3(*position, "weld target position")?;
+                }
+                Ok(())
+            }
+            Self::MergeVerticesByDistance {
+                vertex_ids,
+                distance,
+            } => {
+                validate_id_list_vertices(vertex_ids)?;
+                ensure_finite_f32(*distance, "merge distance")?;
+                if *distance < 0.0 {
+                    return Err(MeshEditError::InvalidMesh(
+                        "merge distance must be >= 0.0".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::RecalculateNormals {
+                vertex_ids,
+                smoothing_angle_radians,
+            } => {
+                if vertex_ids.len() > MAX_COMMAND_VERTICES {
+                    return Err(MeshEditError::LimitExceeded(format!(
+                        "vertex count in command {} > {MAX_COMMAND_VERTICES}",
+                        vertex_ids.len()
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                for &id in vertex_ids {
+                    if id.0 == 0 {
+                        return Err(MeshEditError::InvalidId(
+                            "vertex ID must not be 0".to_owned(),
+                        ));
+                    }
+                    if !seen.insert(id) {
+                        return Err(MeshEditError::DuplicateId(format!(
+                            "vertex {id} repeated in command"
+                        )));
+                    }
+                }
+                ensure_finite_f32(*smoothing_angle_radians, "smoothing angle")?;
+                if *smoothing_angle_radians < 0.0 || *smoothing_angle_radians > std::f32::consts::PI
+                {
+                    return Err(MeshEditError::InvalidMesh(
+                        "smoothing angle must be in [0.0, PI]".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -1577,16 +2745,58 @@ fn validate_id_list_vertices(ids: &[VertexId]) -> Result<(), MeshEditError> {
     }
     Ok(())
 }
+
+fn validate_id_list_faces(ids: &[FaceId]) -> Result<(), MeshEditError> {
+    if ids.is_empty() {
+        return Err(MeshEditError::EmptySelection);
+    }
+    if ids.len() > MAX_EDIT_FACES {
+        return Err(MeshEditError::LimitExceeded(format!(
+            "face count in command {} > {MAX_EDIT_FACES}",
+            ids.len()
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for &id in ids {
+        if id.0 == 0 {
+            return Err(MeshEditError::InvalidId("face ID must not be 0".to_owned()));
+        }
+        if !seen.insert(id) {
+            return Err(MeshEditError::DuplicateId(format!(
+                "face {id} repeated in command"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Обратная операция для undo. Содержит только данные, необходимые для
 /// восстановления предыдущего состояния.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MeshEditInverse {
-    RemoveVertex { id: VertexId },
-    RestoreVertex { removed: RemovedVertex },
-    SetVertexPosition { id: VertexId, previous: [f32; 3] },
-    RestoreVertexStates { states: Vec<VertexState> },
-    RemoveFace { id: FaceId },
-    RestoreFace { removed: RemovedFace },
+    RemoveVertex {
+        id: VertexId,
+    },
+    RestoreVertex {
+        removed: RemovedVertex,
+    },
+    SetVertexPosition {
+        id: VertexId,
+        previous: [f32; 3],
+    },
+    RestoreVertexStates {
+        states: Vec<VertexState>,
+    },
+    RemoveFace {
+        id: FaceId,
+    },
+    RestoreFace {
+        removed: RemovedFace,
+    },
+    /// Full mesh snapshot for complex topology operations.
+    RestoreMesh {
+        mesh: Box<EditableMesh>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1628,6 +2838,20 @@ fn restore_vertex_states(
     }
     Ok(())
 }
+fn apply_snapshot_forward<F>(
+    mesh: &mut EditableMesh,
+    action: F,
+) -> Result<MeshEditInverse, MeshEditError>
+where
+    F: FnOnce(&mut EditableMesh) -> Result<(), MeshEditError>,
+{
+    let before = mesh.clone();
+    action(mesh)?;
+    Ok(MeshEditInverse::RestoreMesh {
+        mesh: Box::new(before),
+    })
+}
+
 fn apply_forward(
     mesh: &mut EditableMesh,
     command: &MeshEditCommand,
@@ -1680,12 +2904,45 @@ fn apply_forward(
             let removed = mesh.remove_face(*id)?;
             Ok(MeshEditInverse::RestoreFace { removed })
         }
-        MeshEditCommand::ExtrudePlaceholder { .. }
-        | MeshEditCommand::BevelPlaceholder { .. }
-        | MeshEditCommand::InsetPlaceholder { .. }
-        | MeshEditCommand::LoopCutPlaceholder { .. } => Err(MeshEditError::InvalidMesh(
-            "операция зарезервирована для ч.2".to_owned(),
-        )),
+        MeshEditCommand::ExtrudeFaces {
+            face_ids,
+            distance,
+            direction,
+        } => apply_snapshot_forward(mesh, |m| m.extrude_faces(face_ids, *distance, *direction)),
+        MeshEditCommand::InsetFaces {
+            face_ids,
+            thickness,
+            depth,
+        } => apply_snapshot_forward(mesh, |m| m.inset_faces(face_ids, *thickness, *depth)),
+        MeshEditCommand::SplitEdge { edge_id, t } => {
+            apply_snapshot_forward(mesh, |m| m.split_edge(*edge_id, *t).map(|_| ()))
+        }
+        MeshEditCommand::SplitFace {
+            face_id,
+            vertex_a,
+            vertex_b,
+        } => apply_snapshot_forward(mesh, |m| {
+            m.split_face(*face_id, *vertex_a, *vertex_b).map(|_| ())
+        }),
+        MeshEditCommand::WeldVertices {
+            vertex_ids,
+            target_position,
+        } => apply_snapshot_forward(mesh, |m| {
+            m.weld_vertices(vertex_ids, *target_position).map(|_| ())
+        }),
+        MeshEditCommand::MergeVerticesByDistance {
+            vertex_ids,
+            distance,
+        } => apply_snapshot_forward(mesh, |m| {
+            m.merge_vertices_by_distance(vertex_ids, *distance)
+                .map(|_| ())
+        }),
+        MeshEditCommand::RecalculateNormals {
+            vertex_ids,
+            smoothing_angle_radians,
+        } => apply_snapshot_forward(mesh, |m| {
+            m.recalculate_normals(vertex_ids, *smoothing_angle_radians)
+        }),
     }
 }
 
@@ -1769,6 +3026,10 @@ fn apply_inverse(mesh: &mut EditableMesh, inverse: &MeshEditInverse) -> Result<(
         MeshEditInverse::RemoveFace { id } => mesh.remove_face(*id).map(|_| ()),
         MeshEditInverse::RestoreFace { removed } => {
             restore_face_with_edges(mesh, removed.id, &removed.face, &removed.removed_edges)
+        }
+        MeshEditInverse::RestoreMesh { mesh: before } => {
+            *mesh = (**before).clone();
+            Ok(())
         }
     }
 }
@@ -2367,5 +3628,454 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, MeshEditError::InvalidVertex(_)));
+    }
+
+    fn quad_mesh() -> (EditableMesh, VertexId, VertexId, VertexId, VertexId, FaceId) {
+        let mut mesh = EditableMesh::new();
+        let a = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap();
+        let b = mesh.add_vertex(vtx(1.0, 0.0, 0.0)).unwrap();
+        let c = mesh.add_vertex(vtx(1.0, 1.0, 0.0)).unwrap();
+        let d = mesh.add_vertex(vtx(0.0, 1.0, 0.0)).unwrap();
+        let f = mesh.add_quad(a, b, c, d).unwrap();
+        (mesh, a, b, c, d, f)
+    }
+
+    #[test]
+    fn extrude_single_face_topology_and_undo() {
+        let (mut mesh, a, b, c, d, f) = quad_mesh();
+        let mut history = CommandHistory::new();
+        let before = mesh.clone();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::ExtrudeFaces {
+                    face_ids: vec![f],
+                    distance: 1.0,
+                    direction: None,
+                },
+            )
+            .unwrap();
+        // original 4 vertices + 4 cap vertices
+        assert_eq!(mesh.vertex_count(), 8);
+        // original face replaced by cap + 4 side walls
+        assert_eq!(mesh.face_count(), 5);
+        mesh.validate_invariants().unwrap();
+        // original vertices kept at same position
+        assert_eq!(mesh.vertex(a).unwrap().position, [0.0, 0.0, 0.0]);
+        assert_eq!(mesh.vertex(b).unwrap().position, [1.0, 0.0, 0.0]);
+        assert_eq!(mesh.vertex(c).unwrap().position, [1.0, 1.0, 0.0]);
+        assert_eq!(mesh.vertex(d).unwrap().position, [0.0, 1.0, 0.0]);
+        // cap vertices moved along normal (0,0,1) for this winding
+        let mut cap_positions: Vec<[f32; 3]> = mesh
+            .vertices()
+            .filter(|(id, _)| ![a, b, c, d].contains(id))
+            .map(|(_, v)| v.position)
+            .collect();
+        cap_positions.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        assert_eq!(cap_positions.len(), 4);
+        for p in &cap_positions {
+            assert!((p[2] - 1.0).abs() < 1e-5);
+        }
+        // undo restores exact mesh
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh, before);
+        history.redo(&mut mesh).unwrap();
+        assert_eq!(mesh.vertex_count(), 8);
+        assert_eq!(mesh.face_count(), 5);
+    }
+
+    #[test]
+    fn extrude_adjacent_faces_no_internal_walls() {
+        // two quads sharing edge b-c
+        let mut mesh = EditableMesh::new();
+        let a = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap();
+        let b = mesh.add_vertex(vtx(1.0, 0.0, 0.0)).unwrap();
+        let c = mesh.add_vertex(vtx(1.0, 1.0, 0.0)).unwrap();
+        let d = mesh.add_vertex(vtx(0.0, 1.0, 0.0)).unwrap();
+        let e = mesh.add_vertex(vtx(2.0, 0.0, 0.0)).unwrap();
+        let f = mesh.add_vertex(vtx(2.0, 1.0, 0.0)).unwrap();
+        let f1 = mesh.add_quad(a, b, c, d).unwrap();
+        let f2 = mesh.add_quad(b, e, f, c).unwrap();
+        let mut history = CommandHistory::new();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::ExtrudeFaces {
+                    face_ids: vec![f1, f2],
+                    distance: 0.5,
+                    direction: None,
+                },
+            )
+            .unwrap();
+        mesh.validate_invariants().unwrap();
+        // 6 original + 6 cap vertices (shared b,c get one cap each)
+        assert_eq!(mesh.vertex_count(), 12);
+        // 2 caps + 6 boundary side walls (perimeter has 6 edges)
+        assert_eq!(mesh.face_count(), 8);
+        // no face references only cap vertices in a way that creates internal wall: ensure no duplicate faces
+        let mut face_sigs: Vec<Vec<u32>> = mesh
+            .faces()
+            .map(|(_, face)| {
+                let mut v: Vec<u32> = face.vertices().iter().map(|id| id.get()).collect();
+                v.sort_unstable();
+                v
+            })
+            .collect();
+        let before_len = face_sigs.len();
+        face_sigs.sort();
+        face_sigs.dedup();
+        assert_eq!(before_len, face_sigs.len());
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh.vertex_count(), 6);
+        assert_eq!(mesh.face_count(), 2);
+    }
+
+    #[test]
+    fn extrude_non_adjacent_faces() {
+        let mut mesh = EditableMesh::new();
+        let a = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap();
+        let b = mesh.add_vertex(vtx(1.0, 0.0, 0.0)).unwrap();
+        let c = mesh.add_vertex(vtx(0.0, 1.0, 0.0)).unwrap();
+        let d = mesh.add_vertex(vtx(10.0, 0.0, 0.0)).unwrap();
+        let e = mesh.add_vertex(vtx(11.0, 0.0, 0.0)).unwrap();
+        let f = mesh.add_vertex(vtx(10.0, 1.0, 0.0)).unwrap();
+        let f1 = mesh.add_triangle(a, b, c).unwrap();
+        let f2 = mesh.add_triangle(d, e, f).unwrap();
+        mesh.extrude_faces(&[f1, f2], 1.0, Some([0.0, 0.0, 1.0]))
+            .unwrap();
+        assert_eq!(mesh.vertex_count(), 12);
+        assert_eq!(mesh.face_count(), 8); // 2 caps + 3+3 side walls
+        mesh.validate_invariants().unwrap();
+    }
+
+    #[test]
+    fn extrude_invalid_direction_and_rollback() {
+        let (mut mesh, _, _, _, _, f) = quad_mesh();
+        let before = mesh.clone();
+        let err = mesh.extrude_faces(&[f], f32::NAN, None).unwrap_err();
+        assert!(matches!(err, MeshEditError::NonFinite(_)));
+        assert_eq!(mesh, before);
+        let err = mesh
+            .extrude_faces(&[f], 1.0, Some([f32::INFINITY, 0.0, 0.0]))
+            .unwrap_err();
+        assert!(matches!(err, MeshEditError::NonFinite(_)));
+        assert_eq!(mesh, before);
+        let err = mesh.extrude_faces(&[FaceId(999)], 1.0, None).unwrap_err();
+        assert!(matches!(err, MeshEditError::MissingFace(_)));
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn inset_face_basic_and_undo() {
+        let (mut mesh, a, b, c, d, f) = quad_mesh();
+        let mut history = CommandHistory::new();
+        let before = mesh.clone();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::InsetFaces {
+                    face_ids: vec![f],
+                    thickness: 0.25,
+                    depth: 0.0,
+                },
+            )
+            .unwrap();
+        mesh.validate_invariants().unwrap();
+        // 4 original + 4 inner
+        assert_eq!(mesh.vertex_count(), 8);
+        // inner face + 4 side quads
+        assert_eq!(mesh.face_count(), 5);
+        // original positions preserved
+        assert_eq!(mesh.vertex(a).unwrap().position, [0.0, 0.0, 0.0]);
+        // inner vertices are closer to centroid (0.5,0.5,0)
+        let inner: Vec<[f32; 3]> = mesh
+            .vertices()
+            .filter(|(id, _)| ![a, b, c, d].contains(id))
+            .map(|(_, v)| v.position)
+            .collect();
+        assert_eq!(inner.len(), 4);
+        for p in inner {
+            assert!(p[0] > 0.0 && p[0] < 1.0);
+            assert!(p[1] > 0.0 && p[1] < 1.0);
+            assert!(p[2].abs() < 1e-5);
+        }
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn inset_invalid_thickness_and_degenerate() {
+        let (mut mesh, _, _, _, _, f) = quad_mesh();
+        let before = mesh.clone();
+        let err = mesh.inset_faces(&[f], -0.1, 0.0).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidMesh(_)));
+        let err = mesh.inset_faces(&[f], 1.1, 0.0).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidMesh(_)));
+        let err = mesh.inset_faces(&[f], f32::NAN, 0.0).unwrap_err();
+        assert!(matches!(err, MeshEditError::NonFinite(_)));
+        // thickness 1.0 collapses to centroid -> degenerate duplicate positions
+        let err = mesh.inset_faces(&[f], 1.0, 0.0).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidFace(_)));
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn split_edge_updates_faces_and_is_undoable() {
+        let mut mesh = tri_mesh();
+        let mut history = CommandHistory::new();
+        let edge_id = mesh.edges().next().unwrap().0;
+        let before = mesh.clone();
+        history
+            .apply(&mut mesh, MeshEditCommand::SplitEdge { edge_id, t: 0.5 })
+            .unwrap();
+        mesh.validate_invariants().unwrap();
+        assert_eq!(mesh.vertex_count(), 4);
+        // triangle becomes quad
+        assert_eq!(mesh.face_count(), 1);
+        let face = mesh.faces().next().unwrap().1;
+        assert_eq!(face.vertices().len(), 4);
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn split_edge_invalid_t_rolls_back() {
+        let mut mesh = tri_mesh();
+        let edge_id = mesh.edges().next().unwrap().0;
+        let before = mesh.clone();
+        let err = mesh.split_edge(edge_id, 0.0).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidMesh(_)));
+        let err = mesh.split_edge(edge_id, 1.0).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidMesh(_)));
+        let err = mesh.split_edge(edge_id, f32::NAN).unwrap_err();
+        assert!(matches!(err, MeshEditError::NonFinite(_)));
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn split_face_creates_two_faces_and_undoes() {
+        let (mut mesh, a, _b, c, _d, f) = quad_mesh();
+        let mut history = CommandHistory::new();
+        let before = mesh.clone();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::SplitFace {
+                    face_id: f,
+                    vertex_a: a,
+                    vertex_b: c,
+                },
+            )
+            .unwrap();
+        mesh.validate_invariants().unwrap();
+        assert_eq!(mesh.face_count(), 2);
+        assert_eq!(mesh.vertex_count(), 4);
+        for (_id, face) in mesh.faces() {
+            assert_eq!(face.vertices().len(), 3);
+        }
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn split_face_rejects_adjacent_vertices() {
+        let (mut mesh, a, b, _c, _d, f) = quad_mesh();
+        let before = mesh.clone();
+        let err = mesh.split_face(f, a, b).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidFace(_)));
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn weld_vertices_merges_and_removes_degenerate_faces() {
+        let mut mesh = EditableMesh::new();
+        let a = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap();
+        let b = mesh.add_vertex(vtx(1.0, 0.0, 0.0)).unwrap();
+        let c = mesh.add_vertex(vtx(0.0, 1.0, 0.0)).unwrap();
+        let d = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap(); // duplicate of a
+        let _f = mesh.add_triangle(a, b, c).unwrap();
+        let _f2 = mesh.add_triangle(d, b, c).unwrap();
+        let mut history = CommandHistory::new();
+        let before = mesh.clone();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::WeldVertices {
+                    vertex_ids: vec![a, d],
+                    target_position: None,
+                },
+            )
+            .unwrap();
+        mesh.validate_invariants().unwrap();
+        assert!(mesh.has_vertex(a));
+        assert!(!mesh.has_vertex(d));
+        // duplicate triangle becomes degenerate and is removed
+        assert_eq!(mesh.face_count(), 1);
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn weld_vertices_rejects_invalid_and_rolls_back() {
+        let mut mesh = tri_mesh();
+        let before = mesh.clone();
+        let err = mesh.weld_vertices(&[VertexId(1)], None).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidMesh(_)));
+        let err = mesh
+            .weld_vertices(&[VertexId(1), VertexId(999)], None)
+            .unwrap_err();
+        assert!(matches!(err, MeshEditError::MissingVertex(_)));
+        let err = mesh
+            .weld_vertices(&[VertexId(1), VertexId(2)], Some([f32::NAN, 0.0, 0.0]))
+            .unwrap_err();
+        assert!(matches!(err, MeshEditError::NonFinite(_)));
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn merge_vertices_by_distance_clusters() {
+        let mut mesh = EditableMesh::new();
+        let a = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap();
+        let b = mesh.add_vertex(vtx(0.001, 0.0, 0.0)).unwrap();
+        let c = mesh.add_vertex(vtx(1.0, 0.0, 0.0)).unwrap();
+        let mut history = CommandHistory::new();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::MergeVerticesByDistance {
+                    vertex_ids: vec![a, b, c],
+                    distance: 0.01,
+                },
+            )
+            .unwrap();
+        mesh.validate_invariants().unwrap();
+        assert!(mesh.has_vertex(a));
+        assert!(!mesh.has_vertex(b));
+        assert!(mesh.has_vertex(c));
+        history.undo(&mut mesh).unwrap();
+        assert!(mesh.has_vertex(b));
+    }
+
+    #[test]
+    fn recalculate_normals_flat_and_smoothing() {
+        let mut mesh = EditableMesh::new();
+        let a = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap();
+        let b = mesh.add_vertex(vtx(1.0, 0.0, 0.0)).unwrap();
+        let c = mesh.add_vertex(vtx(0.0, 1.0, 0.0)).unwrap();
+        mesh.add_triangle(a, b, c).unwrap();
+        mesh.recalculate_normals(&[], std::f32::consts::PI).unwrap();
+        for (_id, v) in mesh.vertices() {
+            let n = v.normal.unwrap();
+            assert!((n[0]).abs() < 1e-5);
+            assert!((n[1]).abs() < 1e-5);
+            assert!((n[2] - 1.0).abs() < 1e-5);
+        }
+        // smoothing angle 0 keeps reference face only (same here)
+        mesh.recalculate_normals(&[a], 0.0).unwrap();
+        let n = mesh.vertex(a).unwrap().normal.unwrap();
+        assert!((n[2] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recalculate_normals_invalid_angle_rolls_back() {
+        let mut mesh = tri_mesh();
+        let before = mesh.clone();
+        let err = mesh.recalculate_normals(&[], -0.1).unwrap_err();
+        assert!(matches!(err, MeshEditError::InvalidMesh(_)));
+        let err = mesh.recalculate_normals(&[], f32::NAN).unwrap_err();
+        assert!(matches!(err, MeshEditError::NonFinite(_)));
+        let err = mesh.recalculate_normals(&[VertexId(999)], 0.0).unwrap_err();
+        assert!(matches!(err, MeshEditError::MissingVertex(_)));
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn extrude_then_inset_export_round_trip() {
+        let (mut mesh, _, _, _, _, f) = quad_mesh();
+        mesh.extrude_faces(&[f], 0.5, None).unwrap();
+        let cap_face = mesh.faces().map(|(id, _)| id).max().unwrap();
+        // inset the cap face (last added is one of sides/cap; find a face whose vertices are all z=0.5)
+        let cap = mesh
+            .faces()
+            .find(|(_, face)| {
+                face.vertices()
+                    .iter()
+                    .all(|vid| (mesh.vertex(*vid).unwrap().position[2] - 0.5).abs() < 1e-4)
+            })
+            .unwrap()
+            .0;
+        mesh.inset_faces(&[cap], 0.2, 0.0).unwrap();
+        mesh.validate_invariants().unwrap();
+        let asset = mesh.to_mesh_asset().unwrap();
+        assert!(!asset.vertices.is_empty());
+        assert!(!asset.indices.is_empty());
+        assert_eq!(asset.indices.len() % 3, 0);
+        let round = EditableMesh::from_mesh_asset(&asset).unwrap();
+        round.validate_invariants().unwrap();
+        let _ = cap_face;
+    }
+
+    #[test]
+    fn command_history_undo_redo_new_commands_full_chain() {
+        let (mut mesh, _a, _b, _c, _d, f) = quad_mesh();
+        let mut history = CommandHistory::new();
+        let start = mesh.clone();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::ExtrudeFaces {
+                    face_ids: vec![f],
+                    distance: 1.0,
+                    direction: Some([0.0, 0.0, 1.0]),
+                },
+            )
+            .unwrap();
+        let after_extrude = mesh.clone();
+        let top = mesh
+            .faces()
+            .find(|(_, face)| {
+                face.vertices()
+                    .iter()
+                    .all(|vid| (mesh.vertex(*vid).unwrap().position[2] - 1.0).abs() < 1e-4)
+            })
+            .unwrap()
+            .0;
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::InsetFaces {
+                    face_ids: vec![top],
+                    thickness: 0.2,
+                    depth: 0.0,
+                },
+            )
+            .unwrap();
+        let after_inset = mesh.clone();
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh, after_extrude);
+        history.undo(&mut mesh).unwrap();
+        assert_eq!(mesh, start);
+        history.redo(&mut mesh).unwrap();
+        assert_eq!(mesh, after_extrude);
+        history.redo(&mut mesh).unwrap();
+        assert_eq!(mesh, after_inset);
+    }
+
+    #[test]
+    fn deterministic_extrude_results() {
+        let build = || {
+            let (mut mesh, _, _, _, _, f) = quad_mesh();
+            mesh.extrude_faces(&[f], 0.3, None).unwrap();
+            let verts: Vec<_> = mesh
+                .vertices()
+                .map(|(id, v)| (id.get(), v.position, v.uv))
+                .collect();
+            let faces: Vec<_> = mesh
+                .faces()
+                .map(|(id, f)| (id.get(), f.vertices().to_vec()))
+                .collect();
+            (verts, faces)
+        };
+        assert_eq!(build(), build());
     }
 }
