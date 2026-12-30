@@ -124,6 +124,26 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
         + f64::from(a[2]) * f64::from(b[2])) as f32
 }
 
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn to_f64_triple(value: [f32; 3]) -> [f64; 3] {
+    [
+        f64::from(value[0]),
+        f64::from(value[1]),
+        f64::from(value[2]),
+    ]
+}
+
 fn validate_pose(pose: &Motor) -> Result<(), SceneError> {
     for &c in pose.coefficients() {
         if !c.is_finite() {
@@ -319,6 +339,104 @@ fn cga_plane_to_normal_d(plane: &crate::ga::Cga3d) -> Result<FrustumPlane, Scene
     })
 }
 
+/// Maximum number of vertices of a convex frustum bounded by six planes.
+pub const MAX_FRUSTUM_CORNERS: usize = 8;
+
+/// World-space tolerance (scaled by the vertex magnitude) used when deciding
+/// whether a three-plane intersection is a real frustum vertex and when
+/// de-duplicating vertices.
+const FRUSTUM_VERTEX_TOLERANCE: f32 = 1e-3;
+
+/// Determinant threshold below which a three-plane system is treated as
+/// degenerate (no unique vertex).
+const FRUSTUM_DETERMINANT_EPSILON: f64 = 1e-9;
+
+/// Analytic frustum vertices, see [`CgaFrustum::corners`].
+///
+/// A convex frustum bounded by six planes has at most
+/// [`MAX_FRUSTUM_CORNERS`] vertices; the vertex set lives in a fixed array, so
+/// building it never allocates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrustumCorners {
+    points: [[f32; 3]; MAX_FRUSTUM_CORNERS],
+    len: usize,
+}
+
+impl FrustumCorners {
+    /// Vertices in deterministic (three-plane scan) order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[[f32; 3]] {
+        &self.points[..self.len]
+    }
+
+    /// Number of finite vertices (`0` for an unbounded/degenerate frustum).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when no finite vertex was found.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, point: [f32; 3]) -> Result<(), SceneError> {
+        let tolerance_squared = FRUSTUM_VERTEX_TOLERANCE * FRUSTUM_VERTEX_TOLERANCE;
+        for existing in self.as_slice() {
+            let dx = existing[0] - point[0];
+            let dy = existing[1] - point[1];
+            let dz = existing[2] - point[2];
+            if dx * dx + dy * dy + dz * dz <= tolerance_squared {
+                return Ok(());
+            }
+        }
+        if self.len >= MAX_FRUSTUM_CORNERS {
+            return Err(SceneError::Geometry(
+                "у фрустума больше вершин, чем допускает лимит".to_string(),
+            ));
+        }
+        self.points[self.len] = point;
+        self.len += 1;
+        Ok(())
+    }
+}
+
+/// Solves `n_i . x = -d_i` (inside is `n . x + d >= 0`) for three planes.
+///
+/// The system is solved with Cramer's rule in `f64`; a near-singular triple
+/// (planes with a common direction) has no unique vertex and yields `None`.
+fn plane_triple_vertex(
+    first: FrustumPlane,
+    second: FrustumPlane,
+    third: FrustumPlane,
+) -> Option<[f32; 3]> {
+    let normal_first = to_f64_triple(first.normal);
+    let normal_second = to_f64_triple(second.normal);
+    let normal_third = to_f64_triple(third.normal);
+    let cross23 = cross3_f64(normal_second, normal_third);
+    let determinant = dot3_f64(normal_first, cross23);
+    if !determinant.is_finite() || determinant.abs() <= FRUSTUM_DETERMINANT_EPSILON {
+        return None;
+    }
+    let cross31 = cross3_f64(normal_third, normal_first);
+    let cross12 = cross3_f64(normal_first, normal_second);
+    let mut point = [0.0f64; 3];
+    for axis in 0..3 {
+        let numerator = -f64::from(first.d) * cross23[axis]
+            - f64::from(second.d) * cross31[axis]
+            - f64::from(third.d) * cross12[axis];
+        point[axis] = numerator / determinant;
+    }
+    if point
+        .iter()
+        .any(|value| !value.is_finite() || value.abs() > f64::from(f32::MAX))
+    {
+        return None;
+    }
+    Some([point[0] as f32, point[1] as f32, point[2] as f32])
+}
+
 /// CGA-backed frustum with PGA-equivalent containment semantics.
 ///
 /// Planes are stored as inward unit normals in PGA signed-distance convention
@@ -454,6 +572,197 @@ impl CgaFrustum {
         epsilon: f32,
     ) -> Result<bool, SceneError> {
         Ok(self.classify_sphere(center, radius, epsilon)? != FrustumContainment::Outside)
+    }
+
+    /// Computes the analytic frustum vertices.
+    ///
+    /// Every combination of three planes is solved exactly (Cramer's rule in
+    /// `f64`) and kept only when it satisfies all six inward half-spaces within
+    /// the vertex tolerance (scaled by the vertex magnitude), so the
+    /// result is the vertex set of the convex frustum. Unbounded or degenerate
+    /// frusta yield fewer vertices, possibly none. Duplicate candidates are
+    /// merged, which keeps the result deterministic across repeated calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::Geometry`] when more than
+    /// [`MAX_FRUSTUM_CORNERS`] distinct vertices would be produced.
+    pub fn corners(&self) -> Result<FrustumCorners, SceneError> {
+        let mut corners = FrustumCorners {
+            points: [[0.0; 3]; MAX_FRUSTUM_CORNERS],
+            len: 0,
+        };
+        let mut first = 0usize;
+        while first < 6 {
+            let mut second = first + 1;
+            while second < 6 {
+                let mut third = second + 1;
+                while third < 6 {
+                    let point = plane_triple_vertex(
+                        self.planes[first],
+                        self.planes[second],
+                        self.planes[third],
+                    );
+                    if let Some(point) = point {
+                        if self.contains_vertex(point) {
+                            corners.push(point)?;
+                        }
+                    }
+                    third += 1;
+                }
+                second += 1;
+            }
+            first += 1;
+        }
+        Ok(corners)
+    }
+
+    /// Returns `true` when `point` satisfies every inward half-space.
+    fn contains_vertex(&self, point: [f32; 3]) -> bool {
+        let magnitude = point
+            .iter()
+            .fold(0.0f32, |accumulator, value| accumulator.max(value.abs()));
+        let tolerance = FRUSTUM_VERTEX_TOLERANCE * (1.0 + magnitude);
+        let mut index = 0usize;
+        while index < 6 {
+            if self.signed_distance(index, point) < -tolerance {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    /// Classifies an infinite plane `normal . x = offset` against the frustum.
+    ///
+    /// The normal is normalized and the offset is divided by `|normal|` along
+    /// with it, so `(scale * normal, scale * offset)` describes the same plane
+    /// for every `scale > 0`.
+    ///
+    /// The frustum is convex, so a plane is [`FrustumContainment::Outside`] when
+    /// every frustum vertex lies strictly farther than `epsilon` on the same
+    /// side of the plane; otherwise the plane touches or crosses the frustum
+    /// volume and the result is [`FrustumContainment::Intersecting`]. An
+    /// infinite plane is never [`FrustumContainment::Inside`] a bounded frustum.
+    /// Frusta without finite vertices (unbounded/degenerate) are reported
+    /// conservatively as `Intersecting`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::InvalidQuery`] for a non-finite or degenerate
+    /// normal, a non-finite offset (before or after rescaling), or an invalid
+    /// `epsilon`.
+    pub fn classify_plane(
+        &self,
+        normal: [f32; 3],
+        offset: f32,
+        epsilon: f32,
+    ) -> Result<FrustumContainment, SceneError> {
+        validate_epsilon(epsilon)?;
+        ensure_finite3(normal).ok_or(SceneError::InvalidQuery(
+            "нормаль плоскости запроса не конечна",
+        ))?;
+        ensure_finite(offset, "offset").ok_or(SceneError::InvalidQuery(
+            "offset плоскости запроса не конечен",
+        ))?;
+        let length = norm3(normal);
+        let unit = normalize3(normal, CGA_EPSILON).ok_or(SceneError::InvalidQuery(
+            "нормаль плоскости запроса вырождена",
+        ))?;
+        // `normal . x = offset` and `(normal / |normal|) . x = offset / |normal|`
+        // describe the same plane: the offset must be rescaled with the normal,
+        // otherwise non-unit normals silently move the plane.
+        let scaled_offset = f64::from(offset) / f64::from(length);
+        if !scaled_offset.is_finite() || scaled_offset.abs() > f64::from(f32::MAX) {
+            return Err(SceneError::InvalidQuery(
+                "offset плоскости запроса не конечен",
+            ));
+        }
+        let scaled_offset = scaled_offset as f32;
+        let corners = self.corners()?;
+        if corners.is_empty() {
+            return Ok(FrustumContainment::Intersecting);
+        }
+        let mut minimum = f32::INFINITY;
+        let mut maximum = f32::NEG_INFINITY;
+        for &corner in corners.as_slice() {
+            let distance = dot3(unit, corner) - scaled_offset;
+            if !distance.is_finite() {
+                return Err(SceneError::InvalidQuery(
+                    "не удалось вычислить расстояние до плоскости",
+                ));
+            }
+            minimum = minimum.min(distance);
+            maximum = maximum.max(distance);
+        }
+        Ok(if minimum > epsilon || maximum < -epsilon {
+            FrustumContainment::Outside
+        } else {
+            FrustumContainment::Intersecting
+        })
+    }
+}
+
+// ---------- Visibility selection ----------
+
+/// Shape family selector for frustum visibility queries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShapeFilter {
+    /// Every scene shape.
+    All,
+    /// Only [`SceneShape::Point`] objects.
+    Points,
+    /// Only [`SceneShape::Sphere`] objects.
+    Spheres,
+    /// Only [`SceneShape::Plane`] objects.
+    Planes,
+}
+
+impl ShapeFilter {
+    /// Returns `true` when `shape` belongs to this family.
+    #[must_use]
+    pub fn matches(self, shape: SceneShape) -> bool {
+        matches!(
+            (self, shape),
+            (Self::All, _)
+                | (Self::Points, SceneShape::Point)
+                | (Self::Spheres, SceneShape::Sphere { .. })
+                | (Self::Planes, SceneShape::Plane { .. })
+        )
+    }
+}
+
+/// Classifies one scene object against a frustum.
+///
+/// Points and spheres use the analytic [`CgaFrustum::classify_point`] /
+/// [`CgaFrustum::classify_sphere`] queries; planes are embedded from the pose
+/// and classified through the frustum vertices
+/// ([`CgaFrustum::classify_plane`]).
+fn object_containment(
+    object: &SceneObject,
+    frustum: &CgaFrustum,
+    epsilon: f32,
+) -> Result<FrustumContainment, SceneError> {
+    match object.shape {
+        SceneShape::Point => {
+            let world = object
+                .pose
+                .apply_point([0.0, 0.0, 0.0])
+                .map_err(SceneError::from)?;
+            frustum.classify_point(world, epsilon)
+        }
+        SceneShape::Sphere { radius } => {
+            let center = object
+                .pose
+                .apply_point([0.0, 0.0, 0.0])
+                .map_err(SceneError::from)?;
+            frustum.classify_sphere(center, radius, epsilon)
+        }
+        SceneShape::Plane { normal, offset } => {
+            let world = embed_plane(&object.pose, normal, offset).map_err(SceneError::from)?;
+            let (world_normal, world_offset) = extract_plane(&world).map_err(SceneError::from)?;
+            frustum.classify_plane(world_normal, world_offset, epsilon)
+        }
     }
 }
 
@@ -811,10 +1120,14 @@ impl<'a> SceneQuery<'a> {
         Ok(false)
     }
 
-    /// Frustum query: returns ids of objects not classified as Outside.
-    /// Points/spheres are classified precisely; planes are conservatively included
-    /// (infinite extent) unless fully outside cannot be proven by a bounded proxy,
-    /// so planes are reported as Intersecting/Inside by conservative policy.
+    /// Frustum query: returns ids of objects not classified as `Outside`.
+    ///
+    /// Points and spheres are classified analytically against the frustum
+    /// planes; planes are classified exactly through the frustum vertices
+    /// ([`CgaFrustum::classify_plane`]), so a plane that misses the frustum is
+    /// rejected instead of being reported conservatively. Results follow scene
+    /// (insertion) order; use [`SceneQuery::visible`] when an ascending
+    /// [`GeometryId`] order is required.
     pub fn query_frustum(
         &self,
         frustum: &CgaFrustum,
@@ -823,31 +1136,90 @@ impl<'a> SceneQuery<'a> {
         validate_epsilon(epsilon)?;
         let mut out = Vec::new();
         for obj in self.scene.objects() {
-            let containment = match obj.shape {
-                SceneShape::Point => {
-                    let world = obj
-                        .pose
-                        .apply_point([0.0, 0.0, 0.0])
-                        .map_err(SceneError::from)?;
-                    frustum.classify_point(world, epsilon)?
-                }
-                SceneShape::Sphere { radius } => {
-                    let center = obj
-                        .pose
-                        .apply_point([0.0, 0.0, 0.0])
-                        .map_err(SceneError::from)?;
-                    frustum.classify_sphere(center, radius, epsilon)?
-                }
-                SceneShape::Plane { .. } => {
-                    // Infinite plane: conservative classification (may intersect frustum).
-                    // A more precise test would clip; this keeps deterministic/no false Outside.
-                    FrustumContainment::Intersecting
-                }
-            };
+            let containment = object_containment(obj, frustum, epsilon)?;
             if containment != FrustumContainment::Outside {
                 out.push((obj.id, containment));
             }
         }
+        Ok(out)
+    }
+
+    /// Collects the ids of objects that are not outside `frustum` into `out`
+    /// (cleared first) in ascending [`GeometryId`] order.
+    ///
+    /// Rectangular culling query: no allocation happens beyond the storage that
+    /// `out` already owns, and the identifier order does not depend on insertion
+    /// order, so repeated runs are bit-identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneError::InvalidQuery`] for an invalid `epsilon` and the
+    /// pose/shape classification errors of the shared object classifier.
+    pub fn visible_into(
+        &self,
+        frustum: &CgaFrustum,
+        epsilon: f32,
+        filter: ShapeFilter,
+        out: &mut Vec<GeometryId>,
+    ) -> Result<(), SceneError> {
+        validate_epsilon(epsilon)?;
+        out.clear();
+        for obj in self.scene.objects() {
+            if !filter.matches(obj.shape) {
+                continue;
+            }
+            if object_containment(obj, frustum, epsilon)? != FrustumContainment::Outside {
+                out.push(obj.id);
+            }
+        }
+        out.sort_unstable();
+        Ok(())
+    }
+
+    /// Visible object ids (all shapes) in ascending [`GeometryId`] order.
+    pub fn visible(
+        &self,
+        frustum: &CgaFrustum,
+        epsilon: f32,
+    ) -> Result<Vec<GeometryId>, SceneError> {
+        self.visible_filtered(frustum, epsilon, ShapeFilter::All)
+    }
+
+    /// Visible [`SceneShape::Point`] ids in ascending [`GeometryId`] order.
+    pub fn visible_points(
+        &self,
+        frustum: &CgaFrustum,
+        epsilon: f32,
+    ) -> Result<Vec<GeometryId>, SceneError> {
+        self.visible_filtered(frustum, epsilon, ShapeFilter::Points)
+    }
+
+    /// Visible [`SceneShape::Sphere`] ids in ascending [`GeometryId`] order.
+    pub fn visible_spheres(
+        &self,
+        frustum: &CgaFrustum,
+        epsilon: f32,
+    ) -> Result<Vec<GeometryId>, SceneError> {
+        self.visible_filtered(frustum, epsilon, ShapeFilter::Spheres)
+    }
+
+    /// Visible [`SceneShape::Plane`] ids in ascending [`GeometryId`] order.
+    pub fn visible_planes(
+        &self,
+        frustum: &CgaFrustum,
+        epsilon: f32,
+    ) -> Result<Vec<GeometryId>, SceneError> {
+        self.visible_filtered(frustum, epsilon, ShapeFilter::Planes)
+    }
+
+    fn visible_filtered(
+        self,
+        frustum: &CgaFrustum,
+        epsilon: f32,
+        filter: ShapeFilter,
+    ) -> Result<Vec<GeometryId>, SceneError> {
+        let mut out = Vec::new();
+        self.visible_into(frustum, epsilon, filter, &mut out)?;
         Ok(out)
     }
 
@@ -1214,5 +1586,306 @@ mod tests {
         assert_eq!(inside, vec![GeometryId(1)]);
         let outside = q.point_in_sphere([3.0, 0.0, 0.0]).expect("outside");
         assert!(outside.is_empty());
+    }
+    fn cga_box_frustum() -> CgaFrustum {
+        CgaFrustum::from_pga_frustum(&unit_box_frustum()).expect("cga frustum")
+    }
+
+    #[test]
+    fn frustum_corners_of_unit_box() {
+        let frustum = cga_box_frustum();
+        let corners = frustum.corners().expect("corners");
+        assert_eq!(corners.len(), MAX_FRUSTUM_CORNERS);
+        assert!(!corners.is_empty());
+        let points = corners.as_slice();
+        for point in points {
+            for axis in 0..3 {
+                let magnitude = point[axis].abs();
+                assert!((magnitude - 1.0).abs() <= 1e-4, "corner={point:?}");
+            }
+        }
+        // Every vertex is distinct.
+        for i in 0..points.len() {
+            for j in (i + 1)..points.len() {
+                let delta = (points[i][0] - points[j][0]).abs()
+                    + (points[i][1] - points[j][1]).abs()
+                    + (points[i][2] - points[j][2]).abs();
+                assert!(delta > 1e-3, "duplicate corners {i} and {j}");
+            }
+        }
+        // Deterministic across repeated calls.
+        assert_eq!(corners, frustum.corners().expect("again"));
+    }
+
+    #[test]
+    fn frustum_plane_classification() {
+        let frustum = cga_box_frustum();
+        let eps = 1e-5f32;
+        let crossing = frustum.classify_plane([0.0, 0.0, 1.0], 0.0, eps);
+        assert_eq!(
+            crossing.expect("crossing"),
+            FrustumContainment::Intersecting
+        );
+        // A plane touching the box boundary is intersecting, not outside.
+        let touching = frustum.classify_plane([0.0, 0.0, 1.0], 1.0, eps);
+        assert_eq!(
+            touching.expect("touching"),
+            FrustumContainment::Intersecting
+        );
+        let above = frustum.classify_plane([0.0, 0.0, 1.0], 5.0, eps);
+        assert_eq!(above.expect("above"), FrustumContainment::Outside);
+        let below = frustum.classify_plane([0.0, -1.0, 0.0], 4.0, eps);
+        assert_eq!(below.expect("below"), FrustumContainment::Outside);
+        // Non-unit normals are normalized together with the offset.
+        let scaled = frustum.classify_plane([0.0, 0.0, 4.0], 20.0, eps);
+        assert_eq!(scaled.expect("scaled"), FrustumContainment::Outside);
+        // Non-finite and degenerate inputs are rejected with typed errors.
+        assert!(matches!(
+            frustum.classify_plane([0.0, 0.0, 0.0], 0.0, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            frustum.classify_plane([f32::NAN, 0.0, 0.0], 0.0, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            frustum.classify_plane([0.0, 0.0, 1.0], f32::INFINITY, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            frustum.classify_plane([0.0, 0.0, 1.0], 0.0, 0.0),
+            Err(SceneError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn frustum_plane_classification_rescales_offset() {
+        let frustum = cga_box_frustum();
+        let eps = 1e-5f32;
+        // Scaling normal and offset together describes the same plane, so the
+        // offset must be divided by `|normal|` exactly like the normal.
+        // `[0, 0, 4] . x = 4` is the plane `z = 1`, tangent to the box.
+        let tangent = frustum.classify_plane([0.0, 0.0, 4.0], 4.0, eps);
+        assert_eq!(tangent.expect("tangent"), FrustumContainment::Intersecting);
+        // `[0, 0, 4] . x = 0` is the plane `z = 0`, cutting the box in half.
+        let crossing = frustum.classify_plane([0.0, 0.0, 4.0], 0.0, eps);
+        assert_eq!(
+            crossing.expect("crossing"),
+            FrustumContainment::Intersecting
+        );
+        // `[0, 0, 4] . x = -8` is the plane `z = -2`, entirely below the box.
+        let below = frustum.classify_plane([0.0, 0.0, 4.0], -8.0, eps);
+        assert_eq!(below.expect("below"), FrustumContainment::Outside);
+        // Slanted non-unit normal: `[3, 3, 0] . x = 3` is the plane `x + y = 1`,
+        // which crosses the box; without offset rescaling it was `Outside`.
+        let slanted = frustum.classify_plane([3.0, 3.0, 0.0], 3.0, eps);
+        assert_eq!(slanted.expect("slanted"), FrustumContainment::Intersecting);
+        // The same slanted plane pushed away from the box is `Outside`.
+        let slanted_far = frustum.classify_plane([3.0, 3.0, 0.0], 9.0, eps);
+        assert_eq!(
+            slanted_far.expect("slanted far"),
+            FrustumContainment::Outside
+        );
+        // Uniformly scaling the pair keeps the classification stable.
+        for scale in [0.25f32, 0.5, 2.0, 8.0] {
+            let scaled = frustum
+                .classify_plane([3.0 * scale, 3.0 * scale, 0.0], 3.0 * scale, eps)
+                .expect("scaled slanted");
+            assert_eq!(
+                scaled,
+                FrustumContainment::Intersecting,
+                "scale {scale} changed the plane"
+            );
+        }
+        // A finite offset that overflows once rescaled is rejected instead of
+        // being silently clamped to an infinite distance.
+        assert!(matches!(
+            frustum.classify_plane([2e-5, 0.0, 0.0], f32::MAX, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn frustum_boundary_and_sphere_tangency_classes() {
+        let frustum = cga_box_frustum();
+        let eps = 1e-5f32;
+        assert_eq!(
+            frustum
+                .classify_point([0.0, 0.0, 0.0], eps)
+                .expect("inside"),
+            FrustumContainment::Inside
+        );
+        assert_eq!(
+            frustum
+                .classify_point([1.0, 1.0, 1.0], eps)
+                .expect("corner"),
+            FrustumContainment::Inside
+        );
+        assert_eq!(
+            frustum
+                .classify_point([1.0001, 0.0, 0.0], eps)
+                .expect("outside"),
+            FrustumContainment::Outside
+        );
+
+        // A sphere resting on the inner side of a plane is still inside.
+        let resting = frustum.classify_sphere([0.8, 0.0, 0.0], 0.2, eps);
+        assert_eq!(resting.expect("resting"), FrustumContainment::Inside);
+        // Crossing the plane is intersecting ...
+        let crossing = frustum.classify_sphere([1.1, 0.0, 0.0], 0.2, eps);
+        assert_eq!(
+            crossing.expect("crossing"),
+            FrustumContainment::Intersecting
+        );
+        // ... and fully past it is outside.
+        let past = frustum.classify_sphere([1.3, 0.0, 0.0], 0.2, eps);
+        assert_eq!(past.expect("past"), FrustumContainment::Outside);
+        assert!(frustum
+            .intersects([1.3, 0.0, 0.0], 0.5, eps)
+            .expect("intersects"));
+        assert!(!frustum
+            .intersects([5.0, 0.0, 0.0], 0.5, eps)
+            .expect("misses"));
+
+        // Non-finite queries are rejected.
+        assert!(matches!(
+            frustum.classify_point([f32::NAN, 0.0, 0.0], eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            frustum.classify_sphere([0.0, 0.0, 0.0], f32::INFINITY, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            frustum.classify_sphere([0.0, f32::INFINITY, 0.0], 1.0, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn visible_ids_sorted_and_filtered_by_shape() {
+        let frustum = cga_box_frustum();
+        let eps = 1e-5f32;
+        let mut scene = Scene::new();
+        let pose = Motor::translation(0.5, 0.0, 0.0).expect("pose");
+        scene.add_sphere(GeometryId(30), pose, 0.2).expect("add");
+        scene
+            .add_point(GeometryId(10), Motor::identity())
+            .expect("add");
+        scene
+            .add_point(
+                GeometryId(20),
+                Motor::translation(5.0, 0.0, 0.0).expect("pose"),
+            )
+            .expect("add");
+        scene
+            .add_sphere(
+                GeometryId(40),
+                Motor::translation(9.0, 0.0, 0.0).expect("pose"),
+                0.2,
+            )
+            .expect("add");
+        scene
+            .add_plane(GeometryId(50), Motor::identity(), [0.0, 0.0, 1.0], 0.0)
+            .expect("add");
+        scene
+            .add_plane(GeometryId(60), Motor::identity(), [0.0, 0.0, 1.0], 7.0)
+            .expect("add");
+        let query = SceneQuery::new(&scene);
+
+        let all = query.visible(&frustum, eps).expect("visible");
+        assert_eq!(all, vec![GeometryId(10), GeometryId(30), GeometryId(50)]);
+        let points = query.visible_points(&frustum, eps).expect("points");
+        assert_eq!(points, vec![GeometryId(10)]);
+        let spheres = query.visible_spheres(&frustum, eps).expect("spheres");
+        assert_eq!(spheres, vec![GeometryId(30)]);
+        let planes = query.visible_planes(&frustum, eps).expect("planes");
+        assert_eq!(planes, vec![GeometryId(50)]);
+
+        // Reusable buffers are cleared and refilled with the same order.
+        let mut buffer = vec![GeometryId(99)];
+        query
+            .visible_into(&frustum, eps, ShapeFilter::All, &mut buffer)
+            .expect("into");
+        assert_eq!(buffer, all);
+        assert_eq!(query.visible(&frustum, eps).expect("again"), all);
+        // Insertion-order query keeps the same membership.
+        let listed = query.query_frustum(&frustum, eps).expect("query_frustum");
+        let ids: Vec<GeometryId> = listed.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![GeometryId(30), GeometryId(10), GeometryId(50)]);
+
+        // Filter helper agreed with the shape families.
+        assert!(ShapeFilter::All.matches(SceneShape::Point));
+        assert!(ShapeFilter::Points.matches(SceneShape::Point));
+        assert!(!ShapeFilter::Points.matches(SceneShape::Sphere { radius: 1.0 }));
+        assert!(ShapeFilter::Spheres.matches(SceneShape::Sphere { radius: 0.5 }));
+
+        // Empty scene and invalid epsilon.
+        let empty = Scene::new();
+        let empty_query = SceneQuery::new(&empty);
+        assert!(empty_query
+            .visible(&frustum, eps)
+            .expect("empty")
+            .is_empty());
+        assert!(empty_query
+            .query_frustum(&frustum, eps)
+            .expect("empty query")
+            .is_empty());
+        assert!(matches!(
+            query.visible(&frustum, f32::NAN),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            query.visible_into(&frustum, 0.0, ShapeFilter::All, &mut buffer),
+            Err(SceneError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn occluded_segment_planes_points_and_endpoints() {
+        let mut scene = Scene::new();
+        scene
+            .add_plane(GeometryId(1), Motor::identity(), [0.0, 0.0, 1.0], 0.0)
+            .expect("plane");
+        scene
+            .add_sphere(
+                GeometryId(2),
+                Motor::translation(0.0, 3.0, 0.0).expect("pose"),
+                1.0,
+            )
+            .expect("sphere");
+        scene
+            .add_point(
+                GeometryId(3),
+                Motor::translation(0.0, 0.0, 5.0).expect("pose"),
+            )
+            .expect("point");
+        let query = SceneQuery::new(&scene);
+
+        // Crossing the plane occludes the segment.
+        let crossing = CgaSegment::new([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]).expect("seg");
+        assert!(query.occluded_segment(&crossing).expect("crossing"));
+        // A segment lying inside the plane is parallel: not occluded.
+        let parallel = CgaSegment::new([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("seg");
+        assert!(!query.occluded_segment(&parallel).expect("parallel"));
+        // Points never occlude (they carry no surface volume).
+        let through_point = CgaSegment::new([0.0, 0.0, 4.0], [0.0, 0.0, 6.0]).expect("seg");
+        assert!(!query.occluded_segment(&through_point).expect("point"));
+        // Contact at the segment endpoint counts for plain segment queries.
+        let endpoint = CgaSegment::new([0.0, 1.0, 0.0], [0.0, 2.0, 0.0]).expect("seg");
+        assert!(query.occluded_segment(&endpoint).expect("endpoint"));
+        // A segment stopping before the sphere does not occlude.
+        let early = CgaSegment::new([0.0, 1.0, 0.0], [0.0, 1.5, 0.0]).expect("seg");
+        assert!(!query.occluded_segment(&early).expect("early"));
+        // Deterministic repeatability.
+        assert_eq!(
+            query.occluded_segment(&crossing).expect("again"),
+            query.occluded_segment(&crossing).expect("more")
+        );
+
+        let empty = Scene::new();
+        let empty_query = SceneQuery::new(&empty);
+        let any = CgaSegment::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("seg");
+        assert!(!empty_query.occluded_segment(&any).expect("empty"));
     }
 }
