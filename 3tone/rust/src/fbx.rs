@@ -1255,8 +1255,10 @@ pub struct FbxAnimKey {
 /// [`FbxAnimKey::time_seconds`]; `f32` is never used for time. `Default` comes
 /// from the curve's `Default` child node (or `0.0` when absent). A curve must
 /// contain at least one key; empty `KeyTime`/`KeyValueFloat` arrays are
-/// rejected. `KeyAttrFlags`, when present, must have exactly one entry per
-/// key.
+/// rejected. `KeyAttrFlags`, when present, must either provide one entry per
+/// key or one entry per `KeyAttrRefCount` group whose positive counts sum to the
+/// key count (Blender grouped format). When grouped flags are present,
+/// `KeyAttrDataFloat` must contain four `f32` values per group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FbxAnimationCurve {
     /// Axis selected by the `OP` connection (`d|X`, `d|Y`, or `d|Z`).
@@ -5082,16 +5084,61 @@ fn parse_anim_curve(
         ),
         None => None,
     };
+    let ref_counts = match node.child("KeyAttrRefCount") {
+        Some(child) => Some(
+            child
+                .first_i32_array()
+                .ok_or(FbxError::InvalidAnimationCurve)?,
+        ),
+        None => None,
+    };
     if let Some(flags) = flags {
-        if flags.len() != times.len() {
+        let group_count = flags.len();
+        if group_count == 0 {
             return Err(FbxError::InvalidAnimationCurve);
         }
+        if let Some(ref_counts) = ref_counts {
+            if ref_counts.len() != group_count {
+                return Err(FbxError::InvalidAnimationCurve);
+            }
+            let mut sum: usize = 0;
+            for &count in ref_counts {
+                if count <= 0 {
+                    return Err(FbxError::InvalidAnimationCurve);
+                }
+                let count = usize::try_from(count).map_err(|_| FbxError::InvalidAnimationCurve)?;
+                sum = sum
+                    .checked_add(count)
+                    .ok_or(FbxError::InvalidAnimationCurve)?;
+            }
+            if sum != times.len() {
+                return Err(FbxError::InvalidAnimationCurve);
+            }
+        } else if flags.len() != times.len() {
+            return Err(FbxError::InvalidAnimationCurve);
+        }
+        if let Some(child) = node.child("KeyAttrDataFloat") {
+            let data = match child.properties.first() {
+                Some(FbxProperty::ArrayF32(values)) => values.as_slice(),
+                _ => return Err(FbxError::InvalidAnimationCurve),
+            };
+            let expected = group_count
+                .checked_mul(4)
+                .ok_or(FbxError::InvalidAnimationCurve)?;
+            if data.len() != expected {
+                return Err(FbxError::InvalidAnimationCurve);
+            }
+        }
+    } else if ref_counts.is_some() || node.child("KeyAttrDataFloat").is_some() {
+        return Err(FbxError::InvalidAnimationCurve);
     }
     let mut keys: Vec<FbxAnimKey> = Vec::new();
     keys.try_reserve(times.len())
         .map_err(|_| FbxError::AllocationFailed)?;
     let mut has_cubic = false;
     let mut has_weighted = false;
+    let mut flag_group_index: usize = 0;
+    let mut flag_group_remaining: usize = 0;
     for (index, (&ticks, &value)) in times.iter().zip(values.iter()).enumerate() {
         if ticks < 0 {
             return Err(FbxError::InvalidAnimationTime(ticks));
@@ -5103,7 +5150,28 @@ fn parse_anim_curve(
             return Err(FbxError::InvalidAnimationCurve);
         }
         let interpolation = match flags {
-            Some(flags) => parse_anim_key_flags(flags[index], &mut has_cubic, &mut has_weighted)?,
+            Some(flags) => {
+                let flag = if let Some(ref_counts) = ref_counts {
+                    if flag_group_remaining == 0 {
+                        let count = ref_counts
+                            .get(flag_group_index)
+                            .ok_or(FbxError::InvalidAnimationCurve)?;
+                        flag_group_remaining =
+                            usize::try_from(*count).map_err(|_| FbxError::InvalidAnimationCurve)?;
+                    }
+                    let value = *flags
+                        .get(flag_group_index)
+                        .ok_or(FbxError::InvalidAnimationCurve)?;
+                    flag_group_remaining -= 1;
+                    if flag_group_remaining == 0 {
+                        flag_group_index = flag_group_index.saturating_add(1);
+                    }
+                    value
+                } else {
+                    flags[index]
+                };
+                parse_anim_key_flags(flag, &mut has_cubic, &mut has_weighted)?
+            }
             None => FbxAnimInterpolation::Linear,
         };
         if interpolation == FbxAnimInterpolation::Cubic {
@@ -5115,6 +5183,11 @@ fn parse_anim_curve(
             value,
             interpolation,
         });
+    }
+    if let Some(ref_counts) = ref_counts {
+        if flag_group_index != ref_counts.len() || flag_group_remaining != 0 {
+            return Err(FbxError::InvalidAnimationCurve);
+        }
     }
     *total_keys = added;
     if has_cubic {
@@ -10896,6 +10969,28 @@ mod tests {
         anim_curve_style(id, times, values, flags, default, false)
     }
 
+    fn anim_curve_grouped(
+        id: i64,
+        times: &[i64],
+        values: &[f32],
+        flags: &[i32],
+        ref_counts: &[i32],
+        data_float: &[f32],
+        default: Option<f32>,
+    ) -> TestNode {
+        let mut children = vec![
+            tnode("KeyTime", vec![i64_arr(times, false)], vec![]),
+            tnode("KeyValueFloat", vec![f32_arr(values, false)], vec![]),
+            tnode("KeyAttrFlags", vec![i32_arr(flags, false)], vec![]),
+            tnode("KeyAttrDataFloat", vec![f32_arr(data_float, false)], vec![]),
+            tnode("KeyAttrRefCount", vec![i32_arr(ref_counts, false)], vec![]),
+        ];
+        if let Some(default) = default {
+            children.push(tnode("Default", vec![TestProperty::F32(default)], vec![]));
+        }
+        tnode("AnimationCurve", vec![i64_prop(id), s(""), s("")], children)
+    }
+
     fn anim_curve_node(id: i64) -> TestNode {
         tnode(
             "AnimationCurveNode",
@@ -11680,6 +11775,157 @@ mod tests {
             parse_fbx_animation(&basic_anim_fbx(bad_key_time, vec![])),
             &FbxError::InvalidAnimationCurve,
         );
+    }
+
+    #[test]
+    fn animation_accepts_blender_grouped_key_attr_flags() {
+        let t1 = FBX_KTIME_TICKS_PER_SECOND;
+        let times = [0_i64, t1 / 2, t1, t1 * 2];
+        let values = [0.0_f32, 10.0, 20.0, 30.0];
+        // Blender-style grouped attributes: one flag/refcount group for all keys.
+        let grouped = anim_curve_grouped(
+            10,
+            &times,
+            &values,
+            &[0x0000_0004],
+            &[4],
+            &[0.0; 4],
+            Some(0.0),
+        );
+        let objects = vec![
+            anim_model(100),
+            anim_layer(30, "Base"),
+            anim_stack(40, "AnimStack::Take 001", Some(0), Some(t1 * 2)),
+            anim_curve_node(20),
+            grouped,
+        ];
+        let links = vec![
+            anim_c("OO", 30, 40, None),
+            anim_c("OO", 20, 30, None),
+            anim_c("OP", 20, 100, Some("Lcl Translation")),
+            anim_c("OP", 10, 20, Some("d|X")),
+        ];
+        let animation = parse_fbx_animation(&anim_fbx(objects, links, None)).unwrap();
+        assert_eq!(animation.stacks.len(), 1);
+        let channel = &animation.stacks[0].layers[0].channels[0];
+        let curve = channel.curves[0].as_ref().unwrap();
+        assert_eq!(curve.keys.len(), 4);
+        assert!(curve
+            .keys
+            .iter()
+            .all(|key| key.interpolation == FbxAnimInterpolation::Linear));
+        assert_eq!(curve.sample_at(t1 / 2).unwrap(), 10.0);
+
+        // Multiple groups: first 2 keys linear, last 2 constant/step.
+        let grouped_multi = anim_curve_grouped(
+            10,
+            &times,
+            &values,
+            &[0x0000_0004, 0x0000_0002],
+            &[2, 2],
+            &[0.0; 8],
+            None,
+        );
+        let objects = vec![
+            anim_model(100),
+            anim_layer(30, "Base"),
+            anim_stack(40, "AnimStack::Take 001", Some(0), Some(t1 * 2)),
+            anim_curve_node(20),
+            grouped_multi,
+        ];
+        let links = vec![
+            anim_c("OO", 30, 40, None),
+            anim_c("OO", 20, 30, None),
+            anim_c("OP", 20, 100, Some("Lcl Translation")),
+            anim_c("OP", 10, 20, Some("d|X")),
+        ];
+        let animation = parse_fbx_animation(&anim_fbx(objects, links, None)).unwrap();
+        let curve = animation.stacks[0].layers[0].channels[0].curves[0]
+            .as_ref()
+            .unwrap();
+        assert_eq!(curve.keys[0].interpolation, FbxAnimInterpolation::Linear);
+        assert_eq!(curve.keys[1].interpolation, FbxAnimInterpolation::Linear);
+        assert_eq!(curve.keys[2].interpolation, FbxAnimInterpolation::Step);
+        assert_eq!(curve.keys[3].interpolation, FbxAnimInterpolation::Step);
+        // Step holds previous value.
+        assert_eq!(curve.sample_at(t1 + t1 / 2).unwrap(), 20.0);
+    }
+
+    #[test]
+    fn animation_rejects_invalid_grouped_key_attr_metadata() {
+        let t1 = FBX_KTIME_TICKS_PER_SECOND;
+        let times = [0_i64, t1, t1 * 2];
+        let values = [0.0_f32, 1.0, 2.0];
+        let bad_sum =
+            anim_curve_grouped(10, &times, &values, &[0x0000_0004], &[2], &[0.0; 4], None);
+        assert_parse_error(
+            parse_fbx_animation(&basic_anim_fbx(bad_sum, vec![])),
+            &FbxError::InvalidAnimationCurve,
+        );
+
+        let bad_data_len =
+            anim_curve_grouped(10, &times, &values, &[0x0000_0004], &[3], &[0.0; 3], None);
+        assert_parse_error(
+            parse_fbx_animation(&basic_anim_fbx(bad_data_len, vec![])),
+            &FbxError::InvalidAnimationCurve,
+        );
+
+        let bad_refcount = anim_curve_grouped(
+            10,
+            &times,
+            &values,
+            &[0x0000_0004, 0x0000_0004],
+            &[3],
+            &[0.0; 8],
+            None,
+        );
+        assert_parse_error(
+            parse_fbx_animation(&basic_anim_fbx(bad_refcount, vec![])),
+            &FbxError::InvalidAnimationCurve,
+        );
+    }
+
+    #[test]
+    fn parse_fbx_animation_reads_cat_rigged_when_present() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("3d")
+            .join("cat_rigged.fbx");
+        if !path.exists() {
+            return;
+        }
+        let data = std::fs::read(&path).expect("cat_rigged.fbx readable");
+        let animation = parse_fbx_animation(&data).expect("cat_rigged.fbx animation");
+        assert_eq!(animation.stacks.len(), 2);
+        assert_eq!(animation.stacks[0].name, "CatRig|Idle");
+        assert_eq!(animation.stacks[1].name, "CatRig|Walk");
+        for stack in &animation.stacks {
+            assert!(stack.duration_seconds.is_finite());
+            assert!(stack.duration_seconds >= 0.0);
+            assert!(!stack.layers.is_empty());
+            let start_ticks =
+                (stack.local_start_seconds * FBX_KTIME_TICKS_PER_SECOND as f64).round() as i64;
+            let mut channel_count = 0_usize;
+            let mut rotation_sampled = false;
+            for layer in &stack.layers {
+                channel_count += layer.channels.len();
+                for channel in &layer.channels {
+                    assert!(channel.curves.iter().any(Option::is_some));
+                    if channel.property == FbxAnimationProperty::Rotation {
+                        let motor = channel
+                            .sample_euler_motor_at(start_ticks, FbxRotationOrder::Xyz)
+                            .expect("rotation sample");
+                        assert!(motor.is_some());
+                        rotation_sampled = true;
+                    } else {
+                        let values = channel.sample_values_at(start_ticks).expect("trs sample");
+                        assert!(values.iter().all(|value| value.is_finite()));
+                    }
+                }
+            }
+            assert!(channel_count > 0);
+            assert!(rotation_sampled);
+        }
     }
 
     #[test]
