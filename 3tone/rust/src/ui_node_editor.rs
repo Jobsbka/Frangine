@@ -1610,17 +1610,13 @@ impl NodeEditor {
         &mut self,
         target_port: Option<PortRef>,
     ) -> Result<Option<LinkId>, EditorError> {
-        let drag = self.link_drag.take().ok_or(EditorError::NoActiveDrag)?;
+        let drag = self.link_drag.ok_or(EditorError::NoActiveDrag)?;
         let Some(target) = target_port else {
+            self.link_drag = None;
             return Ok(None);
         };
-        if target.direction != PortDirection::Input {
-            return Err(EditorError::WrongDirection {
-                port: target,
-                expected: PortDirection::Input,
-            });
-        }
         let link_id = self.connect(drag.from, target)?;
+        self.link_drag = None;
         Ok(Some(link_id))
     }
 
@@ -3214,7 +3210,7 @@ mod tests {
     }
 
     #[test]
-    fn link_drag_invalid_targets_clear_state_without_mutation() {
+    fn link_drag_invalid_targets_preserve_drag_without_mutation() {
         let mut editor = NodeEditor::new();
         let a = add(
             &mut editor,
@@ -3245,6 +3241,7 @@ mod tests {
         editor
             .begin_link_drag(output(a, 0), [200.0, 200.0])
             .expect("begin");
+        let preview = editor.link_drag_preview().expect("preview");
         assert_eq!(
             editor.end_link_drag(Some(output(b, 0))),
             Err(EditorError::WrongDirection {
@@ -3252,12 +3249,9 @@ mod tests {
                 expected: PortDirection::Input
             })
         );
-        assert_eq!(editor.link_drag_preview(), None);
+        assert_eq!(editor.link_drag_preview(), Some(preview));
         assert_eq!(editor.link_count(), 1);
 
-        editor
-            .begin_link_drag(output(a, 0), [200.0, 200.0])
-            .expect("begin");
         assert_eq!(
             editor.end_link_drag(Some(input(c, 0))),
             Err(EditorError::TypeMismatch {
@@ -3265,35 +3259,49 @@ mod tests {
                 to: "text".to_string()
             })
         );
+        assert_eq!(editor.link_drag_preview(), Some(preview));
         assert_eq!(editor.link_count(), 1);
 
-        editor
-            .begin_link_drag(output(a, 0), [200.0, 200.0])
-            .expect("begin");
         assert_eq!(
             editor.end_link_drag(Some(input(a, 0))),
             Err(EditorError::SelfConnection(a))
         );
+        assert_eq!(editor.link_drag_preview(), Some(preview));
         assert_eq!(editor.link_count(), 1);
 
-        editor
-            .begin_link_drag(output(a, 0), [200.0, 200.0])
-            .expect("begin");
         assert_eq!(
             editor.end_link_drag(Some(input(b, 7))),
             Err(EditorError::UnknownPort(input(b, 7)))
         );
+        assert_eq!(editor.link_drag_preview(), Some(preview));
 
-        // A->B exists; dragging B output back to A input must detect the cycle.
+        assert_eq!(
+            editor.end_link_drag(Some(input(b, 0))),
+            Err(EditorError::DuplicateLink {
+                from: output(a, 0),
+                to: input(b, 0),
+            })
+        );
+        assert_eq!(editor.link_drag_preview(), Some(preview));
+        assert_eq!(editor.link_count(), 1);
+
+        // Cancel is the explicit way to drop a failed/aborted drag.
+        assert_eq!(editor.end_link_drag(None), Ok(None));
+        assert_eq!(editor.link_drag_preview(), None);
+        assert_eq!(editor.link_count(), 1);
+
+        // A->B exists; dragging B output back to A input must detect the cycle but keep drag.
         editor
             .begin_link_drag(output(b, 0), [200.0, 200.0])
             .expect("begin");
+        let preview_b = editor.link_drag_preview().expect("preview b");
         assert_eq!(
             editor.end_link_drag(Some(input(a, 0))),
             Err(EditorError::CycleDetected)
         );
+        assert_eq!(editor.link_drag_preview(), Some(preview_b));
         assert_eq!(editor.link_count(), 1);
-        assert_eq!(editor.end_link_drag(None), Err(EditorError::NoActiveDrag));
+        assert_eq!(editor.end_link_drag(None), Ok(None));
     }
 
     #[test]

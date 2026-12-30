@@ -3523,27 +3523,46 @@ impl UiMemory {
         self.widgets
             .retain(|_, state| state.last_seen_frame >= cutoff);
         if let Some(hovered) = self.hovered {
-            if !self.widgets.contains_key(&hovered) {
+            let stale = self
+                .widgets
+                .get(&hovered)
+                .map_or(true, |state| state.last_seen_frame != self.frame);
+            if stale {
                 self.hovered = None;
             }
         }
         if let Some(pressed) = self.pressed {
-            if !self.widgets.contains_key(&pressed) {
+            let stale = self
+                .widgets
+                .get(&pressed)
+                .map_or(true, |state| state.last_seen_frame != self.frame);
+            if stale {
                 self.pressed = None;
             }
         }
         if let Some(focused) = self.focused {
-            if !self.widgets.contains_key(&focused) {
+            let stale = self
+                .widgets
+                .get(&focused)
+                .map_or(true, |state| state.last_seen_frame != self.frame);
+            if stale {
                 self.focused = None;
             }
         }
         if let Some(drag) = self.drag {
-            if !self.widgets.contains_key(&drag.widget) {
+            let stale = self
+                .widgets
+                .get(&drag.widget)
+                .map_or(true, |state| state.last_seen_frame != self.frame);
+            if stale {
                 self.drag = None;
             }
         }
-        self.captures
-            .retain(|_, capture| self.widgets.contains_key(&capture.widget));
+        self.captures.retain(|_, capture| {
+            self.widgets
+                .get(&capture.widget)
+                .is_some_and(|state| state.last_seen_frame == self.frame)
+        });
         Ok(())
     }
 

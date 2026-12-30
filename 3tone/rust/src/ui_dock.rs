@@ -3093,7 +3093,11 @@ mod tests {
         }
         let json_error = DockError::Json(json::JsonError::Type);
         assert!(json_error.source().is_some());
-        assert!(json_error.to_string().contains("unexpected JSON type"));
+        let json_text = json_error.to_string();
+        assert!(json_text.contains("неожиданный тип JSON"));
+        assert!(json_text
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
         let parsed = DockLayout::from_json_str("{").unwrap_err();
         assert!(matches!(parsed, DockError::Json(_)));
         assert!(StdError::source(&parsed).is_some());

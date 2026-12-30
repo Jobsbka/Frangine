@@ -1086,6 +1086,9 @@ impl Ui {
         }
     }
 
+    // Activation uses KeyDown edges from UiInput. UiInput currently has no repeat flag,
+    // so every Enter/Space KeyDown activates the focused widget; modifier keys do not
+    // suppress activation (single-primary-pointer keyboard policy, deterministic).
     fn key_activated(&self) -> bool {
         self.key_downs
             .iter()
@@ -2408,5 +2411,76 @@ mod tests {
         let _ = active.button("a", button_rect, true).unwrap();
         assert_valid(&active);
         active.end_frame().unwrap();
+    }
+
+    #[test]
+    fn disappeared_focused_widget_does_not_keep_stale_focus_on_tab() {
+        let mut ui = Ui::with_default_theme();
+        let rect_a = Rect::new(Vec2::new(10.0, 10.0), Vec2::new(90.0, 40.0)).unwrap();
+        let rect_b = Rect::new(Vec2::new(10.0, 60.0), Vec2::new(90.0, 90.0)).unwrap();
+
+        ui.begin_frame(&empty_input()).unwrap();
+        let _ = ui.button("a", rect_a, true).unwrap();
+        let _ = ui.button("b", rect_b, true).unwrap();
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&key_input(KeyCode::Tab, Modifiers::empty()))
+            .unwrap();
+        let a2 = ui.button("a", rect_a, true).unwrap();
+        let b2 = ui.button("b", rect_b, true).unwrap();
+        assert!(a2.focused());
+        assert!(!b2.focused());
+        ui.end_frame().unwrap();
+
+        // Frame without the focused widget: focus must not remain stale.
+        ui.begin_frame(&empty_input()).unwrap();
+        let _ = ui.button("b", rect_b, true).unwrap();
+        ui.end_frame().unwrap();
+        assert_eq!(ui.memory().focused(), None);
+
+        // Tab should move through the actual current order, not revive stale id.
+        ui.begin_frame(&key_input(KeyCode::Tab, Modifiers::empty()))
+            .unwrap();
+        let b3 = ui.button("b", rect_b, true).unwrap();
+        assert!(b3.focused());
+        assert_eq!(ui.memory().focused(), Some(b3.id));
+        ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn key_activation_uses_keydown_and_does_not_require_pointer() {
+        let mut ui = Ui::with_default_theme();
+        let rect = Rect::new(Vec2::new(10.0, 10.0), Vec2::new(90.0, 40.0)).unwrap();
+        ui.begin_frame(&empty_input()).unwrap();
+        let _ = ui.button("a", rect, true).unwrap();
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&key_input(KeyCode::Tab, Modifiers::empty()))
+            .unwrap();
+        let focused = ui.button("a", rect, true).unwrap();
+        assert!(focused.focused());
+        ui.end_frame().unwrap();
+
+        // Enter activates focused widget; no pointer events.
+        ui.begin_frame(&key_input(KeyCode::Enter, Modifiers::empty()))
+            .unwrap();
+        let activated = ui.button("a", rect, true).unwrap();
+        assert!(activated.clicked());
+        assert!(activated.focused());
+        ui.end_frame().unwrap();
+
+        // Space also activates focused widget.
+        ui.begin_frame(&key_input(KeyCode::Space, Modifiers::empty()))
+            .unwrap();
+        let activated_space = ui.button("a", rect, true).unwrap();
+        assert!(activated_space.clicked());
+        ui.end_frame().unwrap();
+
+        // Modifiers are currently not part of activation filtering (UiInput has no repeat flag).
+        ui.begin_frame(&key_input(KeyCode::Enter, Modifiers::CTRL))
+            .unwrap();
+        let activated_ctrl = ui.button("a", rect, true).unwrap();
+        assert!(activated_ctrl.clicked());
+        ui.end_frame().unwrap();
     }
 }
