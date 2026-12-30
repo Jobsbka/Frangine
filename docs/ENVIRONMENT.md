@@ -121,6 +121,21 @@
   использовать GitHub-аккаунт для GitHub Models бессмысленно; для
   бесплатных моделей — OpenCode free (per-model), OpenRouter free (VPN),
   Groq (подключён), Z.AI (подключён).
+- **Google AI Studio / Gemini (проверено 30.12.2026 16:53–16:56):** владелец
+  переключил VPN (Эстония/Польша; `ipinfo.io` показал IP `164.138.8.2`,
+  Warsaw, PL) и премиум; `https://aistudio.google.com/apikey` открылся.
+  Через Google-аккаунт `zorguskimp@gmail.com` создан API-ключ `3tone`
+  (`AQ.Ab8RN6...`, 53 символа), сохранён ВНЕ репозитория в
+  `~/.config/opencode/gemini-key.txt`; провайдер `gemini` добавлен в
+  `~/.config/opencode/opencode.json` (OpenAI-compatible, baseURL
+  `https://generativelanguage.googleapis.com/v1beta/openai/`). Прямой
+  `generateContent` и OpenAI-compatible `chat/completions` работают:
+  `gemini-3.5-flash-lite` и `gemini-flash-lite-latest` — `OK`
+  (`gemini-2.5-flash`/`gemini-2.0-flash` — 404 «no longer available»,
+  `gemini-3.8-flash` — таймаут/503, `gemini-flash-latest` — 503 overloaded).
+  В каталоге OpenCode: `gemini/gemini-3.5-flash-lite`,
+  `gemini/gemini-flash-lite-latest`, `gemini/gemini-3.8-flash` (free tier AI
+  Studio). Бесплатный лимит/регион может меняться; ключ не коммитить.
 - **Публичный репозиторий:** `https://github.com/Jobsbka/Frangine` уже
   **public** (`visibility=public`), `origin/main` синхронизируется с
   локальным main (на 30.12.2026 15:40 — `9b502e7`); поэтому бесплатный
