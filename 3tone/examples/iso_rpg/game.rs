@@ -7,15 +7,22 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use threetone::dialogue::DialogueOutcome;
 use threetone::dialogue::{
     DialogueError, DialogueEvent, DialogueGraph, DialogueSession, DialogueState,
 };
+use threetone::ga::Motor;
 #[cfg(test)]
 use threetone::iso_world::find_path;
-use threetone::iso_world::{EntityId, EntityKind, InteractKind, IsoError, IsoWorld, Tile, TileMap};
+use threetone::iso_world::{
+    Entity, EntityId, EntityKind, InteractKind, IsoError, IsoWorld, Tile, TileMap,
+};
+use threetone::json::{self, Value as JsonValue};
 
 /// Height of the village map in tiles.
 pub const MAP_HEIGHT: usize = 12;
@@ -27,6 +34,30 @@ pub const PLAYER_SPEED: f32 = 2.8;
 pub const STEP_DISTANCE: f32 = 0.55;
 /// How long a toast message stays visible, in seconds.
 pub const MESSAGE_DURATION: f32 = 3.2;
+/// Save file schema version written by [`Game::to_save_json`].
+pub const SAVE_SCHEMA_VERSION: u64 = 1;
+/// Environment variable overriding the default save file path.
+pub const SAVE_ENV_VAR: &str = "THREETONE_ISO_RPG_SAVE";
+/// Default save file name inside the system temporary directory.
+pub const SAVE_FILE_NAME: &str = "3tone_iso_rpg_save.json";
+const MAX_SAVE_FILE_ENTRIES: usize = 128;
+const MAX_SAVE_FLAGS: usize = 256;
+const MAX_SAVE_NAME_CHARS: usize = 64;
+const MAX_SAVE_INTEGER: f64 = 9_007_199_254_740_992.0;
+const MAX_SAFE_SAVE_STEPS: u64 = 9_007_199_254_740_992;
+
+/// Resolve the deterministic save path: `THREETONE_ISO_RPG_SAVE` when set and
+/// non-empty, otherwise `<temp_dir>/3tone_iso_rpg_save.json`.
+#[must_use]
+pub fn default_save_path() -> PathBuf {
+    if let Ok(value) = std::env::var(SAVE_ENV_VAR) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::temp_dir().join(SAVE_FILE_NAME)
+}
 
 /// ASCII map rows (`y = 0` is the first row). The vertical fence at `x = 8`
 /// separates the village from the moon garden; the only passage is the door
@@ -381,6 +412,113 @@ impl From<DialogueError> for GameError {
     }
 }
 
+/// Typed save/load errors with Russian user-facing messages.
+#[derive(Clone, Debug)]
+pub enum SaveError {
+    /// The save file does not exist.
+    NotFound(String),
+    /// Reading or writing the save file failed.
+    Io(String),
+    /// The file is not valid strict JSON.
+    Json(String),
+    /// The save file has a different schema version.
+    UnsupportedVersion(u64),
+    /// A JSON object contains a field not defined by the save schema.
+    UnknownField {
+        /// Object context.
+        context: String,
+        /// Unexpected field name.
+        field: String,
+    },
+    /// A required field is absent.
+    MissingField {
+        /// Object context.
+        context: String,
+        /// Missing field name.
+        field: String,
+    },
+    /// A field has the wrong JSON type.
+    InvalidType {
+        /// Field path.
+        field: String,
+        /// Expected type description.
+        expected: &'static str,
+    },
+    /// A field value is outside its allowed range or malformed.
+    InvalidValue {
+        /// Field path.
+        field: String,
+        /// Russian reason.
+        reason: String,
+    },
+    /// A saved entity state is not valid for the game.
+    InvalidEntity {
+        /// Entity label.
+        entity: String,
+        /// Russian reason.
+        reason: String,
+    },
+    /// A saved entity position is out of bounds, blocked, or invalid.
+    InvalidPosition {
+        /// Entity label.
+        entity: String,
+        /// Russian reason.
+        reason: String,
+    },
+    /// Saved fields contradict each other or the game invariants.
+    InvalidState(String),
+    /// A collection exceeds its schema limit.
+    LimitExceeded {
+        /// Collection context.
+        context: String,
+        /// Actual number of entries.
+        count: usize,
+        /// Allowed maximum.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "сохранение не найдено: {path}"),
+            Self::Io(reason) => write!(f, "ошибка файла сохранения: {reason}"),
+            Self::Json(reason) => write!(f, "некорректный JSON сохранения: {reason}"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "неподдерживаемая версия сохранения: {version}")
+            }
+            Self::UnknownField { context, field } => {
+                write!(f, "неизвестное поле «{field}» в {context}")
+            }
+            Self::MissingField { context, field } => {
+                write!(f, "отсутствует поле «{field}» в {context}")
+            }
+            Self::InvalidType { field, expected } => {
+                write!(f, "поле «{field}» должно иметь тип: {expected}")
+            }
+            Self::InvalidValue { field, reason } => {
+                write!(f, "некорректное значение поля «{field}»: {reason}")
+            }
+            Self::InvalidEntity { entity, reason } => {
+                write!(f, "некорректная сущность «{entity}»: {reason}")
+            }
+            Self::InvalidPosition { entity, reason } => {
+                write!(f, "некорректная позиция сущности «{entity}»: {reason}")
+            }
+            Self::InvalidState(reason) => {
+                write!(f, "некорректное состояние сохранения: {reason}")
+            }
+            Self::LimitExceeded {
+                context,
+                count,
+                limit,
+            } => write!(f, "превышен лимит {context}: {count} > {limit}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
 /// Game event consumed by audio, particles and HUD toasts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GameEvent {
@@ -495,6 +633,7 @@ pub struct Game {
     quest_started_announced: bool,
     quest_completed_announced: bool,
     victory_announced: bool,
+    started: bool,
 }
 
 impl Game {
@@ -547,6 +686,7 @@ impl Game {
             quest_started_announced: false,
             quest_completed_announced: false,
             victory_announced: false,
+            started: false,
         })
     }
 
@@ -556,9 +696,15 @@ impl Game {
         Ok(())
     }
 
-    /// Return to the main menu with a fresh world.
-    pub fn go_to_menu(&mut self) -> Result<(), GameError> {
-        self.restart()
+    /// Return to the main menu while preserving the current world and quest
+    /// progress (so the menu can save it and the cat preview stays in context).
+    pub fn go_to_menu(&mut self) {
+        if self.phase == Phase::Dialogue {
+            self.dialogue_session = None;
+            self.dialogue_graph_id.clear();
+        }
+        self.phase = Phase::Menu;
+        self.player_moving = false;
     }
 
     /// Leave the menu and start exploring. Returns `true` on a transition.
@@ -566,10 +712,36 @@ impl Game {
         if self.phase == Phase::Menu {
             self.phase = Phase::Playing;
             self.player_moving = false;
+            self.started = true;
             true
         } else {
             false
         }
+    }
+
+    /// Whether there is a started session to save (a fresh title menu has
+    /// nothing to save and reports «Нечего сохранять»).
+    #[must_use]
+    pub fn has_saveable_progress(&self) -> bool {
+        self.started
+            || self.phase != Phase::Menu
+            || self.quest_stage > 0
+            || self.steps_count > 0
+            || self.elapsed_time > 0.0
+            || self.inventory_count("key") > 0
+            || self.inventory_count("crystal") > 0
+            || self.inventory_count("herb") > 0
+    }
+
+    /// Show a toast/status message in the HUD.
+    pub fn show_message(&mut self, text: &str) {
+        self.set_message(text);
+    }
+
+    /// Resolve the save path (`THREETONE_ISO_RPG_SAVE` or temp file).
+    #[must_use]
+    pub fn default_save_path() -> PathBuf {
+        default_save_path()
     }
 
     /// Pause free exploration. Returns `true` on a transition.
@@ -1145,6 +1317,550 @@ impl Game {
         }
         Ok(())
     }
+
+    /// Serialize the complete gameplay state to deterministic schema-1 JSON.
+    ///
+    /// The saved state is independent of the current UI phase: loading always
+    /// restores an active [`Phase::Playing`] session.
+    pub fn to_save_json(&self) -> Result<String, SaveError> {
+        let mut root = JsonValue::object();
+        insert_save_field(
+            &mut root,
+            "version",
+            save_number(SAVE_SCHEMA_VERSION as f64, "version")?,
+        )?;
+        let entity_fields = [
+            ("player", self.player_id),
+            ("elder", self.elder_id),
+            ("herbalist", self.herbalist_id),
+            ("door", self.door_id),
+            ("crystal", self.crystal_id),
+        ];
+        for (key, id) in entity_fields {
+            let entity = self
+                .world
+                .entity(id)
+                .ok_or_else(|| SaveError::InvalidEntity {
+                    entity: key.to_owned(),
+                    reason: "сущность отсутствует в мире".to_owned(),
+                })?;
+            insert_save_field(&mut root, key, entity_to_save_value(entity)?)?;
+        }
+        insert_save_field(&mut root, "door_open", JsonValue::Bool(self.is_door_open()))?;
+        insert_save_field(
+            &mut root,
+            "inventory",
+            inventory_to_save_value(&self.inventory)?,
+        )?;
+        insert_save_field(&mut root, "flags", flags_to_save_value(&self.flags)?)?;
+        insert_save_field(
+            &mut root,
+            "quest_stage",
+            save_number(f64::from(self.quest_stage), "quest_stage")?,
+        )?;
+        if self.steps_count > MAX_SAFE_SAVE_STEPS {
+            return Err(SaveError::InvalidValue {
+                field: "steps".to_owned(),
+                reason: "слишком большое число шагов".to_owned(),
+            });
+        }
+        insert_save_field(
+            &mut root,
+            "steps",
+            save_number(self.steps_count as f64, "steps")?,
+        )?;
+        insert_save_field(
+            &mut root,
+            "elapsed",
+            save_number(f64::from(self.elapsed_time), "elapsed")?,
+        )?;
+        json::to_string_pretty(&root).map_err(|error| SaveError::Json(error.to_string()))
+    }
+
+    /// Write [`Self::to_save_json`] to `path` (creating parent directories).
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), SaveError> {
+        let path = path.as_ref();
+        let text = self.to_save_json()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| SaveError::Io(format!("{}: {error}", parent.display())))?;
+            }
+        }
+        fs::write(path, text.as_bytes())
+            .map_err(|error| SaveError::Io(format!("{}: {error}", path.display())))
+    }
+
+    /// Parse a schema-1 save document into a fresh [`Phase::Playing`] game.
+    ///
+    /// Validation is transactional: on any error no game state is produced.
+    pub fn from_save_json(text: &str) -> Result<Self, SaveError> {
+        let root = json::parse(text).map_err(|error| SaveError::Json(error.to_string()))?;
+        if root.as_object().is_none() {
+            return Err(SaveError::InvalidType {
+                field: "сохранение".to_owned(),
+                expected: "объект",
+            });
+        }
+        let version_value = required_field(&root, "version", "сохранение")?;
+        let version = parse_u64(version_value, "version")?;
+        if version != SAVE_SCHEMA_VERSION {
+            return Err(SaveError::UnsupportedVersion(version));
+        }
+        check_object_keys(
+            &root,
+            &[
+                "version",
+                "player",
+                "elder",
+                "herbalist",
+                "door",
+                "crystal",
+                "door_open",
+                "inventory",
+                "flags",
+                "quest_stage",
+                "steps",
+                "elapsed",
+            ],
+            "сохранение",
+        )?;
+        let player = parse_saved_entity(&root, "player")?;
+        let elder = parse_saved_entity(&root, "elder")?;
+        let herbalist = parse_saved_entity(&root, "herbalist")?;
+        let door = parse_saved_entity(&root, "door")?;
+        let crystal = parse_saved_entity(&root, "crystal")?;
+        let door_open = parse_bool(
+            required_field(&root, "door_open", "сохранение")?,
+            "door_open",
+        )?;
+        let inventory = parse_inventory(required_field(&root, "inventory", "сохранение")?)?;
+        let flags = parse_flags(required_field(&root, "flags", "сохранение")?)?;
+        let quest_stage = parse_u32(
+            required_field(&root, "quest_stage", "сохранение")?,
+            "quest_stage",
+        )?;
+        if quest_stage > 3 {
+            return Err(SaveError::InvalidValue {
+                field: "quest_stage".to_owned(),
+                reason: "стадия квеста должна быть в диапазоне 0..=3".to_owned(),
+            });
+        }
+        let steps = parse_u64(required_field(&root, "steps", "сохранение")?, "steps")?;
+        let elapsed = parse_f32(required_field(&root, "elapsed", "сохранение")?, "elapsed")?;
+        if !elapsed.is_finite() || !(0.0..=1.0e8).contains(&elapsed) {
+            return Err(SaveError::InvalidValue {
+                field: "elapsed".to_owned(),
+                reason: "время должно быть конечным и в диапазоне 0..=1e8".to_owned(),
+            });
+        }
+        for (label, entity) in [
+            ("player", &player),
+            ("elder", &elder),
+            ("herbalist", &herbalist),
+            ("door", &door),
+        ] {
+            if !entity.active {
+                return Err(SaveError::InvalidEntity {
+                    entity: label.to_owned(),
+                    reason: "обязательная сущность не может быть неактивной".to_owned(),
+                });
+            }
+        }
+
+        let flag = |name: &str| flags.get(name).copied().unwrap_or(false);
+        let crystal_count = inventory.get("crystal").copied().unwrap_or(0);
+        for item in ["key", "crystal", "herb"] {
+            if inventory.get(item).copied().unwrap_or(0) > 1 {
+                return Err(SaveError::InvalidValue {
+                    field: format!("inventory.{item}"),
+                    reason: "количество уникального предмета не может превышать 1".to_owned(),
+                });
+            }
+        }
+        if crystal.active && crystal_count > 0 {
+            return Err(SaveError::InvalidState(
+                "кристалл одновременно активен в мире и лежит в сумке".to_owned(),
+            ));
+        }
+        if !crystal.active && crystal_count == 0 && quest_stage < 3 {
+            return Err(SaveError::InvalidState(
+                "неактивный кристалл отсутствует в сумке до завершения квеста".to_owned(),
+            ));
+        }
+        if flag("quest_complete") && quest_stage != 3 {
+            return Err(SaveError::InvalidState(
+                "флаг quest_complete требует стадию квеста 3".to_owned(),
+            ));
+        }
+        if quest_stage == 3 && !flag("quest_complete") {
+            return Err(SaveError::InvalidState(
+                "стадия 3 требует флаг quest_complete".to_owned(),
+            ));
+        }
+        if quest_stage == 3 && crystal_count > 0 {
+            return Err(SaveError::InvalidState(
+                "завершённый квест не может хранить кристалл в сумке".to_owned(),
+            ));
+        }
+        if quest_stage == 2 && crystal_count == 0 {
+            return Err(SaveError::InvalidState(
+                "стадия 2 требует кристалл в сумке".to_owned(),
+            ));
+        }
+        if quest_stage == 1 && !flag("quest_started") {
+            return Err(SaveError::InvalidState(
+                "стадия 1 требует флаг quest_started".to_owned(),
+            ));
+        }
+
+        let mut game = Game::new()
+            .map_err(|error| SaveError::InvalidState(format!("не удалось создать мир: {error}")))?;
+        if door_open {
+            game.world
+                .open_door(DOOR_TILE.0, DOOR_TILE.1)
+                .map_err(|error| SaveError::InvalidState(format!("дверь карты: {error}")))?;
+        }
+        let placements = [
+            ("player", game.player_id, &player),
+            ("elder", game.elder_id, &elder),
+            ("herbalist", game.herbalist_id, &herbalist),
+            ("door", game.door_id, &door),
+            ("crystal", game.crystal_id, &crystal),
+        ];
+        for (label, id, saved) in placements {
+            game.world
+                .set_entity_position(id, saved.position)
+                .map_err(|error| SaveError::InvalidPosition {
+                    entity: label.to_owned(),
+                    reason: error.to_string(),
+                })?;
+            let entity = game
+                .world
+                .entity_mut(id)
+                .ok_or_else(|| SaveError::InvalidEntity {
+                    entity: label.to_owned(),
+                    reason: "сущность отсутствует после создания мира".to_owned(),
+                })?;
+            entity.facing = Motor::rotation([0.0, 1.0, 0.0], saved.yaw).map_err(|error| {
+                SaveError::InvalidValue {
+                    field: format!("{label}.yaw"),
+                    reason: format!("некорректный поворот: {error}"),
+                }
+            })?;
+            entity.active = saved.active;
+        }
+
+        game.inventory = inventory;
+        game.flags = flags;
+        game.quest_stage = quest_stage;
+        game.steps_count = steps;
+        game.elapsed_time = elapsed;
+        game.walk_distance = 0.0;
+        game.player_moving = false;
+        game.event_queue.clear();
+        game.message.clear();
+        game.message_time_left = 0.0;
+        game.dialogue_session = None;
+        game.dialogue_graph_id.clear();
+        game.quest_started_announced = game.flag("quest_started");
+        game.quest_completed_announced = game.flag("quest_complete");
+        game.victory_announced = false;
+        game.phase = Phase::Playing;
+        game.started = true;
+        Ok(game)
+    }
+
+    /// Read and parse a save file into a fresh [`Phase::Playing`] game.
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SaveError> {
+        let text = read_save_file(path.as_ref())?;
+        Self::from_save_json(&text)
+    }
+
+    /// Transactionally replace this game with a parsed save document.
+    #[cfg(test)]
+    pub fn restore_from_save_json(&mut self, text: &str) -> Result<(), SaveError> {
+        let loaded = Self::from_save_json(text)?;
+        *self = loaded;
+        Ok(())
+    }
+
+    /// Transactionally replace this game with a save file. On error the
+    /// current game (and phase/menu) is left unchanged.
+    pub fn restore_from_path(&mut self, path: impl AsRef<Path>) -> Result<(), SaveError> {
+        let loaded = Self::load_from_path(path)?;
+        *self = loaded;
+        Ok(())
+    }
+}
+
+fn read_save_file(path: &Path) -> Result<String, SaveError> {
+    fs::read_to_string(path).map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            SaveError::NotFound(path.display().to_string())
+        } else {
+            SaveError::Io(format!("{}: {error}", path.display()))
+        }
+    })
+}
+
+fn insert_save_field(object: &mut JsonValue, key: &str, value: JsonValue) -> Result<(), SaveError> {
+    object
+        .insert(key, value)
+        .map_err(|error| SaveError::Json(error.to_string()))
+}
+
+fn save_number(value: f64, field: &str) -> Result<JsonValue, SaveError> {
+    JsonValue::number(value).map_err(|_| SaveError::InvalidValue {
+        field: field.to_owned(),
+        reason: "значение должно быть конечным числом".to_owned(),
+    })
+}
+
+fn entity_to_save_value(entity: &Entity) -> Result<JsonValue, SaveError> {
+    let mut object = JsonValue::object();
+    let positions = entity
+        .position
+        .iter()
+        .map(|value| save_number(f64::from(*value), "entity.position"))
+        .collect::<Result<Vec<_>, _>>()?;
+    insert_save_field(&mut object, "position", JsonValue::Array(positions))?;
+    let yaw = entity.facing_yaw();
+    let yaw = if yaw == 0.0 { 0.0 } else { yaw };
+    insert_save_field(
+        &mut object,
+        "yaw",
+        save_number(f64::from(yaw), "entity.yaw")?,
+    )?;
+    insert_save_field(&mut object, "active", JsonValue::Bool(entity.active))?;
+    Ok(object)
+}
+
+fn inventory_to_save_value(inventory: &BTreeMap<String, u32>) -> Result<JsonValue, SaveError> {
+    let mut object = JsonValue::object();
+    for (name, count) in inventory {
+        validate_save_name(name, "inventory")?;
+        insert_save_field(
+            &mut object,
+            name,
+            save_number(f64::from(*count), "inventory")?,
+        )?;
+    }
+    Ok(object)
+}
+
+fn flags_to_save_value(flags: &BTreeMap<String, bool>) -> Result<JsonValue, SaveError> {
+    let mut object = JsonValue::object();
+    for (name, value) in flags {
+        validate_save_name(name, "flags")?;
+        insert_save_field(&mut object, name, JsonValue::Bool(*value))?;
+    }
+    Ok(object)
+}
+
+fn check_object_keys(value: &JsonValue, allowed: &[&str], context: &str) -> Result<(), SaveError> {
+    let entries = value.as_object().ok_or_else(|| SaveError::InvalidType {
+        field: context.to_owned(),
+        expected: "объект",
+    })?;
+    for (key, _) in entries {
+        if !allowed.contains(&key.as_str()) {
+            return Err(SaveError::UnknownField {
+                context: context.to_owned(),
+                field: key.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn required_field<'a>(
+    value: &'a JsonValue,
+    key: &str,
+    context: &str,
+) -> Result<&'a JsonValue, SaveError> {
+    value.get(key).ok_or_else(|| SaveError::MissingField {
+        context: context.to_owned(),
+        field: key.to_owned(),
+    })
+}
+
+fn parse_bool(value: &JsonValue, field: &str) -> Result<bool, SaveError> {
+    match value {
+        JsonValue::Bool(value) => Ok(*value),
+        _ => Err(SaveError::InvalidType {
+            field: field.to_owned(),
+            expected: "логическое значение",
+        }),
+    }
+}
+
+fn parse_u64(value: &JsonValue, field: &str) -> Result<u64, SaveError> {
+    match value {
+        JsonValue::Number(number)
+            if number.is_finite()
+                && *number >= 0.0
+                && *number <= MAX_SAVE_INTEGER
+                && number.fract() == 0.0 =>
+        {
+            Ok(*number as u64)
+        }
+        JsonValue::Number(_) => Err(SaveError::InvalidValue {
+            field: field.to_owned(),
+            reason: "ожидается неотрицательное целое число в безопасном диапазоне".to_owned(),
+        }),
+        _ => Err(SaveError::InvalidType {
+            field: field.to_owned(),
+            expected: "целое число",
+        }),
+    }
+}
+
+fn parse_u32(value: &JsonValue, field: &str) -> Result<u32, SaveError> {
+    let number = parse_u64(value, field)?;
+    u32::try_from(number).map_err(|_| SaveError::InvalidValue {
+        field: field.to_owned(),
+        reason: "значение выходит за диапазон u32".to_owned(),
+    })
+}
+
+fn parse_f32(value: &JsonValue, field: &str) -> Result<f32, SaveError> {
+    let JsonValue::Number(number) = value else {
+        return Err(SaveError::InvalidType {
+            field: field.to_owned(),
+            expected: "число",
+        });
+    };
+    let converted = *number as f32;
+    if !number.is_finite() || !converted.is_finite() {
+        return Err(SaveError::InvalidValue {
+            field: field.to_owned(),
+            reason: "число должно быть конечным".to_owned(),
+        });
+    }
+    Ok(converted)
+}
+
+fn parse_position(value: &JsonValue, field: &str) -> Result<[f32; 3], SaveError> {
+    let array = value.as_array().ok_or_else(|| SaveError::InvalidType {
+        field: field.to_owned(),
+        expected: "массив из трёх чисел",
+    })?;
+    if array.len() != 3 {
+        return Err(SaveError::InvalidValue {
+            field: field.to_owned(),
+            reason: "позиция должна содержать ровно три координаты".to_owned(),
+        });
+    }
+    let mut position = [0.0_f32; 3];
+    for (axis, item) in array.iter().enumerate() {
+        position[axis] = parse_f32(item, &format!("{field}[{axis}]"))?;
+    }
+    Ok(position)
+}
+
+struct SavedEntity {
+    position: [f32; 3],
+    yaw: f32,
+    active: bool,
+}
+
+fn parse_saved_entity(root: &JsonValue, key: &str) -> Result<SavedEntity, SaveError> {
+    let context = format!("сущность «{key}»");
+    let value = required_field(root, key, "сохранение")?;
+    check_object_keys(value, &["position", "yaw", "active"], &context)?;
+    let position = parse_position(
+        required_field(value, "position", &context)?,
+        &format!("{key}.position"),
+    )?;
+    let yaw = parse_f32(
+        required_field(value, "yaw", &context)?,
+        &format!("{key}.yaw"),
+    )?;
+    if yaw.abs() > 1.0e6 {
+        return Err(SaveError::InvalidValue {
+            field: format!("{key}.yaw"),
+            reason: "поворот вне допустимого диапазона".to_owned(),
+        });
+    }
+    let active = parse_bool(
+        required_field(value, "active", &context)?,
+        &format!("{key}.active"),
+    )?;
+    Ok(SavedEntity {
+        position,
+        yaw,
+        active,
+    })
+}
+
+fn validate_save_name(name: &str, context: &str) -> Result<(), SaveError> {
+    if name.is_empty()
+        || name.chars().count() > MAX_SAVE_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(SaveError::InvalidValue {
+            field: context.to_owned(),
+            reason: format!(
+                "имя должно быть непустым, без управляющих символов и не длиннее {MAX_SAVE_NAME_CHARS} символов"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn parse_inventory(value: &JsonValue) -> Result<BTreeMap<String, u32>, SaveError> {
+    let entries = value.as_object().ok_or_else(|| SaveError::InvalidType {
+        field: "inventory".to_owned(),
+        expected: "объект",
+    })?;
+    if entries.len() > MAX_SAVE_FILE_ENTRIES {
+        return Err(SaveError::LimitExceeded {
+            context: "предметов инвентаря".to_owned(),
+            count: entries.len(),
+            limit: MAX_SAVE_FILE_ENTRIES,
+        });
+    }
+    let mut inventory = BTreeMap::new();
+    for (name, item) in entries {
+        validate_save_name(name, &format!("inventory.{name}"))?;
+        let count = parse_u32(item, &format!("inventory.{name}"))?;
+        let limit = match name.as_str() {
+            "key" | "crystal" | "herb" => 1,
+            "gold" => 1_000_000_000,
+            _ => 1_000_000,
+        };
+        if count > limit {
+            return Err(SaveError::InvalidValue {
+                field: format!("inventory.{name}"),
+                reason: format!("количество не может превышать {limit}"),
+            });
+        }
+        inventory.insert(name.clone(), count);
+    }
+    inventory.entry("gold".to_owned()).or_insert(0);
+    Ok(inventory)
+}
+
+fn parse_flags(value: &JsonValue) -> Result<BTreeMap<String, bool>, SaveError> {
+    let entries = value.as_object().ok_or_else(|| SaveError::InvalidType {
+        field: "flags".to_owned(),
+        expected: "объект",
+    })?;
+    if entries.len() > MAX_SAVE_FLAGS {
+        return Err(SaveError::LimitExceeded {
+            context: "флагов".to_owned(),
+            count: entries.len(),
+            limit: MAX_SAVE_FLAGS,
+        });
+    }
+    let mut flags = BTreeMap::new();
+    for (name, flag) in entries {
+        validate_save_name(name, &format!("flags.{name}"))?;
+        let flag = parse_bool(flag, &format!("flags.{name}"))?;
+        flags.insert(name.clone(), flag);
+    }
+    Ok(flags)
 }
 
 fn build_world(tile_map: TileMap) -> Result<IsoWorld, GameError> {
@@ -2076,5 +2792,277 @@ mod tests {
         assert_eq!(events, vec![GameEvent::QuestStarted]);
         assert_eq!(game.quest_stage(), 1);
         assert!(game.flag("quest_started"));
+    }
+
+    fn assert_same_playing_state(left: &Game, right: &Game) {
+        assert_eq!(left.phase(), Phase::Playing);
+        assert_eq!(right.phase(), Phase::Playing);
+        for (left_id, right_id) in [
+            (left.player_id(), right.player_id()),
+            (left.elder_id(), right.elder_id()),
+            (left.herbalist_id(), right.herbalist_id()),
+            (left.door_id(), right.door_id()),
+            (left.crystal_id(), right.crystal_id()),
+        ] {
+            let a = left.world().entity(left_id).expect("left entity");
+            let b = right.world().entity(right_id).expect("right entity");
+            for axis in 0..3 {
+                assert!(
+                    (a.position[axis] - b.position[axis]).abs() < 1.0e-4,
+                    "position mismatch on axis {axis}: {:?} vs {:?}",
+                    a.position,
+                    b.position
+                );
+            }
+            assert_eq!(a.active, b.active, "entity active mismatch");
+            let dyaw = (a.facing_yaw() - b.facing_yaw()).abs();
+            let wrapped = dyaw.min(std::f32::consts::TAU - dyaw);
+            assert!(wrapped < 1.0e-3, "yaw mismatch {dyaw}");
+        }
+        assert_eq!(left.is_door_open(), right.is_door_open());
+        assert_eq!(left.is_crystal_available(), right.is_crystal_available());
+        assert_eq!(left.inventory, right.inventory);
+        assert_eq!(left.flags, right.flags);
+        assert_eq!(left.quest_stage(), right.quest_stage());
+        assert_eq!(left.steps_count(), right.steps_count());
+        assert!(
+            (left.elapsed_time() - right.elapsed_time()).abs() < 1.0e-5,
+            "elapsed mismatch {} vs {}",
+            left.elapsed_time(),
+            right.elapsed_time()
+        );
+        assert_eq!(left.bag_text(), right.bag_text());
+        assert_eq!(left.quest_text(), right.quest_text());
+        assert_eq!(left.interaction_hint(), right.interaction_hint());
+    }
+
+    #[test]
+    fn menu_starts_first_has_no_progress_and_menu_preserves_session() {
+        let mut game = Game::new().expect("game");
+        assert_eq!(game.phase(), Phase::Menu);
+        assert!(!game.has_saveable_progress());
+        // A save document can always be produced, and loads into Playing.
+        let fresh_json = game.to_save_json().expect("fresh save json");
+        let loaded_fresh = Game::from_save_json(&fresh_json).expect("fresh save loads");
+        assert_eq!(loaded_fresh.phase(), Phase::Playing);
+        assert_eq!(loaded_fresh.quest_stage(), 0);
+        assert!(loaded_fresh.has_saveable_progress());
+
+        assert!(game.start_game());
+        assert!(game.has_saveable_progress());
+        talk_to_elder_accept(&mut game);
+        walk_to(&mut game, [2.5, 0.0, 1.5]);
+        for _ in 0..30 {
+            game.step(1.0 / 60.0, MoveInput::new(1.0, 1.0))
+                .expect("move");
+        }
+        assert_eq!(game.inventory_count("key"), 1);
+        assert!(game.elapsed_time() > 0.0);
+        assert!(game.steps_count() > 0);
+
+        // Returning to the menu preserves the session so it can be saved.
+        game.go_to_menu();
+        assert_eq!(game.phase(), Phase::Menu);
+        assert!(game.has_saveable_progress());
+        assert_eq!(game.inventory_count("key"), 1);
+        assert_eq!(game.quest_stage(), 1);
+        assert!(game.start_game());
+        assert_eq!(game.inventory_count("key"), 1);
+
+        game.restart().expect("restart");
+        assert_eq!(game.phase(), Phase::Menu);
+        assert!(!game.has_saveable_progress());
+        assert_eq!(game.inventory_count("key"), 0);
+        assert_eq!(game.steps_count(), 0);
+        assert_eq!(game.elapsed_time(), 0.0);
+    }
+
+    #[test]
+    fn save_load_round_trip_on_quest_stages_and_continue_to_victory() {
+        let mut game = started_game();
+        talk_to_elder_accept(&mut game);
+        walk_to(&mut game, [2.5, 0.0, 1.5]);
+        for _ in 0..45 {
+            game.step(1.0 / 60.0, MoveInput::new(1.0, 1.0))
+                .expect("walk");
+        }
+        let key_stage_json = game.to_save_json().expect("serialize key stage");
+        assert_eq!(
+            key_stage_json,
+            game.to_save_json().expect("serialize again"),
+            "serialization is deterministic"
+        );
+        assert_eq!(
+            json::parse(&key_stage_json)
+                .expect("valid json")
+                .get("version")
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        let mut loaded = Game::from_save_json(&key_stage_json).expect("load key stage");
+        assert_same_playing_state(&game, &loaded);
+        assert_eq!(loaded.inventory_count("key"), 1);
+        assert!(!loaded.is_door_open());
+        assert!(loaded.is_crystal_available());
+
+        // Continue from the loaded state: open the gate and take the crystal.
+        walk_to(&mut loaded, [7.5, 0.0, 4.5]);
+        loaded.interact().expect("open gate");
+        assert!(loaded.is_door_open());
+        walk_to(&mut loaded, [11.5, 0.0, 8.5]);
+        loaded.interact().expect("take crystal");
+        assert_eq!(loaded.quest_stage(), 2);
+        assert_eq!(loaded.inventory_count("crystal"), 1);
+        assert!(!loaded.is_crystal_available());
+
+        let crystal_stage_json = loaded.to_save_json().expect("serialize crystal stage");
+        let mut crystal_loaded =
+            Game::from_save_json(&crystal_stage_json).expect("load crystal stage");
+        assert_same_playing_state(&loaded, &crystal_loaded);
+        assert_eq!(crystal_loaded.inventory_count("crystal"), 1);
+        assert!(!crystal_loaded.is_crystal_available());
+        assert!(crystal_loaded.is_door_open());
+
+        // Deliver the crystal and finish the quest from the loaded session.
+        finish_elder_delivery(&mut crystal_loaded);
+        assert_eq!(crystal_loaded.phase(), Phase::Victory);
+        assert_eq!(crystal_loaded.inventory_count("crystal"), 0);
+        assert_eq!(crystal_loaded.inventory_count("gold"), 10);
+        assert!(crystal_loaded.flag("quest_complete"));
+        assert_eq!(crystal_loaded.quest_stage(), 3);
+
+        // A completed save loads back into Playing with all flags intact.
+        let completed_json = crystal_loaded.to_save_json().expect("serialize completed");
+        let completed_loaded = Game::from_save_json(&completed_json).expect("load completed");
+        assert_eq!(completed_loaded.phase(), Phase::Playing);
+        assert_eq!(completed_loaded.quest_stage(), 3);
+        assert_eq!(completed_loaded.inventory_count("gold"), 10);
+        assert_eq!(completed_loaded.inventory_count("crystal"), 0);
+        assert!(completed_loaded.flag("quest_complete"));
+        assert!(!completed_loaded.is_crystal_available());
+    }
+
+    #[test]
+    fn save_load_errors_are_typed_russian_and_do_not_mutate_game() {
+        let mut game = started_game();
+        talk_to_elder_accept(&mut game);
+        walk_to(&mut game, [2.5, 0.0, 1.5]);
+        game.step(1.0 / 60.0, MoveInput::new(1.0, 1.0))
+            .expect("step");
+        let snapshot = game.to_save_json().expect("snapshot json");
+        let phase_before = game.phase();
+
+        let missing_path = std::env::temp_dir()
+            .join("opencode")
+            .join("iso_rpg_нет_такого_сохранения_003.json");
+        let missing = Game::load_from_path(&missing_path).expect_err("missing file");
+        assert!(matches!(missing, SaveError::NotFound(_)));
+        assert!(has_cyrillic(&missing.to_string()));
+        let restore_missing = game
+            .restore_from_path(&missing_path)
+            .expect_err("missing restore");
+        assert!(matches!(restore_missing, SaveError::NotFound(_)));
+        assert_eq!(game.phase(), phase_before);
+        assert_eq!(game.to_save_json().expect("unchanged"), snapshot);
+
+        let bad_documents: Vec<(String, fn(&SaveError) -> bool)> = vec![
+            ("{ это не json".to_owned(), |error| {
+                matches!(error, SaveError::Json(_))
+            }),
+            ("{\"version\": 2}".to_owned(), |error| {
+                matches!(error, SaveError::UnsupportedVersion(2))
+            }),
+            ("{}".to_owned(), |error| {
+                matches!(error, SaveError::MissingField { .. })
+            }),
+            ("{\"version\": \"1\"}".to_owned(), |error| {
+                matches!(error, SaveError::InvalidType { .. })
+            }),
+            (
+                "{\"version\": 1, \"unknown_field\": 0}".to_owned(),
+                |error| matches!(error, SaveError::UnknownField { .. }),
+            ),
+            (
+                snapshot.replacen(" \"version\": 1", " \"version\": 1,\n \"unknown\": 0", 1),
+                |error| matches!(error, SaveError::UnknownField { .. }),
+            ),
+            (
+                snapshot.replacen("\"version\": 1", "\"version\": 2", 1),
+                |error| matches!(error, SaveError::UnsupportedVersion(2)),
+            ),
+            (
+                snapshot.replacen("\"elapsed\":", "\"elapsed\": NaN, \"ignored\":", 1),
+                |error| matches!(error, SaveError::Json(_)),
+            ),
+            (snapshot.replacen("\"key\": 1", "\"key\": -1", 1), |error| {
+                matches!(error, SaveError::InvalidValue { .. })
+            }),
+            (snapshot.replace("2.5", "999.0"), |error| {
+                matches!(error, SaveError::InvalidPosition { .. })
+            }),
+        ];
+        for (document, predicate) in bad_documents {
+            let from_result = Game::from_save_json(&document);
+            let error = match from_result {
+                Ok(_) => panic!("document must be rejected"),
+                Err(error) => error,
+            };
+            assert!(predicate(&error), "unexpected error: {error:?} ({error})");
+            assert!(
+                has_cyrillic(&error.to_string()),
+                "error must be Russian: {error}"
+            );
+            let restore_result = game.restore_from_save_json(&document);
+            assert!(restore_result.is_err());
+            assert_eq!(game.phase(), phase_before);
+            assert_eq!(game.to_save_json().expect("still unchanged"), snapshot);
+        }
+
+        // Duplicate keys and non-finite numbers are strict parse errors.
+        assert!(matches!(
+            Game::from_save_json("{\"version\": 1, \"version\": 1}"),
+            Err(SaveError::Json(_))
+        ));
+        assert!(matches!(
+            Game::from_save_json("{\"version\": 1, \"elapsed\": 1e999}"),
+            Err(SaveError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn save_load_cyrillic_path_and_restart_after_load() {
+        let path = std::env::temp_dir()
+            .join("opencode")
+            .join("iso_rpg-лунный-кристалл-сохранение.json");
+        let _ = fs::remove_file(&path);
+        let mut game = started_game();
+        talk_to_elder_accept(&mut game);
+        walk_to(&mut game, [7.5, 0.0, 4.5]);
+        game.interact().expect("open gate");
+        game.step(1.0 / 60.0, MoveInput::new(1.0, 1.0))
+            .expect("step");
+        game.save_to_path(&path).expect("save to cyrillic path");
+        assert!(path.is_file());
+
+        let loaded = Game::load_from_path(&path).expect("load cyrillic path");
+        assert_eq!(loaded.phase(), Phase::Playing);
+        assert_eq!(loaded.inventory_count("key"), 1);
+        assert!(loaded.is_door_open());
+        assert_eq!(loaded.quest_stage(), 1);
+        assert_same_playing_state(&game, &loaded);
+
+        // Transactional restore into another game, then full restart.
+        let mut target = started_game();
+        target.restore_from_path(&path).expect("restore path");
+        assert_eq!(target.inventory_count("key"), 1);
+        assert!(target.is_door_open());
+        target.restart().expect("restart");
+        assert_eq!(target.phase(), Phase::Menu);
+        assert_eq!(target.quest_stage(), 0);
+        assert_eq!(target.inventory_count("key"), 0);
+        assert!(!target.is_door_open());
+        assert!(target.is_crystal_available());
+        assert_eq!(target.player_position(), tile_center(PLAYER_START_TILE));
+        let _ = fs::remove_file(&path);
     }
 }

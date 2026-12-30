@@ -765,6 +765,22 @@ impl Renderer for WglContext {
         self.gl.upload_render_target(handle, width, height)
     }
 
+    fn upload_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        capacity: usize,
+    ) -> Result<(), String> {
+        self.gl.upload_particle_batch(handle, capacity)
+    }
+
+    fn update_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        particles: &[crate::particles::ParticleInstance],
+    ) -> Result<(), String> {
+        self.gl.update_particle_batch(handle, particles)
+    }
+
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         self.gl.release_resource(handle)
     }

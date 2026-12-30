@@ -38,9 +38,12 @@ use audio::{
     EVENT_DOOR_OPEN, EVENT_HERB, EVENT_PICKUP, EVENT_QUEST_COMPLETE, EVENT_QUEST_START, EVENT_STEP,
     EVENT_THANKS, EVENT_UI_CLICK, EVENT_VICTORY,
 };
-use game::{Game, GameEvent, MoveInput, Phase};
+use game::{Game, GameEvent, MoveInput, Phase, SaveError};
 use render_scene::RenderScene;
-use ui_system::{build_ui_input, UiAction, UiMode, UiSystem, VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
+use ui_system::{
+    build_ui_input, UiAction, UiMode, UiSystem, MESSAGE_LOADED, MESSAGE_NOTHING_TO_SAVE,
+    MESSAGE_SAVED, MESSAGE_SAVE_NOT_FOUND, VIEWPORT_HEIGHT, VIEWPORT_WIDTH,
+};
 
 const WINDOW_TITLE: &str = "3Tone: Лунный кристалл — DEMO-003";
 const WINDOW_WIDTH: u32 = VIEWPORT_WIDTH;
@@ -155,8 +158,43 @@ impl IsoRpgApp {
         self.game.notify_ui_click();
         match action {
             UiAction::Play => {
+                self.game
+                    .restart()
+                    .map_err(|error| format!("не удалось начать новую игру: {error}"))?;
                 let _ = self.game.start_game();
+                self.ui_system.clear_status_message();
                 self.accumulator = 0.0;
+            }
+            UiAction::Save => {
+                if self.game.has_saveable_progress() {
+                    let path = Game::default_save_path();
+                    match self.game.save_to_path(&path) {
+                        Ok(()) => self.ui_system.set_status_message(MESSAGE_SAVED),
+                        Err(error) => {
+                            let message = format!("Ошибка сохранения: {error}");
+                            self.ui_system.set_status_message(&message);
+                        }
+                    }
+                } else {
+                    self.ui_system.set_status_message(MESSAGE_NOTHING_TO_SAVE);
+                }
+            }
+            UiAction::Load => {
+                let path = Game::default_save_path();
+                match self.game.restore_from_path(&path) {
+                    Ok(()) => {
+                        self.game.show_message(MESSAGE_LOADED);
+                        self.ui_system.clear_status_message();
+                        self.accumulator = 0.0;
+                    }
+                    Err(SaveError::NotFound(_)) => {
+                        self.ui_system.set_status_message(MESSAGE_SAVE_NOT_FOUND);
+                    }
+                    Err(error) => {
+                        let message = format!("Ошибка загрузки: {error}");
+                        self.ui_system.set_status_message(&message);
+                    }
+                }
             }
             UiAction::ToggleControls => self.ui_system.toggle_controls(),
             UiAction::Quit => quit_process(),
@@ -169,12 +207,12 @@ impl IsoRpgApp {
                     .restart()
                     .map_err(|error| format!("не удалось перезапустить игру: {error}"))?;
                 let _ = self.game.start_game();
+                self.ui_system.clear_status_message();
                 self.accumulator = 0.0;
             }
             UiAction::MainMenu => {
-                self.game
-                    .go_to_menu()
-                    .map_err(|error| format!("не удалось вернуться в главное меню: {error}"))?;
+                self.game.go_to_menu();
+                self.ui_system.clear_status_message();
                 self.accumulator = 0.0;
             }
         }
@@ -221,6 +259,7 @@ impl GameApplication for IsoRpgApp {
     fn on_update(&mut self, delta_seconds: f32, input: &InputSnapshot) -> Result<(), String> {
         let dt = sanitize_dt(delta_seconds);
         self.frame_dt = dt;
+        self.ui_system.tick(dt);
         let ui_input = build_ui_input(input, dt)?;
         self.ui_system.begin_frame(&ui_input)?;
 

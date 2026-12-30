@@ -242,6 +242,22 @@ impl Renderer for ContextRenderer<'_> {
         self.inner.upload_render_target(handle, width, height)
     }
 
+    fn upload_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        capacity: usize,
+    ) -> Result<(), String> {
+        self.inner.upload_particle_batch(handle, capacity)
+    }
+
+    fn update_particle_batch(
+        &mut self,
+        handle: ResourceHandle,
+        particles: &[crate::particles::ParticleInstance],
+    ) -> Result<(), String> {
+        self.inner.update_particle_batch(handle, particles)
+    }
+
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         self.inner.release_resource(handle)
     }
@@ -563,6 +579,100 @@ mod tests {
             error.contains("zero UI viewport"),
             "unexpected error: {error}"
         );
+    }
+
+    struct ParticleGraphics {
+        uploads: usize,
+        updates: usize,
+    }
+
+    impl Renderer for ParticleGraphics {
+        fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn submit(&mut self, _commands: &[DrawCommand]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn end_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_particle_batch(
+            &mut self,
+            _handle: ResourceHandle,
+            capacity: usize,
+        ) -> Result<(), String> {
+            if capacity == 0 {
+                return Err("particle upload rejected".into());
+            }
+            self.uploads = self.uploads.saturating_add(1);
+            Ok(())
+        }
+
+        fn update_particle_batch(
+            &mut self,
+            _handle: ResourceHandle,
+            particles: &[crate::particles::ParticleInstance],
+        ) -> Result<(), String> {
+            if particles.is_empty() {
+                return Err("particle update rejected".into());
+            }
+            self.updates = self.updates.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    impl GraphicsContext for ParticleGraphics {
+        fn swap_buffers(&mut self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn context_renderer_forwards_particle_batches_and_errors() {
+        let mut graphics = ParticleGraphics {
+            uploads: 0,
+            updates: 0,
+        };
+        let handle = ResourceArena::<()>::new().insert(()).unwrap();
+        let particle = crate::particles::ParticleInstance {
+            position: [1.0, 2.0, 3.0],
+            size: 0.5,
+            rotation: 0.25,
+            color: [1.0, 0.5, 0.25, 0.75],
+        };
+        assert_eq!(
+            with_context_renderer(&mut graphics, false, |renderer| {
+                renderer.upload_particle_batch(handle, 32)
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            with_context_renderer(&mut graphics, false, |renderer| {
+                renderer.update_particle_batch(handle, &[particle])
+            }),
+            Ok(())
+        );
+        assert_eq!(graphics.uploads, 1);
+        assert_eq!(graphics.updates, 1);
+
+        // Errors from the inner backend are preserved verbatim.
+        assert_eq!(
+            with_context_renderer(&mut graphics, false, |renderer| {
+                renderer.upload_particle_batch(handle, 0)
+            }),
+            Err("particle upload rejected".into())
+        );
+        assert_eq!(
+            with_context_renderer(&mut graphics, false, |renderer| {
+                renderer.update_particle_batch(handle, &[])
+            }),
+            Err("particle update rejected".into())
+        );
+        assert_eq!(graphics.uploads, 1);
+        assert_eq!(graphics.updates, 1);
     }
 
     #[test]

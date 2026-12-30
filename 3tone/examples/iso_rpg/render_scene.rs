@@ -3,17 +3,22 @@
 //! deterministic isometric follow camera and the software UI fallback path.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use threetone::assets::{MeshAsset, TextureAsset, Vertex3};
+use threetone::fbx_rig::parse_fbx_rig;
 use threetone::ga::Motor;
+use threetone::image::load_image;
 use threetone::iso_world::Tile;
+use threetone::mesh_import::MeshImportOptions;
 use threetone::particles::{ParticleConfig, ParticleInstance, ParticleSystem};
 use threetone::render::{
     identity, Camera, CommandBuffer, DrawCommand, Mat4, Material, PointLight, RenderLighting,
     Renderer,
 };
 use threetone::resource::{ResourceArena, ResourceHandle};
-use threetone::skeleton::{JointLimits, Pose, RestJoint, SkeletonAsset};
+use threetone::skeleton::{Joint, JointLimits, Pose, RestJoint, SkeletonAsset};
 use threetone::skinning::{SkinInstance, SkinWeights};
 use threetone::ui_core::UiDrawList;
 use threetone::ui_render;
@@ -60,12 +65,25 @@ const MUSHROOM_POSITIONS: [[f32; 3]; 5] = [
 
 const PEDESTAL_POSITION: [f32; 3] = [12.5, 0.0, 8.5];
 const CRYSTAL_REST_Y: f32 = 1.08;
+/// World position of the dedicated menu cat preview stage.
+const MENU_CAT_POSITION: [f32; 3] = [5.2, 0.0, 5.2];
+/// Height of the menu stage top surface (cat feet rest here).
+const MENU_STAGE_TOP: f32 = 0.26;
 const LANTERN_PARTICLE_CAPACITY: usize = 128;
 const CRYSTAL_PARTICLE_CAPACITY: usize = 256;
 const PARTICLES_CAPACITY: usize =
     LANTERN_PARTICLE_CAPACITY * LANTERN_POSITIONS.len() + CRYSTAL_PARTICLE_CAPACITY;
 
 const MAX_POINT_LIGHTS: usize = 8;
+
+const CAT_FBX_CANDIDATES: [&str; 2] = [
+    "examples/3d/cat_rigged.fbx",
+    "3tone/examples/3d/cat_rigged.fbx",
+];
+const CAT_ALBEDO_CANDIDATES: [&str; 2] = [
+    "examples/3d/cat_rigged_albedo.png",
+    "3tone/examples/3d/cat_rigged_albedo.png",
+];
 
 // ---------------------------------------------------------------------------
 // Small vector helpers
@@ -676,6 +694,119 @@ fn make_glow_texture() -> Result<TextureAsset, String> {
     })
 }
 
+fn flip_texture_vertical(texture: &TextureAsset, context: &str) -> Result<TextureAsset, String> {
+    let width = texture.width as usize;
+    let height = texture.height as usize;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| format!("{context}: переполнение ширины текстуры"))?;
+    let expected = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| format!("{context}: переполнение размера текстуры"))?;
+    if texture.rgba8.len() != expected {
+        return Err(format!("{context}: некорректный размер пикселей текстуры"));
+    }
+    let mut flipped = vec![0_u8; expected];
+    for y in 0..height {
+        let source_start = y * row_bytes;
+        let target_start = (height - 1 - y) * row_bytes;
+        flipped[target_start..target_start + row_bytes]
+            .copy_from_slice(&texture.rgba8[source_start..source_start + row_bytes]);
+    }
+    TextureAsset::new(texture.width, texture.height, flipped)
+        .map_err(|error| format!("{context}: {error}"))
+}
+
+// ---------------------------------------------------------------------------
+// Optional exported cat rig (`examples/3d/cat_rigged.fbx`, untracked asset)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct CatHandles {
+    mesh: ResourceHandle,
+    texture: ResourceHandle,
+    material: ResourceHandle,
+    palette: ResourceHandle,
+}
+
+struct CatAsset {
+    mesh: MeshAsset,
+    weights: Vec<SkinWeights>,
+    skeleton: SkeletonAsset,
+    mesh_bind_motor: Motor,
+    albedo: TextureAsset,
+    handles: CatHandles,
+}
+
+fn find_cat_asset_paths() -> Option<(PathBuf, PathBuf)> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (fbx_relative, albedo_relative) in CAT_FBX_CANDIDATES.iter().zip(CAT_ALBEDO_CANDIDATES) {
+        let fbx = manifest.join(fbx_relative);
+        let albedo = manifest.join(albedo_relative);
+        if fbx.is_file() && albedo.is_file() {
+            return Some((fbx, albedo));
+        }
+    }
+    None
+}
+
+/// Load the exported cat rig when both untracked assets are present.
+///
+/// A clean checkout/CI without `examples/3d/cat_rigged.fbx` or its albedo gets
+/// `Ok(None)` and keeps the procedural humanoid hero. Exported FBX takes are not
+/// used: `parse_fbx_animation` rejects this file's animation curves with
+/// `InvalidAnimationCurve`, so the cat uses procedural bone animation.
+fn load_cat_asset(arena: &mut ResourceArena<()>) -> Result<Option<CatAsset>, String> {
+    let Some((fbx_path, albedo_path)) = find_cat_asset_paths() else {
+        eprintln!("iso_rpg: ассеты кота не найдены; используется процедурный гуманоид");
+        return Ok(None);
+    };
+    eprintln!("iso_rpg: загрузка рига кота из {}", fbx_path.display());
+    let data = fs::read(&fbx_path)
+        .map_err(|error| format!("не удалось прочитать {}: {error}", fbx_path.display()))?;
+    let rig = parse_fbx_rig(&data, MeshImportOptions::identity()).map_err(|error| {
+        format!(
+            "не удалось разобрать риг кота {}: {error}",
+            fbx_path.display()
+        )
+    })?;
+    if rig.mesh.normals().is_none() {
+        return Err("риг кота не содержит нормалей, необходимых для lit-скиннинга".to_owned());
+    }
+    let albedo = load_image(&albedo_path).map_err(|error| {
+        format!(
+            "не удалось загрузить альбедо кота {}: {error}",
+            albedo_path.display()
+        )
+    })?;
+    // Blender/FBX UV origin is bottom-left; the PNG stores rows top-down and
+    // the GL upload maps row 0 to the bottom, so flip rows to align the base
+    // color atlas with the mesh UVs under `MeshImportOptions::identity()`.
+    let albedo = flip_texture_vertical(&albedo, "альбедо кота")?;
+    let handles = CatHandles {
+        mesh: insert_handle(arena)?,
+        texture: insert_handle(arena)?,
+        material: insert_handle(arena)?,
+        palette: insert_handle(arena)?,
+    };
+    eprintln!(
+        "iso_rpg: риг кота загружен: костей {}, вершин {}, индексов {}, альбедо {}×{}",
+        rig.skeleton.len(),
+        rig.mesh.vertices.len(),
+        rig.mesh.indices.len(),
+        albedo.width,
+        albedo.height
+    );
+    Ok(Some(CatAsset {
+        mesh: rig.mesh,
+        weights: rig.weights,
+        skeleton: rig.skeleton,
+        mesh_bind_motor: rig.mesh_bind_motor,
+        albedo,
+        handles,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Scene content, handles and materials
 // ---------------------------------------------------------------------------
@@ -701,6 +832,7 @@ struct SceneContent {
     door_post_mesh: MeshAsset,
     door_leaf_mesh: MeshAsset,
     pedestal_mesh: MeshAsset,
+    menu_stage_mesh: MeshAsset,
     crystal_mesh: MeshAsset,
     mushroom_stem_mesh: MeshAsset,
     mushroom_cap_mesh: MeshAsset,
@@ -740,6 +872,10 @@ impl SceneContent {
                 ([0.0, 0.13, 0.0], [0.76, 0.26, 0.76]),
                 ([0.0, 0.32, 0.0], [0.54, 0.12, 0.54]),
             ])?,
+            menu_stage_mesh: layered_box_mesh(&[
+                ([0.0, 0.06, 0.0], [2.1, 0.12, 1.7]),
+                ([0.0, 0.19, 0.0], [1.7, 0.14, 1.3]),
+            ])?,
             crystal_mesh: octahedron_mesh(0.17, 0.38, 0.17)?,
             mushroom_stem_mesh: cylinder_mesh(0.035, 0.0, 0.18, 5)?,
             mushroom_cap_mesh: cone_mesh(0.13, 0.16, 0.12, 6)?,
@@ -773,6 +909,7 @@ struct SceneHandles {
     door_post_mesh: ResourceHandle,
     door_leaf_mesh: ResourceHandle,
     pedestal_mesh: ResourceHandle,
+    menu_stage_mesh: ResourceHandle,
     crystal_mesh: ResourceHandle,
     mushroom_stem_mesh: ResourceHandle,
     mushroom_cap_mesh: ResourceHandle,
@@ -873,6 +1010,7 @@ impl SceneHandles {
             door_post_mesh: insert_handle(arena)?,
             door_leaf_mesh: insert_handle(arena)?,
             pedestal_mesh: insert_handle(arena)?,
+            menu_stage_mesh: insert_handle(arena)?,
             crystal_mesh: insert_handle(arena)?,
             mushroom_stem_mesh: insert_handle(arena)?,
             mushroom_cap_mesh: insert_handle(arena)?,
@@ -907,6 +1045,7 @@ struct SceneResources {
     content: SceneContent,
     handles: SceneHandles,
     materials: SceneMaterials,
+    cat: Option<CatAsset>,
     particle_support: bool,
 }
 
@@ -916,11 +1055,13 @@ impl SceneResources {
         let mut arena = ResourceArena::new();
         let handles = SceneHandles::create(&mut arena)?;
         let materials = SceneMaterials::build(&handles)?;
+        let cat = load_cat_asset(&mut arena)?;
         Ok(Self {
             uploaded: false,
             content,
             handles,
             materials,
+            cat,
             particle_support: false,
         })
     }
@@ -970,6 +1111,7 @@ impl SceneResources {
             (self.handles.door_post_mesh, &self.content.door_post_mesh),
             (self.handles.door_leaf_mesh, &self.content.door_leaf_mesh),
             (self.handles.pedestal_mesh, &self.content.pedestal_mesh),
+            (self.handles.menu_stage_mesh, &self.content.menu_stage_mesh),
             (self.handles.crystal_mesh, &self.content.crystal_mesh),
             (
                 self.handles.mushroom_stem_mesh,
@@ -1040,6 +1182,28 @@ impl SceneResources {
             renderer
                 .upload_skinned_palette(palette, skin.palette())
                 .map_err(|error| format!("не удалось загрузить палитру скиннинга: {error}"))?;
+        }
+
+        if let Some(cat) = &self.cat {
+            renderer
+                .upload_texture(cat.handles.texture, &cat.albedo)
+                .map_err(|error| format!("не удалось загрузить текстуру кота: {error}"))?;
+            let cat_material = Material::with_texture([1.0, 1.0, 1.0, 1.0], cat.handles.texture)
+                .map_err(|error| format!("не удалось создать материал кота: {error}"))?;
+            renderer
+                .upload_material(cat.handles.material, &cat_material)
+                .map_err(|error| format!("не удалось загрузить материал кота: {error}"))?;
+            renderer
+                .upload_skinned_mesh(cat.handles.mesh, &cat.mesh, &cat.weights)
+                .map_err(|error| format!("не удалось загрузить скиннинг-меш кота: {error}"))?;
+            let cat_rest = Pose::new(&cat.skeleton);
+            let mut cat_skin = SkinInstance::new(&cat.skeleton, 0);
+            cat_skin
+                .update_palette(&cat.skeleton, &cat_rest)
+                .map_err(|error| format!("не удалось вычислить палитру кота: {error}"))?;
+            renderer
+                .upload_skinned_palette(cat.handles.palette, cat_skin.palette())
+                .map_err(|error| format!("не удалось загрузить палитру кота: {error}"))?;
         }
 
         self.particle_support = match renderer
@@ -1166,6 +1330,244 @@ fn animate_rig(
     Ok(())
 }
 
+fn motor_rotation(axis: [f32; 3], angle: f32, context: &str) -> Result<Motor, String> {
+    Motor::rotation(axis, angle).map_err(|error| format!("{context}: {error}"))
+}
+
+fn mesh_axis_for_world_axis(
+    mesh_bind_motor: &Motor,
+    world_axis: [f32; 3],
+) -> Result<[f32; 3], String> {
+    let inverse = mesh_bind_motor
+        .inverse()
+        .map_err(|error| format!("обратный bind-мотор кота: {error}"))?;
+    inverse
+        .transform_direction(world_axis)
+        .map_err(|error| format!("преобразование оси кота: {error}"))
+}
+
+/// Convert a rotation around the joint pivot expressed in mesh-local axes into
+/// the joint's local pose transform.
+///
+/// The bind motor is `T(pivot) * R`; rotating the joint around its own pivot
+/// keeps the pivot fixed, so only the linear part `R` is conjugated:
+/// `rest_local * (R^-1 * delta * R)`. Conjugating the full bind motor would add
+/// a translation term `(delta * pivot - pivot)` and detach/stretch the limb.
+fn local_pose_with_mesh_delta(joint: &Joint, delta: &Motor) -> Result<Motor, String> {
+    let pivot = joint
+        .bind_world
+        .apply_point([0.0, 0.0, 0.0])
+        .map_err(|error| format!("точка сустава {}: {error}", joint.name))?;
+    let to_origin = Motor::translation(-pivot[0], -pivot[1], -pivot[2])
+        .map_err(|error| format!("перенос сустава {}: {error}", joint.name))?;
+    let linear = compose_motor(&to_origin, &joint.bind_world, "линейная часть bind-мотора")?;
+    let inverse_linear = linear
+        .inverse()
+        .map_err(|error| format!("обратный поворот сустава {}: {error}", joint.name))?;
+    let rotated = compose_motor(&inverse_linear, delta, "вращение кости кота")?;
+    let local_delta = compose_motor(&rotated, &linear, "вращение кости кота")?;
+    compose_motor(&joint.rest_local, &local_delta, "поза кости кота")
+}
+
+/// Procedural cat animation: the exported rig is in a T-pose, so the upper arms
+/// are lowered first, then idle breathing/tail sway or a diagonal walk cycle is
+/// layered on top. Axes are specified in Y-up world space and converted into
+/// the cat's mesh-local bind space.
+fn animate_cat_rig(
+    skeleton: &SkeletonAsset,
+    rig: &mut Rig,
+    mesh_bind_motor: &Motor,
+    time: f32,
+    moving: bool,
+) -> Result<(), String> {
+    let t = time;
+    let stride = if moving { (t * 9.0).sin() } else { 0.0 };
+    let bob = if moving {
+        (t * 18.0).sin().abs() * 0.035
+    } else {
+        (t * 1.8).sin() * 0.010
+    };
+
+    let axis_x = mesh_axis_for_world_axis(mesh_bind_motor, [1.0, 0.0, 0.0])?;
+    let axis_y = mesh_axis_for_world_axis(mesh_bind_motor, [0.0, 1.0, 0.0])?;
+    let axis_z = mesh_axis_for_world_axis(mesh_bind_motor, [0.0, 0.0, 1.0])?;
+    let rot_x = |angle: f32| motor_rotation(axis_x, angle, "наклон кота вокруг X");
+    let rot_y = |angle: f32| motor_rotation(axis_y, angle, "поворот кота вокруг Y");
+    let rot_z = |angle: f32| motor_rotation(axis_z, angle, "поворот кота вокруг Z");
+
+    for index in 0..skeleton.len() {
+        let joint = skeleton
+            .joint(index)
+            .ok_or_else(|| "индекс сустава кота вне скелета".to_owned())?;
+        let mut mesh_delta: Option<Motor> = None;
+        let mut vertical_bob = 0.0_f32;
+        match joint.name.as_str() {
+            "root" => {
+                vertical_bob = bob;
+            }
+            "hips" => {
+                let sway = if moving {
+                    0.05 * stride
+                } else {
+                    0.03 * (t * 1.4).sin()
+                };
+                mesh_delta = Some(rot_y(sway)?);
+            }
+            "spine" => {
+                let lean = if moving {
+                    0.10
+                } else {
+                    0.015 * (t * 1.8).sin()
+                };
+                mesh_delta = Some(rot_x(lean)?);
+            }
+            "chest" => {
+                let lean = if moving {
+                    0.06
+                } else {
+                    0.010 * (t * 1.8 + 0.4).sin()
+                };
+                let twist = if moving {
+                    0.06 * stride
+                } else {
+                    0.020 * (t * 0.9).sin()
+                };
+                mesh_delta = Some(compose_motor(
+                    &rot_x(lean)?,
+                    &rot_y(twist)?,
+                    "наклон груди кота",
+                )?);
+            }
+            "neck" => {
+                let nod = if moving { 0.04 } else { 0.03 * (t * 1.1).sin() };
+                mesh_delta = Some(rot_x(nod)?);
+            }
+            "head" => {
+                let turn = 0.18 * (t * 0.8 + 0.3).sin();
+                let nod = 0.04 * (t * 1.3).sin();
+                mesh_delta = Some(compose_motor(
+                    &rot_y(turn)?,
+                    &rot_x(nod)?,
+                    "поворот головы кота",
+                )?);
+            }
+            "upper_arm_l" => {
+                // Rest arm extends to +X: -Z rotation lowers it along -Y.
+                let lower = rot_z(-1.18)?;
+                let swing = if moving {
+                    0.42 * stride
+                } else {
+                    0.05 * (t * 1.8).sin()
+                };
+                mesh_delta = Some(compose_motor(
+                    &rot_x(swing)?,
+                    &lower,
+                    "опускание левой руки кота",
+                )?);
+            }
+            "forearm_l" => {
+                let bend = rot_z(-0.28)?;
+                let extra = if moving { -0.18 * stride.max(0.0) } else { 0.0 };
+                mesh_delta = Some(compose_motor(
+                    &rot_x(extra)?,
+                    &bend,
+                    "сгиб левого предплечья кота",
+                )?);
+            }
+            "upper_arm_r" => {
+                // Rest arm extends to -X: +Z rotation lowers it along -Y.
+                let lower = rot_z(1.18)?;
+                let swing = if moving {
+                    -0.42 * stride
+                } else {
+                    -0.05 * (t * 1.8).sin()
+                };
+                mesh_delta = Some(compose_motor(
+                    &rot_x(swing)?,
+                    &lower,
+                    "опускание правой руки кота",
+                )?);
+            }
+            "forearm_r" => {
+                let bend = rot_z(0.28)?;
+                let extra = if moving {
+                    -0.18 * (-stride).max(0.0)
+                } else {
+                    0.0
+                };
+                mesh_delta = Some(compose_motor(
+                    &rot_x(extra)?,
+                    &bend,
+                    "сгиб правого предплечья кота",
+                )?);
+            }
+            "thigh_l" => {
+                let swing = if moving { -0.58 * stride } else { 0.0 };
+                mesh_delta = Some(rot_x(swing)?);
+            }
+            "shin_l" => {
+                let bend = if moving { 0.62 * stride.max(0.0) } else { 0.0 };
+                mesh_delta = Some(rot_x(bend)?);
+            }
+            "thigh_r" => {
+                let swing = if moving { 0.58 * stride } else { 0.0 };
+                mesh_delta = Some(rot_x(swing)?);
+            }
+            "shin_r" => {
+                let bend = if moving {
+                    0.62 * (-stride).max(0.0)
+                } else {
+                    0.0
+                };
+                mesh_delta = Some(rot_x(bend)?);
+            }
+            "tail_1" => {
+                let sway = 0.22 * (t * 1.6 + 0.2).sin() + if moving { 0.10 * stride } else { 0.0 };
+                let lift = if moving { 0.10 } else { 0.04 * (t * 1.2).sin() };
+                mesh_delta = Some(compose_motor(
+                    &rot_y(sway)?,
+                    &rot_x(lift)?,
+                    "покачивание хвоста кота",
+                )?);
+            }
+            "tail_2" => {
+                let sway = 0.30 * (t * 1.6 + 0.7).sin();
+                let lift = 0.05 * (t * 1.2 + 0.5).sin();
+                mesh_delta = Some(compose_motor(
+                    &rot_y(sway)?,
+                    &rot_x(lift)?,
+                    "покачивание кончика хвоста кота",
+                )?);
+            }
+            _ => {}
+        }
+
+        let local = if let Some(delta) = mesh_delta {
+            local_pose_with_mesh_delta(joint, &delta)?
+        } else if vertical_bob != 0.0 {
+            let offset = [
+                axis_y[0] * vertical_bob,
+                axis_y[1] * vertical_bob,
+                axis_y[2] * vertical_bob,
+            ];
+            let translation = ga_translation(offset)?;
+            compose_motor(&translation, &joint.rest_local, "покачивание кота")?
+        } else {
+            joint.rest_local
+        };
+        rig.pose
+            .set_local(index, local)
+            .map_err(|error| format!("не удалось задать позу кости кота: {error}"))?;
+    }
+    rig.pose
+        .update_world(skeleton)
+        .map_err(|error| format!("не удалось обновить мировые позы кота: {error}"))?;
+    rig.skin
+        .update_palette(skeleton, &rig.pose)
+        .map_err(|error| format!("не удалось обновить палитру кота: {error}"))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Lighting and particles
 // ---------------------------------------------------------------------------
@@ -1174,7 +1576,11 @@ fn lantern_flicker(time: f32, phase: f32) -> f32 {
     1.0 + 0.10 * (time * 7.3 + phase).sin() + 0.05 * (time * 13.7 + phase * 2.1).sin()
 }
 
-fn build_lighting(time: f32, crystal_visible: bool) -> Result<RenderLighting, String> {
+fn build_lighting(
+    time: f32,
+    crystal_visible: bool,
+    phase: Phase,
+) -> Result<RenderLighting, String> {
     let mut lighting = RenderLighting {
         ambient: [0.14, 0.17, 0.27],
         direction: normalize_render_direction([0.35, 0.82, 0.45])?,
@@ -1182,8 +1588,8 @@ fn build_lighting(time: f32, crystal_visible: bool) -> Result<RenderLighting, St
         ..RenderLighting::default()
     };
 
-    for (position, phase) in LANTERN_POSITIONS.iter().zip(LANTERN_PHASES) {
-        let flicker = lantern_flicker(time, phase).max(0.55);
+    for (position, lantern_phase) in LANTERN_POSITIONS.iter().zip(LANTERN_PHASES) {
+        let flicker = lantern_flicker(time, lantern_phase).max(0.55);
         lighting
             .with_point_light(PointLight {
                 position: [position[0], 1.42, position[2]],
@@ -1203,7 +1609,7 @@ fn build_lighting(time: f32, crystal_visible: bool) -> Result<RenderLighting, St
         .map_err(|error| format!("не удалось добавить свет калитки: {error}"))?;
 
     // Cold moon light above the crystal pedestal.
-    let pulse = if crystal_visible {
+    let pulse = if crystal_visible || phase == Phase::Menu {
         0.9 + 0.14 * (time * 2.1).sin()
     } else {
         0.12
@@ -1216,6 +1622,34 @@ fn build_lighting(time: f32, crystal_visible: bool) -> Result<RenderLighting, St
             range: 6.5,
         })
         .map_err(|error| format!("не удалось добавить свет кристалла: {error}"))?;
+
+    if phase == Phase::Menu {
+        // Dedicated cat preview key (warm) + rim (moonlight) fill the two
+        // remaining point-light slots (6 world lights + 2 preview = 8 max).
+        let flicker = 1.0 + 0.04 * (time * 3.1).sin();
+        lighting
+            .with_point_light(PointLight {
+                position: [
+                    MENU_CAT_POSITION[0] + 1.4,
+                    MENU_STAGE_TOP + 1.6,
+                    MENU_CAT_POSITION[2] + 1.8,
+                ],
+                color: [1.15 * flicker, 0.92 * flicker, 0.62 * flicker],
+                range: 6.0,
+            })
+            .map_err(|error| format!("не удалось добавить свет превью: {error}"))?;
+        lighting
+            .with_point_light(PointLight {
+                position: [
+                    MENU_CAT_POSITION[0] - 1.3,
+                    MENU_STAGE_TOP + 1.4,
+                    MENU_CAT_POSITION[2] + 0.7,
+                ],
+                color: [0.36, 0.56, 0.98],
+                range: 5.0,
+            })
+            .map_err(|error| format!("не удалось добавить свет превью: {error}"))?;
+    }
 
     if usize::from(lighting.point_light_count) > MAX_POINT_LIGHTS {
         return Err("превышен лимит точечных источников света".to_owned());
@@ -1231,19 +1665,19 @@ fn create_particle_configs() -> Vec<ParticleConfig> {
     for (index, _) in LANTERN_POSITIONS.iter().enumerate() {
         configs.push(ParticleConfig {
             capacity: LANTERN_PARTICLE_CAPACITY,
-            emit_rate: 26.0,
+            emit_rate: 30.0,
             burst_count: 8,
-            lifetime_range: [0.45, 0.95],
-            speed_range: [0.18, 0.55],
+            lifetime_range: [0.45, 0.9],
+            speed_range: [0.22, 0.6],
             direction: [0.0, 1.0, 0.0],
             cone_angle_degrees: 28.0,
-            position_jitter: [0.045, 0.02, 0.045],
-            gravity: [0.0, 0.32, 0.0],
+            position_jitter: [0.05, 0.025, 0.05],
+            gravity: [0.0, 0.35, 0.0],
             drag: 0.55,
-            size_start: 0.075,
-            size_end: 0.012,
-            color_start: [1.0, 0.72, 0.28, 0.9],
-            color_end: [1.0, 0.24, 0.05, 0.0],
+            size_start: 0.10,
+            size_end: 0.018,
+            color_start: [1.0, 0.72, 0.28, 0.75],
+            color_end: [1.0, 0.22, 0.05, 0.0],
             rotation_range: [0.0, std::f32::consts::TAU],
             angular_velocity_range: [-1.5, 1.5],
             seed: 0x1000 + index as u64,
@@ -1251,19 +1685,19 @@ fn create_particle_configs() -> Vec<ParticleConfig> {
     }
     configs.push(ParticleConfig {
         capacity: CRYSTAL_PARTICLE_CAPACITY,
-        emit_rate: 44.0,
-        burst_count: 16,
-        lifetime_range: [0.75, 1.6],
-        speed_range: [0.16, 0.58],
+        emit_rate: 28.0,
+        burst_count: 10,
+        lifetime_range: [0.8, 1.6],
+        speed_range: [0.18, 0.55],
         direction: [0.0, 1.0, 0.0],
         cone_angle_degrees: 55.0,
-        position_jitter: [0.18, 0.14, 0.18],
-        gravity: [0.0, 0.16, 0.0],
+        position_jitter: [0.22, 0.16, 0.22],
+        gravity: [0.0, 0.15, 0.0],
         drag: 0.4,
-        size_start: 0.085,
+        size_start: 0.075,
         size_end: 0.012,
-        color_start: [0.62, 0.88, 1.0, 0.95],
-        color_end: [0.22, 0.46, 1.0, 0.0],
+        color_start: [0.55, 0.85, 1.0, 0.72],
+        color_end: [0.2, 0.45, 1.0, 0.0],
         rotation_range: [0.0, std::f32::consts::TAU],
         angular_velocity_range: [-1.2, 1.2],
         seed: 0x2000,
@@ -1300,6 +1734,7 @@ fn record_world(
     let door_post_indices = index_count(&content.door_post_mesh)?;
     let door_leaf_indices = index_count(&content.door_leaf_mesh)?;
     let pedestal_indices = index_count(&content.pedestal_mesh)?;
+    let menu_stage_indices = index_count(&content.menu_stage_mesh)?;
     let crystal_indices = index_count(&content.crystal_mesh)?;
     let mushroom_stem_indices = index_count(&content.mushroom_stem_mesh)?;
     let mushroom_cap_indices = index_count(&content.mushroom_cap_mesh)?;
@@ -1354,6 +1789,24 @@ fn record_world(
                 None => {}
             }
         }
+    }
+
+    if game.phase() == Phase::Menu {
+        let stage_model = translation_matrix(
+            MENU_CAT_POSITION[0],
+            MENU_CAT_POSITION[1],
+            MENU_CAT_POSITION[2],
+            "сцена кота",
+        )?;
+        push_command(
+            commands,
+            DrawCommand::DrawIndexed {
+                mesh: handles.menu_stage_mesh,
+                material: handles.stone_material,
+                model: stage_model,
+                index_count: menu_stage_indices,
+            },
+        )?;
     }
 
     // Trees: trunk + low-poly canopy.
@@ -1502,58 +1955,176 @@ fn record_world(
     Ok(())
 }
 
-fn entity_model_matrix(
+fn entity_actor_motor(
     game: &Game,
     entity_id: threetone::iso_world::EntityId,
-) -> Result<Mat4, String> {
+) -> Result<Motor, String> {
     let entity = game
         .world()
         .entity(entity_id)
         .ok_or_else(|| "сущность персонажа отсутствует в мире".to_owned())?;
     let translation = ga_translation([entity.position[0], entity.position[1], entity.position[2]])?;
     let rotation = ga_rotation_y(entity.facing_yaw())?;
-    let pose = compose_motor(&translation, &rotation, "модель персонажа")?;
+    compose_motor(&translation, &rotation, "модель персонажа")
+}
+
+fn entity_model_matrix(
+    game: &Game,
+    entity_id: threetone::iso_world::EntityId,
+) -> Result<Mat4, String> {
+    let pose = entity_actor_motor(game, entity_id)?;
     motor_matrix(&pose, "модель персонажа")
+}
+
+fn record_menu_preview(
+    commands: &mut CommandBuffer,
+    content: &SceneContent,
+    handles: &SceneHandles,
+    cat: Option<&CatAsset>,
+    time: f32,
+) -> Result<(), String> {
+    let yaw = time * 0.42;
+    let translation = ga_translation([MENU_CAT_POSITION[0], MENU_STAGE_TOP, MENU_CAT_POSITION[2]])?;
+    let rotation = ga_rotation_y(yaw)?;
+    let actor = compose_motor(&translation, &rotation, "вращение кота в меню")?;
+    if let Some(cat) = cat {
+        let pose = compose_motor(&actor, &cat.mesh_bind_motor, "модель кота в меню")?;
+        push_command(
+            commands,
+            DrawCommand::DrawSkinned {
+                mesh: cat.handles.mesh,
+                material: cat.handles.material,
+                model: motor_matrix(&pose, "модель кота в меню")?,
+                index_count: index_count(&cat.mesh)?,
+                palette: cat.handles.palette,
+            },
+        )?;
+    } else {
+        push_command(
+            commands,
+            DrawCommand::DrawSkinned {
+                mesh: handles.humanoid_mesh,
+                material: handles.hero_material,
+                model: motor_matrix(&actor, "модель героя в меню")?,
+                index_count: index_count(&content.humanoid_mesh)?,
+                palette: handles.hero_palette,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn record_characters(
     commands: &mut CommandBuffer,
     content: &SceneContent,
     handles: &SceneHandles,
+    cat: Option<&CatAsset>,
     game: &Game,
+    time: f32,
 ) -> Result<(), String> {
+    if game.phase() == Phase::Menu {
+        return record_menu_preview(commands, content, handles, cat, time);
+    }
     let humanoid_indices = index_count(&content.humanoid_mesh)?;
-    let characters = [
+    let hero_character = if let Some(cat) = cat {
+        let actor = entity_actor_motor(game, game.player_id())?;
+        let pose = compose_motor(&actor, &cat.mesh_bind_motor, "модель кота")?;
         (
-            game.player_id(),
+            cat.handles.mesh,
+            cat.handles.palette,
+            cat.handles.material,
+            motor_matrix(&pose, "модель кота")?,
+            index_count(&cat.mesh)?,
+        )
+    } else {
+        (
+            handles.humanoid_mesh,
             handles.hero_palette,
             handles.hero_material,
-        ),
+            entity_model_matrix(game, game.player_id())?,
+            humanoid_indices,
+        )
+    };
+    for (mesh, palette, material, model, indices) in [
+        hero_character,
         (
-            game.elder_id(),
+            handles.humanoid_mesh,
             handles.elder_palette,
             handles.elder_material,
+            entity_model_matrix(game, game.elder_id())?,
+            humanoid_indices,
         ),
         (
-            game.herbalist_id(),
+            handles.humanoid_mesh,
             handles.herbalist_palette,
             handles.herbalist_material,
+            entity_model_matrix(game, game.herbalist_id())?,
+            humanoid_indices,
         ),
-    ];
-    for (entity_id, palette, material) in characters {
-        let model = entity_model_matrix(game, entity_id)?;
+    ] {
         push_command(
             commands,
             DrawCommand::DrawSkinned {
-                mesh: handles.humanoid_mesh,
+                mesh,
                 material,
                 model,
-                index_count: humanoid_indices,
+                index_count: indices,
                 palette,
             },
         )?;
     }
     Ok(())
+}
+
+fn record_scene_commands(
+    commands: &mut CommandBuffer,
+    resources: &SceneResources,
+    game: &Game,
+    time: f32,
+    lighting: &RenderLighting,
+    view: Mat4,
+    projection: Mat4,
+    particle_instances: &[ParticleInstance],
+    include_particles: bool,
+) -> Result<(), String> {
+    commands
+        .begin()
+        .map_err(|error| format!("не удалось начать буфер команд: {error}"))?;
+    push_command(
+        commands,
+        DrawCommand::Clear {
+            color: [0.018, 0.026, 0.062, 1.0],
+            depth: 1.0,
+        },
+    )?;
+    push_command(commands, DrawCommand::SetCamera { view, projection })?;
+    push_command(commands, DrawCommand::SetLighting(*lighting))?;
+    record_world(commands, &resources.content, &resources.handles, game, time)?;
+    record_characters(
+        commands,
+        &resources.content,
+        &resources.handles,
+        resources.cat.as_ref(),
+        game,
+        time,
+    )?;
+    if include_particles && resources.particle_support {
+        let particle_count = u32::try_from(particle_instances.len())
+            .map_err(|_| "число частиц превышает u32".to_owned())?;
+        push_command(
+            commands,
+            DrawCommand::DrawParticles {
+                buffer: resources.handles.particle_batch,
+                material: resources.handles.particle_material,
+                model: identity(),
+                count: particle_count,
+                additive: true,
+            },
+        )?;
+    }
+    commands
+        .end()
+        .map_err(|error| format!("не удалось завершить буфер команд: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,7 +2153,11 @@ impl RenderScene {
         let resources = SceneResources::new()?;
         let skeleton = &resources.content.skeleton;
         let vertex_count = resources.content.humanoid_mesh.vertices.len();
-        let hero_rig = Rig::new(skeleton, vertex_count);
+        let hero_rig = if let Some(cat) = &resources.cat {
+            Rig::new(&cat.skeleton, 0)
+        } else {
+            Rig::new(skeleton, vertex_count)
+        };
         let elder_rig = Rig::new(skeleton, vertex_count);
         let herbalist_rig = Rig::new(skeleton, vertex_count);
 
@@ -1632,15 +2207,32 @@ impl RenderScene {
         self.last_phase = Some(phase);
 
         if phase == Phase::Menu {
-            let angle = self.time * 0.18 + 0.65;
-            let center = [7.5, 0.0, 5.2];
+            // Dedicated close-up preview camera: cat (~1.07 m) is framed on
+            // the right half of the screen while the menu panel occupies the
+            // left; the cat itself slowly rotates on the stage.
+            let cat_center = [
+                MENU_CAT_POSITION[0],
+                MENU_STAGE_TOP + 0.56,
+                MENU_CAT_POSITION[2],
+            ];
+            let angle = 0.85 + 0.08 * (self.time * 0.22).sin();
+            let distance = 3.9_f32;
             let eye = [
-                center[0] + 9.2 * angle.cos(),
-                11.4,
-                center[2] + 9.2 * angle.sin(),
+                cat_center[0] + distance * angle.cos(),
+                cat_center[1] + 1.15,
+                cat_center[2] + distance * angle.sin(),
+            ];
+            let forward = normalize3(sub3(cat_center, eye))
+                .map_err(|error| format!("камера меню: {error}"))?;
+            let right = normalize3(cross3(forward, [0.0, 1.0, 0.0]))
+                .map_err(|error| format!("камера меню: {error}"))?;
+            let target = [
+                cat_center[0] - right[0] * 0.85,
+                cat_center[1] - 0.05,
+                cat_center[2] - right[2] * 0.85,
             ];
             self.camera
-                .look_at(eye, center, [0.0, 1.0, 0.0])
+                .look_at(eye, target, [0.0, 1.0, 0.0])
                 .map_err(|error| format!("не удалось настроить камеру меню: {error}"))?;
             return Ok(());
         }
@@ -1674,8 +2266,18 @@ impl RenderScene {
                 .ok_or_else(|| "ресурсы сцены не инициализированы".to_owned())?;
             (resources.handles, resources.particle_support)
         };
-        let crystal_visible = game.is_crystal_available();
+        let menu_preview = game.phase() == Phase::Menu;
+        let crystal_visible = menu_preview || game.is_crystal_available();
         let crystal_index = LANTERN_POSITIONS.len();
+        let crystal_emitter = if menu_preview {
+            ga_translation([
+                MENU_CAT_POSITION[0],
+                MENU_STAGE_TOP + 0.45,
+                MENU_CAT_POSITION[2],
+            ])?
+        } else {
+            ga_translation([PEDESTAL_POSITION[0], 1.0, PEDESTAL_POSITION[2]])?
+        };
 
         {
             let Self {
@@ -1686,9 +2288,14 @@ impl RenderScene {
             } = self;
             particle_instances.clear();
             for (index, system) in particle_systems.iter_mut().enumerate() {
-                if index == crystal_index && !crystal_visible {
-                    system.reset();
-                    continue;
+                if index == crystal_index {
+                    if !crystal_visible {
+                        system.reset();
+                        continue;
+                    }
+                    system
+                        .set_emitter_pose(crystal_emitter)
+                        .map_err(|error| format!("некорректная поза эмиттера частиц: {error}"))?;
                 }
                 system
                     .update(dt)
@@ -1710,23 +2317,37 @@ impl RenderScene {
     }
 
     fn update_rigs(&mut self, renderer: &mut dyn Renderer, game: &Game) -> Result<(), String> {
-        let handles = self
-            .resources
-            .as_ref()
-            .ok_or_else(|| "ресурсы сцены не инициализированы".to_owned())?
-            .handles;
         let time = self.time;
         let moving = game.is_player_moving();
         let resources = self
             .resources
             .as_ref()
             .ok_or_else(|| "ресурсы сцены не инициализированы".to_owned())?;
+        let handles = resources.handles;
+        let hero_palette = if let Some(cat) = &resources.cat {
+            animate_cat_rig(
+                &cat.skeleton,
+                &mut self.hero_rig,
+                &cat.mesh_bind_motor,
+                time,
+                moving,
+            )?;
+            cat.handles.palette
+        } else {
+            animate_rig(
+                &resources.content.skeleton,
+                &mut self.hero_rig,
+                time,
+                0.0,
+                moving,
+            )?;
+            handles.hero_palette
+        };
         let skeleton = &resources.content.skeleton;
-        animate_rig(skeleton, &mut self.hero_rig, time, 0.0, moving)?;
         animate_rig(skeleton, &mut self.elder_rig, time, 1.9, false)?;
         animate_rig(skeleton, &mut self.herbalist_rig, time, 3.7, false)?;
         renderer
-            .update_skinned_palette(handles.hero_palette, self.hero_rig.skin.palette())
+            .update_skinned_palette(hero_palette, self.hero_rig.skin.palette())
             .map_err(|error| format!("не удалось обновить палитру героя: {error}"))?;
         renderer
             .update_skinned_palette(handles.elder_palette, self.elder_rig.skin.palette())
@@ -1769,53 +2390,52 @@ impl RenderScene {
         self.update_camera(game, effective_dt)?;
 
         let time = self.time;
-        let lighting = build_lighting(time, game.is_crystal_available())?;
+        let lighting = build_lighting(time, game.is_crystal_available(), game.phase())?;
         let view = *self.camera.view();
         let projection = *self.camera.projection();
 
-        {
-            let Self {
-                commands,
-                resources,
-                particle_instances,
-                ..
-            } = self;
-            let resources = resources
-                .as_ref()
-                .ok_or_else(|| "ресурсы сцены не инициализированы".to_owned())?;
-            commands
-                .begin()
-                .map_err(|error| format!("не удалось начать буфер команд: {error}"))?;
-            push_command(
-                commands,
-                DrawCommand::Clear {
-                    color: [0.018, 0.026, 0.062, 1.0],
-                    depth: 1.0,
-                },
-            )?;
-            push_command(commands, DrawCommand::SetCamera { view, projection })?;
-            push_command(commands, DrawCommand::SetLighting(lighting))?;
-            record_world(commands, &resources.content, &resources.handles, game, time)?;
-            record_characters(commands, &resources.content, &resources.handles, game)?;
-            if resources.particle_support {
-                let particle_count = u32::try_from(particle_instances.len())
-                    .map_err(|_| "число частиц превышает u32".to_owned())?;
-                push_command(
+        let mut include_particles = true;
+        loop {
+            {
+                let Self {
                     commands,
-                    DrawCommand::DrawParticles {
-                        buffer: resources.handles.particle_batch,
-                        material: resources.handles.particle_material,
-                        model: identity(),
-                        count: particle_count,
-                        additive: true,
-                    },
+                    resources,
+                    particle_instances,
+                    ..
+                } = self;
+                let resources = resources
+                    .as_ref()
+                    .ok_or_else(|| "ресурсы сцены не инициализированы".to_owned())?;
+                record_scene_commands(
+                    commands,
+                    resources,
+                    game,
+                    time,
+                    &lighting,
+                    view,
+                    projection,
+                    particle_instances,
+                    include_particles,
                 )?;
             }
-            commands
-                .end()
-                .map_err(|error| format!("не удалось завершить буфер команд: {error}"))?;
+            match renderer.submit(self.commands.commands()) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if include_particles
+                        && error.contains("particle")
+                        && error.contains("shader") =>
+                {
+                    eprintln!(
+                        "iso_rpg: шейдер частиц недоступен в рендерере ({error}); частицы отключены"
+                    );
+                    if let Some(resources) = self.resources.as_mut() {
+                        resources.particle_support = false;
+                    }
+                    include_particles = false;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        renderer.submit(self.commands.commands())
     }
 
     /// Software UI fallback: render the `UiDrawList` into an RGBA texture and
@@ -1942,8 +2562,8 @@ mod tests {
 
     #[test]
     fn lighting_has_at_most_eight_lights_and_is_finite_and_deterministic() {
-        let a = build_lighting(1.25, true).expect("lighting");
-        let b = build_lighting(1.25, true).expect("lighting");
+        let a = build_lighting(1.25, true, Phase::Playing).expect("lighting");
+        let b = build_lighting(1.25, true, Phase::Playing).expect("lighting");
         assert_eq!(a, b, "lighting is deterministic");
         assert!(usize::from(a.point_light_count) <= MAX_POINT_LIGHTS);
         assert_eq!(usize::from(a.point_light_count), 6);
@@ -1954,14 +2574,18 @@ mod tests {
             assert!(light.range.is_finite() && light.range > 0.0);
         }
         // Collected crystal dims its cold light while remaining valid.
-        let dim = build_lighting(1.25, false).expect("dim lighting");
+        let dim = build_lighting(1.25, false, Phase::Playing).expect("dim lighting");
         dim.validate().expect("valid dim lighting");
         let bright_light = a.point_lights[usize::from(a.point_light_count) - 1];
         let dim_light = dim.point_lights[usize::from(dim.point_light_count) - 1];
         assert!(bright_light.color[2] > dim_light.color[2]);
         // Flicker changes over time deterministically.
-        let c = build_lighting(2.4, true).expect("lighting");
+        let c = build_lighting(2.4, true, Phase::Playing).expect("lighting");
         assert_ne!(a.point_lights[0].color, c.point_lights[0].color);
+        // Menu preview adds its two dedicated lights within the 8-light limit.
+        let menu = build_lighting(1.25, false, Phase::Menu).expect("menu lighting");
+        assert_eq!(usize::from(menu.point_light_count), 8);
+        menu.validate().expect("valid menu lighting");
     }
 
     #[test]
@@ -2017,6 +2641,87 @@ mod tests {
         let mut rig_b = Rig::new(skeleton, content.humanoid_mesh.vertices.len());
         animate_rig(skeleton, &mut rig_b, 0.4, 0.0, true).expect("walk pose b");
         assert_eq!(walk_palette, rig_b.skin.palette());
+    }
+
+    #[test]
+    fn cat_rig_and_procedural_animation_work_when_assets_present() {
+        if find_cat_asset_paths().is_none() {
+            return;
+        }
+        let mut arena = ResourceArena::new();
+        let cat = load_cat_asset(&mut arena)
+            .expect("cat rig loads")
+            .expect("assets were found");
+        assert_eq!(cat.skeleton.len(), 22);
+        assert_eq!(cat.weights.len(), cat.mesh.vertices.len());
+        assert!(!cat.mesh.indices.is_empty());
+        assert_eq!((cat.albedo.width, cat.albedo.height), (1024, 1024));
+        assert!(cat.mesh.normals().is_some());
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for vertex in &cat.mesh.vertices {
+            let world = cat
+                .mesh_bind_motor
+                .apply_point(vertex.position)
+                .expect("bind point");
+            min_y = min_y.min(world[1]);
+            max_y = max_y.max(world[1]);
+        }
+        assert!(
+            (max_y - min_y - 1.075).abs() < 0.02,
+            "cat height in Y-up world is {} (min {min_y}, max {max_y})",
+            max_y - min_y
+        );
+        assert!(min_y.abs() < 0.02, "cat feet are at y={min_y}");
+
+        let hand_index = cat
+            .skeleton
+            .find_joint("hand_l")
+            .expect("hand_l joint exists");
+        let shoulder_index = cat
+            .skeleton
+            .find_joint("upper_arm_l")
+            .expect("upper_arm_l joint exists");
+        let mut rig = Rig::new(&cat.skeleton, 0);
+        animate_cat_rig(&cat.skeleton, &mut rig, &cat.mesh_bind_motor, 0.35, false)
+            .expect("idle cat pose");
+        let hand_world = rig
+            .pose
+            .world_joint(usize::from(hand_index))
+            .expect("hand world")
+            .apply_point([0.0, 0.0, 0.0])
+            .and_then(|point| cat.mesh_bind_motor.apply_point(point))
+            .expect("hand world point");
+        let shoulder_world = rig
+            .pose
+            .world_joint(usize::from(shoulder_index))
+            .expect("shoulder world")
+            .apply_point([0.0, 0.0, 0.0])
+            .and_then(|point| cat.mesh_bind_motor.apply_point(point))
+            .expect("shoulder world point");
+        assert!(
+            hand_world[1] < shoulder_world[1] - 0.2,
+            "arms must be lowered from the T-pose: hand {hand_world:?}, shoulder {shoulder_world:?}"
+        );
+        assert!(
+            hand_world[1] < 0.45,
+            "hand should hang down: {hand_world:?}"
+        );
+        assert_eq!(rig.skin.palette().len(), 22);
+        assert!(rig
+            .skin
+            .palette()
+            .iter()
+            .all(|motor| motor.multivector().is_finite()));
+        let idle_palette: Vec<Motor> = rig.skin.palette().to_vec();
+        animate_cat_rig(&cat.skeleton, &mut rig, &cat.mesh_bind_motor, 0.35, true)
+            .expect("walking cat pose");
+        let walk_palette: Vec<Motor> = rig.skin.palette().to_vec();
+        assert_ne!(idle_palette, walk_palette, "cat walk cycle changes pose");
+        assert!(walk_palette
+            .iter()
+            .all(|motor| motor.multivector().is_finite()));
     }
 
     #[test]

@@ -38,12 +38,24 @@ pub const TEXT_ATLAS_MAX_WIDTH: u32 = 1024;
 pub const UI_TITLE: &str = "3TONE: ЛУННЫЙ КРИСТАЛЛ";
 /// Main menu subtitle.
 pub const UI_SUBTITLE: &str = "DEMO-003 — ИЗОМЕТРИЧЕСКАЯ РПГ";
-/// Play button.
-pub const UI_MENU_PLAY: &str = "ИГРАТЬ";
+/// Start a new game button.
+pub const UI_MENU_PLAY: &str = "НАЧАТЬ";
+/// Save button.
+pub const UI_MENU_SAVE: &str = "СОХРАНИТЬ";
+/// Load button.
+pub const UI_MENU_LOAD: &str = "ЗАГРУЗИТЬ";
 /// Controls toggle button.
 pub const UI_MENU_CONTROLS: &str = "УПРАВЛЕНИЕ";
 /// Quit button.
 pub const UI_MENU_QUIT: &str = "ВЫХОД";
+/// Feedback shown after a successful save.
+pub const MESSAGE_SAVED: &str = "Сохранено";
+/// Feedback shown when saving from a fresh menu with no started game.
+pub const MESSAGE_NOTHING_TO_SAVE: &str = "Нечего сохранять";
+/// Feedback shown when no save file exists.
+pub const MESSAGE_SAVE_NOT_FOUND: &str = "Сохранение не найдено";
+/// Feedback shown after a successful load.
+pub const MESSAGE_LOADED: &str = "Сохранение загружено";
 /// Controls panel heading.
 pub const UI_CONTROLS_HEADER: &str = "УПРАВЛЕНИЕ";
 /// Controls panel body.
@@ -62,6 +74,10 @@ pub const UI_HUD_CONTROLS: &str =
 pub const UI_PAUSED: &str = "ПАУЗА";
 /// Resume button.
 pub const UI_RESUME: &str = "ПРОДОЛЖИТЬ";
+/// Save button label in the pause menu.
+pub const UI_PAUSE_SAVE: &str = "СОХРАНИТЬ";
+/// Load button label in the pause menu.
+pub const UI_PAUSE_LOAD: &str = "ЗАГРУЗИТЬ";
 /// Restart button.
 pub const UI_RESTART: &str = "НАЧАТЬ ЗАНОВО";
 /// Main menu button.
@@ -122,8 +138,12 @@ const KEY_SHIFT_RIGHT: i32 = 344;
 /// High-level UI action returned by a menu/HUD frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UiAction {
-    /// Start playing from the title menu.
+    /// Start a new game from the title menu.
     Play,
+    /// Save the current game state to disk.
+    Save,
+    /// Load a saved game from disk.
+    Load,
     /// Toggle the controls panel on the title menu.
     ToggleControls,
     /// Quit the process from the title menu.
@@ -184,8 +204,11 @@ enum TextSlot {
     Title,
     Subtitle,
     MenuPlay,
+    MenuSave,
+    MenuLoad,
     MenuControls,
     MenuQuit,
+    MenuMessage,
     ControlsHeader,
     ControlsBody,
     HudQuestTitle,
@@ -199,9 +222,12 @@ enum TextSlot {
     HudControls,
     PauseTitle,
     PauseResume,
+    PauseSave,
+    PauseLoad,
     PauseRestart,
     PauseMenu,
     PauseHint,
+    PauseMessage,
     VictoryTitle,
     VictoryStory,
     VictoryStats,
@@ -211,37 +237,43 @@ enum TextSlot {
 }
 
 impl TextSlot {
-    const COUNT: usize = 27;
+    const COUNT: usize = 33;
 
     const fn index(self) -> usize {
         match self {
             Self::Title => 0,
             Self::Subtitle => 1,
             Self::MenuPlay => 2,
-            Self::MenuControls => 3,
-            Self::MenuQuit => 4,
-            Self::ControlsHeader => 5,
-            Self::ControlsBody => 6,
-            Self::HudQuestTitle => 7,
-            Self::HudQuest => 8,
-            Self::HudStatsTitle => 9,
-            Self::HudStats => 10,
-            Self::HudBagTitle => 11,
-            Self::HudBag => 12,
-            Self::HudHint => 13,
-            Self::HudMessage => 14,
-            Self::HudControls => 15,
-            Self::PauseTitle => 16,
-            Self::PauseResume => 17,
-            Self::PauseRestart => 18,
-            Self::PauseMenu => 19,
-            Self::PauseHint => 20,
-            Self::VictoryTitle => 21,
-            Self::VictoryStory => 22,
-            Self::VictoryStats => 23,
-            Self::VictoryAgain => 24,
-            Self::VictoryMenu => 25,
-            Self::VictoryHint => 26,
+            Self::MenuSave => 3,
+            Self::MenuLoad => 4,
+            Self::MenuControls => 5,
+            Self::MenuQuit => 6,
+            Self::MenuMessage => 7,
+            Self::ControlsHeader => 8,
+            Self::ControlsBody => 9,
+            Self::HudQuestTitle => 10,
+            Self::HudQuest => 11,
+            Self::HudStatsTitle => 12,
+            Self::HudStats => 13,
+            Self::HudBagTitle => 14,
+            Self::HudBag => 15,
+            Self::HudHint => 16,
+            Self::HudMessage => 17,
+            Self::HudControls => 18,
+            Self::PauseTitle => 19,
+            Self::PauseResume => 20,
+            Self::PauseSave => 21,
+            Self::PauseLoad => 22,
+            Self::PauseRestart => 23,
+            Self::PauseMenu => 24,
+            Self::PauseHint => 25,
+            Self::PauseMessage => 26,
+            Self::VictoryTitle => 27,
+            Self::VictoryStory => 28,
+            Self::VictoryStats => 29,
+            Self::VictoryAgain => 30,
+            Self::VictoryMenu => 31,
+            Self::VictoryHint => 32,
         }
     }
 }
@@ -557,6 +589,8 @@ pub struct UiSystem {
     combined_atlases: BTreeMap<u32, TextureAsset>,
     show_controls: bool,
     mode: UiMode,
+    status_message: String,
+    status_time: f32,
 }
 
 impl UiSystem {
@@ -580,7 +614,39 @@ impl UiSystem {
             combined_atlases: BTreeMap::new(),
             show_controls: false,
             mode: UiMode::Auto,
+            status_message: String::new(),
+            status_time: 0.0,
         })
+    }
+
+    /// Set a Russian menu/pause status message (save/load feedback).
+    pub fn set_status_message(&mut self, text: &str) {
+        self.status_message.clear();
+        self.status_message.push_str(text);
+        self.status_time = 4.0;
+    }
+
+    /// Current status message (empty when timed out).
+    #[cfg(test)]
+    #[must_use]
+    pub fn status_message(&self) -> &str {
+        &self.status_message
+    }
+
+    /// Clear any pending menu/pause status message.
+    pub fn clear_status_message(&mut self) {
+        self.status_message.clear();
+        self.status_time = 0.0;
+    }
+
+    /// Advance the status message timer.
+    pub fn tick(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 && self.status_time > 0.0 {
+            self.status_time = (self.status_time - dt).max(0.0);
+            if self.status_time == 0.0 {
+                self.status_message.clear();
+            }
+        }
     }
 
     /// Current submission mode.
@@ -699,29 +765,31 @@ impl UiSystem {
     }
 
     fn layout_menu(&mut self) -> Result<Option<UiAction>, String> {
-        let panel_color = Color::new(5, 10, 24, 190);
-        self.draw_panel(rect(230.0, 40.0, 820.0, 700.0)?, panel_color)?;
+        // Left panel leaves the right half of the screen free for the 3D cat
+        // preview rendered by the scene.
+        let panel_color = Color::new(5, 10, 24, 205);
+        self.draw_panel(rect(28.0, 40.0, 552.0, 690.0)?, panel_color)?;
         self.draw_panel(
-            rect(230.0, 40.0, 820.0, 4.0)?,
+            rect(28.0, 40.0, 552.0, 4.0)?,
             Color::new(120, 214, 255, 235),
         )?;
         self.queue_text(
             TextSlot::Title,
             UI_TITLE,
-            rect(250.0, 70.0, 780.0, 78.0)?,
-            TextStyle::centered(46.0, TEXT_ACCENT),
+            rect(40.0, 64.0, 528.0, 58.0)?,
+            TextStyle::centered(35.0, TEXT_ACCENT),
         );
         self.queue_text(
             TextSlot::Subtitle,
             UI_SUBTITLE,
-            rect(250.0, 152.0, 780.0, 34.0)?,
-            TextStyle::centered(20.0, TEXT_MUTED),
+            rect(40.0, 128.0, 528.0, 28.0)?,
+            TextStyle::centered(16.0, TEXT_MUTED),
         );
         self.queue_text(
             TextSlot::HudMessage,
             "Ночная роща ждёт света Лунного кристалла",
-            rect(250.0, 194.0, 780.0, 30.0)?,
-            TextStyle::centered(17.0, TEXT_GOLD),
+            rect(40.0, 160.0, 528.0, 26.0)?,
+            TextStyle::centered(14.0, TEXT_GOLD),
         );
 
         let mut action = None;
@@ -730,51 +798,77 @@ impl UiSystem {
                 TextSlot::MenuPlay,
                 UI_MENU_PLAY,
                 "menu.play",
-                252.0,
+                206.0,
                 UiAction::Play,
+            ),
+            (
+                TextSlot::MenuSave,
+                UI_MENU_SAVE,
+                "menu.save",
+                270.0,
+                UiAction::Save,
+            ),
+            (
+                TextSlot::MenuLoad,
+                UI_MENU_LOAD,
+                "menu.load",
+                334.0,
+                UiAction::Load,
             ),
             (
                 TextSlot::MenuControls,
                 UI_MENU_CONTROLS,
                 "menu.controls",
-                328.0,
+                398.0,
                 UiAction::ToggleControls,
             ),
             (
                 TextSlot::MenuQuit,
                 UI_MENU_QUIT,
                 "menu.quit",
-                404.0,
+                462.0,
                 UiAction::Quit,
             ),
         ];
         for (slot, label, key, y, button_action) in buttons {
-            let area = rect(460.0, y, 360.0, 58.0)?;
-            if self.draw_button(key, label, slot, area, 27.0)? {
+            let area = rect(112.0, y, 384.0, 54.0)?;
+            if self.draw_button(key, label, slot, area, 24.0)? {
                 action = Some(button_action);
             }
         }
 
-        if self.show_controls {
+        if !self.status_message.is_empty() {
+            let status = self.status_message.clone();
+            self.draw_panel(rect(56.0, 540.0, 496.0, 42.0)?, Color::new(22, 18, 8, 210))?;
             self.draw_panel(
-                rect(390.0, 492.0, 500.0, 226.0)?,
-                Color::new(4, 10, 22, 215),
+                rect(56.0, 540.0, 496.0, 2.0)?,
+                Color::new(255, 226, 128, 215),
             )?;
+            self.queue_text(
+                TextSlot::MenuMessage,
+                &status,
+                rect(64.0, 544.0, 480.0, 34.0)?,
+                TextStyle::centered(16.0, TEXT_GOLD),
+            );
+        }
+
+        if self.show_controls {
+            self.draw_panel(rect(44.0, 596.0, 520.0, 122.0)?, Color::new(4, 10, 22, 215))?;
             self.draw_panel(
-                rect(390.0, 492.0, 500.0, 2.0)?,
+                rect(44.0, 596.0, 520.0, 2.0)?,
                 Color::new(120, 214, 255, 200),
             )?;
             self.queue_text(
                 TextSlot::ControlsHeader,
                 UI_CONTROLS_HEADER,
-                rect(390.0, 500.0, 500.0, 28.0)?,
-                TextStyle::centered(20.0, TEXT_ACCENT),
+                rect(44.0, 600.0, 520.0, 22.0)?,
+                TextStyle::centered(16.0, TEXT_ACCENT),
             );
             self.queue_text(
                 TextSlot::ControlsBody,
                 UI_CONTROLS_BODY,
-                rect(408.0, 534.0, 464.0, 176.0)?,
-                TextStyle::left_top(16.0, TEXT_WHITE),
+                rect(56.0, 624.0, 496.0, 90.0)?,
+                TextStyle::left_top(12.0, TEXT_WHITE),
             );
         }
         Ok(action)
@@ -894,19 +988,16 @@ impl UiSystem {
             rect(0.0, 0.0, VIEWPORT_SIZE.x, VIEWPORT_SIZE.y)?,
             Color::new(2, 4, 12, 165),
         )?;
+        self.draw_panel(rect(340.0, 76.0, 600.0, 648.0)?, Color::new(6, 12, 26, 222))?;
         self.draw_panel(
-            rect(370.0, 140.0, 540.0, 500.0)?,
-            Color::new(6, 12, 26, 222),
-        )?;
-        self.draw_panel(
-            rect(370.0, 140.0, 540.0, 4.0)?,
+            rect(340.0, 76.0, 600.0, 4.0)?,
             Color::new(120, 214, 255, 235),
         )?;
         self.queue_text(
             TextSlot::PauseTitle,
             UI_PAUSED,
-            rect(370.0, 164.0, 540.0, 66.0)?,
-            TextStyle::centered(48.0, TEXT_ACCENT),
+            rect(340.0, 96.0, 600.0, 64.0)?,
+            TextStyle::centered(46.0, TEXT_ACCENT),
         );
         let mut action = None;
         let buttons = [
@@ -914,36 +1005,64 @@ impl UiSystem {
                 TextSlot::PauseResume,
                 UI_RESUME,
                 "pause.resume",
-                258.0,
+                180.0,
                 UiAction::Resume,
+            ),
+            (
+                TextSlot::PauseSave,
+                UI_PAUSE_SAVE,
+                "pause.save",
+                242.0,
+                UiAction::Save,
+            ),
+            (
+                TextSlot::PauseLoad,
+                UI_PAUSE_LOAD,
+                "pause.load",
+                304.0,
+                UiAction::Load,
             ),
             (
                 TextSlot::PauseRestart,
                 UI_RESTART,
                 "pause.restart",
-                332.0,
+                366.0,
                 UiAction::Restart,
             ),
             (
                 TextSlot::PauseMenu,
                 UI_MAIN_MENU,
                 "pause.menu",
-                406.0,
+                428.0,
                 UiAction::MainMenu,
             ),
         ];
         for (slot, label, key, y, button_action) in buttons {
-            let area = rect(450.0, y, 380.0, 58.0)?;
-            if self.draw_button(key, label, slot, area, 26.0)? {
+            let area = rect(420.0, y, 440.0, 52.0)?;
+            if self.draw_button(key, label, slot, area, 23.0)? {
                 action = Some(button_action);
             }
         }
         self.queue_text(
             TextSlot::PauseHint,
             UI_PAUSE_HINT,
-            rect(370.0, 496.0, 540.0, 30.0)?,
+            rect(340.0, 500.0, 600.0, 28.0)?,
             TextStyle::centered(17.0, TEXT_MUTED),
         );
+        if !self.status_message.is_empty() {
+            let status = self.status_message.clone();
+            self.draw_panel(rect(380.0, 546.0, 520.0, 42.0)?, Color::new(22, 18, 8, 210))?;
+            self.draw_panel(
+                rect(380.0, 546.0, 520.0, 2.0)?,
+                Color::new(255, 226, 128, 215),
+            )?;
+            self.queue_text(
+                TextSlot::PauseMessage,
+                &status,
+                rect(388.0, 550.0, 504.0, 34.0)?,
+                TextStyle::centered(16.0, TEXT_GOLD),
+            );
+        }
         Ok(action)
     }
 
@@ -1043,8 +1162,14 @@ mod tests {
             UI_TITLE,
             UI_SUBTITLE,
             UI_MENU_PLAY,
+            UI_MENU_SAVE,
+            UI_MENU_LOAD,
             UI_MENU_CONTROLS,
             UI_MENU_QUIT,
+            MESSAGE_SAVED,
+            MESSAGE_NOTHING_TO_SAVE,
+            MESSAGE_SAVE_NOT_FOUND,
+            MESSAGE_LOADED,
             UI_CONTROLS_HEADER,
             UI_CONTROLS_BODY,
             UI_HUD_QUEST_TITLE,
@@ -1053,6 +1178,8 @@ mod tests {
             UI_HUD_CONTROLS,
             UI_PAUSED,
             UI_RESUME,
+            UI_PAUSE_SAVE,
+            UI_PAUSE_LOAD,
             UI_RESTART,
             UI_MAIN_MENU,
             UI_PAUSE_HINT,
@@ -1068,6 +1195,12 @@ mod tests {
             );
         }
         assert_eq!(UI_TITLE, "3TONE: ЛУННЫЙ КРИСТАЛЛ");
+        assert_eq!(UI_MENU_PLAY, "НАЧАТЬ");
+        assert_eq!(UI_MENU_SAVE, "СОХРАНИТЬ");
+        assert_eq!(UI_MENU_LOAD, "ЗАГРУЗИТЬ");
+        assert_eq!(MESSAGE_SAVED, "Сохранено");
+        assert_eq!(MESSAGE_NOTHING_TO_SAVE, "Нечего сохранять");
+        assert_eq!(MESSAGE_SAVE_NOT_FOUND, "Сохранение не найдено");
         assert!(UI_SUBTITLE.contains("DEMO-003"));
         assert_eq!(
             UI_VICTORY_STORY,
@@ -1194,6 +1327,37 @@ mod tests {
         bad_cursor.focused = false;
         assert!(build_ui_input(&bad_cursor, 1.0 / 60.0).is_ok());
         assert!(build_ui_input(&snapshot, f32::NAN).is_err());
+    }
+
+    #[test]
+    fn menu_status_messages_are_shown_and_expire() {
+        let mut system = UiSystem::new().expect("ui system");
+        assert!(system.status_message().is_empty());
+        system.set_status_message(MESSAGE_SAVED);
+        assert_eq!(system.status_message(), MESSAGE_SAVED);
+        system.tick(1.0);
+        assert_eq!(system.status_message(), MESSAGE_SAVED);
+        system.tick(10.0);
+        assert!(system.status_message().is_empty());
+        system.set_status_message(MESSAGE_NOTHING_TO_SAVE);
+        system.clear_status_message();
+        assert!(system.status_message().is_empty());
+
+        // Menu layout still succeeds while a status message is visible.
+        let game = Game::new().expect("game");
+        let snapshot = InputSnapshot {
+            focused: true,
+            ..InputSnapshot::default()
+        };
+        let input = build_ui_input(&snapshot, 1.0 / 60.0).expect("input");
+        system.set_status_message(MESSAGE_SAVE_NOT_FOUND);
+        system.begin_frame(&input).expect("begin");
+        let action = system.layout(&game).expect("menu layout");
+        assert_eq!(action, None);
+        system.finish_frame().expect("finish");
+        let (list, atlases) = system.draw_data();
+        assert!(!list.is_empty());
+        assert!(!atlases.is_empty());
     }
 
     #[test]
