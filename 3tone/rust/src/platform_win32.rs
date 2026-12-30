@@ -64,8 +64,11 @@ const WM_MOUSEMOVE: c_uint = 0x0200;
 const WM_MOUSEWHEEL: c_uint = 0x020A;
 const CS_OWNDC: c_uint = 0x0020;
 const WS_OVERLAPPEDWINDOW: c_uint = 0x00CF0000;
+const WS_POPUP: c_uint = 0x8000_0000;
 const WS_VISIBLE: c_uint = 0x10000000;
 const CW_USEDEFAULT: c_int = i32::MIN;
+const SM_CXSCREEN: c_int = 0;
+const SM_CYSCREEN: c_int = 1;
 const PM_REMOVE: c_uint = 0x0001;
 const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
 const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
@@ -188,6 +191,7 @@ extern "system" {
     fn SetCursorPos(x: c_int, y: c_int) -> c_int;
     fn ClientToScreen(window: HWND, point: *mut Point) -> c_int;
     fn GetForegroundWindow() -> HWND;
+    fn GetSystemMetrics(index: c_int) -> c_int;
 }
 
 #[link(name = "kernel32")]
@@ -381,12 +385,45 @@ fn client_size_from_rect(rect: &Rect) -> Result<[u32; 2], PlatformError> {
     Ok([width, height])
 }
 
+fn should_use_borderless(
+    width: u32,
+    height: u32,
+    screen_width: c_int,
+    screen_height: c_int,
+) -> bool {
+    screen_width > 0
+        && screen_height > 0
+        && i64::from(width) >= i64::from(screen_width)
+        && i64::from(height) >= i64::from(screen_height)
+}
+
 impl Win32Window {
     pub fn create(title: &str, width: u32, height: u32) -> Result<Self, PlatformError> {
         if width == 0 || height == 0 {
             return Err(PlatformError::InvalidConfig);
         }
-        let (outer_width, outer_height) = outer_window_size(width, height)?;
+        // SAFETY: GetSystemMetrics reads immutable display metrics for the primary screen.
+        let (screen_width, screen_height) =
+            unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let borderless = should_use_borderless(width, height, screen_width, screen_height);
+        let (style, x, y, outer_width, outer_height) = if borderless {
+            (
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                c_int::try_from(width).map_err(|_| PlatformError::InvalidConfig)?,
+                c_int::try_from(height).map_err(|_| PlatformError::InvalidConfig)?,
+            )
+        } else {
+            let (outer_width, outer_height) = outer_window_size(width, height)?;
+            (
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                outer_width,
+                outer_height,
+            )
+        };
         // SAFETY: `class_name` points to a live, NUL-terminated wide string for the
         // duration of the call; the window proc is a plain function conforming to WNDPROC.
         unsafe {
@@ -419,9 +456,9 @@ impl Win32Window {
                 0,
                 class_name.as_ptr(),
                 window_name.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                style,
+                x,
+                y,
                 outer_width,
                 outer_height,
                 NativeHandle(ptr::null_mut()),
@@ -1162,5 +1199,14 @@ mod tests {
         // The outer size must include frame/caption overhead on a standard window.
         assert!(outer_width > 1100);
         assert!(outer_height > 720);
+    }
+
+    #[test]
+    fn borderless_is_used_when_requested_client_covers_the_screen() {
+        assert!(should_use_borderless(1920, 1080, 1920, 1080));
+        assert!(should_use_borderless(2560, 1440, 1920, 1080));
+        assert!(!should_use_borderless(1280, 720, 1920, 1080));
+        assert!(!should_use_borderless(1920, 1080, 0, 1080));
+        assert!(!should_use_borderless(1920, 1080, -1, 1080));
     }
 }
