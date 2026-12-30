@@ -1490,6 +1490,16 @@ fn validate_remote_addr(address: SocketAddr) -> Result<(), NetError> {
     }
 }
 
+/// Deterministic fixed-step character simulation used by the authoritative host and by
+/// client-side prediction (NET-002).
+///
+/// The step uses [`TICK_SECONDS`] as the internal time base, matching
+/// [`HostSession`]. `previous_jump` must persist between ticks for the same player so
+/// jump-edge detection remains deterministic.
+pub fn simulate_player_step(player: &mut PlayerState, input: MoveInput, previous_jump: &mut bool) {
+    simulate_player(player, input, previous_jump);
+}
+
 fn simulate_player(player: &mut PlayerState, input: MoveInput, previous_jump: &mut bool) {
     let (speed, jump_speed, radius) = if player.slot == HOST_SLOT {
         (KNIGHT_SPEED, KNIGHT_JUMP_SPEED, KNIGHT_RADIUS)

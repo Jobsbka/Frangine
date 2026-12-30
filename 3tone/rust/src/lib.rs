@@ -67,6 +67,7 @@ pub mod mesh_import;
 pub mod native;
 pub mod native_asset;
 pub mod net;
+pub mod net_sim;
 pub mod nodes;
 pub mod pack;
 pub mod particles;
