@@ -99,9 +99,17 @@
   требуют pay-as-you-go биллинг/кредит; бесплатного API-тарифа для моделей
   ChatGPT нет. В OpenCode вход «Sign in with ChatGPT» (Codex) рассчитан на
   ChatGPT Plus/Pro, не Free. Бесплатные альтернативы с GPT-моделями:
-  GitHub Models (нужен GitHub-аккаунт/PAT, лимиты) или Groq
-  `openai/gpt-oss-120b`/`gpt-oss-20b` (уже подключены); web-чат ChatGPT
-  (Free) можно использовать вручную для анализа публичного репозитория.
+  GitHub Models или Groq `openai/gpt-oss-120b`/`gpt-oss-20b` (уже
+  подключены); web-чат ChatGPT (Free) можно использовать вручную для анализа
+  публичного репозитория.
+- **GitHub Models (проверено 30.12.2026 16:16):** сервис **закрыт
+  30.07.2026**; `models.github.ai` на любой путь/токен отвечает
+  `HTTP 200 text/plain OK` (проверено с PAT аккаунта `Jobsbka` и по
+  документации/новостям) — подключить нельзя. GitHub-токен из
+  git-credential имеет scopes `notifications, repo, user, workflow`;
+  использовать GitHub-аккаунт для GitHub Models бессмысленно; для
+  бесплатных моделей — OpenCode free (per-model), OpenRouter free (VPN),
+  Groq (подключён), Z.AI (подключён).
 - **Публичный репозиторий:** `https://github.com/Jobsbka/Frangine` уже
   **public** (`visibility=public`), `origin/main` синхронизируется с
   локальным main (на 30.12.2026 15:40 — `9b502e7`); поэтому бесплатный
