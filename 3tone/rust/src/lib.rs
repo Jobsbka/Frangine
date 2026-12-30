@@ -36,6 +36,7 @@ pub mod dsp;
 pub mod examples;
 pub mod execution;
 pub mod factory;
+pub mod fbx;
 pub mod font;
 pub mod ga;
 pub mod ga_acoustics;

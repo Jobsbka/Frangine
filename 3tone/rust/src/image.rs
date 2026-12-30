@@ -447,6 +447,17 @@ fn expand_png(
     Ok(rgba)
 }
 
+/// Decompress a raw zlib stream with a hard upper bound on the output bytes.
+///
+/// Shared by sibling asset importers (such as the FBX array decoder) so every
+/// compressed payload goes through the same strict INFLATE implementation as PNG.
+pub(crate) fn zlib_decompress_limited(
+    data: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, ImageError> {
+    zlib_decompress(data, max_output)
+}
+
 fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
     if data.len() < 6 {
         return Err(ImageError::InvalidFormat);

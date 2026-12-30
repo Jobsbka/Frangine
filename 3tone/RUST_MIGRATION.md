@@ -57,6 +57,7 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 - Asset pack loading (`assets.rs`, T-034b): `AssetManager::mount_pack`/`unmount_pack`/`pack_entries`/`load_pack_texture`/`load_pack_mesh` with typed pack cache keys, limits and errors.
 - LZ compression codec (`compress.rs`, T-039a): deterministic `3LZ1` `compress`/`decompress` with strict validation and limits.
 - Mesh import conventions (`mesh_import.rs`, T-061): RH/LH Y/Z-up coordinate conversion via GA, unit scale, UV flip, winding reversal and normal normalization; `from_obj_with_options`.
+- Binary FBX 7.x importer (`fbx.rs`, T-062a): `parse_fbx_meshes`/`FbxMesh`/`FbxError` (nodes/properties/arrays, geometry/polygons, normals/UV mappings, Model transforms/Connections), GA conversion via `MeshImportOptions`.
 - UI GL adapter (`render.rs`, `native.rs`, `platform_gl.rs`, UI-054b): `Renderer::submit_ui` with GLSL 120 UI shader, premultiplied blend, scissor and temporary atlases; Win32/X11 wrappers forward it (live GL check done).
 - Arena demo logic (`arena_demo.rs`, DEMO-002a): deterministic 3D arena game state built on GA points/motors (movement, orbs, hazards, lives/cooldown, timer, win/lose).
 - Content kernels and asset packs: `CheckerTexture` and `TextTexture` graph kernels, `AssetNode` types `"image"`/`"obj"`, and a deterministic versioned `3PAK` archive (`pack.rs`) with CRC-32 validated blob/texture/mesh entries.

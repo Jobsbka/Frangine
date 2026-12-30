@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- Binary FBX 7.x mesh importer (`fbx.rs`, T-062a): strict binary node/property
+  parser (32/64-bit headers, raw/zlib arrays via own inflate, bounded limits),
+  `Geometry` meshes with polygons/normals/UV mappings, `Model` transforms and
+  `Connections` metadata, GA conversion via `MeshImportOptions`, typed
+  `FbxError`; verified on the real 202 MB `cat.fbx` (7400, 1.47M verts).
 - Mesh import conventions (`mesh_import.rs`, `assets.rs`, T-061): canonical
   engine coordinates (RH Y-up, meters, top-left UV, CCW), RH/LH and Y/Z-up
   conversion via GA points/planes/motors, unit scale, UV flip, winding

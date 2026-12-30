@@ -1,6 +1,52 @@
 # T-062a — Импорт FBX (бинарный 7.x subset): геометрия/нормали/UV/трансформы → MeshAsset
 
-Статус: todo (готово к передаче субагенту 30.12.2026 13:36). P1.
+Статус: done (принято 30.12.2026 после ревью и проверки на реальном `cat.fbx`;
+полные гейты — в конце смены). Получено: 2026-12-30 13:37 GMT+3. Возвращено:
+2026-12-30 13:45 GMT+3 (первый заход 13:43 needs-review, доработка по
+`cat.fbx`). Длительность (факт): 8 мин.
+
+## Результат приёмки
+- `fbx.rs` (T-062a): строгий бинарный FBX 7.x парсер (magic 23 байта, версии
+  7100..=7700, 32/64-битные заголовки узлов <7500/>=7500, null-record 13/25,
+  листья без null-record допускаются (end_offset==properties_end), узлы с
+  детьми завершаются null-record ровно на end_offset), свойства
+  Y/C/I/F/D/L/S/R + массивы f/d/l/i/b (raw/zlib через
+  `image::zlib_decompress_limited` с max_output), лимиты: файл 256 MiB,
+  глубина 64, узлы 65 536, свойства 1e6 (<=65 536/узел), имя 128 байт, S 1 MiB,
+  массив 128 MiB, мешей 64; `R`-блобы (embedded media) проверяются по
+  границам и пропускаются без копирования/аллокации.
+- Извлечение `Objects/Geometry` (`Mesh`): `Vertices`/`PolygonVertexIndex`
+  (отрицательный индекс = -v-1, fan-триангуляция, проверки диапазонов/
+  вырожденных/незакрытых), `LayerElementNormal`/`LayerElementUV` с
+  ByPolygonVertex/ByControlPoint/ByVertice, Direct/IndexToDirect
+  (NormalsIndex/NormalIndex/Index); отсутствие слоёв — без нормалей/[0,0];
+  несовместимости -> InvalidGeometry/NonFinite; `Model` Lcl
+  Translation/Rotation/Scaling (прямые узлы или Properties70/60) +
+  `Connections` `OO` -> метаданные `FbxMesh` (не запекаются; дефолты
+  [0]/[0]/[1]); имя из Geometry property с обрезкой по NUL/санитизацией/
+  fallback `mesh_<index>`.
+- Конверсия через `MeshAsset::new(...).with_normals(...)` +
+  `MeshAsset::converted(options)` (T-061 GA).
+- `FbxError` (Debug, Display, Error, source для Asset, From<AssetError>) со
+  всеми вариантами; `image.rs` — `pub(crate) zlib_decompress_limited`.
+- Проверка на реальном `3tone/examples/3d/cat.fbx` (7400, 202 347 404 байт):
+  `ok meshes=1` за 9.18 с (debug): name="material", 1 470 774 вершины,
+  1 470 774 индекса, нормали есть, UV0 [0.520522, 0.404213], transform
+  tr=[0,0,0], rot≈[-4.3e-6,0,0], scale=[100,100,100]; 4 embedded R-блоба
+  (85.8+37.6+19.4+16.4 MiB) не ломают парсер и не аллоцируются.
+- 29 тестов `fbx::` (синтетический бинарный builder 7400/7500/7100, свойства,
+  raw/zlib stored, треугольник/квад/полигон, маппинги нормалей/UV, несколько
+  Geometry/Model/Connections, options Z-up/LH/scale/flip_v, все категории
+  ошибок/усечений/мутаций/zip-bomb, компактные листья + большой R 2 MiB,
+  Display/Error/source, детерминизм); `cargo test --lib` — 675 passed;
+  `cargo clippy --lib --tests -- -D warnings` — 0.
+- Замечания/риски: реальный FBX имеет Lcl Scaling=100 — потребитель должен
+  учитывать `FbxMesh::scale` или задавать `unit_scale` (T-062b/DEMO-003);
+  материалы/текстуры (4 embedded PNG в `Video/Content`) пока не
+  извлекаются (T-062b); парсер поддерживает только первый слой нормалей/UV и
+  маппинги ByPolygonVertex/ByControlPoint/ByVertice; footer не валидируется;
+  debug-скорость 9 с на 202 МБ (release быстрее), при необходимости
+  оптимизировать позже.
 Основание: обратная связь владельца по DEMO-002 (30.12.2026: «fbx\obj…
 правильно конвертить с учётом мат. движка»), `docs/DEMOS.md` DEMO-003;
 T-061 (`mesh_import.rs`: канонические оси/единицы/UV/winding через GA,
