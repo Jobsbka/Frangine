@@ -285,7 +285,7 @@ pub struct Win32Window {
     mouse_buttons_down: u32,
 }
 
-/// Computes outer window dimensions such that the client area is exactly `width × height`.
+/// Computes outer window dimensions such that the client area is exactly `width Р вЂњРІР‚вЂќ height`.
 ///
 /// The process has no DPI-awareness manifest, so Windows treats it as system-DPI aware
 /// and `AdjustWindowRectEx` returns frame extents in the same coordinate space that
@@ -304,7 +304,9 @@ fn outer_window_size(width: u32, height: u32) -> Result<(c_int, c_int), Platform
     // rectangle; `AdjustWindowRectEx` only writes to it and does not retain the pointer.
     let ok = unsafe { AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0) };
     if ok == 0 {
-        return Err(PlatformError::Backend("сбой AdjustWindowRectEx".into()));
+        return Err(PlatformError::Backend(
+            "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ AdjustWindowRectEx".into(),
+        ));
     }
     outer_size_from_rect(&rect, client_width, client_height)
 }
@@ -382,7 +384,7 @@ impl Win32Window {
                 let error = GetLastError();
                 if error != ERROR_CLASS_ALREADY_EXISTS {
                     return Err(PlatformError::Backend(format!(
-                        "сбой RegisterClassExW: {error}"
+                        "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ RegisterClassExW: {error}"
                     )));
                 }
             }
@@ -402,7 +404,9 @@ impl Win32Window {
                 ptr::null_mut(),
             );
             if hwnd.0.is_null() {
-                return Err(PlatformError::Backend("сбой CreateWindowExW".into()));
+                return Err(PlatformError::Backend(
+                    "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ CreateWindowExW".into(),
+                ));
             }
             let mut client_rect = Rect::default();
             // SAFETY: `hwnd` was just created and is live; `client_rect` is a writable
@@ -411,7 +415,9 @@ impl Win32Window {
                 // SAFETY: `hwnd` is owned here and is not wrapped in `Self` (so `Drop`
                 // will not run); destroy it before propagating the error.
                 DestroyWindow(hwnd);
-                return Err(PlatformError::Backend("сбой GetClientRect".into()));
+                return Err(PlatformError::Backend(
+                    "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ GetClientRect".into(),
+                ));
             }
             let size = match client_size_from_rect(&client_rect) {
                 Ok(size) => size,
@@ -464,145 +470,108 @@ impl Window for Win32Window {
             if result == 0 {
                 break;
             }
-            match message.message {
-                WM_CLOSE | WM_DESTROY => self.open = false,
-                WM_SETFOCUS => events.push(InputEvent::Focused(true)),
-                WM_KILLFOCUS => {
-                    self.mouse_buttons_down = 0;
-                    // SAFETY: release only our own capture.
-                    unsafe {
-                        if GetCapture() == self.hwnd {
-                            ReleaseCapture();
-                        }
-                    }
-                    events.push(InputEvent::Focused(false));
-                }
-                WM_SIZE => {
-                    let width = (message.l_param as u32) & 0xFFFF;
-                    let height = ((message.l_param as u32) >> 16) & 0xFFFF;
-                    if width > 0 && height > 0 {
-                        self.size = [width, height];
-                    }
-                }
-                WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    if let Some(code) = virtual_key_to_key(message.w_param as u32) {
-                        events.push(InputEvent::Key {
-                            code,
-                            state: ButtonState::Pressed,
-                        });
-                    }
-                }
-                WM_KEYUP | WM_SYSKEYUP => {
-                    if let Some(code) = virtual_key_to_key(message.w_param as u32) {
-                        events.push(InputEvent::Key {
-                            code,
-                            state: ButtonState::Released,
-                        });
-                    }
-                }
-                WM_LBUTTONDOWN => {
-                    self.mouse_buttons_down |= 1 << 0;
-                    // SAFETY: `self.hwnd` is a live window owned by this struct.
-                    unsafe {
-                        SetCapture(self.hwnd);
-                    }
-                    events.push(InputEvent::MouseButton {
-                        code: 0,
-                        state: ButtonState::Pressed,
-                    });
-                }
-                WM_LBUTTONUP => {
-                    self.mouse_buttons_down &= !(1 << 0);
-                    if self.mouse_buttons_down == 0 {
-                        // SAFETY: release only our own capture.
-                        unsafe {
-                            if GetCapture() == self.hwnd {
-                                ReleaseCapture();
-                            }
-                        }
-                    }
-                    events.push(InputEvent::MouseButton {
-                        code: 0,
-                        state: ButtonState::Released,
-                    });
-                }
-                WM_RBUTTONDOWN => {
-                    self.mouse_buttons_down |= 1 << 1;
-                    // SAFETY: `self.hwnd` is a live window owned by this struct.
-                    unsafe {
-                        SetCapture(self.hwnd);
-                    }
-                    events.push(InputEvent::MouseButton {
-                        code: 1,
-                        state: ButtonState::Pressed,
-                    });
-                }
-                WM_RBUTTONUP => {
-                    self.mouse_buttons_down &= !(1 << 1);
-                    if self.mouse_buttons_down == 0 {
-                        // SAFETY: release only our own capture.
-                        unsafe {
-                            if GetCapture() == self.hwnd {
-                                ReleaseCapture();
-                            }
-                        }
-                    }
-                    events.push(InputEvent::MouseButton {
-                        code: 1,
-                        state: ButtonState::Released,
-                    });
-                }
-                WM_MBUTTONDOWN => {
-                    self.mouse_buttons_down |= 1 << 2;
-                    // SAFETY: `self.hwnd` is a live window owned by this struct.
-                    unsafe {
-                        SetCapture(self.hwnd);
-                    }
-                    events.push(InputEvent::MouseButton {
-                        code: 2,
-                        state: ButtonState::Pressed,
-                    });
-                }
-                WM_MBUTTONUP => {
-                    self.mouse_buttons_down &= !(1 << 2);
-                    if self.mouse_buttons_down == 0 {
-                        // SAFETY: release only our own capture.
-                        unsafe {
-                            if GetCapture() == self.hwnd {
-                                ReleaseCapture();
-                            }
-                        }
-                    }
-                    events.push(InputEvent::MouseButton {
-                        code: 2,
-                        state: ButtonState::Released,
-                    });
-                }
-                WM_MOUSEMOVE => {
-                    let packed = message.l_param as u32;
-                    let x = i32::from((packed & 0xFFFF) as u16 as i16);
-                    let y = i32::from((packed >> 16) as u16 as i16);
-                    events.push(InputEvent::Cursor {
-                        x: f64::from(x),
-                        y: f64::from(y),
-                    });
-                }
-                WM_MOUSEWHEEL => {
-                    let delta = f32::from((message.w_param >> 16) as i16) / 120.0;
-                    events.push(InputEvent::Scroll {
-                        x: 0.0,
-                        y: f64::from(delta),
-                    });
-                }
-                _ => {}
-            }
-            // SAFETY: `message` is a valid MSG filled by `PeekMessageW`.
+            self.handle_window_message(&message, &mut events);
             unsafe {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
         Ok(events)
+    }
+}
+
+impl Win32Window {
+    fn handle_window_message(&mut self, message: &Msg, events: &mut Vec<InputEvent>) {
+        match message.message {
+            WM_CLOSE | WM_DESTROY => self.open = false,
+            WM_SETFOCUS => events.push(InputEvent::Focused(true)),
+            WM_KILLFOCUS => {
+                self.mouse_buttons_down = 0;
+                // SAFETY: release only our own capture.
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                }
+                events.push(InputEvent::Focused(false));
+            }
+            WM_SIZE => {
+                let width = (message.l_param as u32) & 0xFFFF;
+                let height = ((message.l_param as u32) >> 16) & 0xFFFF;
+                if width > 0 && height > 0 {
+                    self.size = [width, height];
+                }
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if let Some(code) = virtual_key_to_key(message.w_param as u32) {
+                    events.push(InputEvent::Key {
+                        code,
+                        state: ButtonState::Pressed,
+                    });
+                }
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                if let Some(code) = virtual_key_to_key(message.w_param as u32) {
+                    events.push(InputEvent::Key {
+                        code,
+                        state: ButtonState::Released,
+                    });
+                }
+            }
+            WM_LBUTTONDOWN => self.set_mouse_button(events, 0, true),
+            WM_LBUTTONUP => self.set_mouse_button(events, 0, false),
+            WM_RBUTTONDOWN => self.set_mouse_button(events, 1, true),
+            WM_RBUTTONUP => self.set_mouse_button(events, 1, false),
+            WM_MBUTTONDOWN => self.set_mouse_button(events, 2, true),
+            WM_MBUTTONUP => self.set_mouse_button(events, 2, false),
+            WM_MOUSEMOVE => {
+                let packed = message.l_param as u32;
+                let x = i32::from((packed & 0xFFFF) as u16 as i16);
+                let y = i32::from((packed >> 16) as u16 as i16);
+                events.push(InputEvent::Cursor {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                });
+            }
+            WM_MOUSEWHEEL => {
+                let delta = f32::from((message.w_param >> 16) as i16) / 120.0;
+                events.push(InputEvent::Scroll {
+                    x: 0.0,
+                    y: f64::from(delta),
+                });
+            }
+            _ => {}
+        }
+        // SAFETY: `message` is a valid MSG filled by `PeekMessageW`.
+    }
+
+    fn set_mouse_button(&mut self, events: &mut Vec<InputEvent>, code: i32, pressed: bool) {
+        let bit = 1u32 << code as u32;
+        if pressed {
+            self.mouse_buttons_down |= bit;
+            // SAFETY: `self.hwnd` is a live window owned by this struct.
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            events.push(InputEvent::MouseButton {
+                code,
+                state: ButtonState::Pressed,
+            });
+        } else {
+            self.mouse_buttons_down &= !bit;
+            if self.mouse_buttons_down == 0 {
+                // SAFETY: release only our own capture.
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                }
+            }
+            events.push(InputEvent::MouseButton {
+                code,
+                state: ButtonState::Released,
+            });
+        }
     }
 }
 
@@ -633,7 +602,9 @@ impl WglContext {
         unsafe {
             let device = GetDC(window.hwnd);
             if device.0.is_null() {
-                return Err(PlatformError::Backend("сбой GetDC".into()));
+                return Err(PlatformError::Backend(
+                    "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ GetDC".into(),
+                ));
             }
             let descriptor = PixelFormatDescriptor {
                 size: std::mem::size_of::<PixelFormatDescriptor>() as u16,
@@ -666,17 +637,23 @@ impl WglContext {
             let format = ChoosePixelFormat(device, &descriptor);
             if format == 0 || SetPixelFormat(device, format, &descriptor) == 0 {
                 ReleaseDC(window.hwnd, device);
-                return Err(PlatformError::Backend("сбой SetPixelFormat".into()));
+                return Err(PlatformError::Backend(
+                    "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ SetPixelFormat".into(),
+                ));
             }
             let context = wglCreateContext(device);
             if context.0.is_null() {
                 ReleaseDC(window.hwnd, device);
-                return Err(PlatformError::Backend("сбой wglCreateContext".into()));
+                return Err(PlatformError::Backend(
+                    "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ wglCreateContext".into(),
+                ));
             }
             if wglMakeCurrent(device, context) == 0 {
                 wglDeleteContext(context);
                 ReleaseDC(window.hwnd, device);
-                return Err(PlatformError::Backend("сбой wglMakeCurrent".into()));
+                return Err(PlatformError::Backend(
+                    "Р РЋР С“Р В Р’В±Р В РЎвЂўР В РІвЂћвЂ“ wglMakeCurrent".into(),
+                ));
             }
             initialize_context();
             Ok(Self {

@@ -796,10 +796,10 @@ impl HudAnimator {
     }
 
     fn prune_idle_default_motion(&mut self, node: HudNodeId) {
-        if !node_has_tracks(&self.tracks, node) {
-            if self.motions.get(&node).is_some_and(HudMotion::is_default) {
-                self.motions.remove(&node);
-            }
+        if !node_has_tracks(&self.tracks, node)
+            && self.motions.get(&node).is_some_and(HudMotion::is_default)
+        {
+            self.motions.remove(&node);
         }
     }
 
@@ -1009,17 +1009,14 @@ impl HudAnimator {
             );
             let motion = self.motions.entry(node).or_default();
             write_property(motion, property, value);
-            match next_track {
-                Some(track) => {
-                    self.tracks.insert((node, property), track);
-                }
-                None => {
-                    self.tracks.remove(&(node, property));
-                    if !node_has_tracks(&self.tracks, node) {
-                        if self.motions.get(&node).is_some_and(HudMotion::is_default) {
-                            self.motions.remove(&node);
-                        }
-                    }
+            if let Some(track) = next_track {
+                self.tracks.insert((node, property), track);
+            } else {
+                self.tracks.remove(&(node, property));
+                if !node_has_tracks(&self.tracks, node)
+                    && self.motions.get(&node).is_some_and(HudMotion::is_default)
+                {
+                    self.motions.remove(&node);
                 }
             }
         }

@@ -1640,9 +1640,8 @@ mod tests {
             spec: spec(),
             stages: vec![AudioStage::Gain { gain: 1.0 }; MAX_AUDIO_PRESET_STAGES + 1],
         };
-        let err = match too_many_stages.build() {
-            Ok(_) => panic!("expected stage limit error"),
-            Err(err) => err,
+        let Err(err) = too_many_stages.build() else {
+            panic!("expected stage limit error")
         };
         assert!(matches!(err, AudioGraphError::Preset(_)));
         let json = too_many_stages.to_json().unwrap();
@@ -1664,9 +1663,8 @@ mod tests {
                 ],
             }],
         };
-        let err = match too_many_sources.build() {
-            Ok(_) => panic!("expected mixer source limit error"),
-            Err(err) => err,
+        let Err(err) = too_many_sources.build() else {
+            panic!("expected mixer source limit error")
         };
         assert!(matches!(err, AudioGraphError::Preset(_)));
 
@@ -1678,9 +1676,8 @@ mod tests {
                 looping: false,
             }],
         };
-        let err = match bad_path.build() {
-            Ok(_) => panic!("expected clip path length error"),
-            Err(err) => err,
+        let Err(err) = bad_path.build() else {
+            panic!("expected clip path length error")
         };
         assert!(matches!(err, AudioGraphError::Preset(_)));
     }
