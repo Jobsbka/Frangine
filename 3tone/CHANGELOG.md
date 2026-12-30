@@ -75,6 +75,10 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- PGA3D motor blending (`ga.rs`, T-070): `Motor::project_unit`/
+  `normalize_unit` (dual-quaternion Study normalization), `Motor::blend`
+  (sign-aligned DQS with reference-motor selection and weight validation),
+  and `Motor::nlerp` (explicit GA interpolation without quaternion/matrix path).
 - Binary FBX 7.x mesh importer (`fbx.rs`, T-062a): strict binary node/property
   parser (32/64-bit headers, raw/zlib arrays via own inflate, bounded limits),
   `Geometry` meshes with polygons/normals/UV mappings, `Model` transforms and

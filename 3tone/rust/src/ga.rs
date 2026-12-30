@@ -127,6 +127,11 @@ const MATRIX_EPSILON: f32 = 1e-4;
 /// Relative tolerance for verifying that `M * reverse(M)` is scalar.
 const MOTOR_CONFORMANCE_EPSILON: f64 = 1e-4;
 
+/// Blade masks of the eight even-grade `PGA3D` coefficients in canonical order:
+/// scalar, spatial bivectors (`e12`, `e13`, `e23`), ideal bivectors (`e1e0`,
+/// `e2e0`, `e3e0`), and the pseudoscalar `e1230`.
+const MOTOR_EVEN_MASKS: [usize; 8] = [0, 3, 5, 6, 9, 10, 12, 15];
+
 /// Typed errors returned by Geometric Algebra operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GaError {
@@ -1039,6 +1044,38 @@ fn is_even_multivector(multivector: &Pga3d) -> bool {
     true
 }
 
+/// Rotational dual-quaternion part `q_r = (x, y, z, w)` in quaternion
+/// coordinates, using the same basis mapping as [`Motor::to_quaternion`]:
+/// `x = -e23`, `y = e13`, `z = -e12`, `w = scalar`.
+fn motor_rotor_quaternion(coeffs: &[f32; 16]) -> [f64; 4] {
+    [
+        -f64::from(coeffs[6]),
+        f64::from(coeffs[5]),
+        -f64::from(coeffs[3]),
+        f64::from(coeffs[0]),
+    ]
+}
+
+/// Dual dual-quaternion part `q_d = (x, y, z, w)` in quaternion coordinates:
+/// `x = e1e0`, `y = e2e0`, `z = e3e0`, `w = e1230`.
+///
+/// Under this embedding `e1e0 -> ε i`, `e2e0 -> ε j`, `e3e0 -> ε k`, and
+/// `e1230 -> ε`, so a pure translation `T = 1 + 0.5*(tx*e1e0 + ty*e2e0 +
+/// tz*e3e0)` maps to `q_r = (0, 0, 0, 1)` and
+/// `q_d = 0.5*(tx, ty, tz, 0)`.
+fn motor_dual_quaternion(coeffs: &[f32; 16]) -> [f64; 4] {
+    [
+        f64::from(coeffs[9]),
+        f64::from(coeffs[10]),
+        f64::from(coeffs[12]),
+        f64::from(coeffs[15]),
+    ]
+}
+
+fn quaternion_dot4(lhs: &[f64; 4], rhs: &[f64; 4]) -> f64 {
+    lhs[0] * rhs[0] + lhs[1] * rhs[1] + lhs[2] * rhs[2] + lhs[3] * rhs[3]
+}
+
 /// Rigid Euclidean transformation represented as a unit even `PGA3D` versor.
 ///
 /// Composition is multiplication: `a * b` applies `b` first, then `a`.
@@ -1121,6 +1158,227 @@ impl Motor {
         }
         let normalized = Pga3d::from_f64_accumulator(&acc)?;
         Self::from_unit_even(normalized)
+    }
+
+    /// Project an arbitrary even `PGA3D` multivector onto the unit-motor
+    /// manifold by dual-quaternion normalisation (PGA-DQS, ADR-014/OQ-01).
+    ///
+    /// The even `PGA3D` coefficients are identified with a dual quaternion
+    /// `q = q_r + ε q_d` (Study representation):
+    ///
+    /// ```text
+    /// q_r = (-e23, e13, -e12, scalar)   // (x, y, z, w), as `to_quaternion`
+    /// q_d = ( e1e0, e2e0, e3e0, e1230 ) // (x, y, z, w)
+    /// ```
+    ///
+    /// For a raw linear combination `B = Σ w_i M_i` of rigid motors the unit
+    /// conditions `||q_r|| = 1` and `⟨q_r, q_d⟩ = 0` (Study condition) are
+    /// generally violated. [`Motor::normalize`] cannot be used for this: it
+    /// requires `M * reverse(M)` to be a scalar and rejects such raw sums.
+    /// This projection instead computes, with `len = ||q_r||`:
+    ///
+    /// ```text
+    /// q_r' = q_r / len
+    /// q_d' = (q_d - q_r' * ⟨q_r', q_d⟩) / len
+    /// ```
+    ///
+    /// so that `||q_r'|| = 1` and `⟨q_r', q_d'⟩ = 0`, and reassembles the
+    /// eight even coefficients (all odd coefficients are zero). Scaling the
+    /// input by any nonzero finite factor produces the same rigid transform
+    /// (with all eight coefficients negated for a negative factor).
+    ///
+    /// Returns [`GaError::NonFinite`] if a coefficient is non-finite or a
+    /// projected coefficient overflows `f32`, [`GaError::InvalidMotor`] if any
+    /// odd-grade coefficient is non-zero, and [`GaError::DegenerateMotor`] if
+    /// `||q_r|| <= EPSILON`. The operation is deterministic and allocation-free.
+    pub fn project_unit(mv: &Pga3d) -> Result<Self, GaError> {
+        mv.validate()?;
+        if !is_even_multivector(mv) {
+            return Err(GaError::InvalidMotor);
+        }
+        let qr = motor_rotor_quaternion(mv.coefficients());
+        let qd = motor_dual_quaternion(mv.coefficients());
+        let length = quaternion_dot4(&qr, &qr).sqrt();
+        if !length.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+        if length <= f64::from(EPSILON) {
+            return Err(GaError::DegenerateMotor);
+        }
+        let inverse = 1.0 / length;
+        let mut qr_unit = [0.0f64; 4];
+        let mut index = 0;
+        while index < 4 {
+            qr_unit[index] = qr[index] * inverse;
+            index += 1;
+        }
+        let projection = quaternion_dot4(&qr_unit, &qd);
+        let mut qd_unit = [0.0f64; 4];
+        index = 0;
+        while index < 4 {
+            qd_unit[index] = (qd[index] - qr_unit[index] * projection) * inverse;
+            index += 1;
+        }
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = checked_f32(qr_unit[3])?;
+        coeffs[6] = checked_f32(-qr_unit[0])?;
+        coeffs[5] = checked_f32(qr_unit[1])?;
+        coeffs[3] = checked_f32(-qr_unit[2])?;
+        coeffs[9] = checked_f32(qd_unit[0])?;
+        coeffs[10] = checked_f32(qd_unit[1])?;
+        coeffs[12] = checked_f32(qd_unit[2])?;
+        coeffs[15] = checked_f32(qd_unit[3])?;
+        let projected = Pga3d::from_coefficients(coeffs)?;
+        Self::from_unit_even(projected)
+    }
+
+    /// Project this motor's even multivector onto the unit-motor manifold
+    /// using dual-quaternion normalisation.
+    ///
+    /// Equivalent to `Motor::project_unit(self.multivector())`; see
+    /// [`Motor::project_unit`] for the formulas, the Study condition, the
+    /// error contract, and why [`Motor::normalize`] is not suitable for raw
+    /// blended motors. For a motor that is already a unit rigid motor this
+    /// reproduces the same transform; it is also valid for a scaled motor
+    /// representation built by linear combination.
+    pub fn normalize_unit(&self) -> Result<Self, GaError> {
+        Self::project_unit(&self.mv)
+    }
+
+    /// Blend rigid motors by dual-quaternion skinning (PGA-DQS, OQ-01).
+    ///
+    /// Each influence is a `(Motor, weight)` pair. Validation is performed
+    /// before any arithmetic: the slice must not be empty, every motor must be
+    /// finite and even, every weight must be finite and non-negative, and the
+    /// weight sum must exceed `EPSILON`. Non-finite weights or motors return
+    /// [`GaError::NonFinite`]; empty input, negative weights, or a zero/tiny
+    /// weight sum return [`GaError::DegenerateMotor`]; odd motor components
+    /// return [`GaError::InvalidMotor`]. Zero-weight influences are ignored.
+    /// Weights are normalised internally (`w_i / Σ w_j`), so any positive
+    /// total weight (for example `2.0`) is accepted and yields the same result
+    /// as the proportional sum-to-one weights.
+    ///
+    /// Determinism and sign alignment:
+    /// 1. The reference motor is the influence with the largest weight; ties
+    ///    choose the lowest slice index.
+    /// 2. Each influence's rotational quaternion `q_r` is compared with the
+    ///    reference via the 4D dot product `⟨q_r, q_r_ref⟩`. If it is negative,
+    ///    all eight even coefficients of that motor are negated (`-M`
+    ///    represents the same rigid transform). A zero dot product keeps the
+    ///    current sign.
+    /// 3. The eight even coefficients are summed as
+    ///    `B = Σ w_i * aligned(M_i)` in an `f64` accumulator, converted with
+    ///    checked `f32` conversion, and projected with [`Motor::normalize_unit`]
+    ///    (unit `q_r` plus Study-orthogonal `q_d`).
+    ///
+    /// The result is deterministic for a fixed input order, has no allocations,
+    /// and is the same rigid transform when an influence is replaced by its
+    /// antipode (`-M`). As with any unit motor, the overall sign of the
+    /// coefficients is not canonical: reversing the inputs with an exact
+    /// maximum-weight tie and antipodal reference rotors may negate all
+    /// coefficients while preserving the transform.
+    pub fn blend(influences: &[(Motor, f32)]) -> Result<Self, GaError> {
+        if influences.is_empty() {
+            return Err(GaError::DegenerateMotor);
+        }
+        let mut weight_sum = 0.0f64;
+        let mut reference_index = 0usize;
+        let mut reference_weight = -1.0f64;
+        for (index, &(motor, weight)) in influences.iter().enumerate() {
+            if !weight.is_finite() {
+                return Err(GaError::NonFinite);
+            }
+            if weight < 0.0 {
+                return Err(GaError::DegenerateMotor);
+            }
+            motor.mv.validate()?;
+            if !is_even_multivector(&motor.mv) {
+                return Err(GaError::InvalidMotor);
+            }
+            let weight64 = f64::from(weight);
+            weight_sum += weight64;
+            if weight64 > reference_weight {
+                reference_weight = weight64;
+                reference_index = index;
+            }
+        }
+        if !weight_sum.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+        if weight_sum <= f64::from(EPSILON) {
+            return Err(GaError::DegenerateMotor);
+        }
+        let reference_qr = motor_rotor_quaternion(influences[reference_index].0.mv.coefficients());
+        let mut accumulator = [0.0f64; 16];
+        for &(motor, weight) in influences {
+            let weight64 = f64::from(weight);
+            if weight64 == 0.0 {
+                continue;
+            }
+            let qr = motor_rotor_quaternion(motor.mv.coefficients());
+            let alignment = quaternion_dot4(&qr, &reference_qr);
+            let signed_weight = if alignment < 0.0 {
+                -weight64 / weight_sum
+            } else {
+                weight64 / weight_sum
+            };
+            for &mask in &MOTOR_EVEN_MASKS {
+                accumulator[mask] += signed_weight * f64::from(motor.mv.coefficients()[mask]);
+            }
+        }
+        let raw = Pga3d::from_f64_accumulator(&accumulator)?;
+        Self { mv: raw }.normalize_unit()
+    }
+
+    /// Normalised linear interpolation (`nlerp`) between two rigid motors
+    /// using dual-quaternion normalisation (OQ-02).
+    ///
+    /// This is an explicit GA/DQS interpolation path that does not use
+    /// `Quaternion` or `Matrix4`. `other` is sign-aligned to `self` when the
+    /// 4D dot product of their rotational quaternions is negative (antipodal
+    /// input does not collapse to zero), then the eight even coefficients are
+    /// combined as
+    ///
+    /// ```text
+    /// B = (1 - t) * self + t * aligned(other)
+    /// ```
+    ///
+    /// in `f64` and projected with [`Motor::normalize_unit`]. `t` must be
+    /// finite (otherwise [`GaError::NonFinite`]); values outside `0..=1` are
+    /// clamped to the closed interval, matching the defensive interpolation
+    /// behaviour expected by animation callers. Endpoints reproduce the input
+    /// transforms within floating-point tolerance (up to an overall sign of
+    /// the motor coefficients, which does not change the rigid transform).
+    ///
+    /// Unlike [`Motor::slerp`] (which uses shortest-arc quaternion rotation
+    /// plus linear world translation), this method blends the full dual
+    /// quaternion, so translational and rotational parts are coupled exactly
+    /// as in DQS. It is not constant-speed in rotation angle. Non-finite
+    /// motor coefficients return [`GaError::NonFinite`], odd-grade components
+    /// return [`GaError::InvalidMotor`], and a degenerate combination returns
+    /// [`GaError::DegenerateMotor`]. Deterministic and allocation-free.
+    pub fn nlerp(&self, other: &Self, t: f32) -> Result<Self, GaError> {
+        if !t.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+        self.mv.validate()?;
+        other.mv.validate()?;
+        if !is_even_multivector(&self.mv) || !is_even_multivector(&other.mv) {
+            return Err(GaError::InvalidMotor);
+        }
+        let t64 = f64::from(t.clamp(0.0, 1.0));
+        let self_qr = motor_rotor_quaternion(self.mv.coefficients());
+        let other_qr = motor_rotor_quaternion(other.mv.coefficients());
+        let alignment = quaternion_dot4(&self_qr, &other_qr);
+        let other_weight = if alignment < 0.0 { -t64 } else { t64 };
+        let self_weight = 1.0 - t64;
+        let mut accumulator = [0.0f64; 16];
+        for &mask in &MOTOR_EVEN_MASKS {
+            accumulator[mask] = self_weight * f64::from(self.mv.coefficients()[mask])
+                + other_weight * f64::from(other.mv.coefficients()[mask]);
+        }
+        let raw = Pga3d::from_f64_accumulator(&accumulator)?;
+        Self { mv: raw }.normalize_unit()
     }
 
     /// Exponential of a bivector: `exp(B) = 1 + B + B^2/2! + ...`.
@@ -3077,5 +3335,768 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn raw_motor(coeffs: [f32; 16]) -> Motor {
+        Motor {
+            mv: Pga3d { coeffs },
+        }
+    }
+
+    fn motor_negated(motor: &Motor) -> Motor {
+        let mut coeffs = [0.0f32; 16];
+        for mask in MOTOR_EVEN_MASKS {
+            coeffs[mask] = -motor.coefficients()[mask];
+        }
+        raw_motor(coeffs)
+    }
+
+    fn test_dq_parts(motor: &Motor) -> ([f64; 4], [f64; 4]) {
+        let coeffs = motor.coefficients();
+        (
+            [
+                -f64::from(coeffs[6]),
+                f64::from(coeffs[5]),
+                -f64::from(coeffs[3]),
+                f64::from(coeffs[0]),
+            ],
+            [
+                f64::from(coeffs[9]),
+                f64::from(coeffs[10]),
+                f64::from(coeffs[12]),
+                f64::from(coeffs[15]),
+            ],
+        )
+    }
+
+    fn assert_study_unit_motor(motor: &Motor) {
+        assert_unit_motor(motor);
+        let (qr, qd) = test_dq_parts(motor);
+        let rotor_norm = quaternion_dot4(&qr, &qr).sqrt();
+        assert!(
+            (rotor_norm - 1.0).abs() <= 2e-4,
+            "rotor norm {rotor_norm} is not unit"
+        );
+        let study = quaternion_dot4(&qr, &qd);
+        assert!(study.abs() <= 2e-4, "Study condition violated: {study}");
+        for mask in 0..16 {
+            let value = motor.coefficients()[mask];
+            assert!(value.is_finite(), "non-finite coefficient at mask {mask}");
+            if popcount(mask) % 2 == 1 {
+                assert_eq!(value, 0.0, "odd coefficient at mask {mask}");
+            }
+        }
+    }
+
+    fn dq_quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+        let (ax, ay, az, aw) = (a[0], a[1], a[2], a[3]);
+        let (bx, by, bz, bw) = (b[0], b[1], b[2], b[3]);
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ]
+    }
+
+    fn dq_quat_conj(q: [f64; 4]) -> [f64; 4] {
+        [-q[0], -q[1], -q[2], q[3]]
+    }
+
+    // Independent dual-quaternion oracle built only from the existing
+    // boundary conversion (`to_quaternion`) and point action (`apply_point`),
+    // not from the library's internal coefficient mapping helpers.
+    fn oracle_dq_from_motor(motor: &Motor) -> ([f64; 4], [f64; 4]) {
+        let quaternion = motor.to_quaternion().unwrap();
+        let r = [
+            f64::from(quaternion.x),
+            f64::from(quaternion.y),
+            f64::from(quaternion.z),
+            f64::from(quaternion.w),
+        ];
+        let translation = motor.apply_point([0.0, 0.0, 0.0]).unwrap();
+        let t_quat = [
+            f64::from(translation[0]),
+            f64::from(translation[1]),
+            f64::from(translation[2]),
+            0.0,
+        ];
+        let product = dq_quat_mul(t_quat, r);
+        let d = [
+            0.5 * product[0],
+            0.5 * product[1],
+            0.5 * product[2],
+            0.5 * product[3],
+        ];
+        (r, d)
+    }
+
+    fn oracle_dq_blend(influences: &[(Motor, f32)]) -> ([f64; 4], [f64; 4]) {
+        let mut reference_index = 0usize;
+        let mut reference_weight = -1.0f64;
+        for (index, &(_, weight)) in influences.iter().enumerate() {
+            let weight64 = f64::from(weight);
+            if weight64 > reference_weight {
+                reference_weight = weight64;
+                reference_index = index;
+            }
+        }
+        let (reference_r, _) = oracle_dq_from_motor(&influences[reference_index].0);
+        let mut weight_sum = 0.0f64;
+        for &(_, weight) in influences {
+            weight_sum += f64::from(weight);
+        }
+        let mut r = [0.0f64; 4];
+        let mut d = [0.0f64; 4];
+        for &(motor, weight) in influences {
+            let weight64 = f64::from(weight);
+            if weight64 == 0.0 {
+                continue;
+            }
+            let (mr, md) = oracle_dq_from_motor(&motor);
+            let dot = mr[0] * reference_r[0]
+                + mr[1] * reference_r[1]
+                + mr[2] * reference_r[2]
+                + mr[3] * reference_r[3];
+            let signed = if dot < 0.0 {
+                -weight64 / weight_sum
+            } else {
+                weight64 / weight_sum
+            };
+            for index in 0..4 {
+                r[index] += signed * mr[index];
+                d[index] += signed * md[index];
+            }
+        }
+        let length = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]).sqrt();
+        let mut r_unit = [0.0f64; 4];
+        for index in 0..4 {
+            r_unit[index] = r[index] / length;
+        }
+        let projection = r_unit[0] * d[0] + r_unit[1] * d[1] + r_unit[2] * d[2] + r_unit[3] * d[3];
+        let mut d_unit = [0.0f64; 4];
+        for index in 0..4 {
+            d_unit[index] = (d[index] - r_unit[index] * projection) / length;
+        }
+        (r_unit, d_unit)
+    }
+
+    fn oracle_dq_apply(dq: ([f64; 4], [f64; 4]), point: [f32; 3]) -> [f64; 3] {
+        let (r, d) = dq;
+        let conjugate = dq_quat_conj(r);
+        let t_half = dq_quat_mul(d, conjugate);
+        let p = [
+            f64::from(point[0]),
+            f64::from(point[1]),
+            f64::from(point[2]),
+            0.0,
+        ];
+        let rotated = dq_quat_mul(dq_quat_mul(r, p), conjugate);
+        [
+            rotated[0] + 2.0 * t_half[0],
+            rotated[1] + 2.0 * t_half[1],
+            rotated[2] + 2.0 * t_half[2],
+        ]
+    }
+
+    fn assert_matches_oracle(
+        motor: &Motor,
+        dq: ([f64; 4], [f64; 4]),
+        probes: &[[f32; 3]],
+        tolerance: f32,
+    ) {
+        for &probe in probes {
+            let actual = motor.apply_point(probe).unwrap();
+            let expected = oracle_dq_apply(dq, probe);
+            for axis in 0..3 {
+                let expected32 = expected[axis] as f32;
+                assert_close(actual[axis], expected32, tolerance);
+            }
+        }
+    }
+
+    fn lcg_next(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((*state >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    #[test]
+    fn motor_normalize_unit_identity_rotation_translation_roundtrip() {
+        let identity = Motor::identity();
+        let projected_identity = identity.normalize_unit().unwrap();
+        assert_eq!(projected_identity.coefficients(), identity.coefficients());
+
+        let rotation = Motor::rotation([1.0, 2.0, 3.0], 0.9).unwrap();
+        let projected_rotation = rotation.normalize_unit().unwrap();
+        assert_same_transform(&projected_rotation, &rotation, TOL);
+        assert_study_unit_motor(&projected_rotation);
+
+        let translation = Motor::translation(2.0, -4.0, 6.0).unwrap();
+        let projected_translation = translation.normalize_unit().unwrap();
+        assert_same_transform(&projected_translation, &translation, TOL);
+        assert_study_unit_motor(&projected_translation);
+
+        // Documented dual-part mapping for pure translation:
+        // T = 1 + 0.5*(tx*e1e0 + ty*e2e0 + tz*e3e0) -> q_r = 1,
+        // q_d = 0.5*(tx, ty, tz, 0) in quaternion coordinates.
+        let (qr, qd) = test_dq_parts(&translation);
+        assert_close(qr[0] as f32, 0.0, TOL);
+        assert_close(qr[1] as f32, 0.0, TOL);
+        assert_close(qr[2] as f32, 0.0, TOL);
+        assert_close(qr[3] as f32, 1.0, TOL);
+        assert_close(qd[0] as f32, 1.0, TOL);
+        assert_close(qd[1] as f32, -2.0, TOL);
+        assert_close(qd[2] as f32, 3.0, TOL);
+        assert_close(qd[3] as f32, 0.0, TOL);
+        assert_eq!(translation.coefficients()[15], 0.0);
+
+        // The oracle extracts the same dual part from the boundary conversion.
+        let (oracle_r, oracle_d) = oracle_dq_from_motor(&translation);
+        for index in 0..4 {
+            assert_close(qr[index] as f32, oracle_r[index] as f32, TOL);
+            assert_close(qd[index] as f32, oracle_d[index] as f32, TOL);
+        }
+
+        // Round-trip from a raw multivector assembled by hand.
+        let raw_translation = pga(&[(0, 1.0), (9, 1.0), (10, -2.0), (12, 3.0)]);
+        let from_raw = Motor::project_unit(&raw_translation).unwrap();
+        assert_same_transform(&from_raw, &translation, TOL);
+        assert_study_unit_motor(&from_raw);
+
+        let combined = Motor::from_axis_angle([0.0, 1.0, 0.0], 1.1, [3.0, -2.0, 5.0]).unwrap();
+        let projected_combined = combined.normalize_unit().unwrap();
+        assert_same_transform(&projected_combined, &combined, TOL);
+        assert_study_unit_motor(&projected_combined);
+        let oracle_combined = oracle_dq_from_motor(&combined);
+        assert_matches_oracle(
+            &projected_combined,
+            oracle_combined,
+            &[[0.0, 0.0, 0.0], [1.0, -2.0, 3.0]],
+            TOL,
+        );
+
+        // Scaled motor representations project to the same rigid transform.
+        for factor in [2.0f32, 0.25, -1.0, 1000.0, 1e30] {
+            let scaled = translation.multivector().scale(factor).unwrap();
+            let projected = Motor::project_unit(&scaled).unwrap();
+            assert_same_transform(&projected, &translation, TOL);
+            assert_study_unit_motor(&projected);
+        }
+        let rotated_scaled = combined.multivector().scale(3.0).unwrap();
+        let projected_scaled = Motor::project_unit(&rotated_scaled).unwrap();
+        assert_same_transform(&projected_scaled, &combined, TOL);
+        assert_study_unit_motor(&projected_scaled);
+
+        let extreme_identity = pga(&[(0, f32::MAX)]);
+        let projected_extreme = Motor::project_unit(&extreme_identity).unwrap();
+        assert_same_transform(&projected_extreme, &identity, TOL);
+    }
+
+    #[test]
+    fn motor_normalize_unit_projects_raw_blend_and_rejects_invalid() {
+        let rotation_x = Motor::rotation([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let translation_x = Motor::translation(1.0, 0.0, 0.0).unwrap();
+        let raw = rotation_x
+            .multivector()
+            .add(translation_x.multivector())
+            .unwrap()
+            .scale(0.5)
+            .unwrap();
+        // A raw average of two rigid motors violates the Study condition,
+        // so the legacy `normalize()` path cannot be used.
+        assert_eq!(Motor::from_multivector(raw), Err(GaError::InvalidMotor));
+        let projected = Motor::project_unit(&raw).unwrap();
+        let blended = Motor::blend(&[(rotation_x, 0.5), (translation_x, 0.5)]).unwrap();
+        assert_same_transform(&projected, &blended, TOL);
+        assert_study_unit_motor(&projected);
+        assert_matches_oracle(
+            &projected,
+            oracle_dq_blend(&[(rotation_x, 0.5), (translation_x, 0.5)]),
+            &[[0.0, 0.0, 0.0], [1.0, 2.0, -3.0]],
+            TOL,
+        );
+
+        assert_eq!(
+            Motor::project_unit(&Pga3d::zero()),
+            Err(GaError::DegenerateMotor)
+        );
+        assert_eq!(
+            Motor::project_unit(&pga(&[(9, 1.0), (12, -2.0)])),
+            Err(GaError::DegenerateMotor)
+        );
+        assert_eq!(
+            Motor::project_unit(&pga(&[(0, 1e-7)])),
+            Err(GaError::DegenerateMotor)
+        );
+        assert_eq!(
+            Motor::project_unit(&pga(&[(0, 1.0), (1, 1.0)])),
+            Err(GaError::InvalidMotor)
+        );
+        assert_eq!(
+            Motor::project_unit(&pga(&[(0, 1.0), (8, 0.5)])),
+            Err(GaError::InvalidMotor)
+        );
+        // Tiny rotation with a huge dual part overflows f32 on projection.
+        assert_eq!(
+            Motor::project_unit(&pga(&[(0, 1e-5), (9, 1e38)])),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            raw_motor([0.0; 16]).normalize_unit(),
+            Err(GaError::DegenerateMotor)
+        );
+        let mut nan_coeffs = [0.0f32; 16];
+        nan_coeffs[0] = f32::NAN;
+        assert_eq!(
+            raw_motor(nan_coeffs).normalize_unit(),
+            Err(GaError::NonFinite)
+        );
+        let mut odd_coeffs = [0.0f32; 16];
+        odd_coeffs[0] = 1.0;
+        odd_coeffs[1] = 1.0;
+        assert_eq!(
+            raw_motor(odd_coeffs).normalize_unit(),
+            Err(GaError::InvalidMotor)
+        );
+        let mut overflow_coeffs = [0.0f32; 16];
+        overflow_coeffs[0] = 1e-5;
+        overflow_coeffs[9] = 1e38;
+        assert_eq!(
+            raw_motor(overflow_coeffs).normalize_unit(),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Pga3d::from_coefficients([f32::NAN; 16]),
+            Err(GaError::NonFinite)
+        );
+        let mut huge = [0.0f32; 16];
+        huge[0] = f32::INFINITY;
+        assert_eq!(Pga3d::from_coefficients(huge), Err(GaError::NonFinite));
+    }
+
+    #[test]
+    fn motor_blend_single_influence_and_zero_weights() {
+        let motor = Motor::from_axis_angle([0.3, -0.7, 0.6], 1.7, [4.0, -5.0, 6.0]).unwrap();
+        let other = Motor::translation(10.0, 20.0, 30.0).unwrap();
+        let single = Motor::blend(&[(motor, 1.0)]).unwrap();
+        assert_same_transform(&single, &motor, TOL);
+        assert_study_unit_motor(&single);
+        let scaled_weight = Motor::blend(&[(motor, 7.5)]).unwrap();
+        assert_same_transform(&scaled_weight, &motor, TOL);
+        assert_study_unit_motor(&scaled_weight);
+
+        let with_zero = Motor::blend(&[(motor, 1.0), (other, 0.0)]).unwrap();
+        assert_same_transform(&with_zero, &motor, TOL);
+        let zero_first = Motor::blend(&[(other, 0.0), (motor, 2.0)]).unwrap();
+        assert_same_transform(&zero_first, &motor, TOL);
+        assert_study_unit_motor(&zero_first);
+    }
+
+    #[test]
+    fn motor_blend_two_influences_matches_dual_quaternion_oracle() {
+        let probes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.5, -2.0, 3.25],
+        ];
+
+        // Translation blend reduces to weighted translation average.
+        let ta = Motor::translation(0.0, 0.0, 0.0).unwrap();
+        let tb = Motor::translation(4.0, -8.0, 12.0).unwrap();
+        let translation_mix = Motor::blend(&[(ta, 0.25), (tb, 0.75)]).unwrap();
+        assert_close(
+            translation_mix.apply_point([0.0, 0.0, 0.0]).unwrap()[0],
+            3.0,
+            TOL,
+        );
+        assert_close(
+            translation_mix.apply_point([0.0, 0.0, 0.0]).unwrap()[1],
+            -6.0,
+            TOL,
+        );
+        assert_close(
+            translation_mix.apply_point([0.0, 0.0, 0.0]).unwrap()[2],
+            9.0,
+            TOL,
+        );
+        assert_study_unit_motor(&translation_mix);
+        assert_matches_oracle(
+            &translation_mix,
+            oracle_dq_blend(&[(ta, 0.25), (tb, 0.75)]),
+            &probes,
+            TOL,
+        );
+
+        // Rotation blend matches the signed quaternion nlerp direction.
+        let ra = Motor::rotation([0.0, 0.0, 1.0], 0.4).unwrap();
+        let rb = Motor::rotation([1.0, 0.0, 0.0], 1.2).unwrap();
+        let rotation_mix = Motor::blend(&[(ra, 0.3), (rb, 0.7)]).unwrap();
+        assert_study_unit_motor(&rotation_mix);
+        assert_matches_oracle(
+            &rotation_mix,
+            oracle_dq_blend(&[(ra, 0.3), (rb, 0.7)]),
+            &probes,
+            TOL,
+        );
+
+        // Composed rigid motors exercise translation-rotation coupling.
+        let ca = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.8, [2.0, -1.0, 0.5]).unwrap();
+        let cb = Motor::from_axis_angle([1.0, 1.0, 0.0], 2.1, [-3.0, 4.0, 6.0]).unwrap();
+        for (wa, wb) in [(0.5f32, 0.5f32), (0.2, 0.8), (0.9, 0.1)] {
+            let mix = Motor::blend(&[(ca, wa), (cb, wb)]).unwrap();
+            assert_study_unit_motor(&mix);
+            assert_matches_oracle(&mix, oracle_dq_blend(&[(ca, wa), (cb, wb)]), &probes, TOL);
+        }
+    }
+
+    #[test]
+    fn motor_blend_antipodal_sign_alignment() {
+        let motor = Motor::from_axis_angle([1.0, 0.0, 0.0], 1.3, [2.0, 3.0, -4.0]).unwrap();
+        let negated = motor_negated(&motor);
+        assert_same_transform(&negated, &motor, TOL);
+        let antipodal_single = Motor::blend(&[(motor, 0.5), (negated, 0.5)]).unwrap();
+        assert_same_transform(&antipodal_single, &motor, TOL);
+        assert_study_unit_motor(&antipodal_single);
+
+        let rotation = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let negated_rotation = motor_negated(&rotation);
+        let antipodal_rotation = Motor::blend(&[(rotation, 0.3), (negated_rotation, 0.7)]).unwrap();
+        assert_same_transform(&antipodal_rotation, &rotation, TOL);
+        assert_study_unit_motor(&antipodal_rotation);
+
+        let other = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.7, [-1.0, 2.0, 0.5]).unwrap();
+        let normal = Motor::blend(&[(motor, 0.4), (other, 0.6)]).unwrap();
+        let flipped = Motor::blend(&[(motor, 0.4), (motor_negated(&other), 0.6)]).unwrap();
+        assert_same_transform(&normal, &flipped, 1e-5);
+        assert_same_transform(
+            &normal,
+            &Motor::blend(&[(motor_negated(&other), 0.6), (motor, 0.4)]).unwrap(),
+            1e-5,
+        );
+        assert_study_unit_motor(&flipped);
+    }
+
+    #[test]
+    fn motor_blend_twist_180_preserves_radius_unlike_lbs() {
+        let identity = Motor::identity();
+        let turn = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::PI).unwrap();
+        let blended = Motor::blend(&[(identity, 0.5), (turn, 0.5)]).unwrap();
+        assert_study_unit_motor(&blended);
+        // 50/50 of 0 and 180 degrees is a quarter turn (either sign is the
+        // same shortest-arc ambiguity); the point keeps its radius from the
+        // twist axis.
+        let radius = 2.0f32;
+        let point = [radius, 0.0, 0.5];
+        let dqs_point = blended.apply_point(point).unwrap();
+        let dqs_radius = (dqs_point[0] * dqs_point[0] + dqs_point[1] * dqs_point[1]).sqrt();
+        assert_close(dqs_radius, radius, 1e-4);
+        assert_close(dqs_point[0].abs(), 0.0, 1e-4);
+        assert_close(dqs_point[1].abs(), radius, 1e-4);
+        assert_close(dqs_point[2], 0.5, TOL);
+
+        let lbs_a = identity.apply_point(point).unwrap();
+        let lbs_b = turn.apply_point(point).unwrap();
+        let mut lbs = [0.0f32; 3];
+        for axis in 0..3 {
+            lbs[axis] = 0.5 * lbs_a[axis] + 0.5 * lbs_b[axis];
+        }
+        let lbs_radius = (lbs[0] * lbs[0] + lbs[1] * lbs[1]).sqrt();
+        assert!(lbs_radius <= 1e-3, "LBS reference radius {lbs_radius}");
+        assert!(dqs_radius > lbs_radius + 1.0);
+    }
+
+    #[test]
+    fn motor_blend_three_four_influences_permutation_and_normalization() {
+        let motors = [
+            Motor::identity(),
+            Motor::from_axis_angle([0.0, 0.0, 1.0], 0.7, [1.0, 2.0, 3.0]).unwrap(),
+            Motor::from_axis_angle([1.0, 0.0, 0.0], 1.4, [-2.0, 0.5, 1.5]).unwrap(),
+            Motor::from_axis_angle([0.0, 1.0, 0.0], -0.9, [0.25, -1.5, 2.0]).unwrap(),
+        ];
+        let weights = [0.1f32, 0.2, 0.3, 0.4];
+        let three = &motors[0..3];
+        let three_weights = &weights[0..3];
+        let three_inputs: Vec<(Motor, f32)> = three
+            .iter()
+            .zip(three_weights.iter())
+            .map(|(&motor, &weight)| (motor, weight))
+            .collect();
+        let three_result = Motor::blend(&three_inputs).unwrap();
+        assert_study_unit_motor(&three_result);
+        assert_matches_oracle(
+            &three_result,
+            oracle_dq_blend(&three_inputs),
+            &[[0.0, 0.0, 0.0], [1.0, -1.0, 2.0]],
+            TOL,
+        );
+        assert_eq!(
+            three_result.coefficients(),
+            Motor::blend(&three_inputs).unwrap().coefficients()
+        );
+
+        let four_inputs: Vec<(Motor, f32)> = motors
+            .iter()
+            .zip(weights.iter())
+            .map(|(&motor, &weight)| (motor, weight))
+            .collect();
+        let four_result = Motor::blend(&four_inputs).unwrap();
+        assert_study_unit_motor(&four_result);
+        assert_matches_oracle(
+            &four_result,
+            oracle_dq_blend(&four_inputs),
+            &[[0.0, 0.0, 0.0], [-1.0, 2.0, 0.5], [3.0, -2.0, 1.0]],
+            TOL,
+        );
+        assert_eq!(
+            four_result.coefficients(),
+            Motor::blend(&four_inputs).unwrap().coefficients()
+        );
+
+        // Input permutation stays within 1e-5 on transformed points.
+        let permuted = [
+            four_inputs[2],
+            four_inputs[0],
+            four_inputs[3],
+            four_inputs[1],
+        ];
+        let permuted_result = Motor::blend(&permuted).unwrap();
+        assert_study_unit_motor(&permuted_result);
+        for probe in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.5, -2.0, 3.25],
+        ] {
+            let a = four_result.apply_point(probe).unwrap();
+            let b = permuted_result.apply_point(probe).unwrap();
+            assert_point_close(a, b, 1e-5);
+        }
+
+        // Equal-weight ties pick the lowest index and remain stable.
+        let tied = Motor::blend(&[(motors[1], 0.5), (motors[2], 0.5)]).unwrap();
+        let tied_swapped = Motor::blend(&[(motors[2], 0.5), (motors[1], 0.5)]).unwrap();
+        assert_study_unit_motor(&tied);
+        assert_same_transform(&tied, &tied_swapped, 1e-5);
+        let tied_tiny_change = Motor::blend(&[(motors[1], 0.5), (motors[2], 0.5 + 1e-4)]).unwrap();
+        assert_study_unit_motor(&tied_tiny_change);
+
+        // Weights with sum 2.0 normalise exactly like proportional weights.
+        let sum_two = Motor::blend(&[(motors[1], 1.25), (motors[3], 0.75)]).unwrap();
+        let sum_one = Motor::blend(&[(motors[1], 0.625), (motors[3], 0.375)]).unwrap();
+        assert_same_transform(&sum_two, &sum_one, 1e-5);
+        let equal_two = Motor::blend(&[(motors[1], 1.0), (motors[3], 1.0)]).unwrap();
+        let equal_one = Motor::blend(&[(motors[1], 0.5), (motors[3], 0.5)]).unwrap();
+        assert_same_transform(&equal_two, &equal_one, 1e-5);
+
+        // Adding a zero-weight influence does not change the result.
+        let with_zero = Motor::blend(&[
+            (motors[0], 0.1),
+            (motors[1], 0.2),
+            (motors[2], 0.3),
+            (motors[3], 0.4),
+            (motors[0], 0.0),
+        ])
+        .unwrap();
+        assert_same_transform(&four_result, &with_zero, 1e-5);
+
+        // Huge finite weights are normalised in f64 without overflow.
+        let huge = Motor::blend(&[(motors[1], f32::MAX), (motors[3], f32::MAX)]).unwrap();
+        assert_study_unit_motor(&huge);
+        assert_same_transform(&huge, &equal_one, 1e-5);
+    }
+
+    #[test]
+    fn motor_blend_rejects_invalid_inputs() {
+        let a = Motor::rotation([0.0, 0.0, 1.0], 0.5).unwrap();
+        let b = Motor::translation(1.0, 2.0, 3.0).unwrap();
+
+        assert_eq!(Motor::blend(&[]), Err(GaError::DegenerateMotor));
+        assert_eq!(
+            Motor::blend(&[(a, 0.0), (b, 0.0)]),
+            Err(GaError::DegenerateMotor)
+        );
+        assert_eq!(
+            Motor::blend(&[(a, f32::NAN), (b, 1.0)]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Motor::blend(&[(a, 1.0), (b, f32::INFINITY)]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Motor::blend(&[(a, f32::NEG_INFINITY), (b, 1.0)]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Motor::blend(&[(a, -0.1), (b, 1.0)]),
+            Err(GaError::DegenerateMotor)
+        );
+        assert_eq!(
+            Motor::blend(&[(a, 1e-7), (b, 1e-7)]),
+            Err(GaError::DegenerateMotor)
+        );
+
+        let mut nan_coeffs = *a.coefficients();
+        nan_coeffs[0] = f32::NAN;
+        assert_eq!(
+            Motor::blend(&[(raw_motor(nan_coeffs), 1.0)]),
+            Err(GaError::NonFinite)
+        );
+        let mut inf_coeffs = *b.coefficients();
+        inf_coeffs[9] = f32::INFINITY;
+        assert_eq!(
+            Motor::blend(&[(a, 1.0), (raw_motor(inf_coeffs), 1.0)]),
+            Err(GaError::NonFinite)
+        );
+        let mut odd_coeffs = *a.coefficients();
+        odd_coeffs[1] = 0.25;
+        assert_eq!(
+            Motor::blend(&[(a, 1.0), (raw_motor(odd_coeffs), 1.0)]),
+            Err(GaError::InvalidMotor)
+        );
+        assert_eq!(
+            Motor::blend(&[(raw_motor([0.0; 16]), 1.0)]),
+            Err(GaError::DegenerateMotor)
+        );
+    }
+
+    #[test]
+    fn motor_blend_lcg_combinations_are_finite_unit_and_deterministic() {
+        let mut state = 0x3d_70_3c_6f_1b_2a_9e_51u64;
+        for iteration in 0..160u32 {
+            let count = (iteration % 4) + 1;
+            let mut influences = Vec::new();
+            for _ in 0..count {
+                let mut axis = [
+                    (lcg_next(&mut state) * 2.0 - 1.0) as f32,
+                    (lcg_next(&mut state) * 2.0 - 1.0) as f32,
+                    (lcg_next(&mut state) * 2.0 - 1.0) as f32,
+                ];
+                let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                if !length.is_finite() || length <= 0.1 {
+                    axis = [0.0, 1.0, 0.0];
+                }
+                let angle =
+                    ((lcg_next(&mut state) * 2.0 - 1.0) * f64::from(std::f32::consts::PI)) as f32;
+                let translation = [
+                    ((lcg_next(&mut state) * 2.0 - 1.0) * 8.0) as f32,
+                    ((lcg_next(&mut state) * 2.0 - 1.0) * 8.0) as f32,
+                    ((lcg_next(&mut state) * 2.0 - 1.0) * 8.0) as f32,
+                ];
+                let motor = Motor::from_axis_angle(axis, angle, translation).unwrap();
+                let weight = (0.05 + lcg_next(&mut state) * 3.0) as f32;
+                influences.push((motor, weight));
+            }
+            let blended = Motor::blend(&influences).unwrap();
+            assert_study_unit_motor(&blended);
+            let repeated = Motor::blend(&influences).unwrap();
+            assert_eq!(blended.coefficients(), repeated.coefficients());
+            let dq = oracle_dq_blend(&influences);
+            assert_matches_oracle(&blended, dq, &[[0.7, -1.3, 2.1]], 2e-4);
+            let point = blended.apply_point([0.7, -1.3, 2.1]).unwrap();
+            assert!(point.iter().all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn motor_nlerp_endpoints_midpoint_clamp_and_antipodal() {
+        let identity = Motor::identity();
+        let rz90 = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let status_0 = identity.nlerp(&rz90, 0.0).unwrap();
+        let status_1 = identity.nlerp(&rz90, 1.0).unwrap();
+        assert_same_transform(&status_0, &identity, TOL);
+        assert_same_transform(&status_1, &rz90, TOL);
+        assert_study_unit_motor(&status_0);
+        assert_study_unit_motor(&status_1);
+
+        let half = identity.nlerp(&rz90, 0.5).unwrap();
+        let rz45 = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_4).unwrap();
+        assert_same_transform(&half, &rz45, TOL);
+        assert_study_unit_motor(&half);
+
+        let small_a = Motor::rotation([0.0, 0.0, 1.0], 0.1).unwrap();
+        let small_b = Motor::rotation([0.0, 0.0, 1.0], 0.3).unwrap();
+        let nlerp_mid = small_a.nlerp(&small_b, 0.5).unwrap();
+        let slerp_mid = small_a.slerp(&small_b, 0.5).unwrap();
+        assert_same_transform(&nlerp_mid, &slerp_mid, 1e-4);
+        assert_study_unit_motor(&nlerp_mid);
+
+        let motor_a = Motor::from_axis_angle([1.0, 2.0, 0.0], 0.6, [2.0, -1.0, 4.0]).unwrap();
+        let motor_b = Motor::from_axis_angle([0.0, 1.0, 1.0], 1.9, [-3.0, 5.0, 0.5]).unwrap();
+        for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let interpolated = motor_a.nlerp(&motor_b, t).unwrap();
+            assert_study_unit_motor(&interpolated);
+            let oracle_inputs = [(motor_a, 1.0 - t), (motor_b, t)];
+            let oracle = oracle_dq_blend(&oracle_inputs);
+            assert_matches_oracle(
+                &interpolated,
+                oracle,
+                &[[0.0, 0.0, 0.0], [1.5, -2.0, 3.25]],
+                TOL,
+            );
+            // `nlerp` aligns `other` to `self`; `blend` aligns to the heavier
+            // weight, which can only flip the overall motor sign, not the
+            // resulting rigid transform.
+            let expected = Motor::blend(&oracle_inputs).unwrap();
+            assert_same_transform(&interpolated, &expected, TOL);
+        }
+
+        // Clamp outside 0..=1 and reject non-finite t.
+        assert_same_transform(&motor_a.nlerp(&motor_b, -2.0).unwrap(), &motor_a, TOL);
+        assert_same_transform(&motor_a.nlerp(&motor_b, 3.0).unwrap(), &motor_b, TOL);
+        assert_eq!(motor_a.nlerp(&motor_b, f32::NAN), Err(GaError::NonFinite));
+        assert_eq!(
+            motor_a.nlerp(&motor_b, f32::INFINITY),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            motor_a.nlerp(&motor_b, f32::NEG_INFINITY),
+            Err(GaError::NonFinite)
+        );
+
+        // Antipodal input does not collapse to zero / NaN.
+        let negated = motor_negated(&motor_a);
+        for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let antipodal = motor_a.nlerp(&negated, t).unwrap();
+            assert_study_unit_motor(&antipodal);
+            assert_same_transform(&antipodal, &motor_a, TOL);
+        }
+        let rot_antipodal = rz90.nlerp(&motor_negated(&rz90), 0.5).unwrap();
+        assert_study_unit_motor(&rot_antipodal);
+        assert_same_transform(&rot_antipodal, &rz90, TOL);
+
+        // Determinism.
+        let first = motor_a.nlerp(&motor_b, 0.37).unwrap();
+        let second = motor_a.nlerp(&motor_b, 0.37).unwrap();
+        assert_eq!(first.coefficients(), second.coefficients());
+
+        // Invalid motors are rejected without panics.
+        let mut nan_coeffs = *motor_a.coefficients();
+        nan_coeffs[0] = f32::NAN;
+        assert_eq!(
+            motor_a.nlerp(&raw_motor(nan_coeffs), 0.5),
+            Err(GaError::NonFinite)
+        );
+        let mut inf_coeffs = *motor_b.coefficients();
+        inf_coeffs[12] = f32::INFINITY;
+        assert_eq!(
+            motor_a.nlerp(&raw_motor(inf_coeffs), 0.5),
+            Err(GaError::NonFinite)
+        );
+        let mut odd_coeffs = *motor_b.coefficients();
+        odd_coeffs[7] = 0.5;
+        assert_eq!(
+            motor_a.nlerp(&raw_motor(odd_coeffs), 0.5),
+            Err(GaError::InvalidMotor)
+        );
+        assert_eq!(
+            motor_a.nlerp(&raw_motor([0.0; 16]), 1.0),
+            Err(GaError::DegenerateMotor)
+        );
     }
 }

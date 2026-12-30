@@ -1,6 +1,42 @@
 # T-070 — PGA3D: DQS-нормализация и смешивание моторов + `nlerp` (OQ-01/OQ-02)
 
-Статус: todo (готово к передаче субагенту 30.12.2026 14:06). P1.
+Статус: done (принято 30.12.2026 после ревью; полные гейты — в конце смены).
+Получено: 2026-12-30 14:05 GMT+3. Возвращено: 2026-12-30 14:09 GMT+3.
+Длительность (факт): 4 мин.
+
+## Результат приёмки (T-070)
+- `ga.rs`: `Motor::project_unit(&Pga3d)` / `Motor::normalize_unit(&self)` —
+  dual-quaternion нормализация: `q_r = (-e23, e13, -e12, scalar)`,
+  `q_d = (e1e0, e2e0, e3e0, e1230)` (pure translation
+  `T=1+0.5(tx e1e0+ty e2e0+tz e3e0)` → `q_r=(0,0,0,1)`,
+  `q_d=0.5(tx,ty,tz,0)`); `len=|q_r|`; `q_r'=q_r/len`;
+  `q_d'=(q_d - q_r'⟨q_r',q_d⟩)/len`; проверки finite/even/len>EPSILON →
+  `NonFinite`/`InvalidMotor`/`DegenerateMotor`; без аллокаций/`Quaternion`/
+  `Matrix4`.
+- `Motor::blend(&[(Motor,f32)])`: валидация весов (finite/≥0/Σ>EPS;
+  нормализация весов), опорный мотор = max вес (tie — меньший индекс),
+  sign alignment по 4D dot вращательных частей, сумма 8 even-коэффициентов
+  в f64 + checked f32, `normalize_unit`; zero-weight игнорируются; ошибки
+  типизированы; детерминизм.
+- `Motor::nlerp(&self, other, t)`: `t` finite, clamp `0..=1`, sign alignment
+  `other` к `self`, `(1-t)·self+t·other` в f64 + `normalize_unit`;
+  endpoints/clamp/antipodal; без Quaternion/Matrix4.
+- 10 новых тестов `ga::` (round-trip identity/rotation/translation/composed,
+  явная проверка dual-маппинга, Study condition `⟨q_r,q_d⟩≈0`, `M·~M`
+  unit, масштабирование 2×/-1×/1e30/extreme, ошибки zero/NaN/odd/overflow;
+  blend 1/2/3/4 влияний vs независимый DQ-oracle в тесте, antipodal
+  `M/-M`, `R/-R`, twist 180° 50/50: радиус сохраняется, LBS-эталон ~0;
+  перестановка входов ≤1e-5; Σw=2.0; zero-weight; невалидные веса/моторы;
+  LCG 160 комбинаций; nlerp endpoints/середина/clamp/antipodal/детерминизм/
+  ошибки); `cargo test --lib ga::` — 44 passed; `cargo test --lib` — 685
+  passed; `cargo clippy --lib --tests -- -D warnings` — 0; rustfmt ok.
+- Риски/замечания: twist ровно 180° имеет standard shortest-arc
+  неоднозначность знака угла (радиус/объём сохраняются, тест допускает оба
+  знака); общий знак коэффициентов `blend` не канонизируется (при точном
+  равенстве весов и antipodal-опорных моторах перестановка может дать `-M`
+  с тем же rigid-трансформом — задокументировано; для разных весов
+  коэффициенты совпадают). `sclerp`/`Rotor` — T-082; `SkeletonAsset/Pose` —
+  T-071.
 Основание: `docs/ANIMATION_RESEARCH.md` (§1.3, §4.2, §8 OQ-01/OQ-02),
 `docs/ADR/ADR-014-animation-rig-pga.md`, текущий `3tone/rust/src/ga.rs`
 (`Pga3d` — 16 коэффициентов, `Motor` — even versor: scalar + spatial
