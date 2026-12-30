@@ -304,7 +304,7 @@ fn outer_window_size(width: u32, height: u32) -> Result<(c_int, c_int), Platform
     // rectangle; `AdjustWindowRectEx` only writes to it and does not retain the pointer.
     let ok = unsafe { AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0) };
     if ok == 0 {
-        return Err(PlatformError::Backend("AdjustWindowRectEx failed".into()));
+        return Err(PlatformError::Backend("сбой AdjustWindowRectEx".into()));
     }
     outer_size_from_rect(&rect, client_width, client_height)
 }
@@ -382,7 +382,7 @@ impl Win32Window {
                 let error = GetLastError();
                 if error != ERROR_CLASS_ALREADY_EXISTS {
                     return Err(PlatformError::Backend(format!(
-                        "RegisterClassExW failed: {error}"
+                        "сбой RegisterClassExW: {error}"
                     )));
                 }
             }
@@ -402,7 +402,7 @@ impl Win32Window {
                 ptr::null_mut(),
             );
             if hwnd.0.is_null() {
-                return Err(PlatformError::Backend("CreateWindowExW failed".into()));
+                return Err(PlatformError::Backend("сбой CreateWindowExW".into()));
             }
             let mut client_rect = Rect::default();
             // SAFETY: `hwnd` was just created and is live; `client_rect` is a writable
@@ -411,7 +411,7 @@ impl Win32Window {
                 // SAFETY: `hwnd` is owned here and is not wrapped in `Self` (so `Drop`
                 // will not run); destroy it before propagating the error.
                 DestroyWindow(hwnd);
-                return Err(PlatformError::Backend("GetClientRect failed".into()));
+                return Err(PlatformError::Backend("сбой GetClientRect".into()));
             }
             let size = match client_size_from_rect(&client_rect) {
                 Ok(size) => size,
@@ -633,7 +633,7 @@ impl WglContext {
         unsafe {
             let device = GetDC(window.hwnd);
             if device.0.is_null() {
-                return Err(PlatformError::Backend("GetDC failed".into()));
+                return Err(PlatformError::Backend("сбой GetDC".into()));
             }
             let descriptor = PixelFormatDescriptor {
                 size: std::mem::size_of::<PixelFormatDescriptor>() as u16,
@@ -666,17 +666,17 @@ impl WglContext {
             let format = ChoosePixelFormat(device, &descriptor);
             if format == 0 || SetPixelFormat(device, format, &descriptor) == 0 {
                 ReleaseDC(window.hwnd, device);
-                return Err(PlatformError::Backend("SetPixelFormat failed".into()));
+                return Err(PlatformError::Backend("сбой SetPixelFormat".into()));
             }
             let context = wglCreateContext(device);
             if context.0.is_null() {
                 ReleaseDC(window.hwnd, device);
-                return Err(PlatformError::Backend("wglCreateContext failed".into()));
+                return Err(PlatformError::Backend("сбой wglCreateContext".into()));
             }
             if wglMakeCurrent(device, context) == 0 {
                 wglDeleteContext(context);
                 ReleaseDC(window.hwnd, device);
-                return Err(PlatformError::Backend("wglMakeCurrent failed".into()));
+                return Err(PlatformError::Backend("сбой wglMakeCurrent".into()));
             }
             initialize_context();
             Ok(Self {

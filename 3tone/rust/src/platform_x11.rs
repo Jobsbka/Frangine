@@ -334,7 +334,7 @@ impl X11Connection {
         let display = unsafe { XOpenDisplay(ptr::null()) };
         if display.is_null() {
             return Err(PlatformError::Backend(
-                "XOpenDisplay failed; is DISPLAY set?".into(),
+                "сбой XOpenDisplay: переменная DISPLAY задана?".into(),
             ));
         }
         // SAFETY: `display` is a live X11 connection and the out-pointer is writable.
@@ -379,7 +379,7 @@ fn configure_window(
         let wm_delete = XInternAtom(display, b"WM_DELETE_WINDOW\0".as_ptr().cast::<c_char>(), 0);
         if wm_protocols == 0 || wm_delete == 0 {
             return Err(PlatformError::Backend(
-                "XInternAtom(WM_PROTOCOLS/WM_DELETE_WINDOW) failed".into(),
+                "сбой XInternAtom(WM_PROTOCOLS/WM_DELETE_WINDOW)".into(),
             ));
         }
         let mut atom = wm_delete;
@@ -417,7 +417,7 @@ impl X11Window {
             XCreateSimpleWindow(display, root, 0, 0, width, height, 0, black, black)
         };
         if window == 0 {
-            return Err(PlatformError::Backend("XCreateSimpleWindow failed".into()));
+            return Err(PlatformError::Backend("сбой XCreateSimpleWindow".into()));
         }
         let (wm_protocols, wm_delete) = match configure_window(display, window, title) {
             Ok(atoms) => atoms,
@@ -480,14 +480,14 @@ impl X11Window {
                 );
             }
             if visual_info.is_null() {
-                return Err(PlatformError::Backend("glXChooseVisual failed".into()));
+                return Err(PlatformError::Backend("сбой glXChooseVisual".into()));
             }
             let visual = (*visual_info).visual;
             let depth = (*visual_info).depth;
             let colormap = XCreateColormap(display, root, visual, ALLOC_NONE);
             if colormap == 0 {
                 XFree(visual_info.cast());
-                return Err(PlatformError::Backend("XCreateColormap failed".into()));
+                return Err(PlatformError::Backend("сбой XCreateColormap".into()));
             }
             let black = XBlackPixel(display, screen);
             let attributes = XSetWindowAttributes {
@@ -524,7 +524,7 @@ impl X11Window {
             if window == 0 {
                 XFreeColormap(display, colormap);
                 XFree(visual_info.cast());
-                return Err(PlatformError::Backend("XCreateWindow failed".into()));
+                return Err(PlatformError::Backend("сбой XCreateWindow".into()));
             }
             (window, colormap, visual_info)
         };
@@ -728,7 +728,7 @@ impl GlxContext {
             context
         };
         if context.is_null() {
-            return Err(PlatformError::Backend("glXCreateContext failed".into()));
+            return Err(PlatformError::Backend("сбой glXCreateContext".into()));
         }
         // SAFETY: both the drawable and context belong to this connection.
         if unsafe { glXMakeCurrent(display, window.window, context) } == 0 {
@@ -736,7 +736,7 @@ impl GlxContext {
             unsafe {
                 glXDestroyContext(display, context);
             }
-            return Err(PlatformError::Backend("glXMakeCurrent failed".into()));
+            return Err(PlatformError::Backend("сбой glXMakeCurrent".into()));
         }
         initialize_context();
         Ok(Self {

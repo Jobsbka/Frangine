@@ -178,7 +178,7 @@ unsafe fn com_release(object: *mut c_void) {
 }
 
 fn hresult_error(operation: &str, result: HResult) -> String {
-    format!("{operation} failed: {result:#x}")
+    format!("сбой {operation}: {result:#x}")
 }
 
 /// WASAPI shared-mode output. The processor is moved to the render thread at `start`
@@ -235,12 +235,12 @@ impl AudioOutput for WasapiOutput {
 
     fn start(&mut self) -> Result<(), PlatformError> {
         if self.running.load(Ordering::Acquire) {
-            return Err(PlatformError::Backend("device already started".into()));
+            return Err(PlatformError::Backend("устройство уже запущено".into()));
         }
         let mut processor = self
             .processor
             .take()
-            .ok_or_else(|| PlatformError::Backend("no processor attached".into()))?;
+            .ok_or_else(|| PlatformError::Backend("аудиопроцессор не подключён".into()))?;
         if let Err(error) = processor.prepare(self.spec) {
             self.processor = Some(processor);
             return Err(PlatformError::Backend(error.to_string()));
@@ -266,8 +266,12 @@ impl AudioOutput for WasapiOutput {
                     .ok()
                     .and_then(|mut guard| guard.take())
                 else {
-                    let _ = ready_tx.send(Err("audio processor handoff failed".into()));
-                    return (None, Err("audio processor handoff failed".into()));
+                    let _ =
+                        ready_tx.send(Err("сбой передачи аудиопроцессора в рабочий поток".into()));
+                    return (
+                        None,
+                        Err("сбой передачи аудиопроцессора в рабочий поток".into()),
+                    );
                 };
                 // SAFETY: COM is per-thread; this is the first COM call on the worker.
                 let com = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
@@ -294,7 +298,7 @@ impl AudioOutput for WasapiOutput {
                     self.processor = Some(processor);
                 }
                 return Err(PlatformError::Backend(format!(
-                    "failed to spawn audio thread: {error}"
+                    "не удалось запустить поток аудио: {error}"
                 )));
             }
         };
@@ -311,7 +315,7 @@ impl AudioOutput for WasapiOutput {
                     Ok((None, _)) => {}
                     Err(_) => {
                         if let Ok(mut slot) = self.last_error.lock() {
-                            *slot = Some("WASAPI render thread panicked".into());
+                            *slot = Some("рабочий поток WASAPI завершился паникой".into());
                         }
                     }
                 }
@@ -331,11 +335,11 @@ impl AudioOutput for WasapiOutput {
                     }
                     Ok((Some(processor), Ok(()))) => {
                         self.processor = Some(processor);
-                        "WASAPI startup handshake failed".into()
+                        "сбой рукопожатия запуска WASAPI".into()
                     }
                     Ok((None, Err(error))) => error,
-                    Ok((None, Ok(()))) => "WASAPI startup handshake failed".into(),
-                    Err(_) => "WASAPI render thread panicked".into(),
+                    Ok((None, Ok(()))) => "сбой рукопожатия запуска WASAPI".into(),
+                    Err(_) => "рабочий поток WASAPI завершился паникой".into(),
                 };
                 if let Ok(mut slot) = self.last_error.lock() {
                     if slot.is_none() {
@@ -366,13 +370,13 @@ impl AudioOutput for WasapiOutput {
                 Ok((None, Ok(()))) => {}
                 Err(_) => {
                     if let Ok(mut slot) = self.last_error.lock() {
-                        *slot = Some("WASAPI render thread panicked".into());
+                        *slot = Some("рабочий поток WASAPI завершился паникой".into());
                     }
                 }
             }
         }
         if !was_running && self.last_error().is_none() {
-            return Err(PlatformError::Backend("device already stopped".into()));
+            return Err(PlatformError::Backend("устройство уже остановлено".into()));
         }
         if let Some(message) = self.last_error() {
             return Err(PlatformError::Backend(message));
@@ -431,7 +435,7 @@ unsafe fn render_loop_started(
         (session.stop)(session.client);
         com_release(session.render_client);
         com_release(session.client);
-        return Err("WASAPI startup handshake cancelled".into());
+        return Err("рукопожатие запуска WASAPI отменено".into());
     }
     let result = pump(&mut session, running, stats);
     (session.stop)(session.client);
@@ -527,14 +531,14 @@ unsafe fn pump(
         thread::sleep(session.sleep);
         let mut padding = 0_u32;
         if (session.get_padding)(session.client, &mut padding) != S_OK {
-            return Err("IAudioClient::GetCurrentPadding failed".into());
+            return Err("сбой IAudioClient::GetCurrentPadding".into());
         }
         if session.device_frames.saturating_sub(padding) < session.submit_frames {
             continue;
         }
         let callback_start = Instant::now();
         if let Err(error) = session.processor.process(&mut session.buffer) {
-            return Err(format!("audio processor failed: {error}"));
+            return Err(format!("сбой аудиопроцессора: {error}"));
         }
         let callback_nanos = u64::try_from(callback_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         stats.record_callback(u64::from(session.submit_frames), callback_nanos);
@@ -543,7 +547,7 @@ unsafe fn pump(
         if (session.get_buffer)(session.render_client, session.submit_frames, &mut data) != S_OK
             || data.is_null()
         {
-            return Err("IAudioRenderClient::GetBuffer failed".into());
+            return Err("сбой IAudioRenderClient::GetBuffer".into());
         }
         // SAFETY: WAVE_FORMAT_IEEE_FLOAT guarantees `submit_frames * channels` writable,
         // 4-byte-aligned float32 samples in the buffer returned by GetBuffer.
@@ -551,7 +555,7 @@ unsafe fn pump(
         output.copy_from_slice(&session.buffer.samples()[..session.sample_count]);
         // Flags = 0 means the payload contains valid data (not silence).
         if (session.release_buffer)(session.render_client, session.submit_frames, 0) != S_OK {
-            return Err("IAudioRenderClient::ReleaseBuffer failed".into());
+            return Err("сбой IAudioRenderClient::ReleaseBuffer".into());
         }
     }
     Ok(())
@@ -672,6 +676,16 @@ mod tests {
             g.data4[6],
             g.data4[7]
         )
+    }
+
+    #[test]
+    fn backend_error_messages_use_cyrillic() {
+        let message = super::hresult_error("IAudioClient::Start", -1);
+        assert!(message.contains("сбой"));
+        assert!(message.contains("IAudioClient::Start"));
+        assert!(message
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
     }
 
     #[test]

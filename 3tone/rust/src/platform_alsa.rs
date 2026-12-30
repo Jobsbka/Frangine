@@ -99,7 +99,7 @@ fn open_pcm(spec: AudioSpec) -> Result<PcmHandle, PlatformError> {
     };
     if result < 0 || pcm.is_null() {
         return Err(PlatformError::Backend(format!(
-            "snd_pcm_open failed: {}",
+            "сбой snd_pcm_open: {}",
             alsa_error(result)
         )));
     }
@@ -124,7 +124,7 @@ fn open_pcm(spec: AudioSpec) -> Result<PcmHandle, PlatformError> {
     };
     if result < 0 {
         return Err(PlatformError::Backend(format!(
-            "snd_pcm_set_params failed: {}",
+            "сбой snd_pcm_set_params: {}",
             alsa_error(result)
         )));
     }
@@ -144,7 +144,7 @@ fn pump_audio(
     while running.load(Ordering::Acquire) {
         let callback_start = Instant::now();
         if let Err(error) = processor.process(&mut buffer) {
-            return Err(format!("audio processor failed: {error}"));
+            return Err(format!("сбой аудиопроцессора: {error}"));
         }
         let callback_nanos = u64::try_from(callback_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         stats.record_callback(buffer.frames() as u64, callback_nanos);
@@ -167,7 +167,7 @@ fn pump_audio(
                 // SAFETY: `pcm.0` is a valid handle; recovery resumes after XRUN or pause.
                 let recovered = unsafe { snd_pcm_recover(pcm.0, code, 1) };
                 if recovered < 0 {
-                    return Err(format!("snd_pcm_writei failed: {}", alsa_error(code)));
+                    return Err(format!("сбой snd_pcm_writei: {}", alsa_error(code)));
                 }
                 continue;
             }
@@ -233,12 +233,12 @@ impl AudioOutput for AlsaOutput {
 
     fn start(&mut self) -> Result<(), PlatformError> {
         if self.running.load(Ordering::Acquire) {
-            return Err(PlatformError::Backend("device already started".into()));
+            return Err(PlatformError::Backend("устройство уже запущено".into()));
         }
         let mut processor = self
             .processor
             .take()
-            .ok_or_else(|| PlatformError::Backend("no processor attached".into()))?;
+            .ok_or_else(|| PlatformError::Backend("аудиопроцессор не подключён".into()))?;
         if let Err(error) = processor.prepare(self.spec) {
             self.processor = Some(processor);
             return Err(PlatformError::Backend(error.to_string()));
@@ -283,9 +283,12 @@ impl AudioOutput for AlsaOutput {
                 else {
                     worker_running.store(false, Ordering::Release);
                     if let Ok(mut slot) = error_slot.lock() {
-                        *slot = Some("audio processor handoff failed".into());
+                        *slot = Some("сбой передачи аудиопроцессора в рабочий поток".into());
                     }
-                    return (None, Err("audio processor handoff failed".into()));
+                    return (
+                        None,
+                        Err("сбой передачи аудиопроцессора в рабочий поток".into()),
+                    );
                 };
                 let result = pump_audio(pcm, buffer, processor.as_mut(), &worker_running, &stats);
                 worker_running.store(false, Ordering::Release);
@@ -301,7 +304,7 @@ impl AudioOutput for AlsaOutput {
                     self.processor = Some(processor);
                 }
                 return Err(PlatformError::Backend(format!(
-                    "failed to spawn audio thread: {error}"
+                    "не удалось запустить поток аудио: {error}"
                 )));
             }
         };
@@ -329,13 +332,13 @@ impl AudioOutput for AlsaOutput {
                 Ok((None, Ok(()))) => {}
                 Err(_) => {
                     if let Ok(mut slot) = self.last_error.lock() {
-                        *slot = Some("ALSA audio thread panicked".into());
+                        *slot = Some("рабочий поток ALSA завершился паникой".into());
                     }
                 }
             }
         }
         if !was_running && self.last_error().is_none() {
-            return Err(PlatformError::Backend("device already stopped".into()));
+            return Err(PlatformError::Backend("устройство уже остановлено".into()));
         }
         if let Some(message) = self.last_error() {
             return Err(PlatformError::Backend(message));

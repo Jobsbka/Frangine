@@ -25,10 +25,10 @@ pub enum PlatformError {
 impl fmt::Display for PlatformError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unsupported(target) => write!(f, "platform {target} is not implemented"),
-            Self::Backend(message) => write!(f, "platform backend error: {message}"),
-            Self::InvalidConfig => f.write_str("invalid platform configuration"),
-            Self::DeviceLost => f.write_str("platform device lost"),
+            Self::Unsupported(target) => write!(f, "платформа {target} не поддерживается"),
+            Self::Backend(message) => write!(f, "ошибка платформенного бэкенда: {message}"),
+            Self::InvalidConfig => f.write_str("некорректная конфигурация платформы"),
+            Self::DeviceLost => f.write_str("устройство платформы потеряно"),
         }
     }
 }
@@ -52,7 +52,7 @@ pub trait GraphicsContext: Renderer + Send {
     /// Optional framebuffer capture (RGBA8, bottom-up rows) used by render checks and
     /// screenshots. Backends without readback support return an explicit error.
     fn read_pixels(&mut self, _width: u32, _height: u32) -> Result<Vec<u8>, String> {
-        Err("graphics backend does not support pixel readback".into())
+        Err("графический бэкенд не поддерживает чтение пикселей".into())
     }
 }
 
@@ -161,12 +161,16 @@ mod tests {
 
     #[test]
     fn platform_errors_are_descriptive() {
-        assert!(PlatformError::Unsupported("test")
-            .to_string()
-            .contains("test"));
-        assert!(PlatformError::Backend("oops".into())
-            .to_string()
-            .contains("oops"));
+        let unsupported = PlatformError::Unsupported("test").to_string();
+        let backend = PlatformError::Backend("oops".into()).to_string();
+        let invalid = PlatformError::InvalidConfig.to_string();
+        let lost = PlatformError::DeviceLost.to_string();
+        assert!(unsupported.contains("test"));
+        assert!(backend.contains("oops"));
+        assert!(unsupported.contains("не поддерживается"));
+        assert!(backend.contains("ошибка платформенного бэкенда"));
+        assert!(invalid.contains("конфигурация"));
+        assert!(lost.contains("устройство"));
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
