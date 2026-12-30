@@ -25,7 +25,23 @@ pub enum DspError {
 
 impl fmt::Display for DspError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid biquad configuration: {self:?}")
+        match self {
+            Self::InvalidSampleRate => {
+                f.write_str("некорректная конфигурация биквад-фильтра: частота дискретизации")
+            }
+            Self::InvalidFrequency => {
+                f.write_str("некорректная конфигурация биквад-фильтра: частота среза")
+            }
+            Self::InvalidQ => {
+                f.write_str("некорректная конфигурация биквад-фильтра: добротность Q")
+            }
+            Self::NonFiniteParameter => {
+                f.write_str("некорректная конфигурация биквад-фильтра: не конечный параметр")
+            }
+            Self::InvalidCoefficients => {
+                f.write_str("некорректная конфигурация биквад-фильтра: коэффициенты")
+            }
+        }
     }
 }
 impl std::error::Error for DspError {}
@@ -195,6 +211,15 @@ impl BiquadFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dsp_error_display_is_russian() {
+        let text = DspError::InvalidQ.to_string();
+        assert!(text.contains("биквад"));
+        assert!(text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+    }
+
     #[test]
     fn default_is_unity_and_reset_clears_state() {
         let mut filter = BiquadFilter::default();

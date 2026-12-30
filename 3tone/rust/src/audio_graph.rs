@@ -34,21 +34,21 @@ pub enum AudioGraphError {
 impl fmt::Display for AudioGraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Audio(error) => write!(f, "audio graph error: {error}"),
-            Self::Node(error) => write!(f, "audio graph error: {error}"),
-            Self::Asset(error) => write!(f, "audio graph error: {error}"),
-            Self::Spatial(error) => write!(f, "audio graph spatial error: {error}"),
-            Self::Io(error) => write!(f, "audio graph I/O error: {error}"),
+            Self::Audio(error) => write!(f, "ошибка аудиографа: {error}"),
+            Self::Node(error) => write!(f, "ошибка аудиографа: {error}"),
+            Self::Asset(error) => write!(f, "ошибка аудиографа: {error}"),
+            Self::Spatial(error) => write!(f, "ошибка пространственного аудио в графе: {error}"),
+            Self::Io(error) => write!(f, "ошибка ввода-вывода аудиографа: {error}"),
             Self::UnsupportedSchema(version) => {
-                write!(f, "unsupported audio preset schema version {version}")
+                write!(f, "неподдерживаемая версия схемы аудиопресета: {version}")
             }
             Self::Serialization(message) => {
-                write!(f, "audio preset serialization error: {message}")
+                write!(f, "ошибка сериализации аудиопресета: {message}")
             }
-            Self::Preset(message) => write!(f, "invalid audio preset: {message}"),
-            Self::NotPrepared => f.write_str("audio graph is not prepared"),
+            Self::Preset(message) => write!(f, "некорректный аудиопресет: {message}"),
+            Self::NotPrepared => f.write_str("аудиограф не подготовлен"),
             Self::InvalidDuration => {
-                f.write_str("audio graph duration must be finite and non-negative")
+                f.write_str("длительность аудиографа должна быть конечной и неотрицательной")
             }
         }
     }
@@ -267,6 +267,9 @@ pub struct AudioPreset {
 }
 
 const PRESET_SCHEMA_VERSION: u64 = 1;
+pub const MAX_AUDIO_PRESET_STAGES: usize = 256;
+pub const MAX_AUDIO_MIXER_SOURCES: usize = 64;
+pub const MAX_AUDIO_PRESET_PATH_LEN: usize = 1024;
 
 impl AudioPreset {
     /// Serialize the preset as pretty-printed JSON with `schema_version: 1`.
@@ -302,6 +305,12 @@ impl AudioPreset {
         let stage_values = field(&document, "stages", "preset")?
             .as_array()
             .ok_or_else(|| serialization_error("preset.stages: expected array"))?;
+        if stage_values.len() > MAX_AUDIO_PRESET_STAGES {
+            return Err(preset_error(format!(
+                "preset.stages: too many stages ({} > {MAX_AUDIO_PRESET_STAGES})",
+                stage_values.len()
+            )));
+        }
         let mut stages = Vec::with_capacity(stage_values.len());
         for (index, stage_value) in stage_values.iter().enumerate() {
             let context = format!("stages[{index}]");
@@ -329,8 +338,16 @@ impl AudioPreset {
     /// WAV loading, spatial pose validation, and `prepare` errors are returned without
     /// leaving a partially prepared graph.
     pub fn build(&self) -> Result<AudioGraph, AudioGraphError> {
+        if self.stages.len() > MAX_AUDIO_PRESET_STAGES {
+            return Err(preset_error(format!(
+                "preset.stages: too many stages ({} > {MAX_AUDIO_PRESET_STAGES})",
+                self.stages.len()
+            )));
+        }
         let mut graph = AudioGraph::new(self.spec)?;
-        for stage in &self.stages {
+        for (index, stage) in self.stages.iter().enumerate() {
+            let context = format!("stages[{index}]");
+            validate_stage_values(stage, &context)?;
             match stage {
                 AudioStage::Sine {
                     frequency,
@@ -903,6 +920,12 @@ fn validate_source_stage_values(
                     "{context}: clip path must not be empty"
                 )));
             }
+            if path.len() > MAX_AUDIO_PRESET_PATH_LEN {
+                return Err(preset_error(format!(
+                    "{context}: clip path too long ({} > {MAX_AUDIO_PRESET_PATH_LEN})",
+                    path.len()
+                )));
+            }
             Ok(())
         }
     }
@@ -931,6 +954,12 @@ fn validate_stage_values(stage: &AudioStage, context: &str) -> Result<(), AudioG
             if path.is_empty() {
                 return Err(preset_error(format!(
                     "{context}: clip path must not be empty"
+                )));
+            }
+            if path.len() > MAX_AUDIO_PRESET_PATH_LEN {
+                return Err(preset_error(format!(
+                    "{context}: clip path too long ({} > {MAX_AUDIO_PRESET_PATH_LEN})",
+                    path.len()
                 )));
             }
             Ok(())
@@ -973,6 +1002,12 @@ fn validate_stage_values(stage: &AudioStage, context: &str) -> Result<(), AudioG
             Ok(())
         }
         AudioStage::Mixer { sources } => {
+            if sources.len() > MAX_AUDIO_MIXER_SOURCES {
+                return Err(preset_error(format!(
+                    "{context}: too many mixer sources ({} > {MAX_AUDIO_MIXER_SOURCES})",
+                    sources.len()
+                )));
+            }
             for (index, source) in sources.iter().enumerate() {
                 let source_context = format!("{context}.sources[{index}]");
                 if !source.gain.is_finite() {
@@ -1009,6 +1044,15 @@ mod tests {
             "threetone-audio-graph-{}-{id}.{extension}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn audio_graph_error_display_is_russian() {
+        let text = AudioGraphError::NotPrepared.to_string();
+        assert!(text.contains("аудиограф"));
+        assert!(text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
     }
 
     #[test]
@@ -1588,5 +1632,56 @@ mod tests {
             invalid_pose.build(),
             Err(AudioGraphError::Spatial(_))
         ));
+    }
+
+    #[test]
+    fn preset_rejects_stage_and_mixer_source_limits() {
+        let too_many_stages = AudioPreset {
+            spec: spec(),
+            stages: vec![AudioStage::Gain { gain: 1.0 }; MAX_AUDIO_PRESET_STAGES + 1],
+        };
+        let err = match too_many_stages.build() {
+            Ok(_) => panic!("expected stage limit error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AudioGraphError::Preset(_)));
+        let json = too_many_stages.to_json().unwrap();
+        let err = AudioPreset::from_json(&json).unwrap_err();
+        assert!(matches!(err, AudioGraphError::Preset(_)));
+
+        let too_many_sources = AudioPreset {
+            spec: spec(),
+            stages: vec![AudioStage::Mixer {
+                sources: vec![
+                    AudioMixerSource {
+                        gain: 1.0,
+                        stage: AudioSourceStage::Sine {
+                            frequency: 440.0,
+                            amplitude: 0.1,
+                        },
+                    };
+                    MAX_AUDIO_MIXER_SOURCES + 1
+                ],
+            }],
+        };
+        let err = match too_many_sources.build() {
+            Ok(_) => panic!("expected mixer source limit error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AudioGraphError::Preset(_)));
+
+        let long_path = "a".repeat(MAX_AUDIO_PRESET_PATH_LEN + 1);
+        let bad_path = AudioPreset {
+            spec: spec(),
+            stages: vec![AudioStage::Clip {
+                path: long_path,
+                looping: false,
+            }],
+        };
+        let err = match bad_path.build() {
+            Ok(_) => panic!("expected clip path length error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AudioGraphError::Preset(_)));
     }
 }

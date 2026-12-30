@@ -17,7 +17,14 @@ pub enum AudioNodeError {
 }
 impl fmt::Display for AudioNodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "audio node error: {self:?}")
+        match self {
+            Self::Audio(error) => write!(f, "ошибка аудиоузла: {error}"),
+            Self::Asset(error) => write!(f, "ошибка аудиоузла: {error}"),
+            Self::Dsp(error) => write!(f, "ошибка аудиоузла: {error}"),
+            Self::InvalidParameter => f.write_str("ошибка аудиоузла: некорректный параметр"),
+            Self::SpecMismatch => f.write_str("ошибка аудиоузла: несовпадение аудиоформата"),
+            Self::NotPrepared => f.write_str("ошибка аудиоузла: узел не подготовлен"),
+        }
     }
 }
 impl std::error::Error for AudioNodeError {}
@@ -115,6 +122,7 @@ impl AudioProcessor for SineOscillator {
 #[derive(Clone, Debug)]
 pub struct WhiteNoise {
     amplitude: f32,
+    initial_state: u64,
     state: u64,
     prepared: Option<AudioSpec>,
 }
@@ -123,13 +131,15 @@ impl WhiteNoise {
         if !amplitude.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
         }
+        let initial_state = if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        };
         Ok(Self {
             amplitude,
-            state: if seed == 0 {
-                0x9e37_79b9_7f4a_7c15
-            } else {
-                seed
-            },
+            initial_state,
+            state: initial_state,
             prepared: None,
         })
     }
@@ -156,19 +166,25 @@ impl AudioProcessor for WhiteNoise {
         }
         Ok(())
     }
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.state = self.initial_state;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Gain {
     gain: f32,
+    prepared: Option<AudioSpec>,
 }
 impl Gain {
     pub fn new(gain: f32) -> Result<Self, AudioNodeError> {
         if !gain.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
         }
-        Ok(Self { gain })
+        Ok(Self {
+            gain,
+            prepared: None,
+        })
     }
     pub fn set_gain(&mut self, gain: f32) -> Result<(), AudioNodeError> {
         if !gain.is_finite() {
@@ -180,10 +196,14 @@ impl Gain {
 }
 impl AudioProcessor for Gain {
     fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
-        spec.validate()?;
+        self.prepared = Some(spec.validate()?);
         Ok(())
     }
     fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.prepared.ok_or(AudioNodeError::NotPrepared)?;
+        if buffer.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
         for sample in buffer.samples_mut() {
             *sample *= self.gain;
         }
@@ -219,6 +239,7 @@ pub fn mix(
 #[derive(Clone, Copy, Debug)]
 pub struct Panner {
     pan: f32,
+    prepared: Option<AudioSpec>,
 }
 impl Panner {
     pub fn new(pan: f32) -> Result<Self, AudioNodeError> {
@@ -227,6 +248,7 @@ impl Panner {
         }
         Ok(Self {
             pan: pan.clamp(-1.0, 1.0),
+            prepared: None,
         })
     }
     pub fn set_pan(&mut self, pan: f32) -> Result<(), AudioNodeError> {
@@ -239,16 +261,19 @@ impl Panner {
 }
 impl AudioProcessor for Panner {
     fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
-        if spec.validate()?.channels < 2 {
+        let spec = spec.validate()?;
+        if spec.channels < 2 {
             return Err(AudioNodeError::InvalidParameter);
         }
+        self.prepared = Some(spec);
         Ok(())
     }
     fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
-        let channels = usize::from(buffer.spec().channels);
-        if channels < 2 {
-            return Err(AudioNodeError::InvalidParameter);
+        let spec = self.prepared.ok_or(AudioNodeError::NotPrepared)?;
+        if buffer.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
         }
+        let channels = usize::from(spec.channels);
         let left = (0.5 * (1.0 - self.pan)).sqrt();
         let right = (0.5 * (1.0 + self.pan)).sqrt();
         for frame in 0..buffer.frames() {
@@ -482,11 +507,10 @@ impl AudioClipSource {
 
 impl AudioProcessor for AudioClipSource {
     fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
-        self.prepared = None;
-        self.position = 0;
         let spec = spec.validate()?;
         let prepared = prepare_clip(self.asset.buffer(), spec)?;
         self.prepared = Some(prepared);
+        self.position = 0;
         Ok(())
     }
 
@@ -604,12 +628,20 @@ impl Default for MixerProcessor {
 
 impl AudioProcessor for MixerProcessor {
     fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
-        self.spec = None;
-        self.scratch = None;
         let spec = spec.validate()?;
         let scratch = AudioBuffer::new(spec, usize::from(spec.block_size))?;
-        for source in &mut self.sources {
-            source.processor.prepare(spec)?;
+        let old_spec = self.spec;
+        for index in 0..self.sources.len() {
+            if let Err(err) = self.sources[index].processor.prepare(spec) {
+                // Best-effort rollback: keep mixer committed to previous spec and
+                // try to restore already-mutated children to that spec.
+                if let Some(previous) = old_spec {
+                    for source in &mut self.sources[..=index] {
+                        let _ = source.processor.prepare(previous);
+                    }
+                }
+                return Err(err);
+            }
         }
         self.scratch = Some(scratch);
         self.spec = Some(spec);
@@ -623,7 +655,9 @@ impl AudioProcessor for MixerProcessor {
         }
         output.clear();
         let scratch = self.scratch.as_mut().ok_or(AudioNodeError::NotPrepared)?;
-        scratch.resize(output.frames(), true)?;
+        if scratch.frames() != output.frames() {
+            scratch.set_frames_realtime(output.frames())?;
+        }
         let sample_count = output.samples().len();
         for source in &mut self.sources {
             scratch.clear();
@@ -670,6 +704,15 @@ mod tests {
         }
     }
     #[test]
+    fn audio_node_error_display_is_russian() {
+        let text = AudioNodeError::NotPrepared.to_string();
+        assert!(text.contains("ошибка аудиоузла"));
+        assert!(text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+    }
+
+    #[test]
     fn oscillator_generates_equal_channel_stereo_and_resets() {
         let mut oscillator = SineOscillator::new(440.0, 0.5).unwrap();
         let mut output = AudioBuffer::new(spec(), 16).unwrap();
@@ -687,7 +730,9 @@ mod tests {
         a.samples_mut().copy_from_slice(&[1.0, 1.0]);
         let mut b = AudioBuffer::new(spec(), 1).unwrap();
         mix(&[&a], &[0.5], &mut b).unwrap();
-        Panner::new(-1.0).unwrap().process(&mut b).unwrap();
+        let mut panner = Panner::new(-1.0).unwrap();
+        panner.prepare(spec()).unwrap();
+        panner.process(&mut b).unwrap();
         assert!(b.samples()[0] > 0.0);
         assert_eq!(b.samples()[1], 0.0);
     }
@@ -775,10 +820,14 @@ mod tests {
             source.prepare(invalid),
             Err(AudioNodeError::Audio(AudioError::InvalidSampleRate))
         ));
+        // Failed prepare must not clobber previously prepared state.
         assert!(matches!(
             source.process(&mut output),
-            Err(AudioNodeError::NotPrepared)
+            Err(AudioNodeError::SpecMismatch)
         ));
+        let mut ok = AudioBuffer::new(clip_spec, 2).unwrap();
+        source.process(&mut ok).unwrap();
+        assert_eq!(ok.samples(), &[0.5, 0.5]);
     }
 
     #[test]
@@ -997,5 +1046,142 @@ mod tests {
         output.samples_mut().fill(3.0);
         empty.process(&mut output).unwrap();
         assert_eq!(output.samples(), &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn white_noise_reset_restores_deterministic_sequence() {
+        let spec = mono_spec(48_000, 8);
+        let mut noise = WhiteNoise::new(0.7, 123).unwrap();
+        noise.prepare(spec).unwrap();
+        let mut first = AudioBuffer::new(spec, 8).unwrap();
+        noise.process(&mut first).unwrap();
+        let mut second = AudioBuffer::new(spec, 8).unwrap();
+        noise.process(&mut second).unwrap();
+        assert_ne!(first.samples(), second.samples());
+
+        noise.reset();
+        let mut after_reset = AudioBuffer::new(spec, 8).unwrap();
+        noise.process(&mut after_reset).unwrap();
+        assert_eq!(after_reset.samples(), first.samples());
+    }
+
+    #[test]
+    fn clip_prepare_failure_preserves_previous_prepared_state() {
+        let source_spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            block_size: 8,
+        };
+        let mut source = AudioClipSource::new(AudioAsset::new(buffer_with_samples(
+            source_spec,
+            &[0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4],
+        )));
+        source.prepare(source_spec).unwrap();
+        let mut first = AudioBuffer::new(source_spec, 1).unwrap();
+        source.process(&mut first).unwrap();
+        assert_eq!(first.samples(), &[0.1, -0.1]);
+
+        let bad_spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 3,
+            block_size: 8,
+        };
+        let err = source.prepare(bad_spec).unwrap_err();
+        assert!(matches!(err, AudioNodeError::InvalidParameter));
+
+        // Old prepared state/position are preserved after failed prepare.
+        let mut second = AudioBuffer::new(source_spec, 1).unwrap();
+        source.process(&mut second).unwrap();
+        assert_eq!(second.samples(), &[0.2, -0.2]);
+    }
+
+    #[test]
+    fn mixer_prepare_failure_preserves_previous_prepared_state() {
+        let stereo = spec();
+        let mono = AudioSpec {
+            channels: 1,
+            ..stereo
+        };
+        let mut mixer = MixerProcessor::new();
+        mixer
+            .add_source(SineOscillator::new(440.0, 0.5).unwrap(), 1.0)
+            .unwrap();
+        mixer.add_source(Panner::new(0.0).unwrap(), 1.0).unwrap();
+        mixer.prepare(stereo).unwrap();
+        let mut ok = AudioBuffer::new(stereo, 4).unwrap();
+        mixer.process(&mut ok).unwrap();
+        assert!(ok.samples().iter().any(|s| *s != 0.0));
+
+        // Panner rejects mono; mixer must keep previous prepared stereo state.
+        let err = mixer.prepare(mono).unwrap_err();
+        assert!(matches!(err, AudioNodeError::InvalidParameter));
+        let mut still_ok = AudioBuffer::new(stereo, 4).unwrap();
+        mixer.process(&mut still_ok).unwrap();
+        assert!(still_ok.samples().iter().any(|s| *s != 0.0));
+    }
+
+    #[test]
+    fn gain_and_panner_require_prepared_spec() {
+        let mut gain = Gain::new(2.0).unwrap();
+        let mut buffer = AudioBuffer::new(spec(), 1).unwrap();
+        buffer.samples_mut().copy_from_slice(&[0.2, -0.1]);
+        assert!(matches!(
+            gain.process(&mut buffer),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        gain.prepare(spec()).unwrap();
+        let wrong = AudioSpec {
+            sample_rate: 44_100,
+            ..spec()
+        };
+        let mut wrong_buf = AudioBuffer::new(wrong, 1).unwrap();
+        wrong_buf.samples_mut().copy_from_slice(&[0.2, -0.1]);
+        assert!(matches!(
+            gain.process(&mut wrong_buf),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+        gain.process(&mut buffer).unwrap();
+        assert_eq!(buffer.samples(), &[0.4, -0.2]);
+
+        let mut panner = Panner::new(0.0).unwrap();
+        let mut pan_buf = AudioBuffer::new(spec(), 1).unwrap();
+        pan_buf.samples_mut().copy_from_slice(&[1.0, 1.0]);
+        assert!(matches!(
+            panner.process(&mut pan_buf),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        panner.prepare(spec()).unwrap();
+        assert!(matches!(
+            panner.process(&mut wrong_buf),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+        panner.process(&mut pan_buf).unwrap();
+        assert!(pan_buf.samples()[0] > 0.0);
+        assert!(pan_buf.samples()[1] > 0.0);
+    }
+
+    #[test]
+    fn mixer_process_rejects_oversized_block_without_resize() {
+        let stereo = spec();
+        let mut mixer = MixerProcessor::new();
+        mixer
+            .add_source(
+                AudioClipSource::new(AudioAsset::new(buffer_with_samples(
+                    stereo,
+                    &[0.1, 0.2, 0.3, 0.4],
+                ))),
+                1.0,
+            )
+            .unwrap();
+        mixer.prepare(stereo).unwrap();
+        let mut oversized = AudioBuffer::new(stereo, usize::from(stereo.block_size) + 1).unwrap();
+        assert!(matches!(
+            mixer.process(&mut oversized),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+        // Normal-sized buffer still works after rejected oversized call.
+        let mut ok = AudioBuffer::new(stereo, 2).unwrap();
+        mixer.process(&mut ok).unwrap();
+        assert_eq!(ok.samples(), &[0.1, 0.2, 0.3, 0.4]);
     }
 }

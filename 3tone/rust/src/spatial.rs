@@ -91,7 +91,23 @@ pub enum SpatialError {
 }
 impl fmt::Display for SpatialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "spatial audio error: {self:?}")
+        match self {
+            Self::InvalidPosition => {
+                f.write_str("ошибка пространственного аудио: некорректная позиция")
+            }
+            Self::InvalidOrientation => {
+                f.write_str("ошибка пространственного аудио: некорректная ориентация")
+            }
+            Self::InvalidSpeedOfSound => {
+                f.write_str("ошибка пространственного аудио: некорректная скорость звука")
+            }
+            Self::InvalidVelocity => {
+                f.write_str("ошибка пространственного аудио: некорректная скорость")
+            }
+            Self::SpecMismatch => {
+                f.write_str("ошибка пространственного аудио: несовпадение аудиоформата")
+            }
+        }
     }
 }
 impl std::error::Error for SpatialError {}
@@ -1391,14 +1407,16 @@ mod tests {
     fn spatial_error_display_and_error_trait_cover_new_variants() {
         let speed = SpatialError::InvalidSpeedOfSound;
         let velocity = SpatialError::InvalidVelocity;
-        assert_eq!(
-            format!("{speed}"),
-            "spatial audio error: InvalidSpeedOfSound"
-        );
-        assert_eq!(
-            format!("{velocity}"),
-            "spatial audio error: InvalidVelocity"
-        );
+        let speed_text = speed.to_string();
+        let velocity_text = velocity.to_string();
+        assert!(speed_text.contains("скорость звука"));
+        assert!(velocity_text.contains("скорость"));
+        assert!(speed_text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+        assert!(velocity_text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
         let boxed_speed: Box<dyn std::error::Error> = Box::new(speed);
         let boxed_velocity: Box<dyn std::error::Error> = Box::new(velocity);
         assert!(!boxed_speed.to_string().is_empty());

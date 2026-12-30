@@ -15,13 +15,26 @@ pub enum AudioAssetError {
     InvalidLoopRange,
     InvalidTempo,
     SizeLimit,
+    NonFiniteSample,
     Audio(AudioError),
 }
 impl fmt::Display for AudioAssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "audio asset I/O error: {e}"),
-            other => write!(f, "audio asset error: {other:?}"),
+            Self::Io(e) => write!(f, "ошибка ввода-вывода аудиоресурса: {e}"),
+            Self::InvalidFormat => f.write_str("ошибка аудиоресурса: некорректный формат"),
+            Self::UnsupportedEncoding => {
+                f.write_str("ошибка аудиоресурса: неподдерживаемая кодировка")
+            }
+            Self::InvalidLoopRange => {
+                f.write_str("ошибка аудиоресурса: некорректный диапазон цикла")
+            }
+            Self::InvalidTempo => f.write_str("ошибка аудиоресурса: некорректный темп"),
+            Self::SizeLimit => f.write_str("ошибка аудиоресурса: превышен лимит размера"),
+            Self::NonFiniteSample => {
+                f.write_str("ошибка аудиоресурса: выборка не является конечным числом")
+            }
+            Self::Audio(error) => write!(f, "ошибка аудиоресурса: {error}"),
         }
     }
 }
@@ -272,11 +285,15 @@ fn decode_pcm_samples(
         }
     } else {
         for (out, sample) in buffer.samples_mut().iter_mut().zip(samples.chunks_exact(4)) {
-            *out = f32::from_le_bytes(
+            let value = f32::from_le_bytes(
                 sample
                     .try_into()
                     .map_err(|_| AudioAssetError::InvalidFormat)?,
             );
+            if !value.is_finite() {
+                return Err(AudioAssetError::NonFiniteSample);
+            }
+            *out = value;
         }
     }
     Ok(buffer)
@@ -285,6 +302,15 @@ fn decode_pcm_samples(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_asset_error_display_is_russian() {
+        let text = AudioAssetError::InvalidFormat.to_string();
+        assert!(text.contains("аудиоресурса"));
+        assert!(text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+    }
+
     #[test]
     fn float_wav_round_trip_and_metadata() {
         let spec = AudioSpec {
@@ -304,5 +330,37 @@ mod tests {
     #[test]
     fn rejects_truncated_and_unsupported_wav_files() {
         assert!(AudioAsset::decode_wav(b"RIFF\0\0\0\0WAVE").is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite_float32_wav_samples() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 1,
+            block_size: 64,
+        };
+        let mut buffer = AudioBuffer::new(spec, 2).unwrap();
+        buffer.samples_mut().copy_from_slice(&[0.0, 1.0]);
+        let mut bytes = AudioAsset::new(buffer).encode_wav().unwrap();
+        let data_pos = bytes
+            .windows(4)
+            .position(|w| w == b"data")
+            .expect("data chunk");
+        let sample_offset = data_pos + 8; // first sample
+        bytes[sample_offset..sample_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let err = AudioAsset::decode_wav(&bytes).unwrap_err();
+        assert!(matches!(err, AudioAssetError::NonFiniteSample));
+
+        let mut bytes_inf = AudioAsset::new(AudioBuffer::new(spec, 1).unwrap())
+            .encode_wav()
+            .unwrap();
+        let data_pos = bytes_inf
+            .windows(4)
+            .position(|w| w == b"data")
+            .expect("data chunk");
+        let sample_offset = data_pos + 8;
+        bytes_inf[sample_offset..sample_offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        let err = AudioAsset::decode_wav(&bytes_inf).unwrap_err();
+        assert!(matches!(err, AudioAssetError::NonFiniteSample));
     }
 }

@@ -130,24 +130,29 @@ pub enum AcousticError {
 impl fmt::Display for AcousticError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonFinite => f.write_str("acoustic input contains NaN or infinity"),
-            Self::NumericOverflow => f.write_str("acoustic computation overflowed f32 range"),
+            Self::NonFinite => f.write_str("акустический вход содержит NaN или бесконечность"),
+            Self::NumericOverflow => f.write_str("акустическое вычисление вышло за диапазон f32"),
             Self::InvalidMaterial => {
-                f.write_str("acoustic material coefficients are invalid or not passive")
+                f.write_str("коэффициенты акустического материала некорректны или не пассивны")
             }
-            Self::InvalidSignal => f.write_str("acoustic ray or sample value is invalid"),
+            Self::InvalidSignal => f.write_str("акустический луч или значение выборки некорректны"),
             Self::InvalidGeometry => {
-                f.write_str("acoustic mesh or triangle geometry is degenerate")
+                f.write_str("геометрия акустической сетки или треугольника вырождена")
             }
-            Self::InvalidOptions => f.write_str("acoustic trace options are out of range"),
+            Self::InvalidOptions => f.write_str("параметры акустической трассировки вне диапазона"),
             Self::TooManyTriangles { count, max } => {
-                write!(f, "mesh has {count} triangles, acoustic limit is {max}")
+                write!(
+                    f,
+                    "в сетке {count} треугольников, акустический лимит — {max}"
+                )
             }
             Self::TooManyVertices { count, max } => {
-                write!(f, "mesh has {count} vertices, acoustic limit is {max}")
+                write!(f, "в сетке {count} вершин, акустический лимит — {max}")
             }
-            Self::AllocationFailed => f.write_str("acoustic result allocation failed"),
-            Self::Ga(error) => write!(f, "acoustic geometric algebra error: {error}"),
+            Self::AllocationFailed => {
+                f.write_str("не удалось выделить память для акустического результата")
+            }
+            Self::Ga(error) => write!(f, "ошибка геометрической алгебры в акустике: {error}"),
         }
     }
 }
@@ -1335,6 +1340,15 @@ mod tests {
     }
 
     fn assert_error_trait<E: std::error::Error>() {}
+
+    #[test]
+    fn acoustic_error_display_is_russian() {
+        let text = AcousticError::InvalidOptions.to_string();
+        assert!(text.contains("акустической"));
+        assert!(text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+    }
 
     #[test]
     fn material_validation_and_default() {

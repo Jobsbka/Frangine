@@ -45,7 +45,16 @@ pub enum AudioError {
 }
 impl fmt::Display for AudioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "audio error: {self:?}")
+        match self {
+            Self::InvalidSampleRate => {
+                f.write_str("ошибка аудио: некорректная частота дискретизации")
+            }
+            Self::InvalidChannelCount => f.write_str("ошибка аудио: некорректное число каналов"),
+            Self::InvalidBlockSize => f.write_str("ошибка аудио: некорректный размер блока"),
+            Self::InvalidChannel => f.write_str("ошибка аудио: некорректный индекс канала"),
+            Self::InvalidFrame => f.write_str("ошибка аудио: некорректный индекс кадра"),
+            Self::SizeOverflow => f.write_str("ошибка аудио: переполнение размера буфера"),
+        }
     }
 }
 impl std::error::Error for AudioError {}
@@ -119,6 +128,28 @@ impl AudioBuffer {
         Ok(())
     }
 
+    /// Adjust the logical frame count for real-time tail blocks without allocating.
+    ///
+    /// The buffer must already own backing storage for `frames` samples (i.e. `frames` must not
+    /// exceed the capacity established at construction / previous growth within capacity). This
+    /// keeps the `samples().len() == frames * channels` invariant.
+    pub fn set_frames_realtime(&mut self, frames: usize) -> Result<(), AudioError> {
+        let len = frames
+            .checked_mul(usize::from(self.spec.channels))
+            .ok_or(AudioError::SizeOverflow)?;
+        if len > self.samples.capacity() {
+            return Err(AudioError::SizeOverflow);
+        }
+        if len <= self.samples.len() {
+            self.samples.truncate(len);
+        } else {
+            // Growth within existing capacity: Vec::resize does not allocate when len <= capacity.
+            self.samples.resize(len, 0.0);
+        }
+        self.frames = frames;
+        Ok(())
+    }
+
     pub fn set_spec(&mut self, spec: AudioSpec) -> Result<(), AudioError> {
         let spec = spec.validate()?;
         if spec != self.spec {
@@ -183,6 +214,14 @@ mod tests {
         buffer.resize(3, true).unwrap();
         assert_eq!(buffer.samples(), &[0.0, 0.75, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(buffer.channel_sample(1, 0).unwrap(), 0.75);
+    }
+    #[test]
+    fn audio_error_display_is_russian() {
+        let text = AudioError::InvalidSampleRate.to_string();
+        assert!(text.contains("ошибка аудио"));
+        assert!(text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
     }
     #[test]
     fn rejects_invalid_audio_specs() {

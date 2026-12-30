@@ -35,17 +35,23 @@ pub enum AudioBridgeError {
 impl fmt::Display for AudioBridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Graph(error) => write!(f, "audio bridge graph error: {error}"),
-            Self::Audio(error) => write!(f, "audio bridge build error: {error}"),
-            Self::UnsupportedNode(name) => write!(f, "audio bridge does not support node {name}"),
+            Self::Graph(error) => write!(f, "ошибка графа в аудиомосте: {error}"),
+            Self::Audio(error) => write!(f, "ошибка сборки аудиомоста: {error}"),
+            Self::UnsupportedNode(name) => {
+                write!(f, "аудиомост не поддерживает узел {name}")
+            }
             Self::InvalidPorts(node) => {
-                write!(f, "audio node {} has invalid port declaration", node.get())
+                write!(
+                    f,
+                    "у аудиоузла {} некорректное объявление портов",
+                    node.get()
+                )
             }
             Self::NonLinearGraph(node) => {
-                write!(f, "audio node {} is not part of a linear chain", node.get())
+                write!(f, "аудиоузел {} не входит в линейную цепочку", node.get())
             }
             Self::InvalidParameter { node, message } => {
-                write!(f, "audio node {} parameter error: {message}", node.get())
+                write!(f, "ошибка параметра аудиоузла {}: {message}", node.get())
             }
         }
     }
@@ -500,6 +506,15 @@ mod tests {
             "threetone-audio-bridge-{}-{id}.{extension}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn audio_bridge_error_display_is_russian() {
+        let text = AudioBridgeError::UnsupportedNode("Test".to_owned()).to_string();
+        assert!(text.contains("аудиомост"));
+        assert!(text
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
     }
 
     #[test]
