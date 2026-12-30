@@ -148,9 +148,9 @@ impl fmt::Display for MeshImportError {
         match self {
             Self::InvalidUnitScale(scale) => write!(
                 f,
-                "invalid mesh import unit scale {scale}: expected a finite value in [{MIN_UNIT_SCALE}, {MAX_UNIT_SCALE}]"
+                "недопустимый масштаб единиц импорта меша {scale}: ожидается конечное значение в диапазоне [{MIN_UNIT_SCALE}, {MAX_UNIT_SCALE}]"
             ),
-            Self::UnknownCoordinateSystem => f.write_str("unknown mesh coordinate system name"),
+            Self::UnknownCoordinateSystem => f.write_str("неизвестное имя системы координат меша"),
         }
     }
 }
@@ -1081,11 +1081,11 @@ f 1/1/1 2/2/1 3/3/1
     fn mesh_import_error_display_and_asset_error_conversion() {
         let scale_error = MeshImportError::InvalidUnitScale(f32::NAN);
         let message = scale_error.to_string();
-        assert!(message.contains("unit scale"));
-        assert!(message.contains("finite"));
+        assert!(message.contains("масштаб единиц импорта меша"));
+        assert!(message.contains("конечное значение"));
 
         let parse_error = MeshImportError::UnknownCoordinateSystem;
-        assert!(parse_error.to_string().contains("coordinate system"));
+        assert!(parse_error.to_string().contains("системы координат меша"));
 
         let asset_error = AssetError::from(MeshImportError::InvalidUnitScale(0.0));
         assert!(matches!(
@@ -1093,8 +1093,8 @@ f 1/1/1 2/2/1 3/3/1
             AssetError::MeshImport(MeshImportError::InvalidUnitScale(_))
         ));
         let display = asset_error.to_string();
-        assert!(display.contains("mesh import error"));
-        assert!(display.contains("unit scale"));
+        assert!(display.contains("ошибка импорта меша ассета"));
+        assert!(display.contains("масштаб единиц импорта меша"));
         assert!(std::error::Error::source(&asset_error).is_some());
     }
 }

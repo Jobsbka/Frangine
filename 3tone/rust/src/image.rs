@@ -26,10 +26,12 @@ pub enum ImageError {
 impl fmt::Display for ImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "image I/O error: {error}"),
-            Self::InvalidFormat => f.write_str("invalid image data"),
-            Self::UnsupportedFormat => f.write_str("unsupported image format or variant"),
-            Self::LimitExceeded => f.write_str("image exceeds size limits"),
+            Self::Io(error) => write!(f, "ошибка ввода-вывода изображения: {error}"),
+            Self::InvalidFormat => f.write_str("недопустимые данные изображения"),
+            Self::UnsupportedFormat => {
+                f.write_str("неподдерживаемый формат или вариант изображения")
+            }
+            Self::LimitExceeded => f.write_str("изображение превышает ограничения размера"),
         }
     }
 }

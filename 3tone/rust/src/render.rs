@@ -782,17 +782,22 @@ impl fmt::Display for RenderSceneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonFiniteTransform(index) => {
-                write!(f, "renderable {index} has a non-finite transform")
+                write!(f, "объект рендера {index} имеет нечисловое преобразование")
             }
             Self::InvalidTransform(index, error) => {
-                write!(f, "renderable {index} has an invalid transform: {error}")
+                write!(
+                    f,
+                    "объект рендера {index} имеет недопустимое преобразование: {error}"
+                )
             }
             Self::UnknownMesh(handle) => {
-                write!(f, "renderable references unknown mesh {handle:?}")
+                write!(f, "объект рендера ссылается на неизвестный меш {handle:?}")
             }
-            Self::InvalidClearColor => f.write_str("clear colour must be finite"),
-            Self::InvalidDepth => f.write_str("clear depth must be finite and within 0..=1"),
-            Self::CommandBuffer(error) => write!(f, "command buffer error: {error}"),
+            Self::InvalidClearColor => f.write_str("цвет очистки должен быть конечным"),
+            Self::InvalidDepth => {
+                f.write_str("глубина очистки должна быть конечной и находиться в диапазоне 0..=1")
+            }
+            Self::CommandBuffer(error) => write!(f, "ошибка буфера команд: {error}"),
         }
     }
 }
@@ -1113,7 +1118,18 @@ pub enum CommandBufferError {
 }
 impl fmt::Display for CommandBufferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "command buffer error: {self:?}")
+        match self {
+            Self::AlreadyRecording => f.write_str("буфер команд уже находится в режиме записи"),
+            Self::NotRecording => f.write_str("буфер команд не находится в режиме записи"),
+            Self::InvalidViewport => f.write_str("недопустимая область вывода (viewport)"),
+            Self::NonFiniteMatrix => f.write_str("матрица содержит нечисловое значение"),
+            Self::NonFiniteColor => f.write_str("цвет содержит нечисловое значение"),
+            Self::InvalidDepth => {
+                f.write_str("глубина должна быть конечной и находиться в диапазоне 0..=1")
+            }
+            Self::InvalidIndexCount => f.write_str("недопустимое число индексов"),
+            Self::InvalidLighting => f.write_str("недопустимые параметры освещения"),
+        }
     }
 }
 impl std::error::Error for CommandBufferError {}
@@ -2017,7 +2033,11 @@ mod tests {
         );
 
         let invalid = RenderSceneError::InvalidTransform(0, GaError::InvalidMotor);
-        assert!(invalid.to_string().contains("invalid transform"));
+        let invalid_text = invalid.to_string();
+        assert!(invalid_text.contains("недопустимое преобразование"));
+        assert!(invalid_text
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
 
         let mut buffer = CommandBuffer::default();
         buffer.begin().unwrap();

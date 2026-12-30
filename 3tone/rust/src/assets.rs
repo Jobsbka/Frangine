@@ -609,20 +609,24 @@ pub enum AssetError {
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "asset I/O error: {e}"),
-            Self::UnsupportedFormat => f.write_str("asset format version is not supported"),
-            Self::Image(e) => write!(f, "asset image error: {e}"),
-            Self::Ga(e) => write!(f, "asset geometry error: {e}"),
-            Self::Pack(e) => write!(f, "asset pack error: {e}"),
-            Self::MeshImport(e) => write!(f, "asset mesh import error: {e}"),
+            Self::Io(e) => write!(f, "ошибка ввода-вывода ассета: {e}"),
+            Self::InvalidFormat => f.write_str("недопустимый формат ассета"),
+            Self::UnsupportedFormat => f.write_str("версия формата ассета не поддерживается"),
+            Self::InvalidDimensions => f.write_str("недопустимые размеры ассета"),
+            Self::InvalidMesh => f.write_str("недопустимые данные меша ассета"),
+            Self::SizeLimit => f.write_str("ассет превышает ограничение размера"),
+            Self::PoisonedLock => f.write_str("блокировка менеджера ассетов отравлена"),
+            Self::Image(e) => write!(f, "ошибка изображения ассета: {e}"),
+            Self::Ga(e) => write!(f, "ошибка геометрии ассета: {e}"),
+            Self::Pack(e) => write!(f, "ошибка пакета ассета: {e}"),
+            Self::MeshImport(e) => write!(f, "ошибка импорта меша ассета: {e}"),
             Self::InvalidSearchPath(path) => {
                 write!(
                     f,
-                    "asset search path is not an existing directory: {}",
+                    "путь поиска ассетов не является существующим каталогом: {}",
                     path.display()
                 )
             }
-            other => write!(f, "asset error: {other:?}"),
         }
     }
 }
@@ -2459,12 +2463,16 @@ f 1 2 3
         let error = AssetError::from(GaError::DegenerateNorm);
         assert!(matches!(error, AssetError::Ga(GaError::DegenerateNorm)));
         let message = error.to_string();
-        assert!(message.contains("asset geometry error"));
+        assert!(message.contains("ошибка геометрии ассета"));
         assert!(message.contains("normalise"));
         assert!(AssetError::Ga(GaError::NonFinite)
             .to_string()
             .contains("non-finite"));
-        assert!(AssetError::InvalidMesh.to_string().contains("InvalidMesh"));
+        let invalid_mesh = AssetError::InvalidMesh.to_string();
+        assert!(invalid_mesh.contains("недопустимые данные меша"));
+        assert!(invalid_mesh
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
     }
 
     #[test]
@@ -2807,9 +2815,15 @@ f 1 2 3
         assert!(
             matches!(&error, AssetError::Pack(PackError::EntryNotFound(name)) if name == "tex/a")
         );
+        let display = error.to_string();
         assert_eq!(
-            error.to_string(),
-            "asset pack error: pack entry not found: tex/a"
+            display,
+            "ошибка пакета ассета: запись пакета не найдена: tex/a"
+        );
+        assert!(
+            display
+                .chars()
+                .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё')
         );
         assert!(std::error::Error::source(&error).is_some());
 
@@ -2822,7 +2836,7 @@ f 1 2 3
         // PackError still wraps asset failures (boxed) and exposes its source.
         let wrapped = PackError::from(AssetError::InvalidFormat);
         assert!(matches!(wrapped, PackError::Asset(_)));
-        assert!(wrapped.to_string().contains("pack asset error"));
+        assert!(wrapped.to_string().contains("ошибка ассета пакета"));
         assert!(std::error::Error::source(&wrapped).is_some());
 
         let manager = AssetManager::default();

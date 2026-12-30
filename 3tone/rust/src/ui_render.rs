@@ -165,18 +165,18 @@ impl fmt::Display for UiRenderError {
         match self {
             Self::InvalidSurfaceSize { width, height } => write!(
                 f,
-                "invalid UI surface size {width}x{height}: dimensions must be in 1..={MAX_SURFACE_DIMENSION}"
+                "недопустимый размер поверхности UI {width}x{height}: размеры должны быть в диапазоне 1..={MAX_SURFACE_DIMENSION}"
             ),
             Self::InvalidSurfaceData { expected, actual } => write!(
                 f,
-                "invalid UI surface pixel data: expected {expected} bytes, got {actual}"
+                "недопустимые пиксельные данные поверхности UI: ожидалось {expected} байт, получено {actual}"
             ),
             Self::LimitExceeded { what, limit } => {
-                write!(f, "UI render limit exceeded: {what} (limit {limit})")
+                write!(f, "превышен лимит рендера UI: {what} (лимит {limit})")
             }
-            Self::MissingAtlas(id) => write!(f, "missing UI atlas {id}"),
+            Self::MissingAtlas(id) => write!(f, "отсутствует атлас UI {id}"),
             Self::InvalidBatch { batch, reason } => {
-                write!(f, "invalid UI batch {batch}: {reason}")
+                write!(f, "недопустимый пакет UI {batch}: {reason}")
             }
             Self::InvalidIndex {
                 batch,
@@ -184,17 +184,17 @@ impl fmt::Display for UiRenderError {
                 vertex_count,
             } => write!(
                 f,
-                "UI batch {batch} index {index} out of range for {vertex_count} vertices"
+                "индекс {index} пакета UI {batch} вне диапазона для {vertex_count} вершин"
             ),
             Self::NonFiniteGeometry { batch, vertex } => write!(
                 f,
-                "non-finite UI geometry in batch {batch} vertex {vertex}"
+                "нечисловая геометрия UI в пакете {batch}, вершина {vertex}"
             ),
             Self::InvalidClip { batch } => {
-                write!(f, "invalid UI scissor rectangle in batch {batch}")
+                write!(f, "недопустимый прямоугольник отсечения UI в пакете {batch}")
             }
-            Self::Texture(error) => write!(f, "UI texture error: {error}"),
-            Self::Ui(error) => write!(f, "UI core error: {error}"),
+            Self::Texture(error) => write!(f, "ошибка текстуры UI: {error}"),
+            Self::Ui(error) => write!(f, "ошибка ядра UI: {error}"),
         }
     }
 }
@@ -1462,12 +1462,15 @@ mod tests {
     #[test]
     fn error_traits_and_sources_are_wired() {
         let missing = UiRenderError::MissingAtlas(42);
-        assert!(missing.to_string().contains("42"));
+        let missing_text = missing.to_string();
+        assert!(missing_text.contains("42"));
+        assert!(missing_text.contains("атлас"));
         assert!(std::error::Error::source(&missing).is_none());
 
         let ui_error: UiRenderError = UiError::NonFiniteValue { context: "test" }.into();
         assert!(matches!(ui_error, UiRenderError::Ui(_)));
-        assert!(ui_error.to_string().contains("non-finite"));
+        let ui_text = ui_error.to_string();
+        assert!(ui_text.contains("неконечное"));
         assert!(std::error::Error::source(&ui_error).is_some());
 
         let asset_error: UiRenderError = AssetError::InvalidDimensions.into();
@@ -1480,9 +1483,13 @@ mod tests {
             index: 5,
             vertex_count: 3,
         };
-        assert!(index_error.to_string().contains("batch 1"));
+        let index_text = index_error.to_string();
+        assert!(index_text.contains("пакета UI 1"));
+        assert!(index_text
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
         let clip_error = UiRenderError::InvalidClip { batch: 2 };
-        assert!(clip_error.to_string().contains("batch 2"));
+        assert!(clip_error.to_string().contains("пакете 2"));
         let data_error = UiRenderError::InvalidSurfaceData {
             expected: 4,
             actual: 0,

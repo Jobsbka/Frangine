@@ -71,32 +71,36 @@ pub enum UiError {
 impl fmt::Display for UiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonFiniteValue { context } => write!(f, "non-finite value in {context}"),
-            Self::InvalidGeometry { context } => write!(f, "invalid geometry in {context}"),
-            Self::InvalidRange { context, value } => {
-                write!(f, "invalid range in {context}: {value}")
+            Self::NonFiniteValue { context } => {
+                write!(f, "неконечное значение в {context}")
             }
-            Self::ArithmeticOverflow(context) => write!(f, "arithmetic overflow in {context}"),
+            Self::InvalidGeometry { context } => write!(f, "недопустимая геометрия в {context}"),
+            Self::InvalidRange { context, value } => {
+                write!(f, "недопустимый диапазон в {context}: {value}")
+            }
+            Self::ArithmeticOverflow(context) => {
+                write!(f, "арифметическое переполнение в {context}")
+            }
             Self::LimitExceeded {
                 kind,
                 requested,
                 limit,
             } => write!(
                 f,
-                "{kind:?} limit exceeded: requested {requested}, limit {limit}"
+                "превышен лимит {kind:?}: запрошено {requested}, лимит {limit}"
             ),
-            Self::IdStackUnderflow => f.write_str("ui id stack underflow"),
-            Self::IdStackEmpty => f.write_str("ui id stack is empty"),
-            Self::UnknownLayer(id) => write!(f, "unknown ui layer {}", id.get()),
-            Self::DuplicateWidget(id) => write!(f, "duplicate widget id {}", id.get()),
-            Self::DuplicateLayer(id) => write!(f, "duplicate ui layer {}", id.get()),
+            Self::IdStackUnderflow => f.write_str("опустошение стека идентификаторов UI"),
+            Self::IdStackEmpty => f.write_str("стек идентификаторов UI пуст"),
+            Self::UnknownLayer(id) => write!(f, "неизвестный слой UI {}", id.get()),
+            Self::DuplicateWidget(id) => write!(f, "повторяющийся ID виджета {}", id.get()),
+            Self::DuplicateLayer(id) => write!(f, "повторяющийся слой UI {}", id.get()),
             Self::InvalidFrameState { expected, actual } => {
                 write!(
                     f,
-                    "invalid ui frame state: expected {expected}, found {actual}"
+                    "недопустимое состояние кадра UI: ожидалось {expected}, получено {actual}"
                 )
             }
-            Self::Serialization(message) => write!(f, "ui serialization error: {message}"),
+            Self::Serialization(message) => write!(f, "ошибка сериализации UI: {message}"),
         }
     }
 }
@@ -7664,11 +7668,19 @@ mod tests {
             requested: 3,
             limit: 2,
         };
-        assert!(error.to_string().contains("Batches"));
-        assert!(UiError::IdStackUnderflow.to_string().contains("underflow"));
+        let limit_message = error.to_string();
+        assert!(limit_message.contains("Batches"));
+        assert!(limit_message.contains("превышен лимит"));
+
+        let underflow = UiError::IdStackUnderflow.to_string();
+        assert!(underflow.contains("стека идентификаторов"));
+        assert!(underflow
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
+
         assert!(UiError::UnknownLayer(LayerId::new(7))
             .to_string()
-            .contains("layer"));
+            .contains("слой UI"));
     }
 
     #[test]

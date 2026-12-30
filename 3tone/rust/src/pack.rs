@@ -63,20 +63,25 @@ pub enum PackError {
 impl fmt::Display for PackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "pack I/O error: {error}"),
-            Self::InvalidFormat => f.write_str("invalid pack format"),
+            Self::Io(error) => write!(f, "ошибка ввода-вывода пакета: {error}"),
+            Self::InvalidFormat => f.write_str("недопустимый формат пакета"),
             Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported pack version {version}")
+                write!(f, "неподдерживаемая версия пакета {version}")
             }
-            Self::DuplicateEntry => f.write_str("duplicate pack entry name"),
-            Self::InvalidName => f.write_str("invalid pack entry name"),
-            Self::EntryNotFound(name) => write!(f, "pack entry not found: {name}"),
+            Self::DuplicateEntry => f.write_str("повторяющееся имя записи пакета"),
+            Self::InvalidName => f.write_str("недопустимое имя записи пакета"),
+            Self::EntryNotFound(name) => write!(f, "запись пакета не найдена: {name}"),
             Self::WrongKind { entry, expected } => {
-                write!(f, "pack entry {entry} does not have kind {expected:?}")
+                write!(
+                    f,
+                    "запись пакета {entry} имеет неверный тип (ожидался {expected:?})"
+                )
             }
-            Self::ChecksumMismatch(entry) => write!(f, "pack entry checksum mismatch: {entry}"),
-            Self::SizeLimit => f.write_str("pack exceeds size limits"),
-            Self::Asset(error) => write!(f, "pack asset error: {error}"),
+            Self::ChecksumMismatch(entry) => {
+                write!(f, "несовпадение контрольной суммы записи пакета: {entry}")
+            }
+            Self::SizeLimit => f.write_str("пакет превышает ограничения размера"),
+            Self::Asset(error) => write!(f, "ошибка ассета пакета: {error}"),
         }
     }
 }

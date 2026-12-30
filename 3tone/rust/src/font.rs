@@ -32,13 +32,15 @@ pub enum FontError {
 impl fmt::Display for FontError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "font I/O error: {error}"),
-            Self::InvalidFormat => f.write_str("invalid font data"),
-            Self::UnsupportedFormat => f.write_str("unsupported font format or feature"),
-            Self::MissingTable => f.write_str("font is missing a required table"),
-            Self::MissingGlyph => f.write_str("glyph is missing or has no outline"),
-            Self::InvalidSize => f.write_str("font size must be finite and positive"),
-            Self::Asset(error) => write!(f, "font texture error: {error}"),
+            Self::Io(error) => write!(f, "ошибка ввода-вывода шрифта: {error}"),
+            Self::InvalidFormat => f.write_str("недопустимые данные шрифта"),
+            Self::UnsupportedFormat => {
+                f.write_str("неподдерживаемый формат или возможность шрифта")
+            }
+            Self::MissingTable => f.write_str("в шрифте отсутствует обязательная таблица"),
+            Self::MissingGlyph => f.write_str("глиф отсутствует или не имеет контура"),
+            Self::InvalidSize => f.write_str("размер шрифта должен быть конечным и положительным"),
+            Self::Asset(error) => write!(f, "ошибка текстуры шрифта: {error}"),
         }
     }
 }

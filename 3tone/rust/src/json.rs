@@ -127,23 +127,36 @@ impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnexpectedCharacter { position } => {
-                write!(f, "unexpected character at byte {position}")
+                write!(f, "неожиданный символ в позиции байта {position}")
             }
-            Self::UnterminatedString => f.write_str("unterminated string"),
-            Self::InvalidEscape { position } => write!(f, "invalid escape at byte {position}"),
+            Self::UnterminatedString => f.write_str("незавершённая строка"),
+            Self::InvalidEscape { position } => {
+                write!(
+                    f,
+                    "недопустимая escape-последовательность в позиции байта {position}"
+                )
+            }
             Self::InvalidUnicode { position } => {
-                write!(f, "invalid unicode escape at byte {position}")
+                write!(
+                    f,
+                    "недопустимая Unicode-escape-последовательность в позиции байта {position}"
+                )
             }
-            Self::InvalidNumber { position } => write!(f, "invalid number at byte {position}"),
-            Self::DuplicateKey => f.write_str("duplicate object key"),
-            Self::MissingField(name) => write!(f, "missing field {name}"),
-            Self::Type => f.write_str("unexpected JSON type"),
-            Self::DepthLimit => f.write_str("JSON nesting exceeds the depth limit"),
-            Self::LengthLimit => f.write_str("JSON exceeds the length limit"),
-            Self::TrailingData => f.write_str("trailing data after JSON value"),
-            Self::NonFinite => f.write_str("non-finite number cannot be serialized"),
+            Self::InvalidNumber { position } => {
+                write!(f, "недопустимое число в позиции байта {position}")
+            }
+            Self::DuplicateKey => f.write_str("повторяющийся ключ объекта"),
+            Self::MissingField(name) => write!(f, "отсутствует поле {name}"),
+            Self::Type => f.write_str("неожиданный тип JSON"),
+            Self::DepthLimit => f.write_str("вложенность JSON превышает лимит глубины"),
+            Self::LengthLimit => f.write_str("JSON превышает лимит длины"),
+            Self::TrailingData => f.write_str("лишние данные после значения JSON"),
+            Self::NonFinite => f.write_str("нечисловое значение нельзя сериализовать"),
             Self::UnsupportedValue(kind) => {
-                write!(f, "runtime value of type {kind} cannot be serialized")
+                write!(
+                    f,
+                    "значение среды выполнения типа {kind} нельзя сериализовать"
+                )
             }
         }
     }

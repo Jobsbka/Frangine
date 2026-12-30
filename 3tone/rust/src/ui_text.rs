@@ -177,28 +177,30 @@ pub enum UiTextError {
 impl fmt::Display for UiTextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Font(error) => write!(f, "UI text font error: {error}"),
-            Self::Text(error) => write!(f, "UI text layout error: {error}"),
-            Self::InvalidSize => f.write_str("UI text size, width, or atlas width is out of range"),
+            Self::Font(error) => write!(f, "ошибка шрифта текста UI: {error}"),
+            Self::Text(error) => write!(f, "ошибка раскладки текста UI: {error}"),
+            Self::InvalidSize => {
+                f.write_str("размер текста UI, ширина или ширина атласа вне допустимого диапазона")
+            }
             Self::InvalidDpi => {
                 write!(
                     f,
-                    "UI text DPI scale must be finite and within {MIN_DPI_SCALE}..={MAX_DPI_SCALE}"
+                    "масштаб DPI текста UI должен быть конечным и находиться в диапазоне {MIN_DPI_SCALE}..={MAX_DPI_SCALE}"
                 )
             }
             Self::TextTooLong => {
-                write!(f, "UI text exceeds the {MAX_TEXT_CHARS} character limit")
+                write!(f, "текст UI превышает лимит в {MAX_TEXT_CHARS} символов")
             }
-            Self::TooManyQuads => write!(f, "UI text exceeds the {MAX_QUADS} quad limit"),
+            Self::TooManyQuads => write!(f, "текст UI превышает лимит в {MAX_QUADS} квадов"),
             Self::InvalidGeometry => {
-                f.write_str("UI text produced non-finite geometry or UV outside the atlas")
+                f.write_str("текст UI дал нечисловую геометрию или UV вне атласа")
             }
-            Self::InvalidOrigin => f.write_str("UI text origin must be finite"),
+            Self::InvalidOrigin => f.write_str("начальная точка текста UI должна быть конечной"),
             Self::AtlasConflict { atlas_id } => write!(
                 f,
-                "UI text atlas id {atlas_id} conflicts with an existing texture request"
+                "идентификатор атласа текста UI {atlas_id} конфликтует с существующим запросом текстуры"
             ),
-            Self::Ui(error) => write!(f, "UI text draw-list error: {error}"),
+            Self::Ui(error) => write!(f, "ошибка списка отрисовки текста UI: {error}"),
         }
     }
 }
@@ -1091,15 +1093,18 @@ mod tests {
     fn error_display_and_source_chain() {
         let font_error: UiTextError = FontError::InvalidSize.into();
         let _: &dyn std::error::Error = &font_error;
-        assert!(font_error.to_string().contains("font"));
+        let font_text = font_error.to_string();
+        assert!(font_text.contains("шрифта"));
         assert!(std::error::Error::source(&font_error).is_some());
 
         let text_error: UiTextError = TextError::InvalidSize.into();
-        assert!(text_error.to_string().contains("layout"));
+        let text_text = text_error.to_string();
+        assert!(text_text.contains("раскладки"));
         assert!(std::error::Error::source(&text_error).is_some());
 
         let ui_error: UiTextError = UiError::ArithmeticOverflow("test").into();
-        assert!(ui_error.to_string().contains("draw-list"));
+        let ui_text = ui_error.to_string();
+        assert!(ui_text.contains("списка отрисовки"));
         assert!(std::error::Error::source(&ui_error).is_some());
 
         let standalone = [
@@ -1113,7 +1118,14 @@ mod tests {
         ];
         for error in standalone {
             let _: &dyn std::error::Error = &error;
-            assert!(!error.to_string().is_empty());
+            let message = error.to_string();
+            assert!(!message.is_empty());
+            assert!(
+                message
+                    .chars()
+                    .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'),
+                "message should contain Cyrillic: {message}"
+            );
             assert!(std::error::Error::source(&error).is_none());
         }
         assert!(UiTextError::AtlasConflict { atlas_id: 7 }
