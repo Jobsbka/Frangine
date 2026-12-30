@@ -42,6 +42,18 @@ pub trait Window: Send {
     fn size(&self) -> [u32; 2];
     fn is_open(&self) -> bool;
     fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError>;
+
+    /// Enable/disable relative mouse capture (hidden cursor, clipped to the
+    /// window, recentered on every move). Backends without capture support keep
+    /// the default no-op so existing window implementations remain valid.
+    fn set_cursor_captured(&mut self, _captured: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Whether the window is currently in relative mouse-capture mode.
+    fn is_cursor_captured(&self) -> bool {
+        false
+    }
 }
 
 /// Graphics context contract. Backends translate [`DrawCommand`] streams into the

@@ -45,6 +45,16 @@ impl NativeHost {
         })
     }
 
+    /// Enable/disable relative mouse capture for the owned window.
+    pub fn set_cursor_captured(&mut self, captured: bool) -> Result<(), PlatformError> {
+        self.window.set_cursor_captured(captured)
+    }
+
+    #[must_use]
+    pub fn is_cursor_captured(&self) -> bool {
+        self.window.is_cursor_captured()
+    }
+
     /// Bound the loop so smoke tests and demos cannot run forever.
     pub fn set_max_frames(&mut self, frames: usize) -> Result<(), PlatformError> {
         if frames == 0 {

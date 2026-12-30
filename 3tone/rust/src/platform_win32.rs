@@ -183,6 +183,10 @@ extern "system" {
     fn SetCapture(window: HWND) -> HWND;
     fn ReleaseCapture() -> c_int;
     fn GetCapture() -> HWND;
+    fn ClipCursor(rect: *const Rect) -> c_int;
+    fn ShowCursor(show: c_int) -> c_int;
+    fn SetCursorPos(x: c_int, y: c_int) -> c_int;
+    fn ClientToScreen(window: HWND, point: *mut Point) -> c_int;
 }
 
 #[link(name = "kernel32")]
@@ -277,12 +281,33 @@ fn virtual_key_to_key(vk: u32) -> Option<i32> {
     Some(code)
 }
 
+const WINDOW_OPEN: u8 = 0x01;
+const WINDOW_CURSOR_CAPTURED: u8 = 0x02;
+const WINDOW_CURSOR_HIDDEN: u8 = 0x04;
+const WINDOW_FOCUSED: u8 = 0x08;
+
 pub struct Win32Window {
     hwnd: HWND,
     title: String,
     size: [u32; 2],
-    open: bool,
     mouse_buttons_down: u32,
+    flags: u8,
+    virtual_cursor: (f64, f64),
+    pending_events: Vec<InputEvent>,
+}
+
+impl Win32Window {
+    const fn flag(&self, mask: u8) -> bool {
+        (self.flags & mask) != 0
+    }
+
+    fn set_flag(&mut self, mask: u8, value: bool) {
+        if value {
+            self.flags |= mask;
+        } else {
+            self.flags &= !mask;
+        }
+    }
 }
 
 /// Computes outer window dimensions such that the client area is exactly `width Р вЂњРІР‚вЂќ height`.
@@ -433,8 +458,10 @@ impl Win32Window {
                 hwnd,
                 title: title.into(),
                 size,
-                open: true,
                 mouse_buttons_down: 0,
+                flags: WINDOW_OPEN,
+                virtual_cursor: (0.0, 0.0),
+                pending_events: Vec::new(),
             })
         }
     }
@@ -450,11 +477,11 @@ impl Window for Win32Window {
     }
 
     fn is_open(&self) -> bool {
-        self.open
+        self.flag(WINDOW_OPEN)
     }
 
     fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.pending_events);
         loop {
             let mut message = Msg {
                 hwnd: NativeHandle(ptr::null_mut()),
@@ -478,15 +505,43 @@ impl Window for Win32Window {
         }
         Ok(events)
     }
+
+    fn set_cursor_captured(&mut self, captured: bool) -> Result<(), PlatformError> {
+        if captured == self.flag(WINDOW_CURSOR_CAPTURED) {
+            return Ok(());
+        }
+        self.set_flag(WINDOW_CURSOR_CAPTURED, captured);
+        if captured {
+            if self.flag(WINDOW_FOCUSED) {
+                self.apply_capture_visual();
+            }
+        } else {
+            self.release_capture_visual();
+        }
+        Ok(())
+    }
+
+    fn is_cursor_captured(&self) -> bool {
+        self.flag(WINDOW_CURSOR_CAPTURED)
+    }
 }
 
 impl Win32Window {
     fn handle_window_message(&mut self, message: &Msg, events: &mut Vec<InputEvent>) {
         match message.message {
-            WM_CLOSE | WM_DESTROY => self.open = false,
-            WM_SETFOCUS => events.push(InputEvent::Focused(true)),
+            WM_CLOSE | WM_DESTROY => self.set_flag(WINDOW_OPEN, false),
+            WM_SETFOCUS => {
+                self.set_flag(WINDOW_FOCUSED, true);
+                events.push(InputEvent::Focused(true));
+                if self.flag(WINDOW_CURSOR_CAPTURED) {
+                    self.apply_capture_visual();
+                    events.append(&mut self.pending_events);
+                }
+            }
             WM_KILLFOCUS => {
+                self.set_flag(WINDOW_FOCUSED, false);
                 self.mouse_buttons_down = 0;
+                self.release_capture_visual();
                 // SAFETY: release only our own capture.
                 unsafe {
                     if GetCapture() == self.hwnd {
@@ -500,6 +555,10 @@ impl Win32Window {
                 let height = ((message.l_param as u32) >> 16) & 0xFFFF;
                 if width > 0 && height > 0 {
                     self.size = [width, height];
+                    if self.flag(WINDOW_CURSOR_CAPTURED) && self.flag(WINDOW_FOCUSED) {
+                        self.apply_capture_visual();
+                        events.append(&mut self.pending_events);
+                    }
                 }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -528,10 +587,26 @@ impl Win32Window {
                 let packed = message.l_param as u32;
                 let x = i32::from((packed & 0xFFFF) as u16 as i16);
                 let y = i32::from((packed >> 16) as u16 as i16);
-                events.push(InputEvent::Cursor {
-                    x: f64::from(x),
-                    y: f64::from(y),
-                });
+                if self.flag(WINDOW_CURSOR_CAPTURED) && self.flag(WINDOW_FOCUSED) {
+                    if let Some(center) = self.client_center() {
+                        let dx = x - center.0;
+                        let dy = y - center.1;
+                        if dx != 0 || dy != 0 {
+                            self.virtual_cursor.0 += f64::from(dx);
+                            self.virtual_cursor.1 += f64::from(dy);
+                            events.push(InputEvent::Cursor {
+                                x: self.virtual_cursor.0,
+                                y: self.virtual_cursor.1,
+                            });
+                            self.warp_to_center();
+                        }
+                    }
+                } else {
+                    events.push(InputEvent::Cursor {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                    });
+                }
             }
             WM_MOUSEWHEEL => {
                 let delta = f32::from((message.w_param >> 16) as i16) / 120.0;
@@ -543,6 +618,112 @@ impl Win32Window {
             _ => {}
         }
         // SAFETY: `message` is a valid MSG filled by `PeekMessageW`.
+    }
+
+    fn client_center(&self) -> Option<(i32, i32)> {
+        let mut rect = Rect::default();
+        // SAFETY: `self.hwnd` is live and `rect` is writable for the call.
+        if unsafe { GetClientRect(self.hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+    }
+
+    fn client_rect_screen(&self) -> Option<Rect> {
+        let mut rect = Rect::default();
+        // SAFETY: `self.hwnd` is live and `rect` is writable for the call.
+        if unsafe { GetClientRect(self.hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        let mut top_left = Point {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut bottom_right = Point {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        // SAFETY: both points are live and the window belongs to this thread.
+        if unsafe { ClientToScreen(self.hwnd, &mut top_left) } == 0
+            || unsafe { ClientToScreen(self.hwnd, &mut bottom_right) } == 0
+        {
+            return None;
+        }
+        Some(Rect {
+            left: top_left.x,
+            top: top_left.y,
+            right: bottom_right.x,
+            bottom: bottom_right.y,
+        })
+    }
+
+    fn warp_to_center(&self) {
+        let Some((cx, cy)) = self.client_center() else {
+            return;
+        };
+        let mut point = Point { x: cx, y: cy };
+        // SAFETY: `self.hwnd` is live and `point` is a valid writable POINT.
+        if unsafe { ClientToScreen(self.hwnd, &mut point) } != 0 {
+            // SAFETY: plain cursor warp; coordinates come from our client area.
+            unsafe {
+                SetCursorPos(point.x, point.y);
+            }
+        }
+    }
+
+    fn hide_cursor(&mut self) {
+        if self.flag(WINDOW_CURSOR_HIDDEN) {
+            return;
+        }
+        // SAFETY: ShowCursor affects only this thread's display counter. Loop until
+        // the counter becomes negative so the cursor is actually hidden.
+        unsafe {
+            let mut guard = 0u32;
+            while ShowCursor(0) >= 0 && guard < 32 {
+                guard += 1;
+            }
+        }
+        self.set_flag(WINDOW_CURSOR_HIDDEN, true);
+    }
+
+    fn show_cursor(&mut self) {
+        if !self.flag(WINDOW_CURSOR_HIDDEN) {
+            return;
+        }
+        // SAFETY: restore the display counter raised by `hide_cursor`.
+        unsafe {
+            let mut guard = 0u32;
+            while ShowCursor(1) < 0 && guard < 32 {
+                guard += 1;
+            }
+        }
+        self.set_flag(WINDOW_CURSOR_HIDDEN, false);
+    }
+
+    fn apply_capture_visual(&mut self) {
+        if let Some(rect) = self.client_rect_screen() {
+            // SAFETY: `rect` is a valid screen rectangle for the lifetime of the call.
+            unsafe {
+                ClipCursor(&rect);
+            }
+        }
+        if let Some((cx, cy)) = self.client_center() {
+            self.virtual_cursor = (f64::from(cx), f64::from(cy));
+            self.pending_events.push(InputEvent::Cursor {
+                x: self.virtual_cursor.0,
+                y: self.virtual_cursor.1,
+            });
+        }
+        self.warp_to_center();
+        self.hide_cursor();
+    }
+
+    fn release_capture_visual(&mut self) {
+        // SAFETY: null removes any cursor clip owned by this process.
+        unsafe {
+            ClipCursor(ptr::null());
+        }
+        self.show_cursor();
     }
 
     fn set_mouse_button(&mut self, events: &mut Vec<InputEvent>, code: i32, pressed: bool) {
@@ -577,6 +758,7 @@ impl Win32Window {
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
+        self.release_capture_visual();
         if !self.hwnd.0.is_null() {
             // SAFETY: `self.hwnd` was created by `CreateWindowExW` and is owned here.
             // Destroying an already-destroyed window is avoided by nulling the handle.
