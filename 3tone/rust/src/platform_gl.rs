@@ -1690,6 +1690,33 @@ struct PaletteData {
     joint_count: usize,
 }
 
+/// CPU-skin one vertex using column-major palette matrices (fixed-function fallback
+/// used when OpenGL shader entry points are unavailable).
+fn skin_vertex_cpu(mesh: &SkinnedMeshData, palette: &PaletteData, vertex: usize) -> [f32; 3] {
+    let pos_base = vertex.saturating_mul(3);
+    let weight_base = vertex.saturating_mul(4);
+    let x = mesh.positions.get(pos_base).copied().unwrap_or(0.0);
+    let y = mesh.positions.get(pos_base + 1).copied().unwrap_or(0.0);
+    let z = mesh.positions.get(pos_base + 2).copied().unwrap_or(0.0);
+    let mut out = [0.0_f32; 3];
+    for k in 0..4 {
+        let weight = mesh.weights.get(weight_base + k).copied().unwrap_or(0.0);
+        if weight == 0.0 {
+            continue;
+        }
+        let joint = mesh.joints.get(weight_base + k).copied().unwrap_or(0.0);
+        let joint_index = (joint.max(0.0) as usize).min(palette.joint_count.saturating_sub(1));
+        let base = joint_index.saturating_mul(16);
+        let Some(m) = palette.matrices.get(base..base + 16) else {
+            continue;
+        };
+        out[0] += weight * (m[0] * x + m[4] * y + m[8] * z + m[12]);
+        out[1] += weight * (m[1] * x + m[5] * y + m[9] * z + m[13]);
+        out[2] += weight * (m[2] * x + m[6] * y + m[10] * z + m[14]);
+    }
+    out
+}
+
 fn build_skinned_mesh_data(
     mesh: &MeshAsset,
     weights: &[SkinWeights],
@@ -2405,6 +2432,42 @@ impl Renderer for GlRenderer {
                             Some(handle) => Some(self.resolve_texture_id(handle)?),
                             None => None,
                         };
+                        if self.shaders.is_none() {
+                            // Fixed-function fallback: CPU-skin the mesh so characters and
+                            // animations still render on OpenGL 1.x/software contexts.
+                            glMatrixMode(GL_PROJECTION);
+                            glLoadMatrixf(self.projection.as_ptr());
+                            glMatrixMode(GL_MODELVIEW);
+                            glLoadMatrixf(self.view.as_ptr());
+                            glMultMatrixf(model.as_ptr());
+                            glColor4f(
+                                material_data.albedo[0],
+                                material_data.albedo[1],
+                                material_data.albedo[2],
+                                material_data.albedo[3],
+                            );
+                            if let Some(texture) = texture {
+                                glEnable(GL_TEXTURE_2D);
+                                glBindTexture(GL_TEXTURE_2D, texture);
+                            } else {
+                                glDisable(GL_TEXTURE_2D);
+                            }
+                            glBegin(GL_TRIANGLES);
+                            for &index in &mesh_data.indices[..count] {
+                                let vertex = index as usize;
+                                let position = skin_vertex_cpu(mesh_data, palette_data, vertex);
+                                let uv_base = vertex.saturating_mul(2);
+                                let u = mesh_data.uvs.get(uv_base).copied().unwrap_or(0.0);
+                                let v = mesh_data.uvs.get(uv_base + 1).copied().unwrap_or(0.0);
+                                glTexCoord2f(u, v);
+                                glVertex3f(position[0], position[1], position[2]);
+                            }
+                            glEnd();
+                            if texture.is_some() {
+                                glBindTexture(GL_TEXTURE_2D, 0);
+                            }
+                            continue;
+                        }
                         let shaders = self
                             .shaders
                             .as_ref()
@@ -2534,6 +2597,53 @@ impl Renderer for GlRenderer {
                         if !normal_len.is_finite() || normal_len <= f32::EPSILON {
                             return Err("reflection clip plane normal must be non-zero".into());
                         }
+                        let reflection_tex_id = self.resolve_texture_id(reflection_texture)?;
+                        if self.shaders.is_none() {
+                            // Fixed-function fallback: draw the water surface with the
+                            // reflection texture (non-projective) instead of failing.
+                            let mesh_data = self
+                                .meshes
+                                .get(&mesh)
+                                .ok_or_else(|| format!("unknown mesh handle {mesh:?}"))?;
+                            let material_data = self
+                                .materials
+                                .get(&material)
+                                .ok_or_else(|| format!("unknown material handle {material:?}"))?;
+                            let count = index_count as usize;
+                            if count == 0 || count > mesh_data.indices.len() {
+                                return Err("draw index count is out of range".into());
+                            }
+                            if let Some(mat_tex) = material_data.texture {
+                                let _ = self.resolve_texture_id(mat_tex)?;
+                            }
+                            glMatrixMode(GL_PROJECTION);
+                            glLoadMatrixf(self.projection.as_ptr());
+                            glMatrixMode(GL_MODELVIEW);
+                            glLoadMatrixf(self.view.as_ptr());
+                            glMultMatrixf(model.as_ptr());
+                            glColor4f(
+                                material_data.albedo[0] * params.tint[0],
+                                material_data.albedo[1] * params.tint[1],
+                                material_data.albedo[2] * params.tint[2],
+                                material_data.albedo[3] * params.tint[3],
+                            );
+                            glEnable(GL_TEXTURE_2D);
+                            glBindTexture(GL_TEXTURE_2D, reflection_tex_id);
+                            glBegin(GL_TRIANGLES);
+                            for &index in &mesh_data.indices[..count] {
+                                let vertex = &mesh_data.vertices[index as usize];
+                                glTexCoord2f(vertex.uv[0], vertex.uv[1]);
+                                glVertex3f(
+                                    vertex.position[0],
+                                    vertex.position[1],
+                                    vertex.position[2],
+                                );
+                            }
+                            glEnd();
+                            glBindTexture(GL_TEXTURE_2D, 0);
+                            glDisable(GL_TEXTURE_2D);
+                            continue;
+                        }
                         let (api, program) = self.ensure_reflection_program()?;
                         let mesh_data = self
                             .meshes
@@ -2547,7 +2657,6 @@ impl Renderer for GlRenderer {
                         if count == 0 || count > mesh_data.indices.len() {
                             return Err("draw index count is out of range".into());
                         }
-                        let reflection_tex_id = self.resolve_texture_id(reflection_texture)?;
                         if let Some(mat_tex) = material_data.texture {
                             // Validate material texture exists; actual binding is not used by this shader.
                             let _ = self.resolve_texture_id(mat_tex)?;
@@ -2676,6 +2785,9 @@ impl Renderer for GlRenderer {
                         }
                         if requested == 0 {
                             // Explicit no-op draw: accepted by command buffer, no GL state changes.
+                        } else if self.shaders.is_none() {
+                            // Fixed-function contexts cannot draw the GLSL billboard
+                            // particle pipeline; skip particles rather than aborting.
                         } else {
                             let texture = match material_data.texture {
                                 Some(handle) => {
