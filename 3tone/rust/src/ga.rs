@@ -113,13 +113,23 @@
 //! rotation axes, degenerate quaternions, points with `|w| <= epsilon`, and
 //! non-rigid matrices return typed errors. Operations use fixed arrays only
 //! and never allocate.
+//!
+//! # Canonical algebra core
+//!
+//! Signature/blade sign rules, grade numbering, reverse/involution/conjugation
+//! sign tables, product tables, and the generic fixed-array operations below
+//! come from [`crate::ga_precomputed`] (`const fn` tables with `f64`
+//! accumulation and checked `f32` conversion). Specialized types keep their
+//! `Copy` fixed-array layout and domain APIs (`Motor`, PGA/CGA helpers); parity
+//! tests assert their tables and operations match the canonical core.
 
+use crate::ga_precomputed::{basis_square_const, blade_sign_const, popcount, AlgebraError};
 use crate::math::{MathError, Matrix4, Quaternion, Vector3};
 use std::fmt;
 use std::ops::{Mul, Neg};
 
 /// Default geometric epsilon used for degeneracy checks and point extraction.
-pub const EPSILON: f32 = 1e-6;
+pub const EPSILON: f32 = crate::ga_precomputed::EPSILON;
 
 /// Tolerance used when validating rigid transformation matrices.
 const MATRIX_EPSILON: f32 = 1e-4;
@@ -198,10 +208,29 @@ impl fmt::Display for GaError {
 impl std::error::Error for GaError {}
 
 fn checked_f32(value: f64) -> Result<f32, GaError> {
-    if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
-        return Err(GaError::NonFinite);
+    crate::ga_precomputed::checked_f32(value).map_err(map_algebra_error)
+}
+
+/// Map canonical core errors onto the specialized `ga` error surface.
+///
+/// Array helpers only produce `InvalidBlade`, `InvalidGrade`, `NonFinite`, and
+/// `DegenerateNorm`; the remaining variants are mapped defensively.
+fn map_algebra_error(error: AlgebraError) -> GaError {
+    match error {
+        AlgebraError::InvalidSignature | AlgebraError::InvalidDescriptor => {
+            GaError::InvalidSignature
+        }
+        AlgebraError::InvalidBlade(mask) => GaError::InvalidBlade(mask),
+        AlgebraError::InvalidGrade(grade) => GaError::InvalidGrade(grade),
+        AlgebraError::NonFinite => GaError::NonFinite,
+        AlgebraError::DegenerateNorm => GaError::DegenerateNorm,
     }
-    Ok(value as f32)
+}
+
+fn pga3d_from_f64_accumulator(accumulator: &[f64; 16]) -> Result<Pga3d, GaError> {
+    let coeffs =
+        crate::ga_precomputed::from_f64_accumulator(accumulator).map_err(map_algebra_error)?;
+    Ok(Pga3d { coeffs })
 }
 
 fn map_math_error(error: MathError) -> GaError {
@@ -210,119 +239,6 @@ fn map_math_error(error: MathError) -> GaError {
         MathError::DegenerateQuaternion => GaError::DegenerateQuaternion,
         MathError::DegenerateVector => GaError::DegenerateAxis,
     }
-}
-
-const fn popcount(mut value: usize) -> usize {
-    let mut count = 0;
-    while value != 0 {
-        count += value & 1;
-        value >>= 1;
-    }
-    count
-}
-
-const fn basis_square_const(bit: usize, p: usize, q: usize, r: usize) -> i8 {
-    if bit < p {
-        1
-    } else if bit < p + q {
-        -1
-    } else if bit < p + q + r {
-        0
-    } else {
-        1
-    }
-}
-
-const fn blade_sign_const(
-    dimension: usize,
-    p: usize,
-    q: usize,
-    r: usize,
-    a: usize,
-    b: usize,
-) -> i8 {
-    let mut sign: i8 = 1;
-    let mut i = 0;
-    while i < dimension {
-        if ((a >> i) & 1) != 0 {
-            let mut j = 0;
-            while j < i {
-                if ((b >> j) & 1) != 0 {
-                    sign = -sign;
-                }
-                j += 1;
-            }
-        }
-        i += 1;
-    }
-    let common = a & b;
-    let mut i = 0;
-    while i < dimension {
-        if ((common >> i) & 1) != 0 {
-            let square = basis_square_const(i, p, q, r);
-            if square == 0 {
-                return 0;
-            }
-            if square < 0 {
-                sign = -sign;
-            }
-        }
-        i += 1;
-    }
-    sign
-}
-
-const fn build_sign_table<const N: usize>(
-    dimension: usize,
-    p: usize,
-    q: usize,
-    r: usize,
-) -> [[i8; N]; N] {
-    let mut table = [[0i8; N]; N];
-    let mut a = 0;
-    while a < N {
-        let mut b = 0;
-        while b < N {
-            table[a][b] = blade_sign_const(dimension, p, q, r, a, b);
-            b += 1;
-        }
-        a += 1;
-    }
-    table
-}
-
-const fn build_reverse_table<const N: usize>() -> [i8; N] {
-    let mut table = [1i8; N];
-    let mut mask = 0;
-    while mask < N {
-        let grade = popcount(mask);
-        let swaps = grade * (grade.saturating_sub(1)) / 2;
-        table[mask] = if swaps % 2 == 0 { 1 } else { -1 };
-        mask += 1;
-    }
-    table
-}
-
-const fn build_involute_table<const N: usize>() -> [i8; N] {
-    let mut table = [1i8; N];
-    let mut mask = 0;
-    while mask < N {
-        table[mask] = if popcount(mask) % 2 == 0 { 1 } else { -1 };
-        mask += 1;
-    }
-    table
-}
-
-const fn build_conjugate_table<const N: usize>() -> [i8; N] {
-    let mut table = [1i8; N];
-    let mut mask = 0;
-    while mask < N {
-        let grade = popcount(mask);
-        let swaps = grade * (grade + 1) / 2;
-        table[mask] = if swaps % 2 == 0 { 1 } else { -1 };
-        mask += 1;
-    }
-    table
 }
 
 /// Validated algebra signature `(p, q, r)` with total dimension `1..=5`.
@@ -459,11 +375,21 @@ macro_rules! define_algebra {
             /// Number of coefficients and basis blades.
             pub const COEFFICIENT_COUNT: usize = $n as usize;
 
-            const SIGN_TABLE: [[i8; $n]; $n] =
-                build_sign_table::<$n>($dim as usize, $p as usize, $q as usize, $r as usize);
-            const REVERSE_SIGNS: [i8; $n] = build_reverse_table::<$n>();
-            const INVOLUTE_SIGNS: [i8; $n] = build_involute_table::<$n>();
-            const CONJUGATE_SIGNS: [i8; $n] = build_conjugate_table::<$n>();
+            const PRODUCT_TABLE: [crate::ga_precomputed::BladeProduct; $n * $n] =
+                crate::ga_precomputed::build_product_table(
+                    $dim as usize,
+                    $p as usize,
+                    $q as usize,
+                    $r as usize,
+                    $n as usize,
+                );
+            const REVERSE_SIGNS: [i8; $n] =
+                crate::ga_precomputed::build_reverse_signs();
+            const INVOLUTE_SIGNS: [i8; $n] =
+                crate::ga_precomputed::build_involution_signs();
+            const CONJUGATE_SIGNS: [i8; $n] =
+                crate::ga_precomputed::build_conjugate_signs();
+            const GRADES: [u8; $n] = crate::ga_precomputed::build_grade_table();
 
             /// Zero multivector.
             #[must_use]
@@ -505,33 +431,12 @@ macro_rules! define_algebra {
             /// Check that every coefficient is finite.
             #[must_use]
             pub fn is_finite(&self) -> bool {
-                let mut index = 0;
-                while index < $n {
-                    if !self.coeffs[index].is_finite() {
-                        return false;
-                    }
-                    index += 1;
-                }
-                true
+                crate::ga_precomputed::array_is_finite(&self.coeffs)
             }
 
             /// Reject non-finite coefficients.
             pub fn validate(&self) -> Result<(), GaError> {
-                if self.is_finite() {
-                    Ok(())
-                } else {
-                    Err(GaError::NonFinite)
-                }
-            }
-
-            fn from_f64_accumulator(acc: &[f64; $n]) -> Result<Self, GaError> {
-                let mut coeffs = [0.0f32; $n];
-                let mut index = 0;
-                while index < $n {
-                    coeffs[index] = checked_f32(acc[index])?;
-                    index += 1;
-                }
-                Ok(Self { coeffs })
+                crate::ga_precomputed::validate_array(&self.coeffs).map_err(map_algebra_error)
             }
 
             /// Scalar (grade-0) part.
@@ -543,212 +448,129 @@ macro_rules! define_algebra {
             /// Grade-1 vector part as a multivector (includes `e0` when present).
             #[must_use]
             pub fn vector_part(&self) -> Self {
-                let mut coeffs = [0.0f32; $n];
-                let mut mask = 0;
-                while mask < $n {
-                    if popcount(mask) == 1 {
-                        coeffs[mask] = self.coeffs[mask];
-                    }
-                    mask += 1;
+                Self {
+                    coeffs: crate::ga_precomputed::vector_part_with_grades(
+                        &self.coeffs,
+                        &Self::GRADES,
+                    ),
                 }
-                Self { coeffs }
             }
 
             /// Extract the homogeneous grade-`grade` part.
             pub fn grade(&self, grade: usize) -> Result<Self, GaError> {
-                if grade > $dim {
-                    return Err(GaError::InvalidGrade(grade));
-                }
-                let mut coeffs = [0.0f32; $n];
-                let mut mask = 0;
-                while mask < $n {
-                    if popcount(mask) == grade {
-                        coeffs[mask] = self.coeffs[mask];
-                    }
-                    mask += 1;
-                }
+                let coeffs = crate::ga_precomputed::project_grade_with_grades(
+                    &self.coeffs,
+                    &Self::GRADES,
+                    grade,
+                    $dim,
+                )
+                .map_err(map_algebra_error)?;
                 Ok(Self { coeffs })
             }
 
             /// Multivector addition, rejecting overflow/non-finite results.
             pub fn add(&self, rhs: &Self) -> Result<Self, GaError> {
-                let mut coeffs = [0.0f32; $n];
-                let mut index = 0;
-                while index < $n {
-                    let sum = f64::from(self.coeffs[index]) + f64::from(rhs.coeffs[index]);
-                    coeffs[index] = checked_f32(sum)?;
-                    index += 1;
-                }
+                let coeffs = crate::ga_precomputed::add_arrays(&self.coeffs, &rhs.coeffs)
+                    .map_err(map_algebra_error)?;
                 Ok(Self { coeffs })
             }
 
             /// Multivector subtraction, rejecting overflow/non-finite results.
             pub fn sub(&self, rhs: &Self) -> Result<Self, GaError> {
-                let mut coeffs = [0.0f32; $n];
-                let mut index = 0;
-                while index < $n {
-                    let difference =
-                        f64::from(self.coeffs[index]) - f64::from(rhs.coeffs[index]);
-                    coeffs[index] = checked_f32(difference)?;
-                    index += 1;
-                }
+                let coeffs = crate::ga_precomputed::sub_arrays(&self.coeffs, &rhs.coeffs)
+                    .map_err(map_algebra_error)?;
                 Ok(Self { coeffs })
             }
 
             /// Multivector negation. Sign changes cannot overflow finite inputs.
             #[must_use]
             pub fn neg(&self) -> Self {
-                let mut coeffs = self.coeffs;
-                let mut index = 0;
-                while index < $n {
-                    coeffs[index] = -coeffs[index];
-                    index += 1;
+                Self {
+                    coeffs: crate::ga_precomputed::neg_array(&self.coeffs),
                 }
-                Self { coeffs }
             }
 
             /// Multiply by a scalar, rejecting non-finite scalar or overflow.
             pub fn scale(&self, factor: f32) -> Result<Self, GaError> {
-                if !factor.is_finite() {
-                    return Err(GaError::NonFinite);
-                }
-                let mut coeffs = [0.0f32; $n];
-                let mut index = 0;
-                while index < $n {
-                    let product = f64::from(self.coeffs[index]) * f64::from(factor);
-                    coeffs[index] = checked_f32(product)?;
-                    index += 1;
-                }
+                let coeffs = crate::ga_precomputed::scale_array(&self.coeffs, factor)
+                    .map_err(map_algebra_error)?;
                 Ok(Self { coeffs })
             }
 
             /// Geometric product, accumulated in `f64` and checked on output.
             pub fn geometric_product(&self, rhs: &Self) -> Result<Self, GaError> {
-                let mut acc = [0.0f64; $n];
-                let mut a = 0;
-                while a < $n {
-                    let ca = f64::from(self.coeffs[a]);
-                    if ca != 0.0 {
-                        let mut b = 0;
-                        while b < $n {
-                            let sign = Self::SIGN_TABLE[a][b];
-                            if sign != 0 {
-                                let cb = f64::from(rhs.coeffs[b]);
-                                if cb != 0.0 {
-                                    acc[a ^ b] += f64::from(sign) * ca * cb;
-                                }
-                            }
-                            b += 1;
-                        }
-                    }
-                    a += 1;
-                }
-                Self::from_f64_accumulator(&acc)
+                let coeffs = crate::ga_precomputed::geometric_product_with_table(
+                    &self.coeffs,
+                    &rhs.coeffs,
+                    &Self::PRODUCT_TABLE,
+                )
+                .map_err(map_algebra_error)?;
+                Ok(Self { coeffs })
             }
 
             /// Exterior (wedge) product with canonical basis ordering sign.
             pub fn wedge(&self, rhs: &Self) -> Result<Self, GaError> {
-                let mut acc = [0.0f64; $n];
-                let mut a = 0;
-                while a < $n {
-                    let ca = f64::from(self.coeffs[a]);
-                    if ca != 0.0 {
-                        let mut b = 0;
-                        while b < $n {
-                            if (a & b) == 0 {
-                                let sign = Self::SIGN_TABLE[a][b];
-                                if sign != 0 {
-                                    let cb = f64::from(rhs.coeffs[b]);
-                                    if cb != 0.0 {
-                                        acc[a ^ b] += f64::from(sign) * ca * cb;
-                                    }
-                                }
-                            }
-                            b += 1;
-                        }
-                    }
-                    a += 1;
-                }
-                Self::from_f64_accumulator(&acc)
+                let coeffs = crate::ga_precomputed::wedge_with_table(
+                    &self.coeffs,
+                    &rhs.coeffs,
+                    &Self::PRODUCT_TABLE,
+                )
+                .map_err(map_algebra_error)?;
+                Ok(Self { coeffs })
             }
 
             /// Left contraction `a ⌟ b`: grade-`(s - r)` part of `a_r * b_s`
             /// with `r <= s`; zero when `a`'s blades are not a subset of `b`'s.
             pub fn left_contraction(&self, rhs: &Self) -> Result<Self, GaError> {
-                let mut acc = [0.0f64; $n];
-                let mut a = 0;
-                while a < $n {
-                    let ca = f64::from(self.coeffs[a]);
-                    let grade_a = popcount(a);
-                    if ca != 0.0 {
-                        let mut b = 0;
-                        while b < $n {
-                            if (a & b) == a && grade_a <= popcount(b) {
-                                let sign = Self::SIGN_TABLE[a][b];
-                                if sign != 0 {
-                                    let cb = f64::from(rhs.coeffs[b]);
-                                    if cb != 0.0 {
-                                        acc[a ^ b] += f64::from(sign) * ca * cb;
-                                    }
-                                }
-                            }
-                            b += 1;
-                        }
-                    }
-                    a += 1;
-                }
-                Self::from_f64_accumulator(&acc)
+                let coeffs = crate::ga_precomputed::left_contraction_with_table(
+                    &self.coeffs,
+                    &rhs.coeffs,
+                    &Self::PRODUCT_TABLE,
+                    &Self::GRADES,
+                )
+                .map_err(map_algebra_error)?;
+                Ok(Self { coeffs })
             }
 
             /// Grade reversal: blade of grade `k` is multiplied by
             /// `(-1)^(k*(k-1)/2)`.
             #[must_use]
             pub fn reverse(&self) -> Self {
-                let mut coeffs = [0.0f32; $n];
-                let mut index = 0;
-                while index < $n {
-                    coeffs[index] = self.coeffs[index] * f32::from(Self::REVERSE_SIGNS[index]);
-                    index += 1;
+                Self {
+                    coeffs: crate::ga_precomputed::apply_signs(
+                        &self.coeffs,
+                        &Self::REVERSE_SIGNS,
+                    ),
                 }
-                Self { coeffs }
             }
 
             /// Grade involution (main automorphism): grade `k` gets `(-1)^k`.
             #[must_use]
             pub fn involute(&self) -> Self {
-                let mut coeffs = [0.0f32; $n];
-                let mut index = 0;
-                while index < $n {
-                    coeffs[index] = self.coeffs[index] * f32::from(Self::INVOLUTE_SIGNS[index]);
-                    index += 1;
+                Self {
+                    coeffs: crate::ga_precomputed::apply_signs(
+                        &self.coeffs,
+                        &Self::INVOLUTE_SIGNS,
+                    ),
                 }
-                Self { coeffs }
             }
 
             /// Clifford conjugation (`involute(reverse(x))`): grade `k` gets
             /// `(-1)^(k*(k+1)/2)`.
             #[must_use]
             pub fn conjugate(&self) -> Self {
-                let mut coeffs = [0.0f32; $n];
-                let mut index = 0;
-                while index < $n {
-                    coeffs[index] = self.coeffs[index] * f32::from(Self::CONJUGATE_SIGNS[index]);
-                    index += 1;
+                Self {
+                    coeffs: crate::ga_precomputed::apply_signs(
+                        &self.coeffs,
+                        &Self::CONJUGATE_SIGNS,
+                    ),
                 }
-                Self { coeffs }
             }
 
             /// Squared Euclidean coefficient norm, accumulated in `f64`.
             #[must_use]
             pub fn norm_squared(&self) -> f64 {
-                let mut sum = 0.0f64;
-                let mut index = 0;
-                while index < $n {
-                    let value = f64::from(self.coeffs[index]);
-                    sum += value * value;
-                    index += 1;
-                }
-                sum
+                crate::ga_precomputed::norm_squared_array(&self.coeffs)
             }
 
             /// Euclidean coefficient norm, rejected if it exceeds `f32` range.
@@ -761,18 +583,9 @@ macro_rules! define_algebra {
             /// Returns [`GaError::DegenerateNorm`] when the norm is not finite
             /// or is `<= EPSILON`; zero is never returned silently.
             pub fn normalize(&self) -> Result<Self, GaError> {
-                let norm = self.norm_squared().sqrt();
-                if !norm.is_finite() || norm <= f64::from(EPSILON) {
-                    return Err(GaError::DegenerateNorm);
-                }
-                let inverse = 1.0 / norm;
-                let mut acc = [0.0f64; $n];
-                let mut index = 0;
-                while index < $n {
-                    acc[index] = f64::from(self.coeffs[index]) * inverse;
-                    index += 1;
-                }
-                Self::from_f64_accumulator(&acc)
+                let coeffs = crate::ga_precomputed::normalize_array(&self.coeffs)
+                    .map_err(map_algebra_error)?;
+                Ok(Self { coeffs })
             }
 
             /// Component-wise approximate equality within `tolerance`.
@@ -780,19 +593,7 @@ macro_rules! define_algebra {
             /// Returns `false` for negative or non-finite tolerance.
             #[must_use]
             pub fn approx_eq(&self, rhs: &Self, tolerance: f32) -> bool {
-                if !tolerance.is_finite() || tolerance < 0.0 {
-                    return false;
-                }
-                let tolerance = f64::from(tolerance);
-                let mut index = 0;
-                while index < $n {
-                    let difference = f64::from(self.coeffs[index]) - f64::from(rhs.coeffs[index]);
-                    if difference.abs() > tolerance {
-                        return false;
-                    }
-                    index += 1;
-                }
-                true
+                crate::ga_precomputed::approx_eq_arrays(&self.coeffs, &rhs.coeffs, tolerance)
             }
         }
     };
@@ -1560,7 +1361,7 @@ impl Motor {
             acc[index] = f64::from(self.mv.coeffs[index]) * inverse;
             index += 1;
         }
-        let normalized = Pga3d::from_f64_accumulator(&acc)?;
+        let normalized = pga3d_from_f64_accumulator(&acc)?;
         Self::from_unit_even(normalized)
     }
 
@@ -1730,7 +1531,7 @@ impl Motor {
                 accumulator[mask] += signed_weight * f64::from(motor.mv.coefficients()[mask]);
             }
         }
-        let raw = Pga3d::from_f64_accumulator(&accumulator)?;
+        let raw = pga3d_from_f64_accumulator(&accumulator)?;
         Self { mv: raw }.normalize_unit()
     }
 
@@ -1781,7 +1582,7 @@ impl Motor {
             accumulator[mask] = self_weight * f64::from(self.mv.coefficients()[mask])
                 + other_weight * f64::from(other.mv.coefficients()[mask]);
         }
-        let raw = Pga3d::from_f64_accumulator(&accumulator)?;
+        let raw = pga3d_from_f64_accumulator(&accumulator)?;
         Self { mv: raw }.normalize_unit()
     }
 
@@ -1937,7 +1738,7 @@ impl Motor {
             acc[index] = f64::from(reverse.mv.coeffs[index]) * inverse;
             index += 1;
         }
-        let mv = Pga3d::from_f64_accumulator(&acc)?;
+        let mv = pga3d_from_f64_accumulator(&acc)?;
         Self::from_unit_even(mv)
     }
 
@@ -4909,5 +4710,180 @@ mod tests {
             frustum.classify_sphere([0.0, 0.0, 0.0], -1.0, EPSILON),
             Err(GaError::NonFinite)
         ));
+    }
+
+    struct CanonicalCase<'a, const N: usize> {
+        product_table: &'a [crate::ga_precomputed::BladeProduct],
+        reverse_signs: &'a [i8; N],
+        involute_signs: &'a [i8; N],
+        conjugate_signs: &'a [i8; N],
+        grades: &'a [u8; N],
+        descriptor: crate::ga_precomputed::AlgebraDescriptor,
+        signature: Signature,
+        dimension: usize,
+    }
+
+    fn check_canonical_metadata<const N: usize>(case: &CanonicalCase<'_, N>) {
+        let descriptor = case.descriptor;
+        assert_eq!(descriptor.validate(), Ok(()));
+        assert_eq!(descriptor.dimension, case.dimension);
+        assert_eq!(descriptor.blade_count, N);
+        assert_eq!(usize::from(case.signature.dimension()), case.dimension);
+        assert_eq!(case.signature.p(), descriptor.p);
+        assert_eq!(case.signature.q(), descriptor.q);
+        assert_eq!(case.signature.r(), descriptor.r);
+        assert_eq!(case.product_table.len(), N * N);
+    }
+
+    fn check_canonical_signs<const N: usize>(case: &CanonicalCase<'_, N>) {
+        let descriptor = case.descriptor;
+        for mask in 0..N {
+            assert_eq!(
+                case.reverse_signs[mask], descriptor.reverse_signs[mask],
+                "reverse sign at mask {mask}"
+            );
+            assert_eq!(
+                case.involute_signs[mask], descriptor.involution_signs[mask],
+                "involution sign at mask {mask}"
+            );
+            assert_eq!(
+                case.conjugate_signs[mask], descriptor.conjugate_signs[mask],
+                "conjugate sign at mask {mask}"
+            );
+            assert_eq!(
+                case.grades[mask], descriptor.grades[mask],
+                "grade at mask {mask}"
+            );
+            assert_eq!(usize::from(case.grades[mask]), popcount(mask));
+        }
+        for bit in 0..case.dimension {
+            let expected = crate::ga_precomputed::basis_square_const(
+                bit,
+                usize::from(descriptor.p),
+                usize::from(descriptor.q),
+                usize::from(descriptor.r),
+            );
+            assert_eq!(
+                case.signature.basis_square(bit).expect("basis square"),
+                expected
+            );
+            assert_eq!(
+                descriptor.basis_square(bit).expect("basis square"),
+                expected
+            );
+        }
+    }
+
+    fn check_canonical_products<const N: usize>(case: &CanonicalCase<'_, N>) {
+        for a in 0..N {
+            for b in 0..N {
+                let entry = case.product_table[a * N + b];
+                let canonical = case.descriptor.product_table[a * N + b];
+                assert_eq!(entry, canonical, "product table at ({a}, {b})");
+                let (sign, mask) = case.signature.blade_product(a, b).expect("blade product");
+                assert_eq!(entry.sign, sign, "product sign at ({a}, {b})");
+                let expected_mask = if sign == 0 { 0 } else { mask as u8 };
+                assert_eq!(entry.mask, expected_mask, "product mask at ({a}, {b})");
+            }
+        }
+    }
+
+    fn check_canonical_case<const N: usize>(case: CanonicalCase<'_, N>) {
+        check_canonical_metadata(&case);
+        check_canonical_signs(&case);
+        check_canonical_products(&case);
+    }
+
+    macro_rules! check_canonical_algebra {
+        ($legacy:ident, $canonical:ident) => {
+            check_canonical_case(CanonicalCase {
+                product_table: &$legacy::PRODUCT_TABLE,
+                reverse_signs: &$legacy::REVERSE_SIGNS,
+                involute_signs: &$legacy::INVOLUTE_SIGNS,
+                conjugate_signs: &$legacy::CONJUGATE_SIGNS,
+                grades: &$legacy::GRADES,
+                descriptor: $canonical::descriptor(),
+                signature: $legacy::SIGNATURE,
+                dimension: $legacy::DIMENSION,
+            });
+        };
+    }
+
+    #[test]
+    fn canonical_tables_match_precomputed_descriptors_for_all_algebras() {
+        use crate::ga_precomputed::{
+            Cga3d as CanonicalCga3d, Ga10 as CanonicalGa10, Ga11 as CanonicalGa11,
+            Pga3d as CanonicalPga3d,
+        };
+        check_canonical_algebra!(Pga3d, CanonicalPga3d);
+        check_canonical_algebra!(Cga3d, CanonicalCga3d);
+        check_canonical_algebra!(Ga11, CanonicalGa11);
+        check_canonical_algebra!(Ga10, CanonicalGa10);
+    }
+
+    macro_rules! specialized_edge_contract_test {
+        ($name:ident, $ty:ident, $dim:literal, $n:literal) => {
+            #[test]
+            fn $name() {
+                assert!(matches!(
+                    $ty::from_coefficients([f32::NAN; $n]),
+                    Err(GaError::NonFinite)
+                ));
+                assert!(matches!(
+                    $ty::from_coefficients([f32::INFINITY; $n]),
+                    Err(GaError::NonFinite)
+                ));
+                assert!(matches!(
+                    $ty::basis_blade($n),
+                    Err(GaError::InvalidBlade(_))
+                ));
+                let zero = $ty::zero();
+                assert!(matches!(zero.coeff($n), Err(GaError::InvalidBlade(_))));
+                assert!(matches!(
+                    zero.grade($dim + 1),
+                    Err(GaError::InvalidGrade(_))
+                ));
+                assert_eq!(zero.grade($dim).expect("top grade"), zero);
+                assert!(matches!(zero.normalize(), Err(GaError::DegenerateNorm)));
+                assert!(matches!(
+                    $ty::basis_blade(0).expect("scalar").scale(f32::NAN),
+                    Err(GaError::NonFinite)
+                ));
+                let tiny = $ty::basis_blade(0)
+                    .expect("scalar")
+                    .scale(EPSILON * 0.5)
+                    .expect("tiny");
+                assert!(matches!(tiny.normalize(), Err(GaError::DegenerateNorm)));
+                let mut huge_coeffs = [0.0f32; $n];
+                huge_coeffs[0] = f32::MAX;
+                let huge = $ty::from_coefficients(huge_coeffs).expect("finite huge");
+                assert!(matches!(huge.add(&huge), Err(GaError::NonFinite)));
+                assert!(matches!(
+                    huge.geometric_product(&huge),
+                    Err(GaError::NonFinite)
+                ));
+                assert!(!zero.approx_eq(&zero, -1.0));
+                assert!(!zero.approx_eq(&zero, f32::NAN));
+                assert!(zero.approx_eq(&zero, 0.0));
+            }
+        };
+    }
+
+    specialized_edge_contract_test!(pga3d_edge_contract, Pga3d, 4, 16);
+    specialized_edge_contract_test!(cga3d_edge_contract, Cga3d, 5, 32);
+    specialized_edge_contract_test!(ga11_edge_contract, Ga11, 2, 4);
+    specialized_edge_contract_test!(ga10_edge_contract, Ga10, 1, 2);
+
+    #[test]
+    fn specialized_type_layouts_and_copy_contracts_are_unchanged() {
+        fn assert_copy_and_size<T: Copy>(expected: usize) {
+            assert_eq!(std::mem::size_of::<T>(), expected);
+            assert!(!std::mem::needs_drop::<T>());
+        }
+        assert_copy_and_size::<Pga3d>(16 * 4);
+        assert_copy_and_size::<Cga3d>(32 * 4);
+        assert_copy_and_size::<Ga11>(4 * 4);
+        assert_copy_and_size::<Ga10>(2 * 4);
+        assert_eq!(EPSILON, crate::ga_precomputed::EPSILON);
     }
 }

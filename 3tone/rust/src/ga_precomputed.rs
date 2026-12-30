@@ -21,17 +21,17 @@
 //!   projection, norm/normalize semantics, or error behavior must be synchronized
 //!   by parity tests (and deterministic fuzz/parity checks) against `ga`.
 //!
-//! What is still needed for full unification (not implemented here):
-//! - make `ga` specialized types delegate to or be generated from the same
-//!   descriptor/table source without changing their public API/layout contracts;
-//! - migrate `Motor`/PGA/CGA domain methods to a shared backend while preserving
-//!   performance and existing behavior;
-//! - add shared conformance tests for every public algebra operation and edge
-//!   case (including NaN/overflow/degenerate cases) across generated and
-//!   specialized implementations;
-//! - decide and document ownership for performance-specialized kernels (SIMD/
-//!   unrolled paths) so they remain parity-checked against this canonical core;
-//! - remove duplicated table/sign logic from `ga` once delegation is complete.
+//! `ga`'s fixed-size algebras use these same `const fn` builders (product,
+//! reverse, involution, conjugation, and grade tables) and the same fixed-array
+//! operation helpers; they only wrap errors into `GaError` and keep their
+//! public types. What is still specialized outside this module:
+//! - `Motor`/PGA/CGA/domain methods in `ga.rs` (dedicated layouts, versor
+//!   invariants and domain-specific algorithms), parity-checked against this
+//!   canonical core;
+//! - performance-specialized kernels (e.g. unrolled/sparse paths) must keep
+//!   parity tests against these reference arrays;
+//! - migration of remaining domain methods to shared backends is incremental
+//!   and must preserve public API, layout, and performance contracts.
 //!
 //! # Basis and bit numbering
 //!
@@ -351,7 +351,7 @@ pub fn algebra_descriptor<S: AlgebraSpec>() -> AlgebraDescriptor {
     S::DESCRIPTOR
 }
 
-const fn popcount(mut value: usize) -> usize {
+pub(crate) const fn popcount(mut value: usize) -> usize {
     let mut count = 0;
     while value != 0 {
         count += value & 1;
@@ -360,7 +360,7 @@ const fn popcount(mut value: usize) -> usize {
     count
 }
 
-const fn reverse_sign_for_grade(grade: usize) -> i8 {
+pub(crate) const fn reverse_sign_for_grade(grade: usize) -> i8 {
     let swaps = grade * grade.saturating_sub(1) / 2;
     if swaps % 2 == 0 {
         1
@@ -369,7 +369,7 @@ const fn reverse_sign_for_grade(grade: usize) -> i8 {
     }
 }
 
-const fn conjugate_sign_for_grade(grade: usize) -> i8 {
+pub(crate) const fn conjugate_sign_for_grade(grade: usize) -> i8 {
     let swaps = grade * (grade + 1) / 2;
     if swaps % 2 == 0 {
         1
@@ -378,7 +378,7 @@ const fn conjugate_sign_for_grade(grade: usize) -> i8 {
     }
 }
 
-const fn basis_square_const(bit: usize, p: usize, q: usize, r: usize) -> i8 {
+pub(crate) const fn basis_square_const(bit: usize, p: usize, q: usize, r: usize) -> i8 {
     if bit < p {
         1
     } else if bit < p + q {
@@ -390,7 +390,7 @@ const fn basis_square_const(bit: usize, p: usize, q: usize, r: usize) -> i8 {
     }
 }
 
-const fn blade_sign_const(
+pub(crate) const fn blade_sign_const(
     dimension: usize,
     p: usize,
     q: usize,
@@ -698,19 +698,24 @@ pub(crate) fn apply_signs<const N: usize>(coeffs: &[f32; N], signs: &[i8; N]) ->
     out
 }
 
-pub(crate) fn project_grade_array<S: AlgebraSpec, const N: usize>(
+/// Grade projection shared by generated and specialized algebras.
+///
+/// `grades` must contain the grade of every blade mask in ascending mask
+/// order; a malformed (short) table yields [`AlgebraError::InvalidDescriptor`].
+pub(crate) fn project_grade_with_grades<const N: usize>(
     coeffs: &[f32; N],
+    grades: &[u8],
     grade: usize,
+    dimension: usize,
 ) -> Result<[f32; N], AlgebraError> {
-    if grade > S::DESCRIPTOR.dimension {
+    if grade > dimension {
         return Err(AlgebraError::InvalidGrade(grade));
     }
     let mut out = [0.0f32; N];
     let mut index = 0;
     while index < N {
         let blade_grade = usize::from(
-            S::DESCRIPTOR
-                .grades
+            grades
                 .get(index)
                 .copied()
                 .ok_or(AlgebraError::InvalidDescriptor)?,
@@ -723,17 +728,31 @@ pub(crate) fn project_grade_array<S: AlgebraSpec, const N: usize>(
     Ok(out)
 }
 
-pub(crate) fn vector_part_array<S: AlgebraSpec, const N: usize>(coeffs: &[f32; N]) -> [f32; N] {
-    let grades = S::DESCRIPTOR.grades;
+pub(crate) fn project_grade_array<S: AlgebraSpec, const N: usize>(
+    coeffs: &[f32; N],
+    grade: usize,
+) -> Result<[f32; N], AlgebraError> {
+    project_grade_with_grades(coeffs, S::DESCRIPTOR.grades, grade, S::DESCRIPTOR.dimension)
+}
+
+/// Grade-1 projection shared by generated and specialized algebras.
+pub(crate) fn vector_part_with_grades<const N: usize>(
+    coeffs: &[f32; N],
+    grades: &[u8],
+) -> [f32; N] {
     let mut out = [0.0f32; N];
     let mut index = 0;
     while index < N {
-        if grades[index] == 1 {
+        if grades.get(index).copied() == Some(1) {
             out[index] = coeffs[index];
         }
         index += 1;
     }
     out
+}
+
+pub(crate) fn vector_part_array<S: AlgebraSpec, const N: usize>(coeffs: &[f32; N]) -> [f32; N] {
+    vector_part_with_grades(coeffs, S::DESCRIPTOR.grades)
 }
 
 pub(crate) fn add_arrays<const N: usize>(
@@ -800,13 +819,16 @@ pub(crate) fn from_f64_accumulator<const N: usize>(
     Ok(out)
 }
 
-pub(crate) fn geometric_product_array<S: AlgebraSpec, const N: usize>(
+/// Dense precomputed geometric product shared by generated and specialized
+/// algebras. `table` is row-major of length `N * N`.
+#[inline]
+pub(crate) fn geometric_product_with_table<const N: usize>(
     lhs: &[f32; N],
     rhs: &[f32; N],
+    table: &[BladeProduct],
 ) -> Result<[f32; N], AlgebraError> {
     // Dense table path: measured faster than flat sparse-term lists on dense inputs.
     // Sparse term tables remain available in the descriptor as precomputed data.
-    let table = S::DESCRIPTOR.product_table;
     let mut acc = [0.0f64; N];
     let mut a = 0;
     while a < N {
@@ -829,12 +851,22 @@ pub(crate) fn geometric_product_array<S: AlgebraSpec, const N: usize>(
     from_f64_accumulator(&acc)
 }
 
-pub(crate) fn wedge_array<S: AlgebraSpec, const N: usize>(
+pub(crate) fn geometric_product_array<S: AlgebraSpec, const N: usize>(
     lhs: &[f32; N],
     rhs: &[f32; N],
 ) -> Result<[f32; N], AlgebraError> {
+    geometric_product_with_table(lhs, rhs, S::DESCRIPTOR.product_table)
+}
+
+/// Dense precomputed exterior product shared by generated and specialized
+/// algebras.
+#[inline]
+pub(crate) fn wedge_with_table<const N: usize>(
+    lhs: &[f32; N],
+    rhs: &[f32; N],
+    table: &[BladeProduct],
+) -> Result<[f32; N], AlgebraError> {
     // Dense table path: keeps ca==0 block skip and avoids per-term indirection.
-    let table = S::DESCRIPTOR.product_table;
     let mut acc = [0.0f64; N];
     let mut a = 0;
     while a < N {
@@ -859,13 +891,23 @@ pub(crate) fn wedge_array<S: AlgebraSpec, const N: usize>(
     from_f64_accumulator(&acc)
 }
 
-pub(crate) fn left_contraction_array<S: AlgebraSpec, const N: usize>(
+pub(crate) fn wedge_array<S: AlgebraSpec, const N: usize>(
     lhs: &[f32; N],
     rhs: &[f32; N],
 ) -> Result<[f32; N], AlgebraError> {
+    wedge_with_table(lhs, rhs, S::DESCRIPTOR.product_table)
+}
+
+/// Dense precomputed left contraction shared by generated and specialized
+/// algebras.
+#[inline]
+pub(crate) fn left_contraction_with_table<const N: usize>(
+    lhs: &[f32; N],
+    rhs: &[f32; N],
+    table: &[BladeProduct],
+    grades: &[u8],
+) -> Result<[f32; N], AlgebraError> {
     // Dense table path: keeps ca==0 block skip and avoids per-term indirection.
-    let table = S::DESCRIPTOR.product_table;
-    let grades = S::DESCRIPTOR.grades;
     let mut acc = [0.0f64; N];
     let mut a = 0;
     while a < N {
@@ -889,6 +931,13 @@ pub(crate) fn left_contraction_array<S: AlgebraSpec, const N: usize>(
         a += 1;
     }
     from_f64_accumulator(&acc)
+}
+
+pub(crate) fn left_contraction_array<S: AlgebraSpec, const N: usize>(
+    lhs: &[f32; N],
+    rhs: &[f32; N],
+) -> Result<[f32; N], AlgebraError> {
+    left_contraction_with_table(lhs, rhs, S::DESCRIPTOR.product_table, S::DESCRIPTOR.grades)
 }
 
 pub(crate) fn norm_squared_array<const N: usize>(coeffs: &[f32; N]) -> f64 {
@@ -1908,6 +1957,68 @@ mod tests {
             algebra_descriptor::<TestAlgebra210>(),
             TestAlgebra210::descriptor()
         );
+    }
+
+    #[test]
+    fn all_generated_algebras_match_canonical_tables() {
+        fn check<S: AlgebraSpec>(signature: (u8, u8, u8), dimension: usize, blade_count: usize) {
+            let descriptor = S::DESCRIPTOR;
+            assert_eq!(descriptor.validate(), Ok(()));
+            assert_eq!(descriptor.signature(), signature);
+            assert_eq!(descriptor.dimension, dimension);
+            assert_eq!(descriptor.blade_count, blade_count);
+            let p = usize::from(descriptor.p);
+            let q = usize::from(descriptor.q);
+            let r = usize::from(descriptor.r);
+            for bit in 0..dimension {
+                assert_eq!(
+                    descriptor.basis_square(bit).expect("basis square"),
+                    basis_square_const(bit, p, q, r)
+                );
+            }
+            for mask in 0..blade_count {
+                let grade = popcount(mask);
+                assert_eq!(
+                    usize::from(descriptor.grades[mask]),
+                    grade,
+                    "grade mismatch at mask {mask}"
+                );
+                assert_eq!(
+                    descriptor.reverse_signs[mask],
+                    reverse_sign_for_grade(grade),
+                    "reverse sign mismatch at mask {mask}"
+                );
+                assert_eq!(
+                    descriptor.involution_signs[mask],
+                    if grade % 2 == 0 { 1 } else { -1 },
+                    "involution sign mismatch at mask {mask}"
+                );
+                assert_eq!(
+                    descriptor.conjugate_signs[mask],
+                    conjugate_sign_for_grade(grade),
+                    "conjugate sign mismatch at mask {mask}"
+                );
+                for rhs in 0..blade_count {
+                    let sign = blade_sign_const(dimension, p, q, r, mask, rhs);
+                    let entry = descriptor
+                        .blade_product(mask, rhs)
+                        .expect("product table entry");
+                    assert_eq!(entry.sign, sign, "sign mismatch at ({mask}, {rhs})");
+                    let expected_mask = if sign == 0 { 0 } else { (mask ^ rhs) as u8 };
+                    assert_eq!(
+                        entry.mask, expected_mask,
+                        "mask mismatch at ({mask}, {rhs})"
+                    );
+                }
+            }
+        }
+
+        check::<Pga3d>((3, 0, 1), 4, 16);
+        check::<Cga3d>((4, 1, 0), 5, 32);
+        check::<Minkowski3p1>((3, 1, 0), 4, 16);
+        check::<Ga11>((1, 1, 0), 2, 4);
+        check::<Ga10>((1, 0, 0), 1, 2);
+        check::<TestAlgebra210>((2, 1, 0), 3, 8);
     }
 
     #[test]
