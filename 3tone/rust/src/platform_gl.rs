@@ -942,7 +942,8 @@ struct UiShaderProgram {
 enum UiShaderState {
     Unloaded,
     Ready {
-        api: ShaderApi,
+        // Boxed to keep `UiShaderState` small; `ShaderApi` is a large function table.
+        api: Box<ShaderApi>,
         program: UiShaderProgram,
     },
     Failed(String),
@@ -1771,7 +1772,7 @@ impl GlRenderer {
 
     fn ensure_ui_shader(&mut self) -> Result<(ShaderApi, UiShaderProgram), String> {
         match &self.ui_shader {
-            UiShaderState::Ready { api, program } => return Ok((*api, *program)),
+            UiShaderState::Ready { api, program } => return Ok((**api, *program)),
             UiShaderState::Failed(message) => return Err(message.clone()),
             UiShaderState::Unloaded => {}
         }
@@ -1785,7 +1786,10 @@ impl GlRenderer {
         };
         match loaded {
             Ok((api, program)) => {
-                self.ui_shader = UiShaderState::Ready { api, program };
+                self.ui_shader = UiShaderState::Ready {
+                    api: Box::new(api),
+                    program,
+                };
                 Ok((api, program))
             }
             Err(message) => {
