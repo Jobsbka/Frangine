@@ -344,6 +344,13 @@ pub enum DialogueError {
     },
     /// Checked integer arithmetic overflowed for a variable or item count.
     ArithmeticOverflow(String),
+    /// An integer value is outside the exact JSON-safe range (±2^53 - 1).
+    IntegerOutOfSafeRange {
+        /// Human-readable value context (variable name or field).
+        context: String,
+        /// Rejected value.
+        value: i64,
+    },
     /// The operation requires an active dialogue, but the session has ended.
     DialogueEnded,
     /// `select_choice` was called before the last page of the current node.
@@ -404,7 +411,8 @@ impl fmt::Display for DialogueError {
             | Self::TooManyVariables { .. }
             | Self::TooManyItems { .. }
             | Self::InsufficientItems { .. }
-            | Self::ArithmeticOverflow(_) => fmt_state_error(self, f),
+            | Self::ArithmeticOverflow(_)
+            | Self::IntegerOutOfSafeRange { .. } => fmt_state_error(self, f),
             Self::DialogueEnded
             | Self::NotLastPage { .. }
             | Self::InvalidChoiceIndex { .. }
@@ -518,6 +526,10 @@ fn fmt_state_error(error: &DialogueError, f: &mut fmt::Formatter<'_>) -> fmt::Re
         DialogueError::ArithmeticOverflow(name) => {
             write!(f, "dialogue state value overflow for {name:?}")
         }
+        DialogueError::IntegerOutOfSafeRange { context, value } => write!(
+            f,
+            "dialogue integer value for {context:?} is outside the exact JSON-safe range +/-{MAX_SAFE_JSON_INTEGER}: {value}"
+        ),
         _ => f.write_str("invalid dialogue error"),
     }
 }
@@ -1042,6 +1054,17 @@ fn validate_effect_integer(value: i64, context: &str) -> Result<(), DialogueErro
     }
 }
 
+fn validate_state_integer(value: i64, name: &str) -> Result<(), DialogueError> {
+    if is_safe_json_integer(value) {
+        Ok(())
+    } else {
+        Err(DialogueError::IntegerOutOfSafeRange {
+            context: name.to_owned(),
+            value,
+        })
+    }
+}
+
 fn is_safe_json_integer(value: i64) -> bool {
     (-MAX_SAFE_JSON_INTEGER..=MAX_SAFE_JSON_INTEGER).contains(&value)
 }
@@ -1114,9 +1137,11 @@ impl DialogueState {
         self.vars.get(name).copied().unwrap_or(0)
     }
 
-    /// Set a variable, enforcing name validity and [`MAX_DIALOGUE_VARIABLES`].
+    /// Set a variable, enforcing name validity, the exact JSON-safe integer range, and
+    /// [`MAX_DIALOGUE_VARIABLES`].
     pub fn set_var(&mut self, name: &str, value: i64) -> Result<(), DialogueError> {
         validate_name(name)?;
+        validate_state_integer(value, name)?;
         let is_new = !self.vars.contains_key(name);
         if is_new && self.vars.len() >= MAX_DIALOGUE_VARIABLES {
             return Err(DialogueError::TooManyVariables {
@@ -1131,13 +1156,15 @@ impl DialogueState {
     /// Add `delta` to a variable using checked arithmetic, starting from `0` when absent.
     ///
     /// The resulting value is stored even when it is `0`. Overflow returns
-    /// [`DialogueError::ArithmeticOverflow`] without mutation.
+    /// [`DialogueError::ArithmeticOverflow`] and values outside the exact JSON-safe integer
+    /// range return [`DialogueError::IntegerOutOfSafeRange`], both without mutation.
     pub fn add_var(&mut self, name: &str, delta: i64) -> Result<(), DialogueError> {
         validate_name(name)?;
         let current = self.var(name);
         let next = current
             .checked_add(delta)
             .ok_or_else(|| DialogueError::ArithmeticOverflow(name.to_owned()))?;
+        validate_state_integer(next, name)?;
         let is_new = !self.vars.contains_key(name);
         if is_new && self.vars.len() >= MAX_DIALOGUE_VARIABLES {
             return Err(DialogueError::TooManyVariables {
@@ -3820,12 +3847,12 @@ mod tests {
         assert!(!state.flag("b"));
 
         state.set_var("z", -5).unwrap();
-        state.set_var("a", i64::MIN).unwrap();
-        state.set_var("z", i64::MAX).unwrap();
+        state.set_var("a", -MAX_SAFE_JSON_INTEGER).unwrap();
+        state.set_var("z", MAX_SAFE_JSON_INTEGER).unwrap();
         let var_keys: Vec<&str> = state.vars().keys().map(String::as_str).collect();
         assert_eq!(var_keys, vec!["a", "z"]);
-        assert_eq!(state.var("a"), i64::MIN);
-        assert_eq!(state.var("z"), i64::MAX);
+        assert_eq!(state.var("a"), -MAX_SAFE_JSON_INTEGER);
+        assert_eq!(state.var("z"), MAX_SAFE_JSON_INTEGER);
 
         state.give_item("b", 2).unwrap();
         state.give_item("a", 1).unwrap();
@@ -3856,23 +3883,40 @@ mod tests {
         state.add_var("negative", -3).unwrap();
         assert_eq!(state.var("negative"), -3);
 
-        state.set_var("max", i64::MAX).unwrap();
+        state.set_var("max", MAX_SAFE_JSON_INTEGER).unwrap();
         assert_eq!(
             state.add_var("max", 1),
-            Err(DialogueError::ArithmeticOverflow("max".to_owned()))
+            Err(DialogueError::IntegerOutOfSafeRange {
+                context: "max".to_owned(),
+                value: MAX_SAFE_JSON_INTEGER + 1,
+            })
         );
-        assert_eq!(state.var("max"), i64::MAX);
-        state.set_var("min", i64::MIN).unwrap();
+        assert_eq!(state.var("max"), MAX_SAFE_JSON_INTEGER);
+        state.set_var("min", -MAX_SAFE_JSON_INTEGER).unwrap();
         assert_eq!(
             state.add_var("min", -1),
-            Err(DialogueError::ArithmeticOverflow("min".to_owned()))
+            Err(DialogueError::IntegerOutOfSafeRange {
+                context: "min".to_owned(),
+                value: -MAX_SAFE_JSON_INTEGER - 1,
+            })
         );
-        assert_eq!(state.var("min"), i64::MIN);
+        assert_eq!(state.var("min"), -MAX_SAFE_JSON_INTEGER);
         state.add_var("max", 0).unwrap();
-        assert_eq!(state.var("max"), i64::MAX);
-        state.set_var("near_max", i64::MAX - 2).unwrap();
+        assert_eq!(state.var("max"), MAX_SAFE_JSON_INTEGER);
+        state
+            .set_var("near_max", MAX_SAFE_JSON_INTEGER - 2)
+            .unwrap();
         state.add_var("near_max", 2).unwrap();
-        assert_eq!(state.var("near_max"), i64::MAX);
+        assert_eq!(state.var("near_max"), MAX_SAFE_JSON_INTEGER);
+
+        // Raw i64 overflow is still rejected even if operands are within safe range.
+        let mut overflow = DialogueState::new();
+        overflow.set_var("raw", MAX_SAFE_JSON_INTEGER).unwrap();
+        assert_eq!(
+            overflow.add_var("raw", i64::MAX),
+            Err(DialogueError::ArithmeticOverflow("raw".to_owned()))
+        );
+        assert_eq!(overflow.var("raw"), MAX_SAFE_JSON_INTEGER);
 
         let before = state.clone();
         assert_eq!(
@@ -3882,6 +3926,44 @@ mod tests {
         assert_eq!(
             state.add_var("bad\tname", 1),
             Err(DialogueError::InvalidName("bad\tname".to_owned()))
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn state_var_rejects_values_outside_safe_json_integer_range() {
+        let mut state = DialogueState::new();
+        let limit = MAX_SAFE_JSON_INTEGER;
+        state.set_var("ok_max", limit).unwrap();
+        state.set_var("ok_min", -limit).unwrap();
+        assert_eq!(state.var("ok_max"), limit);
+        assert_eq!(state.var("ok_min"), -limit);
+
+        let before = state.clone();
+        assert_eq!(
+            state.set_var("bad", limit + 1),
+            Err(DialogueError::IntegerOutOfSafeRange {
+                context: "bad".to_owned(),
+                value: limit + 1,
+            })
+        );
+        assert_eq!(
+            state.set_var("bad", -limit - 1),
+            Err(DialogueError::IntegerOutOfSafeRange {
+                context: "bad".to_owned(),
+                value: -limit - 1,
+            })
+        );
+        assert_eq!(state, before);
+
+        state.set_var("edge", limit - 1).unwrap();
+        let before = state.clone();
+        assert_eq!(
+            state.add_var("edge", 2),
+            Err(DialogueError::IntegerOutOfSafeRange {
+                context: "edge".to_owned(),
+                value: limit + 1,
+            })
         );
         assert_eq!(state, before);
     }
@@ -4621,7 +4703,7 @@ mod tests {
     }
 
     #[test]
-    fn session_arithmetic_overflow_is_transactional() {
+    fn session_integer_out_of_safe_range_is_transactional() {
         let mut start = make_node("start");
         start.choices = vec![
             DialogueChoice {
@@ -4656,13 +4738,16 @@ mod tests {
         let mut graph = base_graph();
         graph.nodes = vec![start];
         let mut initial = DialogueState::new();
-        initial.set_var("max", i64::MAX).unwrap();
+        initial.set_var("max", MAX_SAFE_JSON_INTEGER).unwrap();
         let (mut session, _) = session_new(graph, initial);
         let before_state = session.state().clone();
         let before_view = session.view().unwrap().clone();
         assert_eq!(
             session.select_choice(0),
-            Err(DialogueError::ArithmeticOverflow("max".to_owned()))
+            Err(DialogueError::IntegerOutOfSafeRange {
+                context: "max".to_owned(),
+                value: MAX_SAFE_JSON_INTEGER + 1,
+            })
         );
         assert_eq!(session.state(), &before_state);
         assert_eq!(session.view(), Some(&before_view));
@@ -4671,7 +4756,7 @@ mod tests {
         assert_eq!(step.events, event_list(&["ok"]));
         assert!(session.state().flag("recovered"));
         assert!(!session.state().flag("partial"));
-        assert_eq!(session.state().var("max"), i64::MAX);
+        assert_eq!(session.state().var("max"), MAX_SAFE_JSON_INTEGER);
     }
 
     #[test]
@@ -5517,12 +5602,10 @@ mod tests {
     fn error_source_and_from_json_error_chain() {
         let converted: DialogueError = JsonError::DuplicateKey.into();
         assert_eq!(converted, DialogueError::Json(JsonError::DuplicateKey));
-        assert_eq!(
-            converted.to_string(),
-            "dialogue JSON error: duplicate object key"
-        );
+        let expected = format!("dialogue JSON error: {}", JsonError::DuplicateKey);
+        assert_eq!(converted.to_string(), expected);
         let source = converted.source().unwrap();
-        assert_eq!(source.to_string(), "duplicate object key");
+        assert_eq!(source.to_string(), JsonError::DuplicateKey.to_string());
         let malformed = DialogueGraph::from_json("{").unwrap_err();
         assert!(matches!(malformed, DialogueError::Json(_)));
         assert!(malformed.to_string().starts_with("dialogue JSON error:"));

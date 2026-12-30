@@ -1167,12 +1167,17 @@ impl DialogueUi {
     /// Replace the configuration after validation.
     ///
     /// On error the previous configuration and cache stay intact. On success
-    /// the cached layout and textures are invalidated (the next draw rebuilds).
+    /// the cached layout and atlas/selection/scroll/pointer state are cleared
+    /// (the next draw rebuilds) so public accessors do not expose stale data.
     pub fn set_config(&mut self, config: DialogueUiConfig) -> Result<(), DialogueUiError> {
         config.validate()?;
         if self.config != config {
             self.config = config;
             self.invalidate_cache();
+            self.textures.clear();
+            self.selected_choice = None;
+            self.choice_scroll = 0;
+            self.pointer_press = None;
         }
         Ok(())
     }
@@ -1477,15 +1482,15 @@ impl DialogueUi {
     }
 
     fn cancelled_frame(&mut self, session: &DialogueSession) -> DialogueUiFrame {
-        self.pointer_press = None;
-        self.open = false;
-        self.current_node = None;
+        let current_node = session.node_id().map(str::to_owned);
+        let finished = session.is_ended();
+        self.finish_session_state();
         DialogueUiFrame {
             consumed_input: true,
             action: Some(DialogueUiAction::Cancelled),
             events: Vec::new(),
-            finished: session.is_ended(),
-            current_node: session.node_id().map(str::to_owned),
+            finished,
+            current_node,
         }
     }
 
@@ -3799,7 +3804,8 @@ mod tests {
         assert!(reopened.events.is_empty());
         assert!(panel.is_open());
         assert_eq!(panel.current_node(), Some("start"));
-        assert_eq!(panel.layout_rebuilds(), rebuilds_before);
+        // Cancel resets the UI cache, so reopening rebuilds layout once.
+        assert_eq!(panel.layout_rebuilds(), rebuilds_before + 1);
     }
 
     #[test]
@@ -4480,6 +4486,84 @@ mod tests {
         assert_ne!(ru_list, en_list);
         ru_list.validate().unwrap();
         en_list.validate().unwrap();
+    }
+
+    #[test]
+    fn cancel_resets_cached_ui_accessors() {
+        let font = test_font();
+        let mut ui = Ui::default();
+        let mut session = session_from_nodes(CHOICE_NODES);
+        let mut panel = DialogueUi::new(DialogueUiConfig::default()).unwrap();
+        let first = run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+        assert!(!first.finished);
+        assert!(panel.is_open());
+        assert!(panel.current_node().is_some());
+        assert!(panel.panel_rect().is_some());
+        assert!(!panel.cached_lines().is_empty());
+        assert!(!panel.atlases().is_empty());
+        assert!(panel.selected_choice().is_some());
+
+        let cancelled = run_frame(
+            &mut panel,
+            &mut ui,
+            &key_input(KeyCode::Escape),
+            vp(),
+            &font,
+            &mut session,
+        )
+        .unwrap();
+        assert!(cancelled.consumed_input);
+        assert_eq!(cancelled.action, Some(DialogueUiAction::Cancelled));
+        assert!(!cancelled.finished);
+        assert_eq!(cancelled.current_node.as_deref(), Some("start"));
+        assert!(!panel.is_open());
+        assert_eq!(panel.current_node(), None);
+        assert_eq!(panel.selected_choice(), None);
+        assert!(panel.cached_lines().is_empty());
+        assert!(panel.cached_choice_labels().is_empty());
+        assert!(panel.atlases().is_empty());
+        assert!(panel.texture_assets().is_empty());
+        assert_eq!(panel.panel_rect(), None);
+        assert_eq!(panel.next_button_rect(), None);
+        assert_eq!(panel.visible_choice_count(), 0);
+        // Session itself is unchanged by UI cancel.
+        assert!(session.view().is_some());
+        assert_eq!(session.node_id(), Some("start"));
+    }
+
+    #[test]
+    fn set_config_clears_stale_cached_accessors() {
+        let font = test_font();
+        let mut ui = Ui::default();
+        let mut session = session_from_nodes(CHOICE_NODES);
+        let mut panel = DialogueUi::new(DialogueUiConfig::default()).unwrap();
+        run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+        assert!(panel.panel_rect().is_some());
+        assert!(!panel.cached_lines().is_empty());
+        assert!(!panel.atlases().is_empty());
+        assert!(panel.selected_choice().is_some());
+        let rebuilds = panel.layout_rebuilds();
+        assert!(rebuilds > 0);
+
+        panel
+            .set_config(DialogueUiConfig::for_locale(Locale::En))
+            .unwrap();
+        assert_eq!(panel.config().strings, DialogueStrings::EN);
+        assert_eq!(panel.selected_choice(), None);
+        assert!(panel.cached_lines().is_empty());
+        assert!(panel.cached_choice_labels().is_empty());
+        assert!(panel.atlases().is_empty());
+        assert_eq!(panel.panel_rect(), None);
+        assert_eq!(panel.next_button_rect(), None);
+        assert_eq!(panel.visible_choice_count(), 0);
+        assert_eq!(panel.layout_rebuilds(), rebuilds);
+
+        // Next draw rebuilds from the new config without stale data.
+        run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+        assert!(panel.panel_rect().is_some());
+        assert!(!panel.cached_lines().is_empty());
+        assert_eq!(panel.layout_rebuilds(), rebuilds + 1);
+        assert!(panel.selected_choice().is_some());
     }
 
     fn load_system_font() -> Option<Font> {
