@@ -1,6 +1,64 @@
 # T-074 — GPU LBS skinning: скиннинг-шейдер, матричная палитра, `upload_skinned_mesh`/палитра и `DrawSkinned`
 
-Статус: todo (готово к передаче субагенту 30.12.2026 14:28). P1.
+Статус: done (принято 30.12.2026 после ревью и живой GL-проверки; полные
+гейты — в конце смены). Получено: 2026-12-30 14:27 GMT+3. Возвращено:
+2026-12-30 14:32 GMT+3. Длительность (факт): 5 мин.
+
+## Результат приёмки (T-074)
+- `shader.rs`: `SKINNED_MAX_JOINTS=64` (тест равенства `skeleton::MAX_JOINTS`),
+  `standard_material_shader_skinned_lit(use_texture)` — GLSL 120 LBS:
+  attributes `a_position/a_uv/a_normal/a_joints/a_weights`, uniforms
+  `u_projection/u_view/u_model/u_albedo` (+`u_texture/u_use_texture`),
+  light, `uniform mat4 u_bone[64]`; 4 влияния, нормали через `mat3(bone)` +
+  clamp/fallback, skinning в model space, `u_model` один раз; textured/
+  untextured имена; тесты отражения/уникальности/детерминизма.
+- `render.rs`: `DrawCommand::DrawSkinned { mesh, material, model,
+  index_count, palette }` (+ `CommandBufferError::InvalidIndexCount`,
+  проверка non-finite model/index_count), `Renderer::{upload_skinned_mesh,
+  upload_skinned_palette, update_skinned_palette}` с дефолтными ошибками,
+  валидаторы `validate_skinned_mesh`/`validate_skinned_palette`/
+  `skinned_max_joint_used`/`motor_to_palette_matrix` (нормали обязательны,
+  веса top-4 против 64, finite unit `Motor` → `to_matrix` на границе),
+  проброс в `Box<T>`, транзакционность, тесты.
+- `platform_gl.rs`: `SkinnedMeshData` (предвычисленные плоские массивы
+  positions/uvs/normals/joints/weights + indices, `max_joint_used`),
+  `PaletteData` (`[f32;16*N]` column-major + joint_count), загрузка
+  skinned-программ, проверка `GL_MAX_VERTEX_UNIFORM_COMPONENTS` (64*16+64
+  reserved), `DrawSkinned` в `submit` без аллокаций в успешном hot path:
+  проверки handles/index_count/joint range, выбор textured/untextured,
+  `uniform_matrix_4fv(u_bone, joint_count, ...)`, 5 атрибутов,
+  `draw_elements`, восстановление state/texture/program; `DrawIndexed` не
+  изменён; release_resource/release_all чистят skinned-ресурсы; тесты
+  helper'ов без GL.
+- `headless.rs`: карты skinned_meshes/palettes, upload/update/release,
+  валидация DrawSkinned в submit (транзакционно), тесты.
+- **Исправлено при ревью (владелец):** `ContextRenderer` (`native.rs`) и
+  обёртки `WglContext`/`GlxContext` (`platform_win32.rs`,
+  `platform_x11.rs`) не пробрасывали новые skinned-методы Renderer
+  (через `NativeHost`/`with_context_renderer` DrawSkinned получал
+  «renderer does not support skinned mesh uploads»); добавлен проброс
+  `upload_skinned_mesh`/`upload_skinned_palette`/`update_skinned_palette`.
+- **Живая GL-проверка на RTX 3060 (временный проект
+  `%TEMP%\opencode\skin_gl_check`, не в репозитории):** окно 128×128,
+  треугольник с `SkinWeights::rigid(0)`, материал зелёный, identity
+  palette → `center=[0,185,0,255] corner=[0,0,255,255]`; после
+  `update_skinned_palette` с `Motor::translation(2,0,0)` → `center=[0,0,255,255]`
+  (треугольник ушёл из центра) — shader компилируется/линкуется на реальном
+  драйвере, dynamic uniform array `u_bone[64]` работает, палитра
+  обновляется без реаллокации, `u_model` применяется один раз. Все проверки
+  true. `cargo run -- native-render-check` (субагент) — ok (существующий
+  lit/DrawIndexed путь).
+- Локальные проверки: `cargo test --lib shader::` 20, `render::` 37,
+  `headless::` 16, `platform_gl::` 11; `cargo test --lib` — 745 passed;
+  `cargo clippy --lib --tests -- -D warnings` — 0; `cargo build --bin
+  threetone` — ok; rustfmt ok.
+- Риски/замечания: 64 сустава — начальный лимит GLSL 120 uniform-палитры
+  (typed error при нехватке uniform; >64 — UBO/texture в T-076, не потолок);
+  живая проверка выполнена на треугольнике/одной палитре, полный скелетный
+  персонаж/несколько инстансов — в DEMO-003/T-076; GL-клиентские массивы
+  (без VBO) — как и существующий путь; `#[allow]` в platform_gl.rs —
+  существовавшие ранее (dead_code полей render target, submit too_many_lines),
+  новые allow не добавлялись.
 Основание: `docs/ANIMATION_RESEARCH.md` §3.3–3.4, §3.6, §7.2; ADR-014;
 T-072 (`skinning.rs`: `SkinWeights`, `SkinInstance`, CPU LBS/DQS — эталон),
 T-073 (`animation.rs`), T-071 (`skeleton.rs`), существующий GL-путь

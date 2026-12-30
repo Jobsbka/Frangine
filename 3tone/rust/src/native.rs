@@ -10,8 +10,10 @@ use crate::game::{GameApplication, GameHost, GameLoop, GameLoopError};
 use crate::input::{InputBackend, InputEvent, InputSnapshot};
 use crate::platform::{GraphicsContext, PlatformError, Window};
 use crate::profile::FrameProfiler;
+use crate::ga::Motor;
 use crate::render::{identity, Camera, CommandBuffer, DrawCommand, Material, Renderer};
 use crate::resource::{ResourceArena, ResourceHandle};
+use crate::skinning::SkinWeights;
 use crate::ui_core::UiDrawList;
 
 /// Owns a native render target and runs portable applications against it.
@@ -188,6 +190,31 @@ impl Renderer for ContextRenderer<'_> {
 
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
         self.inner.upload_mesh(handle, mesh)
+    }
+
+    fn upload_skinned_mesh(
+        &mut self,
+        handle: ResourceHandle,
+        mesh: &MeshAsset,
+        weights: &[SkinWeights],
+    ) -> Result<(), String> {
+        self.inner.upload_skinned_mesh(handle, mesh, weights)
+    }
+
+    fn upload_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        self.inner.upload_skinned_palette(handle, palette)
+    }
+
+    fn update_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        self.inner.update_skinned_palette(handle, palette)
     }
 
     fn upload_texture(

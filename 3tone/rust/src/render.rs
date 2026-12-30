@@ -6,6 +6,8 @@ use std::fmt;
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::{GaError, Motor};
 use crate::resource::ResourceHandle;
+use crate::shader::SKINNED_MAX_JOINTS;
+use crate::skinning::SkinWeights;
 use crate::ui_core::UiDrawList;
 
 pub type Mat4 = [f32; 16];
@@ -227,6 +229,117 @@ fn normalize(v: Vec3) -> Option<Vec3> {
     }
 }
 
+/// Validate the inputs of [`Renderer::upload_skinned_mesh`] before any backend state changes.
+///
+/// The mesh must be non-empty with in-range indices, carry one finite normal per vertex
+/// (required by the lit skinned standard material), and have one canonical
+/// [`SkinWeights`] entry per vertex that passes [`SkinWeights::validate`] against
+/// [`SKINNED_MAX_JOINTS`]. Positions and UVs must be finite. Palette compatibility
+/// (joint count and maximum used joint) is checked at draw time because it depends on the
+/// palette resource bound to [`DrawCommand::DrawSkinned`].
+pub(crate) fn validate_skinned_mesh(
+    mesh: &MeshAsset,
+    weights: &[SkinWeights],
+) -> Result<(), String> {
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return Err("cannot upload an empty skinned mesh".into());
+    }
+    if mesh
+        .indices
+        .iter()
+        .any(|&index| index as usize >= mesh.vertices.len())
+    {
+        return Err("skinned mesh index is out of range".into());
+    }
+    if weights.len() != mesh.vertices.len() {
+        return Err(format!(
+            "skinned mesh has {} vertices but {} weight entries",
+            mesh.vertices.len(),
+            weights.len()
+        ));
+    }
+    for (index, vertex) in mesh.vertices.iter().enumerate() {
+        if !vertex.position.iter().all(|value| value.is_finite())
+            || !vertex.uv.iter().all(|value| value.is_finite())
+        {
+            return Err(format!(
+                "skinned mesh vertex {index} has a non-finite position or uv"
+            ));
+        }
+    }
+    let normals = mesh
+        .normals()
+        .filter(|normals| normals.len() == mesh.vertices.len());
+    let Some(normals) = normals else {
+        return Err(
+            "skinned mesh requires one normal per vertex for the lit skinned shader".into(),
+        );
+    };
+    for (index, normal) in normals.iter().enumerate() {
+        if !normal.iter().all(|value| value.is_finite()) {
+            return Err(format!("skinned mesh normal {index} is non-finite"));
+        }
+    }
+    for (index, entry) in weights.iter().enumerate() {
+        entry
+            .validate(SKINNED_MAX_JOINTS)
+            .map_err(|error| format!("invalid skin weights at vertex {index}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Highest joint index with a positive weight in canonical per-vertex skin weights.
+pub(crate) fn skinned_max_joint_used(weights: &[SkinWeights]) -> u16 {
+    let mut max_joint = 0_u16;
+    for entry in weights {
+        for (&joint, &weight) in entry.joints.iter().zip(entry.weights.iter()) {
+            if weight > 0.0 && joint > max_joint {
+                max_joint = joint;
+            }
+        }
+    }
+    max_joint
+}
+
+/// Convert one palette motor to the column-major GPU-boundary matrix with validation.
+///
+/// Rejects non-finite motors and conversions that overflow `f32` with a typed message
+/// naming the palette slot.
+pub(crate) fn motor_to_palette_matrix(motor: &Motor, index: usize) -> Result<Mat4, String> {
+    if !motor.multivector().is_finite() {
+        return Err(format!("skinned palette joint {index} is non-finite"));
+    }
+    let matrix = motor.to_matrix().map_err(|error| {
+        format!("skinned palette joint {index} cannot become a matrix: {error}")
+    })?;
+    if !matrix.iter().all(|value| value.is_finite()) {
+        return Err(format!(
+            "skinned palette joint {index} produced a non-finite matrix"
+        ));
+    }
+    Ok(matrix)
+}
+
+/// Validate a palette slice for [`Renderer::upload_skinned_palette`] and
+/// [`Renderer::update_skinned_palette`].
+///
+/// The palette must contain between 1 and [`SKINNED_MAX_JOINTS`] finite unit motors whose
+/// GPU-boundary `Motor::to_matrix` conversion stays finite. The 64-joint bound is the
+/// initial GLSL 120 uniform-array limit with typed rejection; larger rigs require the UBO
+/// or texture palette extension.
+pub(crate) fn validate_skinned_palette(palette: &[Motor]) -> Result<(), String> {
+    if palette.is_empty() || palette.len() > SKINNED_MAX_JOINTS {
+        return Err(format!(
+            "skinned palette joint count {} must be in 1..={SKINNED_MAX_JOINTS}",
+            palette.len()
+        ));
+    }
+    for (index, motor) in palette.iter().enumerate() {
+        motor_to_palette_matrix(motor, index)?;
+    }
+    Ok(())
+}
+
 /// Backend boundary for API integrations such as OpenGL, Vulkan, or a headless test renderer.
 ///
 /// Resource uploads are explicit so a backend can create device objects on its owning
@@ -264,6 +377,51 @@ pub trait Renderer: Send {
 
     fn upload_mesh(&mut self, _handle: ResourceHandle, _mesh: &MeshAsset) -> Result<(), String> {
         Err("renderer does not support mesh uploads".into())
+    }
+
+    /// Upload a bind-pose mesh with per-vertex skin weights for
+    /// [`DrawCommand::DrawSkinned`].
+    ///
+    /// The backend caches precomputed flat vertex/index arrays so the draw path does not
+    /// allocate. Implementations must reject empty meshes, out-of-range indices, weight
+    /// arrays whose length differs from the vertex count, invalid weights (including joint
+    /// indices at or above `MAX_JOINTS`), and meshes without finite per-vertex normals
+    /// required by the lit skinned shader. Errors must not leave partial resources.
+    fn upload_skinned_mesh(
+        &mut self,
+        _handle: ResourceHandle,
+        _mesh: &MeshAsset,
+        _weights: &[SkinWeights],
+    ) -> Result<(), String> {
+        Err("renderer does not support skinned mesh uploads".into())
+    }
+
+    /// Upload a skinning joint palette (`palette[j] = W_j * inv_bind_j` motors) for
+    /// [`DrawCommand::DrawSkinned`].
+    ///
+    /// The palette must contain 1..=`SKINNED_MAX_JOINTS` finite unit motors; backends
+    /// convert them once to column-major matrices at the GPU boundary. Validation applies
+    /// to the whole slice before any state changes.
+    fn upload_skinned_palette(
+        &mut self,
+        _handle: ResourceHandle,
+        _palette: &[Motor],
+    ) -> Result<(), String> {
+        Err("renderer does not support skinned palette uploads".into())
+    }
+
+    /// Update a previously uploaded skinning palette in place.
+    ///
+    /// The joint count must equal the uploaded palette's joint count; backends overwrite the
+    /// existing matrix buffer without reallocating. Validation (length, finite motors,
+    /// finite matrix conversion) is transactional: any error leaves the previous palette
+    /// unchanged.
+    fn update_skinned_palette(
+        &mut self,
+        _handle: ResourceHandle,
+        _palette: &[Motor],
+    ) -> Result<(), String> {
+        Err("renderer does not support skinned palette updates".into())
     }
 
     fn upload_texture(
@@ -332,6 +490,31 @@ impl<T: Renderer + ?Sized> Renderer for Box<T> {
 
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
         (**self).upload_mesh(handle, mesh)
+    }
+
+    fn upload_skinned_mesh(
+        &mut self,
+        handle: ResourceHandle,
+        mesh: &MeshAsset,
+        weights: &[SkinWeights],
+    ) -> Result<(), String> {
+        (**self).upload_skinned_mesh(handle, mesh, weights)
+    }
+
+    fn upload_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        (**self).upload_skinned_palette(handle, palette)
+    }
+
+    fn update_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        (**self).update_skinned_palette(handle, palette)
     }
 
     fn upload_texture(
@@ -560,6 +743,18 @@ pub enum DrawCommand {
         model: Mat4,
         index_count: u32,
     },
+    /// Draw a GPU-skinned mesh with a joint palette handle.
+    ///
+    /// `mesh` and `palette` must have been uploaded with the skinned resource methods;
+    /// skinning runs in model space and `model` is applied exactly once. `index_count`
+    /// must be nonzero and no larger than the uploaded skinned mesh's index count.
+    DrawSkinned {
+        mesh: ResourceHandle,
+        material: ResourceHandle,
+        model: Mat4,
+        index_count: u32,
+        palette: ResourceHandle,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -570,6 +765,7 @@ pub enum CommandBufferError {
     NonFiniteMatrix,
     NonFiniteColor,
     InvalidDepth,
+    InvalidIndexCount,
 }
 impl fmt::Display for CommandBufferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -623,6 +819,16 @@ impl CommandBuffer {
                     return Err(CommandBufferError::NonFiniteMatrix);
                 }
             }
+            DrawCommand::DrawSkinned {
+                model, index_count, ..
+            } => {
+                if !model.iter().all(|value| value.is_finite()) {
+                    return Err(CommandBufferError::NonFiniteMatrix);
+                }
+                if *index_count == 0 {
+                    return Err(CommandBufferError::InvalidIndexCount);
+                }
+            }
             DrawCommand::Clear { color, depth } => {
                 if !color.iter().all(|value| value.is_finite()) {
                     return Err(CommandBufferError::NonFiniteColor);
@@ -667,6 +873,72 @@ mod tests {
         }
 
         fn end_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ForwardingMock {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ForwardingMock {
+        fn record(&self, entry: String) {
+            self.calls.lock().unwrap().push(entry);
+        }
+    }
+
+    impl Renderer for ForwardingMock {
+        fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn submit(&mut self, _commands: &[DrawCommand]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn end_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn upload_skinned_mesh(
+            &mut self,
+            handle: ResourceHandle,
+            mesh: &MeshAsset,
+            weights: &[SkinWeights],
+        ) -> Result<(), String> {
+            validate_skinned_mesh(mesh, weights)?;
+            self.record(format!("upload_skinned_mesh:{handle:?}"));
+            Ok(())
+        }
+
+        fn upload_skinned_palette(
+            &mut self,
+            handle: ResourceHandle,
+            palette: &[Motor],
+        ) -> Result<(), String> {
+            validate_skinned_palette(palette)?;
+            self.record(format!("upload_skinned_palette:{handle:?}"));
+            Ok(())
+        }
+
+        fn update_skinned_palette(
+            &mut self,
+            handle: ResourceHandle,
+            palette: &[Motor],
+        ) -> Result<(), String> {
+            validate_skinned_palette(palette)?;
+            self.record(format!("update_skinned_palette:{handle:?}"));
+            Ok(())
+        }
+
+        fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
+            self.record(format!("release_resource:{handle:?}"));
+            Ok(())
+        }
+
+        fn release_all(&mut self) -> Result<(), String> {
+            self.record("release_all".to_owned());
             Ok(())
         }
     }
@@ -756,6 +1028,181 @@ mod tests {
             Err(CommandBufferError::InvalidDepth)
         );
         assert!(commands.commands().is_empty());
+    }
+
+    fn skinned_test_mesh(with_normals: bool) -> MeshAsset {
+        let mesh = MeshAsset::new(
+            vec![
+                crate::assets::Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                crate::assets::Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                crate::assets::Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap();
+        if with_normals {
+            mesh.with_normals(vec![[0.0, 0.0, 1.0]; 3]).unwrap()
+        } else {
+            mesh
+        }
+    }
+
+    #[test]
+    fn command_buffer_accepts_draw_skinned_and_validates_model_and_index_count() {
+        let mut arena = ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let palette = arena.insert(()).unwrap();
+        let mut commands = CommandBuffer::default();
+        commands.begin().unwrap();
+        commands
+            .push(DrawCommand::DrawSkinned {
+                mesh,
+                material,
+                model: identity(),
+                index_count: 3,
+                palette,
+            })
+            .unwrap();
+        assert_eq!(commands.commands().len(), 1);
+        assert!(matches!(
+            commands.commands()[0],
+            DrawCommand::DrawSkinned {
+                mesh: command_mesh,
+                material: command_material,
+                index_count: 3,
+                palette: command_palette,
+                ..
+            } if command_mesh == mesh
+                && command_material == material
+                && command_palette == palette
+        ));
+
+        let mut nan_matrix = identity();
+        nan_matrix[10] = f32::NAN;
+        assert_eq!(
+            commands.push(DrawCommand::DrawSkinned {
+                mesh,
+                material,
+                model: nan_matrix,
+                index_count: 3,
+                palette,
+            }),
+            Err(CommandBufferError::NonFiniteMatrix)
+        );
+        assert_eq!(
+            commands.push(DrawCommand::DrawSkinned {
+                mesh,
+                material,
+                model: identity(),
+                index_count: 0,
+                palette,
+            }),
+            Err(CommandBufferError::InvalidIndexCount)
+        );
+        assert_eq!(commands.commands().len(), 1);
+        commands.end().unwrap();
+    }
+
+    #[test]
+    fn default_and_boxed_skinned_renderer_methods_forward_explicitly() {
+        let mesh = skinned_test_mesh(true);
+        let weights = vec![SkinWeights::rigid(0); 3];
+        let palette = [Motor::identity()];
+        let mut arena = ResourceArena::<()>::new();
+        let handle = arena.insert(()).unwrap();
+
+        let mut minimal = MinimalRenderer;
+        assert!(minimal
+            .upload_skinned_mesh(handle, &mesh, &weights)
+            .unwrap_err()
+            .contains("does not support"));
+        assert!(minimal
+            .upload_skinned_palette(handle, &palette)
+            .unwrap_err()
+            .contains("does not support"));
+        assert!(minimal
+            .update_skinned_palette(handle, &palette)
+            .unwrap_err()
+            .contains("does not support"));
+
+        let mock = ForwardingMock::default();
+        let calls = std::sync::Arc::clone(&mock.calls);
+        let mut boxed: Box<dyn Renderer> = Box::new(mock);
+        boxed.upload_skinned_mesh(handle, &mesh, &weights).unwrap();
+        boxed.upload_skinned_palette(handle, &palette).unwrap();
+        boxed
+            .update_skinned_palette(handle, &[Motor::translation(1.0, 2.0, 3.0).unwrap()])
+            .unwrap();
+        boxed.release_resource(handle).unwrap();
+        boxed.release_all().unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[0].starts_with("upload_skinned_mesh:"));
+        assert!(calls[1].starts_with("upload_skinned_palette:"));
+        assert!(calls[2].starts_with("update_skinned_palette:"));
+        assert!(calls[3].starts_with("release_resource:"));
+        assert_eq!(calls[4], "release_all");
+    }
+
+    #[test]
+    fn skinned_mesh_and_palette_validation_helpers_reject_bad_inputs() {
+        let mesh = skinned_test_mesh(true);
+        let weights = vec![SkinWeights::rigid(2); 3];
+        validate_skinned_mesh(&mesh, &weights).unwrap();
+        assert_eq!(skinned_max_joint_used(&weights), 2);
+        assert_eq!(skinned_max_joint_used(&[SkinWeights::rigid(0)]), 0);
+
+        let mut empty = skinned_test_mesh(true);
+        empty.vertices.clear();
+        empty.indices.clear();
+        assert!(validate_skinned_mesh(&empty, &[])
+            .unwrap_err()
+            .contains("empty"));
+        let mut bad_index = skinned_test_mesh(true);
+        bad_index.indices = vec![0, 1, 7];
+        assert!(validate_skinned_mesh(&bad_index, &weights)
+            .unwrap_err()
+            .contains("index"));
+        assert!(validate_skinned_mesh(&mesh, &weights[..2])
+            .unwrap_err()
+            .contains("weight entries"));
+
+        let mut bad_weight = weights.clone();
+        bad_weight[1] = SkinWeights::rigid(64);
+        let error = validate_skinned_mesh(&mesh, &bad_weight).unwrap_err();
+        assert!(error.contains("invalid skin weights at vertex 1"));
+
+        let mut bad_weights_sum = weights.clone();
+        bad_weights_sum[0] = SkinWeights {
+            joints: [0, 0, 0, 0],
+            weights: [0.5, 0.0, 0.0, 0.0],
+        };
+        assert!(validate_skinned_mesh(&mesh, &bad_weights_sum)
+            .unwrap_err()
+            .contains("vertex 0"));
+
+        let no_normals = skinned_test_mesh(false);
+        assert!(validate_skinned_mesh(&no_normals, &weights)
+            .unwrap_err()
+            .contains("normal"));
+
+        validate_skinned_palette(&[Motor::identity()]).unwrap();
+        assert!(validate_skinned_palette(&[])
+            .unwrap_err()
+            .contains("joint count"));
+        let too_many = vec![Motor::identity(); crate::shader::SKINNED_MAX_JOINTS + 1];
+        assert!(validate_skinned_palette(&too_many)
+            .unwrap_err()
+            .contains("joint count"));
+        assert!(validate_skinned_palette(&[Motor::identity(), huge_translation_motor()]).is_err());
+
+        let translated = Motor::translation(1.0, -2.0, 3.5).unwrap();
+        let matrix = motor_to_palette_matrix(&translated, 0).unwrap();
+        for index in 0..16 {
+            assert_eq!(matrix[index], translated.to_matrix().unwrap()[index]);
+        }
+        assert_eq!([matrix[12], matrix[13], matrix[14]], [1.0, -2.0, 3.5]);
     }
 
     #[test]

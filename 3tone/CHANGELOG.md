@@ -75,6 +75,11 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - PNG low bit-depth support (`image.rs`): 1/2/4/8-bit indexed and grayscale PNGs
   with packed samples, PNG filters for sub-byte pixels, grayscale scaling, and
   palette/tRNS handling.
+- GPU LBS skinning (`shader.rs`, `render.rs`, `platform_gl.rs`, `headless.rs`,
+  T-074): GLSL 120 skinned lit shaders with `u_bone[64]`/`a_joints`/
+  `a_weights`, `DrawCommand::DrawSkinned`, skinned mesh/palette upload and
+  transactional update, model-space skinning with no per-draw allocations,
+  headless validation and native forwarding (win32/x11/native context).
 - Animation clips and playback (`animation.rs`, T-073): validated
   `AnimationClip` with Motor/Scalar tracks and event markers, Step/Linear/
   Slerp/Nlerp sampling, Clamp/Loop/PingPong time normalization, stateless

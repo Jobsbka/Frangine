@@ -19,9 +19,17 @@ use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 use crate::assets::{MeshAsset, TextureAsset};
-use crate::render::{identity, DrawCommand, Mat4, Material, Renderer};
+use crate::ga::Motor;
+use crate::render::{
+    identity, motor_to_palette_matrix, skinned_max_joint_used, validate_skinned_mesh, DrawCommand,
+    Mat4, Material, Renderer,
+};
 use crate::resource::ResourceHandle;
-use crate::shader::{standard_material_shader, standard_material_shader_lit, ShaderProgram};
+use crate::shader::{
+    standard_material_shader, standard_material_shader_lit, standard_material_shader_skinned_lit,
+    ShaderProgram, SKINNED_MAX_JOINTS,
+};
+use crate::skinning::SkinWeights;
 use crate::ui_core::{ClipRect, Color, UiBatch, UiDrawList, UiShader, UiVertex};
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
@@ -58,6 +66,10 @@ const GL_COMPILE_STATUS: u32 = 0x8B81;
 const GL_LINK_STATUS: u32 = 0x8B82;
 const GL_FLOAT: u32 = 0x1406;
 const GL_UNSIGNED_INT: u32 = 0x1405;
+const GL_MAX_VERTEX_UNIFORM_COMPONENTS: u32 = 0x8B4A;
+/// Vertex uniform components reserved for matrices, material, light, and sampler state
+/// on top of the skinning matrix palette.
+const SKINNED_UNIFORM_RESERVED_COMPONENTS: usize = 64;
 /// Default directional light direction: `normalize([1, 1, 1])`.
 const DEFAULT_LIGHT_DIR: [f32; 3] = [0.577_350_3, 0.577_350_3, 0.577_350_3];
 /// Default directional light colour (white).
@@ -97,6 +109,7 @@ extern "system" {
     fn glEnd();
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
+    fn glGetIntegerv(pname: u32, data: *mut c_int);
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
@@ -144,6 +157,7 @@ extern "C" {
     fn glEnd();
     fn glVertex3f(x: f32, y: f32, z: f32);
     fn glGetError() -> u32;
+    fn glGetIntegerv(pname: u32, data: *mut c_int);
     fn glViewport(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
@@ -367,19 +381,28 @@ struct GlShaderProgram {
     a_position: c_int,
     a_uv: c_int,
     a_normal: c_int,
+    u_bone: c_int,
+    a_joints: c_int,
+    a_weights: c_int,
 }
 
 /// Compiled standard material programs and the entry points that operate on them.
 ///
 /// Lit variants are best-effort: a compilation or link failure leaves the corresponding
 /// `Option` as `None` so drawing falls back to the base program (or fixed-function
-/// rendering when the base shader state itself is unavailable).
+/// rendering when the base shader state itself is unavailable). Skinned lit programs are
+/// loaded only when the context advertises enough vertex uniform components for the
+/// 64-joint palette; otherwise `skinned_error` records a typed reason surfaced by
+/// `DrawSkinned`.
 struct ShaderState {
     api: ShaderApi,
     untextured: GlShaderProgram,
     textured: GlShaderProgram,
     lit_untextured: Option<GlShaderProgram>,
     lit_textured: Option<GlShaderProgram>,
+    skinned_untextured: Option<GlShaderProgram>,
+    skinned_textured: Option<GlShaderProgram>,
+    skinned_error: Option<String>,
 }
 
 fn shader_log_message(log: &[u8], length: c_int) -> String {
@@ -433,23 +456,23 @@ fn compile_shader_stage_report(api: &ShaderApi, stage: u32, source: &str) -> Res
     }
 }
 
-fn compile_shader_stage(api: &ShaderApi, stage: u32, source: &str) -> Option<u32> {
-    compile_shader_stage_report(api, stage, source).ok()
-}
-
-fn build_shader_program(
+fn build_shader_program_report(
     api: &ShaderApi,
     source: &ShaderProgram,
     textured: bool,
     lit: bool,
-) -> Option<GlShaderProgram> {
-    let vertex = compile_shader_stage(api, GL_VERTEX_SHADER, &source.vertex)?;
-    let Some(fragment) = compile_shader_stage(api, GL_FRAGMENT_SHADER, &source.fragment) else {
-        // SAFETY: `vertex` was created in the current context and is deleted once.
-        unsafe {
-            (api.delete_shader)(vertex);
+    skinned: bool,
+) -> Result<GlShaderProgram, String> {
+    let vertex = compile_shader_stage_report(api, GL_VERTEX_SHADER, &source.vertex)?;
+    let fragment = match compile_shader_stage_report(api, GL_FRAGMENT_SHADER, &source.fragment) {
+        Ok(fragment) => fragment,
+        Err(error) => {
+            // SAFETY: `vertex` was created in the current context and is deleted once.
+            unsafe {
+                (api.delete_shader)(vertex);
+            }
+            return Err(error);
         }
-        return None;
     };
     // SAFETY: shader objects were created in the current context; every created object is
     // deleted on both success and failure paths while the context is current.
@@ -458,7 +481,7 @@ fn build_shader_program(
         if program == 0 {
             (api.delete_shader)(vertex);
             (api.delete_shader)(fragment);
-            return None;
+            return Err("glCreateProgram returned 0".into());
         }
         (api.attach_shader)(program, vertex);
         (api.attach_shader)(program, fragment);
@@ -468,18 +491,41 @@ fn build_shader_program(
         let mut status: c_int = 0;
         (api.get_program_iv)(program, GL_LINK_STATUS, &mut status);
         if status == 0 {
-            let mut log = [0; 256];
+            let mut log = [0_u8; 512];
             let mut log_length: c_int = 0;
             (api.get_program_info_log)(
                 program,
                 c_int::try_from(log.len()).unwrap_or(c_int::MAX),
                 &mut log_length,
-                log.as_mut_ptr(),
+                log.as_mut_ptr().cast::<c_char>(),
             );
-            let _ = log_length;
+            let message = shader_log_message(&log, log_length);
             (api.delete_program)(program);
-            return None;
+            return Err(if message.is_empty() {
+                format!("GLSL program '{}' link failed", source.name)
+            } else {
+                format!("GLSL program '{}' link failed: {message}", source.name)
+            });
         }
+        resolve_shader_locations(api, program, &source.name, textured, lit, skinned)
+    }
+}
+
+/// Query the validated uniform and attribute locations of a linked program.
+///
+/// Deletes `program` and returns a typed error when any location required by the selected
+/// shader variant is missing.
+fn resolve_shader_locations(
+    api: &ShaderApi,
+    program: u32,
+    source_name: &str,
+    textured: bool,
+    lit: bool,
+    skinned: bool,
+) -> Result<GlShaderProgram, String> {
+    // SAFETY: `program` was linked in the current context; the queries neither mutate nor
+    // delete GL objects and the name pointers are NUL-terminated literals.
+    unsafe {
         let u_projection = (api.get_uniform_location)(program, b"u_projection\0".as_ptr().cast());
         let u_view = (api.get_uniform_location)(program, b"u_view\0".as_ptr().cast());
         let u_model = (api.get_uniform_location)(program, b"u_model\0".as_ptr().cast());
@@ -502,6 +548,15 @@ fn build_shader_program(
         } else {
             (-1, -1, -1, -1)
         };
+        let (u_bone, a_joints, a_weights) = if skinned {
+            (
+                (api.get_uniform_location)(program, b"u_bone\0".as_ptr().cast()),
+                (api.get_attrib_location)(program, b"a_joints\0".as_ptr().cast()),
+                (api.get_attrib_location)(program, b"a_weights\0".as_ptr().cast()),
+            )
+        } else {
+            (-1, -1, -1)
+        };
         let a_position = (api.get_attrib_location)(program, b"a_position\0".as_ptr().cast());
         let a_uv = (api.get_attrib_location)(program, b"a_uv\0".as_ptr().cast());
         let valid = u_projection >= 0
@@ -511,12 +566,15 @@ fn build_shader_program(
             && a_position >= 0
             && (!textured || (u_texture >= 0 && u_use_texture >= 0 && a_uv >= 0))
             && (!lit
-                || (u_light_dir >= 0 && u_light_color >= 0 && u_ambient >= 0 && a_normal >= 0));
+                || (u_light_dir >= 0 && u_light_color >= 0 && u_ambient >= 0 && a_normal >= 0))
+            && (!skinned || (u_bone >= 0 && a_joints >= 0 && a_weights >= 0));
         if !valid {
             (api.delete_program)(program);
-            return None;
+            return Err(format!(
+                "GLSL program '{source_name}' is missing required uniforms or attributes"
+            ));
         }
-        Some(GlShaderProgram {
+        Ok(GlShaderProgram {
             program,
             u_projection,
             u_view,
@@ -530,8 +588,33 @@ fn build_shader_program(
             a_position,
             a_uv,
             a_normal,
+            u_bone,
+            a_joints,
+            a_weights,
         })
     }
+}
+
+fn build_shader_program(
+    api: &ShaderApi,
+    source: &ShaderProgram,
+    textured: bool,
+    lit: bool,
+) -> Option<GlShaderProgram> {
+    build_shader_program_report(api, source, textured, lit, false).ok()
+}
+
+fn vertex_uniform_component_limit() -> c_int {
+    let mut components: c_int = 0;
+    // SAFETY: `glGetIntegerv` is a core OpenGL 1.1 query and the owning context is
+    // current while `ShaderState::load` constructs the renderer.
+    unsafe {
+        glGetIntegerv(
+            GL_MAX_VERTEX_UNIFORM_COMPONENTS,
+            ptr::addr_of_mut!(components),
+        );
+    }
+    components
 }
 
 impl ShaderState {
@@ -553,12 +636,63 @@ impl ShaderState {
             build_shader_program(&api, &standard_material_shader_lit(false), false, true);
         let lit_textured =
             build_shader_program(&api, &standard_material_shader_lit(true), true, true);
+        // Skinned lit programs require enough vertex uniform components for the whole
+        // matrix palette plus the fixed material/lighting uniforms.
+        let required_components = c_int::try_from(
+            SKINNED_MAX_JOINTS
+                .saturating_mul(16)
+                .saturating_add(SKINNED_UNIFORM_RESERVED_COMPONENTS),
+        )
+        .unwrap_or(c_int::MAX);
+        let mut skinned_untextured = None;
+        let mut skinned_textured = None;
+        let mut skinned_error = None;
+        let available_components = vertex_uniform_component_limit();
+        if available_components < required_components {
+            skinned_error = Some(format!(
+                "skinned shader pipeline requires {required_components} vertex uniform \
+                 components for a {SKINNED_MAX_JOINTS}-joint matrix palette but \
+                 GL_MAX_VERTEX_UNIFORM_COMPONENTS is {available_components}"
+            ));
+        } else {
+            match build_shader_program_report(
+                &api,
+                &standard_material_shader_skinned_lit(false),
+                false,
+                true,
+                true,
+            ) {
+                Ok(program) => match build_shader_program_report(
+                    &api,
+                    &standard_material_shader_skinned_lit(true),
+                    true,
+                    true,
+                    true,
+                ) {
+                    Ok(textured_program) => {
+                        skinned_untextured = Some(program);
+                        skinned_textured = Some(textured_program);
+                    }
+                    Err(error) => {
+                        // SAFETY: `program` belongs to the current context and is deleted once.
+                        unsafe {
+                            (api.delete_program)(program.program);
+                        }
+                        skinned_error = Some(error);
+                    }
+                },
+                Err(error) => skinned_error = Some(error),
+            }
+        }
         Some(Self {
             api,
             untextured,
             textured,
             lit_untextured,
             lit_textured,
+            skinned_untextured,
+            skinned_textured,
+            skinned_error,
         })
     }
 
@@ -574,6 +708,12 @@ impl ShaderState {
                 (self.api.delete_program)(program.program);
             }
             if let Some(program) = self.lit_textured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.skinned_untextured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.skinned_textured.as_ref() {
                 (self.api.delete_program)(program.program);
             }
         }
@@ -1257,12 +1397,125 @@ fn render_ui_batches(
     Ok(())
 }
 
+/// Precomputed flat client-side arrays for GPU linear blend skinning.
+///
+/// Built once during `upload_skinned_mesh`; the draw path reads these slices directly so a
+/// successful `DrawSkinned` submission performs no heap allocations. Unused influence
+/// slots carry joint `0.0` and weight `0.0` so the shader never fetches an unintended bone.
+#[derive(Debug)]
+struct SkinnedMeshData {
+    positions: Vec<f32>,
+    uvs: Vec<f32>,
+    normals: Vec<f32>,
+    joints: Vec<f32>,
+    weights: Vec<f32>,
+    indices: Vec<u32>,
+    max_joint_used: u16,
+}
+
+/// Column-major joint palette matrices (`16 * joint_count` floats) and fixed joint count.
+#[derive(Debug)]
+struct PaletteData {
+    matrices: Vec<f32>,
+    joint_count: usize,
+}
+
+fn build_skinned_mesh_data(
+    mesh: &MeshAsset,
+    weights: &[SkinWeights],
+) -> Result<SkinnedMeshData, String> {
+    validate_skinned_mesh(mesh, weights)?;
+    let vertex_count = mesh.vertices.len();
+    let normals = mesh
+        .normals()
+        .filter(|normals| normals.len() == vertex_count)
+        .ok_or_else(|| "skinned mesh requires one normal per vertex".to_string())?;
+    let mut positions = Vec::with_capacity(vertex_count.saturating_mul(3));
+    let mut uvs = Vec::with_capacity(vertex_count.saturating_mul(2));
+    let mut normal_values = Vec::with_capacity(vertex_count.saturating_mul(3));
+    let mut joints = Vec::with_capacity(vertex_count.saturating_mul(4));
+    let mut weight_values = Vec::with_capacity(vertex_count.saturating_mul(4));
+    for (vertex, entry) in mesh.vertices.iter().zip(weights) {
+        positions.extend_from_slice(&vertex.position);
+        uvs.extend_from_slice(&vertex.uv);
+        for (&joint, &weight) in entry.joints.iter().zip(entry.weights.iter()) {
+            joints.push(if weight > 0.0 { f32::from(joint) } else { 0.0 });
+            weight_values.push(weight);
+        }
+    }
+    for normal in normals {
+        normal_values.extend_from_slice(normal);
+    }
+    Ok(SkinnedMeshData {
+        positions,
+        uvs,
+        normals: normal_values,
+        joints,
+        weights: weight_values,
+        indices: mesh.indices.clone(),
+        max_joint_used: skinned_max_joint_used(weights),
+    })
+}
+
+/// Convert a `Motor` palette to tightly packed column-major matrices for upload.
+fn palette_motor_to_matrices(palette: &[Motor]) -> Result<Vec<f32>, String> {
+    if palette.is_empty() || palette.len() > SKINNED_MAX_JOINTS {
+        return Err(format!(
+            "skinned palette joint count {} must be in 1..={SKINNED_MAX_JOINTS}",
+            palette.len()
+        ));
+    }
+    let mut matrices = Vec::with_capacity(palette.len().saturating_mul(16));
+    for (index, motor) in palette.iter().enumerate() {
+        let matrix = motor_to_palette_matrix(motor, index)?;
+        matrices.extend_from_slice(&matrix);
+    }
+    Ok(matrices)
+}
+
+/// Transactionally overwrite `out` with the converted palette matrices.
+///
+/// All conversions are staged in a fixed stack buffer before copying, so an invalid motor
+/// leaves the previous palette untouched and an update never allocates.
+fn write_palette_matrices(palette: &[Motor], out: &mut [f32]) -> Result<(), String> {
+    if palette.is_empty() || palette.len() > SKINNED_MAX_JOINTS {
+        return Err(format!(
+            "skinned palette joint count {} must be in 1..={SKINNED_MAX_JOINTS}",
+            palette.len()
+        ));
+    }
+    let expected = palette
+        .len()
+        .checked_mul(16)
+        .ok_or_else(|| "skinned palette float count overflows usize".to_string())?;
+    if out.len() != expected {
+        return Err(format!(
+            "skinned palette buffer holds {} floats but {} joints require {expected}",
+            out.len(),
+            palette.len()
+        ));
+    }
+    let mut staged = [0.0_f32; SKINNED_MAX_JOINTS * 16];
+    for (index, motor) in palette.iter().enumerate() {
+        let matrix = motor_to_palette_matrix(motor, index)?;
+        let start = index.saturating_mul(16);
+        let destination = staged
+            .get_mut(start..start + 16)
+            .ok_or_else(|| "skinned palette joint index exceeds staging buffer".to_string())?;
+        destination.copy_from_slice(&matrix);
+    }
+    out.copy_from_slice(&staged[..expected]);
+    Ok(())
+}
+
 /// Renderer state shared by WGL and GLX contexts. Native context objects stay in the
 /// platform modules; the `unsafe` calls inside this type are valid while that context is
 /// current on the calling thread.
 pub struct GlRenderer {
     viewport: [u32; 2],
     meshes: BTreeMap<ResourceHandle, MeshAsset>,
+    skinned_meshes: BTreeMap<ResourceHandle, SkinnedMeshData>,
+    palettes: BTreeMap<ResourceHandle, PaletteData>,
     textures: BTreeMap<ResourceHandle, u32>,
     materials: BTreeMap<ResourceHandle, Material>,
     render_targets: BTreeMap<ResourceHandle, GlRenderTarget>,
@@ -1293,6 +1546,8 @@ impl GlRenderer {
         Self {
             viewport: [1, 1],
             meshes: BTreeMap::new(),
+            skinned_meshes: BTreeMap::new(),
+            palettes: BTreeMap::new(),
             textures: BTreeMap::new(),
             materials: BTreeMap::new(),
             render_targets: BTreeMap::new(),
@@ -1589,6 +1844,8 @@ impl GlRenderer {
         }
         self.bound_target = None;
         self.meshes.clear();
+        self.skinned_meshes.clear();
+        self.palettes.clear();
         self.textures.clear();
         self.materials.clear();
         self.render_targets.clear();
@@ -1722,6 +1979,150 @@ impl Renderer for GlRenderer {
                             glBindTexture(GL_TEXTURE_2D, 0);
                         }
                     }
+                    DrawCommand::DrawSkinned {
+                        mesh,
+                        material,
+                        model,
+                        index_count,
+                        palette,
+                    } => {
+                        let mesh_data = self
+                            .skinned_meshes
+                            .get(&mesh)
+                            .ok_or_else(|| format!("unknown skinned mesh handle {mesh:?}"))?;
+                        let material_data = self
+                            .materials
+                            .get(&material)
+                            .ok_or_else(|| format!("unknown material handle {material:?}"))?;
+                        let palette_data = self
+                            .palettes
+                            .get(&palette)
+                            .ok_or_else(|| format!("unknown skinned palette handle {palette:?}"))?;
+                        let count = index_count as usize;
+                        if count == 0 || count > mesh_data.indices.len() {
+                            return Err("draw index count is out of range".into());
+                        }
+                        if usize::from(mesh_data.max_joint_used) >= palette_data.joint_count {
+                            return Err(format!(
+                                "skinned palette has {} joints but mesh uses joint {}",
+                                palette_data.joint_count, mesh_data.max_joint_used
+                            ));
+                        }
+                        let texture = match material_data.texture {
+                            Some(handle) => Some(
+                                *self
+                                    .textures
+                                    .get(&handle)
+                                    .ok_or_else(|| format!("unknown texture handle {handle:?}"))?,
+                            ),
+                            None => None,
+                        };
+                        let shaders = self
+                            .shaders
+                            .as_ref()
+                            .ok_or_else(|| "shader pipeline is unavailable".to_string())?;
+                        let program = if texture.is_some() {
+                            shaders.skinned_textured.as_ref()
+                        } else {
+                            shaders.skinned_untextured.as_ref()
+                        };
+                        let Some(program) = program else {
+                            return Err(shaders.skinned_error.clone().unwrap_or_else(|| {
+                                "skinned shader programs are unavailable".to_string()
+                            }));
+                        };
+                        let api = &shaders.api;
+                        let draw_count = c_int::try_from(count)
+                            .map_err(|_| "draw index count is too large".to_string())?;
+                        let joint_count = c_int::try_from(palette_data.joint_count)
+                            .map_err(|_| "skinned palette joint count is too large".to_string())?;
+                        self.bind_shader_draw_state(
+                            api,
+                            program,
+                            material_data,
+                            &model,
+                            texture,
+                            true,
+                        );
+                        (api.uniform_matrix_4fv)(
+                            program.u_bone,
+                            joint_count,
+                            0,
+                            palette_data.matrices.as_ptr(),
+                        );
+                        let position_location = program.a_position as u32;
+                        let normal_location = program.a_normal as u32;
+                        let joints_location = program.a_joints as u32;
+                        let weights_location = program.a_weights as u32;
+                        (api.enable_vertex_attrib_array)(position_location);
+                        (api.vertex_attrib_pointer)(
+                            position_location,
+                            3,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            mesh_data.positions.as_ptr().cast::<c_void>(),
+                        );
+                        (api.enable_vertex_attrib_array)(normal_location);
+                        (api.vertex_attrib_pointer)(
+                            normal_location,
+                            3,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            mesh_data.normals.as_ptr().cast::<c_void>(),
+                        );
+                        (api.enable_vertex_attrib_array)(joints_location);
+                        (api.vertex_attrib_pointer)(
+                            joints_location,
+                            4,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            mesh_data.joints.as_ptr().cast::<c_void>(),
+                        );
+                        (api.enable_vertex_attrib_array)(weights_location);
+                        (api.vertex_attrib_pointer)(
+                            weights_location,
+                            4,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            mesh_data.weights.as_ptr().cast::<c_void>(),
+                        );
+                        let uv_location = if program.a_uv >= 0 {
+                            let location = program.a_uv as u32;
+                            (api.enable_vertex_attrib_array)(location);
+                            (api.vertex_attrib_pointer)(
+                                location,
+                                2,
+                                GL_FLOAT,
+                                0,
+                                0,
+                                mesh_data.uvs.as_ptr().cast::<c_void>(),
+                            );
+                            Some(location)
+                        } else {
+                            None
+                        };
+                        (api.draw_elements)(
+                            GL_TRIANGLES,
+                            draw_count,
+                            GL_UNSIGNED_INT,
+                            mesh_data.indices.as_ptr().cast::<c_void>(),
+                        );
+                        if let Some(location) = uv_location {
+                            (api.disable_vertex_attrib_array)(location);
+                        }
+                        (api.disable_vertex_attrib_array)(weights_location);
+                        (api.disable_vertex_attrib_array)(joints_location);
+                        (api.disable_vertex_attrib_array)(normal_location);
+                        (api.disable_vertex_attrib_array)(position_location);
+                        if texture.is_some() {
+                            glBindTexture(GL_TEXTURE_2D, 0);
+                        }
+                        (api.use_program)(0);
+                    }
                 }
             }
         }
@@ -1779,6 +2180,59 @@ impl Renderer for GlRenderer {
         }
         self.meshes.insert(handle, mesh.clone());
         Ok(())
+    }
+
+    fn upload_skinned_mesh(
+        &mut self,
+        handle: ResourceHandle,
+        mesh: &MeshAsset,
+        weights: &[SkinWeights],
+    ) -> Result<(), String> {
+        if self.skinned_meshes.contains_key(&handle) {
+            return Err("skinned mesh handle is already uploaded".into());
+        }
+        let data = build_skinned_mesh_data(mesh, weights)?;
+        self.skinned_meshes.insert(handle, data);
+        Ok(())
+    }
+
+    fn upload_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        if self.palettes.contains_key(&handle) {
+            return Err("skinned palette handle is already uploaded".into());
+        }
+        let joint_count = palette.len();
+        let matrices = palette_motor_to_matrices(palette)?;
+        self.palettes.insert(
+            handle,
+            PaletteData {
+                matrices,
+                joint_count,
+            },
+        );
+        Ok(())
+    }
+
+    fn update_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        let data = self
+            .palettes
+            .get_mut(&handle)
+            .ok_or_else(|| format!("unknown skinned palette handle {handle:?}"))?;
+        if palette.len() != data.joint_count {
+            return Err(format!(
+                "skinned palette update joint count {} does not match uploaded joint count {}",
+                palette.len(),
+                data.joint_count
+            ));
+        }
+        write_palette_matrices(palette, &mut data.matrices)
     }
 
     fn upload_texture(
@@ -1904,6 +2358,8 @@ impl Renderer for GlRenderer {
 
     fn release_resource(&mut self, handle: ResourceHandle) -> Result<(), String> {
         let mesh = self.meshes.remove(&handle).is_some();
+        let skinned_mesh = self.skinned_meshes.remove(&handle).is_some();
+        let palette = self.palettes.remove(&handle).is_some();
         let material = self.materials.remove(&handle).is_some();
         let texture = self.textures.remove(&handle);
         if let Some(id) = texture {
@@ -1919,7 +2375,13 @@ impl Renderer for GlRenderer {
         if let Some(target) = render_target.as_ref() {
             self.delete_target_objects(target);
         }
-        if mesh || material || texture.is_some() || render_target.is_some() {
+        if mesh
+            || skinned_mesh
+            || palette
+            || material
+            || texture.is_some()
+            || render_target.is_some()
+        {
             Ok(())
         } else {
             Err(format!("unknown resource handle {handle:?}"))
@@ -2158,5 +2620,125 @@ mod tests {
             error.contains("invalid UI atlas 1"),
             "unexpected error: {error}"
         );
+    }
+
+    fn skinned_mesh(with_normals: bool) -> MeshAsset {
+        let mesh = MeshAsset::new(
+            vec![
+                crate::assets::Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                crate::assets::Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                crate::assets::Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap();
+        if with_normals {
+            mesh.with_normals(vec![[0.0, 0.0, 1.0]; 3]).unwrap()
+        } else {
+            mesh
+        }
+    }
+
+    fn huge_translation_motor() -> Motor {
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = 1.0;
+        coeffs[9] = 2.0e38;
+        Motor::from_multivector(crate::ga::Pga3d::from_coefficients(coeffs).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn palette_motor_to_matrices_packs_column_major_matrices() {
+        let identity_flat = palette_motor_to_matrices(&[Motor::identity()]).unwrap();
+        assert_eq!(identity_flat, crate::render::identity().to_vec());
+
+        let translation = Motor::translation(1.5, -2.0, 3.25).unwrap();
+        let rotation = Motor::rotation([0.0, 1.0, 0.0], 0.5).unwrap();
+        let composed = translation.compose(&rotation).unwrap();
+        let palette = [translation, composed];
+        let flat = palette_motor_to_matrices(&palette).unwrap();
+        assert_eq!(flat.len(), 32);
+        for (slot, motor) in palette.iter().enumerate() {
+            let expected = motor.to_matrix().unwrap();
+            assert_eq!(&flat[slot * 16..(slot + 1) * 16], expected.as_slice());
+        }
+        assert_eq!([flat[12], flat[13], flat[14]], [1.5, -2.0, 3.25]);
+    }
+
+    #[test]
+    fn palette_conversion_rejects_invalid_and_update_is_transactional() {
+        assert!(palette_motor_to_matrices(&[]).is_err());
+        let too_many = vec![Motor::identity(); SKINNED_MAX_JOINTS + 1];
+        assert!(palette_motor_to_matrices(&too_many).is_err());
+        let huge = huge_translation_motor();
+        assert!(palette_motor_to_matrices(&[Motor::identity(), huge]).is_err());
+
+        let valid = [
+            Motor::identity(),
+            Motor::translation(1.0, 2.0, 3.0).unwrap(),
+        ];
+        let mut buffer = palette_motor_to_matrices(&valid).unwrap();
+        let before = buffer.clone();
+        assert!(write_palette_matrices(&[Motor::identity(), huge], &mut buffer).is_err());
+        assert_eq!(buffer, before);
+        assert!(write_palette_matrices(&valid[..1], &mut buffer).is_err());
+        assert_eq!(buffer, before);
+
+        let updated = [
+            Motor::translation(-1.0, 0.5, 2.0).unwrap(),
+            Motor::identity(),
+        ];
+        write_palette_matrices(&updated, &mut buffer).unwrap();
+        assert_eq!(buffer.len(), 32);
+        assert_eq!([buffer[12], buffer[13], buffer[14]], [-1.0, 0.5, 2.0]);
+        assert_eq!(&buffer[16..], &crate::render::identity()[..]);
+    }
+
+    #[test]
+    fn skinned_mesh_data_builds_flat_attributes_and_zeros_unused_slots() {
+        let mesh = skinned_mesh(true);
+        let weights = [
+            SkinWeights::rigid(1),
+            SkinWeights::canonicalize(&[(0, 0.5), (2, 0.5)]).unwrap(),
+            SkinWeights::rigid(0),
+        ];
+        let data = build_skinned_mesh_data(&mesh, &weights).unwrap();
+        assert_eq!(data.positions.len(), 9);
+        assert_eq!(data.uvs.len(), 6);
+        assert_eq!(data.normals.len(), 9);
+        assert_eq!(data.joints.len(), 12);
+        assert_eq!(data.weights.len(), 12);
+        assert_eq!(data.indices, vec![0, 1, 2]);
+        assert_eq!(data.max_joint_used, 2);
+        assert_eq!(&data.joints[0..4], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&data.weights[0..4], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&data.joints[4..8], &[0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(data.weights[4], 0.5);
+        assert_eq!(data.weights[5], 0.5);
+        assert_eq!(&data.joints[8..12], &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&data.normals[0..3], &[0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn skinned_mesh_validation_rejects_bad_geometry_and_normals() {
+        let weights = vec![SkinWeights::rigid(0); 3];
+        let no_normals = skinned_mesh(false);
+        assert!(build_skinned_mesh_data(&no_normals, &weights)
+            .unwrap_err()
+            .contains("normal"));
+
+        let mut bad_index = skinned_mesh(true);
+        bad_index.indices = vec![0, 1, 5];
+        assert!(build_skinned_mesh_data(&bad_index, &weights)
+            .unwrap_err()
+            .contains("index"));
+        assert!(build_skinned_mesh_data(&skinned_mesh(true), &weights[..2])
+            .unwrap_err()
+            .contains("weight entries"));
+
+        let mut bad_weights = weights;
+        bad_weights[2] = SkinWeights::rigid(64);
+        assert!(build_skinned_mesh_data(&skinned_mesh(true), &bad_weights)
+            .unwrap_err()
+            .contains("vertex 2"));
     }
 }

@@ -743,6 +743,31 @@ impl Renderer for GlxContext {
         self.gl.upload_mesh(handle, mesh)
     }
 
+    fn upload_skinned_mesh(
+        &mut self,
+        handle: ResourceHandle,
+        mesh: &MeshAsset,
+        weights: &[crate::skinning::SkinWeights],
+    ) -> Result<(), String> {
+        self.gl.upload_skinned_mesh(handle, mesh, weights)
+    }
+
+    fn upload_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[crate::ga::Motor],
+    ) -> Result<(), String> {
+        self.gl.upload_skinned_palette(handle, palette)
+    }
+
+    fn update_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[crate::ga::Motor],
+    ) -> Result<(), String> {
+        self.gl.update_skinned_palette(handle, palette)
+    }
+
     fn upload_texture(
         &mut self,
         handle: ResourceHandle,

@@ -11,14 +11,30 @@ use std::sync::Arc;
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::audio::{AudioBuffer, AudioCallback, AudioDevice, AudioSpec};
 use crate::audio_nodes::AudioProcessor;
+use crate::ga::Motor;
 use crate::game::{GameApplication, GameHost, GameLoop};
 use crate::input::{InputBackend, InputEvent};
 use crate::platform::{
     AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
 };
 use crate::profile::AudioStatsCell;
-use crate::render::{CommandBuffer, DrawCommand, Material, RenderScene, Renderer};
+use crate::render::{
+    skinned_max_joint_used, validate_skinned_mesh, validate_skinned_palette, CommandBuffer,
+    DrawCommand, Material, RenderScene, Renderer,
+};
 use crate::resource::ResourceHandle;
+use crate::skinning::SkinWeights;
+
+#[derive(Clone, Copy, Debug)]
+struct HeadlessSkinnedMesh {
+    index_count: usize,
+    max_joint_used: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HeadlessPalette {
+    joint_count: usize,
+}
 
 /// Records every renderer call in submission order so tests can assert on frame structure.
 #[derive(Clone, Debug, Default)]
@@ -31,6 +47,8 @@ pub struct HeadlessRenderer {
     released: BTreeSet<ResourceHandle>,
     materials: BTreeMap<ResourceHandle, Material>,
     render_targets: BTreeMap<ResourceHandle, [u32; 2]>,
+    skinned_meshes: BTreeMap<ResourceHandle, HeadlessSkinnedMesh>,
+    palettes: BTreeMap<ResourceHandle, HeadlessPalette>,
 }
 
 impl HeadlessRenderer {
@@ -61,6 +79,8 @@ impl HeadlessRenderer {
         self.released.clear();
         self.materials.clear();
         self.render_targets.clear();
+        self.skinned_meshes.clear();
+        self.palettes.clear();
     }
 
     #[must_use]
@@ -116,6 +136,38 @@ impl Renderer for HeadlessRenderer {
                         }
                     }
                 }
+                DrawCommand::DrawSkinned {
+                    mesh,
+                    material,
+                    index_count,
+                    palette,
+                    ..
+                } => {
+                    let mesh_data = self.skinned_meshes.get(mesh).ok_or_else(|| {
+                        format!("skinned mesh handle {mesh:?} was never uploaded")
+                    })?;
+                    let material_data = self.materials.get(material).ok_or_else(|| {
+                        format!("material handle {material:?} was never uploaded")
+                    })?;
+                    if let Some(texture) = material_data.texture {
+                        if !self.uploaded.contains(&texture) {
+                            return Err(format!("texture handle {texture:?} was never uploaded"));
+                        }
+                    }
+                    let palette_data = self.palettes.get(palette).ok_or_else(|| {
+                        format!("skinned palette handle {palette:?} was never uploaded")
+                    })?;
+                    let count = *index_count as usize;
+                    if count == 0 || count > mesh_data.index_count {
+                        return Err("draw index count is out of range".into());
+                    }
+                    if usize::from(mesh_data.max_joint_used) >= palette_data.joint_count {
+                        return Err(format!(
+                            "skinned palette has {} joints but mesh uses joint {}",
+                            palette_data.joint_count, mesh_data.max_joint_used
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -144,6 +196,68 @@ impl Renderer for HeadlessRenderer {
         }
         self.uploaded.insert(handle);
         self.released.remove(&handle);
+        Ok(())
+    }
+
+    fn upload_skinned_mesh(
+        &mut self,
+        handle: ResourceHandle,
+        mesh: &MeshAsset,
+        weights: &[SkinWeights],
+    ) -> Result<(), String> {
+        if self.skinned_meshes.contains_key(&handle) {
+            return Err("skinned mesh handle is already uploaded".into());
+        }
+        validate_skinned_mesh(mesh, weights)?;
+        self.skinned_meshes.insert(
+            handle,
+            HeadlessSkinnedMesh {
+                index_count: mesh.indices.len(),
+                max_joint_used: skinned_max_joint_used(weights),
+            },
+        );
+        self.uploaded.insert(handle);
+        self.released.remove(&handle);
+        Ok(())
+    }
+
+    fn upload_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        if self.palettes.contains_key(&handle) {
+            return Err("skinned palette handle is already uploaded".into());
+        }
+        validate_skinned_palette(palette)?;
+        self.palettes.insert(
+            handle,
+            HeadlessPalette {
+                joint_count: palette.len(),
+            },
+        );
+        self.uploaded.insert(handle);
+        self.released.remove(&handle);
+        Ok(())
+    }
+
+    fn update_skinned_palette(
+        &mut self,
+        handle: ResourceHandle,
+        palette: &[Motor],
+    ) -> Result<(), String> {
+        let data = self
+            .palettes
+            .get_mut(&handle)
+            .ok_or_else(|| format!("unknown skinned palette handle {handle:?}"))?;
+        if palette.len() != data.joint_count {
+            return Err(format!(
+                "skinned palette update joint count {} does not match uploaded joint count {}",
+                palette.len(),
+                data.joint_count
+            ));
+        }
+        validate_skinned_palette(palette)?;
         Ok(())
     }
 
@@ -213,6 +327,8 @@ impl Renderer for HeadlessRenderer {
         }
         self.materials.remove(&handle);
         self.render_targets.remove(&handle);
+        self.skinned_meshes.remove(&handle);
+        self.palettes.remove(&handle);
         self.released.insert(handle);
         Ok(())
     }
@@ -222,6 +338,8 @@ impl Renderer for HeadlessRenderer {
         self.uploaded.clear();
         self.materials.clear();
         self.render_targets.clear();
+        self.skinned_meshes.clear();
+        self.palettes.clear();
         Ok(())
     }
 }
@@ -689,6 +807,35 @@ mod tests {
     use crate::nodes::register_core_kernels;
     use crate::{Connection, Executor, Graph, Node, Value};
 
+    fn skinned_test_mesh() -> MeshAsset {
+        MeshAsset::new(
+            vec![
+                crate::assets::Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                crate::assets::Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                crate::assets::Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap()
+        .with_normals(vec![[0.0, 0.0, 1.0]; 3])
+        .unwrap()
+    }
+
+    fn skinned_test_draw(
+        mesh: ResourceHandle,
+        material: ResourceHandle,
+        palette: ResourceHandle,
+        index_count: u32,
+    ) -> DrawCommand {
+        DrawCommand::DrawSkinned {
+            mesh,
+            material,
+            model: crate::render::identity(),
+            index_count,
+            palette,
+        }
+    }
+
     #[test]
     fn headless_platform_runs_native_host_end_to_end() {
         let platform = HeadlessPlatform::new(4).unwrap();
@@ -1055,6 +1202,111 @@ mod tests {
         assert!(renderer.is_released(texture));
         renderer.begin_frame([64, 64]).unwrap();
         assert!(renderer.submit(&[draw]).is_err());
+    }
+
+    #[test]
+    fn headless_renderer_validates_and_accepts_skinned_draws() {
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let palette = arena.insert(()).unwrap();
+        let mesh_data = skinned_test_mesh();
+        let weights = vec![SkinWeights::rigid(1); 3];
+
+        let bad_handle = arena.insert(()).unwrap();
+        assert!(renderer
+            .upload_skinned_mesh(bad_handle, &mesh_data, &weights[..2])
+            .is_err());
+        assert!(!renderer.is_uploaded(bad_handle));
+        renderer
+            .upload_skinned_mesh(mesh, &mesh_data, &weights)
+            .unwrap();
+        assert!(renderer
+            .upload_skinned_mesh(mesh, &mesh_data, &weights)
+            .is_err());
+        renderer
+            .upload_skinned_palette(palette, &[Motor::identity(); 2])
+            .unwrap();
+        assert!(renderer
+            .upload_skinned_palette(palette, &[Motor::identity(); 2])
+            .is_err());
+        renderer
+            .upload_material(material, &Material::new([1.0; 4]).unwrap())
+            .unwrap();
+
+        let draw = skinned_test_draw(mesh, material, palette, 3);
+        renderer.begin_frame([64, 64]).unwrap();
+        renderer.submit(std::slice::from_ref(&draw)).unwrap();
+        assert_eq!(renderer.commands().len(), 1);
+        assert!(matches!(
+            renderer.commands()[0],
+            DrawCommand::DrawSkinned { index_count: 3, .. }
+        ));
+        renderer.end_frame().unwrap();
+    }
+
+    #[test]
+    fn headless_renderer_rejects_invalid_skinned_draws_and_palette_updates() {
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let palette = arena.insert(()).unwrap();
+        let small_palette = arena.insert(()).unwrap();
+        let missing = arena.insert(()).unwrap();
+        let weights = vec![SkinWeights::rigid(1); 3];
+        renderer
+            .upload_skinned_mesh(mesh, &skinned_test_mesh(), &weights)
+            .unwrap();
+        renderer
+            .upload_skinned_palette(palette, &[Motor::identity(); 2])
+            .unwrap();
+        renderer
+            .upload_skinned_palette(small_palette, &[Motor::identity()])
+            .unwrap();
+        renderer
+            .upload_material(material, &Material::new([1.0; 4]).unwrap())
+            .unwrap();
+
+        renderer.begin_frame([64, 64]).unwrap();
+        assert!(renderer
+            .submit(&[skinned_test_draw(missing, material, palette, 3)])
+            .is_err());
+        assert!(renderer
+            .submit(&[skinned_test_draw(mesh, missing, palette, 3)])
+            .is_err());
+        assert!(renderer
+            .submit(&[skinned_test_draw(mesh, material, small_palette, 3)])
+            .is_err());
+        assert!(renderer
+            .submit(&[skinned_test_draw(mesh, material, palette, 0)])
+            .is_err());
+        assert!(renderer
+            .submit(&[skinned_test_draw(mesh, material, palette, 4)])
+            .is_err());
+        assert!(renderer.commands().is_empty());
+        renderer.end_frame().unwrap();
+
+        assert!(renderer
+            .update_skinned_palette(palette, &[Motor::identity(); 3])
+            .is_err());
+        renderer
+            .update_skinned_palette(
+                palette,
+                &[
+                    Motor::identity(),
+                    Motor::translation(0.5, 0.0, 0.0).unwrap(),
+                ],
+            )
+            .unwrap();
+        assert!(renderer
+            .update_skinned_palette(missing, &[Motor::identity()])
+            .is_err());
+        renderer.release_resource(palette).unwrap();
+        assert!(renderer.is_released(palette));
+        renderer.release_all().unwrap();
+        assert!(renderer.is_released(mesh));
     }
 
     struct Tone;

@@ -15,6 +15,13 @@ pub const MAX_SHADER_SOURCE_BYTES: usize = 256 * 1024;
 /// GLSL versions accepted by [`ShaderProgram::validate`].
 pub const SUPPORTED_VERSIONS: [u32; 2] = [110, 120];
 
+/// Initial bounded Joint limit of the GLSL 120 skinning matrix palette.
+///
+/// Must equal [`crate::skeleton::MAX_JOINTS`]; a unit test verifies the equality. This is a
+/// bounded first-stage limit with typed rejection, not an architectural ceiling: larger
+/// skeletons require the UBO or texture palette extension (T-076).
+pub const SKINNED_MAX_JOINTS: usize = 64;
+
 /// Errors produced by shader validation, reflection, and library registration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShaderError {
@@ -457,6 +464,70 @@ void main() {
     float diff = max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0);
     color.rgb *= u_ambient + diff * u_light_color;
     gl_FragColor = color;
+}
+";
+
+/// Build the deterministic GLSL 120 lit skinned standard material program.
+///
+/// The program extends [`standard_material_shader_lit`] with linear blend skinning (LBS)
+/// driven by per-vertex characteristics `a_joints` and `a_weights` (`vec4`, up to four
+/// influences) and a matrix palette `uniform mat4 u_bone[64]` declared as
+/// [`SKINNED_MAX_JOINTS`] matrices. Skinning runs in model/actor space before the model
+/// transform: positions are blended as `Σ w_i * u_bone[joint_i] * vec4(a_position, 1.0)`,
+/// normals as `Σ w_i * mat3(u_bone[joint_i]) * a_normal` (normalised with a finite
+/// fallback for zero-length blends), and `u_model` is applied exactly once in both the
+/// normal (`mat3(u_model)`) and clip position (`u_projection * u_view * u_model`). Joint
+/// indices are clamped to the palette range so malformed vertex attributes cannot cause
+/// out-of-bounds uniform fetches. Fragment lighting and texture handling are identical to
+/// [`standard_material_shader_lit`]. The names are `standard_skinned_lit_untextured` and
+/// `standard_skinned_lit_textured`.
+#[must_use]
+pub fn standard_material_shader_skinned_lit(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        ("standard_skinned_lit_textured", LIT_TEXTURED_FRAGMENT)
+    } else {
+        ("standard_skinned_lit_untextured", LIT_UNTEXTURED_FRAGMENT)
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: SKINNED_LIT_VERTEX.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+const SKINNED_LIT_VERTEX: &str = "\
+#version 120
+attribute vec3 a_position;
+attribute vec2 a_uv;
+attribute vec3 a_normal;
+attribute vec4 a_joints;
+attribute vec4 a_weights;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+uniform mat4 u_bone[64];
+varying vec2 v_uv;
+varying vec3 v_normal;
+void main() {
+    v_uv = a_uv;
+    mat4 m0 = u_bone[int(clamp(a_joints.x, 0.0, 63.0))];
+    mat4 m1 = u_bone[int(clamp(a_joints.y, 0.0, 63.0))];
+    mat4 m2 = u_bone[int(clamp(a_joints.z, 0.0, 63.0))];
+    mat4 m3 = u_bone[int(clamp(a_joints.w, 0.0, 63.0))];
+    vec4 rest = vec4(a_position, 1.0);
+    vec4 skinned = a_weights.x * (m0 * rest)
+        + a_weights.y * (m1 * rest)
+        + a_weights.z * (m2 * rest)
+        + a_weights.w * (m3 * rest);
+    vec3 blended_normal = a_weights.x * (mat3(m0) * a_normal)
+        + a_weights.y * (mat3(m1) * a_normal)
+        + a_weights.z * (mat3(m2) * a_normal)
+        + a_weights.w * (mat3(m3) * a_normal);
+    vec3 skinned_normal = length(blended_normal) > 1e-6
+        ? normalize(blended_normal)
+        : vec3(0.0, 1.0, 0.0);
+    v_normal = mat3(u_model) * skinned_normal;
+    gl_Position = u_projection * u_view * u_model * vec4(skinned.xyz, 1.0);
 }
 ";
 
@@ -1313,6 +1384,156 @@ void main() {
                 ("u_use_texture".to_owned(), ShaderUniformKind::Int),
                 ("u_view".to_owned(), ShaderUniformKind::Mat4),
             ]
+        );
+    }
+
+    #[test]
+    fn skinned_lit_shaders_validate_reflect_and_match_limits() {
+        assert_eq!(SKINNED_MAX_JOINTS, 64);
+        assert_eq!(SKINNED_MAX_JOINTS, crate::skeleton::MAX_JOINTS);
+
+        let untextured = standard_material_shader_skinned_lit(false);
+        assert_eq!(untextured.name, "standard_skinned_lit_untextured");
+        untextured.validate().unwrap();
+        let reflection = untextured.reflect().unwrap();
+        assert_eq!(
+            reflection.attributes,
+            vec![
+                "a_joints".to_owned(),
+                "a_normal".to_owned(),
+                "a_position".to_owned(),
+                "a_uv".to_owned(),
+                "a_weights".to_owned(),
+            ]
+        );
+        assert_eq!(
+            reflection.uniforms,
+            vec![
+                "u_albedo".to_owned(),
+                "u_ambient".to_owned(),
+                "u_bone".to_owned(),
+                "u_light_color".to_owned(),
+                "u_light_dir".to_owned(),
+                "u_model".to_owned(),
+                "u_projection".to_owned(),
+                "u_view".to_owned(),
+            ]
+        );
+        assert_eq!(
+            reflection.uniform_kind("u_bone"),
+            Some(ShaderUniformKind::Mat4)
+        );
+        assert_eq!(
+            reflection.uniform_kind("a_weights"),
+            None,
+            "attributes are not uniforms"
+        );
+
+        let textured = standard_material_shader_skinned_lit(true);
+        assert_eq!(textured.name, "standard_skinned_lit_textured");
+        textured.validate().unwrap();
+        let textured_reflection = textured.reflect().unwrap();
+        assert_eq!(
+            textured_reflection.attributes, reflection.attributes,
+            "textured and untextured skinned variants share attributes"
+        );
+        assert_eq!(
+            textured_reflection.uniforms,
+            vec![
+                "u_albedo".to_owned(),
+                "u_ambient".to_owned(),
+                "u_bone".to_owned(),
+                "u_light_color".to_owned(),
+                "u_light_dir".to_owned(),
+                "u_model".to_owned(),
+                "u_projection".to_owned(),
+                "u_texture".to_owned(),
+                "u_use_texture".to_owned(),
+                "u_view".to_owned(),
+            ]
+        );
+        assert!(textured.fragment.contains("texture2D(u_texture, v_uv)"));
+        assert!(textured.fragment.contains("u_use_texture != 0"));
+        assert!(!untextured.fragment.contains("texture2D"));
+        assert!(!untextured.fragment.contains("u_texture"));
+        assert_eq!(
+            untextured.vertex, textured.vertex,
+            "both skinned variants share the LBS vertex stage"
+        );
+        assert_ne!(untextured.fragment, textured.fragment);
+    }
+
+    #[test]
+    fn skinned_lit_vertex_shader_implements_lbs_in_model_space() {
+        let program = standard_material_shader_skinned_lit(false);
+        assert_eq!(program.vertex.matches("#version 120").count(), 1);
+        assert!(!program.vertex.contains("#version 330"));
+        assert!(!program.fragment.contains("#version 330"));
+        assert!(program.vertex.contains("attribute vec3 a_position;"));
+        assert!(program.vertex.contains("attribute vec2 a_uv;"));
+        assert!(program.vertex.contains("attribute vec3 a_normal;"));
+        assert!(program.vertex.contains("attribute vec4 a_joints;"));
+        assert!(program.vertex.contains("attribute vec4 a_weights;"));
+        assert!(program.vertex.contains("uniform mat4 u_bone[64];"));
+        assert!(program.vertex.contains("uniform mat4 u_projection;"));
+        assert!(program.vertex.contains("uniform mat4 u_view;"));
+        assert!(program.vertex.contains("uniform mat4 u_model;"));
+        assert!(program.vertex.contains("mat3(m0) * a_normal"));
+        assert!(program.vertex.contains("length(blended_normal) > 1e-6"));
+        assert!(program.vertex.contains("? normalize(blended_normal)"));
+        assert!(program.vertex.contains(": vec3(0.0, 1.0, 0.0);"));
+        assert!(program
+            .vertex
+            .contains("v_normal = mat3(u_model) * skinned_normal;"));
+        assert!(program
+            .vertex
+            .contains("gl_Position = u_projection * u_view * u_model * vec4(skinned.xyz, 1.0);"));
+        assert!(program
+            .fragment
+            .contains("normalize(v_normal), normalize(u_light_dir)"));
+        assert!(program
+            .fragment
+            .contains("color.rgb *= u_ambient + diff * u_light_color;"));
+    }
+
+    #[test]
+    fn skinned_lit_shaders_are_deterministic_and_unique_in_library() {
+        assert_eq!(
+            standard_material_shader_skinned_lit(false),
+            standard_material_shader_skinned_lit(false)
+        );
+        assert_eq!(
+            standard_material_shader_skinned_lit(true),
+            standard_material_shader_skinned_lit(true)
+        );
+        let mut library = ShaderLibrary::new();
+        for program in [
+            standard_material_shader(false),
+            standard_material_shader(true),
+            standard_material_shader_lit(false),
+            standard_material_shader_lit(true),
+            standard_material_shader_skinned_lit(false),
+            standard_material_shader_skinned_lit(true),
+        ] {
+            library.register(program).unwrap();
+        }
+        assert_eq!(
+            library.names(),
+            vec![
+                "standard_lit_textured",
+                "standard_lit_untextured",
+                "standard_skinned_lit_textured",
+                "standard_skinned_lit_untextured",
+                "standard_textured",
+                "standard_untextured",
+            ]
+        );
+        let duplicate = library
+            .register(standard_material_shader_skinned_lit(false))
+            .unwrap_err();
+        assert_eq!(
+            duplicate,
+            ShaderError::DuplicateName("standard_skinned_lit_untextured".to_owned())
         );
     }
 
