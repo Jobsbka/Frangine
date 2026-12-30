@@ -35,6 +35,7 @@ pub mod audio_nodes;
 pub mod baking;
 pub mod cga;
 pub mod cga_deform;
+pub mod character_controller;
 pub mod collision3d;
 pub mod compress;
 pub mod dialogue;
