@@ -43,6 +43,10 @@ pub const CGA_EPSILON: f32 = 1e-5;
 pub const CGA_NULL_TOLERANCE: f32 = 1e-3;
 /// Tolerance for inside/on classification in normalized inner products.
 pub const CGA_CONTAINMENT_TOLERANCE: f32 = 1e-4;
+/// Default epsilon for forward ray/segment parameter comparisons (`t >= -eps`).
+pub const CGA_RAY_T_EPSILON: f32 = 1e-5;
+/// Epsilon for tangent/parallel discriminant and denominator classification.
+pub const CGA_INTERSECTION_EPSILON: f32 = 1e-5;
 
 /// Typed errors returned by CGA3D geometry operations.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +59,10 @@ pub enum CgaError {
     DegenerateSphere(&'static str),
     /// A plane is degenerate (zero/near-zero normal).
     DegeneratePlane,
+    /// A ray is degenerate (zero/non-finite direction or invalid origin).
+    DegenerateRay(&'static str),
+    /// A segment is degenerate (zero length or invalid endpoints).
+    DegenerateSegment(&'static str),
     /// A versor/motor is degenerate (non-finite or non-invertible).
     DegenerateVersor(&'static str),
     /// Radius is invalid (negative, NaN/inf, or not representable as requested).
@@ -82,6 +90,8 @@ impl fmt::Display for CgaError {
             Self::DegeneratePoint => f.write_str("вырожденная точка CGA"),
             Self::DegenerateSphere(ctx) => write!(f, "вырожденная сфера CGA ({ctx})"),
             Self::DegeneratePlane => f.write_str("вырожденная плоскость CGA"),
+            Self::DegenerateRay(ctx) => write!(f, "Вырожденный луч CGA ({ctx})"),
+            Self::DegenerateSegment(ctx) => write!(f, "Вырожденный отрезок CGA ({ctx})"),
             Self::DegenerateVersor(ctx) => write!(f, "вырожденный версор CGA ({ctx})"),
             Self::InvalidRadius(r) => write!(f, "недопустимый радиус CGA: {r}"),
             Self::InvalidFactor(v) => write!(f, "недопустимый коэффициент CGA: {v}"),
@@ -721,6 +731,660 @@ pub fn extract_circle_from_sphere_plane(s: &Cga3d, pl: &Cga3d) -> Result<CgaCirc
     }
 }
 
+/// A 3D ray with a finite origin and a normalized direction.
+///
+/// Contract: `direction` is always unit-length (normalized by [`CgaRay::new`]).
+/// Intersections are forward-only by default (`t >= 0`, with
+/// [`CGA_RAY_T_EPSILON`] tolerance for boundary classification).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CgaRay {
+    origin: [f32; 3],
+    direction: [f32; 3],
+}
+
+impl CgaRay {
+    /// Creates a ray and normalizes `direction`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgaError::NonFinite`] for NaN/Inf components and
+    /// [`CgaError::DegenerateRay`] for zero/near-zero direction.
+    pub fn new(origin: [f32; 3], direction: [f32; 3]) -> Result<Self, CgaError> {
+        let origin = ensure_finite3(origin, "ray.origin")?;
+        let direction = ensure_finite3(direction, "ray.direction")?;
+        let n = euclidean_norm(direction)?;
+        if n <= CGA_INTERSECTION_EPSILON {
+            return Err(CgaError::DegenerateRay("нулевое направление"));
+        }
+        Ok(Self {
+            origin,
+            direction: [direction[0] / n, direction[1] / n, direction[2] / n],
+        })
+    }
+
+    /// Returns the finite origin.
+    #[must_use]
+    pub fn origin(&self) -> [f32; 3] {
+        self.origin
+    }
+
+    /// Returns the unit direction.
+    #[must_use]
+    pub fn direction(&self) -> [f32; 3] {
+        self.direction
+    }
+
+    /// Evaluates `origin + t * direction`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgaError::NonFinite`] for non-finite `t` or overflow.
+    pub fn point_at(&self, t: f32) -> Result<[f32; 3], CgaError> {
+        let t = ensure_finite(t, "ray.t")?;
+        let p = [
+            f64::from(self.origin[0]) + f64::from(self.direction[0]) * f64::from(t),
+            f64::from(self.origin[1]) + f64::from(self.direction[1]) * f64::from(t),
+            f64::from(self.origin[2]) + f64::from(self.direction[2]) * f64::from(t),
+        ];
+        if p.iter()
+            .any(|v| !v.is_finite() || v.abs() > f64::from(f32::MAX))
+        {
+            return Err(CgaError::NumericOverflow);
+        }
+        Ok([p[0] as f32, p[1] as f32, p[2] as f32])
+    }
+}
+
+/// A finite 3D segment parameterized as `start + t * (end - start)`, `t in [0, 1]`.
+///
+/// Contract: endpoints are finite and distinct (zero-length segments are rejected
+/// as [`CgaError::DegenerateSegment`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CgaSegment {
+    start: [f32; 3],
+    end: [f32; 3],
+}
+
+impl CgaSegment {
+    /// Creates a finite, non-degenerate segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgaError::NonFinite`] for NaN/Inf endpoints and
+    /// [`CgaError::DegenerateSegment`] for zero-length segments.
+    pub fn new(start: [f32; 3], end: [f32; 3]) -> Result<Self, CgaError> {
+        let start = ensure_finite3(start, "segment.start")?;
+        let end = ensure_finite3(end, "segment.end")?;
+        let len = euclidean_norm(sub3(end, start))?;
+        if len <= CGA_INTERSECTION_EPSILON {
+            return Err(CgaError::DegenerateSegment("нулевая длина"));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Returns the start endpoint.
+    #[must_use]
+    pub fn start(&self) -> [f32; 3] {
+        self.start
+    }
+
+    /// Returns the end endpoint.
+    #[must_use]
+    pub fn end(&self) -> [f32; 3] {
+        self.end
+    }
+
+    /// Returns segment length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgaError::NumericOverflow`] on invalid arithmetic.
+    pub fn length(&self) -> Result<f32, CgaError> {
+        euclidean_norm(sub3(self.end, self.start))
+    }
+
+    /// Returns unit direction from start to end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgaError::DegenerateSegment`] if direction cannot be normalized.
+    pub fn direction(&self) -> Result<[f32; 3], CgaError> {
+        normalize3(sub3(self.end, self.start), CGA_INTERSECTION_EPSILON)
+            .map_err(|_| CgaError::DegenerateSegment("нулевое направление"))
+    }
+
+    /// Evaluates `start + t * (end - start)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgaError::NonFinite`] for non-finite `t` or overflow.
+    pub fn point_at(&self, t: f32) -> Result<[f32; 3], CgaError> {
+        let t = ensure_finite(t, "segment.t")?;
+        let d = sub3(self.end, self.start);
+        let p = [
+            f64::from(self.start[0]) + f64::from(d[0]) * f64::from(t),
+            f64::from(self.start[1]) + f64::from(d[1]) * f64::from(t),
+            f64::from(self.start[2]) + f64::from(d[2]) * f64::from(t),
+        ];
+        if p.iter()
+            .any(|v| !v.is_finite() || v.abs() > f64::from(f32::MAX))
+        {
+            return Err(CgaError::NumericOverflow);
+        }
+        Ok([p[0] as f32, p[1] as f32, p[2] as f32])
+    }
+}
+
+/// A single ray/segment intersection hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayHitPoint {
+    /// Hit parameter (`t >= 0` for rays, `t in [0,1]` for segments).
+    pub t: f32,
+    /// Intersection point.
+    pub point: [f32; 3],
+    /// Outward/unit normal at the hit point when defined.
+    pub normal: [f32; 3],
+}
+
+/// Forward ray-sphere intersection classification.
+///
+/// Contract:
+/// - only forward hits are reported (`t >= -CGA_RAY_T_EPSILON`, clamped to `0.0`);
+/// - sphere behind the ray is [`RaySphereHit::Miss`];
+/// - origin inside the sphere returns [`RaySphereHit::Hit`] with the forward exit;
+/// - tangent contact returns [`RaySphereHit::Tangent`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RaySphereHit {
+    /// No forward intersection.
+    Miss,
+    /// One tangent contact (forward).
+    Tangent(RayHitPoint),
+    /// One forward hit (typically ray origin inside the sphere => exit hit).
+    Hit(RayHitPoint),
+    /// Two forward hits ordered by `t`.
+    Secant { near: RayHitPoint, far: RayHitPoint },
+}
+
+/// Forward ray-plane intersection hit.
+///
+/// `t` is the ray parameter; only forward hits (`t >= -CGA_RAY_T_EPSILON`) are
+/// returned by [`ray_plane_intersection`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayPlaneHit {
+    pub t: f32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// Segment-sphere intersection classification (`t in [0, 1]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SegmentSphereHit {
+    /// No intersection on the segment.
+    Miss,
+    /// Tangent contact on the segment.
+    Tangent(RayHitPoint),
+    /// One intersection on the segment.
+    Hit(RayHitPoint),
+    /// Two intersections ordered by `t`.
+    Secant { near: RayHitPoint, far: RayHitPoint },
+}
+
+/// Segment-plane intersection hit (`t in [0, 1]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegmentPlaneHit {
+    pub t: f32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// Ray-circle intersection classification (circle treated as a ring/curve).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RayCircleHit {
+    /// No forward intersection with the circle ring.
+    Miss,
+    /// One forward intersection point.
+    Hit(RayHitPoint),
+    /// Two forward intersection points ordered by `t`.
+    Secant { near: RayHitPoint, far: RayHitPoint },
+}
+
+fn normalize3_general(v: [f32; 3], err: CgaError) -> Result<[f32; 3], CgaError> {
+    let n = euclidean_norm(v)?;
+    if n <= CGA_INTERSECTION_EPSILON {
+        return Err(err);
+    }
+    Ok([v[0] / n, v[1] / n, v[2] / n])
+}
+
+fn point_add_scaled(origin: [f32; 3], dir: [f32; 3], t: f32) -> Result<[f32; 3], CgaError> {
+    let p = [
+        f64::from(origin[0]) + f64::from(dir[0]) * f64::from(t),
+        f64::from(origin[1]) + f64::from(dir[1]) * f64::from(t),
+        f64::from(origin[2]) + f64::from(dir[2]) * f64::from(t),
+    ];
+    if p.iter()
+        .any(|v| !v.is_finite() || v.abs() > f64::from(f32::MAX))
+    {
+        return Err(CgaError::NumericOverflow);
+    }
+    Ok([p[0] as f32, p[1] as f32, p[2] as f32])
+}
+
+fn sphere_surface_normal(center: [f32; 3], point: [f32; 3]) -> Result<[f32; 3], CgaError> {
+    normalize3_general(
+        sub3(point, center),
+        CgaError::DegenerateSphere("нулевая нормаль"),
+    )
+}
+
+fn plane_normal_from_cga(plane: &Cga3d) -> Result<[f32; 3], CgaError> {
+    let n4 = coeff(plane, 0b0_1000)?;
+    let n5 = coeff(plane, 0b1_0000)?;
+    let normal = [
+        coeff(plane, 0b0_0001)?,
+        coeff(plane, 0b0_0010)?,
+        coeff(plane, 0b0_0100)?,
+    ];
+    // Keep extracted orientation consistent with plane() construction: n + d*n_inf.
+    let _ = (n4, n5);
+    normalize3_general(normal, CgaError::DegeneratePlane)
+}
+
+fn plane_offset_from_cga(plane: &Cga3d, normal: [f32; 3]) -> Result<f32, CgaError> {
+    // plane() stores n + d*n_inf, and n_inf = e4 + e5, n_o = (e5-e4)/2.
+    // dot(n+d*n_inf, n_o) = -d for unit/consistent normal representation.
+    // More robustly recover d via e4/e5 coefficients projected by the same normal scale.
+    let c4 = coeff(plane, 0b0_1000)?;
+    let c5 = coeff(plane, 0b1_0000)?;
+    let raw_normal = [
+        coeff(plane, 0b0_0001)?,
+        coeff(plane, 0b0_0010)?,
+        coeff(plane, 0b0_0100)?,
+    ];
+    let raw_len = euclidean_norm(raw_normal)?;
+    if raw_len <= CGA_INTERSECTION_EPSILON {
+        return Err(CgaError::DegeneratePlane);
+    }
+    // For n' + d'*n_inf = s*(n + d*n_inf), d' = s*d, and e4/e5 coeffs are s*d.
+    let d = ((f64::from(c4) + f64::from(c5)) * 0.5 / f64::from(raw_len)) as f32;
+    let d = ensure_finite(d, "plane.offset")?;
+    // keep normal param used (orientation already from plane)
+    let _ = normal;
+    Ok(d)
+}
+
+fn classify_sphere_hits(
+    center: [f32; 3],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    t0: f32,
+    t1: f32,
+    t_min: f32,
+    t_max: f32,
+) -> Result<RaySphereHit, CgaError> {
+    let mut hits: [Option<RayHitPoint>; 2] = [None, None];
+    let mut count = 0usize;
+    for t in [t0, t1] {
+        if t >= t_min - CGA_RAY_T_EPSILON && t <= t_max + CGA_RAY_T_EPSILON {
+            let t = if t < t_min {
+                t_min
+            } else if t > t_max {
+                t_max
+            } else {
+                t
+            };
+            let point = point_add_scaled(origin, dir, t)?;
+            let normal = sphere_surface_normal(center, point)?;
+            let duplicate = if count > 0 {
+                hits[count - 1]
+                    .as_ref()
+                    .is_some_and(|h| (h.t - t).abs() <= CGA_RAY_T_EPSILON)
+            } else {
+                false
+            };
+            if !duplicate && count < 2 {
+                hits[count] = Some(RayHitPoint { t, point, normal });
+                count += 1;
+            }
+        }
+    }
+    Ok(match (hits[0], hits[1]) {
+        (None, _) => RaySphereHit::Miss,
+        (Some(one), None) => {
+            if (t0 - t1).abs() <= CGA_RAY_T_EPSILON {
+                RaySphereHit::Tangent(one)
+            } else {
+                RaySphereHit::Hit(one)
+            }
+        }
+        (Some(near), Some(far)) => RaySphereHit::Secant { near, far },
+    })
+}
+
+fn classify_segment_sphere_hits(
+    center: [f32; 3],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    t0: f32,
+    t1: f32,
+) -> Result<SegmentSphereHit, CgaError> {
+    let mut hits: [Option<RayHitPoint>; 2] = [None, None];
+    let mut count = 0usize;
+    for t in [t0, t1] {
+        if (-CGA_RAY_T_EPSILON..=1.0 + CGA_RAY_T_EPSILON).contains(&t) {
+            let t = t.clamp(0.0, 1.0);
+            let point = point_add_scaled(origin, dir, t)?;
+            let normal = sphere_surface_normal(center, point)?;
+            let duplicate = if count > 0 {
+                hits[count - 1]
+                    .as_ref()
+                    .is_some_and(|h| (h.t - t).abs() <= CGA_RAY_T_EPSILON)
+            } else {
+                false
+            };
+            if !duplicate && count < 2 {
+                hits[count] = Some(RayHitPoint { t, point, normal });
+                count += 1;
+            }
+        }
+    }
+    Ok(match (hits[0], hits[1]) {
+        (None, _) => SegmentSphereHit::Miss,
+        (Some(one), None) => {
+            if (t0 - t1).abs() <= CGA_RAY_T_EPSILON {
+                SegmentSphereHit::Tangent(one)
+            } else {
+                SegmentSphereHit::Hit(one)
+            }
+        }
+        (Some(near), Some(far)) => SegmentSphereHit::Secant { near, far },
+    })
+}
+
+/// Intersects a forward ray with a CGA sphere.
+///
+/// The sphere is extracted/validated via [`extract_sphere`]. Only forward hits
+/// are returned (`t >= 0` with [`CGA_RAY_T_EPSILON`] tolerance). If the ray
+/// origin is inside the sphere, returns [`RaySphereHit::Hit`] with the exit hit.
+pub fn ray_sphere_intersection(ray: &CgaRay, sphere: &Cga3d) -> Result<RaySphereHit, CgaError> {
+    let s = extract_sphere(sphere)?;
+    let oc = sub3(ray.origin(), s.center);
+    let b = dot3(oc, ray.direction());
+    let c = dot3(oc, oc) - s.radius * s.radius;
+    let disc = b * b - c;
+    if !disc.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    let radius_eps = (f64::from(s.radius).abs() * f64::from(CGA_INTERSECTION_EPSILON)
+        + f64::from(CGA_INTERSECTION_EPSILON)) as f32;
+    if disc < -radius_eps {
+        return Ok(RaySphereHit::Miss);
+    }
+    if disc.abs() <= radius_eps {
+        let t = -b;
+        if t < -CGA_RAY_T_EPSILON {
+            return Ok(RaySphereHit::Miss);
+        }
+        let t = if t < 0.0 { 0.0 } else { t };
+        let point = ray.point_at(t)?;
+        let normal = sphere_surface_normal(s.center, point)?;
+        return Ok(RaySphereHit::Tangent(RayHitPoint { t, point, normal }));
+    }
+    let sqrt_disc = disc.sqrt();
+    if !sqrt_disc.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    let t0 = -b - sqrt_disc;
+    let t1 = -b + sqrt_disc;
+    classify_sphere_hits(
+        s.center,
+        ray.origin(),
+        ray.direction(),
+        t0,
+        t1,
+        0.0,
+        f32::INFINITY,
+    )
+}
+
+/// Intersects a forward ray with a CGA plane.
+///
+/// Returns `Ok(None)` for parallel rays or rays lying in the plane, and for
+/// intersections behind the ray origin (`t < 0`).
+pub fn ray_plane_intersection(
+    ray: &CgaRay,
+    plane: &Cga3d,
+) -> Result<Option<RayPlaneHit>, CgaError> {
+    let normal = plane_normal_from_cga(plane)?;
+    let d = plane_offset_from_cga(plane, normal)?;
+    let denom = dot3(normal, ray.direction());
+    if !denom.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    if denom.abs() <= CGA_INTERSECTION_EPSILON {
+        return Ok(None);
+    }
+    let numer = f64::from(d) - f64::from(dot3(normal, ray.origin()));
+    let t = (numer / f64::from(denom)) as f32;
+    if !t.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    if t < -CGA_RAY_T_EPSILON {
+        return Ok(None);
+    }
+    let t = if t < 0.0 { 0.0 } else { t };
+    let point = ray.point_at(t)?;
+    Ok(Some(RayPlaneHit { t, point, normal }))
+}
+
+/// Intersects a segment with a CGA sphere (`t in [0, 1]`).
+pub fn segment_sphere_intersection(
+    segment: &CgaSegment,
+    sphere: &Cga3d,
+) -> Result<SegmentSphereHit, CgaError> {
+    let s = extract_sphere(sphere)?;
+    let dir = sub3(segment.end(), segment.start());
+    let a = dot3(dir, dir);
+    if !a.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    if a <= CGA_INTERSECTION_EPSILON * CGA_INTERSECTION_EPSILON {
+        return Err(CgaError::DegenerateSegment("нулевая длина"));
+    }
+    let oc = sub3(segment.start(), s.center);
+    let b = 2.0 * dot3(oc, dir);
+    let c = dot3(oc, oc) - s.radius * s.radius;
+    let disc = b * b - 4.0 * a * c;
+    if !disc.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    let radius_eps = (f64::from(s.radius).abs() * f64::from(CGA_INTERSECTION_EPSILON)
+        + f64::from(CGA_INTERSECTION_EPSILON)) as f32;
+    if disc < -radius_eps {
+        return Ok(SegmentSphereHit::Miss);
+    }
+    if disc.abs() <= radius_eps {
+        let t = -b / (2.0 * a);
+        if !(-CGA_RAY_T_EPSILON..=1.0 + CGA_RAY_T_EPSILON).contains(&t) {
+            return Ok(SegmentSphereHit::Miss);
+        }
+        let t = t.clamp(0.0, 1.0);
+        let point = segment.point_at(t)?;
+        let normal = sphere_surface_normal(s.center, point)?;
+        return Ok(SegmentSphereHit::Tangent(RayHitPoint { t, point, normal }));
+    }
+    let sqrt_disc = disc.sqrt();
+    let inv = 0.5 / a;
+    let t0 = (-b - sqrt_disc) * inv;
+    let t1 = (-b + sqrt_disc) * inv;
+    classify_segment_sphere_hits(s.center, segment.start(), dir, t0, t1)
+}
+
+/// Intersects a segment with a CGA plane (`t in [0, 1]`).
+pub fn segment_plane_intersection(
+    segment: &CgaSegment,
+    plane: &Cga3d,
+) -> Result<Option<SegmentPlaneHit>, CgaError> {
+    let normal = plane_normal_from_cga(plane)?;
+    let d = plane_offset_from_cga(plane, normal)?;
+    let dir = sub3(segment.end(), segment.start());
+    let denom = dot3(normal, dir);
+    if !denom.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    if denom.abs() <= CGA_INTERSECTION_EPSILON {
+        return Ok(None);
+    }
+    let numer = f64::from(d) - f64::from(dot3(normal, segment.start()));
+    let t = (numer / f64::from(denom)) as f32;
+    if !t.is_finite() {
+        return Err(CgaError::NumericOverflow);
+    }
+    if !(-CGA_RAY_T_EPSILON..=1.0 + CGA_RAY_T_EPSILON).contains(&t) {
+        return Ok(None);
+    }
+    let t = t.clamp(0.0, 1.0);
+    let point = segment.point_at(t)?;
+    Ok(Some(SegmentPlaneHit { t, point, normal }))
+}
+
+/// Returns the closest point on a circle ring to a point.
+pub fn closest_point_on_circle(point: [f32; 3], circle: &CgaCircle) -> Result<[f32; 3], CgaError> {
+    let point = ensure_finite3(point, "closest_point_on_circle.point")?;
+    let center = ensure_finite3(circle.center, "closest_point_on_circle.center")?;
+    let normal = normalize3_general(circle.normal, CgaError::DegeneratePlane)?;
+    let radius = ensure_finite(circle.radius, "closest_point_on_circle.radius")?;
+    if radius < 0.0 {
+        return Err(CgaError::InvalidRadius(radius));
+    }
+    let rel = sub3(point, center);
+    let dist = dot3(rel, normal);
+    let in_plane = sub3(rel, mul3(normal, dist));
+    let dir = normalize3_general(in_plane, CgaError::Coincident)?;
+    let p = add3(center, mul3(dir, radius));
+    ensure_finite3(p, "closest_point_on_circle.result")
+}
+
+/// Checks whether a point lies on the circle ring within epsilon.
+pub fn circle_contains_point(circle: &CgaCircle, point: [f32; 3]) -> Result<bool, CgaError> {
+    let point = ensure_finite3(point, "circle_contains_point.point")?;
+    let center = ensure_finite3(circle.center, "circle_contains_point.center")?;
+    let normal = normalize3_general(circle.normal, CgaError::DegeneratePlane)?;
+    let radius = ensure_finite(circle.radius, "circle_contains_point.radius")?;
+    let rel = sub3(point, center);
+    let plane_dist = dot3(rel, normal).abs();
+    let radial = euclidean_norm(rel)?;
+    let tol = CGA_INTERSECTION_EPSILON * (1.0 + radius.abs());
+    Ok(plane_dist <= tol && (radial - radius).abs() <= tol)
+}
+
+/// Intersects a forward ray with a circle ring.
+///
+/// The circle is treated as a curve (not a disk). Intersections are points on
+/// the circle plane whose distance to center equals `radius` within epsilon.
+pub fn ray_circle_intersection(ray: &CgaRay, circle: &CgaCircle) -> Result<RayCircleHit, CgaError> {
+    let center = ensure_finite3(circle.center, "ray_circle_intersection.center")?;
+    let normal = normalize3_general(circle.normal, CgaError::DegeneratePlane)?;
+    let radius = ensure_finite(circle.radius, "ray_circle_intersection.radius")?;
+    if radius < 0.0 {
+        return Err(CgaError::InvalidRadius(radius));
+    }
+    // plane through circle center
+    let denom = dot3(normal, ray.direction());
+    let mut candidates: [Option<f32>; 2] = [None, None];
+    let mut candidate_count = 0usize;
+    if denom.abs() <= CGA_INTERSECTION_EPSILON {
+        // Ray parallel to circle plane: only possible if ray lies in that plane.
+        let plane_dist = dot3(sub3(ray.origin(), center), normal).abs();
+        if plane_dist > CGA_INTERSECTION_EPSILON * (1.0 + radius.abs()) {
+            return Ok(RayCircleHit::Miss);
+        }
+        // Solve |(o-c) + t*d|^2 = r^2 in 3D (ray is in plane).
+        let oc = sub3(ray.origin(), center);
+        let b = 2.0 * dot3(oc, ray.direction());
+        let c = dot3(oc, oc) - radius * radius;
+        let disc = b * b - 4.0 * c;
+        if disc < -CGA_INTERSECTION_EPSILON {
+            return Ok(RayCircleHit::Miss);
+        }
+        if disc.abs() <= CGA_INTERSECTION_EPSILON {
+            candidates[0] = Some(-b * 0.5);
+            candidate_count = 1;
+        } else {
+            let s = disc.sqrt();
+            candidates[0] = Some((-b - s) * 0.5);
+            candidates[1] = Some((-b + s) * 0.5);
+            candidate_count = 2;
+        }
+    } else {
+        let t = (dot3(sub3(center, ray.origin()), normal)) / denom;
+        if t >= -CGA_RAY_T_EPSILON {
+            let t = if t < 0.0 { 0.0 } else { t };
+            let p = ray.point_at(t)?;
+            let radial = euclidean_norm(sub3(p, center))?;
+            if (radial - radius).abs() <= CGA_INTERSECTION_EPSILON * (1.0 + radius.abs()) {
+                candidates[0] = Some(t);
+                candidate_count = 1;
+            }
+        }
+    }
+
+    let mut hits: [Option<RayHitPoint>; 2] = [None, None];
+    let mut hit_count = 0usize;
+    let mut i = 0usize;
+    while i < candidate_count {
+        let t = candidates[i].unwrap_or(0.0);
+        i += 1;
+        if t < -CGA_RAY_T_EPSILON {
+            continue;
+        }
+        let t = if t < 0.0 { 0.0 } else { t };
+        let point = ray.point_at(t)?;
+        if !circle_contains_point(
+            &CgaCircle {
+                center,
+                radius,
+                normal,
+            },
+            point,
+        )? {
+            continue;
+        }
+        let radial = normalize3_general(
+            sub3(point, center),
+            CgaError::DegenerateSphere("нулевой радиус окружности"),
+        )?;
+        let duplicate = if hit_count > 0 {
+            hits[hit_count - 1]
+                .as_ref()
+                .is_some_and(|h| (h.t - t).abs() <= CGA_RAY_T_EPSILON)
+        } else {
+            false
+        };
+        if !duplicate && hit_count < 2 {
+            hits[hit_count] = Some(RayHitPoint {
+                t,
+                point,
+                normal: radial,
+            });
+            hit_count += 1;
+        }
+    }
+    if hit_count == 2 {
+        if let (Some(mut a), Some(mut b)) = (hits[0], hits[1]) {
+            if a.t > b.t {
+                core::mem::swap(&mut a, &mut b);
+            }
+            return Ok(RayCircleHit::Secant { near: a, far: b });
+        }
+    }
+    if hit_count == 1 {
+        if let Some(hit) = hits[0] {
+            return Ok(RayCircleHit::Hit(hit));
+        }
+    }
+    Ok(RayCircleHit::Miss)
+}
 /// Apply versor sandwich `V * X * rev(V)` (no inverse normalization here).
 pub fn apply_versor(versor: &Cga3d, x: &Cga3d) -> Result<Cga3d, CgaError> {
     let vx = gp(versor, x)?;
@@ -1297,5 +1961,202 @@ mod tests {
             }
             _ => panic!("expected circle"),
         }
+    }
+
+    fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    fn assert_vec3_close(actual: [f32; 3], expected: [f32; 3], eps: f32) {
+        assert!(
+            approx_f32(actual[0], expected[0], eps),
+            "x: {actual:?} != {expected:?}"
+        );
+        assert!(
+            approx_f32(actual[1], expected[1], eps),
+            "y: {actual:?} != {expected:?}"
+        );
+        assert!(
+            approx_f32(actual[2], expected[2], eps),
+            "z: {actual:?} != {expected:?}"
+        );
+    }
+
+    #[test]
+    fn ray_new_normalizes_direction_and_validates() {
+        let ray = CgaRay::new([1.0, 2.0, 3.0], [2.0, 0.0, 0.0]).expect("ray");
+        assert_eq!(ray.origin(), [1.0, 2.0, 3.0]);
+        assert_vec3_close(ray.direction(), [1.0, 0.0, 0.0], 1e-6);
+        assert!(matches!(
+            CgaRay::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            Err(CgaError::DegenerateRay(_))
+        ));
+        assert!(matches!(
+            CgaRay::new([0.0, 0.0, 0.0], [f32::NAN, 1.0, 0.0]),
+            Err(CgaError::NonFinite(_))
+        ));
+        assert!(matches!(
+            CgaRay::new([f32::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            Err(CgaError::NonFinite(_))
+        ));
+    }
+
+    #[test]
+    fn segment_validates_and_parametrizes() {
+        let seg = CgaSegment::new([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]).expect("seg");
+        assert!(approx_f32(seg.length().expect("len"), 2.0, 1e-6));
+        assert_vec3_close(seg.direction().expect("dir"), [1.0, 0.0, 0.0], 1e-6);
+        assert_vec3_close(seg.point_at(0.5).expect("p"), [1.0, 0.0, 0.0], 1e-6);
+        assert!(matches!(
+            CgaSegment::new([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]),
+            Err(CgaError::DegenerateSegment(_))
+        ));
+        assert!(matches!(
+            CgaSegment::new([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0]),
+            Err(CgaError::NonFinite(_))
+        ));
+    }
+
+    #[test]
+    fn ray_sphere_direct_miss_tangent_inside_behind() {
+        let sphere = sphere([0.0, 0.0, 0.0], 1.0).expect("sphere");
+        let ray = CgaRay::new([-3.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        match ray_sphere_intersection(&ray, &sphere).expect("hit") {
+            RaySphereHit::Secant { near, far } => {
+                assert!(approx_f32(near.t, 2.0, 1e-4), "near.t={}", near.t);
+                assert!(approx_f32(far.t, 4.0, 1e-4), "far.t={}", far.t);
+                assert_vec3_close(near.point, [-1.0, 0.0, 0.0], 1e-4);
+                assert_vec3_close(far.point, [1.0, 0.0, 0.0], 1e-4);
+                assert_vec3_close(near.normal, [-1.0, 0.0, 0.0], 1e-4);
+                assert_vec3_close(far.normal, [1.0, 0.0, 0.0], 1e-4);
+            }
+            other => panic!("expected secant, got {other:?}"),
+        }
+
+        let miss = CgaRay::new([-3.0, 2.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        assert!(matches!(
+            ray_sphere_intersection(&miss, &sphere).expect("miss"),
+            RaySphereHit::Miss
+        ));
+
+        let tangent = CgaRay::new([-3.0, 1.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        match ray_sphere_intersection(&tangent, &sphere).expect("tan") {
+            RaySphereHit::Tangent(hit) => {
+                assert!(approx_f32(hit.t, 3.0, 1e-3), "t={}", hit.t);
+                assert_vec3_close(hit.point, [0.0, 1.0, 0.0], 1e-3);
+            }
+            other => panic!("expected tangent, got {other:?}"),
+        }
+
+        let inside = CgaRay::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        match ray_sphere_intersection(&inside, &sphere).expect("inside") {
+            RaySphereHit::Hit(hit) => {
+                assert!(approx_f32(hit.t, 1.0, 1e-4), "t={}", hit.t);
+                assert_vec3_close(hit.point, [1.0, 0.0, 0.0], 1e-4);
+            }
+            other => panic!("expected exit hit, got {other:?}"),
+        }
+
+        let behind = CgaRay::new([2.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        assert!(matches!(
+            ray_sphere_intersection(&behind, &sphere).expect("behind"),
+            RaySphereHit::Miss
+        ));
+    }
+
+    #[test]
+    fn ray_plane_hits_parallel_and_behind() {
+        let pl = plane([0.0, 1.0, 0.0], 0.0).expect("plane");
+        let ray = CgaRay::new([0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("ray");
+        let hit = ray_plane_intersection(&ray, &pl).expect("ok").expect("hit");
+        assert!(approx_f32(hit.t, 1.0, 1e-5));
+        assert_vec3_close(hit.point, [0.0, 0.0, 0.0], 1e-5);
+
+        let parallel = CgaRay::new([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        assert!(ray_plane_intersection(&parallel, &pl)
+            .expect("ok")
+            .is_none());
+
+        let behind = CgaRay::new([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]).expect("ray");
+        assert!(ray_plane_intersection(&behind, &pl).expect("ok").is_none());
+    }
+
+    #[test]
+    fn segment_sphere_and_plane_intersections() {
+        let sphere_mv = sphere([0.0, 0.0, 0.0], 1.0).expect("sphere");
+        let seg = CgaSegment::new([-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]).expect("seg");
+        match segment_sphere_intersection(&seg, &sphere_mv).expect("hit") {
+            SegmentSphereHit::Secant { near, far } => {
+                assert!(approx_f32(near.t, 0.25, 1e-4));
+                assert!(approx_f32(far.t, 0.75, 1e-4));
+                assert_vec3_close(near.point, [-1.0, 0.0, 0.0], 1e-4);
+                assert_vec3_close(far.point, [1.0, 0.0, 0.0], 1e-4);
+            }
+            other => panic!("expected secant, got {other:?}"),
+        }
+
+        let boundary = CgaSegment::new([-2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]).expect("seg");
+        match segment_sphere_intersection(&boundary, &sphere_mv).expect("hit") {
+            SegmentSphereHit::Tangent(hit) | SegmentSphereHit::Hit(hit) => {
+                assert!(approx_f32(hit.t, 1.0, 1e-3));
+                assert_vec3_close(hit.point, [-1.0, 0.0, 0.0], 1e-3);
+            }
+            other => panic!("expected boundary hit, got {other:?}"),
+        }
+
+        let pl = plane([0.0, 1.0, 0.0], 0.0).expect("plane");
+        let seg2 = CgaSegment::new([0.0, -1.0, 0.0], [0.0, 1.0, 0.0]).expect("seg");
+        let hit = segment_plane_intersection(&seg2, &pl)
+            .expect("ok")
+            .expect("hit");
+        assert!(approx_f32(hit.t, 0.5, 1e-5));
+        assert_vec3_close(hit.point, [0.0, 0.0, 0.0], 1e-5);
+
+        let miss = CgaSegment::new([0.0, 1.0, 0.0], [0.0, 2.0, 0.0]).expect("seg");
+        assert!(segment_plane_intersection(&miss, &pl)
+            .expect("ok")
+            .is_none());
+    }
+
+    #[test]
+    fn ray_circle_intersection_and_containment() {
+        let circle = CgaCircle {
+            center: [0.0, 0.0, 0.0],
+            radius: 1.0,
+            normal: [0.0, 1.0, 0.0],
+        };
+        let ray = CgaRay::new([-2.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        match ray_circle_intersection(&ray, &circle).expect("hit") {
+            RayCircleHit::Secant { near, far } => {
+                assert!(approx_f32(near.t, 1.0, 1e-4));
+                assert!(approx_f32(far.t, 3.0, 1e-4));
+                assert_vec3_close(near.point, [-1.0, 0.0, 0.0], 1e-4);
+                assert_vec3_close(far.point, [1.0, 0.0, 0.0], 1e-4);
+            }
+            other => panic!("expected secant, got {other:?}"),
+        }
+
+        let miss = CgaRay::new([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]).expect("ray");
+        assert!(matches!(
+            ray_circle_intersection(&miss, &circle).expect("miss"),
+            RayCircleHit::Miss
+        ));
+
+        let point = [1.0, 0.0, 0.0];
+        assert!(circle_contains_point(&circle, point).expect("contains"));
+        let closest = closest_point_on_circle([2.0, 0.0, 0.0], &circle).expect("closest");
+        assert_vec3_close(closest, [1.0, 0.0, 0.0], 1e-4);
+    }
+
+    #[test]
+    fn ray_sphere_invalid_and_deterministic() {
+        let sphere_mv = sphere([0.0, 0.0, 0.0], 1.0).expect("sphere");
+        let bad = Cga3d::from_coefficients([0.0f32; 32]).expect("coeffs");
+        let ray = CgaRay::new([0.0, 0.0, -2.0], [0.0, 0.0, 1.0]).expect("ray");
+        assert!(ray_sphere_intersection(&ray, &bad).is_err());
+
+        let a = ray_sphere_intersection(&ray, &sphere_mv).expect("a");
+        let b = ray_sphere_intersection(&ray, &sphere_mv).expect("b");
+        assert_eq!(a, b);
     }
 }
