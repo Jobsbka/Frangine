@@ -61,9 +61,20 @@
   - `opencode/muse-ember-1.1-free` — `This model is not available in your
     country` (региональная блокировка);
   - `opencode/hy4-flash-free` — `Free usage limit reached`;
-  - ещё бесплатные: `iceman-free`, `nemotron-3.5-super-vl-free`,
-    `mimo-v2.6-flash-free`, `nemotron-3.5-lightning-free`, `big-pickle`
-    (проверять при необходимости).
+  - `opencode/iceman-free` — **работает** (пинг `OK`, проверено 16:22);
+  - `opencode/flint-v1.1-free` — после двух долгих задач также упёрся в
+    лимит; переключаться между `iceman-free`/`flint-v1.1-free` и OpenRouter;
+  - ещё бесплатные: `nemotron-3.5-super-vl-free`, `mimo-v2.6-flash-free`,
+    `nemotron-3.5-lightning-free`, `big-pickle` (проверять при необходимости).
+  - **OpenRouter free (VPN NL):** `openrouter/recursive/flint-v1.1:free`
+    пинг `OK`; `openrouter/google/gemma-4-31b-it:free` — используется для
+    T-064; `openrouter/z-ai/glm-5.3:free` — `Provider returned error`.
+  - **Groq:** провайдер подключён и прямой API работает (`gpt-oss-120b`
+    ping `OK`), но как OpenCode-субагент бесплатный тариф Groq (TPM 8000,
+    ITPM 7000) не проходит: системный промпт+инструменты+AGENTS уже дают
+    ~8850–9500 токенов на запрос даже с коротким промптом → `Request too
+    large`. Для прямых API-вызовов/скриптов Groq годится, для subagent —
+    OpenRouter free и `opencode/iceman-free`.
   При лимите/блокировке одной модели — переключаться на следующую;
   распределять задачи по непересекающимся файлам/задачам.
 - **OpenRouter:** подключён у владельца (есть `:free` модели), но требует
