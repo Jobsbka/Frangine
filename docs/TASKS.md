@@ -98,7 +98,7 @@
 | T-060 | Звук в DEMO-002/оконном примере: подключение аудиодвижка (события/эмбиент, real-time safe процессор) | P1 | done | `docs/tasks/T-060-demo-audio.md` | Принято 30.12.2026; пример 9 тестов, real-time safe DemoAudio, fallback без устройства |
 | T-061 | Импорт OBJ: конвертация осей/единиц/нормалей/UV в мат. движок (GA), выбор объектов/групп | P1 | done | `docs/tasks/T-061-mesh-import-conventions.md` | Принято 30.12.2026; mesh_import.rs (4 системы координат, GA, winding/UV/scale), 16 тестов, 646 lib-тестов |
 | T-062 | Импорт FBX (бинарный/ASCII подмножество) → MeshAsset v3/TextureAsset с конвертацией осей/единиц | P1 | in-progress | `docs/tasks/T-062a-fbx-importer.md`, `docs/ANIMATION_RESEARCH.md` | T-062a принят 30.12.2026 (cat.fbx: 7400/202MB/1 меш/1.47M вершин/нормали/UV); T-062b материалы/текстуры, T-062c..g скелет/анимации/профилирование — todo (см. ниже); cat.fbx — статический меш без Skin/Animation |
-| T-063 | Система частиц: детерминированная CPU-симуляция + рендер/интеграция | P1 | todo | — | Feedback DEMO-002; до DEMO-003 |
+| T-063 | Система частиц: детерминированная CPU-симуляция + рендер/интеграция | P1 | in-progress | `docs/tasks/T-063-particles.md` | Передано Arena Agent 30.12.2026 14:37 GMT+3 (бесплатный, кодит в ветку/PR); рендер-интеграция — T-063b |
 | T-064 | Динамический свет: несколько источников point/directional в GPU/CPU, лимиты/fallback | P1 | todo | — | Feedback DEMO-002; T-032/T-049 база |
 | T-065 | Диалоговая система: JSON-схема, state machine, условия/эффекты, UI-диалог, headless-тесты | P1 | todo | — | DEMO-003 |
 | T-066 | Изометрическая камера/мир, персонажи, коллизии/взаимодействие | P1 | todo | — | DEMO-003 |
