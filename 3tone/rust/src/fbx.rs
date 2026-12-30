@@ -1,4 +1,4 @@
-//! Strict binary FBX 7.x mesh, material, skinning, hierarchy, and
+//! Strict binary FBX 7.x mesh, material, skinning, hierarchy, animation, and
 //! global-settings importer.
 //!
 //! This module parses a documented subset of the binary FBX container (magic
@@ -11,12 +11,15 @@
 //! `"Skin"` and `"Cluster"` (weights per control point, bind matrices, link
 //! modes, and owning geometry/model links). [`parse_fbx_global_settings`] reads
 //! units, axes, and time span, and [`parse_fbx_hierarchy`] extracts every
-//! `Objects/Model` object with its parent link and transform metadata. ASCII
-//! FBX, FBX 6.x, skeletons, animations, morphs, and embedded media other than
-//! `Video/Content` are intentionally unsupported (model transforms and the
-//! hierarchy are extracted as data, but not evaluated into vertex data;
-//! skinning data is extracted but not converted into runtime
-//! `SkinWeights`/`SkeletonAsset` values).
+//! `Objects/Model` object with its parent link and transform metadata.
+//! [`parse_fbx_animation`] extracts `AnimationStack` -> `AnimationLayer` ->
+//! `AnimationCurveNode` -> `AnimationCurve` data with `OO`/`OP` links, `KTime`
+//! keys, interpolation flags, sparse X/Y/Z union sampling, and Euler-to-motor
+//! conversion. ASCII FBX, FBX 6.x, skeletons, morphs, and embedded media other
+//! than `Video/Content` are intentionally unsupported (model transforms and
+//! the hierarchy are extracted as data, but not evaluated into vertex data;
+//! skinning and animation data are extracted but not converted into runtime
+//! `SkinWeights`/`SkeletonAsset`/`AnimationClip` values).
 //!
 //! # Supported binary layout
 //!
@@ -155,6 +158,38 @@
 //! `Geometry`'s `Vertices` array, which must be a `double[]` with length
 //! divisible by three, otherwise [`FbxError::InvalidGeometry`] is returned.
 //!
+//! # Animation (`AnimationStack`/`AnimationLayer`/`AnimationCurveNode`/`AnimationCurve`)
+//!
+//! [`parse_fbx_animation`] reads `Objects` animation nodes and `Connections`
+//! `C` records strictly: `OO` `Layer -> Stack`, `OO` `CurveNode -> Layer`,
+//! `OP` `CurveNode -> Model` with `"Lcl Translation"` / `"Lcl Rotation"` /
+//! `"Lcl Scaling"`, and `OP` `Curve -> CurveNode` with `"d|X"` / `"d|Y"` /
+//! `"d|Z"`. Other connections (meshes, materials, skinning, hierarchy) are
+//! ignored; duplicate or dangling animation links, unknown properties/axes,
+//! duplicate object ids, and conflicting parents return typed [`FbxError`]
+//! variants. A curve node may have zero or partial axes (missing axes sample
+//! as `0.0`). Object order determines stack/layer/channel order.
+//!
+//! Curves require `KeyTime` (`i64[]`, `KTime` ticks, non-negative and strictly
+//! increasing), `KeyValueFloat` (`f32[]`, finite), and equal non-zero lengths;
+//! empty key arrays are rejected. Optional `Default` supplies the out-of-range
+//! value for a connected curve (default `0.0`), and optional `KeyAttrFlags`
+//! (`i32[]`, one entry per key) decode FBX `FbxAnimCurveDef` bits: `0x02`
+//! `Step`, `0x04` `Linear`, `0x08` `Cubic`, missing `Linear`, `0x02|0x04`
+//! invalid, and bits outside the documented mask `0x3330_7f0e` unknown.
+//! `time_seconds = time_ticks as f64 / FBX_KTIME_TICKS_PER_SECOND as f64`;
+//! stack bounds use `LocalStart`/`LocalStop`, then `GlobalSettings`
+//! `TimeSpanStart`/`TimeSpanStop`, then the stack's min/max key ticks, with
+//! `duration_seconds` computed from the `i64` tick difference in `f64`. Cubic
+//! and weighted-tangent flags are preserved, reported in
+//! [`FbxAnimation::warnings`], and sampled with a linear chord approximation;
+//! full Hermite tangent evaluation is not implemented.
+//! [`FbxAnimationChannel::sample_values_at`] returns raw FBX values on the
+//! sparse X/Y/Z union grid; [`FbxAnimationChannel::sample_euler_motor_at`]
+//! continuity-unwraps each Euler axis's key sequence before calling
+//! [`euler_degrees_to_motor`] (so `170° -> -170°` becomes `170° -> 190°`) and
+//! returns `Ok(None)` for Translation/Scaling channels.
+//!
 //! # Conversion and limits
 //!
 //! Extracted meshes are validated by [`MeshAsset::new`] /
@@ -180,7 +215,16 @@
 //! `MAX_FBX_SKINS * MAX_FBX_CLUSTERS_PER_SKIN` (16 384) both reported as
 //! [`FbxError::TooManyClusters`], `Indexes`/`Weights` pairs per cluster
 //! [`MAX_FBX_CLUSTER_WEIGHTS`] (1 000 000, [`FbxError::LimitExceeded`]), and
-//! the asset vertex/index limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`).
+//! the asset vertex/index limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`),
+//! animation stacks [`MAX_FBX_ANIMATION_STACKS`] (64,
+//! [`FbxError::TooManyAnimationStacks`]), layers per stack
+//! [`MAX_FBX_ANIMATION_LAYERS`] (16, [`FbxError::TooManyAnimationLayers`]),
+//! channels per layer [`MAX_FBX_ANIMATION_CHANNELS`] (1024,
+//! [`FbxError::TooManyAnimationChannels`]), keys per curve
+//! [`MAX_FBX_ANIMATION_KEYS_PER_CURVE`] and total keys
+//! [`MAX_FBX_ANIMATION_KEYS_TOTAL`] (1 000 000 each,
+//! [`FbxError::TooManyAnimationKeys`]), and total animation objects
+//! `MAX_FBX_ANIMATION_OBJECTS` (65 536, [`FbxError::LimitExceeded`]).
 //! Raw `R` properties (embedded media such as `Video/Content`) are bounds-checked
 //! against the property region and represented by an [`FbxBlobRef`] offset and
 //! length in the original input without copying, so large blobs do not allocate
@@ -298,6 +342,20 @@ pub const MAX_FBX_CLUSTER_WEIGHTS: usize = 1_000_000;
 const MAX_FBX_CLUSTER_OBJECTS: usize = MAX_FBX_SKINS * MAX_FBX_CLUSTERS_PER_SKIN;
 /// FBX `KTime` ticks per second (`1 s = 46_186_158_000` ticks).
 pub const FBX_KTIME_TICKS_PER_SECOND: i64 = 46_186_158_000;
+
+/// Maximum number of `AnimationStack` objects extracted by
+/// [`parse_fbx_animation`].
+pub const MAX_FBX_ANIMATION_STACKS: usize = 64;
+/// Maximum number of `AnimationLayer` objects attached to one animation stack.
+pub const MAX_FBX_ANIMATION_LAYERS: usize = 16;
+/// Maximum number of `AnimationCurveNode` channels in one animation layer.
+pub const MAX_FBX_ANIMATION_CHANNELS: usize = 1024;
+/// Maximum number of keys in one `AnimationCurve`.
+pub const MAX_FBX_ANIMATION_KEYS_PER_CURVE: usize = 1_000_000;
+/// Maximum total number of keys across all extracted animation curves.
+pub const MAX_FBX_ANIMATION_KEYS_TOTAL: usize = 1_000_000;
+/// Maximum number of distinct animation objects scanned in one file.
+const MAX_FBX_ANIMATION_OBJECTS: usize = 65_536;
 
 /// One imported mesh with its FBX object name and local model transform.
 ///
@@ -708,6 +766,43 @@ pub enum FbxError {
     SkinMissingGeometry(i64),
     /// A cluster deformer has no `Skin` link.
     ClusterMissingSkin(i64),
+    /// Two animation objects of any kind share the same object id.
+    DuplicateAnimationObject(i64),
+    /// An animation `OO`/`OP` connection references a missing or wrong-type
+    /// object, or a layer/curve node has conflicting parents.
+    InvalidAnimationLink {
+        /// Child animation object id that owns the rejected link.
+        object: i64,
+        /// Rejected parent object id.
+        parent: i64,
+    },
+    /// An `AnimationCurveNode` `OP` link uses a property other than
+    /// `Lcl Translation`, `Lcl Rotation`, or `Lcl Scaling`.
+    UnsupportedAnimationProperty(String),
+    /// An `AnimationCurve` `OP` link uses an axis other than `d|X`, `d|Y`,
+    /// or `d|Z`.
+    InvalidAnimationAxis(String),
+    /// Duplicate animation connection: two curves for one axis on a curve
+    /// node, or two curve nodes for one model and property in one layer.
+    DuplicateAnimationConnection,
+    /// More than [`MAX_FBX_ANIMATION_STACKS`] animation stacks were present.
+    TooManyAnimationStacks,
+    /// More than [`MAX_FBX_ANIMATION_LAYERS`] layers belong to one stack.
+    TooManyAnimationLayers,
+    /// More than [`MAX_FBX_ANIMATION_CHANNELS`] channels belong to one layer.
+    TooManyAnimationChannels,
+    /// More than [`MAX_FBX_ANIMATION_KEYS_PER_CURVE`] keys belong to one curve
+    /// or more than [`MAX_FBX_ANIMATION_KEYS_TOTAL`] keys in total.
+    TooManyAnimationKeys,
+    /// Malformed animation curve data (missing/mistyped/wrong-length arrays,
+    /// non-increasing key times, invalid `Default`, or an empty key array).
+    InvalidAnimationCurve,
+    /// A `KTime` value used by an animation is negative.
+    InvalidAnimationTime(i64),
+    /// `KeyAttrFlags` selects multiple interpolation modes or is negative.
+    InvalidAnimationKeyFlags(i64),
+    /// `KeyAttrFlags` contains a bit outside the documented FBX flag mask.
+    UnknownAnimationKeyFlag(u32),
     /// A geometric-algebra conversion failed.
     Ga(GaError),
 }
@@ -811,6 +906,48 @@ impl fmt::Display for FbxError {
             }
             Self::ClusterMissingSkin(cluster) => {
                 write!(f, "FBX cluster deformer {cluster} has no skin link")
+            }
+            Self::DuplicateAnimationObject(id) => {
+                write!(f, "duplicate FBX animation object id {id}")
+            }
+            Self::InvalidAnimationLink { object, parent } => write!(
+                f,
+                "FBX animation object {object} has invalid connection to {parent}"
+            ),
+            Self::UnsupportedAnimationProperty(property) => {
+                write!(f, "unsupported FBX animation curve node property {property:?}")
+            }
+            Self::InvalidAnimationAxis(axis) => {
+                write!(f, "invalid FBX animation curve axis {axis:?}")
+            }
+            Self::DuplicateAnimationConnection => {
+                f.write_str("duplicate FBX animation connection")
+            }
+            Self::TooManyAnimationStacks => write!(
+                f,
+                "FBX file contains more than {MAX_FBX_ANIMATION_STACKS} animation stacks"
+            ),
+            Self::TooManyAnimationLayers => write!(
+                f,
+                "FBX animation stack contains more than {MAX_FBX_ANIMATION_LAYERS} layers"
+            ),
+            Self::TooManyAnimationChannels => write!(
+                f,
+                "FBX animation layer contains more than {MAX_FBX_ANIMATION_CHANNELS} channels"
+            ),
+            Self::TooManyAnimationKeys => write!(
+                f,
+                "FBX animation exceeds {MAX_FBX_ANIMATION_KEYS_PER_CURVE} keys per curve or {MAX_FBX_ANIMATION_KEYS_TOTAL} keys total"
+            ),
+            Self::InvalidAnimationCurve => f.write_str("invalid FBX animation curve data"),
+            Self::InvalidAnimationTime(ticks) => {
+                write!(f, "invalid negative FBX KTime {ticks}")
+            }
+            Self::InvalidAnimationKeyFlags(flags) => {
+                write!(f, "invalid FBX animation KeyAttrFlags {flags}")
+            }
+            Self::UnknownAnimationKeyFlag(bit) => {
+                write!(f, "unknown FBX animation KeyAttrFlags bit 0x{bit:08x}")
             }
             Self::Ga(error) => write!(f, "FBX geometric algebra error: {error}"),
         }
@@ -977,6 +1114,301 @@ pub fn euler_degrees_to_motor(
         FbxRotationOrder::SphericXyz => return Err(FbxError::UnsupportedRotationOrder),
     };
     Ok(motor)
+}
+
+/// One axis of an FBX `AnimationCurve` (`d|X`, `d|Y`, or `d|Z`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbxAnimAxis {
+    /// The `d|X` axis (component index `0`).
+    X,
+    /// The `d|Y` axis (component index `1`).
+    Y,
+    /// The `d|Z` axis (component index `2`).
+    Z,
+}
+
+impl FbxAnimAxis {
+    /// Component index in `[0, 1, 2]` order (`X`, `Y`, `Z`).
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::X => 0,
+            Self::Y => 1,
+            Self::Z => 2,
+        }
+    }
+
+    /// Canonical FBX `OP` axis property name (`"d|X"`, `"d|Y"`, `"d|Z"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X => "d|X",
+            Self::Y => "d|Y",
+            Self::Z => "d|Z",
+        }
+    }
+
+    fn from_property_name(name: &str) -> Option<Self> {
+        match name {
+            "d|X" => Some(Self::X),
+            "d|Y" => Some(Self::Y),
+            "d|Z" => Some(Self::Z),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for FbxAnimAxis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Key interpolation mode decoded from `KeyAttrFlags`.
+///
+/// FBX stores per-key flags (`FbxAnimCurveDef::EInterpolationType`):
+/// `eInterpolationConstant = 0x00000002`, `eInterpolationLinear = 0x00000004`,
+/// `eInterpolationCubic = 0x00000008`. When `KeyAttrFlags` is absent the
+/// default is [`Self::Linear`]. The interpolation of a key governs the segment
+/// from that key to the next key; the last key's interpolation is unused.
+/// Cubic and weighted-tangent flags are preserved as data and reported through
+/// [`FbxAnimation::warnings`]; cubic segments are sampled using a documented
+/// linear chord approximation rather than full Hermite tangent evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbxAnimInterpolation {
+    /// `eInterpolationConstant` (`0x02`): hold the current key's value.
+    Step,
+    /// `eInterpolationLinear` (`0x04`) or missing flags: linear ramp.
+    Linear,
+    /// `eInterpolationCubic` (`0x08`): cubic Hermite data preserved, sampled
+    /// with the linear chord approximation (see [`FbxAnimation::warnings`]).
+    Cubic,
+}
+
+/// One key of an FBX `AnimationCurve`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxAnimKey {
+    /// Key time in signed 64-bit `KTime` ticks (non-negative, strictly
+    /// increasing within a curve).
+    pub time_ticks: i64,
+    /// `time_ticks as f64 / FBX_KTIME_TICKS_PER_SECOND as f64` (seconds).
+    pub time_seconds: f64,
+    /// Value from `KeyValueFloat` (`f32`).
+    pub value: f32,
+    /// Interpolated mode for the segment starting at this key.
+    pub interpolation: FbxAnimInterpolation,
+}
+
+/// One axis curve of an FBX `AnimationCurveNode`.
+///
+/// `KeyTime` is kept as `i64` ticks and converted to `f64` seconds only at
+/// [`FbxAnimKey::time_seconds`]; `f32` is never used for time. `Default` comes
+/// from the curve's `Default` child node (or `0.0` when absent). A curve must
+/// contain at least one key; empty `KeyTime`/`KeyValueFloat` arrays are
+/// rejected. `KeyAttrFlags`, when present, must have exactly one entry per
+/// key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxAnimationCurve {
+    /// Axis selected by the `OP` connection (`d|X`, `d|Y`, or `d|Z`).
+    pub axis: FbxAnimAxis,
+    /// Curve default value (`Default`, `0.0` when absent).
+    pub default: f32,
+    /// Strictly increasing keys in file order.
+    pub keys: Vec<FbxAnimKey>,
+}
+
+impl FbxAnimationCurve {
+    /// Convert non-negative `KTime` ticks to seconds using `f64` arithmetic.
+    #[must_use]
+    pub fn ticks_to_seconds(time_ticks: i64) -> f64 {
+        kticks_to_seconds(time_ticks)
+    }
+
+    /// Sample this curve at `time_ticks` (clamped to the first/last key).
+    ///
+    /// `Step` holds the previous key's value, `Linear` interpolates in `f64`
+    /// and converts to `f32`, and `Cubic` uses the same linear chord
+    /// approximation (cubic/weighted tangents are reported as warnings during
+    /// parsing and are not evaluated). Returns [`FbxError::InvalidAnimationCurve`]
+    /// if the curve has no keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::InvalidAnimationCurve`] for an empty curve.
+    pub fn sample_at(&self, time_ticks: i64) -> Result<f32, FbxError> {
+        sample_curve_raw(self, time_ticks)
+    }
+}
+
+/// Animated local property targeted by an `AnimationCurveNode` `OP` link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbxAnimationProperty {
+    /// `Lcl Translation` (local position).
+    Translation,
+    /// `Lcl Rotation` (local Euler rotation in degrees).
+    Rotation,
+    /// `Lcl Scaling` (local scale).
+    Scaling,
+}
+
+impl FbxAnimationProperty {
+    /// Map an FBX `OP` property name to an animation channel property.
+    #[must_use]
+    pub fn from_fbx_name(name: &str) -> Option<Self> {
+        match name {
+            "Lcl Translation" => Some(Self::Translation),
+            "Lcl Rotation" => Some(Self::Rotation),
+            "Lcl Scaling" => Some(Self::Scaling),
+            _ => None,
+        }
+    }
+
+    /// Canonical FBX `OP` property name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Translation => "Lcl Translation",
+            Self::Rotation => "Lcl Rotation",
+            Self::Scaling => "Lcl Scaling",
+        }
+    }
+}
+
+impl fmt::Display for FbxAnimationProperty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One `AnimationCurveNode` channel in an [`FbxAnimationLayer`].
+///
+/// Each entry of `curves` is indexed by [`FbxAnimAxis::index`] (`X`, `Y`, `Z`).
+/// A curve node may omit some or all axes: a missing axis is treated as
+/// constant `0.0` (there is no curve `Default` for an unconnected axis), while
+/// a connected curve uses its own `Default` outside its key range. Values
+/// returned by [`Self::sample_values_at`] are raw FBX values (degrees for
+/// `Rotation`); [`Self::sample_euler_motor_at`] applies per-axis continuity
+/// unwrapping before converting to a [`Motor`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxAnimationChannel {
+    /// Target `Model` id from the channel's `OP` connection.
+    pub target_model_id: i64,
+    /// Animated property from the channel's `OP` connection.
+    pub property: FbxAnimationProperty,
+    /// Connected curves by axis (`X`, `Y`, `Z`).
+    pub curves: [Option<FbxAnimationCurve>; 3],
+}
+
+impl FbxAnimationChannel {
+    /// Sorted, unique union of all key times across connected curves, in
+    /// `i64` `KTime` ticks without precision loss.
+    #[must_use]
+    pub fn union_times_ticks(&self) -> Vec<i64> {
+        let mut times = BTreeSet::new();
+        for curve in self.curves.iter().flatten() {
+            for key in &curve.keys {
+                times.insert(key.time_ticks);
+            }
+        }
+        times.into_iter().collect()
+    }
+
+    /// Sorted, unique union of all key times across connected curves, in
+    /// seconds (`f64`).
+    #[must_use]
+    pub fn union_times_seconds(&self) -> Vec<f64> {
+        self.union_times_ticks()
+            .into_iter()
+            .map(kticks_to_seconds)
+            .collect()
+    }
+
+    /// Sample X, Y, Z at `time_ticks` on the sparse union grid.
+    ///
+    /// Missing axes sample as `0.0`; connected curves clamp to their extreme
+    /// keys. Cubic segments use the documented linear chord approximation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::InvalidAnimationCurve`] if a connected curve has no
+    /// keys.
+    pub fn sample_values_at(&self, time_ticks: i64) -> Result<[f32; 3], FbxError> {
+        let mut values = [0.0_f32; 3];
+        for (axis, curve) in self.curves.iter().enumerate() {
+            if let Some(curve) = curve {
+                values[axis] = sample_curve_raw(curve, time_ticks)?;
+            }
+        }
+        Ok(values)
+    }
+
+    /// Sample an animated `Rotation` channel as a GA [`Motor`].
+    ///
+    /// Each axis's key sequence is continuity-unwrapped first (successive
+    /// angles are brought within `[-180°, 180°]` by whole turns, so
+    /// `170° -> -170°` becomes `170° -> 190°` and the midpoint samples as
+    /// `180°`), the unwrapped keys are sampled at `time_ticks`, and the result
+    /// is passed to [`euler_degrees_to_motor`] with `rotation_order`. Returns
+    /// `Ok(None)` for `Translation` and `Scaling` channels; `SphericXYZ`
+    /// returns [`FbxError::UnsupportedRotationOrder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FbxError::InvalidAnimationCurve`], [`FbxError::NonFinite`],
+    /// [`FbxError::UnsupportedRotationOrder`], or [`FbxError::Ga`].
+    pub fn sample_euler_motor_at(
+        &self,
+        time_ticks: i64,
+        rotation_order: FbxRotationOrder,
+    ) -> Result<Option<Motor>, FbxError> {
+        if self.property != FbxAnimationProperty::Rotation {
+            return Ok(None);
+        }
+        let mut degrees = [0.0_f32; 3];
+        for (axis, curve) in self.curves.iter().enumerate() {
+            degrees[axis] = match curve {
+                Some(curve) => unwrap_euler_axis(curve, time_ticks)?,
+                None => 0.0,
+            };
+        }
+        euler_degrees_to_motor(degrees, rotation_order).map(Some)
+    }
+}
+
+/// One `AnimationLayer` with its channels in `Objects` order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxAnimationLayer {
+    /// Sanitized name from `AnimationLayer::<name>`.
+    pub name: String,
+    /// `AnimationCurveNode` channels in `Objects` order.
+    pub channels: Vec<FbxAnimationChannel>,
+}
+
+/// One `AnimationStack` (take) with its layers and local time range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxAnimationStack {
+    /// Sanitized name from `AnimStack::<name>`.
+    pub name: String,
+    /// Layers connected to this stack in `Objects` order.
+    pub layers: Vec<FbxAnimationLayer>,
+    /// `LocalStart` (or fallback) in seconds as finite `f64`.
+    pub local_start_seconds: f64,
+    /// `LocalStop` (or fallback) in seconds as finite `f64`.
+    pub local_stop_seconds: f64,
+    /// `local_stop_seconds - local_start_seconds` computed from the `i64`
+    /// `KTime` difference in `f64`, always finite and `>= 0`.
+    pub duration_seconds: f64,
+}
+
+/// Parsed FBX animation data from [`parse_fbx_animation`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxAnimation {
+    /// Animation stacks in `Objects` order; empty when the file has no
+    /// animation objects.
+    pub stacks: Vec<FbxAnimationStack>,
+    /// Deterministic, non-fatal notices (for example cubic interpolation or
+    /// weighted tangents). Structural problems are returned as [`FbxError`].
+    pub warnings: Vec<String>,
 }
 
 /// FBX file coordinate-axis system (`GlobalSettings` axis properties).
@@ -1364,7 +1796,7 @@ enum FbxProperty {
     ArrayF32(Vec<f32>),
     ArrayF64(Vec<f64>),
     ArrayI32(Vec<i32>),
-    ArrayI64,
+    ArrayI64(Vec<i64>),
     ArrayBool,
 }
 
@@ -1419,6 +1851,13 @@ impl FbxNode {
     fn first_i32_array(&self) -> Option<&[i32]> {
         match self.properties.first() {
             Some(FbxProperty::ArrayI32(values)) => Some(values),
+            _ => None,
+        }
+    }
+
+    fn first_i64_array(&self) -> Option<&[i64]> {
+        match self.properties.first() {
+            Some(FbxProperty::ArrayI64(values)) => Some(values),
             _ => None,
         }
     }
@@ -1745,7 +2184,7 @@ fn decode_array(kind: u8, bytes: &[u8], elements: usize) -> Result<FbxProperty, 
     match kind {
         b'f' => Ok(FbxProperty::ArrayF32(decode_f32(bytes, elements)?)),
         b'd' => Ok(FbxProperty::ArrayF64(decode_f64(bytes, elements)?)),
-        b'l' => Ok(FbxProperty::ArrayI64),
+        b'l' => Ok(FbxProperty::ArrayI64(decode_i64_array(bytes, elements)?)),
         b'i' => Ok(FbxProperty::ArrayI32(decode_i32_array(bytes, elements)?)),
         b'b' => {
             validate_bool_array(bytes, elements)?;
@@ -1790,6 +2229,20 @@ fn decode_i32_array(bytes: &[u8], elements: usize) -> Result<Vec<i32>, FbxError>
     for chunk in bytes.chunks_exact(4) {
         let raw: [u8; 4] = chunk.try_into().map_err(|_| FbxError::InvalidFormat)?;
         out.push(i32::from_le_bytes(raw));
+    }
+    if out.len() != elements {
+        return Err(FbxError::InvalidFormat);
+    }
+    Ok(out)
+}
+
+fn decode_i64_array(bytes: &[u8], elements: usize) -> Result<Vec<i64>, FbxError> {
+    let mut out = Vec::new();
+    out.try_reserve(elements)
+        .map_err(|_| FbxError::AllocationFailed)?;
+    for chunk in bytes.chunks_exact(8) {
+        let raw: [u8; 8] = chunk.try_into().map_err(|_| FbxError::InvalidFormat)?;
+        out.push(i64::from_le_bytes(raw));
     }
     if out.len() != elements {
         return Err(FbxError::InvalidFormat);
@@ -3938,14 +4391,690 @@ pub fn parse_fbx_skinning(data: &[u8]) -> Result<Vec<FbxSkin>, FbxError> {
     finalize_skins(&mut catalog)
 }
 
+/// Convert non-negative `KTime` ticks to seconds with `f64` precision.
+fn kticks_to_seconds(ticks: i64) -> f64 {
+    ticks as f64 / FBX_KTIME_TICKS_PER_SECOND as f64
+}
+
+/// Interpolation of the segment starting at `index` at `time_ticks`
+/// (`index + 1 < curve.keys.len()` is guaranteed by the callers).
+fn interpolate_anim_segment(
+    curve: &FbxAnimationCurve,
+    index: usize,
+    time_ticks: i64,
+) -> Result<f64, FbxError> {
+    let left = curve
+        .keys
+        .get(index)
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    let right = curve
+        .keys
+        .get(index + 1)
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    let span = right
+        .time_ticks
+        .checked_sub(left.time_ticks)
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    if span <= 0 {
+        return Err(FbxError::InvalidAnimationCurve);
+    }
+    let elapsed = time_ticks
+        .checked_sub(left.time_ticks)
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    let v0 = f64::from(left.value);
+    let v1 = f64::from(right.value);
+    match left.interpolation {
+        FbxAnimInterpolation::Step => Ok(v0),
+        // Cubic segments use the documented linear chord approximation.
+        FbxAnimInterpolation::Linear | FbxAnimInterpolation::Cubic => {
+            Ok(v0 + (v1 - v0) * (elapsed as f64 / span as f64))
+        }
+    }
+}
+
+fn sample_curve_raw(curve: &FbxAnimationCurve, time_ticks: i64) -> Result<f32, FbxError> {
+    let count = curve.keys.len();
+    if count == 0 {
+        return Err(FbxError::InvalidAnimationCurve);
+    }
+    if time_ticks <= curve.keys[0].time_ticks {
+        return Ok(curve.keys[0].value);
+    }
+    let last = count - 1;
+    if time_ticks >= curve.keys[last].time_ticks {
+        return Ok(curve.keys[last].value);
+    }
+    let mut low = 0_usize;
+    let mut high = last;
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        if curve.keys[mid].time_ticks <= time_ticks {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    finite_f32(interpolate_anim_segment(curve, low, time_ticks)?)
+}
+
+/// Bring `raw` within `[-180, 180]` degrees of `previous` by whole turns.
+fn unwrap_euler_value(raw: f64, previous: f64) -> f64 {
+    let delta = raw - previous;
+    let turns = (delta / 360.0).round();
+    let mut out = raw - turns * 360.0;
+    if out - previous > 180.0 {
+        out -= 360.0;
+    }
+    if out - previous < -180.0 {
+        out += 360.0;
+    }
+    out
+}
+
+/// Continuity-unwrap one Euler axis's key sequence, then sample at
+/// `time_ticks`. Unwrapping happens on the keys before interpolation so that
+/// `170° -> -170°` becomes `170° -> 190°` with `180°` at the midpoint.
+fn unwrap_euler_axis(curve: &FbxAnimationCurve, time_ticks: i64) -> Result<f32, FbxError> {
+    if curve.keys.is_empty() {
+        return Err(FbxError::InvalidAnimationCurve);
+    }
+    let mut previous = f64::from(curve.keys[0].value);
+    let mut out = previous;
+    let mut has_previous = false;
+    for index in 0..curve.keys.len() {
+        let key = &curve.keys[index];
+        let raw = f64::from(key.value);
+        let unwrapped = if has_previous {
+            unwrap_euler_value(raw, previous)
+        } else {
+            raw
+        };
+        if key.time_ticks > time_ticks {
+            if index > 0 {
+                let left = &curve.keys[index - 1];
+                let span = key
+                    .time_ticks
+                    .checked_sub(left.time_ticks)
+                    .ok_or(FbxError::InvalidAnimationCurve)?;
+                let elapsed = time_ticks
+                    .checked_sub(left.time_ticks)
+                    .ok_or(FbxError::InvalidAnimationCurve)?;
+                let interpolated = match left.interpolation {
+                    FbxAnimInterpolation::Step => previous,
+                    FbxAnimInterpolation::Linear | FbxAnimInterpolation::Cubic => {
+                        previous + (unwrapped - previous) * (elapsed as f64 / span as f64)
+                    }
+                };
+                return finite_f32(interpolated);
+            }
+            return Ok(curve.keys[0].value);
+        }
+        previous = unwrapped;
+        out = unwrapped;
+        has_previous = true;
+    }
+    finite_f32(out)
+}
+
+/// `FbxAnimCurveDef::EInterpolationType` bits and the full documented
+/// `KeyAttrFlags` mask (tangent modes, visibility, weighted, velocity).
+const ANIM_INTERPOLATION_MASK: u32 = 0x0000_000e;
+const ANIM_KNOWN_FLAGS_MASK: u32 = 0x3330_7f0e;
+const ANIM_WEIGHTED_RIGHT: u32 = 0x0100_0000;
+const ANIM_WEIGHTED_NEXT_LEFT: u32 = 0x0200_0000;
+
+fn parse_anim_key_flags(
+    raw: i32,
+    has_cubic: &mut bool,
+    has_weighted: &mut bool,
+) -> Result<FbxAnimInterpolation, FbxError> {
+    if raw < 0 {
+        return Err(FbxError::InvalidAnimationKeyFlags(i64::from(raw)));
+    }
+    let flags = raw as u32;
+    let unknown = flags & !ANIM_KNOWN_FLAGS_MASK;
+    if unknown != 0 {
+        return Err(FbxError::UnknownAnimationKeyFlag(unknown));
+    }
+    if flags & (ANIM_WEIGHTED_RIGHT | ANIM_WEIGHTED_NEXT_LEFT) != 0 {
+        *has_weighted = true;
+    }
+    match flags & ANIM_INTERPOLATION_MASK {
+        0 | 0x0000_0004 => Ok(FbxAnimInterpolation::Linear),
+        0x0000_0002 => Ok(FbxAnimInterpolation::Step),
+        0x0000_0008 => {
+            *has_cubic = true;
+            Ok(FbxAnimInterpolation::Cubic)
+        }
+        _ => Err(FbxError::InvalidAnimationKeyFlags(i64::from(raw))),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnimObjectKind {
+    Stack,
+    Layer,
+    CurveNode,
+    Curve,
+}
+
+struct AnimationObjects<'a> {
+    stacks: Vec<i64>,
+    layers: Vec<i64>,
+    curve_nodes: Vec<i64>,
+    nodes: BTreeMap<i64, &'a FbxNode>,
+    kinds: BTreeMap<i64, AnimObjectKind>,
+    models: BTreeSet<i64>,
+}
+
+fn collect_animation_objects(objects: &FbxNode) -> Result<AnimationObjects<'_>, FbxError> {
+    let mut data = AnimationObjects {
+        stacks: Vec::new(),
+        layers: Vec::new(),
+        curve_nodes: Vec::new(),
+        nodes: BTreeMap::new(),
+        kinds: BTreeMap::new(),
+        models: BTreeSet::new(),
+    };
+    for child in &objects.children {
+        let kind = match child.name.as_str() {
+            "AnimationStack" => AnimObjectKind::Stack,
+            "AnimationLayer" => AnimObjectKind::Layer,
+            "AnimationCurveNode" => AnimObjectKind::CurveNode,
+            "AnimationCurve" => AnimObjectKind::Curve,
+            "Model" => {
+                if let Some(id) = first_integer(child) {
+                    data.models.insert(id);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let id = first_integer(child).ok_or(FbxError::InvalidFormat)?;
+        if id <= 0 {
+            return Err(FbxError::InvalidFormat);
+        }
+        if data.kinds.insert(id, kind).is_some() {
+            return Err(FbxError::DuplicateAnimationObject(id));
+        }
+        if data.nodes.insert(id, child).is_some() {
+            return Err(FbxError::DuplicateAnimationObject(id));
+        }
+        if data.kinds.len() > MAX_FBX_ANIMATION_OBJECTS {
+            return Err(FbxError::LimitExceeded);
+        }
+        match kind {
+            AnimObjectKind::Stack => data.stacks.push(id),
+            AnimObjectKind::Layer => data.layers.push(id),
+            AnimObjectKind::CurveNode => data.curve_nodes.push(id),
+            AnimObjectKind::Curve => {}
+        }
+    }
+    Ok(data)
+}
+
+#[derive(Default)]
+struct AnimationConnections {
+    layer_to_stack: BTreeMap<i64, i64>,
+    node_to_layer: BTreeMap<i64, i64>,
+    node_channel: BTreeMap<i64, (i64, FbxAnimationProperty)>,
+    channel_by_key: BTreeMap<(i64, i64, u8), i64>,
+    curve_by_key: BTreeMap<(i64, usize), i64>,
+}
+
+fn connection_string(connection: &FbxNode, index: usize) -> Result<String, FbxError> {
+    let raw = connection
+        .properties
+        .get(index)
+        .and_then(FbxProperty::as_string_bytes)
+        .ok_or(FbxError::InvalidFormat)?;
+    sanitize_optional_name(raw)?.ok_or(FbxError::InvalidFormat)
+}
+
+fn set_anim_single_parent(
+    links: &mut BTreeMap<i64, i64>,
+    child: i64,
+    parent: i64,
+) -> Result<(), FbxError> {
+    if let Some(&existing) = links.get(&child) {
+        if existing != parent {
+            return Err(FbxError::InvalidAnimationLink {
+                object: child,
+                parent,
+            });
+        }
+    } else {
+        links.insert(child, parent);
+    }
+    Ok(())
+}
+
+fn parse_animation_connections(
+    roots: &[FbxNode],
+    objects: &AnimationObjects<'_>,
+) -> Result<AnimationConnections, FbxError> {
+    let mut links = AnimationConnections::default();
+    let Some(connections) = roots.iter().find(|node| node.name == "Connections") else {
+        return Ok(links);
+    };
+    for connection in &connections.children {
+        if connection.name != "C" {
+            continue;
+        }
+        let kind = connection
+            .first_string_bytes()
+            .ok_or(FbxError::InvalidFormat)?;
+        let child = connection
+            .properties
+            .get(1)
+            .and_then(FbxProperty::as_i64)
+            .ok_or(FbxError::InvalidFormat)?;
+        let parent = connection
+            .properties
+            .get(2)
+            .and_then(FbxProperty::as_i64)
+            .ok_or(FbxError::InvalidFormat)?;
+        let Some(&child_kind) = objects.kinds.get(&child) else {
+            // Ordinary FBX links (Geometry -> Model, OP links for materials,
+            // hierarchy OO links, ...) are not animation links.
+            continue;
+        };
+        let invalid = || FbxError::InvalidAnimationLink {
+            object: child,
+            parent,
+        };
+        match (kind, child_kind) {
+            (b"OO", AnimObjectKind::Layer) => {
+                if objects.kinds.get(&parent) != Some(&AnimObjectKind::Stack) {
+                    return Err(invalid());
+                }
+                set_anim_single_parent(&mut links.layer_to_stack, child, parent)?;
+            }
+            (b"OO", AnimObjectKind::CurveNode) => {
+                if objects.kinds.get(&parent) != Some(&AnimObjectKind::Layer) {
+                    return Err(invalid());
+                }
+                set_anim_single_parent(&mut links.node_to_layer, child, parent)?;
+            }
+            (b"OP", AnimObjectKind::CurveNode) => {
+                let name = connection_string(connection, 3)?;
+                let property = FbxAnimationProperty::from_fbx_name(&name)
+                    .ok_or_else(|| FbxError::UnsupportedAnimationProperty(name))?;
+                if !objects.models.contains(&parent) {
+                    return Err(invalid());
+                }
+                if let Some(&existing) = links.node_channel.get(&child) {
+                    if existing != (parent, property) {
+                        return Err(invalid());
+                    }
+                } else {
+                    links.node_channel.insert(child, (parent, property));
+                }
+            }
+            (b"OP", AnimObjectKind::Curve) => {
+                let name = connection_string(connection, 3)?;
+                let axis = FbxAnimAxis::from_property_name(&name)
+                    .ok_or_else(|| FbxError::InvalidAnimationAxis(name))?;
+                if objects.kinds.get(&parent) != Some(&AnimObjectKind::CurveNode) {
+                    return Err(invalid());
+                }
+                let key = (parent, axis.index());
+                if let Some(&existing) = links.curve_by_key.get(&key) {
+                    if existing != child {
+                        return Err(FbxError::DuplicateAnimationConnection);
+                    }
+                } else {
+                    links.curve_by_key.insert(key, child);
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    for (&node_id, &(model_id, property)) in &links.node_channel {
+        let layer = *links
+            .node_to_layer
+            .get(&node_id)
+            .ok_or(FbxError::InvalidAnimationLink {
+                object: node_id,
+                parent: 0,
+            })?;
+        let key = (layer, model_id, property as u8);
+        if links.channel_by_key.insert(key, node_id).is_some() {
+            return Err(FbxError::DuplicateAnimationConnection);
+        }
+    }
+    Ok(links)
+}
+
+fn parse_anim_curve(
+    id: i64,
+    node: &FbxNode,
+    axis: FbxAnimAxis,
+    warnings: &mut Vec<String>,
+    total_keys: &mut usize,
+) -> Result<FbxAnimationCurve, FbxError> {
+    let default = match node.child("Default") {
+        Some(child) => {
+            let mut numeric = child.properties.iter().filter_map(FbxProperty::as_f64);
+            let value = numeric.next().ok_or(FbxError::InvalidAnimationCurve)?;
+            if numeric.next().is_some() {
+                return Err(FbxError::InvalidAnimationCurve);
+            }
+            finite_f32(value)?
+        }
+        None => 0.0,
+    };
+    let times = node
+        .child("KeyTime")
+        .and_then(FbxNode::first_i64_array)
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    let values = node
+        .child("KeyValueFloat")
+        .and_then(|child| match child.properties.first() {
+            Some(FbxProperty::ArrayF32(data)) => Some(data),
+            _ => None,
+        })
+        .ok_or(FbxError::InvalidAnimationCurve)?;
+    if times.is_empty() || times.len() != values.len() {
+        return Err(FbxError::InvalidAnimationCurve);
+    }
+    if times.len() > MAX_FBX_ANIMATION_KEYS_PER_CURVE {
+        return Err(FbxError::TooManyAnimationKeys);
+    }
+    let added = total_keys
+        .checked_add(times.len())
+        .ok_or(FbxError::TooManyAnimationKeys)?;
+    if added > MAX_FBX_ANIMATION_KEYS_TOTAL {
+        return Err(FbxError::TooManyAnimationKeys);
+    }
+    let flags = match node.child("KeyAttrFlags") {
+        Some(child) => Some(
+            child
+                .first_i32_array()
+                .ok_or(FbxError::InvalidAnimationCurve)?,
+        ),
+        None => None,
+    };
+    if let Some(flags) = flags {
+        if flags.len() != times.len() {
+            return Err(FbxError::InvalidAnimationCurve);
+        }
+    }
+    let mut keys: Vec<FbxAnimKey> = Vec::new();
+    keys.try_reserve(times.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    let mut has_cubic = false;
+    let mut has_weighted = false;
+    for (index, (&ticks, &value)) in times.iter().zip(values.iter()).enumerate() {
+        if ticks < 0 {
+            return Err(FbxError::InvalidAnimationTime(ticks));
+        }
+        if !value.is_finite() {
+            return Err(FbxError::NonFinite);
+        }
+        if index > 0 && ticks <= keys[index - 1].time_ticks {
+            return Err(FbxError::InvalidAnimationCurve);
+        }
+        let interpolation = match flags {
+            Some(flags) => parse_anim_key_flags(flags[index], &mut has_cubic, &mut has_weighted)?,
+            None => FbxAnimInterpolation::Linear,
+        };
+        if interpolation == FbxAnimInterpolation::Cubic {
+            has_cubic = true;
+        }
+        keys.push(FbxAnimKey {
+            time_ticks: ticks,
+            time_seconds: kticks_to_seconds(ticks),
+            value,
+            interpolation,
+        });
+    }
+    *total_keys = added;
+    if has_cubic {
+        warnings.push(format!(
+            "animation curve {id} {axis} uses cubic interpolation; sampled with linear chord approximation"
+        ));
+    }
+    if has_weighted {
+        warnings.push(format!(
+            "animation curve {id} {axis} uses weighted tangents; sampled with linear chord approximation"
+        ));
+    }
+    Ok(FbxAnimationCurve {
+        axis,
+        default,
+        keys,
+    })
+}
+
+fn anim_stack_bounds(
+    roots: &[FbxNode],
+    stack: &FbxNode,
+    key_min: Option<i64>,
+    key_max: Option<i64>,
+) -> Result<(i64, i64), FbxError> {
+    let global = roots.iter().find(|node| node.name == "GlobalSettings");
+    let global_start = match global {
+        Some(node) => p_record_i64(node, "TimeSpanStart")?,
+        None => None,
+    };
+    let global_stop = match global {
+        Some(node) => p_record_i64(node, "TimeSpanStop")?,
+        None => None,
+    };
+    let start = p_record_i64(stack, "LocalStart")?
+        .or(global_start)
+        .or(key_min)
+        .unwrap_or(0);
+    let stop = p_record_i64(stack, "LocalStop")?
+        .or(global_stop)
+        .or(key_max)
+        .unwrap_or(0);
+    if start < 0 {
+        return Err(FbxError::InvalidAnimationTime(start));
+    }
+    if stop < 0 {
+        return Err(FbxError::InvalidAnimationTime(stop));
+    }
+    if stop < start {
+        return Err(FbxError::InvalidTimeSpan);
+    }
+    Ok((start, stop))
+}
+
+/// Parse binary FBX `data` into strict animation stacks, layers, channels, and
+/// curves (`AnimationStack` -> `AnimationLayer` -> `AnimationCurveNode` ->
+/// `AnimationCurve`).
+///
+/// Reuses the binary container parser ([`parse_fbx_roots`]); ASCII FBX and
+/// FBX 6.x are rejected with the container's typed errors. Connections are
+/// resolved strictly: `OO` `Layer -> Stack`, `OO` `CurveNode -> Layer`,
+/// `OP` `CurveNode -> Model` with `"Lcl Translation"` / `"Lcl Rotation"` /
+/// `"Lcl Scaling"`, and `OP` `Curve -> CurveNode` with `"d|X"` / `"d|Y"` /
+/// `"d|Z"`. Other connections (meshes, materials, skinning, hierarchy) are
+/// ignored. Curves require `KeyTime` as an `i64[]` array and `KeyValueFloat`
+/// as an `f32[]` array of equal non-zero length with strictly increasing,
+/// non-negative key times and finite values. Optional `KeyAttrFlags` (`i32[]`,
+/// one entry per key) decode FBX `FbxAnimCurveDef` interpolation bits
+/// (`0x02` = [`FbxAnimInterpolation::Step`], `0x04` =
+/// [`FbxAnimInterpolation::Linear`], `0x08` =
+/// [`FbxAnimInterpolation::Cubic`]; missing flags default to `Linear`).
+/// Cubic and weighted tangent flags are preserved as data, reported in
+/// [`FbxAnimation::warnings`], and sampled with the documented linear chord
+/// approximation. Unknown flag bits and malformed connections are errors.
+///
+/// Curve nodes may have zero or partial axes: missing axes sample as `0.0`.
+/// Stack bounds use `LocalStart`/`LocalStop` from `Properties70`, falling back
+/// to `GlobalSettings` `TimeSpanStart`/`TimeSpanStop` and then to the stack's
+/// min/max key ticks. `duration_seconds` is computed from the `i64` tick
+/// difference in `f64`. Stack/layer/channel/curve order follows `Objects`
+/// order for full determinism; no `HashMap` is used. A valid file without
+/// animation objects returns an empty `stacks` list (e.g. static `cat.fbx`).
+///
+/// # Errors
+///
+/// Returns container errors from [`parse_fbx_roots`], plus typed animation
+/// errors: [`FbxError::DuplicateAnimationObject`],
+/// [`FbxError::InvalidAnimationLink`],
+/// [`FbxError::UnsupportedAnimationProperty`],
+/// [`FbxError::InvalidAnimationAxis`],
+/// [`FbxError::DuplicateAnimationConnection`],
+/// [`FbxError::TooManyAnimationStacks`],
+/// [`FbxError::TooManyAnimationLayers`],
+/// [`FbxError::TooManyAnimationChannels`],
+/// [`FbxError::TooManyAnimationKeys`],
+/// [`FbxError::InvalidAnimationCurve`],
+/// [`FbxError::InvalidAnimationTime`],
+/// [`FbxError::InvalidAnimationKeyFlags`],
+/// [`FbxError::UnknownAnimationKeyFlag`], [`FbxError::NonFinite`], and
+/// [`FbxError::InvalidTimeSpan`]. No partial result is produced on failure.
+pub fn parse_fbx_animation(data: &[u8]) -> Result<FbxAnimation, FbxError> {
+    let roots = parse_fbx_roots(data)?;
+    let Some(objects_node) = roots.iter().find(|node| node.name == "Objects") else {
+        return Ok(FbxAnimation {
+            stacks: Vec::new(),
+            warnings: Vec::new(),
+        });
+    };
+    let objects = collect_animation_objects(objects_node)?;
+    if objects.kinds.is_empty() {
+        return Ok(FbxAnimation {
+            stacks: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    if objects.stacks.len() > MAX_FBX_ANIMATION_STACKS {
+        return Err(FbxError::TooManyAnimationStacks);
+    }
+    let links = parse_animation_connections(&roots, &objects)?;
+    let mut warnings = Vec::new();
+    let mut total_keys = 0_usize;
+    let mut stacks = Vec::new();
+    stacks
+        .try_reserve(objects.stacks.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    for &stack_id in &objects.stacks {
+        let stack_node = objects
+            .nodes
+            .get(&stack_id)
+            .ok_or(FbxError::InvalidFormat)?;
+        let layer_ids: Vec<i64> = objects
+            .layers
+            .iter()
+            .copied()
+            .filter(|id| links.layer_to_stack.get(id) == Some(&stack_id))
+            .collect();
+        if layer_ids.len() > MAX_FBX_ANIMATION_LAYERS {
+            return Err(FbxError::TooManyAnimationLayers);
+        }
+        let mut layers = Vec::new();
+        layers
+            .try_reserve(layer_ids.len())
+            .map_err(|_| FbxError::AllocationFailed)?;
+        let mut key_min: Option<i64> = None;
+        let mut key_max: Option<i64> = None;
+        for layer_id in layer_ids {
+            let layer_node = objects
+                .nodes
+                .get(&layer_id)
+                .ok_or(FbxError::InvalidFormat)?;
+            let node_ids: Vec<i64> = objects
+                .curve_nodes
+                .iter()
+                .copied()
+                .filter(|id| links.node_to_layer.get(id) == Some(&layer_id))
+                .collect();
+            if node_ids.len() > MAX_FBX_ANIMATION_CHANNELS {
+                return Err(FbxError::TooManyAnimationChannels);
+            }
+            let mut channels = Vec::new();
+            channels
+                .try_reserve(node_ids.len())
+                .map_err(|_| FbxError::AllocationFailed)?;
+            for node_id in node_ids {
+                let (target_model_id, property) =
+                    *links
+                        .node_channel
+                        .get(&node_id)
+                        .ok_or(FbxError::InvalidAnimationLink {
+                            object: node_id,
+                            parent: 0,
+                        })?;
+                let mut curves = [None, None, None];
+                for axis in [FbxAnimAxis::X, FbxAnimAxis::Y, FbxAnimAxis::Z] {
+                    if let Some(&curve_id) = links.curve_by_key.get(&(node_id, axis.index())) {
+                        let curve_node = objects
+                            .nodes
+                            .get(&curve_id)
+                            .ok_or(FbxError::InvalidFormat)?;
+                        let curve = parse_anim_curve(
+                            curve_id,
+                            curve_node,
+                            axis,
+                            &mut warnings,
+                            &mut total_keys,
+                        )?;
+                        for key in &curve.keys {
+                            key_min = Some(match key_min {
+                                Some(min) => min.min(key.time_ticks),
+                                None => key.time_ticks,
+                            });
+                            key_max = Some(match key_max {
+                                Some(max) => max.max(key.time_ticks),
+                                None => key.time_ticks,
+                            });
+                        }
+                        curves[axis.index()] = Some(curve);
+                    }
+                }
+                channels.push(FbxAnimationChannel {
+                    target_model_id,
+                    property,
+                    curves,
+                });
+            }
+            let name = sanitize_object_name(
+                layer_node
+                    .properties
+                    .get(1)
+                    .and_then(FbxProperty::as_string_bytes),
+                "anim_layer",
+            )?;
+            layers.push(FbxAnimationLayer { name, channels });
+        }
+        let (start_ticks, stop_ticks) = anim_stack_bounds(&roots, stack_node, key_min, key_max)?;
+        let duration_ticks = stop_ticks
+            .checked_sub(start_ticks)
+            .ok_or(FbxError::InvalidTimeSpan)?;
+        let name = sanitize_object_name(
+            stack_node
+                .properties
+                .get(1)
+                .and_then(FbxProperty::as_string_bytes),
+            "anim_stack",
+        )?;
+        stacks.push(FbxAnimationStack {
+            name,
+            layers,
+            local_start_seconds: kticks_to_seconds(start_ticks),
+            local_stop_seconds: kticks_to_seconds(stop_ticks),
+            duration_seconds: kticks_to_seconds(duration_ticks),
+        });
+    }
+    Ok(FbxAnimation { stacks, warnings })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        blob_bytes, euler_degrees_to_motor, parse_fbx_global_settings, parse_fbx_hierarchy,
-        parse_fbx_materials, parse_fbx_meshes, parse_fbx_skinning, validate_control_point_indices,
-        FbxAxisSystem, FbxBlobRef, FbxCluster, FbxError, FbxGlobalSettings, FbxHierarchy,
-        FbxLinkMode, FbxMaterial, FbxMesh, FbxModel, FbxRotationOrder, FbxSkin, FbxSkinningType,
-        FbxTransform, FBX_BINARY_MAGIC, FBX_KTIME_TICKS_PER_SECOND, MAX_FBX_ARRAY_BYTES,
+        blob_bytes, euler_degrees_to_motor, kticks_to_seconds, parse_fbx_animation,
+        parse_fbx_global_settings, parse_fbx_hierarchy, parse_fbx_materials, parse_fbx_meshes,
+        parse_fbx_skinning, validate_control_point_indices, FbxAnimAxis, FbxAnimInterpolation,
+        FbxAnimKey, FbxAnimationCurve, FbxAnimationProperty, FbxAxisSystem, FbxBlobRef, FbxCluster,
+        FbxError, FbxGlobalSettings, FbxHierarchy, FbxLinkMode, FbxMaterial, FbxMesh, FbxModel,
+        FbxRotationOrder, FbxSkin, FbxSkinningType, FbxTransform, FBX_BINARY_MAGIC,
+        FBX_KTIME_TICKS_PER_SECOND, MAX_FBX_ANIMATION_CHANNELS, MAX_FBX_ANIMATION_KEYS_PER_CURVE,
+        MAX_FBX_ANIMATION_LAYERS, MAX_FBX_ANIMATION_STACKS, MAX_FBX_ARRAY_BYTES,
         MAX_FBX_BLOB_BYTES, MAX_FBX_CLUSTERS_PER_SKIN, MAX_FBX_CLUSTER_WEIGHTS, MAX_FBX_DEPTH,
         MAX_FBX_MATERIALS, MAX_FBX_MESHES, MAX_FBX_MODELS, MAX_FBX_MODEL_NAME_CHARS,
         MAX_FBX_NAME_CHARS, MAX_FBX_NODES, MAX_FBX_PROPERTIES_PER_NODE, MAX_FBX_SKINS,
@@ -8998,5 +10127,937 @@ mod tests {
             model.local_rigid_motor(settings.canonical_unit_scale()),
             &FbxError::UnsupportedTransform,
         );
+    }
+
+    // --- T-062e: FBX animation parser fixtures and tests ---
+
+    fn i64_arr(values: &[i64], compress: bool) -> TestProperty {
+        TestProperty::ArrayI64 {
+            values: values.to_vec(),
+            compress,
+        }
+    }
+
+    fn f32_arr(values: &[f32], compress: bool) -> TestProperty {
+        TestProperty::ArrayF32 {
+            values: values.to_vec(),
+            compress,
+        }
+    }
+
+    fn anim_model(id: i64) -> TestNode {
+        model_record(id, b"joint", b"LimbNode", vec![])
+    }
+
+    fn anim_curve_style(
+        id: i64,
+        times: &[i64],
+        values: &[f32],
+        flags: Option<&[i32]>,
+        default: Option<f32>,
+        compress: bool,
+    ) -> TestNode {
+        let mut children = vec![
+            tnode("KeyTime", vec![i64_arr(times, compress)], vec![]),
+            tnode("KeyValueFloat", vec![f32_arr(values, compress)], vec![]),
+        ];
+        if let Some(flags) = flags {
+            children.push(tnode("KeyAttrFlags", vec![i32_arr(flags, false)], vec![]));
+        }
+        if let Some(default) = default {
+            children.push(tnode("Default", vec![TestProperty::F32(default)], vec![]));
+        }
+        tnode("AnimationCurve", vec![i64_prop(id), s(""), s("")], children)
+    }
+
+    fn anim_curve(
+        id: i64,
+        times: &[i64],
+        values: &[f32],
+        flags: Option<&[i32]>,
+        default: Option<f32>,
+    ) -> TestNode {
+        anim_curve_style(id, times, values, flags, default, false)
+    }
+
+    fn anim_curve_node(id: i64) -> TestNode {
+        tnode(
+            "AnimationCurveNode",
+            vec![i64_prop(id), s(""), s("")],
+            vec![],
+        )
+    }
+
+    fn anim_layer(id: i64, name: &str) -> TestNode {
+        tnode("AnimationLayer", vec![i64_prop(id), s(name), s("")], vec![])
+    }
+
+    fn anim_stack(
+        id: i64,
+        name: &str,
+        local_start: Option<i64>,
+        local_stop: Option<i64>,
+    ) -> TestNode {
+        let mut children = Vec::new();
+        let mut records = Vec::new();
+        if let Some(start) = local_start {
+            records.push(p_scalar("LocalStart", "KTime", i64_prop(start)));
+        }
+        if let Some(stop) = local_stop {
+            records.push(p_scalar("LocalStop", "KTime", i64_prop(stop)));
+        }
+        if !records.is_empty() {
+            children.push(properties70(records));
+        }
+        tnode(
+            "AnimationStack",
+            vec![i64_prop(id), s(name), s("")],
+            children,
+        )
+    }
+
+    fn anim_c(kind: &str, child: i64, parent: i64, property: Option<&str>) -> TestNode {
+        let mut properties = vec![s(kind), i64_prop(child), i64_prop(parent)];
+        if let Some(property) = property {
+            properties.push(s(property));
+        }
+        tnode("C", properties, vec![])
+    }
+
+    fn anim_fbx(
+        objects: Vec<TestNode>,
+        connections: Vec<TestNode>,
+        globals: Option<TestNode>,
+    ) -> Vec<u8> {
+        let mut roots = Vec::new();
+        if let Some(globals) = globals {
+            roots.push(globals);
+        }
+        roots.push(tnode("Objects", vec![], objects));
+        roots.push(tnode("Connections", vec![], connections));
+        build_fbx(7400, &roots)
+    }
+
+    fn basic_anim_fbx(curve: TestNode, extra_connections: Vec<TestNode>) -> Vec<u8> {
+        let mut connections = vec![
+            anim_c("OO", 30, 40, None),
+            anim_c("OO", 20, 30, None),
+            anim_c("OP", 20, 100, Some("Lcl Translation")),
+            anim_c("OP", 10, 20, Some("d|X")),
+        ];
+        connections.extend(extra_connections);
+        anim_fbx(
+            vec![
+                anim_model(100),
+                curve,
+                anim_curve_node(20),
+                anim_layer(30, "Layer"),
+                anim_stack(
+                    40,
+                    "Take\x00\x01AnimStack",
+                    Some(0),
+                    Some(FBX_KTIME_TICKS_PER_SECOND),
+                ),
+            ],
+            connections,
+            None,
+        )
+    }
+
+    #[test]
+    fn animation_ktime_to_seconds_precision_and_negative_errors() {
+        assert_eq!(kticks_to_seconds(0), 0.0);
+        assert_eq!(kticks_to_seconds(FBX_KTIME_TICKS_PER_SECOND), 1.0);
+        let frame = FBX_KTIME_TICKS_PER_SECOND / 30;
+        assert!((kticks_to_seconds(frame) - 1.0 / 30.0).abs() < 1e-12);
+        let long = 3600 * FBX_KTIME_TICKS_PER_SECOND + frame;
+        assert!((kticks_to_seconds(long) - (3600.0 + 1.0 / 30.0)).abs() < 1e-9);
+        assert!(kticks_to_seconds(i64::MAX).is_finite());
+        assert_eq!(
+            FbxAnimationCurve::ticks_to_seconds(FBX_KTIME_TICKS_PER_SECOND),
+            1.0
+        );
+
+        let bytes = basic_anim_fbx(anim_curve(10, &[-1, 0], &[0.0, 1.0], None, None), vec![]);
+        assert_parse_error(
+            parse_fbx_animation(&bytes),
+            &FbxError::InvalidAnimationTime(-1),
+        );
+        let bytes = anim_fbx(
+            vec![
+                anim_model(100),
+                anim_curve(10, &[0], &[1.0], None, None),
+                anim_curve_node(20),
+                anim_layer(30, "Layer"),
+                anim_stack(40, "Take", Some(-1), Some(FBX_KTIME_TICKS_PER_SECOND)),
+            ],
+            vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Translation")),
+                anim_c("OP", 10, 20, Some("d|X")),
+            ],
+            None,
+        );
+        assert_parse_error(
+            parse_fbx_animation(&bytes),
+            &FbxError::InvalidAnimationTime(-1),
+        );
+    }
+
+    #[test]
+    fn animation_single_stack_layer_xyz_exact_keys_order_and_versions() {
+        let t0 = 0_i64;
+        let t1 = FBX_KTIME_TICKS_PER_SECOND / 30;
+        let t2 = FBX_KTIME_TICKS_PER_SECOND;
+        for version in [7400_u32, 7500] {
+            let objects = vec![
+                anim_model(100),
+                anim_curve(
+                    11,
+                    &[t0, t1, t2],
+                    &[1.0, 2.0, 3.0],
+                    Some(&[4, 4, 4]),
+                    Some(7.0),
+                ),
+                anim_curve(12, &[t0, t2], &[10.0, 20.0], Some(&[2, 2]), Some(8.0)),
+                anim_curve(13, &[t1, t2], &[100.0, 200.0], Some(&[8, 8]), Some(9.0)),
+                anim_curve_node(20),
+                anim_layer(30, "BaseLayer\x00\x01AnimLayer"),
+                anim_stack(40, "Take 001\x00\x01AnimStack", Some(t0), Some(t2)),
+            ];
+            let connections = vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Translation")),
+                anim_c("OP", 11, 20, Some("d|X")),
+                anim_c("OP", 12, 20, Some("d|Y")),
+                anim_c("OP", 13, 20, Some("d|Z")),
+            ];
+            let bytes = build_fbx(
+                version,
+                &[
+                    tnode("Objects", vec![], objects),
+                    tnode("Connections", vec![], connections),
+                ],
+            );
+            let animation = parse_fbx_animation(&bytes).unwrap();
+            assert_eq!(animation.stacks.len(), 1);
+            let stack = &animation.stacks[0];
+            assert_eq!(stack.name, "Take 001");
+            assert_eq!(stack.local_start_seconds, 0.0);
+            assert_eq!(stack.local_stop_seconds, 1.0);
+            assert_eq!(stack.duration_seconds, 1.0);
+            assert_eq!(stack.layers.len(), 1);
+            assert_eq!(stack.layers[0].name, "BaseLayer");
+            assert_eq!(stack.layers[0].channels.len(), 1);
+            let channel = &stack.layers[0].channels[0];
+            assert_eq!(channel.target_model_id, 100);
+            assert_eq!(channel.property, FbxAnimationProperty::Translation);
+            let x = channel.curves[0].as_ref().unwrap();
+            assert_eq!(x.axis, FbxAnimAxis::X);
+            assert_eq!(x.default, 7.0);
+            assert_eq!(x.keys.len(), 3);
+            assert_eq!(
+                x.keys[0],
+                FbxAnimKey {
+                    time_ticks: t0,
+                    time_seconds: 0.0,
+                    value: 1.0,
+                    interpolation: FbxAnimInterpolation::Linear,
+                }
+            );
+            assert_eq!(x.keys[1].time_ticks, t1);
+            assert!((x.keys[1].time_seconds - 1.0 / 30.0).abs() < 1e-12);
+            assert_eq!(x.keys[2].time_ticks, t2);
+            assert_eq!(x.keys[2].time_seconds, 1.0);
+            assert_eq!(
+                channel.curves[1].as_ref().unwrap().keys[0].interpolation,
+                FbxAnimInterpolation::Step
+            );
+            assert_eq!(
+                channel.curves[2].as_ref().unwrap().keys[0].interpolation,
+                FbxAnimInterpolation::Cubic
+            );
+            assert_eq!(channel.union_times_ticks(), vec![t0, t1, t2]);
+            assert_close3(channel.sample_values_at(t0).unwrap(), [1.0, 10.0, 100.0]);
+            assert_close3(channel.sample_values_at(t1).unwrap(), [2.0, 10.0, 100.0]);
+            assert_close3(channel.sample_values_at(t2).unwrap(), [3.0, 20.0, 200.0]);
+            assert_eq!(animation.warnings.len(), 1);
+            assert!(animation.warnings[0].contains("13 d|Z"));
+        }
+    }
+
+    #[test]
+    fn animation_sparse_xyz_union_grid_and_defaults() {
+        let t0 = 0_i64;
+        let t1 = FBX_KTIME_TICKS_PER_SECOND / 30;
+        let t2 = FBX_KTIME_TICKS_PER_SECOND / 2;
+        let bytes = anim_fbx(
+            vec![
+                anim_model(100),
+                anim_curve_style(11, &[t0, t2], &[1.0, 5.0], None, Some(11.0), true),
+                anim_curve(12, &[t1], &[20.0], None, Some(22.0)),
+                anim_curve_node(20),
+                anim_layer(30, "Sparse"),
+                anim_stack(40, "Take", None, None),
+            ],
+            vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Translation")),
+                anim_c("OP", 11, 20, Some("d|X")),
+                anim_c("OP", 12, 20, Some("d|Y")),
+            ],
+            Some(global_settings_node(
+                "Properties70",
+                vec![
+                    p_scalar("TimeSpanStart", "KTime", i64_prop(0)),
+                    p_scalar(
+                        "TimeSpanStop",
+                        "KTime",
+                        i64_prop(FBX_KTIME_TICKS_PER_SECOND),
+                    ),
+                ],
+            )),
+        );
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        let stack = &animation.stacks[0];
+        assert_eq!(stack.local_start_seconds, 0.0);
+        assert_eq!(stack.local_stop_seconds, 1.0);
+        let channel = &stack.layers[0].channels[0];
+        assert!(channel.curves[2].is_none());
+        let expected_ticks = vec![t0, t1, t2];
+        assert_eq!(channel.union_times_ticks(), expected_ticks);
+        assert_eq!(
+            channel.union_times_seconds(),
+            expected_ticks
+                .iter()
+                .map(|&t| kticks_to_seconds(t))
+                .collect::<Vec<_>>()
+        );
+        assert_close3(channel.sample_values_at(t0).unwrap(), [1.0, 20.0, 0.0]);
+        assert_close3(
+            channel.sample_values_at(t1).unwrap(),
+            [1.0 + 4.0 * (t1 as f32 / t2 as f32), 20.0, 0.0],
+        );
+        assert_close3(channel.sample_values_at(t2).unwrap(), [5.0, 20.0, 0.0]);
+        assert_close3(channel.sample_values_at(-10).unwrap(), [1.0, 20.0, 0.0]);
+        assert_close3(
+            channel
+                .sample_values_at(2 * FBX_KTIME_TICKS_PER_SECOND)
+                .unwrap(),
+            [5.0, 20.0, 0.0],
+        );
+
+        // A CurveNode with zero connected axes is allowed and samples as zero.
+        let bytes = anim_fbx(
+            vec![
+                anim_model(100),
+                anim_curve_node(20),
+                anim_layer(30, "Empty"),
+                anim_stack(40, "Take", Some(0), Some(FBX_KTIME_TICKS_PER_SECOND)),
+            ],
+            vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Rotation")),
+            ],
+            None,
+        );
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        let channel = &animation.stacks[0].layers[0].channels[0];
+        assert_eq!(channel.union_times_ticks(), Vec::<i64>::new());
+        assert_eq!(channel.sample_values_at(0).unwrap(), [0.0, 0.0, 0.0]);
+        assert_eq!(
+            channel
+                .sample_euler_motor_at(0, FbxRotationOrder::Xyz)
+                .unwrap(),
+            Some(Motor::identity())
+        );
+    }
+
+    #[test]
+    fn animation_interpolation_step_linear_cubic_weighted_and_flags() {
+        let t0 = 0_i64;
+        let t1 = FBX_KTIME_TICKS_PER_SECOND;
+        let mid = FBX_KTIME_TICKS_PER_SECOND / 2;
+        let bytes = anim_fbx(
+            vec![
+                anim_model(100),
+                anim_curve(11, &[t0, t1], &[10.0, 30.0], Some(&[0x02, 0x02]), None),
+                anim_curve(12, &[t0, t1], &[10.0, 30.0], None, None),
+                anim_curve(13, &[t0, t1], &[10.0, 30.0], Some(&[0x08, 0x08]), None),
+                anim_curve(
+                    14,
+                    &[t0, t1],
+                    &[10.0, 30.0],
+                    Some(&[0x08 | 0x0100_0000, 0x08 | 0x0200_0000]),
+                    None,
+                ),
+                anim_curve_node(20),
+                anim_curve_node(21),
+                anim_curve_node(22),
+                anim_curve_node(23),
+                anim_model(101),
+                anim_layer(30, "Interp"),
+                anim_stack(40, "Take", Some(0), Some(t1)),
+            ],
+            vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OO", 21, 30, None),
+                anim_c("OO", 22, 30, None),
+                anim_c("OO", 23, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Translation")),
+                anim_c("OP", 21, 100, Some("Lcl Rotation")),
+                anim_c("OP", 22, 100, Some("Lcl Scaling")),
+                anim_c("OP", 23, 101, Some("Lcl Translation")),
+                anim_c("OP", 11, 20, Some("d|X")),
+                anim_c("OP", 12, 21, Some("d|X")),
+                anim_c("OP", 13, 22, Some("d|X")),
+                anim_c("OP", 14, 23, Some("d|X")),
+            ],
+            None,
+        );
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        let channels = &animation.stacks[0].layers[0].channels;
+        assert_eq!(channels.len(), 4);
+        assert_eq!(
+            channels[0].curves[0].as_ref().unwrap().keys[0].interpolation,
+            FbxAnimInterpolation::Step
+        );
+        assert_eq!(
+            channels[1].curves[0].as_ref().unwrap().keys[0].interpolation,
+            FbxAnimInterpolation::Linear
+        );
+        assert_eq!(
+            channels[2].curves[0].as_ref().unwrap().keys[0].interpolation,
+            FbxAnimInterpolation::Cubic
+        );
+        assert_eq!(
+            channels[0].curves[0]
+                .as_ref()
+                .unwrap()
+                .sample_at(mid)
+                .unwrap(),
+            10.0
+        );
+        assert_eq!(
+            channels[1].curves[0]
+                .as_ref()
+                .unwrap()
+                .sample_at(mid)
+                .unwrap(),
+            20.0
+        );
+        assert_eq!(
+            channels[2].curves[0]
+                .as_ref()
+                .unwrap()
+                .sample_at(mid)
+                .unwrap(),
+            20.0
+        );
+        assert_eq!(
+            channels[3].curves[0]
+                .as_ref()
+                .unwrap()
+                .sample_at(mid)
+                .unwrap(),
+            20.0
+        );
+        assert_eq!(animation.warnings.len(), 3);
+        assert!(animation.warnings[0].contains("cubic interpolation"));
+        assert!(animation.warnings[1].contains("cubic interpolation"));
+        assert!(animation.warnings[2].contains("weighted tangents"));
+
+        for flags in [vec![0x0000_8000, 0], vec![0x02 | 0x04, 0], vec![-1, 0]] {
+            let bytes = basic_anim_fbx(
+                anim_curve(10, &[t0, t1], &[1.0, 2.0], Some(&flags), None),
+                vec![],
+            );
+            let error = parse_fbx_animation(&bytes).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    FbxError::UnknownAnimationKeyFlag(_) | FbxError::InvalidAnimationKeyFlags(_)
+                ),
+                "unexpected {error:?}"
+            );
+        }
+        let bytes = basic_anim_fbx(
+            anim_curve(10, &[t0, t1], &[1.0, 2.0], Some(&[0x04]), None),
+            vec![],
+        );
+        assert_parse_error(
+            parse_fbx_animation(&bytes),
+            &FbxError::InvalidAnimationCurve,
+        );
+    }
+
+    #[test]
+    fn animation_multiple_stacks_layers_channels_and_bounds_fallback() {
+        let t0 = 0_i64;
+        let t1 = FBX_KTIME_TICKS_PER_SECOND / 2;
+        let t2 = FBX_KTIME_TICKS_PER_SECOND;
+        let objects = vec![
+            anim_model(100),
+            anim_model(101),
+            anim_curve(11, &[t0, t1], &[1.0, 3.0], None, None),
+            anim_curve(12, &[t0, t1], &[4.0, 6.0], None, None),
+            anim_curve(13, &[t0, t2], &[10.0, 30.0], None, None),
+            anim_curve_node(20),
+            anim_curve_node(21),
+            anim_curve_node(22),
+            anim_layer(30, "LayerA"),
+            anim_layer(31, "LayerB"),
+            anim_layer(32, "OrphanLayer"),
+            anim_stack(40, "TakeA", Some(t0), Some(t1)),
+            anim_stack(41, "TakeB", None, None),
+        ];
+        let connections = vec![
+            anim_c("OO", 30, 40, None),
+            anim_c("OO", 31, 41, None),
+            anim_c("OO", 20, 30, None),
+            anim_c("OO", 21, 30, None),
+            anim_c("OO", 22, 31, None),
+            anim_c("OP", 20, 100, Some("Lcl Translation")),
+            anim_c("OP", 21, 101, Some("Lcl Rotation")),
+            anim_c("OP", 22, 100, Some("Lcl Scaling")),
+            anim_c("OP", 11, 20, Some("d|X")),
+            anim_c("OP", 12, 21, Some("d|Y")),
+            anim_c("OP", 13, 22, Some("d|Z")),
+        ];
+        let bytes = anim_fbx(objects, connections, None);
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        assert_eq!(animation.stacks.len(), 2);
+        assert_eq!(animation.stacks[0].name, "TakeA");
+        assert_eq!(animation.stacks[0].duration_seconds, 0.5);
+        assert_eq!(animation.stacks[0].layers.len(), 1);
+        let channels = &animation.stacks[0].layers[0].channels;
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].target_model_id, 100);
+        assert_eq!(channels[0].property, FbxAnimationProperty::Translation);
+        assert_eq!(channels[1].target_model_id, 101);
+        assert_eq!(channels[1].property, FbxAnimationProperty::Rotation);
+        assert_eq!(
+            channels[0]
+                .sample_euler_motor_at(t0, FbxRotationOrder::Xyz)
+                .unwrap(),
+            None
+        );
+        assert_eq!(animation.stacks[1].name, "TakeB");
+        assert_eq!(animation.stacks[1].local_start_seconds, 0.0);
+        assert_eq!(animation.stacks[1].local_stop_seconds, 1.0);
+        assert_eq!(animation.stacks[1].duration_seconds, 1.0);
+        assert_eq!(
+            animation.stacks[1].layers[0].channels[0].property,
+            FbxAnimationProperty::Scaling
+        );
+        assert_eq!(
+            animation.stacks[1].layers[0].channels[0]
+                .sample_euler_motor_at(t2, FbxRotationOrder::Xyz)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn animation_broken_links_unknown_names_and_duplicates_are_typed_errors() {
+        let t0 = 0_i64;
+        let t1 = FBX_KTIME_TICKS_PER_SECOND;
+        let base_objects = || {
+            vec![
+                anim_model(100),
+                anim_curve(11, &[t0, t1], &[1.0, 2.0], None, None),
+                anim_curve_node(20),
+                anim_layer(30, "Layer"),
+                anim_stack(40, "Take", Some(0), Some(t1)),
+            ]
+        };
+        let base_links = || {
+            vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Translation")),
+                anim_c("OP", 11, 20, Some("d|X")),
+            ]
+        };
+        let expect_error = |objects: Vec<TestNode>, links: Vec<TestNode>, expected: &FbxError| {
+            let bytes = anim_fbx(objects, links, None);
+            assert_parse_error(parse_fbx_animation(&bytes), expected);
+        };
+
+        let mut links = base_links();
+        links[0] = anim_c("OO", 30, 999, None);
+        expect_error(
+            base_objects(),
+            links,
+            &FbxError::InvalidAnimationLink {
+                object: 30,
+                parent: 999,
+            },
+        );
+
+        let mut links = base_links();
+        links[1] = anim_c("OO", 20, 999, None);
+        expect_error(
+            base_objects(),
+            links,
+            &FbxError::InvalidAnimationLink {
+                object: 20,
+                parent: 999,
+            },
+        );
+
+        let mut links = base_links();
+        links[2] = anim_c("OP", 20, 999, Some("Lcl Translation"));
+        expect_error(
+            base_objects(),
+            links,
+            &FbxError::InvalidAnimationLink {
+                object: 20,
+                parent: 999,
+            },
+        );
+
+        let mut links = base_links();
+        links[2] = anim_c("OP", 20, 100, Some("Lcl Unknown"));
+        expect_error(
+            base_objects(),
+            links,
+            &FbxError::UnsupportedAnimationProperty("Lcl Unknown".to_owned()),
+        );
+        let mut links = base_links();
+        links[3] = anim_c("OP", 11, 20, Some("d|W"));
+        expect_error(
+            base_objects(),
+            links,
+            &FbxError::InvalidAnimationAxis("d|W".to_owned()),
+        );
+
+        let mut objects = base_objects();
+        objects.push(anim_curve(12, &[t0, t1], &[3.0, 4.0], None, None));
+        let mut links = base_links();
+        links.push(anim_c("OP", 12, 20, Some("d|X")));
+        expect_error(
+            objects.clone(),
+            links,
+            &FbxError::DuplicateAnimationConnection,
+        );
+        let mut links = base_links();
+        links.push(anim_c("OP", 11, 20, Some("d|X")));
+        assert_eq!(
+            parse_fbx_animation(&anim_fbx(objects.clone(), links, None))
+                .unwrap()
+                .stacks
+                .len(),
+            1
+        );
+
+        let mut objects = base_objects();
+        objects.push(anim_curve_node(21));
+        let mut links = base_links();
+        links.push(anim_c("OO", 21, 30, None));
+        links.push(anim_c("OP", 21, 100, Some("Lcl Translation")));
+        expect_error(objects, links, &FbxError::DuplicateAnimationConnection);
+
+        let mut objects = base_objects();
+        objects.push(anim_layer(30, "Another"));
+        expect_error(
+            objects,
+            base_links(),
+            &FbxError::DuplicateAnimationObject(30),
+        );
+        let mut links = base_links();
+        links.push(anim_c("OO", 30, 41, None));
+        let mut objects = base_objects();
+        objects.push(anim_stack(41, "TakeB", None, None));
+        expect_error(
+            objects,
+            links,
+            &FbxError::InvalidAnimationLink {
+                object: 30,
+                parent: 41,
+            },
+        );
+    }
+
+    #[test]
+    fn animation_euler_golden_all_orders_continuity_unwrap_and_spheric_error() {
+        const ORDERS: [FbxRotationOrder; 6] = [
+            FbxRotationOrder::Xyz,
+            FbxRotationOrder::Xzy,
+            FbxRotationOrder::Yzx,
+            FbxRotationOrder::Yxz,
+            FbxRotationOrder::Zxy,
+            FbxRotationOrder::Zyx,
+        ];
+        let t0 = 0_i64;
+        let t1 = FBX_KTIME_TICKS_PER_SECOND;
+        let bytes = anim_fbx(
+            vec![
+                anim_model(100),
+                anim_curve(11, &[t0, t1], &[10.0, 20.0], None, None),
+                anim_curve(12, &[t0, t1], &[30.0, 40.0], None, None),
+                anim_curve(13, &[t0, t1], &[50.0, 60.0], None, None),
+                anim_curve_node(20),
+                anim_layer(30, "Rot"),
+                anim_stack(40, "Take", Some(0), Some(t1)),
+            ],
+            vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Rotation")),
+                anim_c("OP", 11, 20, Some("d|X")),
+                anim_c("OP", 12, 20, Some("d|Y")),
+                anim_c("OP", 13, 20, Some("d|Z")),
+            ],
+            None,
+        );
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        let channel = &animation.stacks[0].layers[0].channels[0];
+        for order in ORDERS {
+            assert_eq!(
+                channel.sample_euler_motor_at(t0, order).unwrap(),
+                Some(euler_degrees_to_motor([10.0, 30.0, 50.0], order).unwrap())
+            );
+            assert_eq!(
+                channel.sample_euler_motor_at(t1, order).unwrap(),
+                Some(euler_degrees_to_motor([20.0, 40.0, 60.0], order).unwrap())
+            );
+        }
+        assert_parse_error(
+            channel.sample_euler_motor_at(t0, FbxRotationOrder::SphericXyz),
+            &FbxError::UnsupportedRotationOrder,
+        );
+
+        let bytes = anim_fbx(
+            vec![
+                anim_model(100),
+                anim_curve(11, &[t0, t1], &[170.0, -170.0], None, None),
+                anim_curve_node(20),
+                anim_layer(30, "Unwrap"),
+                anim_stack(40, "Take", Some(0), Some(t1)),
+            ],
+            vec![
+                anim_c("OO", 30, 40, None),
+                anim_c("OO", 20, 30, None),
+                anim_c("OP", 20, 100, Some("Lcl Rotation")),
+                anim_c("OP", 11, 20, Some("d|X")),
+            ],
+            None,
+        );
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        let channel = &animation.stacks[0].layers[0].channels[0];
+        assert_eq!(channel.sample_values_at(t1).unwrap(), [-170.0, 0.0, 0.0]);
+        assert_eq!(
+            channel
+                .sample_euler_motor_at(t1, FbxRotationOrder::Xyz)
+                .unwrap(),
+            Some(euler_degrees_to_motor([190.0, 0.0, 0.0], FbxRotationOrder::Xyz).unwrap())
+        );
+        assert_eq!(
+            channel
+                .sample_euler_motor_at(FBX_KTIME_TICKS_PER_SECOND / 2, FbxRotationOrder::Xyz)
+                .unwrap(),
+            Some(euler_degrees_to_motor([180.0, 0.0, 0.0], FbxRotationOrder::Xyz).unwrap())
+        );
+    }
+
+    #[test]
+    fn animation_curve_validation_and_limits() {
+        let t0 = 0_i64;
+        let t1 = FBX_KTIME_TICKS_PER_SECOND;
+        let bad_cases: Vec<(TestNode, FbxError)> = vec![
+            (
+                anim_curve(10, &[t0, t1], &[1.0], None, None),
+                FbxError::InvalidAnimationCurve,
+            ),
+            (
+                anim_curve(10, &[t0, t0], &[1.0, 2.0], None, None),
+                FbxError::InvalidAnimationCurve,
+            ),
+            (
+                anim_curve(10, &[t1, t0], &[1.0, 2.0], None, None),
+                FbxError::InvalidAnimationCurve,
+            ),
+            (
+                anim_curve(10, &[t0], &[f32::NAN], None, None),
+                FbxError::NonFinite,
+            ),
+            (
+                anim_curve(10, &[t0], &[f32::INFINITY], None, None),
+                FbxError::NonFinite,
+            ),
+            (
+                anim_curve(10, &[t0], &[1.0], None, Some(f32::NAN)),
+                FbxError::NonFinite,
+            ),
+            (
+                anim_curve(10, &[], &[], None, None),
+                FbxError::InvalidAnimationCurve,
+            ),
+        ];
+        for (curve, expected) in bad_cases {
+            assert_parse_error(
+                parse_fbx_animation(&basic_anim_fbx(curve, vec![])),
+                &expected,
+            );
+        }
+
+        let bad_default = tnode(
+            "AnimationCurve",
+            vec![i64_prop(10), s(""), s("")],
+            vec![
+                tnode("KeyTime", vec![i64_arr(&[t0], false)], vec![]),
+                tnode("KeyValueFloat", vec![f32_arr(&[1.0], false)], vec![]),
+                tnode("Default", vec![s("bad")], vec![]),
+            ],
+        );
+        assert_parse_error(
+            parse_fbx_animation(&basic_anim_fbx(bad_default, vec![])),
+            &FbxError::InvalidAnimationCurve,
+        );
+        let bad_key_time = tnode(
+            "AnimationCurve",
+            vec![i64_prop(10), s(""), s("")],
+            vec![
+                tnode("KeyTime", vec![i32_arr(&[0], false)], vec![]),
+                tnode("KeyValueFloat", vec![f32_arr(&[1.0], false)], vec![]),
+            ],
+        );
+        assert_parse_error(
+            parse_fbx_animation(&basic_anim_fbx(bad_key_time, vec![])),
+            &FbxError::InvalidAnimationCurve,
+        );
+
+        let stacks: Vec<TestNode> = (0..=MAX_FBX_ANIMATION_STACKS as i64)
+            .map(|i| anim_stack(1000 + i, "Take", Some(0), Some(t1)))
+            .collect();
+        let mut objects = vec![anim_model(100)];
+        objects.extend(stacks);
+        assert_parse_error(
+            parse_fbx_animation(&anim_fbx(objects, vec![], None)),
+            &FbxError::TooManyAnimationStacks,
+        );
+
+        let layers: Vec<TestNode> = (0..=MAX_FBX_ANIMATION_LAYERS as i64)
+            .map(|i| anim_layer(2000 + i, "Layer"))
+            .collect();
+        let links: Vec<TestNode> = (0..=MAX_FBX_ANIMATION_LAYERS as i64)
+            .map(|i| anim_c("OO", 2000 + i, 40, None))
+            .collect();
+        let mut objects = vec![anim_model(100), anim_stack(40, "Take", Some(0), Some(t1))];
+        objects.extend(layers);
+        assert_parse_error(
+            parse_fbx_animation(&anim_fbx(objects, links, None)),
+            &FbxError::TooManyAnimationLayers,
+        );
+
+        let nodes: Vec<TestNode> = (0..=MAX_FBX_ANIMATION_CHANNELS as i64)
+            .map(|i| anim_curve_node(3000 + i))
+            .collect();
+        let mut links = vec![anim_c("OO", 30, 40, None)];
+        for i in 0..=MAX_FBX_ANIMATION_CHANNELS as i64 {
+            links.push(anim_c("OO", 3000 + i, 30, None));
+            links.push(anim_c("OP", 3000 + i, 5000 + i, Some("Lcl Translation")));
+        }
+        let mut objects = vec![
+            anim_layer(30, "Layer"),
+            anim_stack(40, "Take", Some(0), Some(t1)),
+        ];
+        for i in 0..=MAX_FBX_ANIMATION_CHANNELS as i64 {
+            objects.push(anim_model(5000 + i));
+        }
+        objects.extend(nodes);
+        assert_parse_error(
+            parse_fbx_animation(&anim_fbx(objects, links, None)),
+            &FbxError::TooManyAnimationChannels,
+        );
+
+        let huge = tnode(
+            "AnimationCurve",
+            vec![i64_prop(10), s(""), s("")],
+            vec![
+                tnode(
+                    "KeyTime",
+                    vec![TestProperty::CustomArray {
+                        kind: b'l',
+                        array_len: u32::MAX,
+                        encoding: 0,
+                        data: vec![0_u8; 8],
+                    }],
+                    vec![],
+                ),
+                tnode("KeyValueFloat", vec![f32_arr(&[1.0], false)], vec![]),
+            ],
+        );
+        assert_parse_error(
+            parse_fbx_animation(&basic_anim_fbx(huge, vec![])),
+            &FbxError::LimitExceeded,
+        );
+
+        let count = MAX_FBX_ANIMATION_KEYS_PER_CURVE + 1;
+        let times: Vec<i64> = (0..count as i64).collect();
+        let values: Vec<f32> = vec![0.0; count];
+        assert_parse_error(
+            parse_fbx_animation(&basic_anim_fbx(
+                anim_curve(10, &times, &values, None, None),
+                vec![],
+            )),
+            &FbxError::TooManyAnimationKeys,
+        );
+    }
+
+    #[test]
+    fn animation_empty_when_file_has_no_animation_objects() {
+        let bytes = single_geometry_fbx(triangle_geometry(vec![]));
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        assert!(animation.stacks.is_empty());
+        assert!(animation.warnings.is_empty());
+
+        let bytes = build_fbx(7400, &[]);
+        let animation = parse_fbx_animation(&bytes).unwrap();
+        assert!(animation.stacks.is_empty());
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            manifest.join("examples/3d/cat.fbx"),
+            manifest.join("../../examples/3d/cat.fbx"),
+        ];
+        let Some(path) = candidates.iter().find(|path| path.is_file()) else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read cat.fbx");
+        let animation = parse_fbx_animation(&data).expect("cat.fbx animation");
+        assert!(animation.stacks.is_empty());
+    }
+
+    #[test]
+    fn animation_error_display_and_sources() {
+        let errors = [
+            FbxError::DuplicateAnimationObject(7),
+            FbxError::InvalidAnimationLink {
+                object: 1,
+                parent: 2,
+            },
+            FbxError::UnsupportedAnimationProperty("bad".to_owned()),
+            FbxError::InvalidAnimationAxis("bad".to_owned()),
+            FbxError::DuplicateAnimationConnection,
+            FbxError::TooManyAnimationStacks,
+            FbxError::TooManyAnimationLayers,
+            FbxError::TooManyAnimationChannels,
+            FbxError::TooManyAnimationKeys,
+            FbxError::InvalidAnimationCurve,
+            FbxError::InvalidAnimationTime(-1),
+            FbxError::InvalidAnimationKeyFlags(9),
+            FbxError::UnknownAnimationKeyFlag(0x8000),
+        ];
+        for error in &errors {
+            assert!(!error.to_string().is_empty());
+            assert!(std::error::Error::source(error).is_none());
+        }
     }
 }
