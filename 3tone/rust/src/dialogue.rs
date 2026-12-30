@@ -424,96 +424,97 @@ impl fmt::Display for DialogueError {
 
 fn fmt_schema_error(error: &DialogueError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match error {
-        DialogueError::Json(error) => write!(f, "dialogue JSON error: {error}"),
-        DialogueError::InvalidJson(message) => write!(f, "invalid dialogue JSON: {message}"),
+        DialogueError::Json(error) => write!(f, "ошибка JSON диалога: {error}"),
+        DialogueError::InvalidJson(message) => write!(f, "недопустимый JSON диалога: {message}"),
         DialogueError::UnknownField { context, field } => {
-            write!(f, "unknown dialogue field '{field}' in {context}")
+            write!(f, "неизвестное поле диалога '{field}' в {context}")
         }
         DialogueError::UnsupportedVersion(version) => {
-            write!(f, "unsupported dialogue schema version {version}")
+            write!(f, "неподдерживаемая версия схемы диалога {version}")
         }
-        _ => f.write_str("invalid dialogue error"),
+        _ => f.write_str("недопустимая ошибка диалога"),
     }
 }
 
 fn fmt_graph_error(error: &DialogueError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match error {
-        DialogueError::EmptyNodes => f.write_str("dialogue graph must contain at least one node"),
+        DialogueError::EmptyNodes => f.write_str("граф диалога должен содержать хотя бы один узел"),
         DialogueError::TooManyNodes { count, limit } => {
-            write!(f, "dialogue node count {count} exceeds maximum {limit}")
+            write!(f, "число узлов диалога {count} превышает максимум {limit}")
         }
-        DialogueError::DuplicateNode(id) => write!(f, "duplicate dialogue node id {id:?}"),
-        DialogueError::InvalidNodeId(id) => write!(f, "invalid dialogue node id {id:?}"),
+        DialogueError::DuplicateNode(id) => write!(f, "повторяющийся ID узла диалога {id:?}"),
+        DialogueError::InvalidNodeId(id) => write!(f, "недопустимый ID узла диалога {id:?}"),
         DialogueError::InvalidSpeaker(speaker) => {
-            write!(f, "invalid dialogue speaker {speaker:?}")
+            write!(f, "недопустимый говорящий диалога {speaker:?}")
         }
-        DialogueError::InvalidName(name) => write!(f, "invalid dialogue name {name:?}"),
-        DialogueError::InvalidText(message) => write!(f, "invalid dialogue text: {message}"),
+        DialogueError::InvalidName(name) => write!(f, "недопустимое имя диалога {name:?}"),
+        DialogueError::InvalidText(message) => write!(f, "недопустимый текст диалога: {message}"),
         DialogueError::EmptyLines(node) => {
-            write!(f, "dialogue node {node:?} must contain at least one line")
+            write!(
+                f,
+                "узел диалога {node:?} должен содержать хотя бы одну строку"
+            )
         }
-        DialogueError::MissingStart => {
-            f.write_str("dialogue graph requires an explicit start node")
-        }
+        DialogueError::MissingStart => f.write_str("граф диалога требует явный стартовый узел"),
         DialogueError::UnknownStart(start) => {
-            write!(f, "unknown dialogue start node {start:?}")
+            write!(f, "неизвестный стартовый узел диалога {start:?}")
         }
-        DialogueError::UnknownNode(node) => write!(f, "unknown dialogue node {node:?}"),
+        DialogueError::UnknownNode(node) => write!(f, "неизвестный узел диалога {node:?}"),
         DialogueError::UnknownNext { node, next } => {
             write!(
                 f,
-                "dialogue node {node:?} references unknown next node {next:?}"
+                "узел диалога {node:?} ссылается на неизвестный следующий узел {next:?}"
             )
         }
         DialogueError::TransitionConflict { node } => {
             write!(
                 f,
-                "dialogue node {node:?} cannot define both choices and next"
+                "узел диалога {node:?} не может одновременно задавать choices и next"
             )
         }
         DialogueError::TooManyChoices { node, count, limit } => {
             write!(
                 f,
-                "dialogue node {node:?} has {count} choices, maximum is {limit}"
+                "узел диалога {node:?} содержит {count} вариантов выбора, максимум {limit}"
             )
         }
         DialogueError::TooManyLines { node, count, limit } => {
             write!(
                 f,
-                "dialogue node {node:?} has {count} lines, maximum is {limit}"
+                "узел диалога {node:?} содержит {count} строк, максимум {limit}"
             )
         }
         DialogueError::TooManyEffects {
             context,
             count,
             limit,
-        } => write!(f, "{context} has {count} effects, maximum is {limit}"),
+        } => write!(f, "{context}: задано {count} эффектов, максимум {limit}"),
         DialogueError::InvalidCondition(message) => {
-            write!(f, "invalid dialogue condition: {message}")
+            write!(f, "недопустимое условие диалога: {message}")
         }
         DialogueError::ConditionTooDeep { depth, limit } => {
             write!(
                 f,
-                "dialogue condition depth {depth} exceeds maximum {limit}"
+                "глубина условия диалога {depth} превышает максимум {limit}"
             )
         }
         DialogueError::InvalidEffect(message) => {
-            write!(f, "invalid dialogue effect: {message}")
+            write!(f, "недопустимый эффект диалога: {message}")
         }
-        _ => f.write_str("invalid dialogue error"),
+        _ => f.write_str("недопустимая ошибка диалога"),
     }
 }
 
 fn fmt_state_error(error: &DialogueError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match error {
         DialogueError::TooManyFlags { count, limit } => {
-            write!(f, "dialogue flag count {count} exceeds maximum {limit}")
+            write!(f, "число флагов диалога {count} превышает максимум {limit}")
         }
         DialogueError::TooManyVariables { count, limit } => {
-            write!(f, "dialogue variable count {count} exceeds maximum {limit}")
+            write!(f, "число переменных диалога {count} превышает максимум {limit}")
         }
         DialogueError::TooManyItems { count, limit } => {
-            write!(f, "dialogue item count {count} exceeds maximum {limit}")
+            write!(f, "число предметов диалога {count} превышает максимум {limit}")
         }
         DialogueError::InsufficientItems {
             name,
@@ -521,43 +522,43 @@ fn fmt_state_error(error: &DialogueError, f: &mut fmt::Formatter<'_>) -> fmt::Re
             required,
         } => write!(
             f,
-            "not enough items {name:?}: have {available}, need {required}"
+            "недостаточно предметов {name:?}: есть {available}, нужно {required}"
         ),
         DialogueError::ArithmeticOverflow(name) => {
-            write!(f, "dialogue state value overflow for {name:?}")
+            write!(f, "арифметическое переполнение значения состояния диалога для {name:?}")
         }
         DialogueError::IntegerOutOfSafeRange { context, value } => write!(
             f,
-            "dialogue integer value for {context:?} is outside the exact JSON-safe range +/-{MAX_SAFE_JSON_INTEGER}: {value}"
+            "целое значение диалога для {context:?} выходит за точный безопасный диапазон JSON +/-{MAX_SAFE_JSON_INTEGER}: {value}"
         ),
-        _ => f.write_str("invalid dialogue error"),
+        _ => f.write_str("недопустимая ошибка диалога"),
     }
 }
 
 fn fmt_runtime_error(error: &DialogueError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match error {
-        DialogueError::DialogueEnded => f.write_str("dialogue has ended"),
+        DialogueError::DialogueEnded => f.write_str("диалог завершён"),
         DialogueError::NotLastPage {
             page_index,
             page_count,
         } => write!(
             f,
-            "cannot select a choice on page {} of {page_count}; advance to the last page",
+            "нельзя выбрать вариант на странице {} из {page_count}; перейдите на последнюю страницу",
             page_index + 1
         ),
         DialogueError::InvalidChoiceIndex { index, count } => {
             write!(
                 f,
-                "choice index {index} is out of range for {count} choices"
+                "индекс варианта {index} вне диапазона для {count} вариантов"
             )
         }
         DialogueError::ChoiceUnavailable { index } => {
-            write!(f, "choice {index} is unavailable")
+            write!(f, "вариант выбора {index} недоступен")
         }
         DialogueError::PageOutOfRange { node, page } => {
-            write!(f, "dialogue node {node:?} has no page {page}")
+            write!(f, "у узла диалога {node:?} нет страницы {page}")
         }
-        _ => f.write_str("invalid dialogue error"),
+        _ => f.write_str("недопустимая ошибка диалога"),
     }
 }
 
@@ -883,17 +884,19 @@ fn is_valid_name(name: &str) -> bool {
 
 fn validate_text(text: &str, context: &str) -> Result<(), DialogueError> {
     if text.is_empty() {
-        return Err(DialogueError::InvalidText(format!("{context} is empty")));
+        return Err(DialogueError::InvalidText(format!(
+            "{context}: пустое значение"
+        )));
     }
     let count = text.chars().count();
     if count > MAX_DIALOGUE_TEXT_CHARS {
         return Err(DialogueError::InvalidText(format!(
-            "{context} contains {count} characters, maximum is {MAX_DIALOGUE_TEXT_CHARS}"
+            "{context} содержит {count} символов, максимум {MAX_DIALOGUE_TEXT_CHARS}"
         )));
     }
     if let Some(ch) = text.chars().find(|ch| ch.is_control() && *ch != '\n') {
         return Err(DialogueError::InvalidText(format!(
-            "{context} contains disallowed control character U+{:04X}",
+            "{context} содержит недопустимый управляющий символ U+{:04X}",
             ch as u32
         )));
     }
@@ -5389,20 +5392,20 @@ mod tests {
         let cases: Vec<(DialogueError, &[&str])> = vec![
             (
                 DialogueError::InvalidJson("boom".to_owned()),
-                &["invalid dialogue JSON", "boom"],
+                &["недопустимый JSON диалога", "boom"],
             ),
             (
                 DialogueError::UnknownField {
                     context: "dialogue graph".to_owned(),
                     field: "extra".to_owned(),
                 },
-                &["unknown dialogue field 'extra'", "dialogue graph"],
+                &["неизвестное поле диалога 'extra'", "dialogue graph"],
             ),
             (
                 DialogueError::UnsupportedVersion(9),
-                &["unsupported dialogue schema version 9"],
+                &["неподдерживаемая версия схемы диалога 9"],
             ),
-            (DialogueError::EmptyNodes, &["at least one node"]),
+            (DialogueError::EmptyNodes, &["хотя бы один узел"]),
             (
                 DialogueError::TooManyNodes {
                     count: 1025,
@@ -5412,49 +5415,49 @@ mod tests {
             ),
             (
                 DialogueError::DuplicateNode("a".to_owned()),
-                &["duplicate dialogue node id", "\"a\""],
+                &["повторяющийся ID узла диалога", "\"a\""],
             ),
             (
                 DialogueError::InvalidNodeId(String::new()),
-                &["invalid dialogue node id"],
+                &["недопустимый ID узла диалога"],
             ),
             (
                 DialogueError::InvalidSpeaker("s".to_owned()),
-                &["invalid dialogue speaker", "\"s\""],
+                &["недопустимый говорящий диалога", "\"s\""],
             ),
             (
                 DialogueError::InvalidName("x".to_owned()),
-                &["invalid dialogue name", "\"x\""],
+                &["недопустимое имя диалога", "\"x\""],
             ),
             (
                 DialogueError::InvalidText("bad".to_owned()),
-                &["invalid dialogue text", "bad"],
+                &["недопустимый текст диалога", "bad"],
             ),
             (
                 DialogueError::EmptyLines("n".to_owned()),
-                &["node \"n\"", "at least one line"],
+                &["узел диалога \"n\"", "хотя бы одну строку"],
             ),
-            (DialogueError::MissingStart, &["explicit start node"]),
+            (DialogueError::MissingStart, &["явный стартовый узел"]),
             (
                 DialogueError::UnknownStart("ghost".to_owned()),
-                &["unknown dialogue start node", "\"ghost\""],
+                &["неизвестный стартовый узел диалога", "\"ghost\""],
             ),
             (
                 DialogueError::UnknownNode("ghost".to_owned()),
-                &["unknown dialogue node", "\"ghost\""],
+                &["неизвестный узел диалога", "\"ghost\""],
             ),
             (
                 DialogueError::UnknownNext {
                     node: "a".to_owned(),
                     next: "b".to_owned(),
                 },
-                &["node \"a\"", "\"b\"", "unknown next node"],
+                &["узел диалога \"a\"", "\"b\"", "неизвестный следующий узел"],
             ),
             (
                 DialogueError::TransitionConflict {
                     node: "a".to_owned(),
                 },
-                &["node \"a\"", "choices and next"],
+                &["узел диалога \"a\"", "choices и next"],
             ),
         ];
         for (error, fragments) in cases {
@@ -5499,7 +5502,7 @@ mod tests {
             ),
             (
                 DialogueError::InvalidCondition("bad".to_owned()),
-                &["invalid dialogue condition", "bad"],
+                &["недопустимое условие диалога", "bad"],
             ),
             (
                 DialogueError::ConditionTooDeep {
@@ -5510,7 +5513,7 @@ mod tests {
             ),
             (
                 DialogueError::InvalidEffect("bad".to_owned()),
-                &["invalid dialogue effect", "bad"],
+                &["недопустимый эффект диалога", "bad"],
             ),
         ];
         for (error, fragments) in cases {
@@ -5560,15 +5563,15 @@ mod tests {
             ),
             (
                 DialogueError::ArithmeticOverflow("max".to_owned()),
-                &["overflow", "\"max\""],
+                &["переполнение", "\"max\""],
             ),
-            (DialogueError::DialogueEnded, &["dialogue has ended"]),
+            (DialogueError::DialogueEnded, &["диалог завершён"]),
             (
                 DialogueError::NotLastPage {
                     page_index: 0,
                     page_count: 2,
                 },
-                &["page 1 of 2", "last page"],
+                &["странице 1 из 2", "последнюю страницу"],
             ),
             (
                 DialogueError::InvalidChoiceIndex { index: 4, count: 2 },
@@ -5576,7 +5579,7 @@ mod tests {
             ),
             (
                 DialogueError::ChoiceUnavailable { index: 2 },
-                &["choice 2", "unavailable"],
+                &["вариант выбора 2", "недоступен"],
             ),
             (
                 DialogueError::PageOutOfRange {
@@ -5595,6 +5598,11 @@ mod tests {
                 );
             }
             assert!(error.source().is_none(), "unexpected source for {error:?}");
+            assert!(
+                text.chars()
+                    .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'),
+                "display should contain Cyrillic: {text}"
+            );
         }
     }
 
@@ -5602,13 +5610,17 @@ mod tests {
     fn error_source_and_from_json_error_chain() {
         let converted: DialogueError = JsonError::DuplicateKey.into();
         assert_eq!(converted, DialogueError::Json(JsonError::DuplicateKey));
-        let expected = format!("dialogue JSON error: {}", JsonError::DuplicateKey);
+        let expected = format!("ошибка JSON диалога: {}", JsonError::DuplicateKey);
         assert_eq!(converted.to_string(), expected);
         let source = converted.source().unwrap();
         assert_eq!(source.to_string(), JsonError::DuplicateKey.to_string());
         let malformed = DialogueGraph::from_json("{").unwrap_err();
         assert!(matches!(malformed, DialogueError::Json(_)));
-        assert!(malformed.to_string().starts_with("dialogue JSON error:"));
+        let malformed_text = malformed.to_string();
+        assert!(malformed_text.starts_with("ошибка JSON диалога:"));
+        assert!(malformed_text
+            .chars()
+            .any(|ch| ('\u{0410}'..='\u{044f}').contains(&ch) || ch == 'ё' || ch == 'Ё'));
         assert!(malformed.source().is_some());
         let validation =
             DialogueGraph::from_json(r#"{"version":2,"start":"a","nodes":[]}"#).unwrap_err();
