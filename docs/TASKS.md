@@ -116,7 +116,7 @@ embedded PNG; 382 588 CP / 1 470 774 polygon vertex).
 
 | ID | Задача | Приоритет | Статус | ТЗ | Примечание |
 | --- | --- | --- | --- | --- | --- |
-| T-062b | FBX материалы/встроенные текстуры `cat.fbx` (`Material`/`Texture`/`Video`/`Content` → `TextureAsset`/`MaterialDesc`, PBR-слоты, лимиты/без копий R-блобов) | P1 | todo | `docs/ANIMATION_RESEARCH.md` §7.4 | Первый практический шаг по `cat.fbx` |
+| T-062b | FBX материалы/встроенные текстуры `cat.fbx` (`Material`/`Texture`/`Video`/`Content` → `TextureAsset`/`MaterialDesc`, PBR-слоты, лимиты/без копий R-блобов) | P1 | in-progress | `docs/tasks/T-062b-fbx-materials-textures.md` | Субагент (free model) 30.12.2026 14:31 GMT+3; `FbxMaterial`/`FbxBlobRef` |
 | T-062c | FBX Model hierarchy + `GlobalSettings` (units/axes/time) + Model transforms/RotationOrder/PrePost/Pivots/Inherit; двухстадийный импорт | P1 | todo | `docs/ANIMATION_RESEARCH.md` §2.1, §7.1 | Фикстуры: иерархия 3+ уровней, 6 порядков Euler |
 | T-062d | FBX Deformer/Skin/Cluster: `Indexes/Weights/Transform/TransformLink/LinkMode`, CP→vertex mapping (UV-швы), top-4+перенорм, `ImportReport`, `SkeletonAsset`-данные | P1 | todo | `docs/ANIMATION_RESEARCH.md` §2.1, §7.1 | Bind-check: `W_rest·inv_bind≈I`; Additive — отложено |
 | T-062e | FBX AnimationStack/Layer/CurveNode/Curve: KTime i64, `KeyValueFloat`/`KeyAttrFlags`/`Default`, Euler per RotationOrder + unwrap, sparse union | P1 | todo | `docs/ANIMATION_RESEARCH.md` §2.1, §7.1 | Зависит от T-062c/T-073-контракта |
