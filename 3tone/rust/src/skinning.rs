@@ -335,6 +335,231 @@ impl SkinWeights {
     }
 }
 
+/// Packed dual-quaternion representation of a rigid PGA3D [`Motor`] for GPU skinning.
+///
+/// Contract (column-major / GLSL `vec4` lanes, `xyzw` with scalar in `w`):
+/// - `real = (rx, ry, rz, rw)` is the rotational quaternion where
+///   `rx = -e23`, `ry = e13`, `rz = -e12`, `rw = scalar`.
+/// - `dual = (dx, dy, dz, dw)` is the translation/Study dual part where
+///   `dx = e1e0`, `dy = e2e0`, `dz = e3e0`, `dw = e1230`.
+///
+/// The pair is normalized to a unit dual quaternion and projected onto the Study
+/// manifold (`real · dual == 0`) before packing. It represents the same rigid
+/// transform as [`Motor::to_matrix`]; both `q` and `-q` are valid, so GPU code
+/// must align signs before blending.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedDualQuaternion {
+    /// Rotational quaternion `(x, y, z, w)`.
+    pub real: [f32; 4],
+    /// Dual quaternion `(x, y, z, w)`.
+    pub dual: [f32; 4],
+}
+
+impl PackedDualQuaternion {
+    /// Identity rigid transform.
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            real: [0.0, 0.0, 0.0, 1.0],
+            dual: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Return a copy with both quaternions negated (same rigid transform).
+    #[must_use]
+    pub fn negated(self) -> Self {
+        Self {
+            real: [-self.real[0], -self.real[1], -self.real[2], -self.real[3]],
+            dual: [-self.dual[0], -self.dual[1], -self.dual[2], -self.dual[3]],
+        }
+    }
+}
+
+fn dq_dot(lhs: [f32; 4], rhs: [f32; 4]) -> f32 {
+    lhs[0] * rhs[0] + lhs[1] * rhs[1] + lhs[2] * rhs[2] + lhs[3] * rhs[3]
+}
+
+fn dq_scale(v: [f32; 4], s: f32) -> [f32; 4] {
+    [v[0] * s, v[1] * s, v[2] * s, v[3] * s]
+}
+
+fn dq_add(lhs: [f32; 4], rhs: [f32; 4]) -> [f32; 4] {
+    [
+        lhs[0] + rhs[0],
+        lhs[1] + rhs[1],
+        lhs[2] + rhs[2],
+        lhs[3] + rhs[3],
+    ]
+}
+
+fn dq_sub(lhs: [f32; 4], rhs: [f32; 4]) -> [f32; 4] {
+    [
+        lhs[0] - rhs[0],
+        lhs[1] - rhs[1],
+        lhs[2] - rhs[2],
+        lhs[3] - rhs[3],
+    ]
+}
+
+fn checked_finite_f32(value: f32) -> Result<f32, SkinningError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(SkinningError::Ga(GaError::NonFinite))
+    }
+}
+
+/// Pack a [`Motor`] into the GPU dual-quaternion contract.
+///
+/// The motor is projected by real-part length with Study projection so the
+/// resulting pair is safe for DQS blending. The dual part is preserved and the
+/// resulting translation `2 * q_d * conj(q_r)` must fit in the finite `f32`
+/// range used by the shader; otherwise [`SkinningError::Ga`] is returned.
+pub fn pack_motor_dual_quaternion(motor: &Motor) -> Result<PackedDualQuaternion, SkinningError> {
+    let projected = Motor::project_unit(motor.multivector())?;
+    let coeffs = projected.coefficients();
+    let real = [
+        -coeffs[6], // rx = -e23
+        coeffs[5],  // ry =  e13
+        -coeffs[3], // rz = -e12
+        coeffs[0],  // rw = scalar
+    ];
+    let dual = [
+        coeffs[9],  // dx = e1e0
+        coeffs[10], // dy = e2e0
+        coeffs[12], // dz = e3e0
+        coeffs[15], // dw = e1230
+    ];
+    for value in real.into_iter().chain(dual) {
+        checked_finite_f32(value)?;
+    }
+    let (rx, ry, rz, rw) = (
+        f64::from(real[0]),
+        f64::from(real[1]),
+        f64::from(real[2]),
+        f64::from(real[3]),
+    );
+    let (dx, dy, dz, dw) = (
+        f64::from(dual[0]),
+        f64::from(dual[1]),
+        f64::from(dual[2]),
+        f64::from(dual[3]),
+    );
+    let translation = [
+        2.0 * (rw * dx - rx * dw + ry * dz - rz * dy),
+        2.0 * (rw * dy - ry * dw + rz * dx - rx * dz),
+        2.0 * (rw * dz - rz * dw + rx * dy - ry * dx),
+    ];
+    for component in translation {
+        if !component.is_finite()
+            || component.abs() > f64::from(f32::MAX)
+            || !(component as f32).is_finite()
+        {
+            return Err(SkinningError::Ga(GaError::NonFinite));
+        }
+    }
+    Ok(PackedDualQuaternion { real, dual })
+}
+
+/// Pack a joint palette into dual-quaternion real/dual arrays.
+///
+/// Returns `(real, dual)` where each entry is one joint in palette order.
+/// This is deterministic and allocation-bounded to the output vectors.
+pub type DualQuaternionPalette = (Vec<[f32; 4]>, Vec<[f32; 4]>);
+
+/// Pack every palette motor into dual-quaternion real and dual arrays in palette order.
+pub fn pack_motor_palette_dual_quaternions(
+    palette: &[Motor],
+) -> Result<DualQuaternionPalette, SkinningError> {
+    let mut real = Vec::with_capacity(palette.len());
+    let mut dual = Vec::with_capacity(palette.len());
+    for motor in palette {
+        let packed = pack_motor_dual_quaternion(motor)?;
+        real.push(packed.real);
+        dual.push(packed.dual);
+    }
+    Ok((real, dual))
+}
+
+fn dq_rotate_vector(real: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qv = [real[0], real[1], real[2]];
+    let t = [
+        2.0 * (qv[1] * v[2] - qv[2] * v[1]),
+        2.0 * (qv[2] * v[0] - qv[0] * v[2]),
+        2.0 * (qv[0] * v[1] - qv[1] * v[0]),
+    ];
+    [
+        v[0] + real[3] * t[0] + (qv[1] * t[2] - qv[2] * t[1]),
+        v[1] + real[3] * t[1] + (qv[2] * t[0] - qv[0] * t[2]),
+        v[2] + real[3] * t[2] + (qv[0] * t[1] - qv[1] * t[0]),
+    ]
+}
+
+/// Apply a packed dual quaternion to a point (CPU reference for shader parity).
+pub fn apply_packed_dq_point(dq: PackedDualQuaternion, point: [f32; 3]) -> [f32; 3] {
+    let rotated = dq_rotate_vector(dq.real, point);
+    let rw = dq.real[3];
+    let rx = dq.real[0];
+    let ry = dq.real[1];
+    let rz = dq.real[2];
+    let tx = 2.0 * (rw * dq.dual[0] - rx * dq.dual[3] + ry * dq.dual[2] - rz * dq.dual[1]);
+    let ty = 2.0 * (rw * dq.dual[1] - ry * dq.dual[3] + rz * dq.dual[0] - rx * dq.dual[2]);
+    let tz = 2.0 * (rw * dq.dual[2] - rz * dq.dual[3] + rx * dq.dual[1] - ry * dq.dual[0]);
+    [rotated[0] + tx, rotated[1] + ty, rotated[2] + tz]
+}
+
+/// Apply a packed dual quaternion to a direction/normal (CPU reference for shader parity).
+pub fn apply_packed_dq_direction(dq: PackedDualQuaternion, direction: [f32; 3]) -> [f32; 3] {
+    dq_rotate_vector(dq.real, direction)
+}
+
+/// Blend packed dual quaternions with DQS sign alignment and Study projection.
+///
+/// This mirrors the shader contract: align each influence to the pivot sign,
+/// weighted sum, normalize, then project dual onto the Study constraint.
+pub fn blend_packed_dual_quaternions(
+    influences: &[(PackedDualQuaternion, f32)],
+) -> Result<PackedDualQuaternion, SkinningError> {
+    let mut pivot = None;
+    let mut real_sum = [0.0f32; 4];
+    let mut dual_sum = [0.0f32; 4];
+    let mut total = 0.0f32;
+    for (dq, weight) in influences {
+        if !weight.is_finite() || *weight < 0.0 {
+            return Err(SkinningError::InvalidWeight { vertex: 0 });
+        }
+        if *weight <= EPSILON {
+            continue;
+        }
+        let mut sample = *dq;
+        if let Some(pivot_real) = pivot {
+            if dq_dot(sample.real, pivot_real) < 0.0 {
+                sample = sample.negated();
+            }
+        } else {
+            pivot = Some(sample.real);
+        }
+        real_sum = dq_add(real_sum, dq_scale(sample.real, *weight));
+        dual_sum = dq_add(dual_sum, dq_scale(sample.dual, *weight));
+        total += *weight;
+    }
+    if !total.is_finite() || total <= EPSILON {
+        return Err(SkinningError::DegenerateWeights { vertex: 0 });
+    }
+    let inv_total = total.recip();
+    let real = dq_scale(real_sum, inv_total);
+    let dual = dq_scale(dual_sum, inv_total);
+    let len_sq = dq_dot(real, real);
+    if !len_sq.is_finite() || len_sq <= EPSILON * EPSILON {
+        return Err(SkinningError::Ga(GaError::DegenerateMotor));
+    }
+    let inv_len = len_sq.sqrt().recip();
+    let real = dq_scale(real, inv_len);
+    let dual = dq_scale(dual, inv_len);
+    let dual = dq_sub(dual, dq_scale(real, dq_dot(real, dual)));
+    Ok(PackedDualQuaternion { real, dual })
+}
+
 /// Result of skinning one vertex with [`skin_vertex`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkinnedVertex {
@@ -486,6 +711,96 @@ impl SkinInstance {
         mode: SkinningMode,
     ) -> Result<(), SkinningError> {
         self.skin_impl(mesh, weights, None, mode)
+    }
+
+    /// Skin already-morphed base attributes (morph must be applied BEFORE skinning).
+    ///
+    /// This is the CPU reference composition path: caller applies morph deltas to
+    /// base mesh positions/normals/tangents, then passes the morphed buffers here.
+    /// The same validation/transactional/determinism rules as [`Self::skin`] apply.
+    pub fn skin_morphed(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: Option<&[[f32; 3]]>,
+        tangents: Option<&[[f32; 3]]>,
+        weights: &[SkinWeights],
+        mode: SkinningMode,
+    ) -> Result<(), SkinningError> {
+        let vertex_count = positions.len();
+        if weights.len() != vertex_count {
+            return Err(SkinningError::LengthMismatch {
+                weights: weights.len(),
+                vertices: vertex_count,
+            });
+        }
+        if vertex_count > self.positions.len() {
+            return Err(SkinningError::OutputTooSmall {
+                required: vertex_count,
+                available: self.positions.len(),
+            });
+        }
+        if let Some(n) = normals {
+            if n.len() != vertex_count {
+                return Err(SkinningError::LengthMismatch {
+                    weights: n.len(),
+                    vertices: vertex_count,
+                });
+            }
+        }
+        if let Some(t) = tangents {
+            if t.len() != vertex_count {
+                return Err(SkinningError::LengthMismatch {
+                    weights: t.len(),
+                    vertices: vertex_count,
+                });
+            }
+        }
+        for p in positions {
+            if p.iter().any(|v| !v.is_finite()) {
+                return Err(SkinningError::Ga(crate::ga::GaError::NonFinite));
+            }
+        }
+        if let Some(n) = normals {
+            for nn in n {
+                if nn.iter().any(|v| !v.is_finite()) {
+                    return Err(SkinningError::Ga(crate::ga::GaError::NonFinite));
+                }
+            }
+        }
+        if let Some(t) = tangents {
+            for tt in t {
+                if tt.iter().any(|v| !v.is_finite()) {
+                    return Err(SkinningError::Ga(crate::ga::GaError::NonFinite));
+                }
+            }
+        }
+        let joint_count = self.palette.len();
+        for (index, entry) in weights.iter().enumerate() {
+            entry.validate_at(joint_count, index)?;
+        }
+
+        let has_normals = normals.is_some();
+        let has_tangents = tangents.is_some();
+        let palette: &[Motor] = &self.palette;
+        let work_positions = &mut self.work_positions;
+        let work_normals = &mut self.work_normals;
+        let work_tangents = &mut self.work_tangents;
+        for index in 0..vertex_count {
+            let position = positions[index];
+            let normal = normals.and_then(|slice| slice.get(index).copied());
+            let tangent = tangents.and_then(|slice| slice.get(index).copied());
+            let entry = weights[index];
+            let result = evaluate_vertex(position, normal, tangent, &entry, palette, mode, index)?;
+            work_positions[index] = result.position;
+            if let Some(value) = result.normal {
+                work_normals[index] = value;
+            }
+            if let Some(value) = result.tangent {
+                work_tangents[index] = value;
+            }
+        }
+        commit_skin_outputs(self, vertex_count, has_normals, has_tangents);
+        Ok(())
     }
 
     /// Skin mesh positions, normals, and caller-supplied tangents.
@@ -1982,5 +2297,80 @@ mod tests {
         );
         assert_eq!(SkinningMode::default(), SkinningMode::Lbs);
         assert_eq!(MAX_INFLUENCES, 4);
+    }
+
+    #[test]
+    fn packed_dq_palette_matches_motor_transforms_on_fixed_poses() {
+        let poses = [
+            Motor::identity(),
+            Motor::translation(1.0, -2.0, 0.5).unwrap(),
+            Motor::rotation([0.0, 1.0, 0.0], 0.75).unwrap(),
+            transform([1.0, 2.0, 3.0], 0.35, [0.25, -0.5, 1.25]),
+        ];
+        let points = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [-0.5, 0.25, 4.0]];
+        let dirs = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.2, 0.9, -0.1]];
+        for motor in &poses {
+            let packed = pack_motor_dual_quaternion(motor).unwrap();
+            // Packed form must be normalized and Study-projected.
+            let len = (packed.real[0] * packed.real[0]
+                + packed.real[1] * packed.real[1]
+                + packed.real[2] * packed.real[2]
+                + packed.real[3] * packed.real[3])
+                .sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "len={len}");
+            let study = packed.real[0] * packed.dual[0]
+                + packed.real[1] * packed.dual[1]
+                + packed.real[2] * packed.dual[2]
+                + packed.real[3] * packed.dual[3];
+            assert!(study.abs() < 1e-5, "study={study}");
+            for point in &points {
+                let expected = motor.apply_point(*point).unwrap();
+                let actual = apply_packed_dq_point(packed, *point);
+                assert_point_close(actual, expected, 1e-4);
+            }
+            for dir in &dirs {
+                let expected = motor.transform_direction(*dir).unwrap();
+                let actual = apply_packed_dq_direction(packed, *dir);
+                assert_point_close(actual, expected, 1e-4);
+            }
+        }
+
+        let (real, dual) = pack_motor_palette_dual_quaternions(&poses).unwrap();
+        assert_eq!(real.len(), poses.len());
+        assert_eq!(dual.len(), poses.len());
+    }
+
+    #[test]
+    fn packed_dq_blend_aligns_signs_and_matches_motor_blend() {
+        let a = transform([0.0, 1.0, 0.0], 0.4, [1.0, 0.0, 0.0]);
+        let b = transform([0.0, 1.0, 0.0], -0.9, [0.0, 2.0, 0.5]);
+        let pa = pack_motor_dual_quaternion(&a).unwrap();
+        let pb = pack_motor_dual_quaternion(&b).unwrap();
+        let pb_neg = pb.negated();
+        let blended_motor = Motor::blend(&[(a, 0.3), (b, 0.7)]).unwrap();
+        let blended_packed = blend_packed_dual_quaternions(&[(pa, 0.3), (pb, 0.7)]).unwrap();
+        let blended_neg = blend_packed_dual_quaternions(&[(pa, 0.3), (pb_neg, 0.7)]).unwrap();
+
+        let point = [0.25, -1.0, 2.0];
+        let normal = [0.0, 1.0, 0.0];
+        let expected_p = blended_motor.apply_point(point).unwrap();
+        let expected_n = blended_motor.transform_direction(normal).unwrap();
+        assert_point_close(
+            apply_packed_dq_point(blended_packed, point),
+            expected_p,
+            1e-3,
+        );
+        assert_point_close(
+            apply_packed_dq_direction(blended_packed, normal),
+            expected_n,
+            1e-3,
+        );
+        // Sign-flipped source must produce the same rigid result.
+        assert_point_close(apply_packed_dq_point(blended_neg, point), expected_p, 1e-3);
+        assert_point_close(
+            apply_packed_dq_direction(blended_neg, normal),
+            expected_n,
+            1e-3,
+        );
     }
 }

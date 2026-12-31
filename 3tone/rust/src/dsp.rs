@@ -4,22 +4,36 @@ use std::f64::consts::PI;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Biquad filter response type.
 pub enum BiquadType {
+    /// Second-order low-pass filter.
     LowPass,
+    /// Second-order high-pass filter.
     HighPass,
+    /// Band-pass filter.
     BandPass,
+    /// Band-stop (notch) filter.
     Notch,
+    /// Peaking equalizer filter.
     Peak,
+    /// Low-shelf equalizer filter.
     LowShelf,
+    /// High-shelf equalizer filter.
     HighShelf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Errors produced by biquad filter configuration.
 pub enum DspError {
+    /// Sample rate is zero or non-finite.
     InvalidSampleRate,
+    /// Cutoff frequency is non-positive or above Nyquist.
     InvalidFrequency,
+    /// Quality factor Q is non-positive.
     InvalidQ,
+    /// A filter parameter is NaN or infinite.
     NonFiniteParameter,
+    /// Filter coefficients are non-finite or yield a zero denominator.
     InvalidCoefficients,
 }
 
@@ -77,6 +91,7 @@ impl Default for BiquadFilter {
 }
 
 impl BiquadFilter {
+    /// Configure filter type, frequency in hertz, Q, gain in dB, and sample rate in hertz.
     pub fn set_parameters(
         &mut self,
         kind: BiquadType,
@@ -163,6 +178,7 @@ impl BiquadFilter {
         Ok(())
     }
 
+    /// Set normalized biquad coefficients directly after validation.
     pub fn set_coefficients(
         &mut self,
         b0: f64,
@@ -183,6 +199,7 @@ impl BiquadFilter {
     }
 
     #[must_use]
+    /// Process one sample through the direct-form biquad filter.
     pub fn process(&mut self, input: f32) -> f32 {
         let output = self.b0 * f64::from(input) + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
@@ -194,12 +211,14 @@ impl BiquadFilter {
         output as f32
     }
 
+    /// Process an in-place block of samples without allocating.
     pub fn process_block(&mut self, samples: &mut [f32]) {
         for sample in samples {
             *sample = self.process(*sample);
         }
     }
 
+    /// Clear delay-line state.
     pub fn reset(&mut self) {
         self.x1 = 0.0;
         self.x2 = 0.0;

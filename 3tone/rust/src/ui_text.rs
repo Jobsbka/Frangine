@@ -13,7 +13,7 @@
 //!   `pixel_size = font_size * dpi_scale`.
 //! - [`TextQuad::rect`] is `[x, y, width, height]` in logical pixels with the
 //!   origin at the top-left of the shaped text block. `y` matches
-//!   [`render_text_layout`]: the quad top is `baseline_y - top`.
+//!   [`crate::ui::render_text_layout`]: the quad top is `baseline_y - top`.
 //! - [`TextQuad::uv`] is `[u0, v0, u1, v1]` normalized within `atlas`.
 //! - [`ShapedText`] metrics (`width`, `height`, `line_height`) are logical
 //!   pixels; [`FontAtlas::font_size`] is the physical pixel size.
@@ -471,6 +471,20 @@ fn build_draw_quad(
     ))
 }
 
+fn validate_atlas_dimensions(width: u32, height: u32, data: &[u8]) -> Result<(), UiTextError> {
+    if width == 0 || height == 0 || width > MAX_ATLAS_WIDTH || height > 4096 {
+        return Err(UiTextError::InvalidGeometry);
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(UiTextError::InvalidGeometry)?;
+    let expected = pixels.checked_mul(4).ok_or(UiTextError::InvalidGeometry)?;
+    if data.len() != expected {
+        return Err(UiTextError::InvalidGeometry);
+    }
+    Ok(())
+}
+
 fn prepare_atlas_request(
     list: &UiDrawList,
     shaped: &ShapedText,
@@ -479,6 +493,7 @@ fn prepare_atlas_request(
     let width = shaped.atlas.width;
     let height = shaped.atlas.height;
     let data = &shaped.atlas.texture.rgba8;
+    validate_atlas_dimensions(width, height, data)?;
     if let Some(existing) = list.textures.get(atlas_id) {
         if existing.format != TextureFormat::Rgba8
             || existing.width != width
@@ -1753,5 +1768,52 @@ mod tests {
         }
         assert!(changed > 0, "text must change pixels inside its bounds");
         assert!(bright > 0, "white text must produce bright pixels");
+    }
+
+    #[test]
+    fn rejects_invalid_origin_and_dpi_and_limits() {
+        let font = plain_font();
+        let req = request("A");
+        let shaped = shape_text(&font, &req).unwrap();
+        let mut list = UiDrawList::new();
+        let err = push_shaped_text(&mut list, &shaped, 1, [f32::NAN, 0.0], 1.0).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidOrigin));
+        let err = push_shaped_text(&mut list, &shaped, 1, [0.0, 0.0], f32::INFINITY).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidDpi));
+
+        let bad = TextShapeRequest {
+            font_size: f32::NAN,
+            ..req
+        };
+        let err = shape_text(&font, &bad).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidSize));
+    }
+
+    #[test]
+    fn shape_and_push_benchmark_smoke_deterministic() {
+        let font = plain_font();
+        let req = TextShapeRequest {
+            text: "AV AV AV AV",
+            font_size: 16.0,
+            max_width: Some(200.0),
+            dpi_scale: 1.0,
+            color: [255, 255, 255, 255],
+            atlas_max_width: 256,
+        };
+        let t0 = std::time::Instant::now();
+        let shaped_a = shape_text(&font, &req).unwrap();
+        let shaped_b = shape_text(&font, &req).unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(shaped_a.quads.len(), shaped_b.quads.len());
+        assert_eq!(shaped_a.width.to_bits(), shaped_b.width.to_bits());
+        assert_eq!(shaped_a.height.to_bits(), shaped_b.height.to_bits());
+        for (a, b) in shaped_a.quads.iter().zip(shaped_b.quads.iter()) {
+            assert_eq!(a.rect.map(f32::to_bits), b.rect.map(f32::to_bits));
+            assert_eq!(a.uv.map(f32::to_bits), b.uv.map(f32::to_bits));
+            assert_eq!(a.color, b.color);
+        }
+        let mut list = UiDrawList::new();
+        push_shaped_text(&mut list, &shaped_a, 1, [0.0, 0.0], 1.0).unwrap();
+        assert!(dt.as_secs() < 5, "text smoke too slow: {dt:?}");
     }
 }

@@ -26,6 +26,7 @@ use std::fmt;
 pub mod animation;
 pub mod animation_controller;
 pub mod arena_demo;
+pub mod asset_lint;
 pub mod assets;
 pub mod audio;
 pub mod audio_asset;
@@ -35,10 +36,13 @@ pub mod audio_nodes;
 pub mod baking;
 pub mod cga;
 pub mod cga_deform;
+/// Character movement, grounding, and camera-relative controller state for action games.
 pub mod character_controller;
+/// Deterministic 3D collision primitives, shape queries, and swept TOI tests.
 pub mod collision3d;
 pub mod compress;
 pub mod dialogue;
+pub mod dsl;
 pub mod dsp;
 pub mod environment_kit;
 pub mod examples;
@@ -51,45 +55,59 @@ pub mod ga;
 pub mod ga_acoustics;
 pub mod ga_animation;
 pub mod ga_field;
+pub mod ga_ik;
 pub mod ga_lighting;
+pub mod ga_operators;
 pub mod ga_precomputed;
 pub mod ga_scene;
 pub mod game;
 pub mod headless;
+pub mod ik_chain;
 pub mod image;
 pub mod input;
 pub mod iso_world;
 pub mod json;
 pub mod locale;
+pub mod lod;
 pub mod material;
 pub mod math;
+/// Editable mesh topology and attribute operations with typed validation errors.
 pub mod mesh_edit;
 pub mod mesh_import;
+/// Morph target (blend shape) storage, validation, and deterministic vertex blending.
+pub mod morph;
 pub mod native;
 pub mod native_asset;
 pub mod native_scene;
 pub mod net;
+/// Deterministic network simulation helpers (interpolation, prediction, rollback data).
 pub mod net_sim;
 pub mod nodes;
 pub mod pack;
 pub mod particles;
+pub mod physics;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod platform_alsa;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod platform_gl;
 pub mod platform_net;
+pub mod platform_time;
 #[cfg(target_os = "windows")]
 pub mod platform_wasapi;
 #[cfg(target_os = "windows")]
 pub mod platform_win32;
 #[cfg(target_os = "linux")]
 pub mod platform_x11;
+/// Plugin registry and lifecycle hooks for registering engine extensions.
+pub mod plugin;
 pub mod profile;
 pub mod render;
 pub mod resource;
 pub mod runtime;
 pub mod shader;
+/// Shader DSL parsing and deterministic GLSL code generation.
+pub mod shader_dsl;
 pub mod skeleton;
 pub mod skinning;
 pub mod spatial;
@@ -115,6 +133,7 @@ pub struct NodeId(u64);
 
 impl NodeId {
     #[must_use]
+    /// Return the raw numeric node identifier.
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -123,22 +142,51 @@ impl NodeId {
 /// A directed connection between a source output and destination input.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Connection {
+    /// Source node that produces the value.
     pub source: NodeId,
+    /// Output port index on the source node.
     pub source_port: u32,
+    /// Destination node that consumes the value.
     pub destination: NodeId,
+    /// Input port index on the destination node.
     pub destination_port: u32,
 }
 
+/// Errors produced by graph construction, mutation, and serialization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GraphError {
+    /// Connection references a node that does not exist.
     UnknownNode(NodeId),
-    InvalidPort { node: NodeId, port: u32 },
-    PortTypeMismatch { source: String, destination: String },
-    InputAlreadyConnected { node: NodeId, port: u32 },
+    /// Port index is out of range for the referenced node.
+    InvalidPort {
+        /// Node whose port index is invalid.
+        node: NodeId,
+        /// Out-of-range port index.
+        port: u32,
+    },
+    /// Source and destination port types are incompatible.
+    PortTypeMismatch {
+        /// Declared type of the source output.
+        source: String,
+        /// Declared type of the destination input.
+        destination: String,
+    },
+    /// Destination input already has a connection.
+    InputAlreadyConnected {
+        /// Node owning the already connected input.
+        node: NodeId,
+        /// Input port index that is already connected.
+        port: u32,
+    },
+    /// Connection would introduce a directed cycle.
     Cycle,
+    /// Node identifier space is exhausted.
     IdExhausted,
+    /// A graph or node limit would be exceeded.
     LimitExceeded(String),
+    /// Serialized schema version is not supported.
     UnsupportedSchema(u32),
+    /// Serialized graph data is malformed or cannot be written.
     Serialization(String),
 }
 
@@ -182,6 +230,7 @@ pub struct Node {
 
 impl Node {
     #[must_use]
+    /// Create a node with the given name, input types, and output types; parameters start empty.
     pub fn new(name: impl Into<String>, inputs: Vec<String>, outputs: Vec<String>) -> Self {
         Self {
             name: name.into(),
@@ -192,25 +241,30 @@ impl Node {
     }
 
     #[must_use]
+    /// Return the node display name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
     #[must_use]
+    /// Return the declared input port types in port order.
     pub fn input_types(&self) -> &[String] {
         &self.inputs
     }
 
     #[must_use]
+    /// Return the declared output port types in port order.
     pub fn output_types(&self) -> &[String] {
         &self.outputs
     }
 
     #[must_use]
+    /// Look up a parameter by name, or `None` if it is not set.
     pub fn parameter(&self, name: &str) -> Option<&Value> {
         self.parameters.get(name)
     }
 
+    /// Set a parameter without limit checks and return the previous value, if any.
     pub fn set_parameter(&mut self, name: impl Into<String>, value: Value) -> Option<Value> {
         self.parameters.insert(name.into(), value)
     }
@@ -317,6 +371,7 @@ impl Default for Graph {
 
 impl Graph {
     #[must_use]
+    /// Create an empty graph with its identifier counter starting at one.
     pub fn new() -> Self {
         Self::default()
     }
@@ -449,6 +504,7 @@ impl Graph {
         Ok(graph)
     }
 
+    /// Add a validated node and return its freshly allocated identifier.
     pub fn add_node(&mut self, node: Node) -> Result<NodeId, GraphError> {
         if self.next_id >= MAX_JSON_SAFE_INTEGER {
             return Err(GraphError::IdExhausted);
@@ -465,6 +521,7 @@ impl Graph {
         Ok(id)
     }
 
+    /// Remove a node and all incident connections, returning the removed node.
     pub fn remove_node(&mut self, id: NodeId) -> Result<Node, GraphError> {
         let node = self.nodes.remove(&id).ok_or(GraphError::UnknownNode(id))?;
         self.connections
@@ -473,18 +530,22 @@ impl Graph {
     }
 
     #[must_use]
+    /// Look up a node by identifier.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(&id)
     }
 
+    /// Look up a node mutably by identifier.
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.nodes.get_mut(&id)
     }
 
+    /// Iterate over nodes in ascending identifier order.
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> {
         self.nodes.iter().map(|(id, node)| (*id, node))
     }
 
+    /// Iterate over connections in deterministic set order.
     pub fn connections(&self) -> impl Iterator<Item = &Connection> {
         self.connections.iter()
     }
@@ -555,6 +616,7 @@ impl Graph {
         Ok(())
     }
 
+    /// Connect two ports after validating types, uniqueness, limits, and acyclicity.
     pub fn connect(&mut self, connection: Connection) -> Result<(), GraphError> {
         let source = self
             .nodes
@@ -613,6 +675,7 @@ impl Graph {
         Ok(())
     }
 
+    /// Remove a connection, returning whether it was present.
     pub fn disconnect(&mut self, connection: Connection) -> bool {
         self.connections.remove(&connection)
     }
@@ -656,6 +719,7 @@ impl Graph {
         }
     }
 
+    /// Return the direct source nodes feeding the given node in deterministic order.
     pub fn dependencies(&self, id: NodeId) -> Result<Vec<NodeId>, GraphError> {
         if !self.nodes.contains_key(&id) {
             return Err(GraphError::UnknownNode(id));

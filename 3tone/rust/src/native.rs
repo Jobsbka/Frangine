@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::assets::{MeshAsset, TextureAsset, Vertex3};
 use crate::ga::Motor;
 use crate::game::{GameApplication, GameHost, GameLoop, GameLoopError};
-use crate::input::{InputBackend, InputEvent, InputSnapshot};
+use crate::input::{ButtonState, InputBackend, InputEvent, InputSnapshot};
 use crate::platform::{GraphicsContext, PlatformError, Window};
 use crate::profile::FrameProfiler;
 use crate::render::{identity, Camera, CommandBuffer, DrawCommand, Material, Renderer};
@@ -28,6 +28,7 @@ pub struct NativeHost {
 }
 
 impl NativeHost {
+    /// Create a native host from a window and its graphics context, rejecting zero sizes.
     pub fn new(
         window: Box<dyn Window>,
         graphics: Box<dyn GraphicsContext>,
@@ -51,6 +52,7 @@ impl NativeHost {
     }
 
     #[must_use]
+    /// Whether relative mouse capture is currently enabled.
     pub fn is_cursor_captured(&self) -> bool {
         self.window.is_cursor_captured()
     }
@@ -65,10 +67,12 @@ impl NativeHost {
     }
 
     #[must_use]
+    /// Number of frames presented by the host.
     pub fn frames(&self) -> usize {
         self.frames
     }
 
+    /// Run the portable application loop until the window closes or the frame limit is reached.
     pub fn run<A: GameApplication>(&mut self, app: &mut A) -> Result<(), GameLoopError> {
         self.run_profiled(app, None)
     }
@@ -120,9 +124,35 @@ struct HostView<'a> {
     max_frames: Option<usize>,
 }
 
+/// Whether an event batch contains an F11 key press that should toggle fullscreen.
+///
+/// The F11 press stays in the returned batch so applications and input listeners still
+/// observe it; only the window mode side effect is handled here.
+fn should_toggle_fullscreen(events: &[InputEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            InputEvent::Key {
+                code: crate::headless::keys::F11,
+                state: ButtonState::Pressed
+            }
+        )
+    })
+}
+
 impl InputBackend for HostView<'_> {
     fn poll_events(&mut self) -> Result<Vec<InputEvent>, String> {
-        self.window.poll_events().map_err(|error| error.to_string())
+        let events = self
+            .window
+            .poll_events()
+            .map_err(|error| error.to_string())?;
+        if should_toggle_fullscreen(&events) {
+            let target = !self.window.is_fullscreen();
+            self.window
+                .set_fullscreen(target)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(events)
     }
 }
 
@@ -173,6 +203,10 @@ pub fn with_context_renderer<R>(
 impl Renderer for ContextRenderer<'_> {
     fn backend_info(&self) -> Option<String> {
         self.inner.backend_info()
+    }
+
+    fn framebuffer_size(&self) -> [u32; 2] {
+        self.inner.framebuffer_size()
     }
 
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
@@ -229,6 +263,16 @@ impl Renderer for ContextRenderer<'_> {
         palette: &[Motor],
     ) -> Result<(), String> {
         self.inner.update_skinned_palette(handle, palette)
+    }
+
+    fn update_skinned_mesh_vertices(
+        &mut self,
+        handle: ResourceHandle,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> Result<(), String> {
+        self.inner
+            .update_skinned_mesh_vertices(handle, positions, normals)
     }
 
     fn upload_texture(
@@ -329,6 +373,7 @@ pub struct SceneApp {
 }
 
 impl SceneApp {
+    /// Create the demo scene application with a triangle mesh, texture, and material.
     pub fn new() -> Result<Self, String> {
         let mesh_data = MeshAsset::new(
             vec![
@@ -363,6 +408,7 @@ impl SceneApp {
     }
 
     #[must_use]
+    /// Number of frames rendered by the scene application.
     pub fn frame(&self) -> usize {
         self.frame
     }
@@ -489,7 +535,7 @@ impl GameApplication for SceneApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::InputEvent;
+    use crate::input::{ButtonState, InputEvent, InputState};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -836,5 +882,198 @@ mod tests {
         };
         let mut host = NativeHost::new(Box::new(window), Box::new(graphics)).unwrap();
         assert!(host.set_max_frames(0).is_err());
+    }
+
+    struct FullscreenWindow {
+        fullscreen: bool,
+        fail_set: bool,
+        set_calls: Vec<bool>,
+        events: Vec<InputEvent>,
+        size: [u32; 2],
+    }
+
+    impl Window for FullscreenWindow {
+        fn title(&self) -> &'static str {
+            "fullscreen-test"
+        }
+
+        fn size(&self) -> [u32; 2] {
+            self.size
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
+            Ok(std::mem::take(&mut self.events))
+        }
+
+        fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), PlatformError> {
+            self.set_calls.push(fullscreen);
+            if self.fail_set {
+                return Err(PlatformError::Backend("fullscreen denied".into()));
+            }
+            self.fullscreen = fullscreen;
+            Ok(())
+        }
+
+        fn is_fullscreen(&self) -> bool {
+            self.fullscreen
+        }
+    }
+
+    fn poll_window(window: &mut dyn Window) -> Result<Vec<InputEvent>, String> {
+        let clock = Instant::now();
+        let mut frames = 0_usize;
+        let mut host = HostView {
+            window,
+            clock: &clock,
+            frames: &mut frames,
+            max_frames: None,
+        };
+        host.poll_events()
+    }
+
+    fn key_event(code: i32, state: ButtonState) -> InputEvent {
+        InputEvent::Key { code, state }
+    }
+
+    #[test]
+    fn f11_toggles_fullscreen_and_still_reaches_input() {
+        let mut window = FullscreenWindow {
+            fullscreen: false,
+            fail_set: false,
+            set_calls: Vec::new(),
+            events: vec![key_event(crate::headless::keys::F11, ButtonState::Pressed)],
+            size: [800, 600],
+        };
+
+        let events = poll_window(&mut window).unwrap();
+        assert_eq!(
+            events,
+            vec![key_event(crate::headless::keys::F11, ButtonState::Pressed)]
+        );
+        let snapshot = InputState::new().update(events);
+        assert_eq!(snapshot.keys_pressed, vec![crate::headless::keys::F11]);
+        assert!(window.fullscreen);
+        assert_eq!(window.set_calls, vec![true]);
+
+        window.events = vec![key_event(crate::headless::keys::F11, ButtonState::Pressed)];
+        let events = poll_window(&mut window).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(!window.fullscreen);
+        assert_eq!(window.set_calls, vec![true, false]);
+
+        // A release and unrelated keys must not toggle fullscreen.
+        window.events = vec![
+            key_event(crate::headless::keys::F11, ButtonState::Released),
+            key_event(crate::headless::keys::ESCAPE, ButtonState::Pressed),
+        ];
+        let events = poll_window(&mut window).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(!window.fullscreen);
+        assert_eq!(window.set_calls, vec![true, false]);
+
+        let clock = Instant::now();
+        let mut frames = 0_usize;
+        let host = HostView {
+            window: &mut window,
+            clock: &clock,
+            frames: &mut frames,
+            max_frames: None,
+        };
+        assert_eq!(host.framebuffer_size(), [800, 600]);
+    }
+
+    #[test]
+    fn f11_fullscreen_error_propagates_without_changing_state() {
+        let mut window = FullscreenWindow {
+            fullscreen: false,
+            fail_set: true,
+            set_calls: Vec::new(),
+            events: vec![key_event(crate::headless::keys::F11, ButtonState::Pressed)],
+            size: [640, 480],
+        };
+        let error = poll_window(&mut window).unwrap_err();
+        assert!(
+            error.contains("fullscreen denied"),
+            "unexpected error: {error}"
+        );
+        assert!(!window.fullscreen);
+        assert_eq!(window.set_calls, vec![true]);
+    }
+
+    struct ForwardingGraphics {
+        framebuffer: [u32; 2],
+        vertex_updates: usize,
+    }
+
+    impl Renderer for ForwardingGraphics {
+        fn framebuffer_size(&self) -> [u32; 2] {
+            self.framebuffer
+        }
+
+        fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn submit(&mut self, _commands: &[DrawCommand]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn end_frame(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn update_skinned_mesh_vertices(
+            &mut self,
+            _handle: ResourceHandle,
+            positions: &[[f32; 3]],
+            normals: &[[f32; 3]],
+        ) -> Result<(), String> {
+            if positions.len() != normals.len() {
+                return Err("mismatched vertex update".into());
+            }
+            self.vertex_updates += 1;
+            Ok(())
+        }
+    }
+
+    impl GraphicsContext for ForwardingGraphics {
+        fn swap_buffers(&mut self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn context_renderer_forwards_framebuffer_size_and_vertex_updates() {
+        let mut graphics = ForwardingGraphics {
+            framebuffer: [2560, 1440],
+            vertex_updates: 0,
+        };
+        let handle = ResourceArena::<()>::new().insert(()).unwrap();
+        assert_eq!(
+            with_context_renderer(&mut graphics, false, |renderer| renderer.framebuffer_size()),
+            [2560, 1440]
+        );
+        assert_eq!(
+            with_context_renderer(&mut graphics, false, |renderer| {
+                renderer.update_skinned_mesh_vertices(
+                    handle,
+                    &[[0.0, 0.0, 0.0]],
+                    &[[0.0, 0.0, 1.0]],
+                )
+            }),
+            Ok(())
+        );
+        assert_eq!(graphics.vertex_updates, 1);
+        assert_eq!(
+            with_context_renderer(&mut graphics, false, |renderer| {
+                renderer.update_skinned_mesh_vertices(handle, &[[0.0, 0.0, 0.0]], &[])
+            }),
+            Err("mismatched vertex update".into())
+        );
+        assert_eq!(graphics.vertex_updates, 1);
     }
 }

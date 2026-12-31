@@ -7,12 +7,19 @@ use std::fmt;
 use std::path::Path;
 
 #[derive(Debug)]
+/// Errors produced by audio processors and their constructors.
 pub enum AudioNodeError {
+    /// Underlying audio buffer error.
     Audio(AudioError),
+    /// Audio asset loading or WAV error.
     Asset(AudioAssetError),
+    /// Digital signal processing error.
     Dsp(DspError),
+    /// A processor parameter is non-finite or out of range.
     InvalidParameter,
+    /// Audio buffer format does not match the prepared specification.
     SpecMismatch,
+    /// Processor must be prepared before processing.
     NotPrepared,
 }
 impl fmt::Display for AudioNodeError {
@@ -44,13 +51,18 @@ impl From<DspError> for AudioNodeError {
     }
 }
 
+/// Real-time audio processor contract.
 pub trait AudioProcessor: Send {
+    /// Allocate and prepare resources for the given output specification.
     fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError>;
+    /// Process one interleaved block in place without allocating.
     fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError>;
+    /// Reset internal playback or filter state.
     fn reset(&mut self);
 }
 
 #[derive(Clone, Debug)]
+/// Sine-wave oscillator processor with configurable frequency and amplitude.
 pub struct SineOscillator {
     frequency: f32,
     amplitude: f32,
@@ -58,6 +70,7 @@ pub struct SineOscillator {
     prepared: Option<AudioSpec>,
 }
 impl SineOscillator {
+    /// Create an oscillator from a finite frequency in hertz and finite amplitude.
     pub fn new(frequency: f32, amplitude: f32) -> Result<Self, AudioNodeError> {
         if !frequency.is_finite() || frequency < 0.0 || !amplitude.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
@@ -69,6 +82,7 @@ impl SineOscillator {
             prepared: None,
         })
     }
+    /// Set the oscillator frequency in hertz.
     pub fn set_frequency(&mut self, frequency: f32) -> Result<(), AudioNodeError> {
         if !frequency.is_finite()
             || frequency < 0.0
@@ -81,6 +95,7 @@ impl SineOscillator {
         self.frequency = frequency;
         Ok(())
     }
+    /// Set the oscillator peak amplitude.
     pub fn set_amplitude(&mut self, amplitude: f32) -> Result<(), AudioNodeError> {
         if !amplitude.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
@@ -120,6 +135,7 @@ impl AudioProcessor for SineOscillator {
 }
 
 #[derive(Clone, Debug)]
+/// Deterministic white-noise generator with a seed.
 pub struct WhiteNoise {
     amplitude: f32,
     initial_state: u64,
@@ -127,6 +143,7 @@ pub struct WhiteNoise {
     prepared: Option<AudioSpec>,
 }
 impl WhiteNoise {
+    /// Create a noise generator from a finite amplitude and PRNG seed.
     pub fn new(amplitude: f32, seed: u64) -> Result<Self, AudioNodeError> {
         if !amplitude.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
@@ -172,11 +189,13 @@ impl AudioProcessor for WhiteNoise {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Linear gain processor.
 pub struct Gain {
     gain: f32,
     prepared: Option<AudioSpec>,
 }
 impl Gain {
+    /// Create a gain processor from a finite gain factor.
     pub fn new(gain: f32) -> Result<Self, AudioNodeError> {
         if !gain.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
@@ -186,6 +205,7 @@ impl Gain {
             prepared: None,
         })
     }
+    /// Set the linear gain multiplier.
     pub fn set_gain(&mut self, gain: f32) -> Result<(), AudioNodeError> {
         if !gain.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
@@ -237,11 +257,13 @@ pub fn mix(
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Stereo panner processor.
 pub struct Panner {
     pan: f32,
     prepared: Option<AudioSpec>,
 }
 impl Panner {
+    /// Create a panner from a finite pan position in `-1..=1`.
     pub fn new(pan: f32) -> Result<Self, AudioNodeError> {
         if !pan.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
@@ -251,6 +273,7 @@ impl Panner {
             prepared: None,
         })
     }
+    /// Set the pan position in `-1..=1`.
     pub fn set_pan(&mut self, pan: f32) -> Result<(), AudioNodeError> {
         if !pan.is_finite() {
             return Err(AudioNodeError::InvalidParameter);
@@ -287,6 +310,7 @@ impl AudioProcessor for Panner {
     fn reset(&mut self) {}
 }
 
+/// Biquad filter processor with configurable type and coefficients.
 pub struct BiquadProcessor {
     kind: BiquadType,
     frequency: f64,
@@ -296,6 +320,7 @@ pub struct BiquadProcessor {
     filters: Vec<BiquadFilter>,
 }
 impl BiquadProcessor {
+    /// Create a biquad filter processor from type, frequency, Q, and gain in dB.
     pub fn new(kind: BiquadType, frequency: f64, q: f64, gain_db: f64) -> Self {
         Self {
             kind,
@@ -466,6 +491,7 @@ pub struct AudioClipSource {
 
 impl AudioClipSource {
     #[must_use]
+    /// Create a clip source from an in-memory audio asset.
     pub fn new(asset: AudioAsset) -> Self {
         Self {
             asset,
@@ -476,19 +502,23 @@ impl AudioClipSource {
     }
 
     #[must_use]
+    /// Create a clip source from an audio asset.
     pub fn from_asset(asset: AudioAsset) -> Self {
         Self::new(asset)
     }
 
+    /// Load a WAV file into a clip source.
     pub fn from_wav(path: impl AsRef<Path>) -> Result<Self, AudioNodeError> {
         Ok(Self::new(AudioAsset::load_wav(path)?))
     }
 
     #[must_use]
+    /// Whether clip playback loops.
     pub fn is_looping(&self) -> bool {
         self.looping
     }
 
+    /// Enable or disable clip looping.
     pub fn set_loop(&mut self, looping: bool) {
         self.looping = looping;
     }
@@ -564,6 +594,7 @@ pub struct MixerProcessor {
 
 impl MixerProcessor {
     #[must_use]
+    /// Create an empty mixer processor.
     pub fn new() -> Self {
         Self {
             sources: Vec::new(),
@@ -573,11 +604,13 @@ impl MixerProcessor {
     }
 
     #[must_use]
+    /// Number of mixer sources.
     pub fn len(&self) -> usize {
         self.sources.len()
     }
 
     #[must_use]
+    /// Whether the mixer has no sources.
     pub fn is_empty(&self) -> bool {
         self.sources.is_empty()
     }
@@ -600,6 +633,7 @@ impl MixerProcessor {
         Ok(())
     }
 
+    /// Set the linear gain of one mixer source by index.
     pub fn set_gain(&mut self, index: usize, gain: f32) -> Result<(), AudioNodeError> {
         if !gain.is_finite() {
             return Err(AudioNodeError::InvalidParameter);

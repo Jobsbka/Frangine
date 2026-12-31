@@ -11,21 +11,30 @@ const MAX_DEPTH: usize = 128;
 const MAX_LENGTH: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
+/// Dependency-free JSON value with insertion-ordered object entries.
 pub enum Value {
+    /// JSON null literal.
     Null,
+    /// JSON boolean.
     Bool(bool),
+    /// JSON number (finite `f64`).
     Number(f64),
+    /// JSON string.
     String(String),
+    /// JSON array.
     Array(Vec<Value>),
+    /// JSON object as ordered key/value pairs.
     Object(Vec<(String, Value)>),
 }
 
 impl Value {
     #[must_use]
+    /// Create an empty JSON object.
     pub fn object() -> Self {
         Self::Object(Vec::new())
     }
 
+    /// Insert a key/value pair into an object, rejecting duplicates or non-objects.
     pub fn insert(&mut self, key: impl Into<String>, value: Value) -> Result<(), JsonError> {
         let Self::Object(entries) = self else {
             return Err(JsonError::Type);
@@ -39,6 +48,7 @@ impl Value {
     }
 
     #[must_use]
+    /// Look up a value by key in a JSON object.
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Self::Object(entries) => entries.iter().find(|(name, _)| name == key).map(|(_, v)| v),
@@ -46,6 +56,7 @@ impl Value {
         }
     }
 
+    /// Remove and return a required value by key.
     pub fn take(self, key: &str) -> Result<Value, JsonError> {
         let Self::Object(mut entries) = self else {
             return Err(JsonError::Type);
@@ -58,6 +69,7 @@ impl Value {
     }
 
     #[must_use]
+    /// Return the inner string slice if this value is a string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(value) => Some(value),
@@ -66,6 +78,7 @@ impl Value {
     }
 
     #[must_use]
+    /// Return a non-negative integral number as `u64` when exactly representable.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(value)
@@ -78,6 +91,7 @@ impl Value {
     }
 
     #[must_use]
+    /// Return the slice if this value is an array.
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {
             Self::Array(values) => Some(values),
@@ -86,6 +100,7 @@ impl Value {
     }
 
     #[must_use]
+    /// Return the entries if this value is an object.
     pub fn as_object(&self) -> Option<&[(String, Value)]> {
         match self {
             Self::Object(entries) => Some(entries),
@@ -93,10 +108,12 @@ impl Value {
         }
     }
 
+    /// Create a JSON string value.
     pub fn string(value: impl Into<String>) -> Self {
         Self::String(value.into())
     }
 
+    /// Create a finite JSON number value.
     pub fn number(value: f64) -> Result<Self, JsonError> {
         if value.is_finite() {
             Ok(Self::Number(value))
@@ -106,20 +123,46 @@ impl Value {
     }
 }
 
+/// Errors produced by strict JSON parsing and serialization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JsonError {
-    UnexpectedCharacter { position: usize },
+    /// Parser encountered an unexpected byte character.
+    UnexpectedCharacter {
+        /// Byte offset in the input.
+        position: usize,
+    },
+    /// String literal is missing its closing quote.
     UnterminatedString,
-    InvalidEscape { position: usize },
-    InvalidUnicode { position: usize },
-    InvalidNumber { position: usize },
+    /// Escape sequence is not valid JSON.
+    InvalidEscape {
+        /// Byte offset in the input.
+        position: usize,
+    },
+    /// Unicode escape sequence is invalid or incomplete.
+    InvalidUnicode {
+        /// Byte offset in the input.
+        position: usize,
+    },
+    /// Number literal is malformed or out of range.
+    InvalidNumber {
+        /// Byte offset in the input.
+        position: usize,
+    },
+    /// Object contains the same key more than once.
     DuplicateKey,
+    /// Required object field is missing.
     MissingField(String),
+    /// Value has a different JSON type than required.
     Type,
+    /// Nesting exceeded the parser depth limit.
     DepthLimit,
+    /// Input or output exceeded the length limit.
     LengthLimit,
+    /// Extra non-whitespace data follows the JSON value.
     TrailingData,
+    /// Non-finite number cannot be serialized as JSON.
     NonFinite,
+    /// Runtime value of the given type cannot be serialized inline.
     UnsupportedValue(&'static str),
 }
 
@@ -164,6 +207,7 @@ impl fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
+/// Parse strict RFC 8259 JSON text, enforcing depth and length limits.
 pub fn parse(input: &str) -> Result<Value, JsonError> {
     if input.len() > MAX_LENGTH {
         return Err(JsonError::LengthLimit);
@@ -181,12 +225,14 @@ pub fn parse(input: &str) -> Result<Value, JsonError> {
     Ok(value)
 }
 
+/// Serialize a JSON value to compact text.
 pub fn to_string(value: &Value) -> Result<String, JsonError> {
     let mut output = String::new();
     write_value(value, &mut output)?;
     Ok(output)
 }
 
+/// Serialize a JSON value to indented text.
 pub fn to_string_pretty(value: &Value) -> Result<String, JsonError> {
     let mut output = String::new();
     write_pretty(value, 0, &mut output)?;

@@ -58,6 +58,13 @@
 //! values are JSON arrays of the exact component count in row-major order. Unknown fields,
 //! duplicate keys, wrong types, wrong array lengths, invalid identifiers or slots, non-finite
 //! numbers, and exceeded limits are rejected without constructing a partial material.
+//!
+//! # Installation plan
+//!
+//! [`resolve_material_bindings`] turns a validated [`MaterialDesc`] into a deterministic
+//! plan for GL backends: one [`MaterialUniformBinding`] per parameter (in uniform-name
+//! order) and one [`MaterialTextureBinding`] per texture slot (in sampler order). The
+//! plan is derived from the same typed reflection validation as [`MaterialDesc::validate_against`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -597,6 +604,73 @@ impl MaterialDesc {
         let value = json::parse(text).map_err(MaterialError::from)?;
         Self::from_json(&value)
     }
+}
+
+/// A resolved uniform binding for a [`MaterialDesc`] against a [`ShaderReflection`].
+///
+/// A binding is the GL-installation contract: a backend installs `value` on the
+/// uniform `name`, whose reflected kind is `kind` (equal to `value.kind()` after
+/// validation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialUniformBinding {
+    /// Reflected uniform name.
+    pub name: String,
+    /// Reflected GLSL uniform kind for `name`.
+    pub kind: ShaderUniformKind,
+    /// The parameter value to install on the uniform.
+    pub value: MaterialValue,
+}
+
+/// A resolved texture binding: a sampler uniform name and the logical texture slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialTextureBinding {
+    /// Sampler uniform name (must be a `Sampler2D` uniform in the reflection).
+    pub sampler: String,
+    /// Logical texture slot stored in the material's `textures` map.
+    pub slot: String,
+}
+
+/// Deterministic installation plan for a [`MaterialDesc`] on a shader program.
+///
+/// Uniform bindings are ordered by uniform name (the parameters map is sorted);
+/// texture bindings are ordered by sampler name (the textures map is sorted).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialBindings {
+    /// Parameter bindings in lexicographic uniform-name order.
+    pub uniforms: Vec<MaterialUniformBinding>,
+    /// Texture bindings in lexicographic sampler order.
+    pub textures: Vec<MaterialTextureBinding>,
+}
+
+/// Resolve `material` against `reflection` into the ordered installation plan.
+///
+/// This reuses [`MaterialDesc::validate_against`], so the plan only contains
+/// uniforms/textures that match the reflected kinds: every parameter has
+/// `kind == value.kind()`, and every texture binding targets a reflected
+/// `Sampler2D` uniform.
+pub fn resolve_material_bindings(
+    reflection: &ShaderReflection,
+    material: &MaterialDesc,
+) -> Result<MaterialBindings, MaterialError> {
+    material.validate_against(reflection)?;
+    let uniforms = material
+        .parameters()
+        .iter()
+        .map(|(name, value)| MaterialUniformBinding {
+            name: name.clone(),
+            kind: value.kind(),
+            value: *value,
+        })
+        .collect();
+    let textures = material
+        .textures()
+        .iter()
+        .map(|(sampler, slot)| MaterialTextureBinding {
+            sampler: sampler.clone(),
+            slot: slot.clone(),
+        })
+        .collect();
+    Ok(MaterialBindings { uniforms, textures })
 }
 
 fn invalid_json(message: impl Into<String>) -> MaterialError {
@@ -1289,6 +1363,121 @@ void main() {
                 name: "u_a".to_owned(),
                 expected: ShaderUniformKind::Vec3,
                 actual: ShaderUniformKind::Vec4
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_material_bindings_returns_ordered_plan() {
+        let reflection = lit_textured_reflection();
+        let mut material = MaterialDesc::new("plan").unwrap();
+        material
+            .set_value(
+                "u_albedo",
+                MaterialValue::vec4([1.0, 0.5, 0.25, 1.0]).unwrap(),
+            )
+            .unwrap();
+        material
+            .set_value("u_use_texture", MaterialValue::int(1))
+            .unwrap();
+        material
+            .set_value("u_model", MaterialValue::mat4([0.0; 16]).unwrap())
+            .unwrap();
+        material
+            .set_value("u_light_dir", MaterialValue::vec3([0.0, 1.0, 0.0]).unwrap())
+            .unwrap();
+        material.set_texture("u_texture", "checker").unwrap();
+
+        let bindings = resolve_material_bindings(&reflection, &material).unwrap();
+        assert_eq!(
+            bindings
+                .uniforms
+                .iter()
+                .map(|binding| binding.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u_albedo", "u_light_dir", "u_model", "u_use_texture"]
+        );
+        assert_eq!(bindings.uniforms[0].kind, ShaderUniformKind::Vec4);
+        assert_eq!(
+            bindings.uniforms[0].value,
+            MaterialValue::Vec4([1.0, 0.5, 0.25, 1.0])
+        );
+        assert_eq!(bindings.uniforms[3].value, MaterialValue::Int(1));
+        assert_eq!(
+            bindings.textures,
+            vec![MaterialTextureBinding {
+                sampler: "u_texture".to_owned(),
+                slot: "checker".to_owned(),
+            }]
+        );
+        // Empty materials resolve to an empty plan.
+        let empty = MaterialDesc::new("empty-plan").unwrap();
+        let empty_bindings = resolve_material_bindings(&reflection, &empty).unwrap();
+        assert!(empty_bindings.uniforms.is_empty());
+        assert!(empty_bindings.textures.is_empty());
+    }
+
+    #[test]
+    fn resolve_material_bindings_rejects_invalid_materials() {
+        let reflection = lit_textured_reflection();
+
+        // Unknown uniform.
+        let mut material = MaterialDesc::new("unknown").unwrap();
+        material
+            .set_value("u_missing", MaterialValue::int(0))
+            .unwrap();
+        assert_eq!(
+            resolve_material_bindings(&reflection, &material),
+            Err(MaterialError::UnknownUniform("u_missing".to_owned()))
+        );
+
+        // Type mismatch.
+        let mut material = MaterialDesc::new("mismatch").unwrap();
+        material
+            .set_value("u_albedo", MaterialValue::float(1.0).unwrap())
+            .unwrap();
+        assert_eq!(
+            resolve_material_bindings(&reflection, &material),
+            Err(MaterialError::TypeMismatch {
+                name: "u_albedo".to_owned(),
+                expected: ShaderUniformKind::Vec4,
+                actual: ShaderUniformKind::Float
+            })
+        );
+
+        // A sampler uniform cannot be a parameter.
+        let mut material = MaterialDesc::new("sampler-param").unwrap();
+        material
+            .set_value("u_texture", MaterialValue::vec4([0.0; 4]).unwrap())
+            .unwrap();
+        assert!(matches!(
+            resolve_material_bindings(&reflection, &material),
+            Err(MaterialError::TypeMismatch { .. })
+        ));
+
+        // A non-sampler uniform cannot be a texture binding.
+        let mut material = MaterialDesc::new("non-sampler").unwrap();
+        material.set_texture("u_albedo", "checker").unwrap();
+        assert!(matches!(
+            resolve_material_bindings(&reflection, &material),
+            Err(MaterialError::TypeMismatch { .. })
+        ));
+
+        // An unsupported reflected kind (ivec2) cannot be bound at all.
+        let vertex =
+            "#version 120\nuniform ivec2 u_custom;\nvoid main() { gl_Position = vec4(0.0); }";
+        let fragment = "#version 120\nvoid main() { gl_FragColor = vec4(1.0); }";
+        let program = ShaderProgram::new("custom", vertex, fragment);
+        let reflection = program.reflect().unwrap();
+        let mut material = MaterialDesc::new("other").unwrap();
+        material
+            .set_value("u_custom", MaterialValue::int(0))
+            .unwrap();
+        assert_eq!(
+            resolve_material_bindings(&reflection, &material),
+            Err(MaterialError::UnsupportedUniformType {
+                name: "u_custom".to_owned(),
+                kind: ShaderUniformKind::Other
             })
         );
     }

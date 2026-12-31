@@ -6,14 +6,20 @@ use crate::assets::TextureAsset;
 use crate::font::{Font, FontError};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Axis-aligned rectangle in logical pixels.
 pub struct Rect {
+    /// Left coordinate in pixels.
     pub x: f32,
+    /// Top coordinate in pixels.
     pub y: f32,
+    /// Width in pixels.
     pub width: f32,
+    /// Height in pixels.
     pub height: f32,
 }
 impl Rect {
     #[must_use]
+    /// Whether a point lies inside the rectangle (inclusive edges; empty for negative size).
     pub fn contains(self, point: [f32; 2]) -> bool {
         self.width >= 0.0
             && self.height >= 0.0
@@ -25,8 +31,11 @@ impl Rect {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Errors produced by UI widgets.
 pub enum UiError {
+    /// Rectangle or point geometry is non-finite or invalid.
     InvalidGeometry,
+    /// Numeric value or range is non-finite or invalid.
     InvalidRange,
 }
 impl fmt::Display for UiError {
@@ -37,19 +46,26 @@ impl fmt::Display for UiError {
 impl std::error::Error for UiError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Button interaction event for one update.
 pub enum ButtonEvent {
+    /// No interaction this frame.
     None,
+    /// Button was pressed inside bounds.
     Pressed,
+    /// Button was released.
     Released,
+    /// Press and release completed inside bounds.
     Clicked,
 }
 
 #[derive(Clone, Debug)]
+/// Clickable rectangular button widget.
 pub struct Button {
     bounds: Rect,
     was_down: bool,
 }
 impl Button {
+    /// Create a button with validated bounds.
     pub fn new(bounds: Rect) -> Result<Self, UiError> {
         validate_rect(bounds)?;
         Ok(Self {
@@ -58,14 +74,17 @@ impl Button {
         })
     }
     #[must_use]
+    /// Return the button bounds.
     pub fn bounds(&self) -> Rect {
         self.bounds
     }
+    /// Replace the bounds after validation.
     pub fn set_bounds(&mut self, bounds: Rect) -> Result<(), UiError> {
         validate_rect(bounds)?;
         self.bounds = bounds;
         Ok(())
     }
+    /// Update button state from cursor position and pointer button state.
     pub fn update(&mut self, cursor: [f32; 2], down: bool) -> ButtonEvent {
         let inside = self.bounds.contains(cursor);
         let event = match (self.was_down, down) {
@@ -80,6 +99,7 @@ impl Button {
 }
 
 #[derive(Clone, Debug)]
+/// Draggable horizontal slider widget.
 pub struct Slider {
     bounds: Rect,
     minimum: f32,
@@ -88,6 +108,7 @@ pub struct Slider {
     dragging: bool,
 }
 impl Slider {
+    /// Create a slider with validated bounds, range, and initial clamped value.
     pub fn new(bounds: Rect, minimum: f32, maximum: f32, value: f32) -> Result<Self, UiError> {
         validate_rect(bounds)?;
         if !minimum.is_finite() || !maximum.is_finite() || !value.is_finite() || maximum <= minimum
@@ -103,9 +124,11 @@ impl Slider {
         })
     }
     #[must_use]
+    /// Return the current slider value.
     pub fn value(&self) -> f32 {
         self.value
     }
+    /// Set the value after clamping to the slider range.
     pub fn set_value(&mut self, value: f32) -> Result<(), UiError> {
         if !value.is_finite() {
             return Err(UiError::InvalidRange);
@@ -138,8 +161,11 @@ impl Slider {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Main axis for linear layout.
 pub enum LayoutDirection {
+    /// Place children left to right.
     Horizontal,
+    /// Place children top to bottom.
     Vertical,
 }
 
@@ -182,8 +208,11 @@ pub fn layout_linear(
 }
 
 #[derive(Debug)]
+/// Errors produced by UI text shaping.
 pub enum TextError {
+    /// Underlying font error.
     Font(FontError),
+    /// Font size or max width is not finite/positive.
     InvalidSize,
 }
 impl fmt::Display for TextError {
@@ -202,23 +231,36 @@ impl From<FontError> for TextError {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// One positioned glyph in a shaped text layout.
 pub struct TextGlyph {
+    /// Source character.
     pub ch: char,
+    /// Resolved glyph index, or `None` when missing.
     pub glyph: Option<u16>,
+    /// Horizontal pen position in logical pixels.
     pub x: f32,
     /// Baseline position relative to the top of the text layout.
     pub baseline_y: f32,
+    /// Zero-based line index.
     pub line: usize,
+    /// Horizontal advance in logical pixels.
     pub advance: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Shaped text layout metrics and glyphs.
 pub struct TextLayout {
+    /// Positioned glyphs in draw order.
     pub glyphs: Vec<TextGlyph>,
+    /// Total text width in logical pixels.
     pub width: f32,
+    /// Total text height in logical pixels.
     pub height: f32,
+    /// Line height in logical pixels.
     pub line_height: f32,
+    /// Number of lines.
     pub lines: usize,
+    /// Font size in logical pixels.
     pub font_size: f32,
 }
 

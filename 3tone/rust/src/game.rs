@@ -10,15 +10,22 @@ use crate::profile::FrameProfiler;
 use crate::render::Renderer;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// 2D vector or point.
 pub struct Vec2 {
+    /// Horizontal component.
     pub x: f32,
+    /// Vertical component.
     pub y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// 2D object transform.
 pub struct Transform2D {
+    /// Position in scene units.
     pub position: Vec2,
+    /// Rotation in radians.
     pub rotation_radians: f32,
+    /// Per-axis scale factors.
     pub scale: Vec2,
 }
 
@@ -33,15 +40,18 @@ impl Default for Transform2D {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// Stable entity identifier.
 pub struct EntityId(u64);
 impl EntityId {
     #[must_use]
+    /// Return the raw numeric identifier.
     pub const fn get(self) -> u64 {
         self.0
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Named scene entity with a 2D transform and active flag.
 pub struct GameObject {
     id: EntityId,
     name: String,
@@ -51,34 +61,45 @@ pub struct GameObject {
 
 impl GameObject {
     #[must_use]
+    /// Return the entity identifier.
     pub fn id(&self) -> EntityId {
         self.id
     }
     #[must_use]
+    /// Return the entity name.
     pub fn name(&self) -> &str {
         &self.name
     }
     #[must_use]
+    /// Return the current transform.
     pub fn transform(&self) -> Transform2D {
         self.transform
     }
+    /// Replace the transform.
     pub fn set_transform(&mut self, transform: Transform2D) {
         self.transform = transform;
     }
     #[must_use]
+    /// Whether the object participates in updates and rendering.
     pub const fn is_active(&self) -> bool {
         self.active
     }
+    /// Enable or disable the object.
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Errors produced by scene operations and serialization.
 pub enum SceneError {
+    /// Entity identifier space is exhausted.
     IdExhausted,
+    /// Delta time is negative, non-finite, or invalid.
     InvalidDeltaTime,
+    /// Scene serialization schema version is not supported.
     UnsupportedSchema(u32),
+    /// Serialization or parsing failed.
     Serialization(String),
 }
 impl fmt::Display for SceneError {
@@ -103,6 +124,7 @@ impl Default for Scene {
 
 impl Scene {
     #[must_use]
+    /// Create an empty scene with identifiers starting at one.
     pub fn new() -> Self {
         Self {
             objects: BTreeMap::new(),
@@ -110,6 +132,7 @@ impl Scene {
         }
     }
 
+    /// Spawn a new active object and return its identifier.
     pub fn spawn(&mut self, name: impl Into<String>) -> Result<EntityId, SceneError> {
         let id = EntityId(self.next_id);
         self.next_id = self.next_id.checked_add(1).ok_or(SceneError::IdExhausted)?;
@@ -125,27 +148,34 @@ impl Scene {
         Ok(id)
     }
 
+    /// Remove an object by identifier and return it.
     pub fn despawn(&mut self, id: EntityId) -> Option<GameObject> {
         self.objects.remove(&id)
     }
     #[must_use]
+    /// Look up an object by identifier.
     pub fn get(&self, id: EntityId) -> Option<&GameObject> {
         self.objects.get(&id)
     }
+    /// Look up an object mutably by identifier.
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut GameObject> {
         self.objects.get_mut(&id)
     }
+    /// Iterate over all objects in ascending identifier order.
     pub fn objects(&self) -> impl Iterator<Item = &GameObject> {
         self.objects.values()
     }
+    /// Iterate over active objects in ascending identifier order.
     pub fn active_objects(&self) -> impl Iterator<Item = &GameObject> {
         self.objects.values().filter(|object| object.active)
     }
     #[must_use]
+    /// Number of objects in the scene.
     pub fn len(&self) -> usize {
         self.objects.len()
     }
     #[must_use]
+    /// Whether the scene is empty.
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
@@ -335,24 +365,36 @@ fn parse_scene_object(value: &JsonValue) -> Result<GameObject, SceneError> {
 
 /// Native host API integration (GLFW/SDL/windowing system). Time is monotonic seconds.
 pub trait GameHost: InputBackend {
+    /// Whether the host window requested close.
     fn should_close(&self) -> bool;
+    /// Monotonic host time in seconds.
     fn time_seconds(&self) -> f64;
+    /// Current framebuffer dimensions in pixels.
     fn framebuffer_size(&self) -> [u32; 2];
+    /// Present the frame and advance host time.
     fn present(&mut self) -> Result<(), String>;
 }
 
 /// Application callbacks for a portable engine loop.
 pub trait GameApplication {
+    /// Called once before the first frame.
     fn on_init(&mut self) -> Result<(), String>;
+    /// Per-frame simulation callback with clamped delta and input snapshot.
     fn on_update(&mut self, delta_seconds: f32, input: &InputSnapshot) -> Result<(), String>;
+    /// Per-frame render callback.
     fn on_render(&mut self, renderer: &mut dyn Renderer) -> Result<(), String>;
+    /// Called once after the loop ends.
     fn on_shutdown(&mut self) -> Result<(), String>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Errors reported by the portable game loop.
 pub enum GameLoopError {
+    /// Host backend error.
     Host(String),
+    /// Application callback error.
     Application(String),
+    /// Host clock is non-finite or frame delta limit is invalid.
     InvalidClock,
 }
 impl fmt::Display for GameLoopError {
@@ -374,6 +416,7 @@ impl Default for GameLoop {
     }
 }
 impl GameLoop {
+    /// Set the maximum clamped frame delta in seconds (finite and positive).
     pub fn set_max_delta_seconds(&mut self, maximum: f32) -> Result<(), GameLoopError> {
         if !maximum.is_finite() || maximum <= 0.0 {
             return Err(GameLoopError::InvalidClock);
@@ -382,6 +425,7 @@ impl GameLoop {
         Ok(())
     }
 
+    /// Run the game loop until the host requests close.
     pub fn run<H: GameHost, A: GameApplication, R: Renderer>(
         &self,
         host: &mut H,

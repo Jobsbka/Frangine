@@ -14,14 +14,23 @@ use crate::{Graph, GraphError, Node, NodeId};
 /// not raw pointers, and can be added without weakening the core's safety guarantees.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    /// Boolean value.
     Bool(bool),
+    /// Signed 64-bit integer value.
     Integer(i64),
+    /// Finite 64-bit floating-point value.
     Number(f64),
+    /// Two-component float vector.
     Vector2([f32; 2]),
+    /// Three-component float vector.
     Vector3([f32; 3]),
+    /// Quaternion stored as `[x, y, z, w]`.
     Quaternion([f32; 4]),
+    /// Column-major 4x4 matrix with 16 elements.
     Matrix4([f32; 16]),
+    /// UTF-8 text value.
     Text(String),
+    /// Raw byte buffer value.
     Bytes(Vec<u8>),
     /// Shared CPU-side texture asset flowing through the graph (for example from an
     /// `AssetNode` or a procedural generator). Serialized into graph parameters only as
@@ -47,6 +56,7 @@ pub enum Value {
 
 impl Value {
     #[must_use]
+    /// Return the stable type name used in diagnostics and serialization.
     pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Bool(_) => "bool",
@@ -347,35 +357,60 @@ fn map_ga_field_json_error(error: GaFieldError) -> JsonError {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Errors produced while executing a graph.
 pub enum ExecutionError {
+    /// Graph structure or serialization error.
     Graph(GraphError),
+    /// No kernel is registered for the node.
     MissingKernel(NodeId),
+    /// Required input port has no produced value.
     MissingInput {
+        /// Node with the missing input.
         node: NodeId,
+        /// Missing input port index.
         port: u32,
     },
+    /// Input value type does not match the declared port type.
     InputType {
+        /// Node with the mismatched input.
         node: NodeId,
+        /// Input port index.
         port: u32,
+        /// Declared port type.
         expected: String,
+        /// Runtime value type.
         actual: String,
     },
+    /// Kernel returned the wrong number of outputs.
     OutputCount {
+        /// Node that produced the wrong output count.
         node: NodeId,
+        /// Expected output count.
         expected: usize,
+        /// Actual output count.
         actual: usize,
     },
+    /// Output value type does not match the declared port type.
     OutputType {
+        /// Node with the mismatched output.
         node: NodeId,
+        /// Output port index.
         port: u32,
+        /// Declared port type.
         expected: String,
+        /// Runtime value type.
         actual: String,
     },
+    /// Kernel evaluation returned an error.
     Kernel {
+        /// Node whose kernel failed.
         node: NodeId,
+        /// Error message returned by the kernel.
         message: String,
     },
+    /// Parallel execution was requested with zero workers.
     InvalidWorkerCount,
+    /// A parallel worker thread panicked.
     WorkerPanicked,
 }
 
@@ -438,8 +473,10 @@ impl std::error::Error for ExecutionError {}
 /// Evaluation callback. Implementations should be deterministic and avoid external
 /// side effects; render/audio side effects belong in explicit sink nodes.
 pub trait NodeKernel: Send + Sync {
+    /// Evaluate the kernel for the given input values.
     fn evaluate(&self, inputs: &[Value]) -> Result<Vec<Value>, String>;
 
+    /// Evaluate a specific node with access to node metadata.
     fn evaluate_node(&self, _node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
         self.evaluate(inputs)
     }
@@ -464,6 +501,7 @@ pub struct Executor<'a> {
 
 impl<'a> Executor<'a> {
     #[must_use]
+    /// Create an executor for a graph with no registered kernels.
     pub fn new(graph: &'a Graph) -> Self {
         Self {
             graph,
@@ -478,6 +516,7 @@ impl<'a> Executor<'a> {
         self.node_kernels.insert(kind.into(), Box::new(kernel));
     }
 
+    /// Register a kernel for a specific node identifier.
     pub fn register<K: NodeKernel + 'static>(
         &mut self,
         id: NodeId,
@@ -490,6 +529,7 @@ impl<'a> Executor<'a> {
         Ok(())
     }
 
+    /// Execute the complete graph in topological order.
     pub fn run(&self) -> Result<BTreeMap<NodeId, Vec<Value>>, ExecutionError> {
         self.run_to(&[])
     }
@@ -522,6 +562,7 @@ impl<'a> Executor<'a> {
         self.run_parallel_to(&[], worker_count)
     }
 
+    /// Execute the selected roots and their upstream dependencies in parallel layers.
     pub fn run_parallel_to(
         &self,
         roots: &[NodeId],

@@ -20,13 +20,21 @@ const MAX_KERN_TABLES: usize = 64;
 const MAX_KERN_PAIRS: usize = 100_000;
 
 #[derive(Debug)]
+/// Errors produced by font parsing and rasterization.
 pub enum FontError {
+    /// Filesystem I/O error.
     Io(std::io::Error),
+    /// Font data or table is malformed.
     InvalidFormat,
+    /// Font format or feature is unsupported.
     UnsupportedFormat,
+    /// Required sfnt table is missing.
     MissingTable,
+    /// Glyph is missing or has no outline.
     MissingGlyph,
+    /// Font size or atlas dimension is invalid.
     InvalidSize,
+    /// Atlas texture asset error.
     Asset(AssetError),
 }
 impl fmt::Display for FontError {
@@ -88,6 +96,7 @@ impl fmt::Debug for Font {
 }
 
 impl Font {
+    /// Parse and validate a TrueType/OpenType font from bytes.
     pub fn parse(data: Vec<u8>) -> Result<Self, FontError> {
         if data.len() > MAX_FONT_BYTES || data.len() < 12 {
             return Err(if data.len() > MAX_FONT_BYTES {
@@ -177,6 +186,7 @@ impl Font {
         })
     }
 
+    /// Load and parse a font file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, FontError> {
         let metadata = fs::metadata(path.as_ref())?;
         if metadata.len() > MAX_FONT_BYTES as u64 {
@@ -186,16 +196,19 @@ impl Font {
     }
 
     #[must_use]
+    /// Return the font units per em.
     pub const fn units_per_em(&self) -> u16 {
         self.units_per_em
     }
 
     #[must_use]
+    /// Return the number of glyphs in the font.
     pub const fn glyph_count(&self) -> u16 {
         self.num_glyphs
     }
 
     #[must_use]
+    /// Return the length in bytes of a named sfnt table.
     pub fn table_len(&self, tag: &[u8; 4]) -> Option<usize> {
         self.tables.get(tag).map(|record| record.length)
     }
@@ -552,13 +565,21 @@ impl Font {
 /// One packed glyph rectangle inside a [`FontAtlas`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AtlasGlyph {
+    /// Character mapped to this glyph.
     pub ch: char,
+    /// Left pixel coordinate in the atlas.
     pub x: u32,
+    /// Top pixel coordinate in the atlas.
     pub y: u32,
+    /// Glyph bitmap width in pixels.
     pub width: u32,
+    /// Glyph bitmap height in pixels.
     pub height: u32,
+    /// Horizontal offset from pen position in pixels.
     pub left: i32,
+    /// Vertical offset above baseline in pixels.
     pub top: i32,
+    /// Advance width in pixels.
     pub advance: f32,
 }
 
@@ -566,10 +587,15 @@ pub struct AtlasGlyph {
 /// with white RGB and coverage in the alpha channel so it can be tinted when drawn.
 #[derive(Clone, Debug)]
 pub struct FontAtlas {
+    /// Font size in pixels used to render the atlas.
     pub font_size: f32,
+    /// Atlas width in pixels.
     pub width: u32,
+    /// Atlas height in pixels.
     pub height: u32,
+    /// Glyph metrics keyed by character.
     pub glyphs: BTreeMap<char, AtlasGlyph>,
+    /// RGBA8 atlas texture with coverage in alpha.
     pub texture: TextureAsset,
 }
 
@@ -710,13 +736,17 @@ struct ContourPoint {
 /// Rasterized glyph coverage bitmap (`coverage` is row-major alpha, top-down).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlyphBitmap {
+    /// Bitmap width in pixels.
     pub width: u32,
+    /// Bitmap height in pixels.
     pub height: u32,
     /// Horizontal offset of the left bitmap edge from the pen position, in pixels.
     pub left: i32,
     /// Vertical offset of the top bitmap edge above the baseline, in pixels.
     pub top: i32,
+    /// Advance width in pixels.
     pub advance: f32,
+    /// Row-major alpha coverage mask, top-down.
     pub coverage: Vec<u8>,
 }
 impl GlyphBitmap {

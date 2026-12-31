@@ -4,41 +4,66 @@ use crate::game::Vec2;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Kind of jump platform.
 pub enum PlatformKind {
+    /// Standard reusable platform.
     Normal,
+    /// Platform that disappears after one bounce.
     OneTime,
+    /// Platform providing a higher bounce.
     HighJump,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// One jump platform rectangle in model coordinates.
 pub struct Platform {
+    /// Left edge coordinate.
     pub x: f32,
+    /// Bottom edge coordinate.
     pub y: f32,
+    /// Platform width.
     pub width: f32,
+    /// Platform height.
     pub height: f32,
+    /// Platform behaviour kind.
     pub kind: PlatformKind,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Player state for the Doodle Jump example.
 pub struct Player {
+    /// Position in model coordinates.
     pub position: Vec2,
+    /// Velocity in model units per second.
     pub velocity: Vec2,
+    /// Player width.
     pub width: f32,
+    /// Player height.
     pub height: f32,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Per-frame player controls.
 pub struct Controls {
+    /// Whether move-left is requested.
     pub left: bool,
+    /// Whether move-right is requested.
     pub right: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Game lifecycle state.
 pub enum GameState {
+    /// Waiting for `start`.
     Ready,
+    /// Gameplay active.
     Playing,
+    /// Player fell below the camera.
     GameOver,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Errors returned by the example game model.
 pub enum GameError {
+    /// World dimensions are non-finite or below the minimum size.
     InvalidDimensions,
+    /// Delta time is non-finite or negative.
     InvalidDelta,
 }
 impl fmt::Display for GameError {
@@ -49,6 +74,7 @@ impl fmt::Display for GameError {
 impl std::error::Error for GameError {}
 
 #[derive(Clone, Debug)]
+/// Deterministic, renderer-independent Doodle Jump model.
 pub struct DoodleJump {
     width: f32,
     height: f32,
@@ -62,6 +88,7 @@ pub struct DoodleJump {
     rng: u64,
 }
 impl DoodleJump {
+    /// Create a game with validated dimensions and deterministic seed.
     pub fn new(width: f32, height: f32, seed: u64) -> Result<Self, GameError> {
         if !width.is_finite() || !height.is_finite() || width < 180.0 || height < 200.0 {
             return Err(GameError::InvalidDimensions);
@@ -93,10 +120,12 @@ impl DoodleJump {
         game.generate_initial_platforms();
         Ok(game)
     }
+    /// Reset and start a new run.
     pub fn start(&mut self) {
         self.reset();
         self.state = GameState::Playing;
     }
+    /// Reset player, platforms, camera, and score.
     pub fn reset(&mut self) {
         self.player = Player {
             position: Vec2 {
@@ -116,30 +145,37 @@ impl DoodleJump {
         self.generate_initial_platforms();
     }
     #[must_use]
+    /// Return the current player snapshot.
     pub fn player(&self) -> Player {
         self.player
     }
     #[must_use]
+    /// Return the active platforms.
     pub fn platforms(&self) -> &[Platform] {
         &self.platforms
     }
     #[must_use]
+    /// Return the camera vertical offset.
     pub fn camera_y(&self) -> f32 {
         self.camera_y
     }
     #[must_use]
+    /// Return the current score.
     pub fn score(&self) -> u32 {
         self.score
     }
     #[must_use]
+    /// Return the highest recorded player height.
     pub fn record_height(&self) -> f32 {
         self.maximum_height
     }
     #[must_use]
+    /// Return the game lifecycle state.
     pub fn state(&self) -> GameState {
         self.state
     }
 
+    /// Advance the simulation by `dt` seconds with the given controls.
     pub fn update(&mut self, dt: f32, controls: Controls) -> Result<(), GameError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(GameError::InvalidDelta);

@@ -7,7 +7,7 @@
 //!
 //! All `unsafe` is confined to this `platform_*.rs` module and each call site
 //! documents its invariant. Public methods validate inputs and map every platform
-//! error into a typed [`NetError`]; nothing in this module panics across FFI.
+//! error into a typed [`crate::net::NetError`]; nothing in this module panics across FFI.
 
 #![allow(
     unsafe_code,
@@ -29,7 +29,9 @@ pub fn udp_supported() -> bool {
 /// switched to non-blocking mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SocketOptions {
+    /// Whether `SO_REUSEADDR` is enabled before bind.
     pub reuse_addr: bool,
+    /// Whether `SO_BROADCAST` is enabled before bind.
     pub broadcast: bool,
 }
 
@@ -226,15 +228,18 @@ mod backend {
         Ok(v4)
     }
 
+    /// Non-blocking IPv4 UDP socket handle wrapper.
     pub struct UdpSocket {
         handle: SocketHandle,
     }
 
     impl UdpSocket {
+        /// Create a non-blocking IPv4 UDP socket bound to the address with default options.
         pub fn bind(addr: SocketAddr) -> Result<Self, NetError> {
             Self::bind_with_options(addr, SocketOptions::default())
         }
 
+        /// Create a non-blocking IPv4 UDP socket bound with explicit socket options.
         pub fn bind_with_options(
             addr: SocketAddr,
             options: SocketOptions,
@@ -272,6 +277,7 @@ mod backend {
             Ok(socket)
         }
 
+        /// Return the locally bound socket address.
         pub fn local_addr(&self) -> Result<SocketAddr, NetError> {
             let mut raw = SockAddrIn {
                 family: 0,
@@ -290,6 +296,7 @@ mod backend {
             raw.to_v4().map(SocketAddr::V4)
         }
 
+        /// Enable or disable broadcast sending (`SO_BROADCAST`).
         pub fn set_broadcast(&self, enabled: bool) -> Result<(), NetError> {
             set_bool_option(
                 self.handle,
@@ -300,6 +307,7 @@ mod backend {
             )
         }
 
+        /// Enable or disable address reuse (`SO_REUSEADDR`).
         pub fn set_reuse_addr(&self, enabled: bool) -> Result<(), NetError> {
             set_bool_option(
                 self.handle,
@@ -310,10 +318,12 @@ mod backend {
             )
         }
 
+        /// Switch socket non-blocking mode.
         pub fn set_nonblocking(&self, enabled: bool) -> Result<(), NetError> {
             set_nonblocking(self.handle, enabled)
         }
 
+        /// Send one datagram to an IPv4 destination, rejecting oversized payloads and port zero.
         pub fn send_to(&self, data: &[u8], destination: SocketAddr) -> Result<usize, NetError> {
             if data.len() > MAX_DATAGRAM_SIZE {
                 return Err(NetError::DatagramTooLarge {
@@ -353,6 +363,7 @@ mod backend {
             }
         }
 
+        /// Receive one datagram into the buffer, returning length and source address.
         pub fn recv_from(
             &self,
             buffer: &mut [u8],

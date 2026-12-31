@@ -93,6 +93,9 @@ use crate::ui_hud::{HudError, HudNodeId, HudPlacement, HudTree, MAX_TEXT_BYTES};
 /// Largest accepted delta time per [`HudAnimator::update`] call in seconds.
 pub const MAX_DELTA_TIME: f32 = 0.5;
 
+/// Maximum accepted tween/sequence segment duration in seconds (24 hours).
+pub const MAX_DURATION_SECONDS: f32 = 86_400.0;
+
 /// Maximum number of segments in a HUD animation sequence.
 pub const MAX_SEQUENCE_STEPS: usize = 64;
 
@@ -550,7 +553,7 @@ fn sample_segment(
     duration: f32,
     easing: Easing,
 ) -> Result<f32, HudAnimError> {
-    if !duration.is_finite() || duration <= 0.0 {
+    if !duration.is_finite() || duration <= 0.0 || duration > MAX_DURATION_SECONDS {
         return Err(HudAnimError::InvalidDuration { value: duration });
     }
     if !elapsed.is_finite() {
@@ -818,7 +821,7 @@ impl HudAnimator {
         duration: f32,
         easing: Easing,
     ) -> Result<(), HudAnimError> {
-        if !duration.is_finite() || duration < 0.0 {
+        if !duration.is_finite() || duration < 0.0 || duration > MAX_DURATION_SECONDS {
             return Err(HudAnimError::InvalidDuration { value: duration });
         }
         let target = normalize_property_value(property, target)?;
@@ -873,7 +876,7 @@ impl HudAnimator {
         }
         let mut validated = Vec::with_capacity(steps.len());
         for &(target, duration, easing) in steps {
-            if !duration.is_finite() || duration < 0.0 {
+            if !duration.is_finite() || duration < 0.0 || duration > MAX_DURATION_SECONDS {
                 return Err(HudAnimError::InvalidDuration { value: duration });
             }
             let target = normalize_property_value(property, target)?;
@@ -1763,7 +1766,7 @@ mod tests {
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1] {
             match animator.tween(node, HudProperty::Opacity, 0.5, invalid, Easing::Linear) {
                 Err(HudAnimError::InvalidDuration { value }) => {
-                    assert!(value.is_nan() == invalid.is_nan());
+                    assert_eq!(value.is_nan(), invalid.is_nan());
                     if !invalid.is_nan() {
                         assert_eq!(value, invalid);
                     }
@@ -1806,7 +1809,7 @@ mod tests {
         ] {
             match animator.update(invalid) {
                 Err(HudAnimError::InvalidDeltaTime { value }) => {
-                    assert!(value.is_nan() == invalid.is_nan());
+                    assert_eq!(value.is_nan(), invalid.is_nan());
                     if !invalid.is_nan() {
                         assert_eq!(value, invalid);
                     }
@@ -2691,6 +2694,80 @@ mod tests {
         animator.update(0.1).unwrap();
         assert_eq!(animator.motion(node).offset[0], 3.0);
         assert_eq!(animator.active_count(), 0);
+    }
+
+    #[test]
+    fn rejects_huge_duration_and_invalid_dt_boundaries() {
+        let node = single_node();
+        let mut animator = HudAnimator::new();
+
+        let err = animator
+            .tween(
+                node,
+                HudProperty::Opacity,
+                0.0,
+                MAX_DURATION_SECONDS + 1.0,
+                Easing::Linear,
+            )
+            .unwrap_err();
+        assert!(matches!(err, HudAnimError::InvalidDuration { .. }));
+        assert_eq!(animator.active_count(), 0);
+
+        let err = animator
+            .sequence(
+                node,
+                HudProperty::OffsetX,
+                &[(10.0, f32::INFINITY, Easing::Linear)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, HudAnimError::InvalidDuration { .. }));
+
+        animator
+            .tween(node, HudProperty::Opacity, 0.0, 1.0, Easing::Linear)
+            .unwrap();
+        let before = animator.motion(node);
+        for bad in [f32::NAN, f32::INFINITY, -0.001, MAX_DELTA_TIME + 0.001] {
+            let err = animator.update(bad).unwrap_err();
+            assert!(matches!(err, HudAnimError::InvalidDeltaTime { .. }));
+            assert_eq!(animator.motion(node), before);
+            assert_eq!(animator.active_count(), 1);
+        }
+
+        animator.update(0.0).unwrap();
+        assert_eq!(animator.motion(node), before);
+        animator.pause();
+        animator.update(0.25).unwrap();
+        assert_eq!(animator.motion(node), before);
+        animator.resume();
+        animator.update(0.5).unwrap();
+        animator.update(0.5).unwrap();
+        assert_eq!(animator.active_count(), 0);
+        assert_close(animator.motion(node).opacity, 0.0, 0.0001);
+    }
+
+    #[test]
+    fn hud_anim_benchmark_smoke_deterministic() {
+        let (_tree, ids) = tree_with_nodes(64);
+        let mut a = HudAnimator::new();
+        let mut b = HudAnimator::new();
+        for (i, node) in ids.iter().copied().enumerate() {
+            let target = i as f32;
+            a.tween(node, HudProperty::OffsetX, target, 0.5, Easing::Linear)
+                .unwrap();
+            b.tween(node, HudProperty::OffsetX, target, 0.5, Easing::Linear)
+                .unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        a.update(0.5).unwrap();
+        b.update(0.5).unwrap();
+        let dt = t0.elapsed();
+        for (i, node) in ids.iter().copied().enumerate() {
+            assert_eq!(a.motion(node), b.motion(node));
+            assert_close(a.motion(node).offset[0], i as f32, 0.001);
+        }
+        assert_eq!(a.active_count(), 0);
+        assert_eq!(b.active_count(), 0);
+        assert!(dt.as_secs() < 5, "hud anim smoke too slow: {dt:?}");
     }
 
     #[test]

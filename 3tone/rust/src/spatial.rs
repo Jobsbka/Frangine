@@ -54,6 +54,7 @@ use crate::audio::{AudioBuffer, AudioError, AudioSpec};
 use crate::audio_nodes::{AudioNodeError, AudioProcessor};
 use crate::ga::{Motor, Pga3d};
 
+/// 3D point or vector in metres.
 pub type Point3 = [f32; 3];
 
 const DEFAULT_FORWARD: Point3 = [0.0, 0.0, -1.0];
@@ -78,8 +79,11 @@ pub const MIN_DOPPLER_FACTOR: f32 = 0.05;
 pub const MAX_DOPPLER_FACTOR: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Errors produced by spatial audio pose and Doppler operations.
 pub enum SpatialError {
+    /// Position contains non-finite components.
     InvalidPosition,
+    /// Orientation vectors are zero, parallel, or non-finite.
     InvalidOrientation,
     /// Speed of sound was non-finite or outside
     /// `MIN_SPEED_OF_SOUND..=MAX_SPEED_OF_SOUND`.
@@ -87,6 +91,7 @@ pub enum SpatialError {
     /// A velocity was non-finite, or the Doppler configuration is singular
     /// (denominator `<= 1e-6`) or non-finite.
     InvalidVelocity,
+    /// Audio buffer format is incompatible with stereo spatialization.
     SpecMismatch,
 }
 impl fmt::Display for SpatialError {
@@ -173,6 +178,7 @@ impl Default for SpatialListener {
 
 impl SpatialListener {
     #[must_use]
+    /// Create a default listener at the origin facing `-Z`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -184,21 +190,25 @@ impl SpatialListener {
     }
 
     #[must_use]
+    /// Return the listener position in metres.
     pub fn position(&self) -> Point3 {
         pose_position(&self.pose)
     }
 
     #[must_use]
+    /// Return the listener forward unit vector.
     pub fn forward(&self) -> Point3 {
         pose_direction(&self.pose, DEFAULT_FORWARD)
     }
 
     #[must_use]
+    /// Return the listener up unit vector.
     pub fn up(&self) -> Point3 {
         pose_direction(&self.pose, DEFAULT_UP)
     }
 
     #[must_use]
+    /// Return the listener right unit vector.
     pub fn right(&self) -> Point3 {
         pose_direction(&self.pose, DEFAULT_RIGHT)
     }
@@ -211,6 +221,7 @@ impl SpatialListener {
         Ok(())
     }
 
+    /// Replace the listener position while preserving orientation.
     pub fn set_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         if !is_finite_point(position) {
             return Err(SpatialError::InvalidPosition);
@@ -361,11 +372,13 @@ impl Default for Spatializer {
 
 impl Spatializer {
     #[must_use]
+    /// Create a default spatializer at the origin with Doppler disabled.
     pub fn new() -> Self {
         Self::default()
     }
 
     #[must_use]
+    /// Return the current spatial listener.
     pub const fn listener(&self) -> &SpatialListener {
         &self.listener
     }
@@ -383,14 +396,17 @@ impl Spatializer {
     }
 
     #[must_use]
+    /// Return the source position in metres.
     pub fn source_position(&self) -> Point3 {
         pose_position(&self.source_pose)
     }
 
+    /// Set the listener position in metres.
     pub fn set_listener_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         self.listener.set_position(position)
     }
 
+    /// Set the listener orientation from forward and up vectors.
     pub fn set_listener_orientation(
         &mut self,
         forward: Point3,
@@ -405,6 +421,7 @@ impl Spatializer {
         self.listener.set_pose(pose)
     }
 
+    /// Set the source position in metres.
     pub fn set_source_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         if !is_finite_point(position) {
             return Err(SpatialError::InvalidPosition);
@@ -650,6 +667,7 @@ pub struct SpatialProcessor {
 
 impl SpatialProcessor {
     #[must_use]
+    /// Create a spatial processor from a configured spatializer.
     pub fn new(spatializer: Spatializer) -> Self {
         Self {
             spatializer,
@@ -658,14 +676,17 @@ impl SpatialProcessor {
     }
 
     #[must_use]
+    /// Return the configured spatializer.
     pub const fn spatializer(&self) -> &Spatializer {
         &self.spatializer
     }
 
+    /// Set the listener position in metres.
     pub fn set_listener_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         self.spatializer.set_listener_position(position)
     }
 
+    /// Set the listener orientation from forward and up vectors.
     pub fn set_listener_orientation(
         &mut self,
         forward: Point3,
@@ -674,54 +695,66 @@ impl SpatialProcessor {
         self.spatializer.set_listener_orientation(forward, up)
     }
 
+    /// Set the full listener pose motor.
     pub fn set_listener_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
         self.spatializer.set_listener_pose(pose)
     }
 
+    /// Set the source position in metres.
     pub fn set_source_position(&mut self, position: Point3) -> Result<(), SpatialError> {
         self.spatializer.set_source_position(position)
     }
 
+    /// Set the full source pose motor.
     pub fn set_source_pose(&mut self, pose: Motor) -> Result<(), SpatialError> {
         self.spatializer.set_source_pose(pose)
     }
 
+    /// Set the speed of sound in metres per second.
     pub fn set_speed_of_sound(&mut self, speed: f32) -> Result<(), SpatialError> {
         self.spatializer.set_speed_of_sound(speed)
     }
 
     #[must_use]
+    /// Return the speed of sound in metres per second.
     pub const fn speed_of_sound(&self) -> f32 {
         self.spatializer.speed_of_sound()
     }
 
+    /// Enable or disable Doppler computation.
     pub fn set_doppler_enabled(&mut self, enabled: bool) {
         self.spatializer.set_doppler_enabled(enabled);
     }
 
     #[must_use]
+    /// Whether Doppler computation is enabled.
     pub const fn doppler_enabled(&self) -> bool {
         self.spatializer.doppler_enabled()
     }
 
+    /// Set the listener world velocity in metres per second.
     pub fn set_listener_velocity(&mut self, velocity: Point3) -> Result<(), SpatialError> {
         self.spatializer.set_listener_velocity(velocity)
     }
 
     #[must_use]
+    /// Return the listener world velocity in metres per second.
     pub const fn listener_velocity(&self) -> Point3 {
         self.spatializer.listener_velocity()
     }
 
+    /// Set the source world velocity in metres per second.
     pub fn set_source_velocity(&mut self, velocity: Point3) -> Result<(), SpatialError> {
         self.spatializer.set_source_velocity(velocity)
     }
 
     #[must_use]
+    /// Return the source world velocity in metres per second.
     pub const fn source_velocity(&self) -> Point3 {
         self.spatializer.source_velocity()
     }
 
+    /// Compute the clamped Doppler factor for the current poses and velocities.
     pub fn doppler_factor(&self) -> Result<f32, SpatialError> {
         self.spatializer.doppler_factor()
     }

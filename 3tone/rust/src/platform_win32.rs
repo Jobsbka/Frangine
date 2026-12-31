@@ -12,6 +12,8 @@
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::ptr;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::audio::AudioSpec;
@@ -21,6 +23,7 @@ use crate::platform::{
     AudioOutput, GraphicsContext, Platform, PlatformError, RenderTarget, Window,
 };
 use crate::platform_gl::{initialize_context, GlRenderer};
+use crate::platform_time::PlatformTimeError;
 use crate::platform_wasapi::WasapiOutput;
 use crate::render::{DrawCommand, Material, Renderer};
 use crate::resource::ResourceHandle;
@@ -67,6 +70,9 @@ const WS_OVERLAPPEDWINDOW: c_uint = 0x00CF0000;
 const WS_POPUP: c_uint = 0x8000_0000;
 const WS_VISIBLE: c_uint = 0x10000000;
 const CW_USEDEFAULT: c_int = i32::MIN;
+const GWL_STYLE: c_int = -16;
+const SWP_FRAMECHANGED: c_uint = 0x0020;
+const SWP_SHOWWINDOW: c_uint = 0x0040;
 const SM_CXSCREEN: c_int = 0;
 const SM_CYSCREEN: c_int = 1;
 const PM_REMOVE: c_uint = 0x0001;
@@ -192,12 +198,48 @@ extern "system" {
     fn ClientToScreen(window: HWND, point: *mut Point) -> c_int;
     fn GetForegroundWindow() -> HWND;
     fn GetSystemMetrics(index: c_int) -> c_int;
+    fn IsProcessDPIAware() -> c_int;
+    fn SetProcessDPIAware() -> c_int;
+    fn GetWindowRect(window: HWND, rect: *mut Rect) -> c_int;
+    fn GetWindowLongW(window: HWND, index: c_int) -> c_int;
+    fn SetWindowLongW(window: HWND, index: c_int, value: c_int) -> c_int;
+    fn SetWindowPos(
+        window: HWND,
+        insert_after: HWND,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        flags: c_uint,
+    ) -> c_int;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLastError() -> u32;
+    fn CreateWaitableTimerExW(
+        attributes: *mut c_void,
+        name: *const u16,
+        flags: u32,
+        desired_access: u32,
+    ) -> NativeHandle;
+    fn SetWaitableTimer(
+        timer: NativeHandle,
+        due_time: *const i64,
+        period: i32,
+        completion_routine: *mut c_void,
+        completion_arg: *mut c_void,
+        resume: i32,
+    ) -> c_int;
+    fn WaitForSingleObject(handle: NativeHandle, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: NativeHandle) -> c_int;
 }
+
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
 #[link(name = "gdi32")]
 extern "system" {
@@ -290,7 +332,15 @@ const WINDOW_OPEN: u8 = 0x01;
 const WINDOW_CURSOR_CAPTURED: u8 = 0x02;
 const WINDOW_CURSOR_HIDDEN: u8 = 0x04;
 const WINDOW_FOCUSED: u8 = 0x08;
+const WINDOW_FULLSCREEN: u8 = 0x10;
+const WINDOWED_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+const BORDERLESS_STYLE: u32 = WS_POPUP | WS_VISIBLE;
+/// Default windowed client size when leaving fullscreen without a saved placement is
+/// 3/4 of the primary screen on each axis (rounded down, at least one pixel).
+const DEFAULT_WINDOWED_SCALE_NUMERATOR: i64 = 3;
+const DEFAULT_WINDOWED_SCALE_DENOMINATOR: i64 = 4;
 
+/// Owned Win32 window handle and event state.
 pub struct Win32Window {
     hwnd: HWND,
     title: String,
@@ -299,6 +349,7 @@ pub struct Win32Window {
     flags: u8,
     virtual_cursor: (f64, f64),
     pending_events: Vec<InputEvent>,
+    windowed_rect: Option<Rect>,
 }
 
 impl Win32Window {
@@ -398,32 +449,9 @@ fn should_use_borderless(
 }
 
 impl Win32Window {
+    /// Create a Win32 window with the given title and client size in pixels.
     pub fn create(title: &str, width: u32, height: u32) -> Result<Self, PlatformError> {
-        if width == 0 || height == 0 {
-            return Err(PlatformError::InvalidConfig);
-        }
-        // SAFETY: GetSystemMetrics reads immutable display metrics for the primary screen.
-        let (screen_width, screen_height) =
-            unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let borderless = should_use_borderless(width, height, screen_width, screen_height);
-        let (style, x, y, outer_width, outer_height) = if borderless {
-            (
-                WS_POPUP | WS_VISIBLE,
-                0,
-                0,
-                c_int::try_from(width).map_err(|_| PlatformError::InvalidConfig)?,
-                c_int::try_from(height).map_err(|_| PlatformError::InvalidConfig)?,
-            )
-        } else {
-            let (outer_width, outer_height) = outer_window_size(width, height)?;
-            (
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                outer_width,
-                outer_height,
-            )
-        };
+        let (plan, windowed_rect) = resolve_window_creation(width, height)?;
         // SAFETY: `class_name` points to a live, NUL-terminated wide string for the
         // duration of the call; the window proc is a plain function conforming to WNDPROC.
         unsafe {
@@ -456,11 +484,11 @@ impl Win32Window {
                 0,
                 class_name.as_ptr(),
                 window_name.as_ptr(),
-                style,
-                x,
-                y,
-                outer_width,
-                outer_height,
+                plan.style,
+                plan.x,
+                plan.y,
+                plan.width,
+                plan.height,
                 NativeHandle(ptr::null_mut()),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -492,16 +520,311 @@ impl Win32Window {
                 }
             };
             ShowWindow(hwnd, 5);
+            let flags = if plan.fullscreen {
+                WINDOW_OPEN | WINDOW_FULLSCREEN
+            } else {
+                WINDOW_OPEN
+            };
             Ok(Self {
                 hwnd,
                 title: title.into(),
                 size,
                 mouse_buttons_down: 0,
-                flags: WINDOW_OPEN,
+                flags,
                 virtual_cursor: (0.0, 0.0),
                 pending_events: Vec::new(),
+                windowed_rect,
             })
         }
+    }
+}
+
+/// Planned initial window style, placement and fullscreen state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WindowCreationPlan {
+    style: u32,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    fullscreen: bool,
+}
+
+/// Ensure the process is system-DPI aware exactly once.
+///
+/// Being DPI aware makes Win32 metrics, window rectangles and the OpenGL drawable all
+/// use physical pixels. Without it high-DPI desktops virtualize `GetSystemMetrics`/
+/// `SetWindowPos` while WGL still renders into the physical framebuffer (fullscreen
+/// showed only a 1920x1080 corner on a 2560x1440/125-133% desktop).
+fn ensure_process_dpi_aware() -> Result<(), PlatformError> {
+    static DPI_AWARENESS: OnceLock<Result<(), PlatformError>> = OnceLock::new();
+    DPI_AWARENESS
+        .get_or_init(|| {
+            // SAFETY: both calls are process-wide, take no pointers, and only query or
+            // set the DPI awareness of this process.
+            unsafe {
+                if IsProcessDPIAware() != 0 {
+                    return Ok(());
+                }
+                if SetProcessDPIAware() == 0 {
+                    // SAFETY: GetLastError reads thread-local error state, no pointers.
+                    let error = GetLastError();
+                    // A manifest or another thread may have enabled awareness between
+                    // the query and the call; that is still a valid DPI-aware process.
+                    if IsProcessDPIAware() != 0 {
+                        return Ok(());
+                    }
+                    return Err(PlatformError::Backend(format!(
+                        "SetProcessDPIAware failed: {error}"
+                    )));
+                }
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+/// Pure window-creation planning: validate dimensions and choose the initial style and
+/// placement for the given primary screen metrics.
+fn plan_window_creation(
+    width: u32,
+    height: u32,
+    screen_width: c_int,
+    screen_height: c_int,
+) -> Result<WindowCreationPlan, PlatformError> {
+    if width == 0 || height == 0 {
+        return Err(PlatformError::InvalidConfig);
+    }
+    if should_use_borderless(width, height, screen_width, screen_height) {
+        Ok(WindowCreationPlan {
+            style: BORDERLESS_STYLE,
+            x: 0,
+            y: 0,
+            width: c_int::try_from(width).map_err(|_| PlatformError::InvalidConfig)?,
+            height: c_int::try_from(height).map_err(|_| PlatformError::InvalidConfig)?,
+            fullscreen: true,
+        })
+    } else {
+        let (outer_width, outer_height) = outer_window_size(width, height)?;
+        Ok(WindowCreationPlan {
+            style: WINDOWED_STYLE,
+            x: CW_USEDEFAULT,
+            y: CW_USEDEFAULT,
+            width: outer_width,
+            height: outer_height,
+            fullscreen: false,
+        })
+    }
+}
+
+/// Rect covering the whole primary screen for borderless fullscreen.
+fn plan_fullscreen_rect(screen_width: c_int, screen_height: c_int) -> Result<Rect, PlatformError> {
+    if screen_width <= 0 || screen_height <= 0 {
+        return Err(PlatformError::InvalidConfig);
+    }
+    Ok(Rect {
+        left: 0,
+        top: 0,
+        right: screen_width,
+        bottom: screen_height,
+    })
+}
+
+/// Deterministic default windowed client size used when a window was created directly
+/// in fullscreen and therefore has no saved windowed placement yet.
+fn default_windowed_client_size(
+    screen_width: c_int,
+    screen_height: c_int,
+) -> Result<[u32; 2], PlatformError> {
+    if screen_width <= 0 || screen_height <= 0 {
+        return Err(PlatformError::InvalidConfig);
+    }
+    let width = (i64::from(screen_width) * DEFAULT_WINDOWED_SCALE_NUMERATOR
+        / DEFAULT_WINDOWED_SCALE_DENOMINATOR)
+        .max(1);
+    let height = (i64::from(screen_height) * DEFAULT_WINDOWED_SCALE_NUMERATOR
+        / DEFAULT_WINDOWED_SCALE_DENOMINATOR)
+        .max(1);
+    Ok([
+        u32::try_from(width).map_err(|_| PlatformError::InvalidConfig)?,
+        u32::try_from(height).map_err(|_| PlatformError::InvalidConfig)?,
+    ])
+}
+
+/// Center an outer window rectangle of `outer_width` x `outer_height` on the screen.
+fn centered_window_rect(
+    screen_width: c_int,
+    screen_height: c_int,
+    outer_width: c_int,
+    outer_height: c_int,
+) -> Result<Rect, PlatformError> {
+    if screen_width <= 0 || screen_height <= 0 || outer_width <= 0 || outer_height <= 0 {
+        return Err(PlatformError::InvalidConfig);
+    }
+    let left = screen_width.saturating_sub(outer_width).max(0) / 2;
+    let top = screen_height.saturating_sub(outer_height).max(0) / 2;
+    let right = left
+        .checked_add(outer_width)
+        .ok_or_else(|| PlatformError::Backend("windowed rect width overflow".into()))?;
+    let bottom = top
+        .checked_add(outer_height)
+        .ok_or_else(|| PlatformError::Backend("windowed rect height overflow".into()))?;
+    Ok(Rect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// Resolve the initial creation plan and, for windows created directly in fullscreen,
+/// the deterministic windowed placement restored when leaving fullscreen.
+fn resolve_window_creation(
+    width: u32,
+    height: u32,
+) -> Result<(WindowCreationPlan, Option<Rect>), PlatformError> {
+    if width == 0 || height == 0 {
+        return Err(PlatformError::InvalidConfig);
+    }
+    ensure_process_dpi_aware()?;
+    // SAFETY: GetSystemMetrics reads immutable display metrics for the primary screen.
+    let (screen_width, screen_height) =
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let plan = plan_window_creation(width, height, screen_width, screen_height)?;
+    let windowed_rect = if plan.fullscreen {
+        let [client_width, client_height] =
+            default_windowed_client_size(screen_width, screen_height)?;
+        let (outer_width, outer_height) = outer_window_size(client_width, client_height)?;
+        Some(centered_window_rect(
+            screen_width,
+            screen_height,
+            outer_width,
+            outer_height,
+        )?)
+    } else {
+        None
+    };
+    Ok((plan, windowed_rect))
+}
+
+/// Best-effort rollback of a style/placement change when a later Win32 call fails.
+fn restore_window_layout_best_effort(hwnd: HWND, style: c_int, rect: Rect) {
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    // SAFETY: `hwnd` is a live window owned by the caller; the style and rectangle are
+    // plain values and no pointers are retained by Win32.
+    unsafe {
+        SetWindowLongW(hwnd, GWL_STYLE, style);
+        SetWindowPos(
+            hwnd,
+            NativeHandle(ptr::null_mut()),
+            rect.left,
+            rect.top,
+            width,
+            height,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// Apply a window style and outer rectangle, returning the resulting client size.
+///
+/// Every Win32 call is checked. If `SetWindowLongW`, `SetWindowPos` or `GetClientRect`
+/// fails, the previous style/placement is restored (best effort) and a typed
+/// [`PlatformError`] is returned so the caller can keep its own state unchanged.
+fn apply_window_layout(hwnd: HWND, style: u32, rect: Rect) -> Result<[u32; 2], PlatformError> {
+    let width = rect
+        .right
+        .checked_sub(rect.left)
+        .ok_or_else(|| PlatformError::Backend("window rect width overflow".into()))?;
+    let height = rect
+        .bottom
+        .checked_sub(rect.top)
+        .ok_or_else(|| PlatformError::Backend("window rect height overflow".into()))?;
+    if width <= 0 || height <= 0 {
+        return Err(PlatformError::Backend("window rect is empty".into()));
+    }
+    // SAFETY: `hwnd` is a live window owned by the caller, `previous_rect` and
+    // `client_rect` are writable stack values, and none of these calls retain pointers.
+    unsafe {
+        let previous_style = GetWindowLongW(hwnd, GWL_STYLE);
+        if previous_style == 0 {
+            return Err(PlatformError::Backend(format!(
+                "GetWindowLongW failed: {}",
+                GetLastError()
+            )));
+        }
+        let mut previous_rect = Rect::default();
+        if GetWindowRect(hwnd, &mut previous_rect) == 0 {
+            return Err(PlatformError::Backend(format!(
+                "GetWindowRect failed: {}",
+                GetLastError()
+            )));
+        }
+        if SetWindowLongW(hwnd, GWL_STYLE, style as c_int) == 0 {
+            return Err(PlatformError::Backend(format!(
+                "SetWindowLongW failed: {}",
+                GetLastError()
+            )));
+        }
+        if SetWindowPos(
+            hwnd,
+            NativeHandle(ptr::null_mut()),
+            rect.left,
+            rect.top,
+            width,
+            height,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        ) == 0
+        {
+            let error = GetLastError();
+            // The placement was not changed; restore the previous style only.
+            SetWindowLongW(hwnd, GWL_STYLE, previous_style);
+            return Err(PlatformError::Backend(format!(
+                "SetWindowPos failed: {error}"
+            )));
+        }
+        let mut client_rect = Rect::default();
+        if GetClientRect(hwnd, &mut client_rect) == 0 {
+            let error = GetLastError();
+            restore_window_layout_best_effort(hwnd, previous_style, previous_rect);
+            return Err(PlatformError::Backend(format!(
+                "GetClientRect failed: {error}"
+            )));
+        }
+        match client_size_from_rect(&client_rect) {
+            Ok(size) => Ok(size),
+            Err(error) => {
+                restore_window_layout_best_effort(hwnd, previous_style, previous_rect);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Extract a non-empty client size from a `WM_SIZE` lParam as a fallback when
+/// `GetClientRect` fails or reports an inconsistent rectangle.
+fn size_from_wm_size_lparam(l_param: LPARAM) -> Option<[u32; 2]> {
+    let packed = l_param as usize as u32;
+    let width = packed & 0xFFFF;
+    let height = (packed >> 16) & 0xFFFF;
+    if width == 0 || height == 0 {
+        None
+    } else {
+        Some([width, height])
+    }
+}
+
+impl Win32Window {
+    /// Query the current client area size, returning `None` if `GetClientRect` fails or
+    /// reports invalid extents.
+    fn query_client_size(hwnd: HWND) -> Option<[u32; 2]> {
+        let mut rect = Rect::default();
+        // SAFETY: `hwnd` is a live window and `rect` is writable for the call.
+        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        client_size_from_rect(&rect).ok()
     }
 }
 
@@ -565,6 +888,49 @@ impl Window for Win32Window {
     fn is_cursor_captured(&self) -> bool {
         self.flag(WINDOW_CURSOR_CAPTURED)
     }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), PlatformError> {
+        if fullscreen == self.flag(WINDOW_FULLSCREEN) {
+            return Ok(());
+        }
+        if fullscreen {
+            let mut current_rect = Rect::default();
+            // SAFETY: `self.hwnd` is a live window owned by `self`; `rect` is writable.
+            if unsafe { GetWindowRect(self.hwnd, &mut current_rect) } == 0 {
+                return Err(PlatformError::Backend(format!(
+                    "GetWindowRect failed: {}",
+                    // SAFETY: reads thread-local error state, no pointers.
+                    unsafe { GetLastError() }
+                )));
+            }
+            // SAFETY: reading immutable primary screen metrics.
+            let (screen_width, screen_height) =
+                unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            let fullscreen_rect = plan_fullscreen_rect(screen_width, screen_height)?;
+            // `apply_window_layout` checks every Win32 result and rolls back on failure;
+            // self state is updated only after the window change succeeds.
+            let size = apply_window_layout(self.hwnd, BORDERLESS_STYLE, fullscreen_rect)?;
+            self.windowed_rect = Some(current_rect);
+            self.size = size;
+            self.set_flag(WINDOW_FULLSCREEN, true);
+        } else {
+            let rect = self.windowed_rect.ok_or_else(|| {
+                PlatformError::Backend("no saved windowed placement for fullscreen exit".into())
+            })?;
+            let size = apply_window_layout(self.hwnd, WINDOWED_STYLE, rect)?;
+            self.windowed_rect = None;
+            self.size = size;
+            self.set_flag(WINDOW_FULLSCREEN, false);
+        }
+        if self.flag(WINDOW_CURSOR_CAPTURED) && self.flag(WINDOW_FOCUSED) {
+            self.apply_capture_visual();
+        }
+        Ok(())
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.flag(WINDOW_FULLSCREEN)
+    }
 }
 
 impl Win32Window {
@@ -616,10 +982,15 @@ impl Win32Window {
                 events.push(InputEvent::Focused(false));
             }
             WM_SIZE => {
-                let width = (message.l_param as u32) & 0xFFFF;
-                let height = ((message.l_param as u32) >> 16) & 0xFFFF;
-                if width > 0 && height > 0 {
-                    self.size = [width, height];
+                // Query the actual client rectangle instead of trusting WM_SIZE lParam:
+                // on high-DPI desktops the message may carry logical pixels while the
+                // OpenGL drawable uses physical pixels (fullscreen rendered only a corner).
+                // If the query fails, fall back to the packed lParam dimensions rather than
+                // silently ignoring the resize.
+                let size = Self::query_client_size(self.hwnd)
+                    .or_else(|| size_from_wm_size_lparam(message.l_param));
+                if let Some(size) = size {
+                    self.size = size;
                     if self.flag(WINDOW_CURSOR_CAPTURED) && self.flag(WINDOW_FOCUSED) {
                         self.apply_capture_visual();
                         events.append(&mut self.pending_events);
@@ -835,6 +1206,7 @@ impl Drop for Win32Window {
     }
 }
 
+/// WGL OpenGL context bound to a Win32 window.
 pub struct WglContext {
     window: HWND,
     device: HDC,
@@ -918,6 +1290,10 @@ impl Renderer for WglContext {
         self.gl.backend_info()
     }
 
+    fn framebuffer_size(&self) -> [u32; 2] {
+        self.gl.framebuffer_size()
+    }
+
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         self.gl.begin_frame(viewport)
     }
@@ -966,6 +1342,16 @@ impl Renderer for WglContext {
         palette: &[crate::ga::Motor],
     ) -> Result<(), String> {
         self.gl.update_skinned_palette(handle, palette)
+    }
+
+    fn update_skinned_mesh_vertices(
+        &mut self,
+        handle: ResourceHandle,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> Result<(), String> {
+        self.gl
+            .update_skinned_mesh_vertices(handle, positions, normals)
     }
 
     fn upload_texture(
@@ -1047,6 +1433,145 @@ impl Drop for WglContext {
     }
 }
 
+/// Owns a Win32 waitable timer handle and closes it exactly once on drop.
+struct WaitableTimer {
+    handle: NativeHandle,
+}
+
+impl WaitableTimer {
+    /// Creates a high-resolution waitable timer when supported (Windows 10 1803+),
+    /// falling back to a standard waitable timer on older systems.
+    fn create() -> Result<Self, PlatformTimeError> {
+        // SAFETY: null security attributes and name request an unnamed timer whose
+        // ownership is returned in the handle; the kernel retains no pointers.
+        let high_resolution = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null_mut(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if !high_resolution.0.is_null() {
+            return Ok(Self {
+                handle: high_resolution,
+            });
+        }
+        // SAFETY: GetLastError reads thread-local error state without pointers.
+        let high_resolution_error = unsafe { GetLastError() };
+        // SAFETY: same unnamed timer creation with standard flags (supported since
+        // Windows XP); ownership of a non-null handle is returned in the handle.
+        let standard =
+            unsafe { CreateWaitableTimerExW(ptr::null_mut(), ptr::null(), 0, TIMER_ALL_ACCESS) };
+        if standard.0.is_null() {
+            // SAFETY: GetLastError reads thread-local error state without pointers.
+            let standard_error = unsafe { GetLastError() };
+            return Err(PlatformTimeError::Backend(format!(
+                "CreateWaitableTimerExW failed (high-resolution error {high_resolution_error}, standard error {standard_error})"
+            )));
+        }
+        Ok(Self { handle: standard })
+    }
+}
+
+impl Drop for WaitableTimer {
+    fn drop(&mut self) {
+        if !self.handle.0.is_null() {
+            // SAFETY: `self.handle` is the sole owned timer handle returned by
+            // `CreateWaitableTimerExW`; it is closed exactly once and then nulled.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = NativeHandle(ptr::null_mut());
+        }
+    }
+}
+
+/// Converts a validated sleep duration to a negative relative `LARGE_INTEGER` in
+/// 100 ns units (negative values mean relative time). Sub-100 ns remainders round up
+/// so the timer never fires before the requested duration; zero maps to zero.
+fn relative_due_time_100ns(duration: Duration) -> Result<i64, PlatformTimeError> {
+    crate::platform_time::validate_sleep_duration(duration)?;
+    if duration.is_zero() {
+        return Ok(0);
+    }
+    let units = duration.as_nanos().saturating_add(99) / 100;
+    let units = i64::try_from(units).map_err(|_| PlatformTimeError::DurationTooLarge {
+        requested: duration,
+        maximum: crate::platform_time::MAX_SLEEP_DURATION,
+    })?;
+    Ok(-units)
+}
+
+/// Finite `WaitForSingleObject` timeout cap in milliseconds for a validated sleep
+/// duration: floored milliseconds plus 2 ms (rounding plus a 1 ms safety margin) so a
+/// missing timer signal can never hang the caller indefinitely.
+fn wait_timeout_ms(duration: Duration) -> Result<u32, PlatformTimeError> {
+    crate::platform_time::validate_sleep_duration(duration)?;
+    let millis = duration.as_millis().saturating_add(2);
+    u32::try_from(millis).map_err(|_| PlatformTimeError::DurationTooLarge {
+        requested: duration,
+        maximum: crate::platform_time::MAX_SLEEP_DURATION,
+    })
+}
+
+/// Sleeps for `duration` with a Win32 waitable timer.
+///
+/// Uses `CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` when the
+/// OS supports it (Windows 10 1803+), giving sub-millisecond to ~1 ms timer
+/// resolution independent of `timeBeginPeriod`; otherwise falls back to a standard
+/// waitable timer (~15.6 ms scheduler tick). The wait blocks in the kernel (no
+/// busy-wait) and is bounded by a finite timeout. Zero is a no-op; durations above
+/// [`crate::platform_time::MAX_SLEEP_DURATION`] are rejected with
+/// [`PlatformTimeError::DurationTooLarge`].
+pub(crate) fn sleep_precise(duration: Duration) -> Result<(), PlatformTimeError> {
+    crate::platform_time::validate_sleep_duration(duration)?;
+    if duration.is_zero() {
+        return Ok(());
+    }
+    let due_time = relative_due_time_100ns(duration)?;
+    let timeout_ms = wait_timeout_ms(duration)?;
+    let timer = WaitableTimer::create()?;
+    // SAFETY: `timer.handle` is a live waitable timer owned by `timer`; `due_time` is
+    // a stack LARGE_INTEGER (negative = relative 100 ns units) copied by the call;
+    // a null completion routine/argument and resume = FALSE are valid.
+    let set_result = unsafe {
+        SetWaitableTimer(
+            timer.handle,
+            &due_time,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if set_result == 0 {
+        // SAFETY: GetLastError reads thread-local error state without pointers.
+        let error = unsafe { GetLastError() };
+        return Err(PlatformTimeError::Backend(format!(
+            "SetWaitableTimer failed: {error}"
+        )));
+    }
+    // SAFETY: `timer.handle` stays alive for the call; `WaitForSingleObject` does not
+    // retain pointers and blocks until signaled, failed, or the finite cap expires.
+    let wait_result = unsafe { WaitForSingleObject(timer.handle, timeout_ms) };
+    match wait_result {
+        // WAIT_TIMEOUT means the finite safety cap expired, so the duration elapsed.
+        WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
+        WAIT_FAILED => {
+            // SAFETY: GetLastError reads thread-local error state without pointers.
+            let error = unsafe { GetLastError() };
+            Err(PlatformTimeError::Backend(format!(
+                "WaitForSingleObject failed: {error}"
+            )))
+        }
+        other => Err(PlatformTimeError::Backend(format!(
+            "WaitForSingleObject returned unexpected status {other}"
+        ))),
+    }
+}
+
+/// Win32 platform factory (Win32 window, WGL renderer, WASAPI audio).
 pub struct Win32Platform;
 
 impl Platform for Win32Platform {
@@ -1083,6 +1608,7 @@ impl Platform for Win32Platform {
     }
 }
 
+/// Create a WGL graphics context for an owned Win32 window.
 pub fn create_graphics_context(window: &Win32Window) -> Result<WglContext, PlatformError> {
     WglContext::create(window)
 }
@@ -1212,5 +1738,203 @@ mod tests {
         assert!(!should_use_borderless(1280, 720, 1920, 1080));
         assert!(!should_use_borderless(1920, 1080, 0, 1080));
         assert!(!should_use_borderless(1920, 1080, -1, 1080));
+    }
+
+    #[test]
+    fn wm_size_lparam_fallback_extracts_packed_dimensions() {
+        let packed = ((0x02D0_u32 << 16) | 0x0500_u32) as isize;
+        assert_eq!(size_from_wm_size_lparam(packed), Some([1280, 720]));
+        assert_eq!(size_from_wm_size_lparam(0), None);
+        // Zero width (low word 0) with a non-zero height is rejected.
+        assert_eq!(size_from_wm_size_lparam(0x02D0_0000), None);
+        // Zero height (high word 0) with a non-zero width is rejected.
+        assert_eq!(size_from_wm_size_lparam(0x0000_0500), None);
+    }
+
+    #[test]
+    fn window_creation_plan_chooses_windowed_and_borderless_styles() {
+        let windowed = plan_window_creation(1280, 720, 1920, 1080).unwrap();
+        assert_eq!(windowed.style, WINDOWED_STYLE);
+        assert_eq!((windowed.x, windowed.y), (CW_USEDEFAULT, CW_USEDEFAULT));
+        assert!(!windowed.fullscreen);
+        assert!(windowed.width > 1280 && windowed.height > 720);
+
+        let full = plan_window_creation(1920, 1080, 1920, 1080).unwrap();
+        assert_eq!(full.style, BORDERLESS_STYLE);
+        assert_eq!(
+            (full.x, full.y, full.width, full.height),
+            (0, 0, 1920, 1080)
+        );
+        assert!(full.fullscreen);
+
+        let larger = plan_window_creation(2560, 1440, 1920, 1080).unwrap();
+        assert_eq!((larger.width, larger.height), (2560, 1440));
+        assert!(larger.fullscreen);
+
+        // Unknown/zero screen metrics keep the regular windowed path.
+        let no_screen = plan_window_creation(1280, 720, 0, 0).unwrap();
+        assert_eq!(no_screen.style, WINDOWED_STYLE);
+        assert!(!no_screen.fullscreen);
+
+        assert!(matches!(
+            plan_window_creation(0, 720, 1920, 1080),
+            Err(PlatformError::InvalidConfig)
+        ));
+        assert!(matches!(
+            plan_window_creation(1280, 0, 1920, 1080),
+            Err(PlatformError::InvalidConfig)
+        ));
+        assert!(matches!(
+            plan_window_creation(u32::MAX, 720, 1920, 1080),
+            Err(PlatformError::InvalidConfig)
+        ));
+    }
+
+    #[test]
+    fn fullscreen_rect_uses_primary_screen_metrics() {
+        assert_eq!(
+            plan_fullscreen_rect(2560, 1440),
+            Ok(Rect {
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1440,
+            })
+        );
+        assert!(matches!(
+            plan_fullscreen_rect(0, 1440),
+            Err(PlatformError::InvalidConfig)
+        ));
+        assert!(matches!(
+            plan_fullscreen_rect(2560, -1),
+            Err(PlatformError::InvalidConfig)
+        ));
+    }
+
+    #[test]
+    fn default_windowed_client_size_is_three_quarters_of_screen() {
+        assert_eq!(default_windowed_client_size(2560, 1440), Ok([1920, 1080]));
+        assert_eq!(default_windowed_client_size(1920, 1080), Ok([1440, 810]));
+        assert_eq!(default_windowed_client_size(1, 1), Ok([1, 1]));
+        let [wide, tall] = default_windowed_client_size(c_int::MAX, c_int::MAX).unwrap();
+        assert!(wide > 0 && wide < c_int::MAX as u32);
+        assert!(tall > 0 && tall < c_int::MAX as u32);
+        assert!(matches!(
+            default_windowed_client_size(0, 1080),
+            Err(PlatformError::InvalidConfig)
+        ));
+        assert!(matches!(
+            default_windowed_client_size(1920, -1),
+            Err(PlatformError::InvalidConfig)
+        ));
+    }
+
+    #[test]
+    fn centered_window_rect_centers_and_rejects_invalid_inputs() {
+        assert_eq!(
+            centered_window_rect(1920, 1080, 960, 540),
+            Ok(Rect {
+                left: 480,
+                top: 270,
+                right: 1440,
+                bottom: 810,
+            })
+        );
+        assert_eq!(
+            centered_window_rect(1920, 1080, 4000, 3000),
+            Ok(Rect {
+                left: 0,
+                top: 0,
+                right: 4000,
+                bottom: 3000,
+            })
+        );
+        assert!(matches!(
+            centered_window_rect(0, 1080, 100, 100),
+            Err(PlatformError::InvalidConfig)
+        ));
+        assert!(matches!(
+            centered_window_rect(1920, 1080, 0, 100),
+            Err(PlatformError::InvalidConfig)
+        ));
+        assert!(matches!(
+            centered_window_rect(1920, 1080, -10, 100),
+            Err(PlatformError::InvalidConfig)
+        ));
+    }
+
+    #[test]
+    fn process_dpi_awareness_is_initialized_once_and_idempotent() {
+        assert_eq!(ensure_process_dpi_aware(), Ok(()));
+        assert_eq!(ensure_process_dpi_aware(), Ok(()));
+    }
+
+    #[test]
+    fn relative_due_time_rounds_up_in_100ns_units() {
+        assert_eq!(relative_due_time_100ns(Duration::ZERO), Ok(0));
+        assert_eq!(relative_due_time_100ns(Duration::from_nanos(1)), Ok(-1));
+        assert_eq!(relative_due_time_100ns(Duration::from_nanos(100)), Ok(-1));
+        assert_eq!(relative_due_time_100ns(Duration::from_nanos(101)), Ok(-2));
+        assert_eq!(
+            relative_due_time_100ns(Duration::from_millis(1)),
+            Ok(-10_000)
+        );
+        assert_eq!(
+            relative_due_time_100ns(Duration::from_millis(1500)),
+            Ok(-15_000_000)
+        );
+        assert_eq!(
+            relative_due_time_100ns(crate::platform_time::MAX_SLEEP_DURATION),
+            Ok(-(86_400_i64 * 10_000_000))
+        );
+        assert!(matches!(
+            relative_due_time_100ns(Duration::MAX),
+            Err(PlatformTimeError::DurationTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn wait_timeout_cap_is_finite_and_validated() {
+        assert_eq!(wait_timeout_ms(Duration::ZERO), Ok(2));
+        assert_eq!(wait_timeout_ms(Duration::from_millis(1)), Ok(3));
+        assert_eq!(wait_timeout_ms(Duration::from_millis(1500)), Ok(1_502));
+        assert_eq!(
+            wait_timeout_ms(crate::platform_time::MAX_SLEEP_DURATION),
+            Ok(86_400_002)
+        );
+        assert!(matches!(
+            wait_timeout_ms(Duration::MAX),
+            Err(PlatformTimeError::DurationTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn waitable_timer_creation_returns_owned_handle_and_closes_it() {
+        let timer = WaitableTimer::create().expect("waitable timer creation");
+        assert!(!timer.handle.0.is_null());
+        drop(timer);
+    }
+
+    #[test]
+    fn win32_sleep_precise_rejects_invalid_and_zero_durations() {
+        assert_eq!(sleep_precise(Duration::ZERO), Ok(()));
+        assert!(matches!(
+            sleep_precise(crate::platform_time::MAX_SLEEP_DURATION + Duration::from_nanos(1)),
+            Err(PlatformTimeError::DurationTooLarge { .. })
+        ));
+        assert!(matches!(
+            sleep_precise(Duration::MAX),
+            Err(PlatformTimeError::DurationTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn win32_sleep_precise_smoke_waits_for_short_interval() {
+        let start = std::time::Instant::now();
+        assert_eq!(sleep_precise(Duration::from_millis(2)), Ok(()));
+        let elapsed = start.elapsed();
+        // Generous bounds: never early by more than 1 ms and never pathologically long.
+        assert!(elapsed >= Duration::from_millis(1));
+        assert!(elapsed < Duration::from_secs(5));
     }
 }

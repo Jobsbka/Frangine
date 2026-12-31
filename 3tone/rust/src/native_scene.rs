@@ -1,4 +1,4 @@
-﻿//! Versioned native scene/location format (`3tone.native_scene` v1).
+//! Versioned native scene/location format (`3tone.native_scene` v1).
 //!
 //! The format is a strict, deterministic JSON document stored through the engine's own
 //! `json` module. It describes artbook kit objects (module reference, optional material
@@ -15,9 +15,12 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::environment_kit::{
-    EnvironmentKit, KitCollider, KitError, KitLight, KitMaterial, KitModuleId, KitParams,
-    KitParticleEmitter, KitParticleKind, KitPlacement, KitTextureKind, SceneLayer, MAX_ID_CHARS,
-    MAX_KIT_LIGHTS, MAX_KIT_OBJECTS, MAX_KIT_PARTICLES, MAX_TEXTURE_SIZE, MIN_TEXTURE_SIZE,
+    hex_rgb, palette, BuiltKitDynamic, EnvironmentKit, KitBiome, KitBiomeRegion, KitCollider,
+    KitDynamic, KitDynamicKind, KitError, KitLight, KitLighting, KitMaterial, KitModuleId,
+    KitParams, KitParticleEmitter, KitParticleKind, KitPlacement, KitSky, KitSlot, KitTerrain,
+    KitTerrainPath, KitTextureKind, KitWater, KitWaterShape, SceneLayer, MAX_DYNAMIC_MODULES,
+    MAX_DYNAMIC_SLOTS, MAX_ID_CHARS, MAX_KIT_LIGHTS, MAX_KIT_OBJECTS, MAX_KIT_PARTICLES,
+    MAX_NATIVE_PARTICLES, MAX_TEXTURE_SIZE, MAX_WATER_BASINS, MIN_TEXTURE_SIZE,
 };
 use crate::ga::Motor;
 use crate::json::{self, Value as JsonValue};
@@ -33,7 +36,11 @@ pub const MAX_SCENE_MATERIALS: usize = 128;
 /// Maximum explicit lights in one scene.
 pub const MAX_SCENE_LIGHTS: usize = MAX_KIT_LIGHTS;
 /// Maximum explicit particle emitters in one scene.
-pub const MAX_SCENE_PARTICLES: usize = MAX_KIT_PARTICLES;
+pub const MAX_SCENE_PARTICLES: usize = MAX_NATIVE_PARTICLES;
+/// Maximum water basins in one scene.
+pub const MAX_SCENE_WATERS: usize = MAX_WATER_BASINS;
+/// Maximum dynamic modules in one scene.
+pub const MAX_SCENE_DYNAMICS: usize = MAX_DYNAMIC_MODULES;
 /// Largest integer that round-trips exactly through the engine JSON number (`f64`).
 pub const MAX_JSON_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
 
@@ -82,6 +89,16 @@ pub enum NativeSceneError {
     InvalidLight(String),
     /// Invalid particle effect.
     InvalidParticle(String),
+    /// Invalid terrain heightfield.
+    InvalidTerrain(String),
+    /// Invalid sky definition.
+    InvalidSky(String),
+    /// Invalid lighting definition.
+    InvalidLighting(String),
+    /// Invalid water basin.
+    InvalidWater(String),
+    /// Invalid dynamic module.
+    InvalidDynamic(String),
     /// Scene limit exceeded.
     LimitExceeded(String),
     /// Scene contains no objects.
@@ -120,6 +137,11 @@ impl fmt::Display for NativeSceneError {
             Self::UnknownTextureKind(value) => write!(f, "неизвестный тип текстуры '{value}'"),
             Self::InvalidLight(reason) => write!(f, "некорректный источник света: {reason}"),
             Self::InvalidParticle(reason) => write!(f, "некорректный эмиттер частиц: {reason}"),
+            Self::InvalidTerrain(reason) => write!(f, "некорректный террейн сцены: {reason}"),
+            Self::InvalidSky(reason) => write!(f, "некорректное небо сцены: {reason}"),
+            Self::InvalidLighting(reason) => write!(f, "некорректное освещение сцены: {reason}"),
+            Self::InvalidWater(reason) => write!(f, "некорректная вода сцены: {reason}"),
+            Self::InvalidDynamic(reason) => write!(f, "некорректный динамический модуль: {reason}"),
             Self::LimitExceeded(reason) => write!(f, "превышен лимит сцены: {reason}"),
             Self::EmptyScene => f.write_str("native-сцена не содержит объектов"),
             Self::Kit(reason) => write!(f, "сборка environment kit не удалась: {reason}"),
@@ -142,6 +164,15 @@ impl From<KitError> for NativeSceneError {
             KitError::InvalidTransform(reason) => Self::InvalidTransform(reason),
             KitError::InvalidTextureSize(size) => {
                 Self::InvalidMaterial(format!("размер текстуры {size} вне диапазона"))
+            }
+            KitError::InvalidTerrain(reason) => Self::InvalidTerrain(reason),
+            KitError::InvalidSky(reason) => Self::InvalidSky(reason),
+            KitError::InvalidLighting(reason) => Self::InvalidLighting(reason),
+            KitError::InvalidWater(reason) => Self::InvalidWater(reason),
+            KitError::InvalidDynamic(reason) => Self::InvalidDynamic(reason),
+            KitError::InvalidEffect(reason) => Self::InvalidParticle(reason),
+            KitError::InvalidAnchor(reason) | KitError::InvalidGeometry(reason) => {
+                Self::Kit(reason)
             }
             KitError::LimitExceeded(reason) => Self::LimitExceeded(reason),
             KitError::EmptyScene => Self::EmptyScene,
@@ -257,10 +288,15 @@ impl NativeObject {
 /// Explicit point light declared in a native scene.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeLight {
+    /// Unique light identifier.
     pub id: String,
+    /// World-space light position in metres.
     pub position: [f32; 3],
+    /// Linear RGB light colour.
     pub color: [f32; 3],
+    /// Attenuation range in metres (positive).
     pub range: f32,
+    /// Light intensity multiplier (non-negative).
     pub intensity: f32,
 }
 
@@ -302,16 +338,36 @@ impl NativeLight {
 /// Explicit particle emitter declared in a native scene.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeParticle {
+    /// Unique emitter identifier.
     pub id: String,
+    /// Particle effect kind.
     pub kind: KitParticleKind,
+    /// World-space emitter position in metres.
     pub position: [f32; 3],
+    /// Base particle colour RGB.
     pub color: [f32; 3],
+    /// Emitter radius in metres (positive).
     pub radius: f32,
+    /// Emission intensity multiplier (non-negative).
     pub intensity: f32,
+    /// Preferred drift direction (finite, non-zero; normalised by consumers).
+    pub direction: [f32; 3],
+    /// Drift speed multiplier in `0..=16`.
+    pub speed: f32,
+    /// Relative particle size multiplier in `0.05..=8`.
+    pub size: f32,
 }
 
 impl NativeParticle {
-    fn validate(&self) -> Result<(), NativeSceneError> {
+    /// Default drift direction for emitters authored without a direction.
+    pub const DEFAULT_DIRECTION: [f32; 3] = [0.0, 1.0, 0.0];
+    /// Default drift speed multiplier.
+    pub const DEFAULT_SPEED: f32 = 1.0;
+    /// Default size multiplier.
+    pub const DEFAULT_SIZE: f32 = 1.0;
+
+    /// Validate fields, ranges and finiteness.
+    pub fn validate(&self) -> Result<(), NativeSceneError> {
         validate_id("particle.id", &self.id)?;
         if !self.position.iter().all(|value| value.is_finite()) {
             return Err(NativeSceneError::InvalidParticle(format!(
@@ -341,6 +397,31 @@ impl NativeParticle {
                 self.id
             )));
         }
+        if !self.direction.iter().all(|value| value.is_finite())
+            || self
+                .direction
+                .iter()
+                .map(|value| value * value)
+                .sum::<f32>()
+                <= 1e-12
+        {
+            return Err(NativeSceneError::InvalidParticle(format!(
+                "{}: direction должен быть конечным и ненулевым",
+                self.id
+            )));
+        }
+        if !self.speed.is_finite() || !(0.0..=16.0).contains(&self.speed) {
+            return Err(NativeSceneError::InvalidParticle(format!(
+                "{}: speed должен быть в 0..=16",
+                self.id
+            )));
+        }
+        if !self.size.is_finite() || !(0.05..=8.0).contains(&self.size) {
+            return Err(NativeSceneError::InvalidParticle(format!(
+                "{}: size должен быть в 0.05..=8",
+                self.id
+            )));
+        }
         Ok(())
     }
 }
@@ -348,12 +429,28 @@ impl NativeParticle {
 /// Complete native scene/location document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeScene {
+    /// Scene/document name.
     pub name: String,
+    /// Deterministic generation or sampling seed.
     pub seed: u64,
+    /// Material palette declared by the scene.
     pub materials: Vec<NativeMaterial>,
+    /// Placed scene objects.
     pub objects: Vec<NativeObject>,
+    /// Explicit point lights.
     pub lights: Vec<NativeLight>,
+    /// Explicit particle emitters.
     pub particles: Vec<NativeParticle>,
+    /// Optional deterministic terrain heightfield with biomes and colliders by height.
+    pub terrain: Option<KitTerrain>,
+    /// Optional night sky dome configuration.
+    pub sky: Option<KitSky>,
+    /// Optional directional moonlight + ambient/fog configuration.
+    pub lighting: Option<KitLighting>,
+    /// Optional water basins with planar reflection parameters.
+    pub waters: Vec<KitWater>,
+    /// Optional dynamic modules referencing scene objects.
+    pub dynamics: Vec<KitDynamic>,
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +623,7 @@ fn insert_field(
 
 impl NativeScene {
     /// Validate the whole scene invariants (ids unique, limits, fields).
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), NativeSceneError> {
         if self.name.is_empty() || self.name.chars().count() > MAX_SCENE_NAME_CHARS {
             return Err(NativeSceneError::InvalidName(format!(
@@ -570,6 +668,37 @@ impl NativeScene {
                 self.particles.len()
             )));
         }
+        if self.waters.len() > MAX_SCENE_WATERS {
+            return Err(NativeSceneError::LimitExceeded(format!(
+                "бассейнов {} больше лимита {MAX_SCENE_WATERS}",
+                self.waters.len()
+            )));
+        }
+        if self.dynamics.len() > MAX_SCENE_DYNAMICS {
+            return Err(NativeSceneError::LimitExceeded(format!(
+                "динамических модулей {} больше лимита {MAX_SCENE_DYNAMICS}",
+                self.dynamics.len()
+            )));
+        }
+        if let Some(terrain) = &self.terrain {
+            terrain.validate()?;
+        }
+        if let Some(sky) = &self.sky {
+            sky.validate()?;
+        }
+        if let Some(lighting) = &self.lighting {
+            lighting.validate()?;
+        }
+        let mut water_ids = BTreeSet::new();
+        for water in &self.waters {
+            water.validate()?;
+            if !water_ids.insert(water.id.clone()) {
+                return Err(NativeSceneError::InvalidWater(format!(
+                    "дубликат id бассейна '{}'",
+                    water.id
+                )));
+            }
+        }
         let mut material_ids = BTreeSet::new();
         for material in &self.materials {
             material.validate()?;
@@ -607,6 +736,22 @@ impl NativeScene {
                 return Err(NativeSceneError::InvalidId(format!(
                     "дубликат id частиц '{}'",
                     particle.id
+                )));
+            }
+        }
+        let mut dynamic_ids = BTreeSet::new();
+        for dynamic in &self.dynamics {
+            dynamic.validate()?;
+            if !dynamic_ids.insert(dynamic.id.clone()) {
+                return Err(NativeSceneError::InvalidDynamic(format!(
+                    "дубликат id динамического модуля '{}'",
+                    dynamic.id
+                )));
+            }
+            if !object_ids.contains(&dynamic.object_id) {
+                return Err(NativeSceneError::InvalidDynamic(format!(
+                    "{}: объект '{}' отсутствует в сцене",
+                    dynamic.id, dynamic.object_id
                 )));
             }
         }
@@ -663,11 +808,84 @@ impl NativeScene {
                 color: particle.color,
                 radius: particle.radius,
                 intensity: particle.intensity,
+                direction: particle.direction,
+                speed: particle.speed,
+                size: particle.size,
             });
         }
+        let mut dynamics = Vec::with_capacity(self.dynamics.len());
+        for dynamic in &self.dynamics {
+            let object = kit
+                .objects
+                .iter()
+                .find(|object| object.id == dynamic.object_id)
+                .ok_or_else(|| {
+                    NativeSceneError::InvalidDynamic(format!(
+                        "{}: объект '{}' не найден в kit",
+                        dynamic.id, dynamic.object_id
+                    ))
+                })?;
+            dynamics.push(BuiltKitDynamic {
+                id: dynamic.id.clone(),
+                object_id: dynamic.object_id.clone(),
+                kind: dynamic.kind,
+                base_transform: object.transform,
+                axis: dynamic.axis,
+                distance: dynamic.distance,
+                angle: dynamic.angle,
+                speed: dynamic.speed,
+                phase: dynamic.phase,
+                activation_glow: dynamic.activation_glow,
+                slots: dynamic.slots.clone(),
+                closed_collider: object.collider.clone(),
+                open_collider: dynamic.collider_open.clone(),
+            });
+        }
+        kit.terrain.clone_from(&self.terrain);
+        kit.sky.clone_from(&self.sky);
+        kit.lighting.clone_from(&self.lighting);
+        kit.waters.clone_from(&self.waters);
+        kit.dynamics = dynamics;
         kit.stats.lights = kit.lights.len();
         kit.stats.particles = kit.particles.len();
         Ok(kit)
+    }
+
+    /// Terrain height query forwarded to the optional scene terrain.
+    #[must_use]
+    pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.terrain.as_ref()?.height_at(x, z)
+    }
+
+    /// Ids of objects referenced by dynamic modules (excluded from static batches).
+    #[must_use]
+    pub fn dynamic_object_ids(&self) -> BTreeSet<String> {
+        self.dynamics
+            .iter()
+            .map(|dynamic| dynamic.object_id.clone())
+            .collect()
+    }
+
+    /// Static (non-dynamic) objects in scene order.
+    #[must_use]
+    pub fn static_objects(&self) -> Vec<&NativeObject> {
+        let dynamic_ids = self.dynamic_object_ids();
+        self.objects
+            .iter()
+            .filter(|object| !dynamic_ids.contains(&object.id))
+            .collect()
+    }
+
+    /// Find a dynamic module by id.
+    #[must_use]
+    pub fn dynamic(&self, id: &str) -> Option<&KitDynamic> {
+        self.dynamics.iter().find(|dynamic| dynamic.id == id)
+    }
+
+    /// Find a water basin by id.
+    #[must_use]
+    pub fn water(&self, id: &str) -> Option<&KitWater> {
+        self.waters.iter().find(|water| water.id == id)
     }
 
     /// Find an object by id.
@@ -854,9 +1072,58 @@ impl NativeScene {
                 "intensity",
                 number_json(particle.intensity, "particle.intensity")?,
             )?;
+            insert_field(
+                &mut record,
+                "direction",
+                array_json(&particle.direction, "particle.direction")?,
+            )?;
+            insert_field(
+                &mut record,
+                "speed",
+                number_json(particle.speed, "particle.speed")?,
+            )?;
+            insert_field(
+                &mut record,
+                "size",
+                number_json(particle.size, "particle.size")?,
+            )?;
             particles.push(record);
         }
         insert_field(&mut root, "particles", JsonValue::Array(particles))?;
+        insert_field(
+            &mut root,
+            "terrain",
+            match &self.terrain {
+                Some(terrain) => terrain_to_json(terrain)?,
+                None => JsonValue::Null,
+            },
+        )?;
+        insert_field(
+            &mut root,
+            "sky",
+            match &self.sky {
+                Some(sky) => sky_to_json(sky)?,
+                None => JsonValue::Null,
+            },
+        )?;
+        insert_field(
+            &mut root,
+            "lighting",
+            match &self.lighting {
+                Some(lighting) => lighting_to_json(lighting)?,
+                None => JsonValue::Null,
+            },
+        )?;
+        let mut waters = Vec::with_capacity(self.waters.len());
+        for water in &self.waters {
+            waters.push(water_to_json(water)?);
+        }
+        insert_field(&mut root, "waters", JsonValue::Array(waters))?;
+        let mut dynamics = Vec::with_capacity(self.dynamics.len());
+        for dynamic in &self.dynamics {
+            dynamics.push(dynamic_to_json(dynamic)?);
+        }
+        insert_field(&mut root, "dynamics", JsonValue::Array(dynamics))?;
         Ok(root)
     }
 
@@ -879,6 +1146,7 @@ impl NativeScene {
     }
 
     /// Parse a `json::Value` document into a validated native scene.
+    #[allow(clippy::too_many_lines)]
     pub fn from_json_value(root: &JsonValue) -> Result<Self, NativeSceneError> {
         check_keys(
             root,
@@ -893,7 +1161,7 @@ impl NativeScene {
                 "lights",
                 "particles",
             ],
-            &[],
+            &["terrain", "sky", "lighting", "waters", "dynamics"],
         )?;
         let format = json_string(require(root, "format", "scene")?, "scene.format")?;
         if format != SCENE_FORMAT {
@@ -957,6 +1225,57 @@ impl NativeScene {
             particles.push(parse_particle(value, &format!("scene.particles[{index}]"))?);
         }
 
+        let terrain = match root.get("terrain") {
+            None | Some(JsonValue::Null) => None,
+            Some(value) => Some(parse_terrain(value, "scene.terrain")?),
+        };
+        let sky = match root.get("sky") {
+            None | Some(JsonValue::Null) => None,
+            Some(value) => Some(parse_sky(value, "scene.sky")?),
+        };
+        let lighting = match root.get("lighting") {
+            None | Some(JsonValue::Null) => None,
+            Some(value) => Some(parse_lighting(value, "scene.lighting")?),
+        };
+        let waters = match root.get("waters") {
+            None => Vec::new(),
+            Some(value) => {
+                let values = value.as_array().ok_or_else(|| {
+                    NativeSceneError::WrongType("scene.waters: ожидался массив".into())
+                })?;
+                if values.len() > MAX_SCENE_WATERS {
+                    return Err(NativeSceneError::LimitExceeded(format!(
+                        "бассейнов {} больше лимита {MAX_SCENE_WATERS}",
+                        values.len()
+                    )));
+                }
+                let mut waters = Vec::with_capacity(values.len());
+                for (index, item) in values.iter().enumerate() {
+                    waters.push(parse_water(item, &format!("scene.waters[{index}]"))?);
+                }
+                waters
+            }
+        };
+        let dynamics = match root.get("dynamics") {
+            None => Vec::new(),
+            Some(value) => {
+                let values = value.as_array().ok_or_else(|| {
+                    NativeSceneError::WrongType("scene.dynamics: ожидался массив".into())
+                })?;
+                if values.len() > MAX_SCENE_DYNAMICS {
+                    return Err(NativeSceneError::LimitExceeded(format!(
+                        "динамических модулей {} больше лимита {MAX_SCENE_DYNAMICS}",
+                        values.len()
+                    )));
+                }
+                let mut dynamics = Vec::with_capacity(values.len());
+                for (index, item) in values.iter().enumerate() {
+                    dynamics.push(parse_dynamic(item, &format!("scene.dynamics[{index}]"))?);
+                }
+                dynamics
+            }
+        };
+
         let scene = Self {
             name,
             seed,
@@ -964,6 +1283,11 @@ impl NativeScene {
             objects,
             lights,
             particles,
+            terrain,
+            sky,
+            lighting,
+            waters,
+            dynamics,
         };
         scene.validate()?;
         Ok(scene)
@@ -1223,11 +1547,23 @@ fn parse_particle(value: &JsonValue, path: &str) -> Result<NativeParticle, Nativ
         value,
         path,
         &["id", "kind", "position", "color", "radius", "intensity"],
-        &[],
+        &["direction", "speed", "size"],
     )?;
     let kind_text = json_string(require(value, "kind", path)?, &format!("{path}.kind"))?;
     let kind = KitParticleKind::parse(kind_text)
         .map_err(|error| NativeSceneError::InvalidParticle(error.to_string()))?;
+    let direction = match value.get("direction") {
+        Some(item) => json_f32_array::<3>(item, &format!("{path}.direction"))?,
+        None => NativeParticle::DEFAULT_DIRECTION,
+    };
+    let speed = match value.get("speed") {
+        Some(item) => json_f32(item, &format!("{path}.speed"))?,
+        None => NativeParticle::DEFAULT_SPEED,
+    };
+    let size = match value.get("size") {
+        Some(item) => json_f32(item, &format!("{path}.size"))?,
+        None => NativeParticle::DEFAULT_SIZE,
+    };
     let particle = NativeParticle {
         id: json_string(require(value, "id", path)?, &format!("{path}.id"))?.to_string(),
         kind,
@@ -1241,9 +1577,899 @@ fn parse_particle(value: &JsonValue, path: &str) -> Result<NativeParticle, Nativ
             require(value, "intensity", path)?,
             &format!("{path}.intensity"),
         )?,
+        direction,
+        speed,
+        size,
     };
     particle.validate()?;
     Ok(particle)
+}
+
+// Field-by-field strict serialization keeps terrain JSON deterministic and auditable.
+#[allow(clippy::too_many_lines)]
+fn terrain_to_json(terrain: &KitTerrain) -> Result<JsonValue, NativeSceneError> {
+    terrain.validate()?;
+    let mut record = JsonValue::object();
+    insert_field(&mut record, "id", JsonValue::string(&terrain.id))?;
+    insert_field(
+        &mut record,
+        "center",
+        array_json(&terrain.center, "terrain.center")?,
+    )?;
+    insert_field(
+        &mut record,
+        "size",
+        array_json(&terrain.size, "terrain.size")?,
+    )?;
+    insert_field(
+        &mut record,
+        "resolution",
+        JsonValue::number(f64::from(terrain.resolution))
+            .map_err(|error| NativeSceneError::Json(error.to_string()))?,
+    )?;
+    insert_field(
+        &mut record,
+        "seed",
+        JsonValue::number(terrain.seed as f64)
+            .map_err(|error| NativeSceneError::InvalidNumber(error.to_string()))?,
+    )?;
+    insert_field(
+        &mut record,
+        "base_height",
+        number_json(terrain.base_height, "terrain.base_height")?,
+    )?;
+    insert_field(
+        &mut record,
+        "height_scale",
+        number_json(terrain.height_scale, "terrain.height_scale")?,
+    )?;
+    insert_field(
+        &mut record,
+        "roughness",
+        number_json(terrain.roughness, "terrain.roughness")?,
+    )?;
+    insert_field(
+        &mut record,
+        "terraces",
+        JsonValue::number(f64::from(terrain.terraces))
+            .map_err(|error| NativeSceneError::Json(error.to_string()))?,
+    )?;
+    insert_field(
+        &mut record,
+        "flat_radius",
+        number_json(terrain.flat_radius, "terrain.flat_radius")?,
+    )?;
+    insert_field(
+        &mut record,
+        "flat_falloff",
+        number_json(terrain.flat_falloff, "terrain.flat_falloff")?,
+    )?;
+    insert_field(
+        &mut record,
+        "default_biome",
+        JsonValue::string(terrain.default_biome.id()),
+    )?;
+    let mut biomes = Vec::with_capacity(terrain.biomes.len());
+    for region in &terrain.biomes {
+        let mut item = JsonValue::object();
+        insert_field(&mut item, "kind", JsonValue::string(region.kind.id()))?;
+        insert_field(
+            &mut item,
+            "center",
+            array_json(&region.center, "terrain.biomes.center")?,
+        )?;
+        insert_field(
+            &mut item,
+            "radius",
+            number_json(region.radius, "terrain.biomes.radius")?,
+        )?;
+        insert_field(
+            &mut item,
+            "strength",
+            number_json(region.strength, "terrain.biomes.strength")?,
+        )?;
+        insert_field(
+            &mut item,
+            "height_offset",
+            number_json(region.height_offset, "terrain.biomes.height_offset")?,
+        )?;
+        biomes.push(item);
+    }
+    insert_field(&mut record, "biomes", JsonValue::Array(biomes))?;
+    let mut paths = Vec::with_capacity(terrain.paths.len());
+    for path in &terrain.paths {
+        let mut item = JsonValue::object();
+        insert_field(
+            &mut item,
+            "start",
+            array_json(&path.start, "terrain.paths.start")?,
+        )?;
+        insert_field(
+            &mut item,
+            "end",
+            array_json(&path.end, "terrain.paths.end")?,
+        )?;
+        insert_field(
+            &mut item,
+            "width",
+            number_json(path.width, "terrain.paths.width")?,
+        )?;
+        insert_field(
+            &mut item,
+            "shoulder",
+            number_json(path.shoulder, "terrain.paths.shoulder")?,
+        )?;
+        insert_field(
+            &mut item,
+            "depth",
+            number_json(path.depth, "terrain.paths.depth")?,
+        )?;
+        paths.push(item);
+    }
+    insert_field(&mut record, "paths", JsonValue::Array(paths))?;
+    insert_field(
+        &mut record,
+        "water_level",
+        number_json(terrain.water_level, "terrain.water_level")?,
+    )?;
+    Ok(record)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_terrain(value: &JsonValue, path: &str) -> Result<KitTerrain, NativeSceneError> {
+    check_keys(
+        value,
+        path,
+        &[
+            "id",
+            "center",
+            "size",
+            "resolution",
+            "seed",
+            "base_height",
+            "height_scale",
+            "roughness",
+            "terraces",
+            "flat_radius",
+            "flat_falloff",
+            "default_biome",
+            "biomes",
+            "water_level",
+        ],
+        &["paths"],
+    )?;
+    let resolution = json_u64(
+        require(value, "resolution", path)?,
+        &format!("{path}.resolution"),
+    )?;
+    let resolution = u32::try_from(resolution).map_err(|_| {
+        NativeSceneError::InvalidTerrain(format!("{path}.resolution вне диапазона u32"))
+    })?;
+    let terraces = json_u64(
+        require(value, "terraces", path)?,
+        &format!("{path}.terraces"),
+    )?;
+    let terraces = u32::try_from(terraces).map_err(|_| {
+        NativeSceneError::InvalidTerrain(format!("{path}.terraces вне диапазона u32"))
+    })?;
+    let biome_values = require(value, "biomes", path)?
+        .as_array()
+        .ok_or_else(|| NativeSceneError::WrongType(format!("{path}.biomes: ожидался массив")))?;
+    let mut biomes = Vec::with_capacity(biome_values.len());
+    for (index, item) in biome_values.iter().enumerate() {
+        let item_path = format!("{path}.biomes[{index}]");
+        check_keys(
+            item,
+            &item_path,
+            &["kind", "center", "radius", "strength", "height_offset"],
+            &[],
+        )?;
+        let kind = KitBiome::parse(json_string(
+            require(item, "kind", &item_path)?,
+            &format!("{item_path}.kind"),
+        )?)?;
+        let region = KitBiomeRegion {
+            kind,
+            center: json_f32_array::<2>(
+                require(item, "center", &item_path)?,
+                &format!("{item_path}.center"),
+            )?,
+            radius: json_f32(
+                require(item, "radius", &item_path)?,
+                &format!("{item_path}.radius"),
+            )?,
+            strength: json_f32(
+                require(item, "strength", &item_path)?,
+                &format!("{item_path}.strength"),
+            )?,
+            height_offset: json_f32(
+                require(item, "height_offset", &item_path)?,
+                &format!("{item_path}.height_offset"),
+            )?,
+        };
+        biomes.push(region);
+    }
+    let mut paths = Vec::new();
+    if let Some(path_values) = value.get("paths") {
+        let values = path_values
+            .as_array()
+            .ok_or_else(|| NativeSceneError::WrongType(format!("{path}.paths: ожидался массив")))?;
+        if values.len() > crate::environment_kit::MAX_TERRAIN_PATHS {
+            return Err(NativeSceneError::LimitExceeded(format!(
+                "троп {} больше лимита {}",
+                values.len(),
+                crate::environment_kit::MAX_TERRAIN_PATHS
+            )));
+        }
+        for (index, item) in values.iter().enumerate() {
+            let item_path = format!("{path}.paths[{index}]");
+            check_keys(
+                item,
+                &item_path,
+                &["start", "end", "width", "shoulder", "depth"],
+                &[],
+            )?;
+            paths.push(crate::environment_kit::KitTerrainPath {
+                start: json_f32_array::<2>(
+                    require(item, "start", &item_path)?,
+                    &format!("{item_path}.start"),
+                )?,
+                end: json_f32_array::<2>(
+                    require(item, "end", &item_path)?,
+                    &format!("{item_path}.end"),
+                )?,
+                width: json_f32(
+                    require(item, "width", &item_path)?,
+                    &format!("{item_path}.width"),
+                )?,
+                shoulder: json_f32(
+                    require(item, "shoulder", &item_path)?,
+                    &format!("{item_path}.shoulder"),
+                )?,
+                depth: json_f32(
+                    require(item, "depth", &item_path)?,
+                    &format!("{item_path}.depth"),
+                )?,
+            });
+        }
+    }
+    let terrain = KitTerrain {
+        id: json_string(require(value, "id", path)?, &format!("{path}.id"))?.to_string(),
+        center: json_f32_array::<2>(require(value, "center", path)?, &format!("{path}.center"))?,
+        size: json_f32_array::<2>(require(value, "size", path)?, &format!("{path}.size"))?,
+        resolution,
+        seed: json_u64(require(value, "seed", path)?, &format!("{path}.seed"))?,
+        base_height: json_f32(
+            require(value, "base_height", path)?,
+            &format!("{path}.base_height"),
+        )?,
+        height_scale: json_f32(
+            require(value, "height_scale", path)?,
+            &format!("{path}.height_scale"),
+        )?,
+        roughness: json_f32(
+            require(value, "roughness", path)?,
+            &format!("{path}.roughness"),
+        )?,
+        terraces,
+        flat_radius: json_f32(
+            require(value, "flat_radius", path)?,
+            &format!("{path}.flat_radius"),
+        )?,
+        flat_falloff: json_f32(
+            require(value, "flat_falloff", path)?,
+            &format!("{path}.flat_falloff"),
+        )?,
+        default_biome: KitBiome::parse(json_string(
+            require(value, "default_biome", path)?,
+            &format!("{path}.default_biome"),
+        )?)?,
+        biomes,
+        paths,
+        water_level: json_f32(
+            require(value, "water_level", path)?,
+            &format!("{path}.water_level"),
+        )?,
+    };
+    terrain.validate()?;
+    Ok(terrain)
+}
+
+fn sky_to_json(sky: &KitSky) -> Result<JsonValue, NativeSceneError> {
+    sky.validate()?;
+    let mut record = JsonValue::object();
+    insert_field(
+        &mut record,
+        "zenith_color",
+        array_json(&sky.zenith_color, "sky.zenith_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "horizon_color",
+        array_json(&sky.horizon_color, "sky.horizon_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "ground_color",
+        array_json(&sky.ground_color, "sky.ground_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "haze_color",
+        array_json(&sky.haze_color, "sky.haze_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "cloud_color",
+        array_json(&sky.cloud_color, "sky.cloud_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "star_count",
+        JsonValue::number(f64::from(sky.star_count))
+            .map_err(|error| NativeSceneError::Json(error.to_string()))?,
+    )?;
+    insert_field(
+        &mut record,
+        "star_seed",
+        JsonValue::number(sky.star_seed as f64)
+            .map_err(|error| NativeSceneError::InvalidNumber(error.to_string()))?,
+    )?;
+    insert_field(
+        &mut record,
+        "star_intensity",
+        number_json(sky.star_intensity, "sky.star_intensity")?,
+    )?;
+    insert_field(
+        &mut record,
+        "moon_direction",
+        array_json(&sky.moon_direction, "sky.moon_direction")?,
+    )?;
+    insert_field(
+        &mut record,
+        "moon_color",
+        array_json(&sky.moon_color, "sky.moon_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "moon_size",
+        number_json(sky.moon_size, "sky.moon_size")?,
+    )?;
+    insert_field(
+        &mut record,
+        "moon_halo",
+        number_json(sky.moon_halo, "sky.moon_halo")?,
+    )?;
+    insert_field(
+        &mut record,
+        "cloud_coverage",
+        number_json(sky.cloud_coverage, "sky.cloud_coverage")?,
+    )?;
+    insert_field(&mut record, "haze", number_json(sky.haze, "sky.haze")?)?;
+    insert_field(
+        &mut record,
+        "dome_radius",
+        number_json(sky.dome_radius, "sky.dome_radius")?,
+    )?;
+    Ok(record)
+}
+
+fn parse_sky(value: &JsonValue, path: &str) -> Result<KitSky, NativeSceneError> {
+    check_keys(
+        value,
+        path,
+        &[
+            "zenith_color",
+            "horizon_color",
+            "ground_color",
+            "haze_color",
+            "cloud_color",
+            "star_count",
+            "star_seed",
+            "star_intensity",
+            "moon_direction",
+            "moon_color",
+            "moon_size",
+            "moon_halo",
+            "cloud_coverage",
+            "haze",
+            "dome_radius",
+        ],
+        &[],
+    )?;
+    let star_count = json_u64(
+        require(value, "star_count", path)?,
+        &format!("{path}.star_count"),
+    )?;
+    let star_count = u32::try_from(star_count).map_err(|_| {
+        NativeSceneError::InvalidSky(format!("{path}.star_count вне диапазона u32"))
+    })?;
+    let sky = KitSky {
+        zenith_color: json_f32_array::<3>(
+            require(value, "zenith_color", path)?,
+            &format!("{path}.zenith_color"),
+        )?,
+        horizon_color: json_f32_array::<3>(
+            require(value, "horizon_color", path)?,
+            &format!("{path}.horizon_color"),
+        )?,
+        ground_color: json_f32_array::<3>(
+            require(value, "ground_color", path)?,
+            &format!("{path}.ground_color"),
+        )?,
+        haze_color: json_f32_array::<3>(
+            require(value, "haze_color", path)?,
+            &format!("{path}.haze_color"),
+        )?,
+        cloud_color: json_f32_array::<3>(
+            require(value, "cloud_color", path)?,
+            &format!("{path}.cloud_color"),
+        )?,
+        star_count,
+        star_seed: json_u64(
+            require(value, "star_seed", path)?,
+            &format!("{path}.star_seed"),
+        )?,
+        star_intensity: json_f32(
+            require(value, "star_intensity", path)?,
+            &format!("{path}.star_intensity"),
+        )?,
+        moon_direction: json_f32_array::<3>(
+            require(value, "moon_direction", path)?,
+            &format!("{path}.moon_direction"),
+        )?,
+        moon_color: json_f32_array::<3>(
+            require(value, "moon_color", path)?,
+            &format!("{path}.moon_color"),
+        )?,
+        moon_size: json_f32(
+            require(value, "moon_size", path)?,
+            &format!("{path}.moon_size"),
+        )?,
+        moon_halo: json_f32(
+            require(value, "moon_halo", path)?,
+            &format!("{path}.moon_halo"),
+        )?,
+        cloud_coverage: json_f32(
+            require(value, "cloud_coverage", path)?,
+            &format!("{path}.cloud_coverage"),
+        )?,
+        haze: json_f32(require(value, "haze", path)?, &format!("{path}.haze"))?,
+        dome_radius: json_f32(
+            require(value, "dome_radius", path)?,
+            &format!("{path}.dome_radius"),
+        )?,
+    };
+    sky.validate()?;
+    Ok(sky)
+}
+
+fn lighting_to_json(lighting: &KitLighting) -> Result<JsonValue, NativeSceneError> {
+    lighting.validate()?;
+    let mut record = JsonValue::object();
+    insert_field(
+        &mut record,
+        "ambient",
+        array_json(&lighting.ambient, "lighting.ambient")?,
+    )?;
+    insert_field(
+        &mut record,
+        "moon_direction",
+        array_json(&lighting.moon_direction, "lighting.moon_direction")?,
+    )?;
+    insert_field(
+        &mut record,
+        "moon_color",
+        array_json(&lighting.moon_color, "lighting.moon_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "moon_intensity",
+        number_json(lighting.moon_intensity, "lighting.moon_intensity")?,
+    )?;
+    insert_field(
+        &mut record,
+        "fog_color",
+        array_json(&lighting.fog_color, "lighting.fog_color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "fog_density",
+        number_json(lighting.fog_density, "lighting.fog_density")?,
+    )?;
+    insert_field(
+        &mut record,
+        "fog_start",
+        number_json(lighting.fog_start, "lighting.fog_start")?,
+    )?;
+    insert_field(
+        &mut record,
+        "fog_end",
+        number_json(lighting.fog_end, "lighting.fog_end")?,
+    )?;
+    insert_field(
+        &mut record,
+        "fog_height_falloff",
+        number_json(lighting.fog_height_falloff, "lighting.fog_height_falloff")?,
+    )?;
+    insert_field(
+        &mut record,
+        "fog_ground_haze",
+        number_json(lighting.fog_ground_haze, "lighting.fog_ground_haze")?,
+    )?;
+    insert_field(
+        &mut record,
+        "exposure",
+        number_json(lighting.exposure, "lighting.exposure")?,
+    )?;
+    Ok(record)
+}
+
+fn parse_lighting(value: &JsonValue, path: &str) -> Result<KitLighting, NativeSceneError> {
+    check_keys(
+        value,
+        path,
+        &[
+            "ambient",
+            "moon_direction",
+            "moon_color",
+            "moon_intensity",
+            "fog_color",
+            "fog_density",
+            "fog_start",
+            "fog_end",
+            "exposure",
+        ],
+        &["fog_height_falloff", "fog_ground_haze"],
+    )?;
+    let lighting = KitLighting {
+        ambient: json_f32_array::<3>(require(value, "ambient", path)?, &format!("{path}.ambient"))?,
+        moon_direction: json_f32_array::<3>(
+            require(value, "moon_direction", path)?,
+            &format!("{path}.moon_direction"),
+        )?,
+        moon_color: json_f32_array::<3>(
+            require(value, "moon_color", path)?,
+            &format!("{path}.moon_color"),
+        )?,
+        moon_intensity: json_f32(
+            require(value, "moon_intensity", path)?,
+            &format!("{path}.moon_intensity"),
+        )?,
+        fog_color: json_f32_array::<3>(
+            require(value, "fog_color", path)?,
+            &format!("{path}.fog_color"),
+        )?,
+        fog_density: json_f32(
+            require(value, "fog_density", path)?,
+            &format!("{path}.fog_density"),
+        )?,
+        fog_start: json_f32(
+            require(value, "fog_start", path)?,
+            &format!("{path}.fog_start"),
+        )?,
+        fog_end: json_f32(require(value, "fog_end", path)?, &format!("{path}.fog_end"))?,
+        fog_height_falloff: match value.get("fog_height_falloff") {
+            Some(item) => json_f32(item, &format!("{path}.fog_height_falloff"))?,
+            None => 0.18,
+        },
+        fog_ground_haze: match value.get("fog_ground_haze") {
+            Some(item) => json_f32(item, &format!("{path}.fog_ground_haze"))?,
+            None => 0.22,
+        },
+        exposure: json_f32(
+            require(value, "exposure", path)?,
+            &format!("{path}.exposure"),
+        )?,
+    };
+    lighting.validate()?;
+    Ok(lighting)
+}
+
+fn water_to_json(water: &KitWater) -> Result<JsonValue, NativeSceneError> {
+    water.validate()?;
+    let mut record = JsonValue::object();
+    insert_field(&mut record, "id", JsonValue::string(&water.id))?;
+    insert_field(&mut record, "shape", JsonValue::string(water.shape.id()))?;
+    insert_field(
+        &mut record,
+        "center",
+        array_json(&water.center, "water.center")?,
+    )?;
+    insert_field(
+        &mut record,
+        "radius",
+        match water.radius {
+            Some(radius) => number_json(radius, "water.radius")?,
+            None => JsonValue::Null,
+        },
+    )?;
+    insert_field(
+        &mut record,
+        "half_extents",
+        match water.half_extents {
+            Some(extents) => array_json(&extents, "water.half_extents")?,
+            None => JsonValue::Null,
+        },
+    )?;
+    insert_field(
+        &mut record,
+        "rotation",
+        number_json(water.rotation, "water.rotation")?,
+    )?;
+    insert_field(
+        &mut record,
+        "color",
+        array_json(&water.color, "water.color")?,
+    )?;
+    insert_field(
+        &mut record,
+        "reflection_strength",
+        number_json(water.reflection_strength, "water.reflection_strength")?,
+    )?;
+    insert_field(
+        &mut record,
+        "reflection_resolution",
+        JsonValue::number(f64::from(water.reflection_resolution))
+            .map_err(|error| NativeSceneError::Json(error.to_string()))?,
+    )?;
+    insert_field(
+        &mut record,
+        "distortion",
+        number_json(water.distortion, "water.distortion")?,
+    )?;
+    insert_field(
+        &mut record,
+        "fresnel",
+        number_json(water.fresnel, "water.fresnel")?,
+    )?;
+    insert_field(
+        &mut record,
+        "ripple_speed",
+        number_json(water.ripple_speed, "water.ripple_speed")?,
+    )?;
+    insert_field(
+        &mut record,
+        "ripple_scale",
+        number_json(water.ripple_scale, "water.ripple_scale")?,
+    )?;
+    insert_field(
+        &mut record,
+        "opacity",
+        number_json(water.opacity, "water.opacity")?,
+    )?;
+    Ok(record)
+}
+
+fn parse_water(value: &JsonValue, path: &str) -> Result<KitWater, NativeSceneError> {
+    check_keys(
+        value,
+        path,
+        &[
+            "id",
+            "shape",
+            "center",
+            "radius",
+            "half_extents",
+            "rotation",
+            "color",
+            "reflection_strength",
+            "reflection_resolution",
+            "distortion",
+            "fresnel",
+            "ripple_speed",
+            "ripple_scale",
+            "opacity",
+        ],
+        &[],
+    )?;
+    let shape = KitWaterShape::parse(json_string(
+        require(value, "shape", path)?,
+        &format!("{path}.shape"),
+    )?)?;
+    let radius = match require(value, "radius", path)? {
+        JsonValue::Null => None,
+        item => Some(json_f32(item, &format!("{path}.radius"))?),
+    };
+    let half_extents = match require(value, "half_extents", path)? {
+        JsonValue::Null => None,
+        item => Some(json_f32_array::<2>(item, &format!("{path}.half_extents"))?),
+    };
+    let resolution = json_u64(
+        require(value, "reflection_resolution", path)?,
+        &format!("{path}.reflection_resolution"),
+    )?;
+    let reflection_resolution = u32::try_from(resolution).map_err(|_| {
+        NativeSceneError::InvalidWater(format!("{path}.reflection_resolution вне u32"))
+    })?;
+    let water = KitWater {
+        id: json_string(require(value, "id", path)?, &format!("{path}.id"))?.to_string(),
+        shape,
+        center: json_f32_array::<3>(require(value, "center", path)?, &format!("{path}.center"))?,
+        radius,
+        half_extents,
+        rotation: json_f32(
+            require(value, "rotation", path)?,
+            &format!("{path}.rotation"),
+        )?,
+        color: json_f32_array::<3>(require(value, "color", path)?, &format!("{path}.color"))?,
+        reflection_strength: json_f32(
+            require(value, "reflection_strength", path)?,
+            &format!("{path}.reflection_strength"),
+        )?,
+        reflection_resolution,
+        distortion: json_f32(
+            require(value, "distortion", path)?,
+            &format!("{path}.distortion"),
+        )?,
+        fresnel: json_f32(require(value, "fresnel", path)?, &format!("{path}.fresnel"))?,
+        ripple_speed: json_f32(
+            require(value, "ripple_speed", path)?,
+            &format!("{path}.ripple_speed"),
+        )?,
+        ripple_scale: json_f32(
+            require(value, "ripple_scale", path)?,
+            &format!("{path}.ripple_scale"),
+        )?,
+        opacity: json_f32(require(value, "opacity", path)?, &format!("{path}.opacity"))?,
+    };
+    water.validate()?;
+    Ok(water)
+}
+
+fn dynamic_to_json(dynamic: &KitDynamic) -> Result<JsonValue, NativeSceneError> {
+    dynamic.validate()?;
+    let mut record = JsonValue::object();
+    insert_field(&mut record, "id", JsonValue::string(&dynamic.id))?;
+    insert_field(&mut record, "object", JsonValue::string(&dynamic.object_id))?;
+    insert_field(&mut record, "kind", JsonValue::string(dynamic.kind.id()))?;
+    insert_field(
+        &mut record,
+        "axis",
+        array_json(&dynamic.axis, "dynamic.axis")?,
+    )?;
+    insert_field(
+        &mut record,
+        "distance",
+        number_json(dynamic.distance, "dynamic.distance")?,
+    )?;
+    insert_field(
+        &mut record,
+        "angle",
+        number_json(dynamic.angle, "dynamic.angle")?,
+    )?;
+    insert_field(
+        &mut record,
+        "speed",
+        number_json(dynamic.speed, "dynamic.speed")?,
+    )?;
+    insert_field(
+        &mut record,
+        "phase",
+        number_json(dynamic.phase, "dynamic.phase")?,
+    )?;
+    insert_field(
+        &mut record,
+        "activation_glow",
+        number_json(dynamic.activation_glow, "dynamic.activation_glow")?,
+    )?;
+    let mut slots = Vec::with_capacity(dynamic.slots.len());
+    for slot in &dynamic.slots {
+        let mut item = JsonValue::object();
+        insert_field(&mut item, "name", JsonValue::string(&slot.name))?;
+        insert_field(
+            &mut item,
+            "position",
+            array_json(&slot.position, "dynamic.slots.position")?,
+        )?;
+        insert_field(
+            &mut item,
+            "radius",
+            number_json(slot.radius, "dynamic.slots.radius")?,
+        )?;
+        insert_field(
+            &mut item,
+            "color",
+            array_json(&slot.color, "dynamic.slots.color")?,
+        )?;
+        slots.push(item);
+    }
+    insert_field(&mut record, "slots", JsonValue::Array(slots))?;
+    insert_field(
+        &mut record,
+        "collider_open",
+        collider_to_json(dynamic.collider_open.as_ref())?,
+    )?;
+    Ok(record)
+}
+
+fn parse_dynamic(value: &JsonValue, path: &str) -> Result<KitDynamic, NativeSceneError> {
+    check_keys(
+        value,
+        path,
+        &[
+            "id",
+            "object",
+            "kind",
+            "axis",
+            "distance",
+            "angle",
+            "speed",
+            "phase",
+            "activation_glow",
+            "slots",
+            "collider_open",
+        ],
+        &[],
+    )?;
+    let kind = KitDynamicKind::parse(json_string(
+        require(value, "kind", path)?,
+        &format!("{path}.kind"),
+    )?)?;
+    let slot_values = require(value, "slots", path)?
+        .as_array()
+        .ok_or_else(|| NativeSceneError::WrongType(format!("{path}.slots: ожидался массив")))?;
+    if slot_values.len() > MAX_DYNAMIC_SLOTS {
+        return Err(NativeSceneError::LimitExceeded(format!(
+            "слотов {} больше лимита {MAX_DYNAMIC_SLOTS}",
+            slot_values.len()
+        )));
+    }
+    let mut slots = Vec::with_capacity(slot_values.len());
+    for (index, item) in slot_values.iter().enumerate() {
+        let slot_path = format!("{path}.slots[{index}]");
+        check_keys(
+            item,
+            &slot_path,
+            &["name", "position", "radius", "color"],
+            &[],
+        )?;
+        slots.push(KitSlot {
+            name: json_string(
+                require(item, "name", &slot_path)?,
+                &format!("{slot_path}.name"),
+            )?
+            .to_string(),
+            position: json_f32_array::<3>(
+                require(item, "position", &slot_path)?,
+                &format!("{slot_path}.position"),
+            )?,
+            radius: json_f32(
+                require(item, "radius", &slot_path)?,
+                &format!("{slot_path}.radius"),
+            )?,
+            color: json_f32_array::<3>(
+                require(item, "color", &slot_path)?,
+                &format!("{slot_path}.color"),
+            )?,
+        });
+    }
+    let collider_open = parse_collider(
+        require(value, "collider_open", path)?,
+        &format!("{path}.collider_open"),
+    )?;
+    let dynamic = KitDynamic {
+        id: json_string(require(value, "id", path)?, &format!("{path}.id"))?.to_string(),
+        object_id: json_string(require(value, "object", path)?, &format!("{path}.object"))?
+            .to_string(),
+        kind,
+        axis: json_f32_array::<3>(require(value, "axis", path)?, &format!("{path}.axis"))?,
+        distance: json_f32(
+            require(value, "distance", path)?,
+            &format!("{path}.distance"),
+        )?,
+        angle: json_f32(require(value, "angle", path)?, &format!("{path}.angle"))?,
+        speed: json_f32(require(value, "speed", path)?, &format!("{path}.speed"))?,
+        phase: json_f32(require(value, "phase", path)?, &format!("{path}.phase"))?,
+        activation_glow: json_f32(
+            require(value, "activation_glow", path)?,
+            &format!("{path}.activation_glow"),
+        )?,
+        slots,
+        collider_open,
+    };
+    dynamic.validate()?;
+    Ok(dynamic)
 }
 
 // ---------------------------------------------------------------------------
@@ -1273,6 +2499,18 @@ pub mod courtyard {
     pub const LEVER_POS: [f32; 3] = [5.9, 0.0, -2.8];
     /// Cat flap position on the west wall.
     pub const CAT_FLAP_POS: [f32; 3] = [-8.15, 0.0, -3.6];
+    /// Cat nook (low tunnel mini-location) anchor on the west wall.
+    pub const CAT_NOOK_POS: [f32; 3] = [-7.98, 0.0, -3.6];
+    /// Yaw of the cat nook so its tunnel extends into the courtyard along +X.
+    pub const CAT_NOOK_YAW: f32 = std::f32::consts::FRAC_PI_2;
+    /// Local-space latch interaction slot inside the cat nook chamber.
+    pub const CAT_NOOK_LATCH_SLOT: [f32; 3] = [0.0, 0.3, 2.18];
+    /// Local-space entrance slot of the cat nook tunnel.
+    pub const CAT_NOOK_ENTRANCE_SLOT: [f32; 3] = [0.0, 0.33, 0.12];
+    /// World position of the separate sliding latch plate object in the nook.
+    pub const CAT_LATCH_POS: [f32; 3] = [-5.80, 0.0, -3.6];
+    /// Height of the mirror pool water surface.
+    pub const WATER_SURFACE_Y: f32 = 0.062;
     /// Resonance bell position.
     pub const BELL_POS: [f32; 3] = [-6.4, 0.0, -1.9];
     /// Rune stone positions.
@@ -1280,17 +2518,17 @@ pub mod courtyard {
     /// Brazier positions.
     pub const BRAZIERS: [[f32; 3]; 2] = [[-3.3, 0.0, -1.2], [3.3, 0.0, -1.2]];
     /// Wall torch positions on the portal columns.
-    pub const TORCHES: [[f32; 3]; 2] = [[-3.8, 2.0, -7.75], [3.8, 2.0, -7.75]];
+    pub const TORCHES: [[f32; 3]; 2] = [[-2.12, 1.85, -6.92], [2.12, 1.85, -6.92]];
     /// Lior crystal cluster center.
     pub const CRYSTAL_CENTER: [f32; 3] = [-6.4, 0.0, -4.6];
     /// Boost zone / balcony anchor.
     pub const BOOST_ZONE: [f32; 3] = [6.2, 0.0, 1.7];
     /// Balcony platform position.
     pub const BALCONY_POS: [f32; 3] = [7.3, 0.0, 1.7];
-    /// Market stall placement.
-    pub const MARKET_POS: [f32; 3] = [-4.2, 0.0, 3.1];
-    /// Forge/armory placement.
-    pub const FORGE_POS: [f32; 3] = [5.4, 0.0, 4.4];
+    /// Market stall placement (right/rear zone).
+    pub const MARKET_POS: [f32; 3] = [4.9, 0.0, 4.3];
+    /// Forge/armory placement (left/rear zone).
+    pub const FORGE_POS: [f32; 3] = [-4.9, 0.0, 5.5];
     /// Lior corner anchor (gallery / cat house / shop).
     pub const LIOR_CORNER: [f32; 3] = [-6.2, 0.0, 0.4];
     /// Seed used by the canonical generated scene.
@@ -1299,12 +2537,12 @@ pub mod courtyard {
 
 /// Deterministic scene generator for DEMO-004 «Двор у Прохода».
 ///
-/// The scene combines an Arden courtyard (paving, battlements, towers, gate/lever,
-/// portal, mirror pool, runes, market stall, forge/armory, banners, braziers/torches,
-/// cat statue, well, fountain, cart, crates, training dummy), a Lior corner
-/// (crystals, root arch/tree, tiered cat house, gallery, cat steps, hanging lanterns,
-/// potion shop, cat flap, bell, banners) and nature/ruins accents (trees, bushes,
-/// flowers, grass, mushrooms, ivy/vines, rocks, ruin arch/wall/column/stairs).
+/// Composition v2 (fixed landmark layout, foreground/midground/background):
+/// central plaza with portal/pool/runes; Lior corner and cat nook on the west;
+/// forge on the left/rear, market on the right/rear; low ruined perimeter walls,
+/// flanking arches, terraced hills and distant tower/house/forest silhouettes.
+/// All architecture is generated by the artbook grammar modules; terrain, sky,
+/// moonlight/fog, water and dynamic modules are first-class scene entities.
 #[allow(clippy::too_many_lines)]
 pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     use courtyard as c;
@@ -1312,6 +2550,99 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     let seed = seed & MAX_JSON_SAFE_INTEGER;
     let mut objects: Vec<NativeObject> = Vec::new();
     let mut next_index = 0_u32;
+
+    // Terrain v2: 72x64 m, 129x129 vertex lattice, 0.5625 m cells.
+    let terrain = KitTerrain {
+        id: "courtyard_terrain".to_string(),
+        center: [0.0, 0.0],
+        size: [72.0, 64.0],
+        resolution: 128,
+        seed: (seed ^ 0x00C0_FFEE_1234_5678) & MAX_JSON_SAFE_INTEGER,
+        base_height: -0.16,
+        height_scale: 7.2,
+        roughness: 0.72,
+        terraces: 5,
+        flat_radius: 5.2,
+        flat_falloff: 14.0,
+        default_biome: KitBiome::MossyHills,
+        biomes: vec![
+            KitBiomeRegion {
+                kind: KitBiome::RockyHighlands,
+                center: [0.0, -23.0],
+                radius: 20.0,
+                strength: 1.0,
+                height_offset: 2.4,
+            },
+            KitBiomeRegion {
+                kind: KitBiome::RockyHighlands,
+                center: [-16.0, -12.0],
+                radius: 13.0,
+                strength: 0.85,
+                height_offset: 1.3,
+            },
+            KitBiomeRegion {
+                kind: KitBiome::Meadow,
+                center: [16.0, 4.0],
+                radius: 14.0,
+                strength: 0.8,
+                height_offset: -0.7,
+            },
+            KitBiomeRegion {
+                kind: KitBiome::Meadow,
+                center: [-14.0, 10.0],
+                radius: 11.0,
+                strength: 0.75,
+                height_offset: -0.5,
+            },
+            KitBiomeRegion {
+                kind: KitBiome::MossyHills,
+                center: [7.2, -6.4],
+                radius: 4.2,
+                strength: 0.6,
+                height_offset: 0.35,
+            },
+            KitBiomeRegion {
+                kind: KitBiome::MossyHills,
+                center: [-7.2, 7.0],
+                radius: 4.0,
+                strength: 0.6,
+                height_offset: 0.45,
+            },
+        ],
+        paths: vec![
+            KitTerrainPath {
+                start: [0.0, -8.3],
+                end: [0.0, -18.0],
+                width: 2.4,
+                shoulder: 1.8,
+                depth: 0.12,
+            },
+            KitTerrainPath {
+                start: [8.4, -2.8],
+                end: [15.0, -2.0],
+                width: 1.6,
+                shoulder: 1.2,
+                depth: 0.08,
+            },
+            KitTerrainPath {
+                start: [-8.4, -3.6],
+                end: [-15.0, -5.0],
+                width: 1.5,
+                shoulder: 1.0,
+                depth: 0.08,
+            },
+            KitTerrainPath {
+                start: [0.0, 8.6],
+                end: [2.5, 15.0],
+                width: 2.0,
+                shoulder: 1.5,
+                depth: 0.10,
+            },
+        ],
+        water_level: -2.4,
+    };
+    terrain.validate()?;
+    let ground_y = |x: f32, z: f32| -> f32 { terrain.height_clamped(x, z) - 0.04 };
 
     let mut add = |id: &str,
                    module: KitModuleId,
@@ -1358,22 +2689,21 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
         Some(KitCollider::Sphere { center, radius })
     };
 
-    // ----- Ground: paving grid + moss/grass patches -------------------------
-    let tile = 4.2_f32;
-    for gx in 0..4 {
-        for gz in 0..4 {
-            let x = -6.3 + gx as f32 * tile;
-            let z = -6.3 + gz as f32 * tile;
+    // ----- Foreground/plaza: 3x3 artbook flagstone tiles (12x12 m) -------
+    for gz in 0..3 {
+        for gx in 0..3 {
+            let x = -4.0 + gx as f32 * 4.0;
+            let z = -4.0 + gz as f32 * 4.0;
             add(
                 &format!("paving_{gx}_{gz}"),
-                KitModuleId::ArdenPaving,
+                KitModuleId::ArtbookPaving,
                 [x, 0.0, z],
                 0.0,
                 SceneLayer::Ground,
                 KitParams {
-                    scale: tile / 4.0,
-                    moss: 0.45,
+                    scale: 1.0,
                     variant: ((gx + gz) % 3) as u8,
+                    moss: 0.55,
                     ..KitParams::default()
                 },
                 None,
@@ -1383,7 +2713,7 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     add(
         "moss_center_west",
         KitModuleId::MossPatch,
-        [-6.8, 0.02, 4.6],
+        [-5.1, 0.03, 4.4],
         0.4,
         SceneLayer::Ground,
         KitParams {
@@ -1395,7 +2725,7 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     add(
         "moss_center_east",
         KitModuleId::MossPatch,
-        [6.8, 0.02, -5.0],
+        [5.0, 0.03, -4.4],
         1.1,
         SceneLayer::Ground,
         KitParams {
@@ -1405,229 +2735,54 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
         None,
     )?;
 
-    // ----- Perimeter walls, towers and battlements --------------------------
-    // North wall segments flanking the portal.
-    for (index, x) in [-6.55_f32, -3.85, 3.85, 6.55].into_iter().enumerate() {
-        add(
-            &format!("north_wall_{index}"),
-            KitModuleId::ArdenWall,
-            [x, 0.0, -8.32],
-            0.0,
-            SceneLayer::Structures,
-            KitParams {
-                scale: 0.82,
-                moss: 0.75,
-                variant: (index % 2) as u8,
-                ..KitParams::default()
-            },
-            box_collider([0.0, 1.25, 0.0], [1.72, 1.25, 0.3]),
-        )?;
-    }
-    // South wall (three battlements) with small gaps at corners.
-    for (index, x) in [-5.4_f32, 0.0, 5.4].into_iter().enumerate() {
-        add(
-            &format!("south_wall_{index}"),
-            KitModuleId::ArdenWall,
-            [x, 0.0, 8.32],
-            std::f32::consts::PI,
-            SceneLayer::Structures,
-            KitParams {
-                scale: 1.0,
-                moss: 0.65,
-                variant: (index % 2) as u8,
-                ..KitParams::default()
-            },
-            box_collider([0.0, 1.3, 0.0], [2.0, 1.3, 0.32]),
-        )?;
-    }
-    // West wall (rotated) and east wall segments around the gate.
-    for (index, z) in [-6.0_f32, -2.0, 2.0, 6.0].into_iter().enumerate() {
-        add(
-            &format!("west_wall_{index}"),
-            KitModuleId::ArdenWall,
-            [-8.32, 0.0, z],
-            std::f32::consts::FRAC_PI_2,
-            SceneLayer::Structures,
-            KitParams {
-                scale: 0.95,
-                moss: 0.8,
-                variant: (index % 2) as u8,
-                ..KitParams::default()
-            },
-            box_collider([0.0, 1.25, 0.0], [1.9, 1.25, 0.3]),
-        )?;
-    }
-    for (index, z) in [-6.3_f32, 1.9, 6.1].into_iter().enumerate() {
-        add(
-            &format!("east_wall_{index}"),
-            KitModuleId::ArdenWall,
-            [8.32, 0.0, z],
-            std::f32::consts::FRAC_PI_2,
-            SceneLayer::Structures,
-            KitParams {
-                scale: if index == 1 { 1.05 } else { 0.95 },
-                moss: 0.6,
-                variant: (index % 2) as u8,
-                ..KitParams::default()
-            },
-            box_collider([0.0, 1.25, 0.0], [1.9, 1.25, 0.3]),
-        )?;
-    }
-    // Corner towers with conical slate roofs and weathervanes.
-    let corner_towers = [
-        (-7.75_f32, -7.75_f32),
-        (7.75, -7.75),
-        (-7.75, 7.75),
-        (7.75, 7.75),
-    ];
-    for (index, (x, z)) in corner_towers.into_iter().enumerate() {
-        add(
-            &format!("corner_tower_{index}"),
-            KitModuleId::ArdenTower,
-            [x, 0.0, z],
-            (index as f32) * 0.7,
-            SceneLayer::Structures,
-            KitParams {
-                scale: 1.05,
-                moss: 0.55,
-                ..KitParams::default()
-            },
-            sphere_collider([0.0, 1.1, 0.0], 1.15),
-        )?;
-    }
-    // Background houses outside the walls for depth / Arden silhouette.
-    add(
-        "tavern_backdrop",
-        KitModuleId::ArdenHouse,
-        [-3.4, 0.0, 11.4],
-        std::f32::consts::PI,
-        SceneLayer::Structures,
-        KitParams {
-            scale: 1.15,
-            variant: 2,
-            moss: 0.5,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.8, 0.0], [2.4, 1.8, 1.8]),
-    )?;
-    add(
-        "house_west_backdrop",
-        KitModuleId::ArdenHouse,
-        [-11.2, 0.0, -2.6],
-        std::f32::consts::FRAC_PI_2,
-        SceneLayer::Structures,
-        KitParams {
-            scale: 1.0,
-            variant: 0,
-            moss: 0.4,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "house_east_backdrop",
-        KitModuleId::ArdenHouse,
-        [11.4, 0.0, 3.0],
-        -std::f32::consts::FRAC_PI_2,
-        SceneLayer::Structures,
-        KitParams {
-            scale: 1.0,
-            variant: 1,
-            moss: 0.45,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-
-    // ----- Ancient portal and courtyard centre ------------------------------
+    // ----- Central landmarks: portal, pool, bridge, runes ----------------
     add(
         "ancient_portal",
-        KitModuleId::RuinPortal,
+        KitModuleId::ArtbookPortal,
         c::PORTAL_POS,
         0.0,
         SceneLayer::Interactive,
         KitParams {
             scale: 1.0,
-            moss: 0.65,
-            glow: 1.15,
+            moss: 0.7,
+            glow: 1.1,
             ..KitParams::default()
         },
         None,
     )?;
     add(
         "mirror_pool",
-        KitModuleId::ArdenPool,
+        KitModuleId::ArtbookPool,
         c::POOL_CENTER,
         0.0,
         SceneLayer::Interactive,
         KitParams {
             scale: 1.0,
-            moss: 0.35,
-            glow: 1.1,
+            moss: 0.4,
+            glow: 1.0,
             ..KitParams::default()
         },
         sphere_collider([0.0, 0.15, 0.0], 1.6),
     )?;
     add(
         "pool_bridge_north",
-        KitModuleId::ArdenBridge,
+        KitModuleId::ArtbookBridge,
         [0.0, 0.0, -6.15],
         0.0,
         SceneLayer::Structures,
         KitParams {
             scale: 0.72,
-            moss: 0.6,
+            moss: 0.65,
             ..KitParams::default()
         },
         box_collider([0.0, 0.45, 0.0], [1.8, 0.45, 0.55]),
     )?;
-    add(
-        "portal_steps_left",
-        KitModuleId::ArdenStairs,
-        [-3.6, 0.0, -6.75],
-        0.0,
-        SceneLayer::Structures,
-        KitParams {
-            scale: 0.7,
-            moss: 0.5,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "portal_steps_right",
-        KitModuleId::ArdenStairs,
-        [3.6, 0.0, -6.75],
-        0.0,
-        SceneLayer::Structures,
-        KitParams {
-            scale: 0.7,
-            moss: 0.5,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "gatestone_arch_north",
-        KitModuleId::ArdenArch,
-        [-6.9, 0.0, -7.75],
-        0.0,
-        SceneLayer::Structures,
-        KitParams {
-            scale: 0.8,
-            moss: 0.7,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-
-    // Rune stones.
     for (index, pos) in c::RUNE_POS.into_iter().enumerate() {
         add(
             &format!("rune_stone_{index}"),
-            KitModuleId::ArdenRuneStone,
+            KitModuleId::ArtbookRuneStone,
             pos,
-            index as f32 * 0.5,
+            index as f32 * 0.55,
             SceneLayer::Interactive,
             KitParams {
                 glow: 1.0,
@@ -1637,16 +2792,17 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
             box_collider([0.0, 0.9, 0.0], [0.32, 0.9, 0.32]),
         )?;
     }
-    // Gate + lever + balcony on the east wall.
+
+    // ----- Gatehouse, lever, balcony (east side) -------------------------
     add(
         "heavy_gate",
-        KitModuleId::ArdenGate,
+        KitModuleId::ArtbookGate,
         c::GATE_POS,
         std::f32::consts::FRAC_PI_2,
         SceneLayer::Interactive,
         KitParams {
-            scale: 0.9,
-            moss: 0.5,
+            scale: 0.86,
+            moss: 0.55,
             ..KitParams::default()
         },
         box_collider([0.0, 1.3, 0.0], [1.45, 1.3, 0.25]),
@@ -1667,18 +2823,19 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     )?;
     add(
         "boost_balcony",
-        KitModuleId::ArdenBalcony,
+        KitModuleId::ArtbookBalcony,
         c::BALCONY_POS,
         -std::f32::consts::FRAC_PI_2,
         SceneLayer::Interactive,
         KitParams {
-            scale: 0.95,
-            moss: 0.4,
+            scale: 0.9,
+            moss: 0.45,
             ..KitParams::default()
         },
         box_collider([0.0, 1.1, 0.0], [1.2, 1.1, 1.25]),
     )?;
-    // Cat flap flush with the west wall.
+
+    // ----- Lior corner and cat nook (west side) --------------------------
     add(
         "cat_flap",
         KitModuleId::LiorCatFlap,
@@ -1692,7 +2849,34 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
         },
         None,
     )?;
-    // Resonance bell in the Lior corner.
+    add(
+        "lior_cat_nook",
+        KitModuleId::LiorCatNook,
+        c::CAT_NOOK_POS,
+        c::CAT_NOOK_YAW,
+        SceneLayer::Interactive,
+        KitParams {
+            scale: 1.0,
+            moss: 0.75,
+            glow: 1.15,
+            ..KitParams::default()
+        },
+        None,
+    )?;
+    add(
+        "cat_latch_bar",
+        KitModuleId::LiorCatLatch,
+        c::CAT_LATCH_POS,
+        c::CAT_NOOK_YAW,
+        SceneLayer::Interactive,
+        KitParams {
+            scale: 1.0,
+            moss: 0.5,
+            glow: 1.15,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.34, 0.02], [0.24, 0.32, 0.08]),
+    )?;
     add(
         "resonance_bell",
         KitModuleId::LiorBell,
@@ -1706,8 +2890,255 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
         },
         sphere_collider([0.0, 0.7, 0.0], 0.5),
     )?;
+    add(
+        "lior_crystal_cluster",
+        KitModuleId::LiorCrystalCluster,
+        c::CRYSTAL_CENTER,
+        0.3,
+        SceneLayer::Nature,
+        KitParams {
+            scale: 1.05,
+            variant: 1,
+            glow: 1.2,
+            ..KitParams::default()
+        },
+        sphere_collider([0.0, 0.7, 0.0], 0.75),
+    )?;
+    add(
+        "lior_root_arch",
+        KitModuleId::LiorRootArch,
+        [-4.0, 0.0, -4.3],
+        0.75,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.85,
+            moss: 0.7,
+            glow: 1.0,
+            ..KitParams::default()
+        },
+        None,
+    )?;
+    add(
+        "lior_root_tree",
+        KitModuleId::LiorRootTree,
+        [-7.4, 0.0, 0.2],
+        0.0,
+        SceneLayer::Nature,
+        KitParams {
+            scale: 0.78,
+            variant: 1,
+            moss: 0.7,
+            glow: 1.1,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 1.4, 0.0], [0.32, 1.4, 0.32]),
+    )?;
+    add(
+        "lior_gallery",
+        KitModuleId::LiorGallery,
+        [-5.6, 0.0, 0.4],
+        0.65,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.68,
+            moss: 0.6,
+            glow: 1.0,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 1.05, 0.0], [1.08, 1.05, 0.56]),
+    )?;
+    add(
+        "lior_cat_steps",
+        KitModuleId::LiorCatSteps,
+        [-4.6, 0.0, -1.4],
+        0.85,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.75,
+            ..KitParams::default()
+        },
+        None,
+    )?;
+    add(
+        "lior_hanging_lantern",
+        KitModuleId::LiorHangingLantern,
+        [-4.0, 0.0, -2.4],
+        0.2,
+        SceneLayer::Decor,
+        KitParams {
+            scale: 0.95,
+            glow: 1.1,
+            ..KitParams::default()
+        },
+        None,
+    )?;
+    add(
+        "lior_potion_shop",
+        KitModuleId::LiorPotionShop,
+        [-5.6, 0.0, 2.4],
+        -0.35,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.66,
+            moss: 0.5,
+            glow: 1.1,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 1.0, 0.0], [1.1, 1.0, 0.68]),
+    )?;
+    add(
+        "lior_cat_house",
+        KitModuleId::LiorCatHouse,
+        [-7.2, 0.0, 4.4],
+        0.95,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.55,
+            moss: 0.6,
+            glow: 1.0,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 1.85, 0.0], [0.98, 1.85, 0.8]),
+    )?;
 
-    // ----- Braziers / torches / lamps ---------------------------------------
+    // ----- Forge (left/rear) and market (right/rear) zones ---------------
+    add(
+        "forge_armory",
+        KitModuleId::ArtbookForge,
+        c::FORGE_POS,
+        std::f32::consts::PI,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.92,
+            moss: 0.35,
+            glow: 1.1,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 1.15, 0.0], [1.3, 1.15, 0.85]),
+    )?;
+    add(
+        "market_stall",
+        KitModuleId::ArtbookMarket,
+        [5.2, 0.0, 4.8],
+        -2.65,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.78,
+            variant: 0,
+            moss: 0.3,
+            glow: 1.0,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 1.15, 0.0], [1.35, 1.15, 0.92]),
+    )?;
+    add(
+        "market_signpost",
+        KitModuleId::ArdenSignpost,
+        [3.1, 0.0, 5.8],
+        0.55,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.78,
+            moss: 0.3,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 1.1, 0.0], [0.18, 1.1, 0.18]),
+    )?;
+    add(
+        "training_dummy",
+        KitModuleId::ArdenTrainingDummy,
+        [-2.8, 0.0, 5.3],
+        0.6,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.9,
+            variant: 0,
+            moss: 0.2,
+            ..KitParams::default()
+        },
+        sphere_collider([0.0, 0.85, 0.0], 0.34),
+    )?;
+    add(
+        "courtyard_cart",
+        KitModuleId::ArdenCart,
+        [3.4, 0.0, 7.2],
+        0.55,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.68,
+            moss: 0.4,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.5, 0.0], [1.0, 0.5, 0.6]),
+    )?;
+    add(
+        "crate_stack",
+        KitModuleId::ArdenCrate,
+        [6.2, 0.0, 5.8],
+        0.3,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.82,
+            moss: 0.35,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.42, 0.0], [0.6, 0.42, 0.52]),
+    )?;
+    add(
+        "barrel_stack",
+        KitModuleId::ArdenBarrel,
+        [5.3, 0.0, 6.4],
+        0.8,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.82,
+            moss: 0.2,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.38, 0.0], [0.55, 0.38, 0.52]),
+    )?;
+    add(
+        "cat_statue",
+        KitModuleId::ArdenCatStatue,
+        [-3.8, 0.0, 1.5],
+        -0.85,
+        SceneLayer::Decor,
+        KitParams {
+            scale: 0.78,
+            moss: 0.35,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.42, 0.0], [0.42, 0.42, 0.42]),
+    )?;
+    add(
+        "arden_well",
+        KitModuleId::ArdenWell,
+        [7.3, ground_y(7.3, 7.5), 7.5],
+        0.5,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.82,
+            moss: 0.6,
+            ..KitParams::default()
+        },
+        sphere_collider([0.0, 0.55, 0.0], 0.65),
+    )?;
+    add(
+        "arden_fountain",
+        KitModuleId::ArtbookPool,
+        [6.4, 0.0, -6.0],
+        0.4,
+        SceneLayer::Props,
+        KitParams {
+            scale: 0.42,
+            moss: 0.4,
+            glow: 0.9,
+            ..KitParams::default()
+        },
+        sphere_collider([0.0, 0.2, 0.0], 0.82),
+    )?;
+
+    // ----- Light accents: braziers, portal torches, lamp posts ----------
     for (index, pos) in c::BRAZIERS.into_iter().enumerate() {
         add(
             &format!("brazier_{index}"),
@@ -1716,11 +3147,11 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
             0.25 * index as f32,
             SceneLayer::Props,
             KitParams {
-                scale: 1.0,
-                glow: 1.15,
+                scale: 0.92,
+                glow: 1.05,
                 ..KitParams::default()
             },
-            box_collider([0.0, 0.5, 0.0], [0.4, 0.5, 0.4]),
+            box_collider([0.0, 0.45, 0.0], [0.38, 0.45, 0.38]),
         )?;
     }
     for (index, pos) in c::TORCHES.into_iter().enumerate() {
@@ -1731,18 +3162,18 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
             0.0,
             SceneLayer::Decor,
             KitParams {
-                scale: 1.05,
-                glow: 1.15,
+                scale: 1.0,
+                glow: 1.05,
                 ..KitParams::default()
             },
             None,
         )?;
     }
     for (index, (x, z, yaw)) in [
-        (-7.2_f32, 5.2_f32, 0.6_f32),
-        (7.1, 5.4, -0.6),
-        (7.1, -5.4, -2.3),
-        (-2.2, 6.2, 0.2),
+        (-4.4_f32, -5.6_f32, 0.3_f32),
+        (4.4, -5.6, -0.3),
+        (-3.4, 4.4, 0.2),
+        (4.0, 2.8, -0.2),
     ]
     .into_iter()
     .enumerate()
@@ -1754,459 +3185,396 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
             yaw,
             SceneLayer::Decor,
             KitParams {
-                scale: 1.0,
-                glow: 1.05,
+                scale: 0.95,
+                glow: 1.0,
                 ..KitParams::default()
             },
-            box_collider([0.0, 1.2, 0.0], [0.14, 1.2, 0.14]),
+            box_collider([0.0, 1.15, 0.0], [0.13, 1.15, 0.13]),
         )?;
     }
 
-    // ----- Market corner, forge/armory, props -------------------------------
+    // ----- Open perimeter: low ruined walls, arches, terraces ------------
+    // West side leaves wide openings around the cat nook and Lior corner.
     add(
-        "market_stall",
-        KitModuleId::ArdenMarketStall,
-        c::MARKET_POS,
-        0.38,
-        SceneLayer::Props,
-        KitParams {
-            scale: 1.0,
-            variant: 0,
-            moss: 0.3,
-            glow: 1.0,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.2, 0.0], [1.7, 1.2, 1.15]),
-    )?;
-    add(
-        "market_signpost",
-        KitModuleId::ArdenSignpost,
-        [-4.9, 0.0, 5.1],
-        0.7,
-        SceneLayer::Props,
-        KitParams {
-            scale: 0.95,
-            moss: 0.3,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.3, 0.0], [0.2, 1.3, 0.2]),
-    )?;
-    add(
-        "forge_armory",
-        KitModuleId::ArdenForge,
-        c::FORGE_POS,
-        std::f32::consts::PI,
-        SceneLayer::Props,
-        KitParams {
-            scale: 1.05,
-            moss: 0.35,
-            glow: 1.2,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.2, 0.0], [1.35, 1.2, 0.8]),
-    )?;
-    add(
-        "weapon_rack",
-        KitModuleId::ArdenWeaponRack,
-        [6.7, 0.0, 2.6],
-        -2.2,
-        SceneLayer::Props,
-        KitParams {
-            scale: 0.95,
-            moss: 0.2,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.8, 0.0], [0.9, 0.8, 0.25]),
-    )?;
-    add(
-        "training_dummy",
-        KitModuleId::ArdenTrainingDummy,
-        [3.0, 0.0, 5.2],
-        0.6,
-        SceneLayer::Props,
-        KitParams {
-            scale: 1.0,
-            variant: 0,
-            moss: 0.2,
-            ..KitParams::default()
-        },
-        sphere_collider([0.0, 0.9, 0.0], 0.35),
-    )?;
-    add(
-        "courtyard_cart",
-        KitModuleId::ArdenCart,
-        [-3.1, 0.0, 6.5],
-        0.45,
-        SceneLayer::Props,
-        KitParams {
-            scale: 0.9,
-            moss: 0.4,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.55, 0.0], [1.1, 0.55, 0.65]),
-    )?;
-    add(
-        "crate_stack",
-        KitModuleId::ArdenCrate,
-        [5.3, 0.0, 5.9],
-        0.3,
-        SceneLayer::Props,
-        KitParams {
-            scale: 1.0,
-            moss: 0.35,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.5, 0.0], [0.7, 0.5, 0.6]),
-    )?;
-    add(
-        "barrel_stack",
-        KitModuleId::ArdenBarrel,
-        [4.3, 0.0, 6.4],
-        0.8,
-        SceneLayer::Props,
-        KitParams {
-            scale: 1.0,
-            moss: 0.2,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.45, 0.0], [0.65, 0.45, 0.6]),
-    )?;
-    add(
-        "cat_statue",
-        KitModuleId::ArdenCatStatue,
-        [2.5, 0.0, 4.4],
-        -0.85,
-        SceneLayer::Decor,
-        KitParams {
-            scale: 0.95,
-            moss: 0.35,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.5, 0.0], [0.5, 0.5, 0.5]),
-    )?;
-    add(
-        "arden_well",
-        KitModuleId::ArdenWell,
-        [-5.5, 0.0, 6.1],
-        0.5,
-        SceneLayer::Props,
-        KitParams {
-            scale: 0.95,
-            moss: 0.6,
-            ..KitParams::default()
-        },
-        sphere_collider([0.0, 0.6, 0.0], 0.75),
-    )?;
-    add(
-        "arden_fountain",
-        KitModuleId::ArdenFountain,
-        [6.2, 0.0, -6.4],
-        0.9,
-        SceneLayer::Props,
-        KitParams {
-            scale: 0.82,
-            moss: 0.4,
-            glow: 1.0,
-            ..KitParams::default()
-        },
-        sphere_collider([0.0, 0.6, 0.0], 1.15),
-    )?;
-    // Arden banners on the north wall and near the gate.
-    add(
-        "banner_arden_north_west",
-        KitModuleId::ArdenBanner,
-        [-6.6, 0.0, -8.0],
-        0.0,
-        SceneLayer::Decor,
-        KitParams {
-            scale: 1.0,
-            moss: 0.2,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "banner_arden_north_east",
-        KitModuleId::ArdenBanner,
-        [6.6, 0.0, -8.0],
-        0.0,
-        SceneLayer::Decor,
-        KitParams {
-            scale: 1.0,
-            moss: 0.2,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "banner_arden_south",
-        KitModuleId::ArdenBanner,
-        [1.6, 0.0, 8.0],
-        std::f32::consts::PI,
-        SceneLayer::Decor,
-        KitParams {
-            scale: 1.0,
-            moss: 0.2,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "banner_arden_east",
-        KitModuleId::ArdenBanner,
-        [7.95, 0.0, -0.4],
-        -std::f32::consts::FRAC_PI_2,
-        SceneLayer::Decor,
-        KitParams {
-            scale: 0.95,
-            moss: 0.2,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-
-    // ----- Lior corner -------------------------------------------------------
-    add(
-        "lior_crystal_cluster",
-        KitModuleId::LiorCrystalCluster,
-        c::CRYSTAL_CENTER,
-        0.3,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 1.15,
-            variant: 1,
-            glow: 1.2,
-            ..KitParams::default()
-        },
-        sphere_collider([0.0, 0.7, 0.0], 0.75),
-    )?;
-    add(
-        "lior_root_arch",
-        KitModuleId::LiorRootArch,
-        [-4.4, 0.0, -3.1],
-        0.75,
+        "west_ruin_wall_n",
+        KitModuleId::ArtbookWall,
+        [-8.45, 0.0, -6.4],
+        std::f32::consts::FRAC_PI_2,
         SceneLayer::Structures,
         KitParams {
             scale: 0.95,
-            moss: 0.7,
-            glow: 1.0,
+            variant: 0,
+            moss: 0.8,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.65, 0.0], [1.9, 0.65, 0.34]),
+    )?;
+    add(
+        "west_ruin_wall_s",
+        KitModuleId::ArtbookWall,
+        [-8.45, 0.0, 1.2],
+        std::f32::consts::FRAC_PI_2,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 1.0,
+            variant: 1,
+            moss: 0.75,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.85, 0.0], [1.9, 0.85, 0.34]),
+    )?;
+    add(
+        "west_ruin_wall_far",
+        KitModuleId::ArtbookWall,
+        [-8.45, ground_y(-8.45, 6.6), 6.6],
+        std::f32::consts::FRAC_PI_2,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.8,
+            variant: 2,
+            moss: 0.85,
             ..KitParams::default()
         },
         None,
     )?;
+    // East side frames the gatehouse and opens to the eastern valley.
     add(
-        "lior_root_tree",
-        KitModuleId::LiorRootTree,
-        [-7.0, 0.0, 1.8],
-        0.0,
-        SceneLayer::Nature,
+        "east_gate_wall_n",
+        KitModuleId::ArtbookWall,
+        [8.45, 0.0, -5.8],
+        std::f32::consts::FRAC_PI_2,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.95,
+            variant: 0,
+            moss: 0.6,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.65, 0.0], [1.9, 0.65, 0.34]),
+    )?;
+    add(
+        "east_gate_wall_s",
+        KitModuleId::ArtbookWall,
+        [8.45, 0.0, -0.2],
+        std::f32::consts::FRAC_PI_2,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.9,
+            variant: 1,
+            moss: 0.6,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.78, 0.0], [1.7, 0.78, 0.34]),
+    )?;
+    add(
+        "east_wall_far_s",
+        KitModuleId::ArtbookWall,
+        [8.45, ground_y(8.45, 5.8), 5.8],
+        std::f32::consts::FRAC_PI_2,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.8,
+            variant: 0,
+            moss: 0.7,
+            ..KitParams::default()
+        },
+        None,
+    )?;
+    // South side behind spawn: low walls with a central vista gap.
+    add(
+        "south_wall_w",
+        KitModuleId::ArtbookWall,
+        [-5.6, 0.0, 8.5],
+        std::f32::consts::PI,
+        SceneLayer::Structures,
         KitParams {
             scale: 0.85,
             variant: 1,
-            moss: 0.7,
-            glow: 1.1,
+            moss: 0.75,
             ..KitParams::default()
         },
-        box_collider([0.0, 1.5, 0.0], [0.35, 1.5, 0.35]),
+        box_collider([0.0, 0.75, 0.0], [1.6, 0.75, 0.32]),
     )?;
     add(
-        "lior_cat_house",
-        KitModuleId::LiorCatHouse,
-        [-6.9, 0.0, 4.2],
-        0.95,
+        "south_wall_e",
+        KitModuleId::ArtbookWall,
+        [5.6, 0.0, 8.5],
+        std::f32::consts::PI,
         SceneLayer::Structures,
+        KitParams {
+            scale: 0.85,
+            variant: 0,
+            moss: 0.75,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.65, 0.0], [1.6, 0.65, 0.32]),
+    )?;
+    // ARTBOOK-001: keep only the central portal as an arch silhouette.
+    // Ruins and terraces integrated into the hills (no extra arches).
+    add(
+        "ruin_wall_se",
+        KitModuleId::ArtbookWall,
+        [6.7, ground_y(6.7, 7.3), 7.3],
+        -0.55,
+        SceneLayer::Nature,
         KitParams {
             scale: 0.62,
-            moss: 0.6,
-            glow: 1.0,
+            variant: 1,
+            moss: 0.9,
             ..KitParams::default()
         },
-        box_collider([0.0, 2.1, 0.0], [1.1, 2.1, 0.9]),
+        box_collider([0.0, 0.55, 0.0], [1.1, 0.55, 0.36]),
     )?;
     add(
-        "lior_gallery",
-        KitModuleId::LiorGallery,
-        [-5.5, 0.0, 0.6],
-        0.65,
-        SceneLayer::Structures,
+        "ruin_wall_south",
+        KitModuleId::ArtbookWall,
+        [2.9, ground_y(2.9, 8.15), 8.15],
+        0.15,
+        SceneLayer::Nature,
         KitParams {
-            scale: 0.8,
-            moss: 0.6,
-            glow: 1.0,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.2, 0.0], [1.25, 1.2, 0.65]),
-    )?;
-    add(
-        "lior_cat_steps",
-        KitModuleId::LiorCatSteps,
-        [-4.25, 0.0, -0.7],
-        0.85,
-        SceneLayer::Structures,
-        KitParams {
-            scale: 0.8,
+            scale: 0.7,
+            variant: 2,
+            moss: 0.9,
             ..KitParams::default()
         },
         None,
     )?;
     add(
-        "lior_hanging_lantern",
-        KitModuleId::LiorHangingLantern,
-        [-4.0, 0.0, -1.9],
-        0.2,
-        SceneLayer::Decor,
+        "ruin_bridge_east",
+        KitModuleId::ArtbookBridge,
+        [10.8, ground_y(10.8, -4.5), -4.5],
+        std::f32::consts::FRAC_PI_2,
+        SceneLayer::Nature,
         KitParams {
-            scale: 1.0,
-            glow: 1.1,
+            scale: 0.85,
+            moss: 0.85,
             ..KitParams::default()
         },
         None,
     )?;
     add(
-        "lior_potion_shop",
-        KitModuleId::LiorPotionShop,
-        [-5.7, 0.0, 3.3],
+        "arden_terrace_south",
+        KitModuleId::ArtbookTerrace,
+        [4.4, ground_y(4.4, 7.4) - 0.12, 7.4],
+        0.25,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.72,
+            moss: 0.8,
+            ..KitParams::default()
+        },
+        box_collider([0.0, 0.38, 0.0], [1.22, 0.38, 0.9]),
+    )?;
+    add(
+        "arden_terrace_west",
+        KitModuleId::ArtbookTerrace,
+        [-8.8, ground_y(-8.8, 8.0) - 0.12, 8.0],
         -0.35,
-        SceneLayer::Props,
+        SceneLayer::Structures,
+        KitParams {
+            scale: 0.68,
+            moss: 0.85,
+            ..KitParams::default()
+        },
+        None,
+    )?;
+    add(
+        "terrace_vista_w",
+        KitModuleId::ArtbookTerrace,
+        [-7.6, ground_y(-7.6, -10.8) - 0.15, -10.8],
+        0.35,
+        SceneLayer::Nature,
         KitParams {
             scale: 0.78,
-            moss: 0.5,
-            glow: 1.1,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.1, 0.0], [1.3, 1.1, 0.8]),
-    )?;
-    add(
-        "banner_lior_west",
-        KitModuleId::LiorBanner,
-        [-8.0, 0.0, 2.9],
-        std::f32::consts::FRAC_PI_2,
-        SceneLayer::Decor,
-        KitParams {
-            scale: 0.95,
-            moss: 0.2,
-            glow: 1.0,
+            moss: 0.85,
             ..KitParams::default()
         },
         None,
     )?;
     add(
-        "banner_lior_south",
-        KitModuleId::LiorBanner,
-        [-1.4, 0.0, 8.0],
-        std::f32::consts::PI,
-        SceneLayer::Decor,
+        "terrace_vista_e",
+        KitModuleId::ArtbookTerrace,
+        [7.8, ground_y(7.8, -11.2) - 0.15, -11.2],
+        -0.3,
+        SceneLayer::Nature,
         KitParams {
-            scale: 0.95,
-            moss: 0.2,
-            glow: 1.0,
+            scale: 0.78,
+            moss: 0.85,
             ..KitParams::default()
         },
         None,
     )?;
 
-    // ----- Nature ------------------------------------------------------------
-    add(
-        "tree_pink_sw",
-        KitModuleId::TreePink,
-        [6.6, 0.0, 6.9],
-        0.4,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 1.0,
-            variant: 0,
-            moss: 0.6,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.4, 0.0], [0.32, 1.4, 0.32]),
-    )?;
-    add(
-        "tree_gold_nw",
-        KitModuleId::TreeGold,
-        [-7.5, 0.0, -6.8],
-        1.2,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 0.95,
-            variant: 1,
-            moss: 0.6,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 1.4, 0.0], [0.32, 1.4, 0.32]),
-    )?;
-    add(
-        "tree_spruce_east",
-        KitModuleId::TreeSpruce,
-        [10.0, 0.0, 6.6],
-        0.0,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 1.15,
-            variant: 0,
-            moss: 0.5,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "tree_birch_west",
-        KitModuleId::TreeBirch,
-        [-10.2, 0.0, 4.0],
-        0.5,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 1.0,
-            variant: 1,
-            moss: 0.5,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "tree_pink_south",
-        KitModuleId::TreePink,
-        [0.8, 0.0, 10.6],
-        1.7,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 1.05,
-            variant: 2,
-            moss: 0.6,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "tree_gold_south_east",
-        KitModuleId::TreeGold,
-        [8.8, 0.0, 8.8],
-        2.4,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 0.95,
-            variant: 2,
-            moss: 0.5,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    let bushes = [
-        (-6.0_f32, 6.9_f32),
-        (5.3, 7.3),
-        (6.9, -3.4),
-        (-6.7, -5.4),
-        (2.2, -7.3),
-        (-1.9, -7.2),
-    ];
-    for (index, (x, z)) in bushes.into_iter().enumerate() {
+    // ----- Midground/background architecture silhouettes -----------------
+    for (id, x, z, yaw, scale, variant) in [
+        ("house_tavern", 7.0_f32, -15.2_f32, 0.15_f32, 1.05_f32, 2_u8),
+        ("house_west", -7.6, -15.8, -0.2, 0.98, 0),
+        (
+            "house_east_far",
+            15.6,
+            -10.4,
+            -std::f32::consts::FRAC_PI_2,
+            0.92,
+            1,
+        ),
+        ("house_south_far", 11.2, 11.4, std::f32::consts::PI, 0.9, 0),
+    ] {
+        add(
+            id,
+            KitModuleId::ArtbookHouse,
+            [x, ground_y(x, z), z],
+            yaw,
+            SceneLayer::Structures,
+            KitParams {
+                scale,
+                variant,
+                moss: 0.45,
+                ..KitParams::default()
+            },
+            None,
+        )?;
+    }
+    for (id, x, z, yaw, scale) in [
+        ("tower_west", -12.4_f32, -9.2_f32, 0.3_f32, 0.82_f32),
+        ("tower_east", 12.8, -9.4, -0.25, 0.88),
+        ("vista_tower_n", -2.2, -24.5, 0.5, 1.15),
+        ("vista_tower_ne", 10.6, -22.8, -0.4, 1.05),
+    ] {
+        add(
+            id,
+            KitModuleId::ArtbookTower,
+            [x, ground_y(x, z), z],
+            yaw,
+            SceneLayer::Structures,
+            KitParams {
+                scale,
+                moss: 0.55,
+                glow: 0.75,
+                ..KitParams::default()
+            },
+            None,
+        )?;
+    }
+
+    // ----- Nature: curated silhouettes and low scatter near edges --------
+    for (id, x, z, yaw, scale, variant, module) in [
+        (
+            "tree_pink_sw",
+            9.0_f32,
+            9.0_f32,
+            0.4_f32,
+            0.95_f32,
+            0_u8,
+            KitModuleId::TreePink,
+        ),
+        (
+            "tree_gold_nw",
+            -8.2,
+            -7.4,
+            1.2,
+            0.9,
+            1,
+            KitModuleId::TreeGold,
+        ),
+        (
+            "tree_spruce_east",
+            10.6,
+            6.2,
+            0.0,
+            1.0,
+            0,
+            KitModuleId::TreeSpruce,
+        ),
+        (
+            "tree_birch_west",
+            -10.6,
+            3.2,
+            0.5,
+            0.95,
+            1,
+            KitModuleId::TreeBirch,
+        ),
+        (
+            "tree_pink_south",
+            1.6,
+            11.7,
+            1.7,
+            1.0,
+            2,
+            KitModuleId::TreePink,
+        ),
+        (
+            "tree_gold_south_east",
+            11.4,
+            11.5,
+            2.4,
+            0.9,
+            2,
+            KitModuleId::TreeGold,
+        ),
+        (
+            "vista_tree_nw",
+            -11.6,
+            -16.6,
+            0.3,
+            1.15,
+            0,
+            KitModuleId::TreeSpruce,
+        ),
+        (
+            "vista_tree_ne",
+            11.9,
+            -14.9,
+            1.1,
+            1.2,
+            0,
+            KitModuleId::TreeSpruce,
+        ),
+        (
+            "vista_tree_n",
+            0.6,
+            -23.0,
+            0.6,
+            1.1,
+            1,
+            KitModuleId::TreeGold,
+        ),
+    ] {
+        add(
+            id,
+            module,
+            [x, ground_y(x, z), z],
+            yaw,
+            SceneLayer::Nature,
+            KitParams {
+                scale,
+                variant,
+                moss: 0.6,
+                ..KitParams::default()
+            },
+            if id == "tree_pink_sw" {
+                box_collider([0.0, 1.3, 0.0], [0.3, 1.3, 0.3])
+            } else {
+                None
+            },
+        )?;
+    }
+    for (index, (x, z, scale)) in [
+        (-7.8_f32, 6.4_f32, 0.8_f32),
+        (8.0, 3.0, 0.82),
+        (2.6, -10.4, 0.78),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         add(
             &format!("bush_{index}"),
             KitModuleId::Bush,
-            [x, 0.0, z],
+            [x, ground_y(x, z), z],
             index as f32 * 0.8,
             SceneLayer::Nature,
             KitParams {
-                scale: 0.8 + (index % 3) as f32 * 0.1,
+                scale,
                 variant: (index % 3) as u8,
                 moss: 0.7,
                 ..KitParams::default()
@@ -2214,113 +3582,58 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
             None,
         )?;
     }
-    let flower_spots = [
-        [-7.3_f32, 0.0, 3.1_f32],
-        [-3.6, 0.0, 7.4],
-        [3.9, 0.0, 7.4],
-        [7.5, 0.0, -4.3],
-        [-2.2, 0.0, -7.2],
-        [2.0, 0.0, -7.3],
-    ];
-    for (index, pos) in flower_spots.into_iter().enumerate() {
+    for (index, (x, z, scale, module)) in [
+        (-6.8_f32, 2.4_f32, 0.85_f32, KitModuleId::Flowers),
+        (4.2, -9.4, 0.9, KitModuleId::Flowers),
+        (-6.8, 6.9, 1.0, KitModuleId::GrassTuft),
+        (7.8, -8.2, 1.0, KitModuleId::GrassTuft),
+        (-7.4, -5.4, 0.85, KitModuleId::Mushrooms),
+        (7.0, 8.6, 0.85, KitModuleId::Mushrooms),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = match module {
+            KitModuleId::Flowers => format!("flowers_{index}"),
+            KitModuleId::GrassTuft => format!("grass_{index}"),
+            _ => format!("mushrooms_{index}"),
+        };
         add(
-            &format!("flowers_{index}"),
-            KitModuleId::Flowers,
-            pos,
+            &id,
+            module,
+            [x, ground_y(x, z), z],
             index as f32 * 0.7,
             SceneLayer::Nature,
             KitParams {
-                scale: 0.85 + (index % 2) as f32 * 0.15,
-                glow: 0.8,
-                ..KitParams::default()
-            },
-            None,
-        )?;
-    }
-    let grass_spots = [
-        [-7.6_f32, 0.0, 1.2_f32],
-        [3.4, 0.0, 7.8],
-        [-5.9, 0.0, 7.2],
-        [7.7, 0.0, -6.9],
-        [-7.7, 0.0, -5.3],
-        [1.8, 0.0, 7.8],
-    ];
-    for (index, pos) in grass_spots.into_iter().enumerate() {
-        add(
-            &format!("grass_{index}"),
-            KitModuleId::GrassTuft,
-            pos,
-            index as f32 * 0.9,
-            SceneLayer::Nature,
-            KitParams {
-                scale: 1.0,
+                scale,
                 variant: (index % 3) as u8,
-                ..KitParams::default()
-            },
-            None,
-        )?;
-    }
-    let mushroom_spots = [
-        [-7.3_f32, 0.0, -4.2_f32],
-        [-5.6, 0.0, -6.5],
-        [7.1, 0.0, 7.0],
-    ];
-    for (index, pos) in mushroom_spots.into_iter().enumerate() {
-        add(
-            &format!("mushrooms_{index}"),
-            KitModuleId::Mushrooms,
-            pos,
-            index as f32,
-            SceneLayer::Nature,
-            KitParams {
-                scale: 0.85,
-                glow: 1.0,
-                ..KitParams::default()
-            },
-            None,
-        )?;
-    }
-    let fern_spots = [
-        [-7.2_f32, 0.0, -2.9_f32],
-        [6.9, 0.0, -7.1],
-        [-6.8, 0.0, 5.3],
-    ];
-    for (index, pos) in fern_spots.into_iter().enumerate() {
-        add(
-            &format!("fern_{index}"),
-            KitModuleId::Fern,
-            pos,
-            index as f32 * 1.1,
-            SceneLayer::Nature,
-            KitParams {
-                scale: 0.9,
+                glow: 0.9,
                 ..KitParams::default()
             },
             None,
         )?;
     }
     add(
-        "ivy_west_wall",
-        KitModuleId::Ivy,
-        [-8.0, 0.2, -0.8],
-        std::f32::consts::FRAC_PI_2,
+        "fern_0",
+        KitModuleId::Fern,
+        [-8.8, ground_y(-8.8, -8.8), -8.8],
+        0.4,
         SceneLayer::Nature,
         KitParams {
             scale: 0.9,
-            moss: 0.8,
             ..KitParams::default()
         },
         None,
     )?;
     add(
-        "ivy_south_wall",
+        "ivy_west_wall",
         KitModuleId::Ivy,
-        [-2.2, 0.2, 8.05],
-        std::f32::consts::PI,
+        [-8.32, 0.05, -6.4],
+        std::f32::consts::FRAC_PI_2,
         SceneLayer::Nature,
         KitParams {
-            scale: 0.85,
-            moss: 0.8,
+            scale: 0.8,
+            moss: 0.85,
             ..KitParams::default()
         },
         None,
@@ -2328,25 +3641,12 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     add(
         "vines_arch",
         KitModuleId::Vines,
-        [-6.9, 0.0, -7.5],
+        [-6.6, ground_y(-6.6, -8.0), -8.0],
         0.0,
         SceneLayer::Nature,
         KitParams {
-            scale: 0.8,
-            moss: 0.6,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "rock_small_a",
-        KitModuleId::RockSmall,
-        [7.3, 0.0, 4.3],
-        0.5,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 0.8,
-            moss: 0.6,
+            scale: 0.75,
+            moss: 0.65,
             ..KitParams::default()
         },
         None,
@@ -2354,98 +3654,412 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     add(
         "rock_large_a",
         KitModuleId::RockLarge,
-        [-7.4, 0.0, -7.2],
+        [-9.4, ground_y(-9.4, -9.8), -9.8],
         1.1,
         SceneLayer::Nature,
         KitParams {
-            scale: 0.7,
-            moss: 0.7,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-    add(
-        "rock_small_b",
-        KitModuleId::RockSmall,
-        [-6.2, 0.0, 7.4],
-        2.1,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 0.65,
-            moss: 0.6,
-            ..KitParams::default()
-        },
-        None,
-    )?;
-
-    // ----- Ruins -------------------------------------------------------------
-    add(
-        "ruin_arch_se",
-        KitModuleId::RuinArch,
-        [6.6, 0.0, 7.4],
-        -2.3,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 0.95,
-            moss: 0.8,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.9, 0.0], [1.4, 0.9, 0.35]),
-    )?;
-    add(
-        "ruin_wall_south",
-        KitModuleId::RuinWall,
-        [-2.8, 0.0, 7.9],
-        -0.2,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 1.0,
-            moss: 0.85,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.7, 0.0], [2.1, 0.7, 0.35]),
-    )?;
-    add(
-        "ruin_column_ne",
-        KitModuleId::RuinColumn,
-        [6.9, 0.0, -7.3],
-        -0.5,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 1.0,
-            moss: 0.8,
-            ..KitParams::default()
-        },
-        sphere_collider([0.0, 0.9, 0.0], 0.4),
-    )?;
-    add(
-        "ruin_stairs_sw",
-        KitModuleId::RuinStairs,
-        [-5.9, 0.0, 7.1],
-        0.3,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 0.85,
-            moss: 0.8,
-            ..KitParams::default()
-        },
-        box_collider([0.0, 0.5, 0.0], [1.0, 0.5, 1.0]),
-    )?;
-    add(
-        "ruin_bridge_east",
-        KitModuleId::RuinBridge,
-        [9.5, 0.0, -5.8],
-        std::f32::consts::FRAC_PI_2,
-        SceneLayer::Nature,
-        KitParams {
-            scale: 0.85,
+            scale: 0.75,
             moss: 0.75,
             ..KitParams::default()
         },
         None,
     )?;
+    add(
+        "rock_small_a",
+        KitModuleId::RockSmall,
+        [9.4, ground_y(9.4, -7.2), -7.2],
+        0.5,
+        SceneLayer::Nature,
+        KitParams {
+            scale: 0.8,
+            moss: 0.65,
+            ..KitParams::default()
+        },
+        None,
+    )?;
+    for (index, (x, z, yaw, scale)) in [
+        (-10.6_f32, -12.6_f32, 0.4_f32, 1.15_f32),
+        (12.0, -11.6, 2.0, 1.2),
+        (9.6, 11.2, 1.1, 1.05),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        add(
+            &format!("mossy_outcrop_{index}"),
+            KitModuleId::MossyOutcrop,
+            [x, ground_y(x, z) - 0.1, z],
+            yaw,
+            SceneLayer::Nature,
+            KitParams {
+                scale,
+                moss: 0.85,
+                ..KitParams::default()
+            },
+            None,
+        )?;
+    }
+    // Physical flagstones along the path beyond the portal.
+    for (index, (x, z, yaw, scale)) in [
+        (0.0_f32, -9.6_f32, 0.1_f32, 0.32_f32),
+        (-0.7, -11.2, -0.15, 0.28),
+        (0.5, -12.8, 0.2, 0.30),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        add(
+            &format!("trail_slab_{index}"),
+            KitModuleId::ArtbookPaving,
+            [x, ground_y(x, z), z],
+            yaw,
+            SceneLayer::Ground,
+            KitParams {
+                scale,
+                variant: (index % 3) as u8,
+                moss: 0.6,
+                ..KitParams::default()
+            },
+            None,
+        )?;
+    }
 
-    // Material declarations for every artbook material (deterministic seeds).
+    // ----- Sky v2 and lighting v2 (ARTBOOK-001: soft dusk, readable materials) ----
+    let sun_dir = [-0.34, 0.72, -0.58];
+    let sky = KitSky {
+        zenith_color: [0.30, 0.40, 0.62],
+        horizon_color: [0.94, 0.72, 0.58],
+        ground_color: [0.18, 0.19, 0.20],
+        haze_color: [0.90, 0.78, 0.70],
+        cloud_color: [1.0, 0.96, 0.92],
+        star_count: 0,
+        star_seed: (seed ^ 0x0057_A251_A7A7_1234) & MAX_JSON_SAFE_INTEGER,
+        star_intensity: 0.0,
+        moon_direction: sun_dir,
+        moon_color: [0.98, 0.92, 0.82],
+        moon_size: 0.080,
+        moon_halo: 0.22,
+        cloud_coverage: 0.0,
+        haze: 0.16,
+        dome_radius: 150.0,
+    };
+    sky.validate()?;
+    let lighting = KitLighting {
+        ambient: [0.46, 0.43, 0.40],
+        moon_direction: sun_dir,
+        moon_color: [0.98, 0.88, 0.72],
+        moon_intensity: 0.62,
+        fog_color: [0.62, 0.60, 0.58],
+        fog_density: 0.007,
+        fog_start: 20.0,
+        fog_end: 190.0,
+        fog_height_falloff: 0.08,
+        fog_ground_haze: 0.06,
+        exposure: 1.10,
+    };
+    lighting.validate()?;
+    let waters = vec![KitWater {
+        id: "mirror_pool_water".to_string(),
+        shape: KitWaterShape::Round,
+        center: [0.0, 0.064, -2.4],
+        radius: Some(1.50),
+        half_extents: None,
+        rotation: 0.0,
+        color: [0.34, 0.44, 0.46],
+        reflection_strength: 0.45,
+        reflection_resolution: 512,
+        distortion: 0.05,
+        fresnel: 0.30,
+        ripple_speed: 0.28,
+        ripple_scale: 1.6,
+        opacity: 0.72,
+    }];
+
+    // ----- Dynamics, explicit particles ---------------------------------
+    let slot_color = |hex: u32| hex_rgb(hex);
+    let dynamics = vec![
+        KitDynamic {
+            id: "gate".to_string(),
+            object_id: "heavy_gate".to_string(),
+            kind: KitDynamicKind::Gate,
+            axis: [0.0, 1.0, 0.0],
+            distance: 2.15,
+            angle: 0.0,
+            speed: 0.85,
+            phase: 0.0,
+            activation_glow: 0.7,
+            slots: vec![
+                KitSlot {
+                    name: "use".to_string(),
+                    position: [0.0, 1.3, 0.45],
+                    radius: 1.4,
+                    color: slot_color(palette::GOLD),
+                },
+                KitSlot {
+                    name: "barrier".to_string(),
+                    position: [0.0, 1.3, 0.0],
+                    radius: 1.6,
+                    color: slot_color(palette::STEEL),
+                },
+            ],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "lever".to_string(),
+            object_id: "heavy_lever".to_string(),
+            kind: KitDynamicKind::Lever,
+            axis: [0.0, 0.0, 1.0],
+            distance: 0.0,
+            angle: 1.15,
+            speed: 1.6,
+            phase: 0.0,
+            activation_glow: 0.4,
+            slots: vec![KitSlot {
+                name: "handle".to_string(),
+                position: [0.0, 1.35, 0.2],
+                radius: 0.95,
+                color: slot_color(palette::GOLD),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "bell".to_string(),
+            object_id: "resonance_bell".to_string(),
+            kind: KitDynamicKind::Bell,
+            axis: [1.0, 0.0, 0.0],
+            distance: 0.0,
+            angle: 0.55,
+            speed: 1.4,
+            phase: 0.0,
+            activation_glow: 0.9,
+            slots: vec![KitSlot {
+                name: "resonance".to_string(),
+                position: [0.0, 1.2, 0.0],
+                radius: 1.4,
+                color: slot_color(palette::BIOLUMINESCENCE),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "portal".to_string(),
+            object_id: "ancient_portal".to_string(),
+            kind: KitDynamicKind::Portal,
+            axis: [0.0, 1.0, 0.0],
+            distance: 0.0,
+            angle: 0.0,
+            speed: 0.6,
+            phase: 0.0,
+            activation_glow: 1.5,
+            slots: vec![KitSlot {
+                name: "portal".to_string(),
+                position: [0.0, 1.6, 0.0],
+                radius: 1.7,
+                color: slot_color(palette::BIOLUMINESCENCE),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "rune_0".to_string(),
+            object_id: "rune_stone_0".to_string(),
+            kind: KitDynamicKind::Rune,
+            axis: [0.0, 1.0, 0.0],
+            distance: 0.0,
+            angle: 0.0,
+            speed: 1.0,
+            phase: 0.0,
+            activation_glow: 1.2,
+            slots: vec![KitSlot {
+                name: "rune".to_string(),
+                position: [0.0, 1.1, 0.0],
+                radius: 0.8,
+                color: slot_color(palette::BIOLUMINESCENCE),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "rune_1".to_string(),
+            object_id: "rune_stone_1".to_string(),
+            kind: KitDynamicKind::Rune,
+            axis: [0.0, 1.0, 0.0],
+            distance: 0.0,
+            angle: 0.0,
+            speed: 1.0,
+            phase: 0.4,
+            activation_glow: 1.2,
+            slots: vec![KitSlot {
+                name: "rune".to_string(),
+                position: [0.0, 1.1, 0.0],
+                radius: 0.8,
+                color: slot_color(palette::BIOLUMINESCENCE),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "rune_2".to_string(),
+            object_id: "rune_stone_2".to_string(),
+            kind: KitDynamicKind::Rune,
+            axis: [0.0, 1.0, 0.0],
+            distance: 0.0,
+            angle: 0.0,
+            speed: 1.0,
+            phase: 0.8,
+            activation_glow: 1.2,
+            slots: vec![KitSlot {
+                name: "rune".to_string(),
+                position: [0.0, 1.1, 0.0],
+                radius: 0.8,
+                color: slot_color(palette::BIOLUMINESCENCE),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "cat_latch".to_string(),
+            object_id: "cat_latch_bar".to_string(),
+            kind: KitDynamicKind::Latch,
+            axis: [0.0, 1.0, 0.0],
+            distance: 0.22,
+            angle: 0.0,
+            speed: 1.4,
+            phase: 0.0,
+            activation_glow: 0.7,
+            slots: vec![KitSlot {
+                name: "latch".to_string(),
+                position: [0.0, 0.3, 0.0],
+                radius: 0.55,
+                color: slot_color(palette::BIOLUMINESCENCE),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "cat_flap_door".to_string(),
+            object_id: "cat_flap".to_string(),
+            kind: KitDynamicKind::Latch,
+            axis: [0.0, 1.0, 0.0],
+            distance: 0.42,
+            angle: 0.0,
+            speed: 2.0,
+            phase: 0.0,
+            activation_glow: 0.5,
+            slots: vec![KitSlot {
+                name: "cat_flap".to_string(),
+                position: [0.0, 0.35, 0.2],
+                radius: 0.6,
+                color: slot_color(palette::BIOLUMINESCENCE),
+            }],
+            collider_open: None,
+        },
+        KitDynamic {
+            id: "pool_bridge".to_string(),
+            object_id: "pool_bridge_north".to_string(),
+            kind: KitDynamicKind::Bridge,
+            axis: [0.0, 1.0, 0.0],
+            distance: 0.0,
+            angle: 0.0,
+            speed: 0.9,
+            phase: 0.0,
+            activation_glow: 1.1,
+            slots: vec![KitSlot {
+                name: "crossing".to_string(),
+                position: [0.0, 0.5, 0.0],
+                radius: 1.8,
+                color: slot_color(palette::GOLD),
+            }],
+            collider_open: box_collider([0.0, 0.45, 0.0], [1.8, 0.45, 0.55]),
+        },
+    ];
+
+    let particles = vec![
+        NativeParticle {
+            id: "moon_motes".to_string(),
+            kind: KitParticleKind::Mote,
+            position: [0.0, 3.4, 0.0],
+            color: [0.54, 0.66, 0.82],
+            radius: 5.5,
+            intensity: 0.28,
+            direction: [0.2, 0.6, -0.1],
+            speed: 0.25,
+            size: 0.5,
+        },
+        NativeParticle {
+            id: "portal_dust".to_string(),
+            kind: KitParticleKind::Dust,
+            position: [0.0, 1.4, -7.0],
+            color: [0.38, 0.62, 0.72],
+            radius: 1.6,
+            intensity: 0.38,
+            direction: [0.0, 0.6, 0.2],
+            speed: 0.4,
+            size: 0.6,
+        },
+        NativeParticle {
+            id: "forge_smoke".to_string(),
+            kind: KitParticleKind::Smoke,
+            position: [-4.9, 3.7, 5.66],
+            color: [0.22, 0.25, 0.31],
+            radius: 0.75,
+            intensity: 0.28,
+            direction: [0.1, 1.0, 0.0],
+            speed: 0.45,
+            size: 1.4,
+        },
+        NativeParticle {
+            id: "brazier_sparks_west".to_string(),
+            kind: KitParticleKind::Spark,
+            position: [-3.3, 1.05, -1.2],
+            color: hex_rgb(palette::HEAT_GOLD),
+            radius: 0.36,
+            intensity: 0.6,
+            direction: [0.0, 1.0, 0.0],
+            speed: 1.2,
+            size: 0.38,
+        },
+        NativeParticle {
+            id: "brazier_sparks_east".to_string(),
+            kind: KitParticleKind::Spark,
+            position: [3.3, 1.05, -1.2],
+            color: hex_rgb(palette::HEAT_GOLD),
+            radius: 0.36,
+            intensity: 0.6,
+            direction: [0.0, 1.0, 0.0],
+            speed: 1.2,
+            size: 0.38,
+        },
+        NativeParticle {
+            id: "lior_motes".to_string(),
+            kind: KitParticleKind::Mote,
+            position: [-6.4, 0.8, -2.2],
+            color: hex_rgb(palette::BIOLUMINESCENCE),
+            radius: 2.8,
+            intensity: 0.45,
+            direction: [0.2, 0.4, 0.1],
+            speed: 0.3,
+            size: 0.55,
+        },
+        NativeParticle {
+            id: "nook_fireflies".to_string(),
+            kind: KitParticleKind::Fireflies,
+            position: [-6.6, 0.45, -3.6],
+            color: hex_rgb(palette::BIOLUMINESCENCE),
+            radius: 1.0,
+            intensity: 0.42,
+            direction: [0.0, 0.3, 0.0],
+            speed: 0.4,
+            size: 0.5,
+        },
+        NativeParticle {
+            id: "pool_mist".to_string(),
+            kind: KitParticleKind::Dust,
+            position: [0.0, 0.35, -2.4],
+            color: [0.42, 0.62, 0.72],
+            radius: 1.6,
+            intensity: 0.24,
+            direction: [0.0, 0.3, 0.0],
+            speed: 0.2,
+            size: 0.7,
+        },
+    ];
+
+    // Material declarations: 256px sky/moon, 128px large surfaces, 64px details.
     let mut materials = Vec::with_capacity(KitMaterial::ALL.len());
     for material in KitMaterial::ALL {
         let material_seed = (seed
@@ -2453,7 +4067,24 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
                 acc.wrapping_mul(131).wrapping_add(u64::from(byte))
             })))
             & MAX_JSON_SAFE_INTEGER;
-        materials.push(NativeMaterial::from_kit(material, 64, material_seed)?);
+        let texture_size = match material {
+            KitMaterial::Sky | KitMaterial::Moon => MAX_TEXTURE_SIZE,
+            KitMaterial::Paving
+            | KitMaterial::Stone
+            | KitMaterial::StoneMoss
+            | KitMaterial::Brick
+            | KitMaterial::Plaster
+            | KitMaterial::Timber
+            | KitMaterial::RoofSlate
+            | KitMaterial::Wood
+            | KitMaterial::Basalt => 128,
+            _ => 64,
+        };
+        materials.push(NativeMaterial::from_kit(
+            material,
+            texture_size,
+            material_seed,
+        )?);
     }
 
     let scene = NativeScene {
@@ -2462,7 +4093,12 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
         materials,
         objects,
         lights: Vec::new(),
-        particles: Vec::new(),
+        particles,
+        terrain: Some(terrain),
+        sky: Some(sky),
+        lighting: Some(lighting),
+        waters,
+        dynamics,
     };
     scene.validate()?;
     Ok(scene)
@@ -2519,7 +4155,15 @@ mod tests {
                 color: hex_rgb(palette::BIOLUMINESCENCE),
                 radius: 1.0,
                 intensity: 0.5,
+                direction: NativeParticle::DEFAULT_DIRECTION,
+                speed: NativeParticle::DEFAULT_SPEED,
+                size: NativeParticle::DEFAULT_SIZE,
             }],
+            terrain: None,
+            sky: None,
+            lighting: None,
+            waters: Vec::new(),
+            dynamics: Vec::new(),
         }
     }
 
@@ -2732,6 +4376,52 @@ mod tests {
     }
 
     #[test]
+    fn courtyard_artifact_parses_without_unknown_fields_and_has_expected_portal_arches() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("editor")
+            .join("locations")
+            .join("dvor_u_prohoda.native.json");
+        let artifact = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(
+            !artifact.starts_with('\u{feff}'),
+            "artifact must not have UTF-8 BOM"
+        );
+        let scene = NativeScene::from_json_str(&artifact).unwrap();
+        scene.validate().unwrap();
+        let portal_ids: Vec<&str> = scene
+            .objects
+            .iter()
+            .filter(|object| object.module == KitModuleId::ArtbookPortal)
+            .map(|object| object.id.as_str())
+            .collect();
+        assert_eq!(portal_ids, vec!["ancient_portal"]);
+        assert!(scene.object("north_arch_w").is_none());
+        assert!(scene.object("north_arch_e").is_none());
+        assert!(scene.object("ruin_arch_se").is_none());
+        assert!(scene.object("ruin_wall_se").is_some());
+        assert!(
+            !scene.objects.iter().any(|object| matches!(
+                object.module,
+                KitModuleId::ArtbookArch | KitModuleId::ArdenArch
+            )),
+            "artifact must not contain extra arches"
+        );
+        let lighting = scene.lighting.as_ref().expect("lighting");
+        assert!(
+            lighting.ambient[0] >= 0.20,
+            "dusk ambient should stay readable"
+        );
+        assert!(
+            lighting.moon_intensity <= 0.8,
+            "dusk light should not be a neon flood"
+        );
+    }
+
+    #[test]
+    // End-to-end DEMO-004 scene assertion covering all entities, dynamics and kit filtering.
+    #[allow(clippy::too_many_lines)]
     fn courtyard_generator_is_deterministic_complete_and_buildable() {
         let scene = courtyard_u_prohoda(courtyard::DEFAULT_SEED).unwrap();
         let again = courtyard_u_prohoda(courtyard::DEFAULT_SEED).unwrap();
@@ -2744,6 +4434,16 @@ mod tests {
         );
         assert!(scene.objects.len() <= MAX_KIT_OBJECTS);
         assert_eq!(scene.materials.len(), KitMaterial::ALL.len());
+        let sky_material = scene.material(KitMaterial::Sky).expect("sky material");
+        assert_eq!(sky_material.texture, Some(KitTextureKind::SkyNight));
+        assert_eq!(sky_material.texture_size, MAX_TEXTURE_SIZE);
+        assert!(sky_material.albedo[0] >= 1.0 && sky_material.albedo[0] <= 1.05);
+        let moon_material = scene.material(KitMaterial::Moon).expect("moon material");
+        assert_eq!(moon_material.texture, Some(KitTextureKind::Moon));
+        assert_eq!(moon_material.texture_size, MAX_TEXTURE_SIZE);
+        // ARTBOOK-001: dusk palette keeps moon subtle/warm, not a bright night flood.
+        assert!(moon_material.albedo[0] >= 0.9 && moon_material.albedo[0] <= 1.1);
+        assert!(moon_material.albedo[2] <= moon_material.albedo[0]);
 
         // Round-trip through JSON text.
         let text = scene.to_json_string().unwrap();
@@ -2752,6 +4452,152 @@ mod tests {
         let pretty = scene.to_json_pretty().unwrap();
         assert_eq!(NativeScene::from_json_str(&pretty).unwrap(), scene);
         assert!(pretty.contains("Двор у Прохода"));
+
+        // First-class scene entities: terrain, sky, lighting, water, particles, dynamics.
+        let terrain = scene.terrain.as_ref().expect("terrain");
+        terrain.validate().unwrap();
+        let centre_height = terrain.height_at(0.0, 0.0).unwrap();
+        assert!((centre_height - terrain.base_height).abs() < 1e-4);
+        let far_height = terrain.height_at(0.0, -15.0).unwrap();
+        assert!(far_height > terrain.base_height + 0.05);
+        let terrain_mesh = terrain.build_mesh().unwrap();
+        assert!(!terrain_mesh.batches.is_empty());
+        assert!(terrain_mesh.bounds.is_valid());
+        let sky = scene.sky.as_ref().expect("sky");
+        sky.validate().unwrap();
+        assert!(sky.star_count <= crate::environment_kit::MAX_SKY_STARS);
+        assert_eq!(sky.build_batches().unwrap().len(), 2);
+        assert_eq!(sky.render_texture(64).unwrap().width, 64);
+        let lighting = scene.lighting.as_ref().expect("lighting");
+        lighting.validate().unwrap();
+        let render_lighting = lighting.to_render_lighting();
+        // ARTBOOK-001: soft dusk, warm readable light (not neon night).
+        assert!(render_lighting.direction_color[0] >= render_lighting.direction_color[2]);
+        assert!(render_lighting.direction_color[0] >= 0.25);
+        assert!(render_lighting.ambient[0] >= 0.20 && render_lighting.ambient[0] <= 0.60);
+        assert!(render_lighting.ambient[1] >= 0.20 && render_lighting.ambient[2] >= 0.18);
+        assert!(lighting.fog_density >= 0.003 && lighting.fog_density <= 0.02);
+        assert_eq!(terrain.resolution, 128);
+        assert_eq!(terrain.paths.len(), 4);
+        assert!(terrain.weights_at(0.0, 0.0).is_some());
+        let water = scene.water("mirror_pool_water").expect("water");
+        assert_eq!(water.shape, KitWaterShape::Round);
+        assert!(water.contains(0.0, -2.4));
+        water.build_mesh().unwrap();
+        let plane = water.reflection_plane().unwrap();
+        assert!(plane.signed_distance([0.0, water.surface_y(), -2.4]).abs() < 1e-5);
+        assert!(scene.particles.len() >= 6);
+        assert!(scene
+            .particles
+            .iter()
+            .any(|p| p.kind == KitParticleKind::Mote));
+        assert!(scene
+            .particles
+            .iter()
+            .any(|p| p.kind == KitParticleKind::Smoke));
+        assert_eq!(scene.dynamics.len(), 10);
+        let dynamic_ids = scene.dynamic_object_ids();
+        // 10 dynamics reference 10 distinct objects; one dynamic per object.
+        assert_eq!(dynamic_ids.len(), scene.dynamics.len());
+        let expected_dynamic_objects: BTreeSet<String> = [
+            "heavy_gate",
+            "heavy_lever",
+            "resonance_bell",
+            "ancient_portal",
+            "rune_stone_0",
+            "rune_stone_1",
+            "rune_stone_2",
+            "cat_latch_bar",
+            "cat_flap",
+            "pool_bridge_north",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(dynamic_ids, expected_dynamic_objects);
+        // The nook mini-location is static; only the separate latch plate moves.
+        assert!(scene.object("lior_cat_nook").is_some());
+        assert!(scene.object("cat_latch_bar").is_some());
+        assert!(!dynamic_ids.contains("lior_cat_nook"));
+        assert!(scene
+            .static_objects()
+            .iter()
+            .any(|object| object.id == "lior_cat_nook"));
+        assert_eq!(
+            scene.dynamic("cat_latch").unwrap().object_id,
+            "cat_latch_bar"
+        );
+        assert_eq!(
+            scene.dynamic("cat_latch").unwrap().kind,
+            KitDynamicKind::Latch
+        );
+        assert!(scene.object("arden_terrace_south").is_some());
+        assert!(scene.object("mossy_outcrop_0").is_some());
+        assert_eq!(scene.dynamic("gate").unwrap().kind, KitDynamicKind::Gate);
+        // Old primitive architecture modules must not be used by DEMO-004.
+        for object in &scene.objects {
+            assert!(
+                !matches!(
+                    object.module,
+                    KitModuleId::ArdenPaving
+                        | KitModuleId::ArdenWall
+                        | KitModuleId::ArdenTower
+                        | KitModuleId::ArdenArch
+                        | KitModuleId::ArdenGate
+                        | KitModuleId::ArdenHouse
+                        | KitModuleId::ArdenPool
+                        | KitModuleId::ArdenTerrace
+                        | KitModuleId::ArdenMarketStall
+                        | KitModuleId::ArdenForge
+                        | KitModuleId::ArdenBridge
+                        | KitModuleId::ArdenBalcony
+                        | KitModuleId::RuinPortal
+                ),
+                "old primitive module {:?} used by {}",
+                object.module,
+                object.id
+            );
+        }
+        let modules: BTreeSet<KitModuleId> =
+            scene.objects.iter().map(|object| object.module).collect();
+        for required in [
+            KitModuleId::ArtbookPaving,
+            KitModuleId::ArtbookWall,
+            KitModuleId::ArtbookTower,
+            KitModuleId::ArtbookHouse,
+            // ArtbookArch intentionally absent (owner: only central portal remains).
+            KitModuleId::ArtbookGate,
+            KitModuleId::ArtbookTerrace,
+            KitModuleId::ArtbookPool,
+            KitModuleId::ArtbookMarket,
+            KitModuleId::ArtbookForge,
+            KitModuleId::ArtbookBridge,
+            KitModuleId::ArtbookBalcony,
+            KitModuleId::ArtbookRuneStone,
+            KitModuleId::ArtbookPortal,
+        ] {
+            assert!(modules.contains(&required), "missing module {required:?}");
+        }
+        // Composition discipline: no tall walls/houses/towers blocking the central
+        // spawn->portal view corridor and a bounded, curated object count.
+        assert!(
+            scene.objects.len() <= 110,
+            "objects: {}",
+            scene.objects.len()
+        );
+        for object in &scene.objects {
+            if matches!(
+                object.module,
+                KitModuleId::ArtbookWall | KitModuleId::ArtbookHouse | KitModuleId::ArtbookTower
+            ) {
+                let base = object.transform.apply_point([0.0, 0.0, 0.0]).unwrap();
+                assert!(
+                    !(base[0].abs() < 4.0 && base[2] > -7.0 && base[2] < 1.0),
+                    "{} blocks the spawn/portal sightline at {base:?}",
+                    object.id
+                );
+            }
+        }
 
         // Required DEMO-004 props and all artbook families are present.
         let ids: BTreeSet<&str> = scene.objects.iter().map(|o| o.id.as_str()).collect();
@@ -2776,7 +4622,17 @@ mod tests {
         assert!(ids.contains("lior_crystal_cluster"));
         assert!(ids.contains("lior_cat_house"));
         assert!(ids.contains("tree_pink_sw"));
-        assert!(ids.contains("ruin_arch_se"));
+        assert!(ids.contains("ruin_wall_se"));
+        assert!(!ids.contains("north_arch_w"));
+        assert!(!ids.contains("north_arch_e"));
+        assert!(!ids.contains("ruin_arch_se"));
+        assert!(
+            !scene.objects.iter().any(|object| matches!(
+                object.module,
+                KitModuleId::ArtbookArch | KitModuleId::ArdenArch
+            )),
+            "no extra arches: only central ArtbookPortal is allowed"
+        );
         let families: BTreeSet<KitFamily> = scene
             .objects
             .iter()
@@ -2789,7 +4645,10 @@ mod tests {
         assert!(scene.object("heavy_gate").unwrap().collider.is_some());
         assert!(scene.object("heavy_lever").unwrap().collider.is_some());
         assert!(scene.object("mirror_pool").unwrap().collider.is_some());
-        assert!(scene.object("ancient_portal").unwrap().module == KitModuleId::RuinPortal);
+        assert_eq!(
+            scene.object("ancient_portal").unwrap().module,
+            KitModuleId::ArtbookPortal
+        );
 
         // Build the runtime kit (meshes/materials/anchors/lights/particles).
         let kit = scene.build_kit().unwrap();
@@ -2797,10 +4656,76 @@ mod tests {
         assert!(kit.lights.len() >= 15, "lights: {}", kit.lights.len());
         assert!(kit.lights.len() <= MAX_KIT_LIGHTS);
         assert!(kit.particles.len() >= 10);
+        assert!(kit.particles.len() <= MAX_KIT_PARTICLES);
+        assert!(kit.terrain.is_some());
+        assert!(kit.sky.is_some());
+        assert!(kit.lighting.is_some());
+        assert_eq!(kit.waters.len(), 1);
+        assert_eq!(kit.dynamics.len(), scene.dynamics.len());
+        let gate = kit.dynamic("gate").expect("runtime gate");
+        assert!(gate.collider_for(false).is_some());
+        assert!(gate.collider_for(true).is_none());
+        let gate_open = gate.transform_at(1.0).unwrap();
+        let gate_closed = gate.transform_at(0.0).unwrap();
+        assert!(
+            (gate_open.apply_point([0.0, 0.0, 0.0]).unwrap()[1]
+                - gate_closed.apply_point([0.0, 0.0, 0.0]).unwrap()[1]
+                - 2.15)
+                .abs()
+                < 1e-2
+        );
+        let latch_dynamic = kit.dynamic("cat_latch").expect("runtime latch");
+        assert_eq!(latch_dynamic.object_id, "cat_latch_bar");
+        let latch_closed = latch_dynamic.transform_at(0.0).unwrap();
+        let latch_open = latch_dynamic.transform_at(1.0).unwrap();
+        let latch_closed_pos = latch_closed.apply_point([0.0, 0.0, 0.0]).unwrap();
+        let latch_open_pos = latch_open.apply_point([0.0, 0.0, 0.0]).unwrap();
+        assert!((latch_open_pos[1] - latch_closed_pos[1] - 0.22).abs() < 1e-3);
+        assert!((latch_open_pos[0] - latch_closed_pos[0]).abs() < 1e-4);
+        assert!((latch_open_pos[2] - latch_closed_pos[2]).abs() < 1e-4);
+        let latch_slot = latch_dynamic
+            .slot_world("latch", 0.0)
+            .unwrap()
+            .expect("latch slot");
+        let nook_anchor = kit
+            .anchors
+            .iter()
+            .find(|anchor| anchor.object_id == "lior_cat_nook" && anchor.name == "latch")
+            .expect("nook latch anchor");
+        for axis in 0..3 {
+            assert!((latch_slot[axis] - nook_anchor.position[axis]).abs() < 0.15);
+        }
+        // Activation-only dynamics (distance = 0, angle = 0) never drift.
+        for id in [
+            "gate",
+            "lever",
+            "bell",
+            "portal",
+            "rune_0",
+            "rune_1",
+            "rune_2",
+            "cat_latch",
+            "cat_flap_door",
+            "pool_bridge",
+        ] {
+            let dynamic = kit.dynamic(id).unwrap_or_else(|| panic!("missing {id}"));
+            for fraction in [0.0_f32, 0.25, 0.5, 1.0] {
+                let transformed = dynamic.transform_at(fraction).unwrap();
+                if dynamic.distance == 0.0 && dynamic.angle == 0.0 {
+                    assert_eq!(
+                        transformed.coefficients(),
+                        dynamic.base_transform.coefficients(),
+                        "{id} must stay fixed at {fraction}"
+                    );
+                }
+            }
+        }
         assert!(kit.anchors.iter().any(|a| a.name == "lever"));
         assert!(kit.anchors.iter().any(|a| a.name == "bell"));
         assert!(kit.anchors.iter().any(|a| a.name == "cat_flap"));
         assert!(kit.anchors.iter().any(|a| a.name == "portal"));
+        assert!(kit.anchors.iter().any(|a| a.name == "latch"));
+        assert!(kit.anchors.iter().any(|a| a.name == "cat_nook_entrance"));
         assert!(kit.stats.vertices > 10_000);
         assert!(kit.stats.vertices <= crate::environment_kit::MAX_KIT_TOTAL_VERTICES);
         let merged = kit.merged_batches().unwrap();
@@ -2809,5 +4734,346 @@ mod tests {
             assert!(!batch.mesh.vertices.is_empty());
             assert!(batch.mesh.has_normals());
         }
+        let all_objects: BTreeSet<String> = scene.objects.iter().map(|o| o.id.clone()).collect();
+        let excluded = scene.dynamic_object_ids();
+        assert_eq!(excluded.len(), 10);
+        let static_objects = scene.static_objects();
+        assert!(static_objects
+            .iter()
+            .all(|object| !excluded.contains(&object.id)));
+        let expected_static: BTreeSet<String> =
+            all_objects.difference(&excluded).cloned().collect();
+        let actual_static: BTreeSet<String> = static_objects
+            .iter()
+            .map(|object| object.id.clone())
+            .collect();
+        assert_eq!(actual_static, expected_static);
+        let static_merged = kit.merged_batches_excluding(&excluded).unwrap();
+        let static_vertices: usize = static_merged
+            .iter()
+            .map(|batch| batch.mesh.vertices.len())
+            .sum();
+        let expected_static_vertices: usize = kit
+            .objects
+            .iter()
+            .filter(|object| !excluded.contains(&object.id))
+            .map(|object| object.module.vertex_count())
+            .sum();
+        assert_eq!(static_vertices, expected_static_vertices);
+        let excluded_vertices: usize = kit
+            .objects
+            .iter()
+            .filter(|object| excluded.contains(&object.id))
+            .map(|object| object.module.vertex_count())
+            .sum();
+        assert!(excluded_vertices > 0);
+        let all_vertices: usize = merged.iter().map(|batch| batch.mesh.vertices.len()).sum();
+        assert_eq!(all_vertices, expected_static_vertices + excluded_vertices);
+        // Every excluded object has drawable dynamic geometry and is filtered by id.
+        for id in [
+            "heavy_gate",
+            "heavy_lever",
+            "resonance_bell",
+            "ancient_portal",
+            "rune_stone_0",
+            "rune_stone_1",
+            "rune_stone_2",
+            "cat_latch_bar",
+            "cat_flap",
+            "pool_bridge_north",
+        ] {
+            assert!(excluded.contains(id), "missing excluded {id}");
+            let object = kit
+                .objects
+                .iter()
+                .find(|object| object.id == id)
+                .unwrap_or_else(|| panic!("missing kit object {id}"));
+            assert!(object.module.vertex_count() > 0);
+        }
+        // Nook itself is rendered as static geometry.
+        assert!(kit
+            .objects
+            .iter()
+            .any(|object| object.id == "lior_cat_nook" && !excluded.contains(&object.id)));
+    }
+
+    fn rich_scene() -> NativeScene {
+        let mut scene = simple_scene();
+        scene.terrain = Some(KitTerrain {
+            id: "terrain".into(),
+            center: [0.0, 0.0],
+            size: [24.0, 24.0],
+            resolution: 8,
+            seed: 5,
+            base_height: 0.0,
+            height_scale: 1.5,
+            roughness: 0.4,
+            terraces: 2,
+            flat_radius: 3.0,
+            flat_falloff: 3.0,
+            default_biome: KitBiome::Meadow,
+            biomes: vec![KitBiomeRegion {
+                kind: KitBiome::RockyHighlands,
+                center: [5.0, 0.0],
+                radius: 4.0,
+                strength: 1.0,
+                height_offset: 0.6,
+            }],
+            paths: Vec::new(),
+            water_level: -0.2,
+        });
+        scene.sky = Some(KitSky {
+            zenith_color: [0.03, 0.05, 0.12],
+            horizon_color: [0.12, 0.18, 0.3],
+            ground_color: [0.02, 0.02, 0.03],
+            haze_color: [0.24, 0.32, 0.46],
+            cloud_color: [0.16, 0.21, 0.3],
+            star_count: 200,
+            star_seed: 42,
+            star_intensity: 0.9,
+            moon_direction: [-0.4, 0.6, -0.7],
+            moon_color: [0.85, 0.9, 1.0],
+            moon_size: 0.1,
+            moon_halo: 0.8,
+            cloud_coverage: 0.3,
+            haze: 0.5,
+            dome_radius: 80.0,
+        });
+        scene.lighting = Some(KitLighting {
+            ambient: [0.15, 0.2, 0.3],
+            moon_direction: [-0.4, 0.6, -0.7],
+            moon_color: [0.6, 0.7, 0.9],
+            moon_intensity: 1.0,
+            fog_color: [0.2, 0.26, 0.4],
+            fog_density: 0.04,
+            fog_start: 8.0,
+            fog_end: 80.0,
+            fog_height_falloff: 0.18,
+            fog_ground_haze: 0.22,
+            exposure: 1.1,
+        });
+        scene.waters.push(KitWater {
+            id: "pool".into(),
+            shape: KitWaterShape::Round,
+            center: [0.0, 0.05, 0.0],
+            radius: Some(1.2),
+            half_extents: None,
+            rotation: 0.0,
+            color: [0.2, 0.4, 0.55],
+            reflection_strength: 0.8,
+            reflection_resolution: 256,
+            distortion: 0.05,
+            fresnel: 0.3,
+            ripple_speed: 0.5,
+            ripple_scale: 1.2,
+            opacity: 0.7,
+        });
+        scene.dynamics.push(KitDynamic {
+            id: "crate_gate".into(),
+            object_id: "crate_1".into(),
+            kind: KitDynamicKind::Gate,
+            axis: [0.0, 1.0, 0.0],
+            distance: 1.5,
+            angle: 0.0,
+            speed: 1.0,
+            phase: 0.0,
+            activation_glow: 0.5,
+            slots: vec![KitSlot {
+                name: "use".into(),
+                position: [0.0, 0.6, 0.4],
+                radius: 0.8,
+                color: [1.0, 0.8, 0.4],
+            }],
+            collider_open: None,
+        });
+        scene.particles[0].kind = KitParticleKind::Mote;
+        scene.particles[0].direction = [0.2, 0.8, 0.0];
+        scene.particles[0].speed = 0.5;
+        scene.particles[0].size = 0.75;
+        scene
+    }
+
+    #[test]
+    fn rich_scene_new_entities_round_trip_and_build() {
+        let scene = rich_scene();
+        scene.validate().unwrap();
+        let compact = scene.to_json_string().unwrap();
+        let parsed = NativeScene::from_json_str(&compact).unwrap();
+        assert_eq!(parsed, scene);
+        assert_eq!(parsed.to_json_string().unwrap(), compact);
+        let pretty = scene.to_json_pretty().unwrap();
+        assert_eq!(NativeScene::from_json_str(&pretty).unwrap(), scene);
+        for key in [
+            "\"terrain\":",
+            "\"sky\":",
+            "\"lighting\":",
+            "\"waters\":[",
+            "\"dynamics\":[",
+            "\"collider_open\":null",
+        ] {
+            assert!(compact.contains(key), "missing {key}");
+        }
+        let kit = scene.build_kit().unwrap();
+        assert!(kit.terrain.is_some());
+        assert!(kit.sky.is_some());
+        assert!(kit.lighting.is_some());
+        assert_eq!(kit.waters.len(), 1);
+        assert_eq!(kit.dynamics.len(), 1);
+        assert_eq!(kit.dynamics[0].object_id, "crate_1");
+        assert!(kit.dynamics[0].collider_for(false).is_some());
+        let explicit_particle = kit
+            .particles
+            .iter()
+            .find(|particle| particle.id == "scene:fireflies_1")
+            .expect("explicit scene particle");
+        assert_eq!(explicit_particle.kind, KitParticleKind::Mote);
+        assert_eq!(explicit_particle.speed, 0.5);
+        assert_eq!(explicit_particle.size, 0.75);
+        assert_eq!(kit.terrain_height(0.0, 0.0), Some(0.0));
+    }
+
+    #[test]
+    fn legacy_scene_without_new_optional_fields_parses() {
+        let legacy = r#"{
+            "format":"3tone.native_scene",
+            "version":1,
+            "name":"Legacy Yard",
+            "seed":7,
+            "materials":[{"id":"stone","albedo":[1,1,1,1],"texture":"stone","texture_size":32,"texture_seed":3}],
+            "objects":[{
+                "id":"crate_legacy",
+                "module":"arden_crate",
+                "material":null,
+                "transform":{"motor":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+                "layer":"props",
+                "collider":null,
+                "seed":1,
+                "config":{"scale":1,"variant":0,"moss":0.5,"glow":1}
+            }],
+            "lights":[],
+            "particles":[{
+                "id":"fireflies",
+                "kind":"fireflies",
+                "position":[0,1,0],
+                "color":[0.4,0.8,0.7],
+                "radius":1,
+                "intensity":0.5
+            }]
+        }"#;
+        let scene = NativeScene::from_json_str(legacy).unwrap();
+        assert!(scene.terrain.is_none());
+        assert!(scene.sky.is_none());
+        assert!(scene.lighting.is_none());
+        assert!(scene.waters.is_empty());
+        assert!(scene.dynamics.is_empty());
+        assert_eq!(scene.particles.len(), 1);
+        assert_eq!(
+            scene.particles[0].direction,
+            NativeParticle::DEFAULT_DIRECTION
+        );
+        assert_eq!(scene.particles[0].speed, NativeParticle::DEFAULT_SPEED);
+        assert_eq!(scene.particles[0].size, NativeParticle::DEFAULT_SIZE);
+        // Re-serializing writes the optional fields explicitly and round-trips.
+        let text = scene.to_json_string().unwrap();
+        assert!(text.contains("\"terrain\":null"));
+        assert!(text.contains("\"waters\":[]"));
+        assert_eq!(NativeScene::from_json_str(&text).unwrap(), scene);
+    }
+
+    #[test]
+    fn new_entities_reject_invalid_values_and_limits() {
+        let mut scene = rich_scene();
+        scene.terrain.as_mut().unwrap().resolution = 1;
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidTerrain(_))
+        ));
+        let mut scene = rich_scene();
+        scene.terrain.as_mut().unwrap().height_scale = f32::NAN;
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidTerrain(_))
+        ));
+        let mut scene = rich_scene();
+        scene.sky.as_mut().unwrap().moon_size = 0.0;
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidSky(_))
+        ));
+        let mut scene = rich_scene();
+        scene.lighting.as_mut().unwrap().fog_end = 1.0;
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidLighting(_))
+        ));
+        let mut scene = rich_scene();
+        scene.waters[0].radius = None;
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidWater(_))
+        ));
+        let mut scene = rich_scene();
+        let mut duplicate = scene.waters[0].clone();
+        duplicate.id = scene.waters[0].id.clone();
+        scene.waters.push(duplicate);
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidWater(_))
+        ));
+        let mut scene = rich_scene();
+        scene.waters = vec![scene.waters[0].clone(); MAX_SCENE_WATERS + 1];
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::LimitExceeded(_))
+        ));
+        let mut scene = rich_scene();
+        scene.dynamics[0].object_id = "missing_object".into();
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidDynamic(_))
+        ));
+        let mut scene = rich_scene();
+        let mut duplicate = scene.dynamics[0].clone();
+        duplicate.id = scene.dynamics[0].id.clone();
+        scene.dynamics.push(duplicate);
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidDynamic(_))
+        ));
+        let mut scene = rich_scene();
+        scene.dynamics = vec![scene.dynamics[0].clone(); MAX_SCENE_DYNAMICS + 1];
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::LimitExceeded(_))
+        ));
+        let mut scene = rich_scene();
+        scene.particles[0].direction = [0.0, 0.0, 0.0];
+        assert!(matches!(
+            scene.validate(),
+            Err(NativeSceneError::InvalidParticle(_))
+        ));
+
+        // Strict JSON parser rejects unknown fields / malformed nested entities.
+        let scene = rich_scene();
+        let text = scene.to_json_string().unwrap();
+        let unknown_terrain = text.replace("\"terrain\":{", "\"terrain\":{\"extra\":1,");
+        assert!(matches!(
+            NativeScene::from_json_str(&unknown_terrain),
+            Err(NativeSceneError::UnknownField(_))
+        ));
+        let bad_sky = text.replace("\"moon_size\":0.1", "\"moon_size\":1e999");
+        assert_ne!(bad_sky, text);
+        assert!(NativeScene::from_json_str(&bad_sky).is_err());
+        let bad_kind = text.replace("\"kind\":\"gate\"", "\"kind\":\"nope\"");
+        assert_ne!(bad_kind, text);
+        assert!(NativeScene::from_json_str(&bad_kind).is_err());
+        let bad_water_shape = text.replace("\"shape\":\"round\"", "\"shape\":\"box\"");
+        assert_ne!(bad_water_shape, text);
+        assert!(NativeScene::from_json_str(&bad_water_shape).is_err());
+        let bad_particle_kind = text.replace("\"kind\":\"mote\"", "\"kind\":\"lava\"");
+        assert_ne!(bad_particle_kind, text);
+        assert!(NativeScene::from_json_str(&bad_particle_kind).is_err());
+        let null_waters = text.replace("\"waters\":[", "\"waters\":null,\"x\":[");
+        assert!(NativeScene::from_json_str(&null_waters).is_err());
     }
 }

@@ -6,15 +6,37 @@ use std::sync::Arc;
 
 use crate::runtime::Value;
 
+/// Thread-safe value converter function from source type to destination type.
 pub type Converter = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
+/// Errors produced by value conversion registration and execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TypeError {
-    UnknownConversion { source: String, destination: String },
-    InvalidValue { expected: String, actual: String },
+    /// No conversion is registered between the source and destination types.
+    UnknownConversion {
+        /// Source type name.
+        source: String,
+        /// Destination type name.
+        destination: String,
+    },
+    /// Converter returned a value of an unexpected type.
+    InvalidValue {
+        /// Expected destination type name.
+        expected: String,
+        /// Actual runtime type name returned.
+        actual: String,
+    },
+    /// Registered converter returned a failure message.
     ConversionFailed(String),
+    /// Conversion type name is empty or invalid.
     InvalidTypeName(String),
-    DuplicateConversion { source: String, destination: String },
+    /// Conversion between the same pair of types is already registered.
+    DuplicateConversion {
+        /// Source type name.
+        source: String,
+        /// Destination type name.
+        destination: String,
+    },
 }
 impl fmt::Display for TypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -52,6 +74,9 @@ impl Default for TypeRegistry {
         let mut registry = Self {
             converters: BTreeMap::new(),
         };
+        // Invariant: this registry is freshly empty and the two built-in
+        // conversion keys are fixed, distinct, and non-empty, so registering
+        // each of them exactly once is infallible.
         registry
             .register("integer", "number", |value| match value {
                 Value::Integer(number) => Ok(Value::Number(*number as f64)),
@@ -77,10 +102,12 @@ impl Default for TypeRegistry {
 
 impl TypeRegistry {
     #[must_use]
+    /// Create a registry with the built-in numeric conversions registered.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Register a converter from one type name to another.
     pub fn register<F>(
         &mut self,
         source: impl Into<String>,
@@ -110,6 +137,7 @@ impl TypeRegistry {
     }
 
     #[must_use]
+    /// Whether a conversion from source to destination is available or identical.
     pub fn can_convert(&self, source: &str, destination: &str) -> bool {
         source == destination
             || self
@@ -117,6 +145,7 @@ impl TypeRegistry {
                 .contains_key(&(source.to_owned(), destination.to_owned()))
     }
 
+    /// Convert a runtime value to the destination type.
     pub fn convert(&self, value: &Value, destination: &str) -> Result<Value, TypeError> {
         let source = value.type_name();
         if source == destination {

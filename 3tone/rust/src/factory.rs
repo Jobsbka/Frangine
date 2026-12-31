@@ -6,13 +6,18 @@ use std::fmt;
 use crate::{Node, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Port name, type, and optionality in a node definition.
 pub struct PortDefinition {
+    /// Port name.
     pub name: String,
+    /// Port type name.
     pub type_name: String,
+    /// Whether the port is required.
     pub required: bool,
 }
 impl PortDefinition {
     #[must_use]
+    /// Create a required port definition.
     pub fn required(name: impl Into<String>, type_name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -23,20 +28,32 @@ impl PortDefinition {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Validated node definition used to construct graph nodes.
 pub struct NodeDefinition {
+    /// Node kind name.
     pub name: String,
+    /// Declared input ports.
     pub inputs: Vec<PortDefinition>,
+    /// Declared output ports.
     pub outputs: Vec<PortDefinition>,
+    /// Default parameter values.
     pub parameters: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Errors produced by node registration and creation.
 pub enum FactoryError {
+    /// Node definition name is empty.
     EmptyName,
+    /// Node definition with this name already exists.
     DuplicateNode(String),
+    /// No node definition registered under this name.
     UnknownNode(String),
+    /// Port definition is invalid.
     InvalidPort(String),
+    /// Duplicate port name on one node side.
     DuplicatePort(String),
+    /// Default parameter is invalid.
     InvalidParameter(String),
 }
 impl fmt::Display for FactoryError {
@@ -47,15 +64,18 @@ impl fmt::Display for FactoryError {
 impl std::error::Error for FactoryError {}
 
 #[derive(Clone, Debug, Default)]
+/// Registry of validated node definitions and constructors.
 pub struct NodeFactory {
     definitions: BTreeMap<String, NodeDefinition>,
 }
 impl NodeFactory {
     #[must_use]
+    /// Create an empty node factory.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Validate and register a unique node definition.
     pub fn register(&mut self, definition: NodeDefinition) -> Result<(), FactoryError> {
         if definition.name.trim().is_empty() {
             return Err(FactoryError::EmptyName);
@@ -72,13 +92,16 @@ impl NodeFactory {
     }
 
     #[must_use]
+    /// Look up a node definition by name.
     pub fn definition(&self, name: &str) -> Option<&NodeDefinition> {
         self.definitions.get(name)
     }
+    /// Iterate over definitions in sorted name order.
     pub fn definitions(&self) -> impl Iterator<Item = &NodeDefinition> {
         self.definitions.values()
     }
 
+    /// Construct a node from a registered definition.
     pub fn create(&self, name: &str) -> Result<Node, FactoryError> {
         let definition = self
             .definitions
@@ -103,6 +126,7 @@ impl NodeFactory {
         Ok(node)
     }
 
+    /// Register the built-in core node definitions.
     pub fn register_core(&mut self) -> Result<(), FactoryError> {
         let mut constant_int = NodeDefinition {
             name: "ConstantInt".into(),
@@ -144,6 +168,20 @@ impl NodeFactory {
             .parameters
             .insert("value".into(), Value::Quaternion([0.0, 0.0, 0.0, 1.0]));
         self.register(constant_quaternion)?;
+        let mut constant_text = NodeDefinition {
+            name: "ConstantText".into(),
+            inputs: vec![],
+            outputs: vec![PortDefinition::required("value", "text")],
+            parameters: BTreeMap::new(),
+        };
+        constant_text
+            .parameters
+            .insert("value".into(), Value::Text(String::new()));
+        self.register(constant_text)?;
+        self.register_ops()
+    }
+
+    fn register_ops(&mut self) -> Result<(), FactoryError> {
         self.register(NodeDefinition {
             name: "Add".into(),
             inputs: vec![
@@ -250,11 +288,14 @@ mod tests {
         let node = factory.create("ConstantInt").unwrap();
         assert_eq!(node.parameter("value"), Some(&Value::Integer(0)));
         assert_eq!(node.output_types(), &[String::from("integer")]);
+        let text = factory.create("ConstantText").unwrap();
+        assert_eq!(text.parameter("value"), Some(&Value::Text(String::new())));
+        assert_eq!(text.output_types(), &[String::from("text")]);
         let add = factory.definition("Add").unwrap();
         assert_eq!(add.inputs[0].type_name, "integer");
         assert_eq!(add.inputs[1].type_name, "integer");
         assert_eq!(add.outputs[0].type_name, "integer");
-        assert_eq!(factory.definitions().count(), 11);
+        assert_eq!(factory.definitions().count(), 12);
     }
     #[test]
     fn rejects_duplicate_names_and_ports() {

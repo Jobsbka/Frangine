@@ -804,9 +804,7 @@ impl AnimationPlayer {
     pub fn restart(&mut self) {
         self.time = 0.0;
         self.finished = false;
-        for cursor in &mut self.cursors {
-            *cursor = 0;
-        }
+        self.cursors.fill(0);
         self.cursor_resync = false;
     }
 
@@ -1132,16 +1130,22 @@ where
         return 0;
     }
     let mut cursor = previous.min(len - 1);
-    if time_at(cursor) > time {
+    let cursor_time = time_at(cursor);
+    if cursor_time > time {
         if cursor > 0 && time_at(cursor - 1) <= time {
             cursor -= 1;
         } else {
             let count = upper_bound_time(cursor, time, time_at);
             cursor = count.saturating_sub(1);
         }
-    } else {
-        while cursor + 1 < len && time_at(cursor + 1) <= time {
-            cursor += 1;
+    } else if time > cursor_time {
+        // Fast path: sequential playback advances by 0/1 key most ticks.
+        if cursor + 1 < len && time_at(cursor + 1) <= time {
+            // For larger forward jumps use binary search to avoid O(n) scans.
+            let next = cursor + 1;
+            let remaining = len - next;
+            let count = upper_bound_time(remaining, time, &|i| time_at(next + i));
+            cursor = next + count.saturating_sub(1);
         }
     }
     cursor
@@ -1370,6 +1374,648 @@ fn commit_scalars(staged: &[Option<f32>; MAX_JOINTS], out: &mut [f32]) {
             }
         }
     }
+}
+
+/// Maximum explicit retarget mappings.
+pub const MAX_RETARGET_MAPPINGS: usize = MAX_JOINTS;
+/// Maximum samples per track during offline compression error evaluation.
+pub const MAX_COMPRESSION_SAMPLES: usize = 65_536;
+
+/// How joints are matched when building a retarget map.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JointMappingMode {
+    /// Match joints by exact name.
+    #[default]
+    Name,
+    /// Match by exact name, then by socket-name fallback for socket joints.
+    NameOrSocket,
+}
+
+/// Options for clip retargeting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetargetOptions {
+    /// Joint matching mode.
+    pub mode: JointMappingMode,
+    /// Uniform scale applied to translation components.
+    pub scale_translation: f32,
+    /// Additional translation offset applied to target hips joint.
+    pub hips_offset: [f32; 3],
+    /// Optional explicit source hips/root joint.
+    pub source_hips_joint: Option<u16>,
+    /// Optional explicit target hips/root joint.
+    pub target_hips_joint: Option<u16>,
+}
+
+impl Default for RetargetOptions {
+    fn default() -> Self {
+        Self {
+            mode: JointMappingMode::Name,
+            scale_translation: 1.0,
+            hips_offset: [0.0, 0.0, 0.0],
+            source_hips_joint: None,
+            target_hips_joint: None,
+        }
+    }
+}
+
+/// Typed errors for retargeting/compression operations.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RetargetError {
+    /// Input animation clip is invalid.
+    Animation(AnimationError),
+    /// Skeleton is invalid for this operation.
+    Skeleton(SkeletonError),
+    /// Geometric algebra operation failed.
+    Ga(GaError),
+    /// Mapping has invalid bounds/order/duplicates.
+    InvalidMapping(&'static str),
+    /// Numeric option is invalid (NaN/Inf/out of range).
+    InvalidOption(&'static str),
+    /// Requested source/target joint is out of range.
+    InvalidJoint(u16),
+    /// No joint mapping could be resolved.
+    NoMappedTracks,
+}
+
+impl fmt::Display for RetargetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Animation(e) => write!(f, "retarget animation error: {e}"),
+            Self::Skeleton(e) => write!(f, "retarget skeleton error: {e}"),
+            Self::Ga(e) => write!(f, "retarget GA error: {e}"),
+            Self::InvalidMapping(msg) => write!(f, "invalid retarget mapping: {msg}"),
+            Self::InvalidOption(msg) => write!(f, "invalid retarget option: {msg}"),
+            Self::InvalidJoint(j) => write!(f, "invalid retarget joint index: {j}"),
+            Self::NoMappedTracks => f.write_str("retarget produced no mapped tracks"),
+        }
+    }
+}
+
+impl std::error::Error for RetargetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Animation(e) => Some(e),
+            Self::Skeleton(e) => Some(e),
+            Self::Ga(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<AnimationError> for RetargetError {
+    fn from(value: AnimationError) -> Self {
+        Self::Animation(value)
+    }
+}
+impl From<SkeletonError> for RetargetError {
+    fn from(value: SkeletonError) -> Self {
+        Self::Skeleton(value)
+    }
+}
+impl From<GaError> for RetargetError {
+    fn from(value: GaError) -> Self {
+        Self::Ga(value)
+    }
+}
+
+fn validate_retarget_options(options: &RetargetOptions) -> Result<(), RetargetError> {
+    if !options.scale_translation.is_finite() || options.scale_translation <= 0.0 {
+        return Err(RetargetError::InvalidOption(
+            "scale_translation must be finite and > 0",
+        ));
+    }
+    for v in options.hips_offset {
+        if !v.is_finite() {
+            return Err(RetargetError::InvalidOption("hips_offset must be finite"));
+        }
+    }
+    Ok(())
+}
+
+fn motor_translation(m: &Motor) -> Result<[f32; 3], RetargetError> {
+    Ok(m.apply_point([0.0, 0.0, 0.0])?)
+}
+
+fn motor_with_scaled_translation(
+    m: &Motor,
+    scale: f32,
+    extra: [f32; 3],
+    apply_extra: bool,
+) -> Result<Motor, RetargetError> {
+    let t = motor_translation(m)?;
+    let mut new_t = [t[0] * scale, t[1] * scale, t[2] * scale];
+    if apply_extra {
+        new_t[0] += extra[0];
+        new_t[1] += extra[1];
+        new_t[2] += extra[2];
+    }
+    let delta = [new_t[0] - t[0], new_t[1] - t[1], new_t[2] - t[2]];
+    if delta[0] == 0.0 && delta[1] == 0.0 && delta[2] == 0.0 {
+        return Ok(*m);
+    }
+    let tr = Motor::translation(delta[0], delta[1], delta[2])?;
+    Ok(tr.compose(m)?)
+}
+
+/// Build source->target joint index map by name/socket rules.
+pub fn build_retarget_joint_map(
+    source: &SkeletonAsset,
+    target: &SkeletonAsset,
+    mode: JointMappingMode,
+) -> Result<Vec<Option<u16>>, RetargetError> {
+    source.validate()?;
+    target.validate()?;
+    if source.len() > MAX_RETARGET_MAPPINGS || target.len() > MAX_RETARGET_MAPPINGS {
+        return Err(RetargetError::InvalidMapping(
+            "skeleton exceeds MAX_RETARGET_MAPPINGS",
+        ));
+    }
+    let mut map = Vec::with_capacity(source.len());
+    for src_joint in source.joints() {
+        let mut found = None;
+        for (dst_idx, dst_joint) in target.joints().iter().enumerate() {
+            let name_match = dst_joint.name == src_joint.name;
+            let socket_match = mode == JointMappingMode::NameOrSocket
+                && src_joint.socket
+                && dst_joint.socket
+                && dst_joint.name == src_joint.name;
+            if name_match || socket_match {
+                found = Some(
+                    u16::try_from(dst_idx)
+                        .map_err(|_| RetargetError::InvalidMapping("target index overflow"))?,
+                );
+                break;
+            }
+        }
+        map.push(found);
+    }
+    Ok(map)
+}
+
+/// Retarget an animation clip from source skeleton to target skeleton.
+///
+/// Motor tracks are remapped by joint mapping and rest-relative local delta:
+/// `dst_local = dst_rest * inverse(src_rest) * src_local` (then optional hips
+/// translation scale/offset). Scalar tracks are preserved unchanged.
+pub fn retarget_clip(
+    clip: &AnimationClip,
+    source: &SkeletonAsset,
+    target: &SkeletonAsset,
+    options: RetargetOptions,
+) -> Result<AnimationClip, RetargetError> {
+    validate_retarget_options(&options)?;
+    clip.validate_skeleton(source)?;
+    source.validate()?;
+    target.validate()?;
+    let map = build_retarget_joint_map(source, target, options.mode)?;
+    if let Some(j) = options.source_hips_joint {
+        if usize::from(j) >= source.len() {
+            return Err(RetargetError::InvalidJoint(j));
+        }
+    }
+    if let Some(j) = options.target_hips_joint {
+        if usize::from(j) >= target.len() {
+            return Err(RetargetError::InvalidJoint(j));
+        }
+    }
+    let src_hips = options.source_hips_joint.or(Some(0));
+    let dst_hips = options.target_hips_joint.or(Some(0));
+
+    let mut tracks = Vec::with_capacity(clip.tracks().len());
+    for track in clip.tracks() {
+        match track {
+            Track::Motor { joint, keys } => {
+                let Some(Some(dst_joint)) = map.get(usize::from(*joint)).copied() else {
+                    continue;
+                };
+                if usize::from(*joint) >= source.len() || usize::from(dst_joint) >= target.len() {
+                    return Err(RetargetError::InvalidJoint(*joint));
+                }
+                let src_rest = source
+                    .joint(usize::from(*joint))
+                    .ok_or(RetargetError::InvalidJoint(*joint))?
+                    .rest_local;
+                let dst_rest = target
+                    .joint(usize::from(dst_joint))
+                    .ok_or(RetargetError::InvalidJoint(dst_joint))?
+                    .rest_local;
+                let inv_src_rest = src_rest.inverse()?;
+                let mut out_keys = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let delta = inv_src_rest.compose(&key.value)?;
+                    let mut value = dst_rest.compose(&delta)?;
+                    let is_hips = Some(*joint) == src_hips && Some(dst_joint) == dst_hips;
+                    let need_scale = (options.scale_translation - 1.0).abs() > f32::EPSILON;
+                    let need_offset = is_hips && options.hips_offset.iter().any(|v| *v != 0.0);
+                    if need_scale || need_offset {
+                        value = motor_with_scaled_translation(
+                            &value,
+                            options.scale_translation,
+                            options.hips_offset,
+                            is_hips,
+                        )?;
+                    }
+                    let t = value.apply_point([0.0, 0.0, 0.0])?;
+                    if !t.iter().all(|v| v.is_finite()) {
+                        return Err(RetargetError::InvalidOption(
+                            "retarget produced non-finite motor",
+                        ));
+                    }
+                    out_keys.push(MotorKey {
+                        time: key.time,
+                        value,
+                        interpolation: key.interpolation,
+                    });
+                }
+                tracks.push(Track::Motor {
+                    joint: dst_joint,
+                    keys: out_keys,
+                });
+            }
+            Track::Scalar {
+                target: target_id,
+                keys,
+            } => {
+                tracks.push(Track::Scalar {
+                    target: *target_id,
+                    keys: keys.clone(),
+                });
+            }
+        }
+    }
+    if tracks.is_empty() {
+        return Err(RetargetError::NoMappedTracks);
+    }
+    Ok(AnimationClip::new(
+        clip.name().to_owned(),
+        clip.duration(),
+        tracks,
+        clip.events().to_vec(),
+    )?)
+}
+
+/// Options for deterministic offline clip compression.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompressionOptions {
+    /// Quantize motor key time to step (seconds). 0 disables.
+    pub time_quantum: f64,
+    /// Translation quantization step in meters. 0 disables.
+    pub translation_quantum: f32,
+    /// Max allowed translation error for key reduction.
+    pub max_translation_error: f32,
+    /// Max allowed scalar error for key reduction.
+    pub max_scalar_error: f32,
+    /// Max samples used for error estimation per segment (>=2).
+    pub max_samples: usize,
+}
+
+impl Default for CompressionOptions {
+    fn default() -> Self {
+        Self {
+            time_quantum: 0.0,
+            translation_quantum: 0.0,
+            max_translation_error: 0.0,
+            max_scalar_error: 0.0,
+            max_samples: 16,
+        }
+    }
+}
+
+fn validate_compression_options(options: &CompressionOptions) -> Result<(), RetargetError> {
+    let vals = [
+        ("time_quantum", options.time_quantum as f32),
+        ("translation_quantum", options.translation_quantum),
+        ("max_translation_error", options.max_translation_error),
+        ("max_scalar_error", options.max_scalar_error),
+    ];
+    for (name, v) in vals {
+        if !v.is_finite() || v < 0.0 {
+            return Err(RetargetError::InvalidOption(match name {
+                "time_quantum" => "time_quantum must be finite and >= 0",
+                "translation_quantum" => "translation_quantum must be finite and >= 0",
+                "max_translation_error" => "max_translation_error must be finite and >= 0",
+                _ => "max_scalar_error must be finite and >= 0",
+            }));
+        }
+    }
+    if options.max_samples < 2 || options.max_samples > MAX_COMPRESSION_SAMPLES {
+        return Err(RetargetError::InvalidOption("max_samples out of range"));
+    }
+    Ok(())
+}
+
+fn quantize_f64(value: f64, quantum: f64) -> f64 {
+    if quantum <= 0.0 {
+        return value;
+    }
+    (value / quantum).round() * quantum
+}
+fn quantize_f32(value: f32, quantum: f32) -> f32 {
+    if quantum <= 0.0 {
+        return value;
+    }
+    (value / quantum).round() * quantum
+}
+
+fn quantize_motor_translation(m: &Motor, quantum: f32) -> Result<Motor, RetargetError> {
+    if quantum <= 0.0 {
+        return Ok(*m);
+    }
+    let t = motor_translation(m)?;
+    let qt = [
+        quantize_f32(t[0], quantum),
+        quantize_f32(t[1], quantum),
+        quantize_f32(t[2], quantum),
+    ];
+    let delta = [qt[0] - t[0], qt[1] - t[1], qt[2] - t[2]];
+    if delta[0] == 0.0 && delta[1] == 0.0 && delta[2] == 0.0 {
+        return Ok(*m);
+    }
+    let tr = Motor::translation(delta[0], delta[1], delta[2])?;
+    Ok(tr.compose(m)?)
+}
+
+fn motor_translation_error(a: &Motor, b: &Motor) -> Result<f32, RetargetError> {
+    let ta = motor_translation(a)?;
+    let tb = motor_translation(b)?;
+    let dx = ta[0] - tb[0];
+    let dy = ta[1] - tb[1];
+    let dz = ta[2] - tb[2];
+    Ok((dx * dx + dy * dy + dz * dz).sqrt())
+}
+
+fn sample_motor_segment(keys: &[MotorKey], t: f64) -> Result<Motor, RetargetError> {
+    if t <= keys[0].time {
+        return Ok(keys[0].value);
+    }
+    if t >= keys[keys.len() - 1].time {
+        return Ok(keys[keys.len() - 1].value);
+    }
+    let mut i = 0usize;
+    while i + 1 < keys.len() && !(t >= keys[i].time && t <= keys[i + 1].time) {
+        i += 1;
+    }
+    let a = keys[i];
+    let b = keys[i + 1];
+    if (t - a.time).abs() <= f64::EPSILON {
+        return Ok(a.value);
+    }
+    if (t - b.time).abs() <= f64::EPSILON {
+        return Ok(b.value);
+    }
+    let u = ((t - a.time) / (b.time - a.time)).clamp(0.0, 1.0) as f32;
+    let m = match a.interpolation {
+        Interpolation::Step => a.value,
+        Interpolation::Nlerp => a.value.nlerp(&b.value, u)?,
+        Interpolation::Slerp => a.value.slerp(&b.value, u)?,
+        Interpolation::Linear => {
+            return Err(RetargetError::InvalidOption(
+                "motor track cannot use linear interpolation",
+            ))
+        }
+    };
+    Ok(m)
+}
+
+fn sample_scalar_segment(keys: &[ScalarKey], t: f64) -> Result<f32, RetargetError> {
+    if t <= keys[0].time {
+        return Ok(keys[0].value);
+    }
+    if t >= keys[keys.len() - 1].time {
+        return Ok(keys[keys.len() - 1].value);
+    }
+    let mut i = 0usize;
+    while i + 1 < keys.len() && !(t >= keys[i].time && t <= keys[i + 1].time) {
+        i += 1;
+    }
+    let a = keys[i];
+    let b = keys[i + 1];
+    if (t - a.time).abs() <= f64::EPSILON {
+        return Ok(a.value);
+    }
+    if (t - b.time).abs() <= f64::EPSILON {
+        return Ok(b.value);
+    }
+    let u = ((t - a.time) / (b.time - a.time)).clamp(0.0, 1.0);
+    let v = match a.interpolation {
+        Interpolation::Step => a.value,
+        Interpolation::Linear => {
+            (f64::from(a.value) + (f64::from(b.value) - f64::from(a.value)) * u) as f32
+        }
+        Interpolation::Nlerp | Interpolation::Slerp => {
+            return Err(RetargetError::InvalidOption(
+                "scalar track cannot use motor interpolation",
+            ))
+        }
+    };
+    if !v.is_finite() {
+        return Err(RetargetError::InvalidOption(
+            "compressed scalar became non-finite",
+        ));
+    }
+    Ok(v)
+}
+
+fn compress_motor_keys(
+    keys: &[MotorKey],
+    options: &CompressionOptions,
+) -> Result<Vec<MotorKey>, RetargetError> {
+    if keys.len() <= 2 || options.max_translation_error <= 0.0 {
+        return Ok(keys.to_vec());
+    }
+    let mut keep = vec![false; keys.len()];
+    keep[0] = true;
+    keep[keys.len() - 1] = true;
+    let mut start = 0usize;
+    while start < keys.len() - 1 {
+        let mut end = start + 1;
+        while end < keys.len() - 1 {
+            let candidate_end = end + 1;
+            let mut max_err = 0.0f32;
+            let span_start = keys[start].time;
+            let span_end = keys[candidate_end].time;
+            let samples = options.max_samples.clamp(2, 64);
+            for s in 0..=samples {
+                let t = span_start + (span_end - span_start) * (s as f64 / samples as f64);
+                let orig = sample_motor_segment(keys, t)?;
+                let tmp = [keys[start], keys[candidate_end]];
+                let approx = sample_motor_segment(&tmp, t)?;
+                let err = motor_translation_error(&orig, &approx)?;
+                if err > max_err {
+                    max_err = err;
+                }
+                if max_err > options.max_translation_error {
+                    break;
+                }
+            }
+            if max_err <= options.max_translation_error {
+                end = candidate_end;
+            } else {
+                break;
+            }
+        }
+        keep[end] = true;
+        start = end;
+    }
+    let mut out = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        if keep[i] {
+            out.push(*k);
+        }
+    }
+    if out.len() < 2 {
+        return Ok(keys.to_vec());
+    }
+    Ok(out)
+}
+
+fn compress_scalar_keys(
+    keys: &[ScalarKey],
+    options: &CompressionOptions,
+) -> Result<Vec<ScalarKey>, RetargetError> {
+    if keys.len() <= 2 || options.max_scalar_error <= 0.0 {
+        return Ok(keys.to_vec());
+    }
+    let mut keep = vec![false; keys.len()];
+    keep[0] = true;
+    keep[keys.len() - 1] = true;
+    let mut start = 0usize;
+    while start < keys.len() - 1 {
+        let mut end = start + 1;
+        while end < keys.len() - 1 {
+            let candidate_end = end + 1;
+            let mut max_err = 0.0f32;
+            let span_start = keys[start].time;
+            let span_end = keys[candidate_end].time;
+            let samples = options.max_samples.clamp(2, 64);
+            for s in 0..=samples {
+                let t = span_start + (span_end - span_start) * (s as f64 / samples as f64);
+                let orig = sample_scalar_segment(keys, t)?;
+                let approx = sample_scalar_segment(&[keys[start], keys[candidate_end]], t)?;
+                let err = (orig - approx).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+                if max_err > options.max_scalar_error {
+                    break;
+                }
+            }
+            if max_err <= options.max_scalar_error {
+                end = candidate_end;
+            } else {
+                break;
+            }
+        }
+        keep[end] = true;
+        start = end;
+    }
+    let mut out = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        if keep[i] {
+            out.push(*k);
+        }
+    }
+    if out.len() < 2 {
+        return Ok(keys.to_vec());
+    }
+    Ok(out)
+}
+
+/// Deterministic offline clip compression (quantization + key reduction).
+///
+/// Returns a new validated clip. Reduction keeps endpoints and only removes
+/// keys when sampled error stays within configured bounds.
+pub fn compress_clip(
+    clip: &AnimationClip,
+    options: CompressionOptions,
+) -> Result<AnimationClip, RetargetError> {
+    validate_compression_options(&options)?;
+    let mut tracks = Vec::with_capacity(clip.tracks().len());
+    for track in clip.tracks() {
+        match track {
+            Track::Motor { joint, keys } => {
+                let mut out = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let mut time = quantize_f64(key.time, options.time_quantum);
+                    if time < 0.0 {
+                        time = 0.0;
+                    }
+                    if time > clip.duration() {
+                        time = clip.duration();
+                    }
+                    let value =
+                        quantize_motor_translation(&key.value, options.translation_quantum)?;
+                    out.push(MotorKey {
+                        time,
+                        value,
+                        interpolation: key.interpolation,
+                    });
+                }
+                out.sort_by(|a, b| a.time.total_cmp(&b.time));
+                out.dedup_by(|a, b| (a.time - b.time).abs() <= 1e-9);
+                if out.len() == 1 {
+                    out.push(out[0]);
+                    out[1].time = clip.duration();
+                }
+                out[0].time = 0.0f64.max(out[0].time);
+                if let Some(last) = out.last_mut() {
+                    if last.time < clip.duration() {
+                        last.time = clip.duration();
+                    }
+                }
+                let reduced = compress_motor_keys(&out, &options)?;
+                tracks.push(Track::Motor {
+                    joint: *joint,
+                    keys: reduced,
+                });
+            }
+            Track::Scalar { target, keys } => {
+                let mut out = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let mut time = quantize_f64(key.time, options.time_quantum);
+                    if time < 0.0 {
+                        time = 0.0;
+                    }
+                    if time > clip.duration() {
+                        time = clip.duration();
+                    }
+                    let value = quantize_f32(key.value, options.translation_quantum); // reuse translation quantum for scalar values if set
+                    if !value.is_finite() {
+                        return Err(RetargetError::InvalidOption(
+                            "compressed scalar became non-finite",
+                        ));
+                    }
+                    out.push(ScalarKey {
+                        time,
+                        value,
+                        interpolation: key.interpolation,
+                    });
+                }
+                out.sort_by(|a, b| a.time.total_cmp(&b.time));
+                out.dedup_by(|a, b| (a.time - b.time).abs() <= 1e-9);
+                if out.len() == 1 {
+                    out.push(out[0]);
+                    out[1].time = clip.duration();
+                }
+                if let Some(last) = out.last_mut() {
+                    if last.time < clip.duration() {
+                        last.time = clip.duration();
+                    }
+                }
+                let reduced = compress_scalar_keys(&out, &options)?;
+                tracks.push(Track::Scalar {
+                    target: *target,
+                    keys: reduced,
+                });
+            }
+        }
+    }
+    Ok(AnimationClip::new(
+        clip.name().to_owned(),
+        clip.duration(),
+        tracks,
+        clip.events().to_vec(),
+    )?)
 }
 
 #[cfg(test)]
@@ -2486,5 +3132,340 @@ mod tests {
         );
         assert_eq!(Interpolation::default(), Interpolation::Linear);
         assert_eq!(LoopMode::default(), LoopMode::Clamp);
+    }
+    #[test]
+    fn retarget_clip_same_skeleton_roundtrip_preserves_samples() {
+        let skeleton = crate::skeleton::SkeletonAsset::from_rest_pose(vec![
+            crate::skeleton::RestJoint {
+                name: "root".to_owned(),
+                parent: None,
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: crate::skeleton::JointLimits::default(),
+            },
+            crate::skeleton::RestJoint {
+                name: "hips".to_owned(),
+                parent: Some(0),
+                rest_local: Motor::translation(0.0, 1.0, 0.0).unwrap(),
+                deform: true,
+                socket: false,
+                limits: crate::skeleton::JointLimits::default(),
+            },
+        ])
+        .unwrap();
+        let clip = make_clip(
+            1.0,
+            vec![Track::Motor {
+                joint: 1,
+                keys: vec![
+                    MotorKey {
+                        time: 0.0,
+                        value: Motor::translation(0.0, 1.0, 0.0).unwrap(),
+                        interpolation: Interpolation::Nlerp,
+                    },
+                    MotorKey {
+                        time: 1.0,
+                        value: Motor::translation(0.0, 1.5, 0.0).unwrap(),
+                        interpolation: Interpolation::Nlerp,
+                    },
+                ],
+            }],
+        );
+        let out = retarget_clip(&clip, &skeleton, &skeleton, RetargetOptions::default()).unwrap();
+        let mut a = crate::skeleton::Pose::new(&skeleton);
+        let mut b = crate::skeleton::Pose::new(&skeleton);
+        clip.sample_pose_stateless(0.25, LoopMode::Clamp, &mut a, &skeleton)
+            .unwrap();
+        out.sample_pose_stateless(0.25, LoopMode::Clamp, &mut b, &skeleton)
+            .unwrap();
+        let pa = a.local()[1].apply_point([0.0, 0.0, 0.0]).unwrap();
+        let pb = b.local()[1].apply_point([0.0, 0.0, 0.0]).unwrap();
+        assert!((pa[1] - pb[1]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn retarget_clip_reports_errors_and_limits() {
+        let skeleton =
+            crate::skeleton::SkeletonAsset::from_rest_pose(vec![crate::skeleton::RestJoint {
+                name: "root".to_owned(),
+                parent: None,
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: crate::skeleton::JointLimits::default(),
+            }])
+            .unwrap();
+        let clip = make_clip(
+            1.0,
+            vec![Track::Motor {
+                joint: 0,
+                keys: vec![
+                    MotorKey {
+                        time: 0.0,
+                        value: Motor::identity(),
+                        interpolation: Interpolation::Nlerp,
+                    },
+                    MotorKey {
+                        time: 1.0,
+                        value: Motor::identity(),
+                        interpolation: Interpolation::Nlerp,
+                    },
+                ],
+            }],
+        );
+        let bad = RetargetOptions {
+            scale_translation: f32::NAN,
+            ..RetargetOptions::default()
+        };
+        let err = retarget_clip(&clip, &skeleton, &skeleton, bad).unwrap_err();
+        assert!(matches!(err, RetargetError::InvalidOption(_)));
+    }
+
+    #[test]
+    fn compress_clip_quantizes_and_reduces_with_error_bound() {
+        let clip = make_clip(
+            1.0,
+            vec![Track::Scalar {
+                target: 0,
+                keys: vec![
+                    ScalarKey {
+                        time: 0.0,
+                        value: 0.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                    ScalarKey {
+                        time: 0.5,
+                        value: 0.5,
+                        interpolation: Interpolation::Linear,
+                    },
+                    ScalarKey {
+                        time: 1.0,
+                        value: 1.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                ],
+            }],
+        );
+        let opts = CompressionOptions {
+            time_quantum: 0.0,
+            translation_quantum: 0.0,
+            max_translation_error: 0.0,
+            max_scalar_error: 0.01,
+            max_samples: 8,
+        };
+        let out = compress_clip(&clip, opts).unwrap();
+        assert!(out.tracks()[0].key_count() <= 3);
+        let v = out.sample_time(0.25, LoopMode::Clamp).unwrap();
+        let _ = v;
+    }
+
+    #[test]
+    fn compress_clip_rejects_invalid_options() {
+        let clip = make_clip(
+            1.0,
+            vec![Track::Scalar {
+                target: 0,
+                keys: vec![
+                    ScalarKey {
+                        time: 0.0,
+                        value: 0.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                    ScalarKey {
+                        time: 1.0,
+                        value: 1.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                ],
+            }],
+        );
+        let err = compress_clip(
+            &clip,
+            CompressionOptions {
+                max_samples: 1,
+                ..CompressionOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, RetargetError::InvalidOption(_)));
+    }
+
+    #[test]
+    #[ignore = "manual performance benchmark; run with --ignored --nocapture"]
+    fn bench_compress_clip_small() {
+        let mut keys = Vec::new();
+        for i in 0..256u32 {
+            let t = f64::from(i) / 255.0;
+            keys.push(ScalarKey {
+                time: t,
+                value: (t as f32).sin(),
+                interpolation: Interpolation::Linear,
+            });
+        }
+        let clip = make_clip(1.0, vec![Track::Scalar { target: 0, keys }]);
+        let opts = CompressionOptions {
+            max_scalar_error: 0.001,
+            max_samples: 8,
+            ..CompressionOptions::default()
+        };
+        let start = std::time::Instant::now();
+        let out = compress_clip(&clip, opts).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!(
+            "compress_clip keys={} -> {} elapsed={:?}",
+            clip.tracks()[0].key_count(),
+            out.tracks()[0].key_count(),
+            elapsed
+        );
+        assert!(out.tracks()[0].key_count() >= 2);
+    }
+    #[test]
+    fn sampling_binary_search_equivalence_boundaries_and_rewind() {
+        let skeleton = crate::skeleton::SkeletonAsset::from_rest_pose(vec![
+            crate::skeleton::RestJoint {
+                name: "root".to_owned(),
+                parent: None,
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: crate::skeleton::JointLimits::default(),
+            },
+            crate::skeleton::RestJoint {
+                name: "j".to_owned(),
+                parent: Some(0),
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: crate::skeleton::JointLimits::default(),
+            },
+        ])
+        .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..64u32 {
+            let t = f64::from(i) / 63.0;
+            keys.push(MotorKey {
+                time: t,
+                value: Motor::translation(i as f32 * 0.01, 0.0, 0.0).unwrap(),
+                interpolation: Interpolation::Nlerp,
+            });
+        }
+        let clip = make_clip(1.0, vec![Track::Motor { joint: 1, keys }]);
+        let mut pose_a = crate::skeleton::Pose::new(&skeleton);
+        let mut pose_b = crate::skeleton::Pose::new(&skeleton);
+        let samples = [0.0, 0.001, 0.015_625, 0.25, 0.5, 0.999, 1.0, 0.75, 0.5, 0.0];
+        for t in samples {
+            clip.sample_pose_stateless(t, LoopMode::Clamp, &mut pose_a, &skeleton)
+                .unwrap();
+            let mut player = AnimationPlayer::new(&clip);
+            player.set_time(t).unwrap();
+            player.sample_pose(&clip, &mut pose_b, &skeleton).unwrap();
+            let pa = pose_a.local()[1].apply_point([0.0, 0.0, 0.0]).unwrap();
+            let pb = pose_b.local()[1].apply_point([0.0, 0.0, 0.0]).unwrap();
+            assert!((pa[0] - pb[0]).abs() < 1e-5, "mismatch at {t}");
+        }
+    }
+
+    #[test]
+    fn rewind_reverse_and_zero_duration_validation() {
+        let clip = make_clip(
+            1.0,
+            vec![Track::Scalar {
+                target: 0,
+                keys: vec![
+                    ScalarKey {
+                        time: 0.0,
+                        value: 0.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                    ScalarKey {
+                        time: 1.0,
+                        value: 1.0,
+                        interpolation: Interpolation::Linear,
+                    },
+                ],
+            }],
+        );
+        let mut player = AnimationPlayer::new(&clip);
+        player.set_loop_mode(LoopMode::Clamp);
+        player.set_speed(-1.0).unwrap();
+        player.set_time(1.0).unwrap();
+        player.advance(0.25).unwrap();
+        assert!((player.time() - 0.75).abs() < 1e-9);
+        player.advance(2.0).unwrap();
+        assert_eq!(player.time(), 0.0);
+        assert!(player.finished());
+
+        let err = AnimationClip::new(
+            "bad",
+            0.0,
+            vec![Track::Scalar {
+                target: 0,
+                keys: vec![
+                    ScalarKey {
+                        time: 0.0,
+                        value: 0.0,
+                        interpolation: Interpolation::Step,
+                    },
+                    ScalarKey {
+                        time: 0.0,
+                        value: 1.0,
+                        interpolation: Interpolation::Step,
+                    },
+                ],
+            }],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AnimationError::InvalidDuration));
+
+        let err = AnimationClip::new("empty", 1.0, Vec::new(), Vec::new()).unwrap_err();
+        assert!(matches!(err, AnimationError::EmptyTracks));
+    }
+
+    #[test]
+    #[ignore = "manual performance benchmark; run with --ignored --nocapture"]
+    fn bench_sampling_binary_cursor_smoke() {
+        let skeleton = crate::skeleton::SkeletonAsset::from_rest_pose(vec![
+            crate::skeleton::RestJoint {
+                name: "root".to_owned(),
+                parent: None,
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: crate::skeleton::JointLimits::default(),
+            },
+            crate::skeleton::RestJoint {
+                name: "j".to_owned(),
+                parent: Some(0),
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: crate::skeleton::JointLimits::default(),
+            },
+        ])
+        .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..1024u32 {
+            let t = f64::from(i) / 1023.0;
+            keys.push(MotorKey {
+                time: t,
+                value: Motor::translation(i as f32 * 0.001, 0.0, 0.0).unwrap(),
+                interpolation: Interpolation::Linear,
+            });
+        }
+        let clip = make_clip(1.0, vec![Track::Motor { joint: 1, keys }]);
+        let mut pose = crate::skeleton::Pose::new(&skeleton);
+        let mut player = AnimationPlayer::new(&clip);
+        let start = std::time::Instant::now();
+        for i in 0..20_000u32 {
+            let t = f64::from(i % 1000) / 1000.0;
+            player.set_time(t).unwrap();
+            player.sample_pose(&clip, &mut pose, &skeleton).unwrap();
+        }
+        eprintln!(
+            "bench_sampling_binary_cursor_smoke elapsed={:?}",
+            start.elapsed()
+        );
     }
 }

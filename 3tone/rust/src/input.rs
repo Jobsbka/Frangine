@@ -3,35 +3,75 @@
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// State of a button in an input event.
 pub enum ButtonState {
+    /// Button was released.
     Released,
+    /// Button was pressed.
     Pressed,
 }
 
+/// Normalized platform input event.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
-    Key { code: i32, state: ButtonState },
-    MouseButton { code: i32, state: ButtonState },
-    Cursor { x: f64, y: f64 },
-    Scroll { x: f64, y: f64 },
+    /// Keyboard key state change.
+    Key {
+        /// Platform key code.
+        code: i32,
+        /// New button state.
+        state: ButtonState,
+    },
+    /// Mouse button state change.
+    MouseButton {
+        /// Platform mouse button code.
+        code: i32,
+        /// New button state.
+        state: ButtonState,
+    },
+    /// Cursor moved to window coordinates.
+    Cursor {
+        /// Horizontal position.
+        x: f64,
+        /// Vertical position.
+        y: f64,
+    },
+    /// Scroll wheel delta.
+    Scroll {
+        /// Horizontal scroll delta.
+        x: f64,
+        /// Vertical scroll delta.
+        y: f64,
+    },
+    /// Window focus state changed.
     Focused(bool),
 }
 
 /// Platform API adapter for event queues (GLFW, SDL, or a native host loop).
 pub trait InputBackend {
+    /// Poll the backend event queue for the current frame.
     fn poll_events(&mut self) -> Result<Vec<InputEvent>, String>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+/// Per-frame input snapshot with deterministic sorted key and button lists.
 pub struct InputSnapshot {
+    /// Key codes currently held down.
     pub keys_down: Vec<i32>,
+    /// Key codes pressed this frame.
     pub keys_pressed: Vec<i32>,
+    /// Key codes released this frame.
     pub keys_released: Vec<i32>,
+    /// Mouse button codes currently held down.
     pub mouse_buttons_down: Vec<i32>,
+    /// Mouse button codes pressed this frame.
     pub mouse_buttons_pressed: Vec<i32>,
+    /// Mouse button codes released this frame.
     pub mouse_buttons_released: Vec<i32>,
+    /// Cursor position in window logical coordinates.
     pub cursor: (f64, f64),
+    /// Accumulated scroll delta for this frame.
     pub scroll_delta: (f64, f64),
+    /// Whether the window currently has focus.
     pub focused: bool,
 }
 
@@ -57,10 +97,12 @@ impl Default for InputState {
 
 impl InputState {
     #[must_use]
+    /// Create an input state with no held buttons and focus enabled.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Poll a backend and update state for this frame.
     pub fn poll<B: InputBackend>(&mut self, backend: &mut B) -> Result<InputSnapshot, String> {
         let events = backend.poll_events()?;
         Ok(self.update(events))
@@ -124,10 +166,12 @@ impl InputState {
     }
 
     #[must_use]
+    /// Whether a key code is currently held down.
     pub fn is_key_down(&self, code: i32) -> bool {
         self.keys.get(&code).copied().unwrap_or(false)
     }
     #[must_use]
+    /// Whether a mouse button code is currently held down.
     pub fn is_mouse_button_down(&self, code: i32) -> bool {
         self.mouse_buttons.get(&code).copied().unwrap_or(false)
     }

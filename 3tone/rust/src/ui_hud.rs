@@ -963,10 +963,16 @@ impl HudTree {
                 HudLayout::Anchor { size, .. } => {
                     let main = if horizontal { size[0] } else { size[1] };
                     let cross = if horizontal { size[1] } else { size[0] };
+                    if !main.is_finite() || !cross.is_finite() || main < 0.0 || cross < 0.0 {
+                        return Err(HudError::InvalidSize);
+                    }
                     if cross > content_cross {
                         return Err(HudError::InvalidSize);
                     }
                     fixed_main += main;
+                    if !fixed_main.is_finite() {
+                        return Err(HudError::InvalidSize);
+                    }
                 }
                 HudLayout::Row { .. } | HudLayout::Column { .. } => {
                     flex_count = flex_count.saturating_add(1);
@@ -1712,6 +1718,570 @@ impl HudTree {
     pub fn from_json_str(text: &str) -> Result<Self, HudError> {
         let value = json::parse(text)?;
         Self::from_json(&value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FP-HUD для Рыцаря (first-person): маркер напарника, компас, миникарта,
+// индикаторы состояния/подсказок/боя без третьего лица.
+// ---------------------------------------------------------------------------
+
+/// Maximum number of markers tracked by [`FpHud`].
+pub const MAX_FP_MARKERS: usize = 64;
+
+/// Maximum number of points on the [`FpMinimap`].
+pub const MAX_FP_MINIMAP_POINTS: usize = 256;
+
+/// Maximum UTF-8 byte length of an FP-HUD label.
+pub const MAX_FP_LABEL_BYTES: usize = 128;
+
+/// Typed errors for FP-HUD operations.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FpHudError {
+    /// A floating-point input was NaN or infinite.
+    NonFinite,
+    /// A value was outside its documented domain.
+    InvalidValue {
+        /// Short English description.
+        context: &'static str,
+    },
+    /// A capacity limit was exceeded.
+    LimitExceeded {
+        /// Requested count.
+        count: usize,
+        /// Configured maximum.
+        limit: usize,
+    },
+    /// A label was empty or too long.
+    InvalidLabel,
+}
+
+impl fmt::Display for FpHudError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFinite => f.write_str("non-finite FP-HUD value"),
+            Self::InvalidValue { context } => {
+                write!(f, "invalid FP-HUD value: {context}")
+            }
+            Self::LimitExceeded { count, limit } => {
+                write!(f, "FP-HUD count {count} exceeds maximum {limit}")
+            }
+            Self::InvalidLabel => f.write_str("invalid FP-HUD label"),
+        }
+    }
+}
+
+impl std::error::Error for FpHudError {}
+
+/// Kind of a minimap point.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FpMapPointKind {
+    /// Companion (kitten).
+    Companion,
+    /// Objective / target.
+    Objective,
+    /// Enemy / threat.
+    Threat,
+    /// Generic point of interest.
+    PointOfInterest,
+}
+
+impl FpMapPointKind {
+    /// Stable lowercase name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Companion => "companion",
+            Self::Objective => "objective",
+            Self::Threat => "threat",
+            Self::PointOfInterest => "poi",
+        }
+    }
+}
+
+/// A point on the minimap in world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FpMinimapPoint {
+    /// Stable point id.
+    pub id: u32,
+    /// World position `[x, z]` (top-down).
+    pub position: [f32; 2],
+    /// Point kind.
+    pub kind: FpMapPointKind,
+}
+
+impl FpMinimapPoint {
+    fn validate(&self) -> Result<(), FpHudError> {
+        if !self.position[0].is_finite() || !self.position[1].is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic minimap state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FpMinimap {
+    /// World-space center `[x, z]`.
+    pub center: [f32; 2],
+    /// World units per minimap pixel (must be > 0).
+    pub scale: f32,
+    /// Radius in minimap pixels (must be > 0).
+    pub radius: f32,
+    points: BTreeMap<u32, FpMinimapPoint>,
+}
+
+impl FpMinimap {
+    /// Create an empty minimap with validated parameters.
+    pub fn new(center: [f32; 2], scale: f32, radius: f32) -> Result<Self, FpHudError> {
+        if !center[0].is_finite() || !center[1].is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(FpHudError::InvalidValue {
+                context: "minimap scale",
+            });
+        }
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(FpHudError::InvalidValue {
+                context: "minimap radius",
+            });
+        }
+        Ok(Self {
+            center,
+            scale,
+            radius,
+            points: BTreeMap::new(),
+        })
+    }
+
+    /// Add or replace a point.
+    pub fn set_point(&mut self, point: FpMinimapPoint) -> Result<(), FpHudError> {
+        point.validate()?;
+        if !self.points.contains_key(&point.id) && self.points.len() >= MAX_FP_MINIMAP_POINTS {
+            return Err(FpHudError::LimitExceeded {
+                count: self.points.len().saturating_add(1),
+                limit: MAX_FP_MINIMAP_POINTS,
+            });
+        }
+        self.points.insert(point.id, point);
+        Ok(())
+    }
+
+    /// Remove a point by id.
+    pub fn remove_point(&mut self, id: u32) -> Option<FpMinimapPoint> {
+        self.points.remove(&id)
+    }
+
+    /// Number of points.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    /// Whether the minimap has no points.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    /// Borrow a point by id.
+    #[must_use]
+    pub fn point(&self, id: u32) -> Option<&FpMinimapPoint> {
+        self.points.get(&id)
+    }
+
+    /// Deterministic iterator over points in id order.
+    pub fn points(&self) -> impl Iterator<Item = &FpMinimapPoint> {
+        self.points.values()
+    }
+
+    /// Project a world point to minimap pixel offset relative to center.
+    /// Returns `None` if outside the minimap radius.
+    #[must_use]
+    pub fn project(&self, world: [f32; 2]) -> Option<[f32; 2]> {
+        if !world[0].is_finite() || !world[1].is_finite() {
+            return None;
+        }
+        let dx = (world[0] - self.center[0]) / self.scale;
+        let dy = (world[1] - self.center[1]) / self.scale;
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > self.radius {
+            return None;
+        }
+        Some([dx, dy])
+    }
+}
+
+/// Compass state with heading in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FpCompass {
+    /// Heading in radians (0 = north, clockwise positive).
+    pub heading: f32,
+    /// Label for north (Russian by default).
+    pub north_label: &'static str,
+}
+
+impl FpCompass {
+    /// Create a validated compass.
+    pub fn new(heading: f32) -> Result<Self, FpHudError> {
+        if !heading.is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        Ok(Self {
+            heading,
+            north_label: "С",
+        })
+    }
+
+    /// Rotate heading by `delta` radians, validating finiteness.
+    pub fn rotate(&mut self, delta: f32) -> Result<(), FpHudError> {
+        if !delta.is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        let sum = self.heading + delta;
+        if !sum.is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        self.heading = sum;
+        Ok(())
+    }
+}
+
+/// Status indicators for the knight (first-person).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FpStatus {
+    /// Health in `0.0..=1.0`.
+    pub health: f32,
+    /// Stamina in `0.0..=1.0`.
+    pub stamina: f32,
+    /// Whether the companion is on the knight's shoulder/helmet.
+    pub companion_riding: bool,
+    /// Whether the knight is in combat.
+    pub in_combat: bool,
+}
+
+impl FpStatus {
+    /// Create a validated status.
+    pub fn new(health: f32, stamina: f32) -> Result<Self, FpHudError> {
+        if !health.is_finite() || !stamina.is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        if !(0.0..=1.0).contains(&health) {
+            return Err(FpHudError::InvalidValue {
+                context: "health range",
+            });
+        }
+        if !(0.0..=1.0).contains(&stamina) {
+            return Err(FpHudError::InvalidValue {
+                context: "stamina range",
+            });
+        }
+        Ok(Self {
+            health,
+            stamina,
+            companion_riding: false,
+            in_combat: false,
+        })
+    }
+
+    /// Clamp and set health.
+    pub fn set_health(&mut self, value: f32) -> Result<(), FpHudError> {
+        if !value.is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        self.health = value.clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    /// Clamp and set stamina.
+    pub fn set_stamina(&mut self, value: f32) -> Result<(), FpHudError> {
+        if !value.is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        self.stamina = value.clamp(0.0, 1.0);
+        Ok(())
+    }
+}
+
+/// Combat prompt shown to the first-person knight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FpCombatPrompt {
+    /// Russian text by default.
+    pub text: String,
+    /// Time remaining in seconds (must be >= 0).
+    pub remaining: f32,
+}
+
+impl FpCombatPrompt {
+    /// Create a validated combat prompt.
+    pub fn new(text: String, remaining: f32) -> Result<Self, FpHudError> {
+        if text.is_empty() || text.len() > MAX_FP_LABEL_BYTES {
+            return Err(FpHudError::InvalidLabel);
+        }
+        if !remaining.is_finite() || remaining < 0.0 {
+            return Err(FpHudError::InvalidValue {
+                context: "prompt remaining",
+            });
+        }
+        Ok(Self { text, remaining })
+    }
+}
+
+/// Companion marker projection for the first-person knight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FpCompanionMarker {
+    /// Screen-space position `[x, y]` in pixels (finite).
+    pub screen: [f32; 2],
+    /// Whether the companion is on screen.
+    pub on_screen: bool,
+    /// Direction angle in radians toward the companion when off-screen.
+    pub arrow_angle: f32,
+    /// Distance in world units (>= 0).
+    pub distance: f32,
+    /// Default Russian label.
+    pub label: &'static str,
+}
+
+impl FpCompanionMarker {
+    /// Build a marker from world positions. `camera_forward`/`right` are unit
+    /// vectors; `viewport` is `[width, height]`.
+    pub fn project(
+        knight_eye: [f32; 3],
+        companion: [f32; 3],
+        camera_forward: [f32; 3],
+        camera_right: [f32; 3],
+        viewport: [f32; 2],
+    ) -> Result<Self, FpHudError> {
+        for v in [knight_eye, companion, camera_forward, camera_right] {
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(FpHudError::NonFinite);
+            }
+        }
+        if viewport.iter().any(|x| !x.is_finite()) || viewport[0] <= 0.0 || viewport[1] <= 0.0 {
+            return Err(FpHudError::InvalidValue {
+                context: "viewport",
+            });
+        }
+        let dx = companion[0] - knight_eye[0];
+        let dy = companion[1] - knight_eye[1];
+        let dz = companion[2] - knight_eye[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        // forward dot gives depth; right dot gives lateral.
+        let depth = dx * camera_forward[0] + dy * camera_forward[1] + dz * camera_forward[2];
+        let lateral = dx * camera_right[0] + dy * camera_right[1] + dz * camera_right[2];
+        let on_screen = depth > 0.0;
+        let (screen_x, screen_y, arrow_angle) = if on_screen {
+            let fov_scale = viewport[0] * 0.5;
+            let sx = viewport[0] * 0.5 + lateral / depth.max(1e-4) * fov_scale;
+            let sy = viewport[1] * 0.5;
+            (sx, sy, 0.0)
+        } else {
+            let angle = lateral.atan2(-depth.max(1e-4));
+            (viewport[0] * 0.5, viewport[1] * 0.5, angle)
+        };
+        if !screen_x.is_finite() || !screen_y.is_finite() || !arrow_angle.is_finite() {
+            return Err(FpHudError::NonFinite);
+        }
+        Ok(Self {
+            screen: [screen_x, screen_y],
+            on_screen,
+            arrow_angle,
+            distance,
+            label: "Напарник",
+        })
+    }
+}
+
+/// Aggregate first-person HUD state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FpHud {
+    /// Optional off-screen companion marker.
+    pub companion: Option<FpCompanionMarker>,
+    /// Compass state.
+    pub compass: FpCompass,
+    /// Minimap state.
+    pub minimap: FpMinimap,
+    /// Status bars state.
+    pub status: FpStatus,
+    /// Optional combat interaction prompt.
+    pub prompt: Option<FpCombatPrompt>,
+}
+
+impl FpHud {
+    /// Create with defaults (Russian labels).
+    pub fn new(minimap_center: [f32; 2], scale: f32, radius: f32) -> Result<Self, FpHudError> {
+        Ok(Self {
+            companion: None,
+            compass: FpCompass::new(0.0)?,
+            minimap: FpMinimap::new(minimap_center, scale, radius)?,
+            status: FpStatus::new(1.0, 1.0)?,
+            prompt: None,
+        })
+    }
+
+    /// Set companion marker.
+    pub fn set_companion(&mut self, marker: FpCompanionMarker) {
+        self.companion = Some(marker);
+    }
+
+    /// Clear companion marker.
+    pub fn clear_companion(&mut self) {
+        self.companion = None;
+    }
+
+    /// Set combat prompt.
+    pub fn set_prompt(&mut self, prompt: FpCombatPrompt) {
+        self.prompt = Some(prompt);
+    }
+
+    /// Clear combat prompt.
+    pub fn clear_prompt(&mut self) {
+        self.prompt = None;
+    }
+}
+
+#[cfg(test)]
+mod fp_hud_tests {
+    use super::*;
+
+    #[test]
+    fn minimap_validation_and_projection() {
+        let mut map = FpMinimap::new([0.0, 0.0], 2.0, 5.0).unwrap();
+        assert!(map.is_empty());
+        map.set_point(FpMinimapPoint {
+            id: 1,
+            position: [3.0, 4.0],
+            kind: FpMapPointKind::Objective,
+        })
+        .unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.point(1).unwrap().kind, FpMapPointKind::Objective);
+        assert!(map.project([3.0, 4.0]).is_some());
+        assert!(map.project([100.0, 100.0]).is_none());
+        // limit
+        let mut big = FpMinimap::new([0.0, 0.0], 1.0, 10.0).unwrap();
+        for i in 0..MAX_FP_MINIMAP_POINTS {
+            big.set_point(FpMinimapPoint {
+                id: i as u32,
+                position: [0.0, 0.0],
+                kind: FpMapPointKind::PointOfInterest,
+            })
+            .unwrap();
+        }
+        assert!(big
+            .set_point(FpMinimapPoint {
+                id: 9999,
+                position: [0.0, 0.0],
+                kind: FpMapPointKind::PointOfInterest,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn minimap_rejects_bad_params() {
+        assert!(FpMinimap::new([0.0, 0.0], 0.0, 5.0).is_err());
+        assert!(FpMinimap::new([0.0, 0.0], 2.0, -1.0).is_err());
+        assert!(FpMinimap::new([f32::NAN, 0.0], 2.0, 5.0).is_err());
+        let mut map = FpMinimap::new([0.0, 0.0], 2.0, 5.0).unwrap();
+        assert!(map
+            .set_point(FpMinimapPoint {
+                id: 1,
+                position: [f32::INFINITY, 0.0],
+                kind: FpMapPointKind::Threat,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn compass_and_status_validation() {
+        let mut c = FpCompass::new(0.0).unwrap();
+        c.rotate(1.0).unwrap();
+        assert!(c.rotate(f32::NAN).is_err());
+        assert!(FpCompass::new(f32::INFINITY).is_err());
+
+        let mut s = FpStatus::new(1.0, 1.0).unwrap();
+        assert!(s.set_health(0.5).is_ok());
+        assert_eq!(s.health, 0.5);
+        assert!(s.set_health(f32::NAN).is_err());
+        assert!(FpStatus::new(1.5, 1.0).is_err());
+        assert!(FpStatus::new(1.0, -0.1).is_err());
+    }
+
+    #[test]
+    fn combat_prompt_validation() {
+        assert!(FpCombatPrompt::new(String::new(), 1.0).is_err());
+        assert!(FpCombatPrompt::new("x".repeat(MAX_FP_LABEL_BYTES + 1), 1.0).is_err());
+        assert!(FpCombatPrompt::new("Подсказка".to_owned(), -1.0).is_err());
+        let p = FpCombatPrompt::new("Блок".to_owned(), 2.0).unwrap();
+        assert_eq!(p.text, "Блок");
+    }
+
+    #[test]
+    fn companion_marker_projection() {
+        let m = FpCompanionMarker::project(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [800.0, 600.0],
+        )
+        .unwrap();
+        assert!(m.on_screen);
+        assert_eq!(m.label, "Напарник");
+        assert!(m.distance > 0.0);
+        // off-screen
+        let m2 = FpCompanionMarker::project(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -5.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [800.0, 600.0],
+        )
+        .unwrap();
+        assert!(!m2.on_screen);
+        // invalid
+        assert!(FpCompanionMarker::project(
+            [f32::NAN, 0.0, 0.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [800.0, 600.0],
+        )
+        .is_err());
+        assert!(FpCompanionMarker::project(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 600.0],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fp_hud_aggregate() {
+        let mut hud = FpHud::new([0.0, 0.0], 2.0, 5.0).unwrap();
+        let m = FpCompanionMarker::project(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [800.0, 600.0],
+        )
+        .unwrap();
+        hud.set_companion(m);
+        assert!(hud.companion.is_some());
+        hud.clear_companion();
+        assert!(hud.companion.is_none());
+        hud.set_prompt(FpCombatPrompt::new("Бой".to_owned(), 1.0).unwrap());
+        assert!(hud.prompt.is_some());
+        hud.clear_prompt();
+        assert!(hud.prompt.is_none());
+        assert!(FpHud::new([0.0, 0.0], 0.0, 5.0).is_err());
     }
 }
 
@@ -2892,6 +3462,197 @@ mod tests {
             .to_draw_list(viewport(100.0, 100.0))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_geometry_limits_and_deep_nesting() {
+        let mut tree = HudTree::new();
+        let bad = anchor(
+            HudAlign::Start,
+            HudAlign::Start,
+            [f32::NAN, 0.0],
+            [1.0, 1.0],
+        );
+        let err = tree.add_node(None, spec(bad)).unwrap_err();
+        assert!(matches!(err, HudError::NonFinite));
+
+        let bad = anchor(HudAlign::Start, HudAlign::Start, [0.0, 0.0], [1.0, -1.0]);
+        let err = tree.add_node(None, spec(bad)).unwrap_err();
+        assert!(matches!(err, HudError::InvalidSize));
+
+        let mut tree = HudTree::new();
+        let mut parent = tree
+            .add_node(
+                None,
+                spec(HudLayout::Column {
+                    gap: 0.0,
+                    padding: 0.0,
+                }),
+            )
+            .unwrap();
+        let mut depth = 0usize; // parent depth
+        while depth < MAX_DEPTH {
+            parent = tree
+                .add_node(
+                    Some(parent),
+                    spec(HudLayout::Column {
+                        gap: 0.0,
+                        padding: 0.0,
+                    }),
+                )
+                .unwrap();
+            depth += 1;
+        }
+        let err = tree
+            .add_node(
+                Some(parent),
+                spec(anchor(
+                    HudAlign::Start,
+                    HudAlign::Start,
+                    [0.0, 0.0],
+                    [1.0, 1.0],
+                )),
+            )
+            .unwrap_err();
+        assert!(matches!(err, HudError::DepthExceeded { .. }));
+
+        let mut tree = HudTree::new();
+        let container = tree
+            .add_node(
+                None,
+                spec(HudLayout::Row {
+                    gap: 0.0,
+                    padding: 0.0,
+                }),
+            )
+            .unwrap();
+        for _ in 0..MAX_CHILDREN {
+            tree.add_node(
+                Some(container),
+                spec(anchor(
+                    HudAlign::Start,
+                    HudAlign::Start,
+                    [0.0, 0.0],
+                    [1.0, 1.0],
+                )),
+            )
+            .unwrap();
+        }
+        let err = tree
+            .add_node(
+                Some(container),
+                spec(anchor(
+                    HudAlign::Start,
+                    HudAlign::Start,
+                    [0.0, 0.0],
+                    [1.0, 1.0],
+                )),
+            )
+            .unwrap_err();
+        assert!(matches!(err, HudError::TooManyChildren { .. }));
+    }
+
+    #[test]
+    fn layout_is_deterministic_and_handles_empty_zero_size_edge_cases() {
+        let mut tree = HudTree::new();
+        let root = tree
+            .add_node(
+                None,
+                spec(HudLayout::Row {
+                    gap: 2.0,
+                    padding: 0.0,
+                }),
+            )
+            .unwrap();
+        let a = tree
+            .add_node(
+                Some(root),
+                spec(anchor(
+                    HudAlign::Start,
+                    HudAlign::Start,
+                    [0.0, 0.0],
+                    [10.0, 0.0],
+                )),
+            )
+            .unwrap();
+        let empty = tree
+            .add_node(
+                Some(root),
+                spec(HudLayout::Column {
+                    gap: 0.0,
+                    padding: 0.0,
+                }),
+            )
+            .unwrap();
+        let b = tree
+            .add_node(
+                Some(root),
+                spec(anchor(
+                    HudAlign::Start,
+                    HudAlign::Start,
+                    [0.0, 0.0],
+                    [10.0, 5.0],
+                )),
+            )
+            .unwrap();
+        let vp = viewport(100.0, 20.0);
+        let p1 = tree.layout(vp).unwrap();
+        let p2 = tree.layout(vp).unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(
+            p1.iter().map(|p| p.node).collect::<Vec<_>>(),
+            vec![root, a, empty, b]
+        );
+        let pa = p1.iter().find(|p| p.node == a).unwrap();
+        let pb = p1.iter().find(|p| p.node == b).unwrap();
+        assert_rect(pa.rect, 0.0, 0.0, 10.0, 0.0);
+        assert_rect(pb.rect, 90.0, 0.0, 100.0, 5.0);
+    }
+
+    #[test]
+    fn layout_benchmark_smoke() {
+        let mut tree = HudTree::new();
+        let root = tree
+            .add_node(
+                None,
+                spec(HudLayout::Column {
+                    gap: 1.0,
+                    padding: 0.0,
+                }),
+            )
+            .unwrap();
+        for i in 0..128u32 {
+            let row = tree
+                .add_node(
+                    Some(root),
+                    spec(HudLayout::Row {
+                        gap: 1.0,
+                        padding: 0.0,
+                    }),
+                )
+                .unwrap();
+            for j in 0..4u32 {
+                let _ = tree
+                    .add_node(
+                        Some(row),
+                        spec(anchor(
+                            HudAlign::Start,
+                            HudAlign::Start,
+                            [0.0, 0.0],
+                            [10.0 + j as f32, 8.0 + (i % 3) as f32],
+                        )),
+                    )
+                    .unwrap();
+            }
+        }
+        let vp = viewport(2000.0, 2000.0);
+        let t0 = std::time::Instant::now();
+        let a = tree.layout(vp).unwrap();
+        let b = tree.layout(vp).unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(a, b);
+        assert!(!a.is_empty());
+        assert!(dt.as_secs() < 5, "layout smoke too slow: {dt:?}");
     }
 
     #[test]

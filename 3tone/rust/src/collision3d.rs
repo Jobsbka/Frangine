@@ -15,17 +15,31 @@ pub enum CollisionError {
     /// Input contains NaN/inf or otherwise non-finite values.
     NonFinite(&'static str),
     /// Radius is negative or invalid.
-    InvalidRadius { radius: f32 },
+    InvalidRadius {
+        /// Invalid radius value.
+        radius: f32,
+    },
     /// Half-extents are negative/invalid.
-    InvalidHalfExtents { half_extents: [f32; 3] },
+    InvalidHalfExtents {
+        /// Invalid half extents.
+        half_extents: [f32; 3],
+    },
     /// AABB min/max ordering is invalid.
-    InvalidAabb { min: [f32; 3], max: [f32; 3] },
+    InvalidAabb {
+        /// Minimum corner.
+        min: [f32; 3],
+        /// Maximum corner.
+        max: [f32; 3],
+    },
     /// Direction is zero/degenerate.
     DegenerateDirection,
     /// Axes are zero/degenerate/non-orthogonal basis not representable.
     DegenerateAxes,
     /// Max distance is invalid (non-positive/non-finite).
-    InvalidMaxDistance { max_distance: f32 },
+    InvalidMaxDistance {
+        /// Invalid maximum distance value.
+        max_distance: f32,
+    },
     /// Ray/shape parameter is invalid.
     InvalidParameter(&'static str),
     /// Numeric overflow during computation.
@@ -35,7 +49,10 @@ pub enum CollisionError {
     /// Collider id was not found.
     UnknownCollider(ColliderId),
     /// World collider limit exceeded.
-    TooManyColliders { limit: usize },
+    TooManyColliders {
+        /// Configured maximum collider count.
+        limit: usize,
+    },
     /// Underlying GA operation failed.
     Ga(GaError),
 }
@@ -176,26 +193,31 @@ impl CollisionLayer {
     pub const GRAB: Self = Self(1 << 5);
 
     #[must_use]
+    /// Return the raw layer bitmask.
     pub const fn bits(self) -> u32 {
         self.0
     }
 
     #[must_use]
+    /// Whether this layer contains all bits of the other layer (empty mask never matches).
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0 && other.0 != 0
     }
 
     #[must_use]
+    /// Whether the two layer masks share at least one bit.
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
 
     #[must_use]
+    /// Return the union of both layer masks.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
     #[must_use]
+    /// Whether the mask has no bits set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -204,12 +226,15 @@ impl CollisionLayer {
 /// Filter: `layer` is what this collider is; `mask` is what it can collide with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CollisionFilter {
+    /// Layer that this collider belongs to.
     pub layer: CollisionLayer,
+    /// Layer mask that this collider can collide with.
     pub mask: CollisionLayer,
 }
 
 impl CollisionFilter {
     #[must_use]
+    /// Create a collision filter from layer and mask.
     pub const fn new(layer: CollisionLayer, mask: CollisionLayer) -> Self {
         Self { layer, mask }
     }
@@ -226,6 +251,7 @@ impl CollisionFilter {
     }
 
     #[must_use]
+    /// Filter for physical physics-world colliders.
     pub const fn physics_world() -> Self {
         Self {
             layer: CollisionLayer::PHYSICS,
@@ -247,11 +273,14 @@ pub struct ColliderId(pub u32);
 /// Sphere shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sphere {
+    /// Sphere center in metres.
     pub center: [f32; 3],
+    /// Sphere radius in metres (non-negative).
     pub radius: f32,
 }
 
 impl Sphere {
+    /// Validate finite center and non-negative radius.
     pub fn new(center: [f32; 3], radius: f32) -> Result<Self, CollisionError> {
         let center = ensure_finite3(center, "sphere.center")?;
         let radius = ensure_finite(radius, "sphere.radius")?;
@@ -261,20 +290,25 @@ impl Sphere {
         Ok(Self { center, radius })
     }
 
+    /// Re-validate the sphere parameters.
     pub fn validate(&self) -> Result<(), CollisionError> {
         Self::new(self.center, self.radius).map(|_| ())
     }
 }
 
-/// Capsule as a segment [a,b] swept by radius. Supports arbitrary orientation.
+/// Capsule as a segment `[a, b]` swept by radius. Supports arbitrary orientation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Capsule {
+    /// First capsule segment endpoint in metres.
     pub a: [f32; 3],
+    /// Second capsule segment endpoint in metres.
     pub b: [f32; 3],
+    /// Capsule radius in metres (non-negative).
     pub radius: f32,
 }
 
 impl Capsule {
+    /// Validate finite endpoints and non-negative radius.
     pub fn new(a: [f32; 3], b: [f32; 3], radius: f32) -> Result<Self, CollisionError> {
         let a = ensure_finite3(a, "capsule.a")?;
         let b = ensure_finite3(b, "capsule.b")?;
@@ -302,16 +336,19 @@ impl Capsule {
         Self::new(a, b, radius)
     }
 
+    /// Re-validate the capsule parameters.
     pub fn validate(&self) -> Result<(), CollisionError> {
         Self::new(self.a, self.b, self.radius).map(|_| ())
     }
 
     #[must_use]
+    /// Return the axis vector from `a` to `b`.
     pub fn axis(&self) -> [f32; 3] {
         vec_sub(self.b, self.a)
     }
 
     #[must_use]
+    /// Return the squared length of the capsule axis.
     pub fn axis_len_sq(&self) -> f32 {
         vec_len_sq(self.axis())
     }
@@ -320,11 +357,14 @@ impl Capsule {
 /// Axis-aligned bounding box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
+    /// Minimum corner of the AABB in metres.
     pub min: [f32; 3],
+    /// Maximum corner of the AABB in metres.
     pub max: [f32; 3],
 }
 
 impl Aabb {
+    /// Validate finite bounds with `min <= max` on every axis.
     pub fn new(min: [f32; 3], max: [f32; 3]) -> Result<Self, CollisionError> {
         let min = ensure_finite3(min, "aabb.min")?;
         let max = ensure_finite3(max, "aabb.max")?;
@@ -334,21 +374,25 @@ impl Aabb {
         Ok(Self { min, max })
     }
 
+    /// Re-validate the AABB bounds.
     pub fn validate(&self) -> Result<(), CollisionError> {
         Self::new(self.min, self.max).map(|_| ())
     }
 
     #[must_use]
+    /// Return the center of the AABB.
     pub fn center(&self) -> [f32; 3] {
         vec_scale(vec_add(self.min, self.max), 0.5)
     }
 
     #[must_use]
+    /// Return the full size along each axis.
     pub fn extents(&self) -> [f32; 3] {
         vec_sub(self.max, self.min)
     }
 
     #[must_use]
+    /// Whether a point lies inside or on the boundary of the AABB.
     pub fn contains_point(&self, point: [f32; 3]) -> bool {
         point[0] >= self.min[0]
             && point[0] <= self.max[0]
@@ -359,6 +403,7 @@ impl Aabb {
     }
 
     #[must_use]
+    /// Whether two AABBs overlap or touch.
     pub fn intersects(&self, other: &Self) -> bool {
         self.min[0] <= other.max[0]
             && self.max[0] >= other.min[0]
@@ -368,6 +413,7 @@ impl Aabb {
             && self.max[2] >= other.min[2]
     }
 
+    /// Return a copy expanded by a non-negative margin on every axis.
     pub fn expanded(&self, margin: f32) -> Result<Self, CollisionError> {
         let margin = ensure_finite(margin, "aabb.margin")?;
         if margin < 0.0 {
@@ -378,6 +424,7 @@ impl Aabb {
     }
 
     #[must_use]
+    /// Compute the tight AABB enclosing a slice of points, or `None` if empty.
     pub fn from_points(points: &[[f32; 3]]) -> Option<Self> {
         let mut it = points.iter().copied();
         let first = it.next()?;
@@ -394,6 +441,7 @@ impl Aabb {
 /// Oriented bounding box. Axes are orthonormal world-space directions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Obb {
+    /// Obb center in metres.
     pub center: [f32; 3],
     /// Half-sizes along each axis (non-negative).
     pub half_extents: [f32; 3],
@@ -402,6 +450,7 @@ pub struct Obb {
 }
 
 impl Obb {
+    /// Validate and normalize orthonormal axes with non-negative half extents.
     pub fn from_axes(
         center: [f32; 3],
         half_extents: [f32; 3],
@@ -446,11 +495,13 @@ impl Obb {
         Self::from_axes(center, half_extents, [ax, ay, az])
     }
 
+    /// Re-validate the OBB parameters.
     pub fn validate(&self) -> Result<(), CollisionError> {
         Self::from_axes(self.center, self.half_extents, self.axes).map(|_| ())
     }
 
     #[must_use]
+    /// Return the world-space AABB enclosing the OBB.
     pub fn to_aabb(&self) -> Aabb {
         // Conservative enclosure.
         let mut r = [0.0f32; 3];
@@ -468,13 +519,18 @@ impl Obb {
 /// Collision shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
+    /// Sphere shape.
     Sphere(Sphere),
+    /// Capsule shape.
     Capsule(Capsule),
+    /// Axis-aligned box shape.
     Aabb(Aabb),
+    /// Oriented box shape.
     Obb(Obb),
 }
 
 impl Shape {
+    /// Validate the underlying shape parameters.
     pub fn validate(&self) -> Result<(), CollisionError> {
         match self {
             Self::Sphere(s) => s.validate(),
@@ -485,6 +541,7 @@ impl Shape {
     }
 
     #[must_use]
+    /// Return an axis-aligned bounding box enclosing the shape.
     pub fn bounding_aabb(&self) -> Aabb {
         match self {
             Self::Sphere(s) => Aabb {
@@ -509,12 +566,14 @@ impl Shape {
 /// Ray query input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
+    /// Ray origin in metres.
     pub origin: [f32; 3],
     /// Normalized direction expected by query APIs.
     pub direction: [f32; 3],
 }
 
 impl Ray {
+    /// Validate and normalize a ray direction.
     pub fn new(origin: [f32; 3], direction: [f32; 3]) -> Result<Self, CollisionError> {
         let origin = ensure_finite3(origin, "ray.origin")?;
         let direction = ensure_finite3(direction, "ray.direction")?;
@@ -531,6 +590,7 @@ impl Ray {
     }
 
     #[must_use]
+    /// Return the point at parametric distance `t` along the ray.
     pub fn point_at(&self, t: f32) -> [f32; 3] {
         vec_add(self.origin, vec_scale(self.direction, t))
     }
@@ -543,10 +603,13 @@ pub struct QueryHit {
     pub t: f32,
     /// Same as `t` (kept explicit for API clarity).
     pub distance: f32,
+    /// World-space contact point.
     pub point: [f32; 3],
     /// Outward/ separating normal when available; for raycasts points against ray direction when possible.
     pub normal: [f32; 3],
+    /// Identifier of the hit collider, when known.
     pub collider_id: Option<ColliderId>,
+    /// Layer of the hit collider.
     pub layer: CollisionLayer,
 }
 
@@ -555,21 +618,29 @@ pub struct QueryHit {
 pub struct SweepHit {
     /// Time of impact / safe fraction in [0, 1].
     pub toi: f32,
+    /// World-space contact point.
     pub point: [f32; 3],
     /// Contact normal on the static shape, pointing away from the static shape.
     pub normal: [f32; 3],
+    /// Identifier of the hit collider, when known.
     pub collider_id: Option<ColliderId>,
+    /// Layer of the hit collider.
     pub layer: CollisionLayer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Validated shape-cast query parameters.
 pub struct ShapeCast {
+    /// Shape to sweep.
     pub shape: Shape,
+    /// Unit direction of the sweep.
     pub direction: [f32; 3],
+    /// Maximum sweep distance in metres (positive).
     pub max_distance: f32,
 }
 
 impl ShapeCast {
+    /// Validate the shape, direction, and maximum distance.
     pub fn new(
         shape: Shape,
         direction: [f32; 3],
@@ -1016,6 +1087,7 @@ pub fn raycast_shape(
     let ray = validate_raycast_args(origin, direction, max_distance)?;
     ray_shape(ray, shape, max_distance, None, CollisionLayer(0))
 }
+/// Find the closest point on a shape to a point.
 pub fn closest_point_on_shape(point: [f32; 3], shape: &Shape) -> Result<QueryHit, CollisionError> {
     let point = ensure_finite3(point, "point")?;
     shape.validate()?;
@@ -1266,6 +1338,7 @@ fn segment_obb_distance_sq(a: [f32; 3], b: [f32; 3], obb: Obb) -> f32 {
     segment_aabb_distance_sq(la, lb, local_aabb)
 }
 
+/// Whether a point lies inside or on the boundary of a shape.
 pub fn overlap_point_shape(point: [f32; 3], shape: &Shape) -> Result<bool, CollisionError> {
     let point = ensure_finite3(point, "point")?;
     shape.validate()?;
@@ -1384,6 +1457,7 @@ fn overlap_aabb_obb(a: Aabb, b: Obb) -> bool {
     overlap_obb_obb(a_obb, b)
 }
 
+/// Whether two shapes overlap or touch.
 pub fn overlap_shapes(a: &Shape, b: &Shape) -> Result<bool, CollisionError> {
     a.validate()?;
     b.validate()?;
@@ -1539,9 +1613,13 @@ fn closest_points_aabb_obb(a: Aabb, b: Obb) -> ([f32; 3], [f32; 3]) {
     closest_points_obb_obb(a_obb, b)
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Closest pair of points between two shapes.
 pub struct ClosestPoints {
+    /// Closest point on the first shape.
     pub point_a: [f32; 3],
+    /// Closest point on the second shape.
     pub point_b: [f32; 3],
+    /// Euclidean distance between the two points.
     pub distance: f32,
     /// Normalized direction from A toward B when distance > epsilon, otherwise a stable fallback.
     pub normal: [f32; 3],
@@ -1734,6 +1812,7 @@ fn closest_points_pair(a: &Shape, b: &Shape) -> Result<ClosestPoints, CollisionE
     })
 }
 
+/// Compute the closest points between two validated shapes.
 pub fn closest_points_shapes(a: &Shape, b: &Shape) -> Result<ClosestPoints, CollisionError> {
     a.validate()?;
     b.validate()?;
@@ -1763,7 +1842,7 @@ fn translate_shape(shape: &Shape, delta: [f32; 3]) -> Shape {
 }
 
 /// Sweep a shape (sphere or capsule, but works for any shape) against a static shape.
-/// Returns TOI in [0,1] as fraction of `max_distance` along normalized `direction`.
+/// Returns TOI in `[0, 1]` as fraction of `max_distance` along normalized `direction`.
 pub fn sweep_shape(
     moving: &Shape,
     direction: [f32; 3],
@@ -1864,27 +1943,38 @@ pub fn sweep_shape(
     }))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Kind of collider rigid-body motion.
 pub enum ColliderKind {
+    /// Immovable static collider.
     Static,
+    /// Moved kinematically by gameplay code.
     Kinematic,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Collider entry stored in a collision world.
 pub struct Collider {
+    /// Unique collider identifier.
     pub id: ColliderId,
+    /// Collision shape.
     pub shape: Shape,
+    /// Collision layer and mask filter.
     pub filter: CollisionFilter,
+    /// Collider motion kind.
     pub kind: ColliderKind,
+    /// Whether the collider participates in queries.
     pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+/// Deterministic bounded registry of colliders keyed by identifier.
 pub struct CollisionWorld {
     colliders: BTreeMap<u32, Collider>,
 }
 
 impl CollisionWorld {
     #[must_use]
+    /// Create an empty collision world.
     pub fn new() -> Self {
         Self {
             colliders: BTreeMap::new(),
@@ -1892,15 +1982,18 @@ impl CollisionWorld {
     }
 
     #[must_use]
+    /// Number of registered colliders.
     pub fn len(&self) -> usize {
         self.colliders.len()
     }
 
     #[must_use]
+    /// Whether the collision world has no colliders.
     pub fn is_empty(&self) -> bool {
         self.colliders.is_empty()
     }
 
+    /// Validate and insert a collider, returning its identifier.
     pub fn insert(&mut self, collider: Collider) -> Result<ColliderId, CollisionError> {
         collider.shape.validate()?;
         if self.colliders.len() >= MAX_COLLIDERS {
@@ -1916,20 +2009,24 @@ impl CollisionWorld {
         Ok(id)
     }
 
+    /// Remove a collider by identifier and return it.
     pub fn remove(&mut self, id: ColliderId) -> Result<Collider, CollisionError> {
         self.colliders
             .remove(&id.0)
             .ok_or(CollisionError::UnknownCollider(id))
     }
 
+    /// Look up a collider by identifier.
     pub fn get(&self, id: ColliderId) -> Option<&Collider> {
         self.colliders.get(&id.0)
     }
 
+    /// Look up a collider mutably by identifier.
     pub fn get_mut(&mut self, id: ColliderId) -> Option<&mut Collider> {
         self.colliders.get_mut(&id.0)
     }
 
+    /// Replace the shape of an existing collider after validation.
     pub fn update_shape(&mut self, id: ColliderId, shape: Shape) -> Result<(), CollisionError> {
         shape.validate()?;
         let c = self
@@ -1940,6 +2037,7 @@ impl CollisionWorld {
         Ok(())
     }
 
+    /// Replace the collision filter of an existing collider.
     pub fn update_filter(
         &mut self,
         id: ColliderId,
@@ -1953,6 +2051,7 @@ impl CollisionWorld {
         Ok(())
     }
 
+    /// Enable or disable an existing collider.
     pub fn set_enabled(&mut self, id: ColliderId, enabled: bool) -> Result<(), CollisionError> {
         let c = self
             .colliders
@@ -1962,10 +2061,12 @@ impl CollisionWorld {
         Ok(())
     }
 
+    /// Remove all colliders.
     pub fn clear(&mut self) {
         self.colliders.clear();
     }
 
+    /// Iterate over colliders in ascending identifier order.
     pub fn iter(&self) -> impl Iterator<Item = &Collider> {
         self.colliders.values()
     }
@@ -2100,6 +2201,7 @@ impl CollisionWorld {
         Ok(hits)
     }
 
+    /// Return the closest sweep hit among all matching colliders, if any.
     pub fn sweep_first(
         &self,
         shape: &Shape,

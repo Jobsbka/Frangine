@@ -100,6 +100,17 @@ pub const MAX_SURFACE_PIXELS: usize = 8_388_608;
 /// Maximum supported surface byte length derived from [`MAX_SURFACE_PIXELS`].
 pub const MAX_SURFACE_BYTES: usize = MAX_SURFACE_PIXELS * 4;
 
+/// Defensive cap for batches accepted by the software renderer.
+pub const MAX_RENDER_BATCHES: usize = 16_384;
+/// Defensive cap for total vertices accepted by the software renderer.
+pub const MAX_RENDER_VERTICES: usize = 262_144;
+/// Defensive cap for total indices accepted by the software renderer.
+pub const MAX_RENDER_INDICES: usize = 524_288;
+/// Defensive cap for atlas width/height accepted by the software renderer.
+pub const MAX_RENDER_ATLAS_DIM: u32 = 4_096;
+/// Defensive cap for atlas pixel count accepted by the software renderer.
+pub const MAX_RENDER_ATLAS_PIXELS: usize = 4_194_304;
+
 /// Typed errors produced by the software UI renderer.
 #[derive(Debug)]
 pub enum UiRenderError {
@@ -427,10 +438,57 @@ fn vertex_for_index(batch: &UiBatch, index: u32) -> Option<&UiVertex> {
     batch.vertices.get(index)
 }
 
+fn validate_atlas_texture(texture: &TextureAsset) -> Result<(), UiRenderError> {
+    if texture.width == 0
+        || texture.height == 0
+        || texture.width > MAX_RENDER_ATLAS_DIM
+        || texture.height > MAX_RENDER_ATLAS_DIM
+    {
+        return Err(UiRenderError::InvalidBatch {
+            batch: 0,
+            reason: "atlas texture dimensions are invalid",
+        });
+    }
+    let pixels = (texture.width as usize)
+        .checked_mul(texture.height as usize)
+        .ok_or(UiRenderError::LimitExceeded {
+            what: "atlas pixels",
+            limit: MAX_RENDER_ATLAS_PIXELS,
+        })?;
+    if pixels > MAX_RENDER_ATLAS_PIXELS {
+        return Err(UiRenderError::LimitExceeded {
+            what: "atlas pixels",
+            limit: MAX_RENDER_ATLAS_PIXELS,
+        });
+    }
+    let expected = pixels.checked_mul(4).ok_or(UiRenderError::LimitExceeded {
+        what: "atlas bytes",
+        limit: MAX_RENDER_ATLAS_PIXELS.saturating_mul(4),
+    })?;
+    if texture.rgba8.len() != expected {
+        return Err(UiRenderError::InvalidBatch {
+            batch: 0,
+            reason: "atlas texture data length mismatch",
+        });
+    }
+    Ok(())
+}
+
 fn validate_draw_list(
     list: &UiDrawList,
     atlases: &BTreeMap<u32, TextureAsset>,
 ) -> Result<(), UiRenderError> {
+    if list.batches.len() > MAX_RENDER_BATCHES {
+        return Err(UiRenderError::LimitExceeded {
+            what: "batches",
+            limit: MAX_RENDER_BATCHES,
+        });
+    }
+    let mut total_vertices: usize = 0;
+    let mut total_indices: usize = 0;
+    for atlas in atlases.values() {
+        validate_atlas_texture(atlas)?;
+    }
     for (batch_index, batch) in list.batches.iter().enumerate() {
         validate_clip(batch.scissor, batch_index)?;
         let vertex_count =
@@ -438,6 +496,31 @@ fn validate_draw_list(
                 batch: batch_index,
                 reason: "vertex count exceeds u32 index space",
             })?;
+        total_vertices = total_vertices.checked_add(batch.vertices.len()).ok_or(
+            UiRenderError::LimitExceeded {
+                what: "vertices",
+                limit: MAX_RENDER_VERTICES,
+            },
+        )?;
+        if total_vertices > MAX_RENDER_VERTICES {
+            return Err(UiRenderError::LimitExceeded {
+                what: "vertices",
+                limit: MAX_RENDER_VERTICES,
+            });
+        }
+        total_indices =
+            total_indices
+                .checked_add(batch.indices.len())
+                .ok_or(UiRenderError::LimitExceeded {
+                    what: "indices",
+                    limit: MAX_RENDER_INDICES,
+                })?;
+        if total_indices > MAX_RENDER_INDICES {
+            return Err(UiRenderError::LimitExceeded {
+                what: "indices",
+                limit: MAX_RENDER_INDICES,
+            });
+        }
         for (vertex_index, vertex) in batch.vertices.iter().enumerate() {
             if !vertex.pos.x.is_finite()
                 || !vertex.pos.y.is_finite()
@@ -1558,5 +1641,87 @@ mod tests {
         render_draw_list(&mut surface_b, &list, &atlases).unwrap();
         assert_eq!(surface_a.rgba8(), surface_b.rgba8());
         assert_eq!(surface_a.rgba8(), first.rgba8.as_slice());
+    }
+
+    #[test]
+    fn rejects_non_finite_geometry() {
+        let mut list = UiDrawList::new();
+        list.batches.push(UiBatch {
+            atlas_id: 0,
+            shader: UiShader::Rect,
+            scissor: None,
+            vertices: vec![
+                UiVertex::new(Vec2::new(f32::NAN, 0.0), Vec2::ZERO, Color::WHITE, 0),
+                UiVertex::new(Vec2::new(1.0, 0.0), Vec2::ZERO, Color::WHITE, 0),
+                UiVertex::new(Vec2::new(0.0, 1.0), Vec2::ZERO, Color::WHITE, 0),
+            ],
+            indices: vec![0, 1, 2],
+        });
+        let err = render_to_texture(&list, 2, 2, &BTreeMap::new(), [0, 0, 0, 0]).unwrap_err();
+        assert!(matches!(err, UiRenderError::NonFiniteGeometry { .. }));
+
+        let mut list2 = UiDrawList::new();
+        list2.batches.push(UiBatch {
+            atlas_id: 0,
+            shader: UiShader::Rect,
+            scissor: None,
+            vertices: vec![
+                UiVertex::new(Vec2::new(f32::INFINITY, 0.0), Vec2::ZERO, Color::WHITE, 0),
+                UiVertex::new(Vec2::new(1.0, 0.0), Vec2::ZERO, Color::WHITE, 0),
+                UiVertex::new(Vec2::new(0.0, 1.0), Vec2::ZERO, Color::WHITE, 0),
+            ],
+            indices: vec![0, 1, 2],
+        });
+        let err = render_to_texture(&list2, 2, 2, &BTreeMap::new(), [0, 0, 0, 0]).unwrap_err();
+        assert!(matches!(err, UiRenderError::NonFiniteGeometry { .. }));
+    }
+
+    #[test]
+    fn rejects_bad_atlas_and_limits() {
+        let mut bad_atlas = BTreeMap::new();
+        bad_atlas.insert(
+            1,
+            TextureAsset {
+                width: 2,
+                height: 2,
+                rgba8: vec![255; 3],
+            },
+        );
+        let mut list = UiDrawList::new();
+        list.batches.push(UiBatch {
+            atlas_id: 1,
+            shader: UiShader::Text,
+            scissor: None,
+            vertices: vec![
+                UiVertex::new(Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0), Color::WHITE, 0),
+                UiVertex::new(Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0), Color::WHITE, 0),
+                UiVertex::new(Vec2::new(0.0, 1.0), Vec2::new(0.0, 1.0), Color::WHITE, 0),
+            ],
+            indices: vec![0, 1, 2],
+        });
+        let err = render_to_texture(&list, 2, 2, &bad_atlas, [0, 0, 0, 0]).unwrap_err();
+        assert!(matches!(err, UiRenderError::InvalidBatch { .. }));
+    }
+
+    #[test]
+    fn benchmark_smoke_many_quads_deterministic() {
+        let mut list = UiDrawList::new();
+        for i in 0..512u32 {
+            let x = (i % 64) as f32 * 2.0;
+            let y = (i / 64) as f32 * 2.0;
+            list.rect(
+                rect(x, y, x + 2.0, y + 2.0),
+                Color::new((i % 255) as u8, 10, 20, 200),
+                0,
+                UiShader::Rect,
+            )
+            .unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        let a = render_to_texture(&list, 128, 32, &BTreeMap::new(), [0, 0, 0, 0]).unwrap();
+        let dt = t0.elapsed();
+        let b = render_to_texture(&list, 128, 32, &BTreeMap::new(), [0, 0, 0, 0]).unwrap();
+        assert_eq!(a.rgba8, b.rgba8);
+        assert!(dt.as_secs() < 5, "render smoke too slow: {dt:?}");
     }
 }

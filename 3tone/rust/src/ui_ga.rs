@@ -2,7 +2,7 @@
 //!
 //! The UI talks in logical pixels with the origin at the top-left corner of the
 //! window/panel and the `y` axis pointing down. Internally every point is lifted
-//! to the plane `z = 0` of `PGA3D` via [`Pga3d::point`], rigid transforms are
+//! to the plane `z = 0` of `PGA3D` via [`crate::ga::Pga3d::point`], rigid transforms are
 //! applied with a [`Motor`] sandwich, and only the logical-pixel boundary
 //! (corners/quads/hit-test results) is exposed to `UiDrawList`/renderers.
 //!
@@ -651,7 +651,7 @@ fn decompose_affine(
 ///
 /// The clip contains points of `rect` (in local coordinates) mapped to world
 /// space by `transform`. Point containment uses the inverse transform and an
-/// inclusive boundary with [`CLIP_TOLERANCE`]; see [`Self::contains_point`].
+/// inclusive boundary with `CLIP_TOLERANCE`; see [`Self::contains_point`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaUiClip {
     rect: GaUiRect,

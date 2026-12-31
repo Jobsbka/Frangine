@@ -4,6 +4,7 @@
 //! what makes integration tests for the migrated layers possible on CI machines.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -21,16 +22,19 @@ use crate::platform::{
 use crate::profile::AudioStatsCell;
 use crate::render::{
     normalize_particle_instance, skinned_max_joint_used, validate_particle_batch_capacity,
-    validate_skinned_mesh, validate_skinned_palette, CommandBuffer, DrawCommand, Material,
-    RenderLighting, RenderScene, Renderer,
+    validate_skinned_mesh, validate_skinned_mesh_vertex_update, validate_skinned_palette,
+    CommandBuffer, DrawCommand, Material, RenderLighting, RenderScene, Renderer,
 };
 use crate::resource::ResourceHandle;
 use crate::skinning::SkinWeights;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HeadlessSkinnedMesh {
     index_count: usize,
+    vertex_count: usize,
     max_joint_used: u16,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +66,7 @@ pub struct HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
+    /// Create a headless renderer that increments the shared swap counter on each present.
     pub fn with_swap_counter(swaps: Arc<AtomicUsize>) -> Self {
         Self {
             swaps,
@@ -70,14 +75,17 @@ impl HeadlessRenderer {
     }
 
     #[must_use]
+    /// Number of completed frames.
     pub fn frames(&self) -> usize {
         self.frames
     }
     #[must_use]
+    /// Commands recorded during the most recent frame.
     pub fn commands(&self) -> &[DrawCommand] {
         &self.commands
     }
     #[must_use]
+    /// Viewport of the current or last frame.
     pub fn viewport(&self) -> Option<[u32; 2]> {
         self.viewport
     }
@@ -181,6 +189,7 @@ impl HeadlessRenderer {
         Ok(())
     }
 
+    /// Clear recorded frames, commands, resources, and lighting state.
     pub fn reset(&mut self) {
         self.frames = 0;
         self.commands.clear();
@@ -196,16 +205,19 @@ impl HeadlessRenderer {
     }
 
     #[must_use]
+    /// Value of the shared swap counter.
     pub fn swaps(&self) -> usize {
         self.swaps.load(Ordering::Acquire)
     }
 
     #[must_use]
+    /// Whether a resource handle was uploaded and not released.
     pub fn is_uploaded(&self, handle: ResourceHandle) -> bool {
         self.uploaded.contains(&handle)
     }
 
     #[must_use]
+    /// Whether a resource handle was released.
     pub fn is_released(&self, handle: ResourceHandle) -> bool {
         self.released.contains(&handle)
     }
@@ -350,11 +362,19 @@ impl Renderer for HeadlessRenderer {
             return Err("skinned mesh handle is already uploaded".into());
         }
         validate_skinned_mesh(mesh, weights)?;
+        let positions = mesh.vertices.iter().map(|v| v.position).collect();
+        let normals = mesh
+            .normals()
+            .ok_or_else(|| "skinned mesh requires normals".to_string())?
+            .to_vec();
         self.skinned_meshes.insert(
             handle,
             HeadlessSkinnedMesh {
                 index_count: mesh.indices.len(),
+                vertex_count: mesh.vertices.len(),
                 max_joint_used: skinned_max_joint_used(weights),
+                positions,
+                normals,
             },
         );
         self.uploaded.insert(handle);
@@ -399,6 +419,22 @@ impl Renderer for HeadlessRenderer {
             ));
         }
         validate_skinned_palette(palette)?;
+        Ok(())
+    }
+
+    fn update_skinned_mesh_vertices(
+        &mut self,
+        handle: ResourceHandle,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> Result<(), String> {
+        let data = self
+            .skinned_meshes
+            .get_mut(&handle)
+            .ok_or_else(|| format!("unknown skinned mesh handle {handle:?}"))?;
+        validate_skinned_mesh_vertex_update(data.vertex_count, positions, normals)?;
+        data.positions.copy_from_slice(positions);
+        data.normals.copy_from_slice(normals);
         Ok(())
     }
 
@@ -582,6 +618,7 @@ pub struct VirtualHost {
 }
 
 impl VirtualHost {
+    /// Create a virtual host with fixed frame duration in seconds and a frame limit.
     pub fn new(frame_duration: f64, max_frames: usize) -> Result<Self, String> {
         if !frame_duration.is_finite() || frame_duration <= 0.0 {
             return Err("frame duration must be positive and finite".into());
@@ -604,6 +641,7 @@ impl VirtualHost {
     }
 
     #[must_use]
+    /// Number of frames presented by the host.
     pub fn frames_run(&self) -> usize {
         self.frames
     }
@@ -661,6 +699,7 @@ pub struct NullAudioDevice {
 }
 
 impl NullAudioDevice {
+    /// Create an offline audio device with validated spec and optional total frame limit.
     pub fn new(spec: AudioSpec, total_frames: Option<u64>) -> Result<Self, String> {
         let spec = spec.validate().map_err(|error| error.to_string())?;
         Ok(Self {
@@ -672,6 +711,7 @@ impl NullAudioDevice {
         })
     }
 
+    /// Attach the audio callback driven on pump.
     pub fn attach<C: AudioCallback + 'static>(&mut self, callback: C) {
         self.callback = Some(Box::new(callback));
     }
@@ -700,9 +740,11 @@ impl NullAudioDevice {
     }
 
     #[must_use]
+    /// Interleaved samples captured so far.
     pub fn captured(&self) -> &[f32] {
         &self.captured
     }
+    /// Discard captured samples.
     pub fn clear_captured(&mut self) {
         self.captured.clear();
     }
@@ -738,6 +780,7 @@ pub struct NullAudioOutput {
 }
 
 impl NullAudioOutput {
+    /// Create a null audio output adapter for a validated spec and processor.
     pub fn new(spec: AudioSpec, processor: Box<dyn AudioProcessor>) -> Result<Self, PlatformError> {
         let spec = spec
             .validate()
@@ -750,6 +793,7 @@ impl NullAudioOutput {
         })
     }
 
+    /// Process one block synchronously and record callback statistics.
     pub fn pump(&mut self) -> Result<(), PlatformError> {
         if !self.running {
             return Err(PlatformError::Backend("audio device is not started".into()));
@@ -843,6 +887,7 @@ pub struct HeadlessPlatform {
 }
 
 impl HeadlessPlatform {
+    /// Create a headless platform allowing at least one frame.
     pub fn new(frames: usize) -> Result<Self, String> {
         if frames == 0 {
             return Err("a headless platform must allow at least one frame".into());
@@ -854,6 +899,7 @@ impl HeadlessPlatform {
     }
 
     #[must_use]
+    /// Number of completed swap/present operations.
     pub fn swaps(&self) -> usize {
         self.swaps.load(Ordering::Acquire)
     }
@@ -903,31 +949,55 @@ impl Platform for HeadlessPlatform {
 /// Small key-code table matching the GLFW numeric values used by existing scenes, so
 /// migrated gameplay code can reference named keys instead of magic integers.
 pub mod keys {
+    /// GLFW-compatible key code for Space.
     pub const SPACE: i32 = 32;
+    /// GLFW-compatible key code for apostrophe.
     pub const APOSTROPHE: i32 = 39;
+    /// GLFW-compatible key code for comma.
     pub const COMMA: i32 = 44;
+    /// GLFW-compatible key code for minus.
     pub const MINUS: i32 = 45;
+    /// GLFW-compatible key code for period.
     pub const PERIOD: i32 = 46;
+    /// GLFW-compatible key code for slash.
     pub const SLASH: i32 = 47;
+    /// GLFW-compatible key code for digit zero.
     pub const ZERO: i32 = 48;
+    /// GLFW-compatible key code for digit one.
     pub const ONE: i32 = 49;
+    /// GLFW-compatible key code for letter A.
     pub const A: i32 = 65;
+    /// GLFW-compatible key code for letter D.
     pub const D: i32 = 68;
+    /// GLFW-compatible key code for Escape.
     pub const ESCAPE: i32 = 256;
+    /// GLFW-compatible key code for Enter.
     pub const ENTER: i32 = 257;
+    /// GLFW-compatible key code for Backspace.
     pub const BACKSPACE: i32 = 259;
+    /// GLFW-compatible key code for right arrow.
     pub const RIGHT: i32 = 262;
+    /// GLFW-compatible key code for left arrow.
     pub const LEFT: i32 = 263;
+    /// GLFW-compatible key code for down arrow.
     pub const DOWN: i32 = 264;
+    /// GLFW-compatible key code for up arrow.
     pub const UP: i32 = 265;
+    /// GLFW-compatible key code for F11.
+    pub const F11: i32 = 300;
+    /// GLFW-compatible key code for left Shift.
     pub const LEFT_SHIFT: i32 = 340;
+    /// GLFW-compatible key code for left Control.
     pub const LEFT_CONTROL: i32 = 341;
 }
 
 /// Mouse buttons following the same GLFW-compatible numbering convention.
 pub mod mouse {
+    /// GLFW-compatible mouse button 1 (left).
     pub const BUTTON_1: i32 = 0;
+    /// GLFW-compatible mouse button 2 (right).
     pub const BUTTON_2: i32 = 1;
+    /// GLFW-compatible mouse button 3 (middle).
     pub const BUTTON_3: i32 = 2;
 }
 
@@ -938,13 +1008,28 @@ pub struct KeyBindings {
     bindings: BTreeMap<String, Vec<i32>>,
 }
 
+/// Error returned when a key binding cannot be registered or resolved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BindingError {
+    /// The action name is empty or contains only whitespace.
     EmptyAction,
+    /// No binding is registered for the requested action.
     UnknownAction,
 }
 
+impl fmt::Display for BindingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyAction => write!(f, "key binding action must not be empty"),
+            Self::UnknownAction => write!(f, "key binding action is unknown"),
+        }
+    }
+}
+
+impl std::error::Error for BindingError {}
+
 impl KeyBindings {
+    /// Bind a key code to a logical action; rejects empty or whitespace action names.
     pub fn bind(&mut self, action: impl Into<String>, code: i32) -> Result<(), BindingError> {
         let action = action.into();
         if action.trim().is_empty() {
@@ -953,6 +1038,7 @@ impl KeyBindings {
         self.bindings.entry(action).or_default().push(code);
         Ok(())
     }
+    /// Whether any binding for the action is held in the snapshot.
     pub fn is_active(
         &self,
         action: &str,
@@ -964,6 +1050,7 @@ impl KeyBindings {
             .ok_or(BindingError::UnknownAction)?;
         Ok(codes.iter().any(|code| snapshot.keys_down.contains(code)))
     }
+    /// Whether any binding for the action was pressed this frame.
     pub fn was_pressed(
         &self,
         action: &str,
@@ -1566,6 +1653,29 @@ mod tests {
             bindings.is_active("jump", &snapshot),
             Err(BindingError::UnknownAction)
         );
+    }
+
+    #[test]
+    fn binding_error_implements_display_error_and_try_operator() {
+        use std::error::Error;
+
+        fn bind_checked(action: &str) -> Result<(), Box<dyn Error>> {
+            let mut bindings = KeyBindings::default();
+            bindings.bind(action, keys::A)?;
+            Ok(())
+        }
+
+        let empty = BindingError::EmptyAction;
+        assert_eq!(empty.to_string(), "key binding action must not be empty");
+        assert!(empty.source().is_none());
+
+        let unknown = BindingError::UnknownAction;
+        assert_eq!(unknown.to_string(), "key binding action is unknown");
+        assert!(unknown.source().is_none());
+
+        let boxed = bind_checked("   ").expect_err("empty action must be rejected");
+        assert_eq!(boxed.to_string(), BindingError::EmptyAction.to_string());
+        assert!(boxed.source().is_none());
     }
 
     #[test]

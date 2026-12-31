@@ -5,17 +5,43 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-const MAX_WAV_BYTES: usize = 512 * 1024 * 1024;
+const MAX_WAV_BYTES: usize = 64 * 1024 * 1024; // 64 MiB max asset size
+
+/// Maximum allowed sample rate (Hz). Values above this are rejected to prevent
+/// absurd resource allocation and potential overflow in downstream processing.
+pub const MAX_SAMPLE_RATE: u32 = 192_000;
+/// Minimum allowed sample rate (Hz). Below this, the specification is considered
+/// invalid (zero is already caught by `AudioSpec::validate`, but we explicit‑min 1).
+pub const MIN_SAMPLE_RATE: u32 = 1;
+/// Maximum allowed channel count. Stereo (2) is typical; more channels increase
+/// memory and DSP cost disproportionately.
+pub const MAX_CHANNELS: u16 = 8;
+/// Minimum allowed channel count.
+pub const MIN_CHANNELS: u16 = 1;
+/// Maximum allowed block size (samples per processing block). Larger blocks
+/// increase latency; the default 512 is the production‑grade choice.
+pub const MAX_BLOCK_SIZE: u16 = 4096;
+/// Minimum allowed block size (must be ≥ 1).
+pub const MIN_BLOCK_SIZE: u16 = 4;
 
 #[derive(Debug)]
+/// Errors produced by audio asset loading, decoding, and validation.
 pub enum AudioAssetError {
+    /// Filesystem I/O error.
     Io(std::io::Error),
+    /// WAV container or chunk format is invalid.
     InvalidFormat,
+    /// WAV encoding is unsupported.
     UnsupportedEncoding,
+    /// Loop start/end range is invalid.
     InvalidLoopRange,
+    /// Tempo in BPM is non-finite or out of range.
     InvalidTempo,
+    /// Audio asset exceeds the size limit.
     SizeLimit,
+    /// A stored sample is NaN or infinite.
     NonFiniteSample,
+    /// Underlying audio buffer error.
     Audio(AudioError),
 }
 impl fmt::Display for AudioAssetError {
@@ -51,6 +77,7 @@ impl From<AudioError> for AudioAssetError {
 }
 
 #[derive(Clone, Debug)]
+/// In-memory audio clip with loop points and tempo metadata.
 pub struct AudioAsset {
     buffer: AudioBuffer,
     loop_start: usize,
@@ -58,6 +85,7 @@ pub struct AudioAsset {
     tempo_bpm: f64,
 }
 impl AudioAsset {
+    /// Wrap a buffer as an asset with full-range loop and 120 BPM tempo.
     pub fn new(buffer: AudioBuffer) -> Self {
         let loop_end = buffer.frames();
         Self {
@@ -68,17 +96,21 @@ impl AudioAsset {
         }
     }
     #[must_use]
+    /// Return the underlying audio buffer.
     pub fn buffer(&self) -> &AudioBuffer {
         &self.buffer
     }
     #[must_use]
+    /// Return the underlying audio buffer mutably.
     pub fn buffer_mut(&mut self) -> &mut AudioBuffer {
         &mut self.buffer
     }
     #[must_use]
+    /// Return the loop range as `(start, end)` frames.
     pub fn loop_points(&self) -> (usize, usize) {
         (self.loop_start, self.loop_end)
     }
+    /// Set loop points within the buffer bounds and valid ordering.
     pub fn set_loop_points(&mut self, start: usize, end: usize) -> Result<(), AudioAssetError> {
         if start > end || end > self.buffer.frames() {
             return Err(AudioAssetError::InvalidLoopRange);
@@ -88,26 +120,61 @@ impl AudioAsset {
         Ok(())
     }
     #[must_use]
+    /// Return the tempo in beats per minute.
     pub fn tempo_bpm(&self) -> f64 {
         self.tempo_bpm
     }
+    /// Set the tempo in beats per minute in `0..=999`.
     pub fn set_tempo_bpm(&mut self, bpm: f64) -> Result<(), AudioAssetError> {
         if !bpm.is_finite() || bpm <= 0.0 {
+            return Err(AudioAssetError::InvalidTempo);
+        }
+        if bpm > 999.0 {
             return Err(AudioAssetError::InvalidTempo);
         }
         self.tempo_bpm = bpm;
         Ok(())
     }
+    /// Number of frames in the asset (total, not just loop range).
+    #[must_use]
+    pub fn total_frames(&self) -> usize {
+        self.buffer.frames()
+    }
+    /// Loop duration in seconds, based on `tempo_bpm` and sample rate.
+    ///
+    /// Returns `None` if the loop points are invalid (start >= end).
+    pub fn loop_duration_secs(&self) -> Option<f64> {
+        let sample_rate = f64::from(self.buffer.spec().sample_rate);
+        let total = self.buffer.frames() as f64 / sample_rate;
+        let start = self.loop_start as f64;
+        let end = self.loop_end as f64;
+        if start >= end || start >= total || end > total {
+            return None;
+        }
+        Some((end - start) / sample_rate)
+    }
 
+    /// Load and decode a WAV file with size checks.
     pub fn load_wav(path: impl AsRef<Path>) -> Result<Self, AudioAssetError> {
         let metadata = fs::metadata(path.as_ref())?;
         if metadata.len() > MAX_WAV_BYTES as u64 {
             return Err(AudioAssetError::SizeLimit);
         }
         let bytes = fs::read(path)?;
+        // Validate WAV header constraints before decoding
+        if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return Err(AudioAssetError::InvalidFormat);
+        }
         Self::decode_wav(&bytes)
     }
 
+    /// Returns the total duration of the asset in seconds.
+    #[must_use]
+    pub fn duration_secs(&self) -> f64 {
+        self.buffer.frames() as f64 / f64::from(self.buffer.spec().sample_rate)
+    }
+
+    /// Decode a WAV byte slice into an audio asset.
     pub fn decode_wav(bytes: &[u8]) -> Result<Self, AudioAssetError> {
         let (fmt, samples) = read_wav_chunks(bytes)?;
         let (spec, encoding) = decode_wav_format(fmt)?;
@@ -115,12 +182,57 @@ impl AudioAsset {
         Ok(Self::new(buffer))
     }
 
+    /// Encode and write the asset as WAV, enforcing the size limit.
     pub fn save_wav(&self, path: impl AsRef<Path>) -> Result<(), AudioAssetError> {
         let bytes = self.encode_wav()?;
+        if bytes.len() > MAX_WAV_BYTES {
+            return Err(AudioAssetError::SizeLimit);
+        }
         fs::write(path, bytes)?;
         Ok(())
     }
 
+    /// Validate that all samples in the buffer are finite (no NaN/Inf).
+    /// Returns `Err(NonFiniteSample)` if any sample is non-finite.
+    pub fn validate_no_nan_inf(&self) -> Result<(), AudioAssetError> {
+        for sample in self.buffer.samples() {
+            if !sample.is_finite() {
+                return Err(AudioAssetError::NonFiniteSample);
+            }
+        }
+        Ok(())
+    }
+
+    /// Safe downmix to mono: averages all channels interleaved.
+    ///
+    /// Returns the number of frames produced (may be fewer than input if
+    /// the output buffer is too small, but never allocates).
+    pub fn downmix_to_mono(&self, out: &mut AudioBuffer) -> Result<usize, AudioAssetError> {
+        let in_spec = self.buffer.spec();
+        let in_frames = self.buffer.frames();
+        if out.spec() != in_spec {
+            return Err(AudioAssetError::InvalidFormat);
+        }
+        let in_channels = usize::from(in_spec.channels);
+        if in_channels <= 1 {
+            // Already mono; just copy frames
+            out.samples_mut().copy_from_slice(self.buffer.samples());
+            return Ok(in_frames);
+        }
+        let channels = usize::from(self.buffer.spec().channels);
+        let mut sample_idx = 0usize;
+        for frame in 0..in_frames {
+            let mut sum: f32 = 0.0;
+            for ch in 0..channels {
+                sum += self.buffer.samples()[sample_idx + ch];
+                sample_idx += channels;
+            }
+            out.samples_mut()[frame] = sum / channels as f32;
+        }
+        Ok(in_frames)
+    }
+
+    /// Encode the asset as a WAV byte vector.
     pub fn encode_wav(&self) -> Result<Vec<u8>, AudioAssetError> {
         let spec = self.buffer.spec();
         spec.validate()?;
@@ -247,6 +359,13 @@ fn decode_wav_format(fmt: &[u8]) -> Result<(AudioSpec, u16), AudioAssetError> {
             .try_into()
             .map_err(|_| AudioAssetError::InvalidFormat)?,
     );
+    // Validate channel count and sample rate bounds
+    if !(MIN_CHANNELS..=MAX_CHANNELS).contains(&channels) {
+        return Err(AudioAssetError::InvalidFormat);
+    }
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(AudioAssetError::InvalidFormat);
+    }
     let bytes_per_sample = match (encoding, bits) {
         (1, 16) => 2_usize,
         (3, 32) => 4_usize,

@@ -112,20 +112,61 @@ pub const KNOWN_FLAGS: u8 = FLAG_RELIABLE | FLAG_BROADCAST;
 
 /// Input button bit: jump.
 pub const BUTTON_JUMP: u8 = 0x01;
+/// Input button bit: Kitten resonance pulse (LAN demo action). Wired as a rising-edge
+/// event on the host; adding a new bit is backward-compatible for v1 peers.
+pub const BUTTON_RESONANCE: u8 = 0x02;
 /// All input button bits understood by protocol version 1.
-pub const KNOWN_BUTTONS: u8 = BUTTON_JUMP;
+pub const KNOWN_BUTTONS: u8 = BUTTON_JUMP | BUTTON_RESONANCE;
 
 /// Wire message type codes.
 pub const MSG_DISCOVER: u8 = 0x01;
+/// Wire message type code: host offer carrying `SessionInfo`.
 pub const MSG_OFFER: u8 = 0x02;
+/// Wire message type code: guest join request.
 pub const MSG_JOIN_REQUEST: u8 = 0x03;
+/// Wire message type code: host welcome carrying `WelcomeInfo`.
 pub const MSG_WELCOME: u8 = 0x04;
+/// Wire message type code: guest input frame.
 pub const MSG_INPUT: u8 = 0x05;
+/// Wire message type code: authoritative movement snapshot.
 pub const MSG_SNAPSHOT: u8 = 0x06;
+/// Wire message type code: round-trip latency probe.
 pub const MSG_PING: u8 = 0x07;
+/// Wire message type code: round-trip latency reply.
 pub const MSG_PONG: u8 = 0x08;
+/// Wire message type code: session disconnect with a reason.
 pub const MSG_DISCONNECT: u8 = 0x09;
+/// Wire message type code: protocol or session error.
 pub const MSG_ERROR: u8 = 0x0A;
+/// Host-authoritative world/mechanism/animation state snapshot.
+pub const MSG_WORLD_SNAPSHOT: u8 = 0x0B;
+/// Cooperative action request/result (ready/commit/attach).
+pub const MSG_COOP_ACTION: u8 = 0x0C;
+/// Reliable world events batch.
+pub const MSG_WORLD_EVENTS: u8 = 0x0D;
+/// Event receipt/acknowledgement.
+pub const MSG_EVENT_ACK: u8 = 0x0E;
+/// Resync/desync recovery request.
+pub const MSG_RESYNC_REQUEST: u8 = 0x0F;
+/// Resync response carrying authoritative world state and last event seq.
+pub const MSG_RESYNC_RESPONSE: u8 = 0x10;
+
+/// Maximum mechanisms carried in a world snapshot.
+pub const MAX_MECHANISMS: usize = 32;
+/// Maximum cooperative actions tracked by host state.
+pub const MAX_COOP_ACTIONS: usize = 16;
+/// Maximum world events in one batch / retained ring.
+pub const MAX_WORLD_EVENTS: usize = 32;
+/// Maximum animation states carried in a world snapshot.
+pub const MAX_ANIMATION_STATES: usize = 8;
+/// Lobby state update message.
+pub const MSG_LOBBY_STATE: u8 = 0x11;
+/// Lobby ready/role selection message.
+pub const MSG_LOBBY_UPDATE: u8 = 0x12;
+/// Match start message.
+pub const MSG_MATCH_START: u8 = 0x13;
+/// Invite/reconnect token length bound.
+pub const MAX_INVITE_CODE_BYTES: usize = 32;
 
 /// Limited-broadcast IPv4 address used by LAN discovery probes.
 pub const BROADCAST_PROBE_IPV4: Ipv4Addr = Ipv4Addr::BROADCAST;
@@ -140,42 +181,85 @@ pub enum NetError {
     /// The target platform or address family has no implementation for this operation.
     Unsupported(&'static str),
     /// Operating-system socket error (`operation`, raw OS/Winsock code).
-    Os { operation: &'static str, code: i32 },
+    Os {
+        /// Socket operation that failed.
+        operation: &'static str,
+        /// Raw OS or Winsock error code.
+        code: i32,
+    },
     /// Address is syntactically or semantically invalid for this operation.
     InvalidAddress(String),
     /// Caller passed an invalid argument (empty buffer, bad size, ...).
     InvalidArgument(&'static str),
     /// Datagram exceeds the UDP/transport payload limit.
-    DatagramTooLarge { len: usize, max: usize },
+    DatagramTooLarge {
+        /// Actual datagram length in bytes.
+        len: usize,
+        /// Maximum permitted datagram length in bytes.
+        max: usize,
+    },
     /// Receive buffer was smaller than the incoming datagram (datagram discarded).
-    DatagramTruncated { capacity: usize },
+    DatagramTruncated {
+        /// Size of the receive buffer in bytes.
+        capacity: usize,
+    },
     /// Packet does not start with `3NET`.
     InvalidMagic([u8; 4]),
     /// Protocol version in the header is not [`PROTOCOL_VERSION`].
-    UnsupportedVersion { found: u16, expected: u16 },
+    UnsupportedVersion {
+        /// Version found in the packet header.
+        found: u16,
+        /// Version supported by this build.
+        expected: u16,
+    },
     /// Header message type is unknown.
     UnknownMessageType(u8),
     /// Header contains flag bits not defined for this protocol version.
     InvalidFlags(u8),
     /// Buffer is shorter than the header/payload lengths require.
-    Truncated { expected: usize, actual: usize },
+    Truncated {
+        /// Required byte count.
+        expected: usize,
+        /// Available byte count.
+        actual: usize,
+    },
     /// Buffer is longer than the declared header/payload length.
-    TrailingBytes { extra: usize },
+    TrailingBytes {
+        /// Number of unexpected trailing bytes.
+        extra: usize,
+    },
     /// Declared payload length exceeds [`MAX_PAYLOAD_SIZE`].
-    PayloadTooLarge { len: usize, max: usize },
+    PayloadTooLarge {
+        /// Declared or actual payload length in bytes.
+        len: usize,
+        /// Maximum permitted payload length in bytes.
+        max: usize,
+    },
     /// Message body failed semantic validation.
     InvalidMessage {
+        /// Message type code that failed validation.
         message_type: u8,
+        /// Static description of the validation failure.
         reason: &'static str,
     },
     /// Player slot is outside `0..=1`.
     InvalidSlot(u8),
     /// Enum-like byte field has an unknown value.
-    InvalidEnum { what: &'static str, value: u8 },
+    InvalidEnum {
+        /// Name of the enum field.
+        what: &'static str,
+        /// Unknown raw byte value.
+        value: u8,
+    },
     /// Float field is `NaN` or infinite.
     NonFiniteFloat,
     /// UTF-8 string exceeds [`MAX_STRING_BYTES`].
-    StringTooLong { len: usize, max: usize },
+    StringTooLong {
+        /// Actual encoded length in bytes.
+        len: usize,
+        /// Maximum permitted encoded length in bytes.
+        max: usize,
+    },
     /// String is empty, invalid UTF-8, or contains control characters.
     InvalidString,
     /// Session configuration is invalid.
@@ -183,7 +267,14 @@ pub enum NetError {
     /// `advance` received a non-finite or negative delta.
     InvalidDelta,
     /// A bounded queue reached capacity.
-    QueueFull { what: &'static str, capacity: usize },
+    QueueFull {
+        /// Name of the bounded resource.
+        what: &'static str,
+        /// Configured maximum capacity.
+        capacity: usize,
+    },
+    /// Operation is not valid in the current session state.
+    InvalidState(&'static str),
 }
 
 impl fmt::Display for NetError {
@@ -258,6 +349,9 @@ impl fmt::Display for NetError {
             Self::QueueFull { what, capacity } => {
                 write!(f, "очередь {what} переполнена (лимит {capacity})")
             }
+            Self::InvalidState(reason) => {
+                write!(f, "недопустимое состояние сессии: {reason}")
+            }
         }
     }
 }
@@ -271,12 +365,19 @@ impl std::error::Error for NetError {}
 /// Why a session ended or a join was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DisconnectReason {
+    /// Clean disconnect initiated by either side.
     Normal,
+    /// Peer timed out without traffic.
     Timeout,
+    /// Peer was kicked by the host.
     Kicked,
+    /// Protocol version mismatch during handshake.
     VersionMismatch,
+    /// Session has no free player slot.
     SessionFull,
+    /// Malformed or invalid protocol data.
     ProtocolError,
+    /// Session is shutting down.
     Shutdown,
 }
 
@@ -313,12 +414,20 @@ impl DisconnectReason {
 /// Machine-readable rejection/error code carried by `Error` messages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorCode {
+    /// No free player slots remain.
     SessionFull,
+    /// Protocol version mismatch.
     VersionMismatch,
+    /// Join token does not match the session.
     BadToken,
+    /// Requested feature is unsupported.
     Unsupported,
+    /// Session timed out.
     Timeout,
+    /// Protocol violation detected.
     Protocol,
+    /// Malformed packet received.
+    InvalidPacket,
 }
 
 impl ErrorCode {
@@ -330,6 +439,7 @@ impl ErrorCode {
             Self::Unsupported => 4,
             Self::Timeout => 5,
             Self::Protocol => 6,
+            Self::InvalidPacket => 7,
         }
     }
 
@@ -341,6 +451,7 @@ impl ErrorCode {
             4 => Ok(Self::Unsupported),
             5 => Ok(Self::Timeout),
             6 => Ok(Self::Protocol),
+            7 => Ok(Self::InvalidPacket),
             value => Err(NetError::InvalidEnum {
                 what: "код ошибки",
                 value,
@@ -352,20 +463,30 @@ impl ErrorCode {
 /// Host announcement returned in response to a `Discover` probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
+    /// Session identifier used to correlate discovery and joins.
     pub session_id: u32,
+    /// UDP port on which the host listens.
     pub host_port: u16,
+    /// Maximum supported player count.
     pub max_players: u8,
+    /// Current connected player count.
     pub players: u8,
+    /// Host display name.
     pub host_name: String,
 }
 
 /// Host acceptance returned in response to a valid `JoinRequest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WelcomeInfo {
+    /// Assigned player slot.
     pub slot: u8,
+    /// Session identifier.
     pub session_id: u32,
+    /// Reconnect/join token for the assigned slot.
     pub token: u32,
+    /// Host simulation tick at handshake time.
     pub host_tick: u32,
+    /// Host display name.
     pub host_name: String,
 }
 
@@ -376,40 +497,63 @@ pub struct MoveInput {
     move_x: f32,
     move_z: f32,
     jump: bool,
+    resonance: bool,
 }
 
 impl MoveInput {
-    /// Neutral input: no movement, no jump.
+    /// Neutral input: no movement, no jump, no resonance.
     pub const NEUTRAL: Self = Self {
         move_x: 0.0,
         move_z: 0.0,
         jump: false,
+        resonance: false,
     };
 
     /// Validate and create input. Axes must be finite and within `[-1, 1]`.
     pub fn new(move_x: f32, move_z: f32, jump: bool) -> Result<Self, NetError> {
+        Self::with_resonance(move_x, move_z, jump, false)
+    }
+
+    /// Validate and create input with an explicit resonance action bit.
+    /// Axes must be finite and within `[-1, 1]`.
+    pub fn with_resonance(
+        move_x: f32,
+        move_z: f32,
+        jump: bool,
+        resonance: bool,
+    ) -> Result<Self, NetError> {
         validate_axis(move_x)?;
         validate_axis(move_z)?;
         Ok(Self {
             move_x,
             move_z,
             jump,
+            resonance,
         })
     }
 
     #[must_use]
+    /// Return the raw horizontal movement input on X.
     pub const fn move_x(self) -> f32 {
         self.move_x
     }
 
     #[must_use]
+    /// Return the raw horizontal movement input on Z.
     pub const fn move_z(self) -> f32 {
         self.move_z
     }
 
     #[must_use]
+    /// Whether jump is requested.
     pub const fn jump(self) -> bool {
         self.jump
+    }
+
+    /// Whether the resonance action button is held (Kitten pulse trigger).
+    #[must_use]
+    pub const fn resonance(self) -> bool {
+        self.resonance
     }
 }
 
@@ -428,48 +572,656 @@ fn validate_axis(value: f32) -> Result<(), NetError> {
 /// Guest input message payload. `sequence` mirrors the header sequence field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerInput {
+    /// Input sequence number mirrored in the packet header.
     pub sequence: u16,
+    /// Player slot that produced the input.
     pub slot: u8,
+    /// Session token of the player.
     pub token: u32,
+    /// Validated movement input payload.
     pub input: MoveInput,
 }
 
 /// Replicated state of one character.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerState {
+    /// Player slot index.
     pub slot: u8,
     /// World position in meters (`[x, y, z]`, `y` up, floor at `y = 0`).
     pub position: [f32; 3],
+    /// Vertical velocity in metres per second.
     pub velocity_y: f32,
+    /// Yaw angle in radians.
     pub yaw: f32,
+    /// Whether the player is grounded.
     pub grounded: bool,
 }
 
 /// Authoritative world snapshot. `last_input_seq` mirrors the header ack field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
+    /// Simulation tick of the snapshot.
     pub tick: u32,
+    /// Last processed guest input sequence number.
     pub last_input_seq: u16,
+    /// Per-slot player states.
     pub players: Vec<PlayerState>,
 }
 
-/// Every protocol message for version 1.
+/// Kind of a replicated world mechanism.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MechanismKind {
+    /// Toggle lever mechanism.
+    Lever,
+    /// Opening or closing gate mechanism.
+    Gate,
+    /// Portal activation mechanism.
+    Portal,
+    /// Latch mechanism.
+    Latch,
+    /// Rune activation mechanism.
+    Rune,
+}
+
+impl MechanismKind {
+    fn code(self) -> u8 {
+        match self {
+            Self::Lever => 1,
+            Self::Gate => 2,
+            Self::Portal => 3,
+            Self::Latch => 4,
+            Self::Rune => 5,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, NetError> {
+        match code {
+            1 => Ok(Self::Lever),
+            2 => Ok(Self::Gate),
+            3 => Ok(Self::Portal),
+            4 => Ok(Self::Latch),
+            5 => Ok(Self::Rune),
+            _ => Err(NetError::InvalidMessage {
+                message_type: MSG_WORLD_SNAPSHOT,
+                reason: "неизвестный тип механизма",
+            }),
+        }
+    }
+}
+
+/// Replicated mechanism state. `value` is a compact scalar (0/1 for switches,
+/// phase/index for runes/portals); `target` is an optional linked mechanism id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MechanismState {
+    /// Unique mechanism identifier (nonzero).
+    pub id: u16,
+    /// Mechanism kind.
+    pub kind: MechanismKind,
+    /// Whether the mechanism is active.
+    pub active: bool,
+    /// Compact mechanism scalar value.
+    pub value: u16,
+    /// Optional linked mechanism identifier.
+    pub target: u16,
+    /// Remaining cooldown in ticks.
+    pub cooldown_ticks: u16,
+}
+
+impl MechanismState {
+    fn validate(&self, message_type: u8) -> Result<(), NetError> {
+        if self.id == 0 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "id механизма не может быть 0",
+            });
+        }
+        if self.value > 4096 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "value механизма вне лимита",
+            });
+        }
+        if self.cooldown_ticks > 6000 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "cooldown_ticks вне лимита",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Replicated animation/controller state marker (deterministic, compact).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnimationNetState {
+    /// Entity slot that owns the animation.
+    pub entity_slot: u8,
+    /// Animation clip identifier.
+    pub clip_id: u16,
+    /// Current animation frame index.
+    pub frame: u16,
+    /// Whether the animation is playing.
+    pub playing: bool,
+}
+
+impl AnimationNetState {
+    fn validate(self, message_type: u8) -> Result<(), NetError> {
+        if self.entity_slot >= MAX_PLAYERS {
+            return Err(NetError::InvalidSlot(self.entity_slot));
+        }
+        if self.clip_id > 4096 || self.frame > 10_000 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "animation state вне лимита",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Host-authoritative world state replicated to clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldState {
+    /// World simulation tick.
+    pub tick: u32,
+    /// Monotonic world revision counter.
+    pub revision: u32,
+    /// Bounded list of mechanism states.
+    pub mechanisms: Vec<MechanismState>,
+    /// Bounded list of animation states.
+    pub animations: Vec<AnimationNetState>,
+}
+
+impl WorldState {
+    #[must_use]
+    /// Create an empty world state at tick zero.
+    pub fn empty() -> Self {
+        Self {
+            tick: 0,
+            revision: 0,
+            mechanisms: Vec::new(),
+            animations: Vec::new(),
+        }
+    }
+
+    fn validate(&self, message_type: u8) -> Result<(), NetError> {
+        if self.mechanisms.len() > MAX_MECHANISMS {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "слишком много механизмов",
+            });
+        }
+        if self.animations.len() > MAX_ANIMATION_STATES {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "слишком много animation states",
+            });
+        }
+        for mechanism in &self.mechanisms {
+            mechanism.validate(message_type)?;
+        }
+        for index in 1..self.mechanisms.len() {
+            if self.mechanisms[index - 1].id >= self.mechanisms[index].id {
+                return Err(NetError::InvalidMessage {
+                    message_type,
+                    reason: "mechanisms должны быть отсортированы по id без дублей",
+                });
+            }
+        }
+        for animation in &self.animations {
+            animation.validate(message_type)?;
+        }
+        Ok(())
+    }
+
+    /// Deterministic compact hash for desync detection.
+    #[must_use]
+    pub fn state_hash(&self) -> u64 {
+        fn mix(hash: &mut u64, bytes: &[u8]) {
+            for byte in bytes {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        mix(&mut hash, &self.tick.to_be_bytes());
+        mix(&mut hash, &self.revision.to_be_bytes());
+        mix(&mut hash, &(self.mechanisms.len() as u16).to_be_bytes());
+        for m in &self.mechanisms {
+            mix(&mut hash, &m.id.to_be_bytes());
+            mix(&mut hash, &[m.kind.code(), u8::from(m.active)]);
+            mix(&mut hash, &m.value.to_be_bytes());
+            mix(&mut hash, &m.target.to_be_bytes());
+            mix(&mut hash, &m.cooldown_ticks.to_be_bytes());
+        }
+        mix(&mut hash, &(self.animations.len() as u16).to_be_bytes());
+        for a in &self.animations {
+            mix(&mut hash, &[a.entity_slot, u8::from(a.playing)]);
+            mix(&mut hash, &a.clip_id.to_be_bytes());
+            mix(&mut hash, &a.frame.to_be_bytes());
+        }
+        hash
+    }
+}
+
+/// Cooperative action kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoopActionKind {
+    /// Request cooperative action readiness.
+    Ready,
+    /// Commit the cooperative action.
+    Commit,
+    /// Attach players to the cooperative action.
+    Attach,
+    /// Detach players from the cooperative action.
+    Detach,
+}
+
+impl CoopActionKind {
+    fn code(self) -> u8 {
+        match self {
+            Self::Ready => 1,
+            Self::Commit => 2,
+            Self::Attach => 3,
+            Self::Detach => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, NetError> {
+        match code {
+            1 => Ok(Self::Ready),
+            2 => Ok(Self::Commit),
+            3 => Ok(Self::Attach),
+            4 => Ok(Self::Detach),
+            _ => Err(NetError::InvalidMessage {
+                message_type: MSG_COOP_ACTION,
+                reason: "неизвестный тип coop action",
+            }),
+        }
+    }
+}
+
+/// Cooperative action phase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoopActionPhase {
+    /// Action is pending host validation.
+    Pending,
+    /// Action is ready to commit.
+    Ready,
+    /// Action was committed and executed.
+    Committed,
+    /// Action was rejected.
+    Rejected,
+}
+
+impl CoopActionPhase {
+    fn code(self) -> u8 {
+        match self {
+            Self::Pending => 1,
+            Self::Ready => 2,
+            Self::Committed => 3,
+            Self::Rejected => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, NetError> {
+        match code {
+            1 => Ok(Self::Pending),
+            2 => Ok(Self::Ready),
+            3 => Ok(Self::Committed),
+            4 => Ok(Self::Rejected),
+            _ => Err(NetError::InvalidMessage {
+                message_type: MSG_COOP_ACTION,
+                reason: "неизвестная фаза coop action",
+            }),
+        }
+    }
+}
+
+/// Cooperative action replicated/negotiated by host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoopAction {
+    /// Unique action identifier (nonzero).
+    pub action_id: u32,
+    /// Slot of the player performing the action.
+    pub actor_slot: u8,
+    /// Target mechanism or object identifier (nonzero).
+    pub target_id: u16,
+    /// Cooperative action kind.
+    pub kind: CoopActionKind,
+    /// Current action phase.
+    pub phase: CoopActionPhase,
+}
+
+impl CoopAction {
+    fn validate(&self, message_type: u8) -> Result<(), NetError> {
+        if self.action_id == 0 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "action_id не может быть 0",
+            });
+        }
+        if self.actor_slot >= MAX_PLAYERS {
+            return Err(NetError::InvalidSlot(self.actor_slot));
+        }
+        if self.target_id == 0 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "target_id не может быть 0",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Kind of world event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorldEventKind {
+    /// A mechanism state changed.
+    MechanismChanged,
+    /// A cooperative action phase changed.
+    CoopPhaseChanged,
+    /// A player attached to a cooperative action.
+    PlayerAttached,
+    /// A player detached from a cooperative action.
+    PlayerDetached,
+    /// A desync was detected.
+    DesyncDetected,
+}
+
+impl WorldEventKind {
+    fn code(self) -> u8 {
+        match self {
+            Self::MechanismChanged => 1,
+            Self::CoopPhaseChanged => 2,
+            Self::PlayerAttached => 3,
+            Self::PlayerDetached => 4,
+            Self::DesyncDetected => 5,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, NetError> {
+        match code {
+            1 => Ok(Self::MechanismChanged),
+            2 => Ok(Self::CoopPhaseChanged),
+            3 => Ok(Self::PlayerAttached),
+            4 => Ok(Self::PlayerDetached),
+            5 => Ok(Self::DesyncDetected),
+            _ => Err(NetError::InvalidMessage {
+                message_type: MSG_WORLD_EVENTS,
+                reason: "неизвестный тип world event",
+            }),
+        }
+    }
+}
+
+/// Reliable world event with sequence for ack/retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorldEvent {
+    /// Monotonic event sequence number (nonzero).
+    pub seq: u32,
+    /// Event kind.
+    pub kind: WorldEventKind,
+    /// Subject mechanism or object identifier.
+    pub subject_id: u16,
+    /// Event payload scalar.
+    pub value: u16,
+    /// Slot of the player that caused the event.
+    pub actor_slot: u8,
+}
+
+impl WorldEvent {
+    fn validate(&self, message_type: u8) -> Result<(), NetError> {
+        if self.seq == 0 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "event seq не может быть 0",
+            });
+        }
+        if self.actor_slot >= MAX_PLAYERS {
+            return Err(NetError::InvalidSlot(self.actor_slot));
+        }
+        Ok(())
+    }
+}
+
+/// Event acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventAck {
+    /// Highest world event sequence processed by the peer.
+    pub last_event_seq: u32,
+}
+
+/// Desync report from client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesyncReport {
+    /// Tick at which the desync was observed.
+    pub tick: u32,
+    /// Expected state hash.
+    pub expected_hash: u64,
+    /// Actual state hash computed locally.
+    pub actual_hash: u64,
+}
+
+/// Player role in the two-player asymmetric co-op.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlayerRole {
+    /// Knight role (host-side sword fighter).
+    Knight,
+    /// Kitten role (guest-side companion).
+    Kitten,
+    /// Spectator role without player control.
+    Spectator,
+}
+
+impl PlayerRole {
+    fn code(self) -> u8 {
+        match self {
+            Self::Knight => 1,
+            Self::Kitten => 2,
+            Self::Spectator => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, NetError> {
+        match code {
+            1 => Ok(Self::Knight),
+            2 => Ok(Self::Kitten),
+            3 => Ok(Self::Spectator),
+            _ => Err(NetError::InvalidMessage {
+                message_type: MSG_LOBBY_STATE,
+                reason: "неизвестная роль игрока",
+            }),
+        }
+    }
+}
+
+/// Lobby slot state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LobbySlot {
+    /// Slot index.
+    pub slot: u8,
+    /// Whether the slot contains a player.
+    pub occupied: bool,
+    /// Whether the slot is ready to start.
+    pub ready: bool,
+    /// Selected player role.
+    pub role: PlayerRole,
+    /// Player display name.
+    pub name: String,
+}
+
+impl LobbySlot {
+    fn validate(&self, message_type: u8) -> Result<(), NetError> {
+        if self.slot >= MAX_PLAYERS {
+            return Err(NetError::InvalidSlot(self.slot));
+        }
+        validate_name(&self.name)?;
+        if !self.occupied && self.ready {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "пустой слот не может быть ready",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Lobby/session state replicated by host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LobbyState {
+    /// Session identifier (nonzero).
+    pub session_id: u32,
+    /// Invite or reconnect code.
+    pub invite_code: String,
+    /// Whether the match has started.
+    pub started: bool,
+    /// Player slots ordered by slot index.
+    pub slots: Vec<LobbySlot>,
+}
+
+impl LobbyState {
+    fn validate(&self, message_type: u8) -> Result<(), NetError> {
+        if self.session_id == 0 {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "session_id не может быть 0",
+            });
+        }
+        validate_invite_code(&self.invite_code, message_type)?;
+        if self.slots.len() != usize::from(MAX_PLAYERS) {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "ожидается ровно 2 слота",
+            });
+        }
+        for (index, slot) in self.slots.iter().enumerate() {
+            slot.validate(message_type)?;
+            if slot.slot as usize != index {
+                return Err(NetError::InvalidMessage {
+                    message_type,
+                    reason: "слоты должны идти по порядку 0,1",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_invite_code(code: &str, message_type: u8) -> Result<(), NetError> {
+    let bytes = code.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_INVITE_CODE_BYTES {
+        return Err(NetError::InvalidMessage {
+            message_type,
+            reason: "некорректная длина invite code",
+        });
+    }
+    if !code
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(NetError::InvalidMessage {
+            message_type,
+            reason: "invite code должен быть ASCII [A-Z0-9-]",
+        });
+    }
+    Ok(())
+}
+
+/// Every protocol message for version 1 (extended with backward-compatible
+/// world/coop/event/resync messages).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetMessage {
-    Discover { probe_id: u32 },
+    /// LAN discovery probe from a guest.
+    Discover {
+        /// Nonce identifying the probe.
+        probe_id: u32,
+    },
+    /// Host announcement answering a discovery probe.
     Offer(SessionInfo),
-    JoinRequest { client_nonce: u32, name: String },
+    /// Guest request to join a session.
+    JoinRequest {
+        /// Random nonce chosen by the joining guest.
+        client_nonce: u32,
+        /// Guest display name.
+        name: String,
+    },
+    /// Host acceptance with assigned slot and token.
     Welcome(WelcomeInfo),
+    /// Guest input frame.
     Input(PlayerInput),
+    /// Authoritative movement snapshot.
     Snapshot(Snapshot),
-    Ping { nonce: u32 },
-    Pong { nonce: u32 },
-    Disconnect { reason: DisconnectReason },
-    Error { code: ErrorCode, message: String },
+    /// Round-trip latency probe.
+    Ping {
+        /// Probe nonce echoed in the reply.
+        nonce: u32,
+    },
+    /// Round-trip latency reply.
+    Pong {
+        /// Nonce echoed from the probe.
+        nonce: u32,
+    },
+    /// Session disconnect notification.
+    Disconnect {
+        /// Reason for the disconnect.
+        reason: DisconnectReason,
+    },
+    /// Protocol or session error.
+    Error {
+        /// Machine-readable error code.
+        code: ErrorCode,
+        /// Human-readable error description.
+        message: String,
+    },
+    /// Authoritative world, mechanism, and animation state.
+    WorldSnapshot(WorldState),
+    /// Cooperative action request or phase update.
+    CoopAction(CoopAction),
+    /// Batch of reliable world events.
+    WorldEvents {
+        /// World events in transmission order.
+        events: Vec<WorldEvent>,
+    },
+    /// Acknowledgement of received world events.
+    EventAck(EventAck),
+    /// Request for a full authoritative resync.
+    ResyncRequest {
+        /// Last world event sequence processed by the guest.
+        last_event_seq: u32,
+        /// Optional desync report attached to the request.
+        report: Option<DesyncReport>,
+    },
+    /// Authoritative world state resync response.
+    ResyncResponse {
+        /// Full authoritative world state.
+        world: WorldState,
+        /// Last event sequence covered by the response.
+        last_event_seq: u32,
+    },
+    /// Replicated lobby state.
+    LobbyState(LobbyState),
+    /// Guest lobby ready/role update.
+    LobbyUpdate {
+        /// Player slot sending the update.
+        slot: u8,
+        /// Session token validating the update.
+        token: u32,
+        /// Whether the player is ready.
+        ready: bool,
+        /// Selected player role.
+        role: PlayerRole,
+    },
+    /// Match start notification.
+    MatchStart {
+        /// Session identifier starting the match.
+        session_id: u32,
+    },
 }
 
 impl NetMessage {
     #[must_use]
+    /// Return the wire message type code for this message.
     pub const fn type_code(&self) -> u8 {
         match self {
             Self::Discover { .. } => MSG_DISCOVER,
@@ -482,6 +1234,15 @@ impl NetMessage {
             Self::Pong { .. } => MSG_PONG,
             Self::Disconnect { .. } => MSG_DISCONNECT,
             Self::Error { .. } => MSG_ERROR,
+            Self::WorldSnapshot(_) => MSG_WORLD_SNAPSHOT,
+            Self::CoopAction(_) => MSG_COOP_ACTION,
+            Self::WorldEvents { .. } => MSG_WORLD_EVENTS,
+            Self::EventAck(_) => MSG_EVENT_ACK,
+            Self::ResyncRequest { .. } => MSG_RESYNC_REQUEST,
+            Self::ResyncResponse { .. } => MSG_RESYNC_RESPONSE,
+            Self::LobbyState(_) => MSG_LOBBY_STATE,
+            Self::LobbyUpdate { .. } => MSG_LOBBY_UPDATE,
+            Self::MatchStart { .. } => MSG_MATCH_START,
         }
     }
 }
@@ -490,7 +1251,9 @@ impl NetMessage {
 /// length are derived from the message, so encoding is canonical and deterministic.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Packet {
+    /// Transport hint flags from `FLAG_RELIABLE` and `FLAG_BROADCAST`.
     pub flags: u8,
+    /// Message body carried by the packet.
     pub message: NetMessage,
 }
 
@@ -612,6 +1375,10 @@ impl Encoder {
         self.bytes.extend_from_slice(&value.to_be_bytes());
     }
 
+    fn push_u64(&mut self, value: u64) {
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+    }
+
     fn push_f32(&mut self, value: f32) -> Result<(), NetError> {
         if !value.is_finite() {
             return Err(NetError::NonFiniteFloat);
@@ -691,6 +1458,13 @@ impl<'a> Decoder<'a> {
     fn read_u32(&mut self) -> Result<u32, NetError> {
         let bytes = self.take(4)?;
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, NetError> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
     }
 
     fn read_f32(&mut self) -> Result<f32, NetError> {
@@ -779,7 +1553,325 @@ fn encode_message(message: &NetMessage, body: &mut Encoder) -> Result<(u16, u16)
             body.push_string(message)?;
             Ok((0, 0))
         }
+        NetMessage::WorldSnapshot(world) => {
+            encode_world_state(world, MSG_WORLD_SNAPSHOT, body)?;
+            Ok((0, 0))
+        }
+        NetMessage::CoopAction(action) => {
+            encode_coop_action(action, body)?;
+            Ok((0, 0))
+        }
+        NetMessage::WorldEvents { events } => {
+            encode_world_events(events, body)?;
+            Ok((0, 0))
+        }
+        NetMessage::EventAck(ack) => {
+            body.push_u32(ack.last_event_seq);
+            Ok((0, 0))
+        }
+        NetMessage::ResyncRequest {
+            last_event_seq,
+            report,
+        } => {
+            encode_resync_request(*last_event_seq, report.as_ref(), body)?;
+            Ok((0, 0))
+        }
+        NetMessage::ResyncResponse {
+            world,
+            last_event_seq,
+        } => {
+            encode_world_state(world, MSG_RESYNC_RESPONSE, body)?;
+            body.push_u32(*last_event_seq);
+            Ok((0, 0))
+        }
+        NetMessage::LobbyState(state) => {
+            encode_lobby_state(state, body)?;
+            Ok((0, 0))
+        }
+        NetMessage::LobbyUpdate {
+            slot,
+            token,
+            ready,
+            role,
+        } => {
+            if *slot >= MAX_PLAYERS {
+                return Err(NetError::InvalidSlot(*slot));
+            }
+            body.push_u8(*slot);
+            body.push_u32(*token);
+            body.push_u8(u8::from(*ready));
+            body.push_u8(role.code());
+            Ok((0, 0))
+        }
+        NetMessage::MatchStart { session_id } => {
+            if *session_id == 0 {
+                return Err(NetError::InvalidMessage {
+                    message_type: MSG_MATCH_START,
+                    reason: "session_id не может быть 0",
+                });
+            }
+            body.push_u32(*session_id);
+            Ok((0, 0))
+        }
     }
+}
+
+fn encode_resync_request(
+    last_event_seq: u32,
+    report: Option<&DesyncReport>,
+    body: &mut Encoder,
+) -> Result<(), NetError> {
+    body.push_u32(last_event_seq);
+    match report {
+        Some(report) => {
+            body.push_u8(1);
+            body.push_u32(report.tick);
+            body.push_u64(report.expected_hash);
+            body.push_u64(report.actual_hash);
+        }
+        None => {
+            body.push_u8(0);
+        }
+    }
+    Ok(())
+}
+
+fn encode_world_state(
+    world: &WorldState,
+    message_type: u8,
+    body: &mut Encoder,
+) -> Result<(), NetError> {
+    world.validate(message_type)?;
+    if world.mechanisms.len() > MAX_MECHANISMS {
+        return Err(NetError::InvalidMessage {
+            message_type,
+            reason: "слишком много механизмов",
+        });
+    }
+    if world.animations.len() > MAX_ANIMATION_STATES {
+        return Err(NetError::InvalidMessage {
+            message_type,
+            reason: "слишком много animation states",
+        });
+    }
+    body.push_u32(world.tick);
+    body.push_u32(world.revision);
+    body.push_u8(
+        u8::try_from(world.mechanisms.len()).map_err(|_| NetError::InvalidMessage {
+            message_type,
+            reason: "mechanisms count overflow",
+        })?,
+    );
+    for mechanism in &world.mechanisms {
+        body.push_u16(mechanism.id);
+        body.push_u8(mechanism.kind.code());
+        body.push_u8(u8::from(mechanism.active));
+        body.push_u16(mechanism.value);
+        body.push_u16(mechanism.target);
+        body.push_u16(mechanism.cooldown_ticks);
+    }
+    body.push_u8(
+        u8::try_from(world.animations.len()).map_err(|_| NetError::InvalidMessage {
+            message_type,
+            reason: "animations count overflow",
+        })?,
+    );
+    for animation in &world.animations {
+        body.push_u8(animation.entity_slot);
+        body.push_u16(animation.clip_id);
+        body.push_u16(animation.frame);
+        body.push_u8(u8::from(animation.playing));
+    }
+    Ok(())
+}
+
+fn decode_world_state(cursor: &mut Decoder<'_>, message_type: u8) -> Result<WorldState, NetError> {
+    let tick = cursor.read_u32()?;
+    let revision = cursor.read_u32()?;
+    let mechanism_count = usize::from(cursor.read_u8()?);
+    if mechanism_count > MAX_MECHANISMS {
+        return Err(NetError::InvalidMessage {
+            message_type,
+            reason: "слишком много механизмов",
+        });
+    }
+    let mut mechanisms = Vec::with_capacity(mechanism_count);
+    for _ in 0..mechanism_count {
+        let mechanism = MechanismState {
+            id: cursor.read_u16()?,
+            kind: MechanismKind::from_code(cursor.read_u8()?).map_err(|_| {
+                NetError::InvalidMessage {
+                    message_type,
+                    reason: "неизвестный тип механизма",
+                }
+            })?,
+            active: cursor.read_u8()? != 0,
+            value: cursor.read_u16()?,
+            target: cursor.read_u16()?,
+            cooldown_ticks: cursor.read_u16()?,
+        };
+        mechanism.validate(message_type)?;
+        mechanisms.push(mechanism);
+    }
+    let animation_count = usize::from(cursor.read_u8()?);
+    if animation_count > MAX_ANIMATION_STATES {
+        return Err(NetError::InvalidMessage {
+            message_type,
+            reason: "слишком много animation states",
+        });
+    }
+    let mut animations = Vec::with_capacity(animation_count);
+    for _ in 0..animation_count {
+        let animation = AnimationNetState {
+            entity_slot: cursor.read_u8()?,
+            clip_id: cursor.read_u16()?,
+            frame: cursor.read_u16()?,
+            playing: cursor.read_u8()? != 0,
+        };
+        animation.validate(message_type)?;
+        animations.push(animation);
+    }
+    let world = WorldState {
+        tick,
+        revision,
+        mechanisms,
+        animations,
+    };
+    world.validate(message_type)?;
+    Ok(world)
+}
+
+fn encode_coop_action(action: &CoopAction, body: &mut Encoder) -> Result<(), NetError> {
+    action.validate(MSG_COOP_ACTION)?;
+    body.push_u32(action.action_id);
+    body.push_u8(action.actor_slot);
+    body.push_u16(action.target_id);
+    body.push_u8(action.kind.code());
+    body.push_u8(action.phase.code());
+    Ok(())
+}
+
+fn decode_coop_action(cursor: &mut Decoder<'_>) -> Result<CoopAction, NetError> {
+    let action = CoopAction {
+        action_id: cursor.read_u32()?,
+        actor_slot: cursor.read_u8()?,
+        target_id: cursor.read_u16()?,
+        kind: CoopActionKind::from_code(cursor.read_u8()?)?,
+        phase: CoopActionPhase::from_code(cursor.read_u8()?)?,
+    };
+    action.validate(MSG_COOP_ACTION)?;
+    Ok(action)
+}
+
+fn encode_world_events(events: &[WorldEvent], body: &mut Encoder) -> Result<(), NetError> {
+    if events.len() > MAX_WORLD_EVENTS {
+        return Err(NetError::InvalidMessage {
+            message_type: MSG_WORLD_EVENTS,
+            reason: "слишком много world events",
+        });
+    }
+    body.push_u8(
+        u8::try_from(events.len()).map_err(|_| NetError::InvalidMessage {
+            message_type: MSG_WORLD_EVENTS,
+            reason: "events count overflow",
+        })?,
+    );
+    for event in events {
+        event.validate(MSG_WORLD_EVENTS)?;
+        body.push_u32(event.seq);
+        body.push_u8(event.kind.code());
+        body.push_u16(event.subject_id);
+        body.push_u16(event.value);
+        body.push_u8(event.actor_slot);
+    }
+    Ok(())
+}
+
+fn decode_world_events(cursor: &mut Decoder<'_>) -> Result<Vec<WorldEvent>, NetError> {
+    let count = usize::from(cursor.read_u8()?);
+    if count > MAX_WORLD_EVENTS {
+        return Err(NetError::InvalidMessage {
+            message_type: MSG_WORLD_EVENTS,
+            reason: "слишком много world events",
+        });
+    }
+    let mut events = Vec::with_capacity(count);
+    let mut prev_seq = 0_u32;
+    for index in 0..count {
+        let event = WorldEvent {
+            seq: cursor.read_u32()?,
+            kind: WorldEventKind::from_code(cursor.read_u8()?)?,
+            subject_id: cursor.read_u16()?,
+            value: cursor.read_u16()?,
+            actor_slot: cursor.read_u8()?,
+        };
+        event.validate(MSG_WORLD_EVENTS)?;
+        if index > 0 && event.seq <= prev_seq {
+            return Err(NetError::InvalidMessage {
+                message_type: MSG_WORLD_EVENTS,
+                reason: "event seq должен строго возрастать",
+            });
+        }
+        prev_seq = event.seq;
+        events.push(event);
+    }
+    Ok(events)
+}
+
+fn encode_lobby_state(state: &LobbyState, body: &mut Encoder) -> Result<(), NetError> {
+    state.validate(MSG_LOBBY_STATE)?;
+    body.push_u32(state.session_id);
+    body.push_string(&state.invite_code)?;
+    body.push_u8(u8::from(state.started));
+    body.push_u8(
+        u8::try_from(state.slots.len()).map_err(|_| NetError::InvalidMessage {
+            message_type: MSG_LOBBY_STATE,
+            reason: "slots count overflow",
+        })?,
+    );
+    for slot in &state.slots {
+        slot.validate(MSG_LOBBY_STATE)?;
+        body.push_u8(slot.slot);
+        body.push_u8(u8::from(slot.occupied));
+        body.push_u8(u8::from(slot.ready));
+        body.push_u8(slot.role.code());
+        body.push_string(&slot.name)?;
+    }
+    Ok(())
+}
+
+fn decode_lobby_state(cursor: &mut Decoder<'_>) -> Result<LobbyState, NetError> {
+    let session_id = cursor.read_u32()?;
+    let invite_code = cursor.read_string()?;
+    validate_invite_code(&invite_code, MSG_LOBBY_STATE)?;
+    let started = cursor.read_u8()? != 0;
+    let count = usize::from(cursor.read_u8()?);
+    if count != usize::from(MAX_PLAYERS) {
+        return Err(NetError::InvalidMessage {
+            message_type: MSG_LOBBY_STATE,
+            reason: "ожидается ровно 2 слота",
+        });
+    }
+    let mut slots = Vec::with_capacity(count);
+    for _ in 0..count {
+        let slot = LobbySlot {
+            slot: cursor.read_u8()?,
+            occupied: cursor.read_u8()? != 0,
+            ready: cursor.read_u8()? != 0,
+            role: PlayerRole::from_code(cursor.read_u8()?)?,
+            name: cursor.read_string()?,
+        };
+        slot.validate(MSG_LOBBY_STATE)?;
+        slots.push(slot);
+    }
+    let state = LobbyState {
+        session_id,
+        invite_code,
+        started,
+        slots,
+    };
+    state.validate(MSG_LOBBY_STATE)?;
+    Ok(state)
 }
 
 fn encode_offer(info: &SessionInfo, body: &mut Encoder) -> Result<(), NetError> {
@@ -841,7 +1933,13 @@ fn encode_input(input: &PlayerInput, body: &mut Encoder) -> Result<(u16, u16), N
     body.push_u32(input.token);
     body.push_f32(input.input.move_x())?;
     body.push_f32(input.input.move_z())?;
-    let buttons = if input.input.jump() { BUTTON_JUMP } else { 0 };
+    let mut buttons = 0_u8;
+    if input.input.jump() {
+        buttons |= BUTTON_JUMP;
+    }
+    if input.input.resonance() {
+        buttons |= BUTTON_RESONANCE;
+    }
     body.push_u8(buttons);
     Ok((input.sequence, 0))
 }
@@ -926,8 +2024,111 @@ fn decode_message(
             let message = cursor.read_string()?;
             Ok(NetMessage::Error { code, message })
         }
+        MSG_WORLD_SNAPSHOT => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            Ok(NetMessage::WorldSnapshot(decode_world_state(
+                cursor,
+                MSG_WORLD_SNAPSHOT,
+            )?))
+        }
+        MSG_COOP_ACTION => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            Ok(NetMessage::CoopAction(decode_coop_action(cursor)?))
+        }
+        MSG_WORLD_EVENTS => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            let events = decode_world_events(cursor)?;
+            Ok(NetMessage::WorldEvents { events })
+        }
+        MSG_EVENT_ACK => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            Ok(NetMessage::EventAck(EventAck {
+                last_event_seq: cursor.read_u32()?,
+            }))
+        }
+        MSG_RESYNC_REQUEST => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            decode_resync_request(cursor)
+        }
+        MSG_RESYNC_RESPONSE => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            let world = decode_world_state(cursor, MSG_RESYNC_RESPONSE)?;
+            let last_event_seq = cursor.read_u32()?;
+            Ok(NetMessage::ResyncResponse {
+                world,
+                last_event_seq,
+            })
+        }
+        MSG_LOBBY_STATE => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            Ok(NetMessage::LobbyState(decode_lobby_state(cursor)?))
+        }
+        MSG_LOBBY_UPDATE => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            decode_lobby_update(cursor)
+        }
+        MSG_MATCH_START => {
+            ensure_zero_sequence(message_type, sequence, ack)?;
+            decode_match_start(cursor)
+        }
         other => Err(NetError::UnknownMessageType(other)),
     }
+}
+
+fn decode_resync_request(cursor: &mut Decoder<'_>) -> Result<NetMessage, NetError> {
+    let message_type = MSG_RESYNC_REQUEST;
+    let last_event_seq = cursor.read_u32()?;
+    let has_report = cursor.read_u8()?;
+    let report = match has_report {
+        0 => None,
+        1 => Some(DesyncReport {
+            tick: cursor.read_u32()?,
+            expected_hash: cursor.read_u64()?,
+            actual_hash: cursor.read_u64()?,
+        }),
+        _ => {
+            return Err(NetError::InvalidMessage {
+                message_type,
+                reason: "некорректный флаг desync report",
+            })
+        }
+    };
+    Ok(NetMessage::ResyncRequest {
+        last_event_seq,
+        report,
+    })
+}
+
+fn decode_lobby_update(cursor: &mut Decoder<'_>) -> Result<NetMessage, NetError> {
+    let message_type = MSG_LOBBY_UPDATE;
+    let slot = cursor.read_u8()?;
+    if slot >= MAX_PLAYERS {
+        return Err(NetError::InvalidSlot(slot));
+    }
+    let token = cursor.read_u32()?;
+    let ready = cursor.read_u8()? != 0;
+    let role = PlayerRole::from_code(cursor.read_u8()?).map_err(|_| NetError::InvalidMessage {
+        message_type,
+        reason: "неизвестная роль игрока",
+    })?;
+    Ok(NetMessage::LobbyUpdate {
+        slot,
+        token,
+        ready,
+        role,
+    })
+}
+
+fn decode_match_start(cursor: &mut Decoder<'_>) -> Result<NetMessage, NetError> {
+    let message_type = MSG_MATCH_START;
+    let session_id = cursor.read_u32()?;
+    if session_id == 0 {
+        return Err(NetError::InvalidMessage {
+            message_type,
+            reason: "session_id не может быть 0",
+        });
+    }
+    Ok(NetMessage::MatchStart { session_id })
 }
 
 fn decode_offer(cursor: &mut Decoder<'_>) -> Result<NetMessage, NetError> {
@@ -1011,13 +2212,16 @@ fn decode_input(sequence: u16, ack: u16, cursor: &mut Decoder<'_>) -> Result<Net
     if buttons & !KNOWN_BUTTONS != 0 {
         return Err(invalid(message_type, "неизвестные биты кнопок"));
     }
-    let input =
-        MoveInput::new(move_x, move_z, buttons & BUTTON_JUMP != 0).map_err(
-            |error| match error {
-                NetError::NonFiniteFloat => NetError::NonFiniteFloat,
-                _ => invalid(message_type, "ось движения вне диапазона -1..=1"),
-            },
-        )?;
+    let input = MoveInput::with_resonance(
+        move_x,
+        move_z,
+        buttons & BUTTON_JUMP != 0,
+        buttons & BUTTON_RESONANCE != 0,
+    )
+    .map_err(|error| match error {
+        NetError::NonFiniteFloat => NetError::NonFiniteFloat,
+        _ => invalid(message_type, "ось движения вне диапазона -1..=1"),
+    })?;
     Ok(NetMessage::Input(PlayerInput {
         sequence,
         slot,
@@ -1128,6 +2332,7 @@ fn is_broadcast_destination(ip: Ipv4Addr) -> bool {
 
 impl InMemoryNetwork {
     #[must_use]
+    /// Create an empty in-memory network hub for deterministic tests.
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(HubState {
@@ -1296,16 +2501,27 @@ impl NetTransport for InMemoryTransport {
 /// Per-session traffic counters, useful for HUD/logs and deterministic assertions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SessionStats {
+    /// Datagrams successfully sent.
     pub packets_sent: u64,
+    /// Datagrams received and processed.
     pub packets_received: u64,
+    /// Datagrams dropped or rejected.
     pub packets_dropped: u64,
+    /// Total bytes sent.
     pub bytes_sent: u64,
+    /// Total bytes received.
     pub bytes_received: u64,
+    /// Snapshots sent by the host.
     pub snapshots_sent: u64,
+    /// Snapshots received by the guest.
     pub snapshots_received: u64,
+    /// Stale or duplicate snapshots discarded.
     pub stale_snapshots: u64,
+    /// Input frames sent by the guest.
     pub inputs_sent: u64,
+    /// Input frames processed by the host.
     pub inputs_processed: u64,
+    /// Input frames dropped as stale or invalid.
     pub inputs_dropped: u64,
 }
 
@@ -1314,41 +2530,76 @@ pub struct SessionStats {
 pub enum NetEvent {
     /// Guest discovered a host via LAN broadcast probe/offer.
     HostDiscovered {
+        /// Host socket address.
         address: SocketAddr,
+        /// Host session information.
         info: SessionInfo,
     },
     /// Guest handshake completed.
     Joined {
+        /// Assigned player slot.
         slot: u8,
+        /// Session identifier.
         session_id: u32,
+        /// Host display name.
         host_name: String,
     },
     /// Guest join/connection was refused with a typed error code.
-    Rejected { code: ErrorCode, message: String },
+    Rejected {
+        /// Machine-readable rejection code.
+        code: ErrorCode,
+        /// Human-readable rejection message.
+        message: String,
+    },
     /// Host accepted a guest.
-    GuestJoined { address: SocketAddr, name: String },
+    GuestJoined {
+        /// Guest socket address.
+        address: SocketAddr,
+        /// Guest display name.
+        name: String,
+    },
     /// Host lost its guest (disconnect, timeout or shutdown).
-    GuestDisconnected { reason: DisconnectReason },
+    GuestDisconnected {
+        /// Reason the guest disconnected.
+        reason: DisconnectReason,
+    },
     /// Guest lost its host (disconnect or timeout).
-    Disconnected { reason: DisconnectReason },
+    Disconnected {
+        /// Reason the host connection ended.
+        reason: DisconnectReason,
+    },
     /// Fresh snapshot received by the guest (stale/duplicate ticks are discarded).
     Snapshot(Snapshot),
+    /// Protocol/session error reported locally.
+    Error {
+        /// Machine-readable error code.
+        code: ErrorCode,
+        /// Human-readable error description.
+        message: String,
+    },
 }
 
 /// Public view of the currently connected guest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestInfo {
+    /// Guest socket address.
     pub address: SocketAddr,
+    /// Guest display name.
     pub name: String,
 }
 
 /// Host configuration. Invalid values are rejected by [`HostSession::new`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostConfig {
+    /// Host display name.
     pub host_name: String,
+    /// Session identifier (nonzero).
     pub session_id: u32,
+    /// Expected guest token (nonzero).
     pub guest_token: u32,
+    /// Peer inactivity timeout in milliseconds.
     pub timeout_ms: u64,
+    /// Keepalive ping interval in milliseconds.
     pub ping_interval_ms: u64,
     /// Snapshot cadence in ticks: 2 ticks = 30 Hz, 3 ticks = 20 Hz.
     pub snapshot_interval_ticks: u32,
@@ -1368,6 +2619,7 @@ impl Default for HostConfig {
 }
 
 impl HostConfig {
+    /// Validate names, identifiers, intervals and timeouts.
     pub fn validate(&self) -> Result<(), NetError> {
         validate_name(&self.host_name).map_err(|_| {
             NetError::InvalidConfig("имя хоста: 1..=64 байт UTF-8 без управляющих символов")
@@ -1400,10 +2652,15 @@ impl HostConfig {
 /// Guest configuration. Invalid values are rejected by the constructors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestConfig {
+    /// Guest display name.
     pub guest_name: String,
+    /// Host inactivity timeout in milliseconds.
     pub timeout_ms: u64,
+    /// Keepalive ping interval in milliseconds.
     pub ping_interval_ms: u64,
+    /// Discovery probe interval in milliseconds.
     pub discovery_interval_ms: u64,
+    /// Random nonce sent in join requests.
     pub client_nonce: u32,
 }
 
@@ -1420,6 +2677,7 @@ impl Default for GuestConfig {
 }
 
 impl GuestConfig {
+    /// Validate name, intervals and nonce.
     pub fn validate(&self) -> Result<(), NetError> {
         validate_name(&self.guest_name).map_err(|_| {
             NetError::InvalidConfig("имя гостя: 1..=64 байт UTF-8 без управляющих символов")
@@ -1490,6 +2748,147 @@ fn validate_remote_addr(address: SocketAddr) -> Result<(), NetError> {
     }
 }
 
+/// Axis-aligned world collider for deterministic XZ movement constraints.
+/// Y range is used to ignore colliders above the player step (simple 2.5D blocking).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldCollider {
+    /// Minimum X bound of the collider.
+    pub min_x: f32,
+    /// Maximum X bound of the collider.
+    pub max_x: f32,
+    /// Minimum Z bound of the collider.
+    pub min_z: f32,
+    /// Maximum Z bound of the collider.
+    pub max_z: f32,
+    /// Lower Y bound of the blocking volume.
+    pub min_y: f32,
+    /// Upper Y bound of the blocking volume.
+    pub max_y: f32,
+    /// Whether the collider blocks the Knight.
+    pub blocks_knight: bool,
+    /// Whether the collider blocks the Kitten.
+    pub blocks_kitten: bool,
+    /// When false the collider is ignored.
+    pub enabled: bool,
+}
+
+impl WorldCollider {
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // Public bounds constructor kept API-compatible.
+    /// Create an enabled collider from XZ and Y bounds and role masks.
+    pub const fn new(
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+        min_y: f32,
+        max_y: f32,
+        blocks_knight: bool,
+        blocks_kitten: bool,
+    ) -> Self {
+        Self {
+            min_x,
+            max_x,
+            min_z,
+            max_z,
+            min_y,
+            max_y,
+            blocks_knight,
+            blocks_kitten,
+            enabled: true,
+        }
+    }
+
+    fn blocks_slot(&self, slot: u8) -> bool {
+        self.enabled
+            && if slot == HOST_SLOT {
+                self.blocks_knight
+            } else {
+                self.blocks_kitten
+            }
+    }
+}
+
+fn collider_blocks(collider: &WorldCollider, slot: u8, y: f32) -> bool {
+    if !collider.blocks_slot(slot) {
+        return false;
+    }
+    // Ignore colliders fully above or below the player's body volume.
+    let player_min_y = y;
+    let player_max_y = y + if slot == HOST_SLOT { 2.0 } else { 0.7 };
+    !(player_max_y <= collider.min_y || player_min_y >= collider.max_y)
+}
+
+fn resolve_axis(
+    pos: &mut [f32; 3],
+    radius: f32,
+    slot: u8,
+    axis: usize,
+    colliders: &[WorldCollider],
+) {
+    let min_key = if axis == 0 { 0 } else { 2 };
+    for collider in colliders {
+        if !collider_blocks(collider, slot, pos[1]) {
+            continue;
+        }
+        let min_a = if min_key == 0 {
+            collider.min_x
+        } else {
+            collider.min_z
+        };
+        let max_a = if min_key == 0 {
+            collider.max_x
+        } else {
+            collider.max_z
+        };
+        let (other_axis, other_min, other_max) = if axis == 0 {
+            (2usize, collider.min_z, collider.max_z)
+        } else {
+            (0usize, collider.min_x, collider.max_x)
+        };
+        if pos[other_axis] <= other_min - radius || pos[other_axis] >= other_max + radius {
+            continue;
+        }
+        let min_bound = min_a - radius;
+        let max_bound = max_a + radius;
+        if pos[axis] > min_bound && pos[axis] < max_bound {
+            let left = (pos[axis] - min_bound).abs();
+            let right = (max_bound - pos[axis]).abs();
+            if left < right {
+                pos[axis] = min_bound;
+            } else {
+                pos[axis] = max_bound;
+            }
+        }
+    }
+}
+
+fn apply_world_colliders(player: &mut PlayerState, radius: f32, colliders: &[WorldCollider]) {
+    if colliders.is_empty() {
+        return;
+    }
+    // Resolve X then Z (deterministic order) to get wall sliding.
+    resolve_axis(&mut player.position, radius, player.slot, 0, colliders);
+    resolve_axis(&mut player.position, radius, player.slot, 2, colliders);
+    // Second pass handles corner cases created by the first pass.
+    resolve_axis(&mut player.position, radius, player.slot, 0, colliders);
+    resolve_axis(&mut player.position, radius, player.slot, 2, colliders);
+}
+
+/// Ground/terrain query for deterministic movement. Returns `(ground_height, walkable)`.
+pub type GroundQuery = fn(f32, f32, f32) -> (f32, bool);
+
+fn sample_ground(query: Option<GroundQuery>, x: f32, z: f32, radius: f32) -> (f32, bool) {
+    match query {
+        Some(q) => {
+            let (h, walkable) = q(x, z, radius);
+            let h = if h.is_finite() { h } else { 0.0 };
+            (h, walkable)
+        }
+        None => (0.0, true),
+    }
+}
+
 /// Deterministic fixed-step character simulation used by the authoritative host and by
 /// client-side prediction (NET-002).
 ///
@@ -1497,10 +2896,37 @@ fn validate_remote_addr(address: SocketAddr) -> Result<(), NetError> {
 /// [`HostSession`]. `previous_jump` must persist between ticks for the same player so
 /// jump-edge detection remains deterministic.
 pub fn simulate_player_step(player: &mut PlayerState, input: MoveInput, previous_jump: &mut bool) {
-    simulate_player(player, input, previous_jump);
+    simulate_player(player, input, previous_jump, &[], None);
 }
 
-fn simulate_player(player: &mut PlayerState, input: MoveInput, previous_jump: &mut bool) {
+/// Same as [`simulate_player_step`] but applies additional deterministic world colliders.
+pub fn simulate_player_step_with_colliders(
+    player: &mut PlayerState,
+    input: MoveInput,
+    previous_jump: &mut bool,
+    colliders: &[WorldCollider],
+) {
+    simulate_player(player, input, previous_jump, colliders, None);
+}
+
+/// Same as [`simulate_player_step_with_colliders`] but also samples terrain ground height/walkability.
+pub fn simulate_player_step_with_world(
+    player: &mut PlayerState,
+    input: MoveInput,
+    previous_jump: &mut bool,
+    colliders: &[WorldCollider],
+    ground: Option<GroundQuery>,
+) {
+    simulate_player(player, input, previous_jump, colliders, ground);
+}
+
+fn simulate_player(
+    player: &mut PlayerState,
+    input: MoveInput,
+    previous_jump: &mut bool,
+    colliders: &[WorldCollider],
+    ground: Option<GroundQuery>,
+) {
     let (speed, jump_speed, radius) = if player.slot == HOST_SLOT {
         (KNIGHT_SPEED, KNIGHT_JUMP_SPEED, KNIGHT_RADIUS)
     } else {
@@ -1517,9 +2943,37 @@ fn simulate_player(player: &mut PlayerState, input: MoveInput, previous_jump: &m
         }
     }
     let dt = TICK_SECONDS as f32;
-    let limit = ARENA_HALF_EXTENT - radius;
+    // Safety clamp: keep the legacy arena bound only for collider-free legacy sessions;
+    // when world colliders are provided they define real walls and the terrain/walkability
+    // bounds stop the player far outside the visible courtyard (no invisible square box).
+    let base_limit = ARENA_HALF_EXTENT - radius;
+    let limit = if colliders.is_empty() {
+        base_limit
+    } else {
+        ARENA_HALF_EXTENT + 24.0 - radius
+    };
+    let old_x = player.position[0];
+    let old_z = player.position[2];
     player.position[0] = (player.position[0] + move_x * speed * dt).clamp(-limit, limit);
     player.position[2] = (player.position[2] + move_z * speed * dt).clamp(-limit, limit);
+    apply_world_colliders(player, radius, colliders);
+    // Keep safety clamp after collider resolution (colliders may be misconfigured).
+    player.position[0] = player.position[0].clamp(-limit, limit);
+    player.position[2] = player.position[2].clamp(-limit, limit);
+
+    // Terrain/walkability: if destination is not walkable (steep/outside rules), block move.
+    let (probe_ground_y, walkable) =
+        sample_ground(ground, player.position[0], player.position[2], radius);
+    if !walkable {
+        player.position[0] = old_x;
+        player.position[2] = old_z;
+    }
+    let support_y = if walkable {
+        probe_ground_y
+    } else {
+        sample_ground(ground, player.position[0], player.position[2], radius).0
+    };
+
     if move_x != 0.0 || move_z != 0.0 {
         player.yaw = move_x.atan2(move_z);
     }
@@ -1530,13 +2984,20 @@ fn simulate_player(player: &mut PlayerState, input: MoveInput, previous_jump: &m
         player.grounded = false;
     }
     if player.grounded {
-        player.position[1] = 0.0;
-        player.velocity_y = 0.0;
-    } else {
+        // Follow real terrain support (raised/uneven terrain) while grounded.
+        let drop = player.position[1] - support_y;
+        if drop > 0.6 {
+            player.grounded = false;
+        } else {
+            player.position[1] = support_y;
+            player.velocity_y = 0.0;
+        }
+    }
+    if !player.grounded {
         player.velocity_y -= GRAVITY * dt;
         player.position[1] += player.velocity_y * dt;
-        if player.position[1] <= 0.0 {
-            player.position[1] = 0.0;
+        if player.position[1] <= support_y {
+            player.position[1] = support_y;
             player.velocity_y = 0.0;
             player.grounded = true;
         }
@@ -1548,6 +3009,7 @@ fn simulate_player(player: &mut PlayerState, input: MoveInput, previous_jump: &m
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Lifecycle state of a host session.
 pub enum HostStatus {
     /// Listening for discovery probes and join requests.
     Listening,
@@ -1578,6 +3040,8 @@ pub struct HostSession<T: NetTransport> {
     guest_queue: VecDeque<PlayerInput>,
     remote_last_received_seq: Option<u16>,
     last_processed_input_seq: u16,
+    guest_resonance_prev: bool,
+    guest_resonance_pending: bool,
     tick: u32,
     pending_ping: Option<(u32, u64)>,
     next_ping_nonce: u32,
@@ -1586,12 +3050,24 @@ pub struct HostSession<T: NetTransport> {
     rtt_ms: Option<u32>,
     accumulator: f64,
     stats: SessionStats,
+    world_colliders: Vec<WorldCollider>,
+    ground_query: Option<GroundQuery>,
+    world_state: WorldState,
+    coop_actions: Vec<CoopAction>,
+    world_events: Vec<WorldEvent>,
+    next_event_seq: u32,
+    last_acked_event_seq: u32,
+    lobby_state: LobbyState,
+    started: bool,
 }
 
 impl<T: NetTransport> HostSession<T> {
+    /// Create a host session from a transport and validated configuration.
     pub fn new(transport: T, config: HostConfig) -> Result<Self, NetError> {
         config.validate()?;
         let local_addr = transport.local_addr()?;
+        let session_id = config.session_id;
+        let host_name = config.host_name.clone();
         Ok(Self {
             transport,
             local_addr,
@@ -1605,6 +3081,8 @@ impl<T: NetTransport> HostSession<T> {
             guest_queue: VecDeque::new(),
             remote_last_received_seq: None,
             last_processed_input_seq: 0,
+            guest_resonance_prev: false,
+            guest_resonance_pending: false,
             tick: 0,
             pending_ping: None,
             next_ping_nonce: 1,
@@ -1613,25 +3091,58 @@ impl<T: NetTransport> HostSession<T> {
             rtt_ms: None,
             accumulator: 0.0,
             stats: SessionStats::default(),
+            world_colliders: Vec::new(),
+            ground_query: None,
+            world_state: WorldState::empty(),
+            coop_actions: Vec::new(),
+            world_events: Vec::new(),
+            next_event_seq: 1,
+            last_acked_event_seq: 0,
+            lobby_state: LobbyState {
+                session_id,
+                invite_code: format!("KK-{:04X}", (session_id & 0xFFFF) as u16),
+                started: false,
+                slots: vec![
+                    LobbySlot {
+                        slot: HOST_SLOT,
+                        occupied: true,
+                        ready: false,
+                        role: PlayerRole::Knight,
+                        name: host_name,
+                    },
+                    LobbySlot {
+                        slot: GUEST_SLOT,
+                        occupied: false,
+                        ready: false,
+                        role: PlayerRole::Kitten,
+                        name: "open".to_owned(),
+                    },
+                ],
+            },
+            started: false,
         })
     }
 
     #[must_use]
+    /// Return the local socket address bound by the transport.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
     #[must_use]
+    /// Return the current host lifecycle status.
     pub fn status(&self) -> HostStatus {
         self.status
     }
 
     #[must_use]
+    /// Return the active host configuration.
     pub fn config(&self) -> &HostConfig {
         &self.config
     }
 
     #[must_use]
+    /// Return public information about the connected guest, if any.
     pub fn guest(&self) -> Option<GuestInfo> {
         self.guest.as_ref().map(|guest| GuestInfo {
             address: guest.address,
@@ -1640,31 +3151,45 @@ impl<T: NetTransport> HostSession<T> {
     }
 
     #[must_use]
+    /// Return both player states indexed by slot.
     pub fn players(&self) -> &[PlayerState] {
         &self.players
     }
 
     #[must_use]
+    /// Return the state of a player slot.
     pub fn player(&self, slot: u8) -> Option<&PlayerState> {
         self.players.get(usize::from(slot))
     }
 
     #[must_use]
+    /// Return the current simulation tick.
     pub fn tick(&self) -> u32 {
         self.tick
     }
 
     #[must_use]
+    /// Return the last processed guest input sequence number.
     pub fn last_processed_input_seq(&self) -> u16 {
         self.last_processed_input_seq
     }
 
     #[must_use]
+    /// Return the latest round-trip time in milliseconds.
     pub fn rtt_ms(&self) -> Option<u32> {
         self.rtt_ms
     }
 
+    /// Returns `true` once for each rising edge of the guest resonance button.
+    /// The flag is cleared when taken and is reset when the guest disconnects/changes.
+    pub fn take_guest_resonance(&mut self) -> bool {
+        let pending = self.guest_resonance_pending;
+        self.guest_resonance_pending = false;
+        pending
+    }
+
     #[must_use]
+    /// Return a snapshot of session traffic counters.
     pub fn stats(&self) -> SessionStats {
         self.stats
     }
@@ -1672,6 +3197,17 @@ impl<T: NetTransport> HostSession<T> {
     /// Set the local host (Knight) input applied on every subsequent tick.
     pub fn set_host_input(&mut self, input: MoveInput) {
         self.host_input = input;
+    }
+
+    /// Replace world collision geometry used by the authoritative simulation.
+    /// Colliders are applied deterministically in list order.
+    pub fn set_world_colliders(&mut self, colliders: Vec<WorldCollider>) {
+        self.world_colliders = colliders;
+    }
+
+    /// Set deterministic terrain ground query (height/walkability) for host simulation.
+    pub fn set_ground_query(&mut self, query: Option<GroundQuery>) {
+        self.ground_query = query;
     }
 
     fn send_packet(
@@ -1707,6 +3243,8 @@ impl<T: NetTransport> HostSession<T> {
         self.pending_ping = None;
         self.last_ping_ms = None;
         self.rtt_ms = None;
+        self.guest_resonance_prev = false;
+        self.guest_resonance_pending = false;
     }
 
     /// Drop the current guest, optionally notifying it, and return to `Listening`.
@@ -1727,6 +3265,19 @@ impl<T: NetTransport> HostSession<T> {
         self.guest = None;
         self.status = HostStatus::Listening;
         self.reset_guest_state();
+        if let Some(slot) = self
+            .lobby_state
+            .slots
+            .iter_mut()
+            .find(|s| s.slot == GUEST_SLOT)
+        {
+            slot.occupied = false;
+            slot.ready = false;
+            slot.name.clear();
+            slot.name.push_str("open");
+        }
+        self.started = false;
+        self.lobby_state.started = false;
         events.push(NetEvent::GuestDisconnected { reason });
         Ok(())
     }
@@ -1790,10 +3341,25 @@ impl<T: NetTransport> HostSession<T> {
             name: name.clone(),
             token: self.config.guest_token,
         });
+        if let Some(slot) = self
+            .lobby_state
+            .slots
+            .iter_mut()
+            .find(|s| s.slot == GUEST_SLOT)
+        {
+            slot.occupied = true;
+            slot.ready = false;
+            slot.name.clone_from(&name);
+            if slot.role == PlayerRole::Spectator {
+                slot.role = PlayerRole::Kitten;
+            }
+        }
         self.status = HostStatus::Connected;
         self.last_activity_ms = Some(now_ms);
         // First ping is scheduled one interval after the handshake.
         self.last_ping_ms = Some(now_ms);
+        let lobby = self.lobby_state.clone();
+        self.send_packet(source, 0, NetMessage::LobbyState(lobby))?;
         events.push(NetEvent::GuestJoined {
             address: source,
             name,
@@ -1872,6 +3438,67 @@ impl<T: NetTransport> HostSession<T> {
                 if self.is_connected_peer(source) {
                     self.drop_guest(reason, false, events)?;
                 }
+                Ok(())
+            }
+            NetMessage::CoopAction(action) => {
+                if !self.is_connected_peer(source) {
+                    self.stats.packets_dropped += 1;
+                    return Ok(());
+                }
+                if let Ok(result) = self.submit_coop_action(action) {
+                    let addr = source;
+                    self.send_packet(addr, FLAG_RELIABLE, NetMessage::CoopAction(result))?;
+                    self.send_world_events()?;
+                } else {
+                    self.stats.packets_dropped += 1;
+                    self.send_packet(
+                        source,
+                        0,
+                        NetMessage::Error {
+                            code: ErrorCode::InvalidPacket,
+                            message: "некорректное coop action".into(),
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+            NetMessage::EventAck(ack) => {
+                if self.is_connected_peer(source) {
+                    if ack.last_event_seq >= self.last_acked_event_seq {
+                        self.last_acked_event_seq = ack.last_event_seq;
+                    }
+                } else {
+                    self.stats.packets_dropped += 1;
+                }
+                Ok(())
+            }
+            NetMessage::ResyncRequest {
+                last_event_seq,
+                report,
+            } => self.handle_resync_request(source, last_event_seq, report, events),
+            NetMessage::LobbyUpdate {
+                slot,
+                token,
+                ready,
+                role,
+            } => {
+                if !self.is_connected_peer(source) {
+                    self.stats.packets_dropped += 1;
+                    return Ok(());
+                }
+                if slot != GUEST_SLOT || token != self.config.guest_token {
+                    self.stats.packets_dropped += 1;
+                    return Ok(());
+                }
+                if !self.started {
+                    if let Some(entry) = self.lobby_state.slots.iter_mut().find(|s| s.slot == slot)
+                    {
+                        entry.ready = ready;
+                        entry.role = role;
+                    }
+                }
+                let lobby = self.lobby_state.clone();
+                self.send_packet(source, 0, NetMessage::LobbyState(lobby))?;
                 Ok(())
             }
             _ => {
@@ -1981,7 +3608,13 @@ impl<T: NetTransport> HostSession<T> {
         {
             let player = &mut self.players[host_slot];
             let previous_jump = &mut self.previous_jump[host_slot];
-            simulate_player(player, host_input, previous_jump);
+            simulate_player(
+                player,
+                host_input,
+                previous_jump,
+                &self.world_colliders,
+                self.ground_query,
+            );
         }
         if self.status != HostStatus::Connected || self.guest.is_none() {
             return Ok(());
@@ -1993,10 +3626,21 @@ impl<T: NetTransport> HostSession<T> {
             self.stats.inputs_processed += 1;
         }
         let guest_input = self.guest_input;
+        let resonance_now = guest_input.resonance();
+        if resonance_now && !self.guest_resonance_prev {
+            self.guest_resonance_pending = true;
+        }
+        self.guest_resonance_prev = resonance_now;
         {
             let player = &mut self.players[guest_slot];
             let previous_jump = &mut self.previous_jump[guest_slot];
-            simulate_player(player, guest_input, previous_jump);
+            simulate_player(
+                player,
+                guest_input,
+                previous_jump,
+                &self.world_colliders,
+                self.ground_query,
+            );
         }
         if self.tick % self.config.snapshot_interval_ticks == 0 {
             let Some(address) = self.guest.as_ref().map(|guest| guest.address) else {
@@ -2036,6 +3680,290 @@ impl<T: NetTransport> HostSession<T> {
         Ok(std::mem::take(&mut events))
     }
 
+    /// Current lobby/session state.
+    #[must_use]
+    pub fn lobby_state(&self) -> &LobbyState {
+        &self.lobby_state
+    }
+
+    /// Whether match has been started by host.
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// Set role for a slot before start.
+    pub fn set_slot_role(&mut self, slot: u8, role: PlayerRole) -> Result<(), NetError> {
+        if self.started {
+            return Err(NetError::InvalidState("match already started"));
+        }
+        let Some(entry) = self.lobby_state.slots.iter_mut().find(|s| s.slot == slot) else {
+            return Err(NetError::InvalidSlot(slot));
+        };
+        entry.role = role;
+        Ok(())
+    }
+
+    /// Set ready flag for a slot.
+    pub fn set_slot_ready(&mut self, slot: u8, ready: bool) -> Result<(), NetError> {
+        let Some(entry) = self.lobby_state.slots.iter_mut().find(|s| s.slot == slot) else {
+            return Err(NetError::InvalidSlot(slot));
+        };
+        if !entry.occupied {
+            return Err(NetError::InvalidState("slot is not occupied"));
+        }
+        entry.ready = ready;
+        Ok(())
+    }
+
+    /// Start match when both occupied slots are ready.
+    pub fn start_match(&mut self) -> Result<(), NetError> {
+        if self.started {
+            return Ok(());
+        }
+        let all_ready = self.lobby_state.slots.iter().all(|s| s.occupied && s.ready);
+        if !all_ready {
+            return Err(NetError::InvalidState("both players must be ready"));
+        }
+        self.started = true;
+        self.lobby_state.started = true;
+        if let Some(address) = self.guest.as_ref().map(|g| g.address) {
+            self.send_packet(
+                address,
+                FLAG_RELIABLE,
+                NetMessage::MatchStart {
+                    session_id: self.config.session_id,
+                },
+            )?;
+        }
+        let lobby = self.lobby_state.clone();
+        if let Some(address) = self.guest.as_ref().map(|g| g.address) {
+            self.send_packet(address, 0, NetMessage::LobbyState(lobby))?;
+        }
+        Ok(())
+    }
+
+    /// Current authoritative world state.
+    #[must_use]
+    pub fn world_state(&self) -> &WorldState {
+        &self.world_state
+    }
+
+    /// Replace world state after host-side validation. Revision must increase.
+    pub fn set_world_state(&mut self, mut world: WorldState) -> Result<(), NetError> {
+        world.validate(MSG_WORLD_SNAPSHOT)?;
+        if world.revision < self.world_state.revision {
+            return Err(NetError::InvalidMessage {
+                message_type: MSG_WORLD_SNAPSHOT,
+                reason: "revision мира не может откатываться назад",
+            });
+        }
+        world.tick = self.tick;
+        self.world_state = world;
+        Ok(())
+    }
+
+    /// Apply a mechanism mutation (lever/gate/portal/latch/rune) and emit an event.
+    pub fn apply_mechanism(&mut self, mechanism: MechanismState) -> Result<WorldEvent, NetError> {
+        mechanism.validate(MSG_WORLD_SNAPSHOT)?;
+        if let Some(existing) = self
+            .world_state
+            .mechanisms
+            .iter_mut()
+            .find(|item| item.id == mechanism.id)
+        {
+            *existing = mechanism;
+        } else {
+            if self.world_state.mechanisms.len() >= MAX_MECHANISMS {
+                return Err(NetError::InvalidMessage {
+                    message_type: MSG_WORLD_SNAPSHOT,
+                    reason: "слишком много механизмов",
+                });
+            }
+            self.world_state.mechanisms.push(mechanism);
+            self.world_state.mechanisms.sort_by_key(|item| item.id);
+        }
+        self.world_state.revision = self.world_state.revision.saturating_add(1);
+        self.world_state.tick = self.tick;
+        let event = self.push_world_event(
+            WorldEventKind::MechanismChanged,
+            mechanism.id,
+            mechanism.value,
+            HOST_SLOT,
+        )?;
+        Ok(event)
+    }
+
+    /// Submit/advance a cooperative action (ready/commit/attach/detach).
+    pub fn submit_coop_action(&mut self, mut action: CoopAction) -> Result<CoopAction, NetError> {
+        action.validate(MSG_COOP_ACTION)?;
+        if let Some(existing) = self
+            .coop_actions
+            .iter()
+            .find(|item| item.action_id == action.action_id)
+        {
+            // Idempotent retry: same action id with same payload returns the
+            // previously resolved phase without mutating it.
+            if existing.actor_slot == action.actor_slot
+                && existing.target_id == action.target_id
+                && existing.kind == action.kind
+            {
+                return Ok(*existing);
+            }
+            return Err(NetError::InvalidMessage {
+                message_type: MSG_COOP_ACTION,
+                reason: "конфликт coop action по action_id",
+            });
+        }
+        if self.coop_actions.len() >= MAX_COOP_ACTIONS {
+            return Err(NetError::InvalidMessage {
+                message_type: MSG_COOP_ACTION,
+                reason: "слишком много coop actions",
+            });
+        }
+        // Simple host-authoritative rules: Ready -> Ready, Commit requires prior Ready,
+        // Attach/Detach commit immediately.
+        match action.kind {
+            CoopActionKind::Ready => action.phase = CoopActionPhase::Ready,
+            CoopActionKind::Commit => {
+                let ready = self.coop_actions.iter().any(|item| {
+                    item.target_id == action.target_id && item.phase == CoopActionPhase::Ready
+                });
+                action.phase = if ready {
+                    CoopActionPhase::Committed
+                } else {
+                    CoopActionPhase::Rejected
+                };
+            }
+            CoopActionKind::Attach | CoopActionKind::Detach => {
+                action.phase = CoopActionPhase::Committed;
+            }
+        }
+        self.coop_actions.push(action);
+        let (kind, value) = match action.kind {
+            CoopActionKind::Attach => (WorldEventKind::PlayerAttached, 1),
+            CoopActionKind::Detach => (WorldEventKind::PlayerDetached, 0),
+            _ => (
+                WorldEventKind::CoopPhaseChanged,
+                u16::from(action.phase.code()),
+            ),
+        };
+        let _ = self.push_world_event(kind, action.target_id, value, action.actor_slot)?;
+        Ok(action)
+    }
+
+    fn push_world_event(
+        &mut self,
+        kind: WorldEventKind,
+        subject_id: u16,
+        value: u16,
+        actor_slot: u8,
+    ) -> Result<WorldEvent, NetError> {
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        let event = WorldEvent {
+            seq,
+            kind,
+            subject_id,
+            value,
+            actor_slot,
+        };
+        event.validate(MSG_WORLD_EVENTS)?;
+        if self.world_events.len() >= MAX_WORLD_EVENTS {
+            let _ = self.world_events.remove(0);
+        }
+        self.world_events.push(event);
+        Ok(event)
+    }
+
+    /// Build a world snapshot message for replication.
+    #[must_use]
+    pub fn world_snapshot(&self) -> WorldState {
+        let mut world = self.world_state.clone();
+        world.tick = self.tick;
+        world
+    }
+
+    /// Pending world events newer than `last_acked`.
+    #[must_use]
+    pub fn world_events_since(&self, last_acked: u32) -> Vec<WorldEvent> {
+        self.world_events
+            .iter()
+            .copied()
+            .filter(|event| event.seq > last_acked)
+            .collect()
+    }
+
+    /// Send current world snapshot to connected guest.
+    pub fn send_world_snapshot(&mut self) -> Result<(), NetError> {
+        let Some(address) = self.guest.as_ref().map(|guest| guest.address) else {
+            return Ok(());
+        };
+        let world = self.world_snapshot();
+        self.send_packet(address, 0, NetMessage::WorldSnapshot(world))
+    }
+
+    /// Send pending reliable world events to connected guest.
+    pub fn send_world_events(&mut self) -> Result<(), NetError> {
+        let Some(address) = self.guest.as_ref().map(|guest| guest.address) else {
+            return Ok(());
+        };
+        let events = self.world_events_since(self.last_acked_event_seq);
+        if events.is_empty() {
+            return Ok(());
+        }
+        let capped = if events.len() > MAX_WORLD_EVENTS {
+            events[events.len() - MAX_WORLD_EVENTS..].to_vec()
+        } else {
+            events
+        };
+        self.send_packet(
+            address,
+            FLAG_RELIABLE,
+            NetMessage::WorldEvents { events: capped },
+        )
+    }
+
+    /// Handle client desync/resync request.
+    fn handle_resync_request(
+        &mut self,
+        source: SocketAddr,
+        last_event_seq: u32,
+        report: Option<DesyncReport>,
+        events: &mut Vec<NetEvent>,
+    ) -> Result<(), NetError> {
+        if !self.is_connected_peer(source) {
+            self.stats.packets_dropped += 1;
+            return Ok(());
+        }
+        if let Some(report) = report {
+            let _ = self.push_world_event(
+                WorldEventKind::DesyncDetected,
+                report.tick as u16,
+                0,
+                GUEST_SLOT,
+            )?;
+            events.push(NetEvent::Error {
+                code: ErrorCode::InvalidPacket,
+                message: format!(
+                    "desync tick={} expected={:016x} actual={:016x}",
+                    report.tick, report.expected_hash, report.actual_hash
+                ),
+            });
+        }
+        let world = self.world_snapshot();
+        self.send_packet(
+            source,
+            0,
+            NetMessage::ResyncResponse {
+                world,
+                last_event_seq: last_event_seq.max(self.last_acked_event_seq),
+            },
+        )?;
+        self.send_world_events()?;
+        Ok(())
+    }
+
     /// Close the host: notify a connected guest (best effort is reported as an error
     /// while local state still closes) and stop accepting/simulating.
     pub fn close(&mut self, reason: DisconnectReason) -> Result<(), NetError> {
@@ -2056,6 +3984,7 @@ impl<T: NetTransport> HostSession<T> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Lifecycle state of a guest session.
 pub enum GuestStatus {
     /// Sending LAN probes and waiting for an `Offer`.
     Discovering,
@@ -2093,6 +4022,12 @@ pub struct GuestSession<T: NetTransport> {
     last_probe_ms: Option<u64>,
     accumulator: f64,
     stats: SessionStats,
+    sent_inputs: Vec<(u16, MoveInput)>,
+    world_state: WorldState,
+    last_event_seq: u32,
+    pending_world_events: Vec<WorldEvent>,
+    last_desync_report: Option<DesyncReport>,
+    lobby_state: Option<LobbyState>,
 }
 
 impl<T: NetTransport> GuestSession<T> {
@@ -2175,65 +4110,177 @@ impl<T: NetTransport> GuestSession<T> {
             last_probe_ms: None,
             accumulator: 0.0,
             stats: SessionStats::default(),
+            sent_inputs: Vec::new(),
+            world_state: WorldState::empty(),
+            last_event_seq: 0,
+            pending_world_events: Vec::new(),
+            last_desync_report: None,
+            lobby_state: None,
         }
     }
 
     #[must_use]
+    /// Return the local socket address bound by the transport.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
     #[must_use]
+    /// Return the current guest lifecycle status.
     pub fn status(&self) -> GuestStatus {
         self.status
     }
 
     #[must_use]
+    /// Return the active guest configuration.
     pub fn config(&self) -> &GuestConfig {
         &self.config
     }
 
-    #[must_use]
-    pub fn host_addr(&self) -> Option<SocketAddr> {
-        self.host_addr
+    /// Drain input records sent during recent ticks (seq, input), in send order.
+    pub fn drain_sent_inputs(&mut self) -> Vec<(u16, MoveInput)> {
+        std::mem::take(&mut self.sent_inputs)
     }
 
+    /// Latest replicated lobby state.
     #[must_use]
-    pub fn session_info(&self) -> Option<&SessionInfo> {
-        self.session_info.as_ref()
+    pub fn lobby_state(&self) -> Option<&LobbyState> {
+        self.lobby_state.as_ref()
     }
 
-    #[must_use]
-    pub fn slot(&self) -> Option<u8> {
-        self.slot
+    /// Send lobby ready/role update to host.
+    pub fn send_lobby_update(&mut self, ready: bool, role: PlayerRole) -> Result<(), NetError> {
+        let Some(address) = self.host_addr else {
+            return Err(NetError::InvalidState("нет адреса хоста"));
+        };
+        if self.status != GuestStatus::Connected {
+            return Err(NetError::InvalidState("гость не подключён"));
+        }
+        let slot = self.slot.unwrap_or(GUEST_SLOT);
+        let token = self.token.unwrap_or(0);
+        self.send_packet(
+            address,
+            FLAG_RELIABLE,
+            NetMessage::LobbyUpdate {
+                slot,
+                token,
+                ready,
+                role,
+            },
+        )
     }
 
+    /// Latest replicated world state.
     #[must_use]
-    pub fn session_id(&self) -> Option<u32> {
-        self.session_id
+    pub fn world_state(&self) -> &WorldState {
+        &self.world_state
     }
 
+    /// Drain newly applied world events.
+    pub fn drain_world_events(&mut self) -> Vec<WorldEvent> {
+        std::mem::take(&mut self.pending_world_events)
+    }
+
+    /// Last desync report emitted by client-side gap detection.
+    #[must_use]
+    pub fn last_desync_report(&self) -> Option<DesyncReport> {
+        self.last_desync_report
+    }
+
+    /// Send a cooperative action to the host.
+    pub fn send_coop_action(&mut self, action: CoopAction) -> Result<(), NetError> {
+        action.validate(MSG_COOP_ACTION)?;
+        let Some(address) = self.host_addr else {
+            return Err(NetError::InvalidState("нет адреса хоста"));
+        };
+        if self.status != GuestStatus::Connected {
+            return Err(NetError::InvalidState("гость не подключён"));
+        }
+        self.send_packet(address, FLAG_RELIABLE, NetMessage::CoopAction(action))
+    }
+
+    /// Request authoritative resync from host.
+    pub fn request_resync(&mut self, report: Option<DesyncReport>) -> Result<(), NetError> {
+        let Some(address) = self.host_addr else {
+            return Err(NetError::InvalidState("нет адреса хоста"));
+        };
+        if self.status != GuestStatus::Connected {
+            return Err(NetError::InvalidState("гость не подключён"));
+        }
+        self.send_packet(
+            address,
+            FLAG_RELIABLE,
+            NetMessage::ResyncRequest {
+                last_event_seq: self.last_event_seq,
+                report,
+            },
+        )
+    }
+
+    /// Report local desync (hash mismatch) to host and request resync.
+    pub fn report_desync(&mut self, expected_hash: u64) -> Result<(), NetError> {
+        let report = DesyncReport {
+            tick: self
+                .latest_snapshot
+                .as_ref()
+                .map_or(self.world_state.tick, |s| s.tick),
+            expected_hash,
+            actual_hash: self.world_state.state_hash(),
+        };
+        self.last_desync_report = Some(report);
+        self.request_resync(Some(report))
+    }
+
+    /// Latest authoritative snapshot received from host, if any.
     #[must_use]
     pub fn latest_snapshot(&self) -> Option<&Snapshot> {
         self.latest_snapshot.as_ref()
     }
 
     #[must_use]
+    /// Return the connected host address, if known.
+    pub fn host_addr(&self) -> Option<SocketAddr> {
+        self.host_addr
+    }
+
+    #[must_use]
+    /// Return session information advertised by the host.
+    pub fn session_info(&self) -> Option<&SessionInfo> {
+        self.session_info.as_ref()
+    }
+
+    #[must_use]
+    /// Return the assigned player slot, if connected.
+    pub fn slot(&self) -> Option<u8> {
+        self.slot
+    }
+
+    #[must_use]
+    /// Return the connected session identifier.
+    pub fn session_id(&self) -> Option<u32> {
+        self.session_id
+    }
+
+    #[must_use]
+    /// Return the last accepted snapshot tick.
     pub fn last_snapshot_tick(&self) -> Option<u32> {
         self.last_snapshot_tick
     }
 
     #[must_use]
+    /// Return the next input sequence number to send.
     pub fn send_sequence(&self) -> u16 {
         self.send_sequence
     }
 
     #[must_use]
+    /// Return the latest round-trip time in milliseconds.
     pub fn rtt_ms(&self) -> Option<u32> {
         self.rtt_ms
     }
 
     #[must_use]
+    /// Return a snapshot of session traffic counters.
     pub fn stats(&self) -> SessionStats {
         self.stats
     }
@@ -2355,6 +4402,48 @@ impl<T: NetTransport> GuestSession<T> {
         }
     }
 
+    fn handle_world_events(
+        &mut self,
+        world_events: Vec<WorldEvent>,
+        source: SocketAddr,
+    ) -> Result<(), NetError> {
+        for event in world_events {
+            event.validate(MSG_WORLD_EVENTS)?;
+            if event.seq <= self.last_event_seq {
+                continue; // duplicate/replay
+            }
+            if event.seq > self.last_event_seq.saturating_add(1) {
+                // gap detected: request resync but still apply forward progress conservatively
+                let report = DesyncReport {
+                    tick: self.world_state.tick,
+                    expected_hash: 0,
+                    actual_hash: self.world_state.state_hash(),
+                };
+                self.last_desync_report = Some(report);
+                self.send_packet(
+                    source,
+                    0,
+                    NetMessage::ResyncRequest {
+                        last_event_seq: self.last_event_seq,
+                        report: Some(report),
+                    },
+                )?;
+            }
+            self.last_event_seq = event.seq;
+            if self.pending_world_events.len() >= MAX_WORLD_EVENTS {
+                let _ = self.pending_world_events.remove(0);
+            }
+            self.pending_world_events.push(event);
+        }
+        self.send_packet(
+            source,
+            0,
+            NetMessage::EventAck(EventAck {
+                last_event_seq: self.last_event_seq,
+            }),
+        )
+    }
+
     fn handle_connected(
         &mut self,
         message: NetMessage,
@@ -2375,6 +4464,58 @@ impl<T: NetTransport> GuestSession<T> {
                 self.stats.snapshots_received += 1;
                 self.latest_snapshot = Some(snapshot.clone());
                 events.push(NetEvent::Snapshot(snapshot));
+                Ok(())
+            }
+            NetMessage::WorldSnapshot(world) => {
+                self.last_activity_ms = Some(now_ms);
+                world.validate(MSG_WORLD_SNAPSHOT)?;
+                self.world_state = world;
+                Ok(())
+            }
+            NetMessage::WorldEvents {
+                events: world_events,
+            } => {
+                self.last_activity_ms = Some(now_ms);
+                self.handle_world_events(world_events, source)
+            }
+            NetMessage::CoopAction(action) => {
+                self.last_activity_ms = Some(now_ms);
+                action.validate(MSG_COOP_ACTION)?;
+                events.push(NetEvent::Error {
+                    code: ErrorCode::InvalidPacket,
+                    message: format!("coop action {} phase {:?}", action.action_id, action.phase),
+                });
+                Ok(())
+            }
+            NetMessage::ResyncResponse {
+                world,
+                last_event_seq,
+            } => {
+                self.last_activity_ms = Some(now_ms);
+                world.validate(MSG_RESYNC_RESPONSE)?;
+                self.world_state = world;
+                if last_event_seq >= self.last_event_seq {
+                    self.last_event_seq = last_event_seq;
+                }
+                self.pending_world_events.clear();
+                Ok(())
+            }
+            NetMessage::LobbyState(state) => {
+                self.last_activity_ms = Some(now_ms);
+                state.validate(MSG_LOBBY_STATE)?;
+                self.lobby_state = Some(state);
+                Ok(())
+            }
+            NetMessage::MatchStart { session_id } => {
+                self.last_activity_ms = Some(now_ms);
+                if let Some(expected) = self.session_id {
+                    if expected != session_id {
+                        return Ok(());
+                    }
+                }
+                if let Some(lobby) = self.lobby_state.as_mut() {
+                    lobby.started = true;
+                }
                 Ok(())
             }
             NetMessage::Ping { nonce } => {
@@ -2546,6 +4687,8 @@ impl<T: NetTransport> GuestSession<T> {
         });
         self.send_packet(address, 0, message)?;
         self.stats.inputs_sent += 1;
+        self.sent_inputs
+            .push((self.send_sequence, self.local_input));
         Ok(())
     }
 
@@ -3038,6 +5181,105 @@ mod tests {
         ));
         bad_buttons[14 + 13] = 0x01;
         assert!(Packet::decode(&bad_buttons).is_ok());
+        bad_buttons[14 + 13] = BUTTON_RESONANCE;
+        assert!(Packet::decode(&bad_buttons).is_ok());
+        bad_buttons[14 + 13] = BUTTON_JUMP | BUTTON_RESONANCE;
+        assert!(Packet::decode(&bad_buttons).is_ok());
+        bad_buttons[14 + 13] = 0x04;
+        assert!(matches!(
+            Packet::decode(&bad_buttons),
+            Err(NetError::InvalidMessage {
+                message_type: MSG_INPUT,
+                reason: "неизвестные биты кнопок"
+            })
+        ));
+    }
+
+    #[test]
+    fn simulate_player_step_uses_terrain_ground_height_and_walkability() {
+        fn raised_ground(x: f32, _z: f32, _radius: f32) -> (f32, bool) {
+            if x > 2.0 {
+                (0.5, true)
+            } else {
+                (0.0, true)
+            }
+        }
+        fn steep_ground(_x: f32, _z: f32, _radius: f32) -> (f32, bool) {
+            (0.0, false)
+        }
+        let mut player = spawn_player(GUEST_SLOT);
+        player.position = [1.8, 0.0, 0.0];
+        player.grounded = true;
+        let mut prev = false;
+        let input = MoveInput::new(1.0, 0.0, false).expect("input");
+        for _ in 0..180 {
+            simulate_player_step_with_world(
+                &mut player,
+                input,
+                &mut prev,
+                &[],
+                Some(raised_ground),
+            );
+        }
+        assert!(
+            player.position[0] > 2.2,
+            "should move onto raised terrain, x={}",
+            player.position[0]
+        );
+        assert!(
+            (player.position[1] - 0.5).abs() < 0.1,
+            "should follow raised ground support, y={}",
+            player.position[1]
+        );
+        assert!(player.grounded);
+
+        let mut blocked = spawn_player(GUEST_SLOT);
+        let start_x = blocked.position[0];
+        let mut prev2 = false;
+        for _ in 0..60 {
+            simulate_player_step_with_world(
+                &mut blocked,
+                input,
+                &mut prev2,
+                &[],
+                Some(steep_ground),
+            );
+        }
+        assert!(
+            (blocked.position[0] - start_x).abs() < 0.001,
+            "unwalkable slope must block horizontal movement"
+        );
+    }
+
+    #[test]
+    fn resonance_button_roundtrips_and_take_guest_resonance_is_rising_edge() {
+        let net = InMemoryNetwork::default();
+        let (mut host, mut guest, _host_addr, _guest_addr) = connect_direct_rig(&net);
+        assert!(!host.take_guest_resonance());
+
+        guest.set_local_input(MoveInput::with_resonance(0.0, 0.0, false, true).expect("input"));
+        let _ = round(&mut host, &mut guest, T0 + 20);
+        assert!(host.take_guest_resonance());
+        assert!(!host.take_guest_resonance(), "second take must be empty");
+
+        // Held resonance should not retrigger.
+        guest.set_local_input(MoveInput::with_resonance(0.0, 0.0, false, true).expect("input"));
+        let _ = round(&mut host, &mut guest, T0 + 40);
+        assert!(!host.take_guest_resonance());
+
+        // Release then press again => rising edge.
+        guest.set_local_input(MoveInput::with_resonance(0.0, 0.0, false, false).expect("input"));
+        let _ = round(&mut host, &mut guest, T0 + 60);
+        assert!(!host.take_guest_resonance());
+        guest.set_local_input(MoveInput::with_resonance(0.0, 0.0, false, true).expect("input"));
+        let _ = round(&mut host, &mut guest, T0 + 80);
+        assert!(host.take_guest_resonance());
+
+        // Disconnecting guest resets pending/edge state.
+        guest.set_local_input(MoveInput::with_resonance(0.0, 0.0, false, true).expect("input"));
+        guest.close(DisconnectReason::Normal).expect("close");
+        let _ = host.poll_network(T0 + 100).expect("poll");
+        assert!(!host.take_guest_resonance());
     }
 
     #[test]
@@ -4726,5 +6968,252 @@ mod tests {
             Err(NetError::InvalidAddress(_))
         ));
         drop(host);
+    }
+
+    #[test]
+    fn world_snapshot_roundtrip_and_limits() {
+        let world = WorldState {
+            tick: 7,
+            revision: 3,
+            mechanisms: vec![
+                MechanismState {
+                    id: 1,
+                    kind: MechanismKind::Lever,
+                    active: true,
+                    value: 1,
+                    target: 2,
+                    cooldown_ticks: 0,
+                },
+                MechanismState {
+                    id: 2,
+                    kind: MechanismKind::Gate,
+                    active: false,
+                    value: 0,
+                    target: 0,
+                    cooldown_ticks: 10,
+                },
+                MechanismState {
+                    id: 3,
+                    kind: MechanismKind::Portal,
+                    active: true,
+                    value: 2,
+                    target: 4,
+                    cooldown_ticks: 0,
+                },
+                MechanismState {
+                    id: 4,
+                    kind: MechanismKind::Latch,
+                    active: true,
+                    value: 1,
+                    target: 0,
+                    cooldown_ticks: 0,
+                },
+                MechanismState {
+                    id: 5,
+                    kind: MechanismKind::Rune,
+                    active: false,
+                    value: 7,
+                    target: 3,
+                    cooldown_ticks: 5,
+                },
+            ],
+            animations: vec![
+                AnimationNetState {
+                    entity_slot: 0,
+                    clip_id: 10,
+                    frame: 12,
+                    playing: true,
+                },
+                AnimationNetState {
+                    entity_slot: 1,
+                    clip_id: 20,
+                    frame: 3,
+                    playing: false,
+                },
+            ],
+        };
+        let packet = Packet {
+            flags: 0,
+            message: NetMessage::WorldSnapshot(world.clone()),
+        };
+        let bytes = packet.encode().expect("encode world snapshot");
+        let decoded = Packet::decode(&bytes).expect("decode world snapshot");
+        assert_eq!(decoded.message, NetMessage::WorldSnapshot(world));
+
+        let mut bad = WorldState::empty();
+        bad.mechanisms = (0..=MAX_MECHANISMS)
+            .map(|i| MechanismState {
+                id: i as u16 + 1,
+                kind: MechanismKind::Lever,
+                active: false,
+                value: 0,
+                target: 0,
+                cooldown_ticks: 0,
+            })
+            .collect();
+        let err = Packet {
+            flags: 0,
+            message: NetMessage::WorldSnapshot(bad),
+        }
+        .encode();
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn coop_action_event_ack_and_resync_flow() {
+        let net = InMemoryNetwork::new();
+        let mut host = HostSession::new(net.endpoint(1).expect("host ep"), HostConfig::default())
+            .expect("host");
+        // simulate connected guest by direct internal setup through handshake path
+        let mut guest = GuestSession::connect_direct(
+            net.endpoint(2).expect("guest ep"),
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            GuestConfig {
+                guest_name: "guest".into(),
+                ..GuestConfig::default()
+            },
+        )
+        .expect("guest");
+        let _ = host.poll_network(0).expect("host poll");
+        let _ = guest.poll_network(0).expect("guest poll");
+        let _ = host.poll_network(1).expect("host poll2");
+        let _ = guest.poll_network(1).expect("guest poll2");
+
+        let mechanism = MechanismState {
+            id: 10,
+            kind: MechanismKind::Lever,
+            active: true,
+            value: 1,
+            target: 20,
+            cooldown_ticks: 0,
+        };
+        let event = host.apply_mechanism(mechanism).expect("apply mechanism");
+        assert_eq!(event.kind, WorldEventKind::MechanismChanged);
+        host.send_world_snapshot().expect("send world");
+        host.send_world_events().expect("send events");
+        let _ = guest.poll_network(2).expect("guest recv");
+        assert_eq!(guest.world_state().mechanisms.len(), 1);
+        let drained = guest.drain_world_events();
+        assert!(!drained.is_empty());
+        let _ = host.poll_network(3).expect("host recv ack");
+
+        let action = CoopAction {
+            action_id: 42,
+            actor_slot: GUEST_SLOT,
+            target_id: 10,
+            kind: CoopActionKind::Ready,
+            phase: CoopActionPhase::Pending,
+        };
+        guest.send_coop_action(action).expect("send action");
+        let _ = host.poll_network(4).expect("host recv action");
+        let _ = guest.poll_network(4).expect("guest recv action result");
+
+        // duplicate/retry same action id+payload is idempotent
+        let again = host.submit_coop_action(action).expect("idempotent");
+        assert_eq!(again.action_id, 42);
+        assert_eq!(again.phase, CoopActionPhase::Ready);
+
+        // desync report/resync
+        guest.report_desync(0xdead_beef).expect("report desync");
+        let _ = host.poll_network(5).expect("host recv resync");
+        let _ = guest.poll_network(5).expect("guest recv resync response");
+        assert!(guest.last_desync_report().is_some());
+    }
+
+    #[test]
+    fn coop_action_commit_requires_ready_and_rejects_conflict() {
+        let net = InMemoryNetwork::new();
+        let mut host =
+            HostSession::new(net.endpoint(10).expect("host"), HostConfig::default()).expect("host");
+        let commit = CoopAction {
+            action_id: 1,
+            actor_slot: GUEST_SLOT,
+            target_id: 99,
+            kind: CoopActionKind::Commit,
+            phase: CoopActionPhase::Pending,
+        };
+        let rejected = host.submit_coop_action(commit).expect("commit processed");
+        assert_eq!(rejected.phase, CoopActionPhase::Rejected);
+
+        let ready = CoopAction {
+            action_id: 2,
+            actor_slot: HOST_SLOT,
+            target_id: 99,
+            kind: CoopActionKind::Ready,
+            phase: CoopActionPhase::Pending,
+        };
+        let ready = host.submit_coop_action(ready).expect("ready");
+        assert_eq!(ready.phase, CoopActionPhase::Ready);
+        let commit2 = CoopAction {
+            action_id: 3,
+            actor_slot: GUEST_SLOT,
+            target_id: 99,
+            kind: CoopActionKind::Commit,
+            phase: CoopActionPhase::Pending,
+        };
+        let committed = host.submit_coop_action(commit2).expect("commit");
+        assert_eq!(committed.phase, CoopActionPhase::Committed);
+
+        let conflict = CoopAction {
+            action_id: 2,
+            actor_slot: GUEST_SLOT,
+            target_id: 99,
+            kind: CoopActionKind::Ready,
+            phase: CoopActionPhase::Pending,
+        };
+        let err = host.submit_coop_action(conflict);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn world_event_decode_rejects_non_monotonic_seq_and_invalid_kind() {
+        let events = [
+            WorldEvent {
+                seq: 2,
+                kind: WorldEventKind::MechanismChanged,
+                subject_id: 1,
+                value: 1,
+                actor_slot: 0,
+            },
+            WorldEvent {
+                seq: 1,
+                kind: WorldEventKind::MechanismChanged,
+                subject_id: 1,
+                value: 2,
+                actor_slot: 0,
+            },
+        ];
+        let mut body = Encoder::new();
+        // manual bad payload: count 2, then seq2, kind1, subject 1, value 1, actor 0, seq1...
+        body.push_u8(2);
+        body.push_u32(events[0].seq);
+        body.push_u8(events[0].kind.code());
+        body.push_u16(events[0].subject_id);
+        body.push_u16(events[0].value);
+        body.push_u8(events[0].actor_slot);
+        body.push_u32(events[1].seq);
+        body.push_u8(events[1].kind.code());
+        body.push_u16(events[1].subject_id);
+        body.push_u16(events[1].value);
+        body.push_u8(events[1].actor_slot);
+        let bytes = body.into_inner();
+        let mut cursor = Decoder::new(&bytes, MSG_WORLD_EVENTS);
+        let err = decode_world_events(&mut cursor);
+        assert!(err.is_err());
+
+        let packet = Packet {
+            flags: 0,
+            message: NetMessage::WorldEvents {
+                events: vec![WorldEvent {
+                    seq: 1,
+                    kind: WorldEventKind::DesyncDetected,
+                    subject_id: 0,
+                    value: 0,
+                    actor_slot: 2,
+                }],
+            },
+        };
+        // actor_slot > MAX_PLAYERS is invalid
+        assert!(packet.encode().is_err());
     }
 }

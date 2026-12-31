@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::net::{
-    simulate_player_step, MoveInput, PlayerState, Snapshot, GUEST_SLOT, HOST_SLOT, MAX_PLAYERS,
+    simulate_player_step_with_world, MoveInput, PlayerState, Snapshot, GUEST_SLOT, HOST_SLOT,
+    MAX_PLAYERS,
 };
 
 /// Ошибка клиентского предсказания/интерполяции (NET-002).
@@ -15,11 +16,17 @@ pub enum NetSimError {
     /// Некорректный слот игрока.
     InvalidSlot(u8),
     /// Снимок не содержит состояния для нужного слота.
-    MissingPlayerState { slot: u8 },
+    MissingPlayerState {
+        /// Missing player slot.
+        slot: u8,
+    },
     /// Некорректный снимок/вход (NaN/Inf/невалидные поля).
     InvalidSnapshot(&'static str),
     /// История неподтверждённых вводов переполнена.
-    HistoryOverflow { capacity: usize },
+    HistoryOverflow {
+        /// Configured maximum pending input count.
+        capacity: usize,
+    },
     /// Снимок слишком старый для текущей истории/состояния.
     StaleSnapshot,
 }
@@ -174,6 +181,7 @@ impl Default for PredictionConfig {
 }
 
 impl PredictionConfig {
+    /// Validate slot, history limits, tolerances, smoothing, and replay limit.
     pub fn validate(&self) -> Result<(), NetSimError> {
         if self.local_slot >= MAX_PLAYERS {
             return Err(NetSimError::InvalidSlot(self.local_slot));
@@ -222,10 +230,15 @@ pub enum ReconciliationKind {
 /// Детали reconciliation для HUD/отладки.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReconciliationResult {
+    /// Outcome kind of applying the authoritative snapshot.
     pub kind: ReconciliationKind,
+    /// Last acknowledged input sequence number.
     pub acked_seq: u16,
+    /// Authoritative snapshot tick.
     pub snapshot_tick: u32,
+    /// Position error before reconciliation in metres.
     pub position_error: f32,
+    /// Number of unacknowledged inputs replayed during reconciliation.
     pub replayed_inputs: usize,
 }
 
@@ -238,26 +251,42 @@ struct PendingInput {
 /// Счётчики предсказания/реконсиляции.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PredictionStats {
+    /// Number of predicted simulation ticks.
     pub predicted_ticks: u64,
+    /// Number of inputs pushed into the pending history.
     pub pushed_inputs: u64,
+    /// Number of snapshots applied.
     pub applied_snapshots: u64,
+    /// Number of stale snapshots ignored.
     pub stale_snapshots: u64,
+    /// Number of reconciliation passes performed.
     pub reconciliations: u64,
+    /// Number of hard snaps performed.
     pub snaps: u64,
+    /// Total inputs replayed during reconciliation.
     pub replayed_inputs: u64,
+    /// Number of input history overflow events.
     pub input_history_overflows: u64,
 }
 
 /// Предсказанное состояние локального игрока.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PredictedState {
+    /// Local player slot.
     pub slot: u8,
+    /// Current predicted tick.
     pub tick: u32,
+    /// Predicted position in metres.
     pub position: [f32; 3],
+    /// Predicted vertical velocity in metres per second.
     pub velocity_y: f32,
+    /// Predicted yaw in radians.
     pub yaw: f32,
+    /// Whether the player is grounded.
     pub grounded: bool,
+    /// Last acknowledged input sequence number.
     pub last_acked_input_seq: u16,
+    /// Last locally sent input sequence number.
     pub last_input_seq: u16,
 }
 
@@ -295,9 +324,12 @@ pub struct ClientPredictor {
     last_snapshot_tick: Option<u32>,
     pending_inputs: VecDeque<PendingInput>,
     stats: PredictionStats,
+    world_colliders: Vec<crate::net::WorldCollider>,
+    ground_query: Option<crate::net::GroundQuery>,
 }
 
 impl ClientPredictor {
+    /// Validate configuration and create a predictor at the default spawn.
     pub fn new(config: PredictionConfig) -> Result<Self, NetSimError> {
         config.validate()?;
         let slot = config.local_slot;
@@ -313,20 +345,25 @@ impl ClientPredictor {
             last_snapshot_tick: None,
             pending_inputs: VecDeque::with_capacity(config.max_pending_inputs),
             stats: PredictionStats::default(),
+            world_colliders: Vec::new(),
+            ground_query: None,
         })
     }
 
     #[must_use]
+    /// Return the active prediction configuration.
     pub fn config(&self) -> PredictionConfig {
         self.config
     }
 
     #[must_use]
+    /// Return prediction traffic counters.
     pub fn stats(&self) -> PredictionStats {
         self.stats
     }
 
     #[must_use]
+    /// Return the current predicted local state.
     pub fn predicted_state(&self) -> PredictedState {
         PredictedState::from_player(
             &self.state,
@@ -337,6 +374,7 @@ impl ClientPredictor {
     }
 
     #[must_use]
+    /// Number of pending unacknowledged inputs.
     pub fn pending_input_len(&self) -> usize {
         self.pending_inputs.len()
     }
@@ -390,12 +428,28 @@ impl ClientPredictor {
         Ok(())
     }
 
+    /// Заменить геометрию коллизий для детерминированного предсказания.
+    pub fn set_world_colliders(&mut self, colliders: Vec<crate::net::WorldCollider>) {
+        self.world_colliders = colliders;
+    }
+
+    /// Задать terrain ground query (высота/проходимость) для детерминированного предсказания.
+    pub fn set_ground_query(&mut self, query: Option<crate::net::GroundQuery>) {
+        self.ground_query = query;
+    }
+
     /// Выполнить один фиксированный тик предсказания с последним локальным вводом.
     pub fn predict(&mut self, dt_seconds: f32) -> Result<PredictedState, NetSimError> {
         validate_dt(dt_seconds)?;
         // Симуляция использует фиксированный TICK_SECONDS как у хоста (NET-001).
         let _ = dt_seconds;
-        simulate_player_step(&mut self.state, self.last_input, &mut self.previous_jump);
+        simulate_player_step_with_world(
+            &mut self.state,
+            self.last_input,
+            &mut self.previous_jump,
+            &self.world_colliders,
+            self.ground_query,
+        );
         self.tick = self.tick.wrapping_add(1);
         self.stats.predicted_ticks += 1;
         Ok(self.predicted_state())
@@ -431,7 +485,13 @@ impl ClientPredictor {
         let mut replayed = 0_usize;
         for pending in &self.pending_inputs {
             if sequence_is_newer_u16(pending.seq, acked_seq) {
-                simulate_player_step(&mut replay_state, pending.input, &mut replay_jump);
+                simulate_player_step_with_world(
+                    &mut replay_state,
+                    pending.input,
+                    &mut replay_jump,
+                    &self.world_colliders,
+                    self.ground_query,
+                );
                 replayed += 1;
             }
         }
@@ -553,8 +613,11 @@ pub type NetPredictor = ClientPredictor;
 /// Сэмпл удалённого игрока для интерполяции.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RemoteSample {
+    /// Snapshot tick that produced the sample.
     pub tick: u32,
+    /// Local receive time in milliseconds.
     pub received_at_ms: u64,
+    /// Replicated player state.
     pub state: PlayerState,
 }
 
@@ -589,6 +652,7 @@ impl Default for RemoteInterpConfig {
 }
 
 impl RemoteInterpConfig {
+    /// Validate remote slot, buffer size, delays, speed limit, and teleport distance.
     pub fn validate(&self) -> Result<(), NetSimError> {
         if self.remote_slot >= MAX_PLAYERS {
             return Err(NetSimError::InvalidSlot(self.remote_slot));
@@ -630,23 +694,36 @@ pub enum RemoteSampleKind {
 /// Интерполированное/экстраполированное состояние удалённого игрока.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteState {
+    /// Sample kind describing how the state was computed.
     pub kind: RemoteSampleKind,
+    /// Remote player slot.
     pub slot: u8,
+    /// Remote position in metres.
     pub position: [f32; 3],
+    /// Remote vertical velocity in metres per second.
     pub velocity_y: f32,
+    /// Remote yaw in radians.
     pub yaw: f32,
+    /// Whether the remote player is grounded.
     pub grounded: bool,
+    /// Source snapshot tick used for the sample.
     pub source_tick: u32,
 }
 
 /// Счётчики интерполяции.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterpolationStats {
+    /// Number of snapshots pushed into the buffer.
     pub pushed_snapshots: u64,
+    /// Number of stale or duplicate snapshots ignored.
     pub stale_snapshots: u64,
+    /// Number of interpolated samples produced.
     pub interpolated_samples: u64,
+    /// Number of extrapolated samples produced.
     pub extrapolated_samples: u64,
+    /// Number of snapped samples produced.
     pub snapped_samples: u64,
+    /// Number of underflow samples with insufficient data.
     pub underflow_samples: u64,
 }
 
@@ -660,6 +737,7 @@ pub struct RemoteInterpolator {
 }
 
 impl RemoteInterpolator {
+    /// Validate configuration and create an empty interpolator.
     pub fn new(config: RemoteInterpConfig) -> Result<Self, NetSimError> {
         config.validate()?;
         let samples = Vec::with_capacity(config.max_samples);
@@ -672,25 +750,30 @@ impl RemoteInterpolator {
     }
 
     #[must_use]
+    /// Return the active interpolation configuration.
     pub fn config(&self) -> RemoteInterpConfig {
         self.config
     }
 
     #[must_use]
+    /// Return interpolation counters.
     pub fn stats(&self) -> InterpolationStats {
         self.stats
     }
 
     #[must_use]
+    /// Number of buffered snapshots.
     pub fn len(&self) -> usize {
         self.samples.len()
     }
 
     #[must_use]
+    /// Whether the snapshot buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
 
+    /// Clear buffered snapshots and reset the latest tick.
     pub fn clear(&mut self) {
         self.samples.clear();
         self.latest_tick = None;
@@ -897,6 +980,196 @@ impl RemoteInterpolator {
     }
 }
 
+/// Deterministic network simulation configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimConfig {
+    /// Base one-way latency in milliseconds.
+    pub latency_ms: u64,
+    /// Deterministic jitter range `[0, jitter_ms]`.
+    pub jitter_ms: u64,
+    /// Packet loss probability in permille `(0..=1000)`.
+    pub loss_permille: u16,
+    /// Packet duplicate probability in permille `(0..=1000)`.
+    pub duplicate_permille: u16,
+    /// Seed for deterministic jitter/loss/duplicate decisions.
+    pub seed: u64,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            latency_ms: 0,
+            jitter_ms: 0,
+            loss_permille: 0,
+            duplicate_permille: 0,
+            seed: 1,
+        }
+    }
+}
+
+impl SimConfig {
+    /// Validate limits/ranges.
+    pub fn validate(&self) -> Result<(), NetSimError> {
+        if self.loss_permille > 1000 || self.duplicate_permille > 1000 {
+            return Err(NetSimError::InvalidConfig(
+                "loss/duplicate permille must be <= 1000",
+            ));
+        }
+        if self.jitter_ms > 10_000 || self.latency_ms > 60_000 {
+            return Err(NetSimError::InvalidConfig(
+                "latency/jitter out of supported range",
+            ));
+        }
+        if self.seed == 0 {
+            return Err(NetSimError::InvalidConfig("seed must not be 0"));
+        }
+        Ok(())
+    }
+}
+
+/// One queued simulated datagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimDatagram {
+    /// Sender slot.
+    pub from: u8,
+    /// Receiver slot.
+    pub to: u8,
+    /// Simulated delivery time in milliseconds.
+    pub deliver_at_ms: u64,
+    /// Datagram payload bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Statistics from the deterministic simulator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SimStats {
+    /// Total datagrams submitted for sending.
+    pub sent: u64,
+    /// Total datagrams delivered.
+    pub delivered: u64,
+    /// Total datagrams dropped by simulated loss.
+    pub dropped_loss: u64,
+    /// Total datagrams duplicated.
+    pub duplicated: u64,
+}
+
+/// Deterministic simulator for delay/loss/jitter/duplicate scenarios.
+#[derive(Clone, Debug)]
+pub struct NetworkSimulator {
+    config: SimConfig,
+    rng: u64,
+    queue: Vec<SimDatagram>,
+    stats: SimStats,
+}
+
+impl NetworkSimulator {
+    /// Create a simulator with validated config.
+    pub fn new(config: SimConfig) -> Result<Self, NetSimError> {
+        config.validate()?;
+        Ok(Self {
+            rng: config.seed,
+            config,
+            queue: Vec::new(),
+            stats: SimStats::default(),
+        })
+    }
+
+    #[must_use]
+    /// Return simulator counters.
+    pub fn stats(&self) -> SimStats {
+        self.stats
+    }
+
+    #[must_use]
+    /// Number of datagrams currently queued for delivery.
+    pub fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        // xorshift64* deterministic RNG
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 32) as u32
+    }
+
+    fn roll_permille(&mut self, threshold: u16) -> bool {
+        if threshold == 0 {
+            return false;
+        }
+        if threshold >= 1000 {
+            return true;
+        }
+        let value = (self.next_u32() % 1000) as u16;
+        value < threshold
+    }
+
+    fn jitter(&mut self) -> u64 {
+        if self.config.jitter_ms == 0 {
+            return 0;
+        }
+        let span = self.config.jitter_ms.saturating_add(1);
+        (u64::from(self.next_u32()) % span).min(self.config.jitter_ms)
+    }
+
+    /// Enqueue a packet for delivery at/after `now_ms + latency + jitter`.
+    /// Loss/duplicate decisions are deterministic for the config seed.
+    pub fn send(&mut self, now_ms: u64, from: u8, to: u8, bytes: &[u8]) -> Result<(), NetSimError> {
+        if bytes.is_empty() {
+            return Err(NetSimError::InvalidConfig("empty datagram"));
+        }
+        self.stats.sent += 1;
+        if self.roll_permille(self.config.loss_permille) {
+            self.stats.dropped_loss += 1;
+            return Ok(());
+        }
+        let deliver_at_ms = now_ms
+            .saturating_add(self.config.latency_ms)
+            .saturating_add(self.jitter());
+        let packet = SimDatagram {
+            from,
+            to,
+            deliver_at_ms,
+            bytes: bytes.to_vec(),
+        };
+        self.queue.push(packet.clone());
+        if self.roll_permille(self.config.duplicate_permille) {
+            let dup_delay = self.jitter();
+            let mut dup = packet;
+            dup.deliver_at_ms = dup.deliver_at_ms.saturating_add(dup_delay);
+            self.queue.push(dup);
+            self.stats.duplicated += 1;
+        }
+        Ok(())
+    }
+
+    /// Drain packets whose delivery time has arrived (stable order by `deliver_at` then insertion).
+    pub fn drain_ready(&mut self, now_ms: u64) -> Vec<SimDatagram> {
+        let mut ready = Vec::new();
+        let mut pending = Vec::with_capacity(self.queue.len());
+        for packet in self.queue.drain(..) {
+            if packet.deliver_at_ms <= now_ms {
+                ready.push(packet);
+            } else {
+                pending.push(packet);
+            }
+        }
+        self.queue = pending;
+        // deterministic ordering
+        ready.sort_by(|a, b| {
+            a.deliver_at_ms
+                .cmp(&b.deliver_at_ms)
+                .then(a.from.cmp(&b.from))
+                .then(a.to.cmp(&b.to))
+                .then(a.bytes.cmp(&b.bytes))
+        });
+        self.stats.delivered += ready.len() as u64;
+        ready
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,7 +1232,7 @@ mod tests {
             seq = seq.wrapping_add(1);
             predictor.push_input(seq, input).expect("push");
             let predicted = predictor.predict(TICK_SECONDS as f32).expect("predict");
-            simulate_player_step(&mut host_state, input, &mut host_jump);
+            simulate_player_step_with_world(&mut host_state, input, &mut host_jump, &[], None);
             assert!((predicted.position[0] - host_state.position[0]).abs() < 0.0001);
             assert!((predicted.position[1] - host_state.position[1]).abs() < 0.0001);
             assert!((predicted.position[2] - host_state.position[2]).abs() < 0.0001);
@@ -1326,5 +1599,168 @@ mod tests {
             }),
             Err(NetSimError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn predictor_with_ground_query_matches_authoritative() {
+        fn ground(x: f32, _z: f32, _r: f32) -> (f32, bool) {
+            if x > 1.0 {
+                (0.4, true)
+            } else {
+                (0.0, true)
+            }
+        }
+        let mut predictor = ClientPredictor::new(PredictionConfig::default()).expect("predictor");
+        predictor.set_ground_query(Some(ground));
+        let input = MoveInput::new(1.0, 0.0, false).expect("input");
+        predictor
+            .reset_to_player(
+                &PlayerState {
+                    slot: 1,
+                    position: [0.0, 0.0, 0.0],
+                    velocity_y: 0.0,
+                    yaw: 0.0,
+                    grounded: true,
+                },
+                0,
+                0,
+            )
+            .expect("reset");
+        for seq in 1..=60u16 {
+            predictor.push_input(seq, input).expect("push");
+            predictor.predict(1.0 / 60.0).expect("predict");
+        }
+        let mut auth = PlayerState {
+            slot: 1,
+            position: [0.0, 0.0, 0.0],
+            velocity_y: 0.0,
+            yaw: 0.0,
+            grounded: true,
+        };
+        let mut prev = false;
+        for _ in 0..60 {
+            simulate_player_step_with_world(&mut auth, input, &mut prev, &[], Some(ground));
+        }
+        let snap = Snapshot {
+            tick: 60,
+            last_input_seq: 60,
+            players: vec![
+                PlayerState {
+                    slot: 0,
+                    position: [-1.5, 0.0, 0.0],
+                    velocity_y: 0.0,
+                    yaw: 0.0,
+                    grounded: true,
+                },
+                auth,
+            ],
+        };
+        let _r = predictor.apply_snapshot(&snap).expect("reconcile");
+        let pred = predictor.predicted_state();
+        assert!((pred.position[0] - auth.position[0]).abs() < 0.001);
+        assert!((pred.position[1] - auth.position[1]).abs() < 0.001);
+        assert!(pred.grounded);
+    }
+
+    #[test]
+    fn predictor_respects_world_colliders_like_host_step() {
+        use crate::net::{simulate_player_step_with_colliders, WorldCollider};
+        let wall = WorldCollider::new(1.0, 1.5, -1.0, 1.0, 0.0, 2.0, true, true);
+        let mut predictor = ClientPredictor::new(PredictionConfig::default()).expect("predictor");
+        predictor.set_world_colliders(vec![wall]);
+        let mut state = PlayerState {
+            slot: 1,
+            position: [0.0, 0.0, 0.0],
+            velocity_y: 0.0,
+            yaw: 0.0,
+            grounded: true,
+        };
+        let mut prev_jump = false;
+        let input = MoveInput::new(1.0, 0.0, false).expect("input");
+        // Manual host-like sim.
+        for _ in 0..120 {
+            simulate_player_step_with_colliders(&mut state, input, &mut prev_jump, &[wall]);
+        }
+        predictor
+            .reset_to_player(
+                &PlayerState {
+                    slot: 1,
+                    position: [0.0, 0.0, 0.0],
+                    velocity_y: 0.0,
+                    yaw: 0.0,
+                    grounded: true,
+                },
+                0,
+                0,
+            )
+            .expect("reset");
+        predictor.push_input(1, input).expect("push");
+        for _ in 0..120 {
+            predictor.predict(1.0 / 60.0).expect("predict");
+        }
+        let predicted = predictor.predicted_state();
+        assert!((predicted.position[0] - state.position[0]).abs() < 0.001);
+        assert!(
+            predicted.position[0] < 0.8,
+            "collider should block x, got {}",
+            predicted.position[0]
+        );
+    }
+
+    #[test]
+    fn network_simulator_is_deterministic_and_applies_loss_jitter_duplicate() {
+        let cfg = SimConfig {
+            latency_ms: 20,
+            jitter_ms: 10,
+            loss_permille: 200,
+            duplicate_permille: 300,
+            seed: 12345,
+        };
+        let mut a = NetworkSimulator::new(cfg).expect("sim a");
+        let mut b = NetworkSimulator::new(cfg).expect("sim b");
+        for i in 0..50u8 {
+            a.send(100 + u64::from(i), 1, 2, &[i, i + 1, i + 2])
+                .expect("send a");
+            b.send(100 + u64::from(i), 1, 2, &[i, i + 1, i + 2])
+                .expect("send b");
+        }
+        let mut out_a = Vec::new();
+        let mut out_b = Vec::new();
+        for now in 100..200u64 {
+            out_a.extend(a.drain_ready(now));
+            out_b.extend(b.drain_ready(now));
+        }
+        out_a.extend(a.drain_ready(10_000));
+        out_b.extend(b.drain_ready(10_000));
+        assert_eq!(out_a, out_b, "same seed/config must produce same schedule");
+        assert_eq!(a.stats().sent, 50);
+        assert!(a.stats().dropped_loss > 0, "some packets should be lost");
+        assert!(
+            a.stats().duplicated > 0,
+            "some packets should be duplicated"
+        );
+        assert!(a.stats().delivered >= out_a.len() as u64);
+    }
+
+    #[test]
+    fn network_simulator_rejects_invalid_config() {
+        assert!(NetworkSimulator::new(SimConfig {
+            loss_permille: 1001,
+            ..SimConfig::default()
+        })
+        .is_err());
+        assert!(NetworkSimulator::new(SimConfig {
+            duplicate_permille: 1001,
+            ..SimConfig::default()
+        })
+        .is_err());
+        assert!(NetworkSimulator::new(SimConfig {
+            seed: 0,
+            ..SimConfig::default()
+        })
+        .is_err());
+        let mut sim = NetworkSimulator::new(SimConfig::default()).expect("sim");
+        let err = sim.send(0, 1, 2, &[]);
+        assert!(err.is_err());
     }
 }

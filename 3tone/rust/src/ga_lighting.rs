@@ -1,5 +1,5 @@
 //! CPU proof-of-concept geometric lighting: the cross-domain GA operator
-//! "light × geometry/material".
+//! "light Г— geometry/material".
 //!
 //! The module implements a deterministic CPU reference for shading a mesh
 //! triangle with point and directional lights on top of [`Pga3d`]. Geometry,
@@ -17,18 +17,18 @@
 //!   `0..=1e6`. No gamma conversion is performed.
 //! - **Triangle normal and plane**: for counter-clockwise vertices `A, B, C`
 //!   with spatial GA edges `u = B - A`, `v = C - A`, the right-handed normal
-//!   is the GA dual `n = -(e123 * (u ∧ v))`, normalised by
+//!   is the GA dual `n = -(e123 * (u в€§ v))`, normalised by
 //!   [`Pga3d::normalize`]. The unit plane is
-//!   `P = n_x*e1 + n_y*e2 + n_z*e3 + d*e0` with `d = -n·A` and equation
-//!   `n·x + d = 0`. Degenerate triangles (`|u ∧ v| <= GA epsilon`) are
+//!   `P = n_x*e1 + n_y*e2 + n_z*e3 + d*e0` with `d = -nВ·A` and equation
+//!   `nВ·x + d = 0`. Degenerate triangles (`|u в€§ v| <= GA epsilon`) are
 //!   rejected with [`LightError::InvalidGeometry`].
 //! - **Face normals only**: shading uses the triangle face normal; per-vertex
 //!   mesh normals are intentionally not interpolated in this CPU
 //!   proof-of-concept.
 //! - **Two-sided orientation**: the surface is double-sided. The caller
 //!   passes `view_dir` as the GA direction from the surface toward the
-//!   observer. If `n·V < 0`, the shading normal is flipped (`n' = -n`) so it
-//!   always faces the observer. When `n·V == 0` the original normal is kept.
+//!   observer. If `nВ·V < 0`, the shading normal is flipped (`n' = -n`) so it
+//!   always faces the observer. When `nВ·V == 0` the original normal is kept.
 //!   The plane `P` stored for geometry checks keeps its winding orientation;
 //!   shadow rays are biased along the oriented shading normal.
 //! - **Direction to the light**: `L` is a unit spatial GA vector from the
@@ -90,8 +90,8 @@
 //!   `shadows = false` disables both families. Point lights are bounded by the
 //!   light distance itself; `max_shadow_distance` bounds directional shadow
 //!   rays only.
-//! - **Result**: `total = ambient * albedo + emissive + Σ diffuse_i +
-//!   Σ specular_i`. Values are **not clamped**: HDR results above `1` are
+//! - **Result**: `total = ambient * albedo + emissive + ОЈ diffuse_i +
+//!   ОЈ specular_i`. Values are **not clamped**: HDR results above `1` are
 //!   allowed (for example from several lights or `intensity > 1`) and are
 //!   documented; every intermediate is range-checked and a non-finite or
 //!   out-of-`f32` result returns [`LightError::NumericOverflow`]. The sample
@@ -172,15 +172,35 @@ pub enum LightError {
     /// Barycentric weights are invalid or do not sum to one.
     InvalidBarycentric,
     /// A surface triangle index is outside the mesh.
-    InvalidTriangleIndex { index: usize, count: usize },
+    InvalidTriangleIndex {
+        /// Invalid triangle index.
+        index: usize,
+        /// Number of triangles in the mesh.
+        count: usize,
+    },
     /// The scene has more lights than [`MAX_LIGHTS`].
-    TooManyLights { count: usize, max: usize },
+    TooManyLights {
+        /// Requested light count.
+        count: usize,
+        /// Maximum supported light count.
+        max: usize,
+    },
     /// The occluder mesh has more triangles than [`MAX_OCCLUDER_TRIANGLES`].
-    TooManyTriangles { count: usize, max: usize },
+    TooManyTriangles {
+        /// Requested triangle count.
+        count: usize,
+        /// Maximum supported triangle count.
+        max: usize,
+    },
     /// A [`SphereOccluder`] is invalid (non-finite or non-positive radius).
     InvalidSphere(&'static str),
     /// The scene has more sphere occluders than [`MAX_OCCLUDER_SPHERES`].
-    TooManySpheres { count: usize, max: usize },
+    TooManySpheres {
+        /// Requested sphere occluder count.
+        count: usize,
+        /// Maximum supported sphere occluder count.
+        max: usize,
+    },
     /// Result storage could not be reserved.
     AllocationFailed,
     /// An underlying GA operation failed.
@@ -388,14 +408,20 @@ impl SurfaceMaterial {
 pub enum LightSource {
     /// Point light at a canonical GA point.
     Point {
+        /// Point light position as canonical PGA3D point trivector.
         position: Pga3d,
+        /// Linear RGB light colour in `0..=1`.
         color: [f32; 3],
+        /// Light intensity in `0..=1e6`.
         intensity: f32,
     },
     /// Directional light: unit spatial GA travel direction (light -> scene).
     Directional {
+        /// Unit spatial GA travel direction from light toward scene.
         direction: Pga3d,
+        /// Linear RGB light colour in `0..=1`.
         color: [f32; 3],
+        /// Light intensity in `0..=1e6`.
         intensity: f32,
     },
 }
@@ -1145,7 +1171,7 @@ impl LightingScene {
     /// tolerance). `view_dir` is the GA direction from the surface toward the
     /// observer (unit spatial vector or ideal point, non-zero, normalised
     /// internally). The triangle face normal is used and flipped toward the
-    /// observer when `n·V < 0`.
+    /// observer when `nВ·V < 0`.
     pub fn shade_point(
         &self,
         mesh: &MeshAsset,
@@ -1490,6 +1516,466 @@ fn specular_term(
         out[channel] = checked_f32(f64::from(color[channel]) * factor)?;
     }
     Ok(out)
+}
+
+/// Maximum radiance samples stored in a [`LightProbe`].
+pub const MAX_PROBE_SAMPLES: usize = 512;
+/// Number of L2 spherical-harmonics coefficients per color channel.
+pub const PROBE_SH9_COEFF_COUNT: usize = 9;
+
+/// Typed errors returned by light-probe / irradiance field operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeError {
+    /// A direction, radiance value, or matrix element is NaN/infinite.
+    NonFinite,
+    /// A direction is zero/degenerate or a sample is invalid.
+    InvalidSample,
+    /// Probe has no samples for an operation requiring samples.
+    EmptyProbe,
+    /// Sample count exceeds [`MAX_PROBE_SAMPLES`].
+    TooManySamples {
+        /// Requested sample count.
+        count: usize,
+        /// Maximum supported sample count.
+        max: usize,
+    },
+    /// SH/oracle coefficient data is invalid.
+    InvalidCoefficients,
+    /// A computation overflowed finite f32 range.
+    NumericOverflow,
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFinite => f.write_str("light probe contains NaN or infinity"),
+            Self::InvalidSample => f.write_str("light probe sample is invalid"),
+            Self::EmptyProbe => f.write_str("light probe has no samples"),
+            Self::TooManySamples { count, max } => {
+                write!(f, "light probe has {count} samples, limit is {max}")
+            }
+            Self::InvalidCoefficients => f.write_str("probe coefficients are invalid"),
+            Self::NumericOverflow => f.write_str("light probe computation overflowed f32 range"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+fn probe_checked_f32(value: f64) -> Result<f32, ProbeError> {
+    if !value.is_finite() || value.abs() > f64::from(f32::MAX) {
+        return Err(ProbeError::NumericOverflow);
+    }
+    Ok(value as f32)
+}
+
+fn probe_finite3(values: [f32; 3]) -> Result<[f32; 3], ProbeError> {
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(values)
+    } else {
+        Err(ProbeError::NonFinite)
+    }
+}
+
+fn normalize3(values: [f32; 3]) -> Result<[f32; 3], ProbeError> {
+    let values = probe_finite3(values)?;
+    let len_sq = f64::from(values[0]) * f64::from(values[0])
+        + f64::from(values[1]) * f64::from(values[1])
+        + f64::from(values[2]) * f64::from(values[2]);
+    if !len_sq.is_finite() || len_sq <= f64::from(GA_EPSILON) * f64::from(GA_EPSILON) {
+        return Err(ProbeError::InvalidSample);
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    Ok([
+        probe_checked_f32(f64::from(values[0]) * inv)?,
+        probe_checked_f32(f64::from(values[1]) * inv)?,
+        probe_checked_f32(f64::from(values[2]) * inv)?,
+    ])
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f64 {
+    f64::from(a[0]) * f64::from(b[0])
+        + f64::from(a[1]) * f64::from(b[1])
+        + f64::from(a[2]) * f64::from(b[2])
+}
+
+/// One directional radiance sample used by [`LightProbe`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadianceSample {
+    /// Unit direction of the incoming radiance sample.
+    pub direction: [f32; 3],
+    /// Linear RGB radiance.
+    pub radiance: [f32; 3],
+}
+
+impl RadianceSample {
+    /// Validate and construct a sample.
+    pub fn new(direction: [f32; 3], radiance: [f32; 3]) -> Result<Self, ProbeError> {
+        let direction = normalize3(direction)?;
+        let radiance = probe_finite3(radiance)?;
+        if radiance.iter().any(|v| *v < 0.0) {
+            return Err(ProbeError::InvalidSample);
+        }
+        Ok(Self {
+            direction,
+            radiance,
+        })
+    }
+}
+
+/// A deterministic GA-oriented light probe / ambient field represented as directional samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightProbe {
+    samples: Vec<RadianceSample>,
+}
+
+impl LightProbe {
+    /// Create an empty probe.
+    pub fn new() -> Self {
+        Self {
+            samples: Vec::new(),
+        }
+    }
+
+    /// Create a probe from validated samples.
+    pub fn from_samples(samples: Vec<RadianceSample>) -> Result<Self, ProbeError> {
+        if samples.len() > MAX_PROBE_SAMPLES {
+            return Err(ProbeError::TooManySamples {
+                count: samples.len(),
+                max: MAX_PROBE_SAMPLES,
+            });
+        }
+        let mut out = Vec::with_capacity(samples.len());
+        for sample in samples {
+            out.push(RadianceSample::new(sample.direction, sample.radiance)?);
+        }
+        Ok(Self { samples: out })
+    }
+
+    /// Number of samples.
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Whether probe has no samples.
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Samples in deterministic insertion order.
+    pub fn samples(&self) -> &[RadianceSample] {
+        &self.samples
+    }
+
+    /// Add a validated sample.
+    pub fn push(&mut self, sample: RadianceSample) -> Result<(), ProbeError> {
+        if self.samples.len() >= MAX_PROBE_SAMPLES {
+            return Err(ProbeError::TooManySamples {
+                count: self.samples.len() + 1,
+                max: MAX_PROBE_SAMPLES,
+            });
+        }
+        self.samples
+            .push(RadianceSample::new(sample.direction, sample.radiance)?);
+        Ok(())
+    }
+
+    /// Rotate/transform all sample directions by a rigid motor.
+    pub fn rotated(&self, motor: &Motor) -> Result<Self, ProbeError> {
+        let mut samples = Vec::with_capacity(self.samples.len());
+        for sample in &self.samples {
+            let direction = motor
+                .transform_direction(sample.direction)
+                .map_err(|_| ProbeError::InvalidSample)?;
+            let direction = normalize3(direction)?;
+            samples.push(RadianceSample {
+                direction,
+                radiance: sample.radiance,
+            });
+        }
+        Ok(Self { samples })
+    }
+
+    /// Evaluate irradiance as cosine-weighted hemisphere estimate over samples.
+    pub fn evaluate_irradiance(&self, normal: [f32; 3]) -> Result<[f32; 3], ProbeError> {
+        if self.samples.is_empty() {
+            return Err(ProbeError::EmptyProbe);
+        }
+        let normal = normalize3(normal)?;
+        let mut accum = [0.0f64; 3];
+        let mut weight_sum = 0.0f64;
+        for sample in &self.samples {
+            let weight = dot3(normal, sample.direction).max(0.0);
+            if weight <= 0.0 {
+                continue;
+            }
+            weight_sum += weight;
+            accum[0] += f64::from(sample.radiance[0]) * weight;
+            accum[1] += f64::from(sample.radiance[1]) * weight;
+            accum[2] += f64::from(sample.radiance[2]) * weight;
+        }
+        if weight_sum <= f64::from(GA_EPSILON) {
+            return Ok([0.0, 0.0, 0.0]);
+        }
+        Ok([
+            probe_checked_f32(accum[0] / weight_sum)?,
+            probe_checked_f32(accum[1] / weight_sum)?,
+            probe_checked_f32(accum[2] / weight_sum)?,
+        ])
+    }
+
+    /// Average ambient radiance over all samples.
+    pub fn evaluate_ambient(&self) -> Result<[f32; 3], ProbeError> {
+        if self.samples.is_empty() {
+            return Err(ProbeError::EmptyProbe);
+        }
+        let mut accum = [0.0f64; 3];
+        for sample in &self.samples {
+            accum[0] += f64::from(sample.radiance[0]);
+            accum[1] += f64::from(sample.radiance[1]);
+            accum[2] += f64::from(sample.radiance[2]);
+        }
+        let denom = self.samples.len() as f64;
+        Ok([
+            probe_checked_f32(accum[0] / denom)?,
+            probe_checked_f32(accum[1] / denom)?,
+            probe_checked_f32(accum[2] / denom)?,
+        ])
+    }
+}
+
+impl Default for LightProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// L2 spherical harmonics (9 coefficients per RGB channel), used as comparison oracle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sh9Irradiance {
+    /// Coefficients `[channel][coeff]` in standard SH order.
+    pub coeffs: [[f32; PROBE_SH9_COEFF_COUNT]; 3],
+}
+
+impl Sh9Irradiance {
+    /// Zero coefficients.
+    pub const fn zero() -> Self {
+        Self {
+            coeffs: [[0.0; PROBE_SH9_COEFF_COUNT]; 3],
+        }
+    }
+
+    /// Validate coefficients.
+    pub fn validate(&self) -> Result<(), ProbeError> {
+        for channel in &self.coeffs {
+            for value in channel {
+                if !value.is_finite() {
+                    return Err(ProbeError::NonFinite);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Project a probe into SH9 using a deterministic sample accumulation.
+    pub fn project_probe(probe: &LightProbe) -> Result<Self, ProbeError> {
+        if probe.is_empty() {
+            return Err(ProbeError::EmptyProbe);
+        }
+        let mut accum = [[0.0f64; PROBE_SH9_COEFF_COUNT]; 3];
+        for sample in probe.samples() {
+            let basis = sh9_basis(sample.direction);
+            for ch in 0..3 {
+                let r = f64::from(sample.radiance[ch]);
+                for i in 0..PROBE_SH9_COEFF_COUNT {
+                    accum[ch][i] += r * f64::from(basis[i]);
+                }
+            }
+        }
+        let scale = (4.0 * std::f64::consts::PI) / (probe.len() as f64);
+        let mut out = Self::zero();
+        for ch in 0..3 {
+            for i in 0..PROBE_SH9_COEFF_COUNT {
+                out.coeffs[ch][i] = probe_checked_f32(accum[ch][i] * scale)?;
+            }
+        }
+        out.validate()?;
+        Ok(out)
+    }
+
+    /// Evaluate SH9 approximation in direction.
+    pub fn evaluate(&self, direction: [f32; 3]) -> Result<[f32; 3], ProbeError> {
+        self.validate()?;
+        let direction = normalize3(direction)?;
+        let basis = sh9_basis(direction);
+        let mut out = [0.0f32; 3];
+        for ch in 0..3 {
+            let mut sum = 0.0f64;
+            for i in 0..PROBE_SH9_COEFF_COUNT {
+                sum += f64::from(self.coeffs[ch][i]) * f64::from(basis[i]);
+            }
+            out[ch] = probe_checked_f32(sum)?;
+        }
+        Ok(out)
+    }
+
+    /// Rotate SH by applying the motor's rotation to the l=0/l=1/l=2 basis.
+    ///
+    /// The real SH9 coefficients are rotated analytically: the l=0 term is
+    /// invariant, the l=1 vector is mapped by the rotation matrix, and the
+    /// l=2 traceless symmetric tensor is mapped as `R A R^T`. This preserves
+    /// the represented field exactly (`rotated(d) == self(R^-1 d)` for l<=2)
+    /// without a lossy directional resampling step.
+    pub fn rotated(&self, motor: &Motor) -> Result<Self, ProbeError> {
+        self.validate()?;
+        let basis = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut rotation = [[0.0_f64; 3]; 3];
+        for (column, axis) in basis.into_iter().enumerate() {
+            let image = motor
+                .transform_direction(axis)
+                .map_err(|_| ProbeError::InvalidSample)?;
+            if !image.iter().all(|value| value.is_finite()) {
+                return Err(ProbeError::InvalidSample);
+            }
+            for row in 0..3 {
+                rotation[row][column] = f64::from(image[row]);
+            }
+        }
+        let k3 = f64::from(0.315_392_f32);
+        let k2 = f64::from(0.546_274_f32);
+        let mut out = Self::zero();
+        for ch in 0..3 {
+            let c = self.coeffs[ch];
+            let l1 = [f64::from(c[3]), f64::from(c[1]), f64::from(c[2])];
+            let mut rotated_l1 = [0.0_f64; 3];
+            for row in 0..3 {
+                for column in 0..3 {
+                    rotated_l1[row] += rotation[row][column] * l1[column];
+                }
+            }
+            let c4 = f64::from(c[4]);
+            let c5 = f64::from(c[5]);
+            let c6 = f64::from(c[6]);
+            let c7 = f64::from(c[7]);
+            let c8 = f64::from(c[8]);
+            let mut tensor = [[0.0_f64; 3]; 3];
+            tensor[0][0] = -k3 * c6 + k2 * c8;
+            tensor[1][1] = -k3 * c6 - k2 * c8;
+            tensor[2][2] = 2.0 * k3 * c6;
+            tensor[0][1] = k2 * c4;
+            tensor[1][0] = k2 * c4;
+            tensor[1][2] = k2 * c5;
+            tensor[2][1] = k2 * c5;
+            tensor[0][2] = k2 * c7;
+            tensor[2][0] = k2 * c7;
+            let mut intermediate = [[0.0_f64; 3]; 3];
+            for row in 0..3 {
+                for column in 0..3 {
+                    let mut sum = 0.0;
+                    for index in 0..3 {
+                        sum += rotation[row][index] * tensor[index][column];
+                    }
+                    intermediate[row][column] = sum;
+                }
+            }
+            let mut rotated_tensor = [[0.0_f64; 3]; 3];
+            for row in 0..3 {
+                for column in 0..3 {
+                    let mut sum = 0.0;
+                    for index in 0..3 {
+                        sum += intermediate[row][index] * rotation[column][index];
+                    }
+                    rotated_tensor[row][column] = sum;
+                }
+            }
+            let mut values = [0.0_f32; PROBE_SH9_COEFF_COUNT];
+            values[0] = probe_checked_f32(f64::from(c[0]))?;
+            values[1] = probe_checked_f32(rotated_l1[1])?;
+            values[2] = probe_checked_f32(rotated_l1[2])?;
+            values[3] = probe_checked_f32(rotated_l1[0])?;
+            values[4] = probe_checked_f32(rotated_tensor[0][1] / k2)?;
+            values[5] = probe_checked_f32(rotated_tensor[1][2] / k2)?;
+            values[6] = probe_checked_f32(rotated_tensor[2][2] / (2.0 * k3))?;
+            values[7] = probe_checked_f32(rotated_tensor[0][2] / k2)?;
+            values[8] =
+                probe_checked_f32((rotated_tensor[0][0] - rotated_tensor[1][1]) / (2.0 * k2))?;
+            out.coeffs[ch] = values;
+        }
+        out.validate()?;
+        Ok(out)
+    }
+}
+
+fn sh9_basis(direction: [f32; 3]) -> [f32; PROBE_SH9_COEFF_COUNT] {
+    let x = direction[0];
+    let y = direction[1];
+    let z = direction[2];
+    [
+        0.282_095_f32,
+        0.488_603_f32 * y,
+        0.488_603_f32 * z,
+        0.488_603_f32 * x,
+        1.092_548_f32 * x * y,
+        1.092_548_f32 * y * z,
+        0.315_392_f32 * (3.0 * z * z - 1.0),
+        1.092_548_f32 * x * z,
+        0.546_274_f32 * (x * x - y * y),
+    ]
+}
+
+/// Octahedral direction encoding oracle (unit direction <-> 2D).
+pub fn octahedral_encode(direction: [f32; 3]) -> Result<[f32; 2], ProbeError> {
+    let d = normalize3(direction)?;
+    let inv_l1 = 1.0 / (d[0].abs() + d[1].abs() + d[2].abs()).max(GA_EPSILON);
+    let mut x = d[0] * inv_l1;
+    let mut y = d[1] * inv_l1;
+    if d[2] < 0.0 {
+        let ox = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        let oy = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+        x = ox;
+        y = oy;
+    }
+    Ok([x, y])
+}
+
+/// Octahedral direction decoding oracle.
+pub fn octahedral_decode(encoded: [f32; 2]) -> Result<[f32; 3], ProbeError> {
+    let e = probe_finite3([encoded[0], encoded[1], 0.0])?;
+    let mut x = e[0];
+    let mut y = e[1];
+    let z = 1.0 - x.abs() - y.abs();
+    if z < 0.0 {
+        let ox = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        let oy = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+        x = ox;
+        y = oy;
+    }
+    normalize3([x, y, z])
+}
+
+/// Matrix oracle for direction rotation (row-major 3x3), used for comparison with Motor rotation.
+pub fn rotate_direction_matrix(
+    matrix: [[f32; 3]; 3],
+    direction: [f32; 3],
+) -> Result<[f32; 3], ProbeError> {
+    for row in &matrix {
+        probe_finite3(*row)?;
+    }
+    let d = probe_finite3(direction)?;
+    let x = f64::from(matrix[0][0]) * f64::from(d[0])
+        + f64::from(matrix[0][1]) * f64::from(d[1])
+        + f64::from(matrix[0][2]) * f64::from(d[2]);
+    let y = f64::from(matrix[1][0]) * f64::from(d[0])
+        + f64::from(matrix[1][1]) * f64::from(d[1])
+        + f64::from(matrix[1][2]) * f64::from(d[2]);
+    let z = f64::from(matrix[2][0]) * f64::from(d[0])
+        + f64::from(matrix[2][1]) * f64::from(d[1])
+        + f64::from(matrix[2][2]) * f64::from(d[2]);
+    normalize3([
+        probe_checked_f32(x)?,
+        probe_checked_f32(y)?,
+        probe_checked_f32(z)?,
+    ])
 }
 
 #[cfg(test)]
@@ -1917,7 +2403,7 @@ mod tests {
         let mesh = floor_mesh();
         let material = matte_material();
         let white = [1.0, 1.0, 1.0];
-        // Light on +Z at distance 2: n·l = 1, attenuation = 1/5.
+        // Light on +Z at distance 2: nВ·l = 1, attenuation = 1/5.
         let light = LightSource::point_at([0.0, 0.0, 2.0], white, 1.0).unwrap();
         let lighting = scene(&[light], None, false);
         let sample = lighting
@@ -2951,5 +3437,133 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(shade_origin(&lighting, &material), first);
         }
+    }
+
+    fn sample_probe() -> LightProbe {
+        let mut probe = LightProbe::new();
+        probe
+            .push(RadianceSample::new([1.0, 0.0, 0.0], [1.0, 0.2, 0.1]).unwrap())
+            .unwrap();
+        probe
+            .push(RadianceSample::new([0.0, 1.0, 0.0], [0.1, 1.0, 0.2]).unwrap())
+            .unwrap();
+        probe
+            .push(RadianceSample::new([0.0, 0.0, 1.0], [0.1, 0.2, 1.0]).unwrap())
+            .unwrap();
+        probe
+            .push(RadianceSample::new([-1.0, 0.0, 0.0], [0.2, 0.2, 0.2]).unwrap())
+            .unwrap();
+        probe
+    }
+
+    #[test]
+    fn light_probe_rotates_with_motor_and_matches_matrix_oracle() {
+        let probe = sample_probe();
+        let motor = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let rotated = probe.rotated(&motor).unwrap();
+        assert_eq!(rotated.len(), probe.len());
+        // +X rotated 90deg around +Z becomes +Y.
+        assert!(close3(
+            rotated.samples()[0].direction,
+            [0.0, 1.0, 0.0],
+            1e-4
+        ));
+        // matrix oracle comparison (Rz 90deg)
+        let matrix = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let via_matrix = rotate_direction_matrix(matrix, [1.0, 0.0, 0.0]).unwrap();
+        let via_motor = motor.transform_direction([1.0, 0.0, 0.0]).unwrap();
+        assert!(close3(via_matrix, via_motor, 1e-5));
+    }
+
+    #[test]
+    fn light_probe_irradiance_ambient_and_errors() {
+        let probe = sample_probe();
+        let ambient = probe.evaluate_ambient().unwrap();
+        assert!(ambient[0] > 0.0 && ambient[1] > 0.0 && ambient[2] > 0.0);
+        let irr = probe.evaluate_irradiance([1.0, 0.0, 0.0]).unwrap();
+        assert!(irr[0] > irr[1]);
+
+        let mut bad = LightProbe::new();
+        assert_eq!(bad.evaluate_ambient(), Err(ProbeError::EmptyProbe));
+        assert_eq!(
+            bad.evaluate_irradiance([1.0, 0.0, 0.0]),
+            Err(ProbeError::EmptyProbe)
+        );
+        assert_eq!(
+            RadianceSample::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap_err(),
+            ProbeError::InvalidSample
+        );
+        assert_eq!(
+            RadianceSample::new([1.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0]).unwrap_err(),
+            ProbeError::NonFinite
+        );
+        assert_eq!(
+            RadianceSample::new([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]).unwrap_err(),
+            ProbeError::InvalidSample
+        );
+
+        for _ in 0..MAX_PROBE_SAMPLES {
+            bad.push(RadianceSample::new([0.0, 1.0, 0.0], [0.1, 0.1, 0.1]).unwrap())
+                .unwrap();
+        }
+        let err = bad
+            .push(RadianceSample::new([0.0, 1.0, 0.0], [0.1, 0.1, 0.1]).unwrap())
+            .unwrap_err();
+        assert!(matches!(err, ProbeError::TooManySamples { .. }));
+    }
+
+    #[test]
+    fn sh9_and_octahedral_oracles_roundtrip_and_compare() {
+        let probe = sample_probe();
+        let sh = Sh9Irradiance::project_probe(&probe).unwrap();
+        let eval = sh.evaluate([1.0, 0.0, 0.0]).unwrap();
+        assert!(eval.iter().all(|v| v.is_finite()));
+
+        let motor = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.3, [0.0, 0.0, 0.0]).unwrap();
+        let rotated_sh = sh.rotated(&motor).unwrap();
+        let dir = [1.0, 0.2, 0.0];
+        let dir_n = super::normalize3(dir).unwrap();
+        let rotated_dir = motor.transform_direction(dir_n).unwrap();
+        let a = rotated_sh.evaluate(rotated_dir).unwrap();
+        let b = sh.evaluate(dir_n).unwrap();
+        // Reprojection oracle should be close for smooth low-frequency field.
+        for i in 0..3 {
+            assert!(
+                (a[i] - b[i]).abs() < 0.5,
+                "channel {i} diverged: {a:?} vs {b:?}"
+            );
+        }
+
+        let encoded = octahedral_encode([0.3, -0.7, 0.2]).unwrap();
+        let decoded = octahedral_decode(encoded).unwrap();
+        let original = super::normalize3([0.3, -0.7, 0.2]).unwrap();
+        assert!(close3(decoded, original, 1e-4));
+        assert!(octahedral_encode([f32::NAN, 0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn probe_benchmark_smoke_deterministic() {
+        let mut probe = LightProbe::new();
+        for i in 0..128u32 {
+            let x = ((i * 17) % 31) as f32 / 15.0 - 1.0;
+            let y = ((i * 13) % 29) as f32 / 14.0 - 1.0;
+            let z = ((i * 7) % 23) as f32 / 11.0 - 1.0;
+            let dir = super::normalize3([x, y, z]).unwrap();
+            probe
+                .push(RadianceSample::new(dir, [0.2, 0.4, 0.6]).unwrap())
+                .unwrap();
+        }
+        let motor = Motor::from_axis_angle([0.0, 0.0, 1.0], 0.25, [0.0, 0.0, 0.0]).unwrap();
+        let mut last = [0.0f32; 3];
+        for _ in 0..200 {
+            let rotated = probe.rotated(&motor).unwrap();
+            last = rotated.evaluate_irradiance([0.0, 0.0, 1.0]).unwrap();
+        }
+        let again = probe
+            .rotated(&motor)
+            .unwrap()
+            .evaluate_irradiance([0.0, 0.0, 1.0])
+            .unwrap();
+        assert!(close3(last, again, 1e-6));
     }
 }

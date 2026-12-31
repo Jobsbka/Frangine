@@ -35,16 +35,31 @@ pub const MAX_TIME_WINDOW: f32 = 1.0;
 #[derive(Clone, Debug, PartialEq)]
 pub enum CharacterControllerError {
     /// Non-finite or out-of-range numeric parameter.
-    InvalidParameter { name: &'static str, value: f32 },
+    InvalidParameter {
+        /// Parameter name.
+        name: &'static str,
+        /// Invalid parameter value.
+        value: f32,
+    },
     /// Move direction is invalid (NaN/Inf). Zero direction is allowed.
-    InvalidDirection { axis: &'static str, value: [f32; 3] },
+    InvalidDirection {
+        /// Direction parameter name.
+        axis: &'static str,
+        /// Invalid direction vector.
+        value: [f32; 3],
+    },
     /// Delta time is invalid for deterministic simulation.
-    InvalidDt { dt: f32 },
+    InvalidDt {
+        /// Invalid delta time in seconds.
+        dt: f32,
+    },
     /// Collision query/shape operation failed.
     Collision(CollisionError),
     /// World contains an invalid collider shape relevant to the query.
     InvalidWorldShape {
+        /// Identifier of the invalid collider.
         collider_id: u32,
+        /// Validation error returned by the collider shape.
         source: CollisionError,
     },
     /// Numeric overflow while integrating/sweeping.
@@ -218,6 +233,7 @@ pub enum CharacterMode {
 /// - `skin_width` is reserved for depenetration/contact spacing and must be small.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterConfig {
+    /// Preset kind the configuration was created from.
     pub preset: CharacterPreset,
     /// Capsule radius (m).
     pub radius: f32,
@@ -447,7 +463,7 @@ impl CharacterConfig {
                 value: turn,
             });
         }
-        // jump speed must be representable.
+        // jump speed must be representable and not NaN/Inf.
         let jump_speed = Self::jump_speed_from(self.gravity, self.jump_height);
         if !jump_speed.is_finite() || jump_speed > MAX_JUMP_SPEED {
             return Err(CharacterControllerError::InvalidParameter {
@@ -455,7 +471,7 @@ impl CharacterConfig {
                 value: jump_speed,
             });
         }
-        // slope cos must be sane
+        // slope cos must be sane and finite
         let cos = slope.to_radians().cos();
         if !cos.is_finite() {
             return Err(CharacterControllerError::InvalidParameter {
@@ -463,7 +479,51 @@ impl CharacterConfig {
                 value: slope,
             });
         }
-        let _ = (total_height, jump_h);
+        // Explicit finiteness guards for all stored scalars (defensive, in case
+        // validation is ever bypassed or fields are set programmatically).
+        if !self.radius.is_finite()
+            || !self.half_height.is_finite()
+            || !self.walk_speed.is_finite()
+            || !self.run_speed.is_finite()
+            || !self.sprint_speed.is_finite()
+            || !self.jump_height.is_finite()
+            || !self.gravity.is_finite()
+            || !self.ground_acceleration.is_finite()
+            || !self.ground_deceleration.is_finite()
+            || !self.air_acceleration.is_finite()
+            || !self.air_deceleration.is_finite()
+            || !self.air_control.is_finite()
+            || !self.max_step_height.is_finite()
+            || !self.max_ledge_height.is_finite()
+            || !self.max_slope_degrees.is_finite()
+            || !self.coyote_time.is_finite()
+            || !self.jump_buffer_time.is_finite()
+            || !self.max_horizontal_speed.is_finite()
+            || !self.max_vertical_speed.is_finite()
+            || !self.skin_width.is_finite()
+            || !self.mass.is_finite()
+            || !self.turn_speed.is_finite()
+        {
+            return Err(CharacterControllerError::InvalidParameter {
+                name: "config scalar",
+                value: 0.0, // value field is required; use name above for diagnosis
+            });
+        }
+        // total_height and jump_h finiteness (computed from fields)
+        let total_height = self.radius * 2.0 + self.half_height * 2.0;
+        if !total_height.is_finite() || total_height <= 0.0 || total_height > MAX_CHARACTER_SIZE {
+            return Err(CharacterControllerError::InvalidParameter {
+                name: "total_height",
+                value: total_height,
+            });
+        }
+        let jump_h = self.jump_height;
+        if !jump_h.is_finite() || jump_h <= 0.0 || jump_h > MAX_CHARACTER_SIZE {
+            return Err(CharacterControllerError::InvalidParameter {
+                name: "jump_height",
+                value: jump_h,
+            });
+        }
         Ok(())
     }
 
@@ -509,12 +569,19 @@ pub enum SpeedMode {
 #[allow(clippy::struct_excessive_bools)] // Input flags are independent gameplay booleans.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterInput {
+    /// World-space desired movement direction; Y is ignored.
     pub move_axis: [f32; 3],
+    /// Optional desired facing direction.
     pub desired_facing: Option<[f32; 3]>,
+    /// Jump edge trigger for this step.
     pub jump_pressed: bool,
+    /// Whether jump is held.
     pub jump_held: bool,
+    /// Sprint modifier.
     pub sprint: bool,
+    /// Walk modifier.
     pub walk: bool,
+    /// Crouch modifier (reserved).
     pub crouch: bool,
 }
 
@@ -533,6 +600,7 @@ impl Default for CharacterInput {
 }
 
 impl CharacterInput {
+    /// Validate finite movement and facing vectors.
     pub fn validate(&self) -> Result<(), CharacterControllerError> {
         ensure_finite_vec3("move_axis", self.move_axis)?;
         if let Some(facing) = self.desired_facing {
@@ -567,9 +635,13 @@ impl CharacterInput {
 /// Contact/surface info for the current ground.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GroundInfo {
+    /// Whether the character is grounded.
     pub grounded: bool,
+    /// Ground contact normal.
     pub normal: [f32; 3],
+    /// Identifier of the ground collider.
     pub collider_id: Option<ColliderId>,
+    /// Distance to the ground surface in metres.
     pub distance: f32,
 }
 
@@ -588,24 +660,38 @@ impl Default for GroundInfo {
 #[allow(clippy::struct_excessive_bools)] // Event flags are independent simulation outcomes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CharacterStepEvents {
+    /// A jump started this step.
     pub jumped: bool,
+    /// Character landed this step.
     pub landed: bool,
+    /// Character left the ground this step.
     pub left_ground: bool,
+    /// Automatic step-up occurred.
     pub stepped_up: bool,
+    /// Horizontal motion hit a wall.
     pub hit_wall: bool,
+    /// Vertical motion hit a ceiling.
     pub hit_ceiling: bool,
 }
 
 /// Snapshot of controller state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterState {
+    /// Feet position in metres.
     pub position_feet: [f32; 3],
+    /// World-space velocity in metres per second.
     pub velocity: [f32; 3],
+    /// World-space facing direction.
     pub facing: [f32; 3],
+    /// Active character mode.
     pub mode: CharacterMode,
+    /// Current ground contact info.
     pub ground: GroundInfo,
+    /// Remaining coyote time in seconds.
     pub coyote_timer: f32,
+    /// Remaining jump buffer time in seconds.
     pub jump_buffer_timer: f32,
+    /// Vertical speed in metres per second.
     pub vertical_speed: f32,
 }
 
@@ -645,6 +731,7 @@ impl Default for PlatformMotion {
 }
 
 impl PlatformMotion {
+    /// Validate finite platform motion vectors.
     pub fn validate(&self) -> Result<(), CharacterControllerError> {
         ensure_finite_vec3("platform.linear_velocity", self.linear_velocity)?;
         ensure_finite_vec3("platform.delta_translation", self.delta_translation)?;
@@ -655,10 +742,15 @@ impl PlatformMotion {
 /// Result of a ledge climb probe.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LedgeClimbProbe {
+    /// Whether a ledge climb is possible.
     pub can_climb: bool,
+    /// Height of the detected ledge in metres.
     pub ledge_height: f32,
+    /// Target feet position after climbing.
     pub target_position_feet: [f32; 3],
+    /// Wall collider used by the climb.
     pub wall_collider: Option<ColliderId>,
+    /// Ledge collider used by the climb.
     pub ledge_collider: Option<ColliderId>,
 }
 
@@ -688,14 +780,17 @@ impl CharacterController {
         Ok(Self { config, state })
     }
 
+    /// Return the active controller configuration.
     pub fn config(&self) -> &CharacterConfig {
         &self.config
     }
 
+    /// Return the current controller state.
     pub fn state(&self) -> &CharacterState {
         &self.state
     }
 
+    /// Return the active character preset.
     pub fn preset(&self) -> CharacterPreset {
         self.config.preset
     }
@@ -744,14 +839,17 @@ impl CharacterController {
         Ok(())
     }
 
+    /// Whether the character is currently grounded.
     pub fn is_grounded(&self) -> bool {
         self.state.ground.grounded
     }
 
+    /// Return the current character mode.
     pub fn mode(&self) -> CharacterMode {
         self.state.mode
     }
 
+    /// Change mode and clear ground/coyote state when entering climbing.
     pub fn set_mode(&mut self, mode: CharacterMode) {
         self.state.mode = mode;
         if matches!(mode, CharacterMode::Climbing) {
@@ -916,15 +1014,17 @@ impl CharacterController {
                 self.config.max_horizontal_speed,
             ),
         ];
-        let accel;
-        let decel;
-        if ground_before.grounded {
-            accel = self.config.ground_acceleration;
-            decel = self.config.ground_deceleration;
+        let (accel, decel) = if ground_before.grounded {
+            (
+                self.config.ground_acceleration,
+                self.config.ground_deceleration,
+            )
         } else {
-            accel = self.config.air_acceleration * self.config.air_control;
-            decel = self.config.air_deceleration;
-        }
+            (
+                self.config.air_acceleration * self.config.air_control,
+                self.config.air_deceleration,
+            )
+        };
         let mut horiz = [next.velocity[0], 0.0, next.velocity[2]];
         if vec_len_sq(move_dir) > COLLISION_EPSILON {
             horiz = approach_vec3(horiz, desired_h, accel * dt);

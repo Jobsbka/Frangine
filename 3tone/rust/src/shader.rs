@@ -13,7 +13,7 @@ use std::fmt;
 pub const MAX_SHADER_SOURCE_BYTES: usize = 256 * 1024;
 
 /// GLSL versions accepted by [`ShaderProgram::validate`].
-pub const SUPPORTED_VERSIONS: [u32; 2] = [110, 120];
+pub const SUPPORTED_VERSIONS: [u32; 3] = [110, 120, 330];
 
 /// Initial bounded Joint limit of the GLSL 120 skinning matrix palette.
 ///
@@ -28,11 +28,24 @@ pub enum ShaderError {
     /// The source is empty or contains only whitespace.
     EmptySource,
     /// The source exceeds [`MAX_SHADER_SOURCE_BYTES`].
-    SourceTooLarge { limit: usize, actual: usize },
+    SourceTooLarge {
+        /// Maximum accepted source size in bytes.
+        limit: usize,
+        /// Actual source size in bytes.
+        actual: usize,
+    },
     /// The source contains a NUL byte at the given byte offset.
-    NulByte { offset: usize },
+    NulByte {
+        /// Byte offset of the NUL byte.
+        offset: usize,
+    },
     /// The source contains a non-printable or non-ASCII byte.
-    InvalidCharacter { offset: usize, byte: u8 },
+    InvalidCharacter {
+        /// Byte offset of the invalid byte.
+        offset: usize,
+        /// Invalid byte value.
+        byte: u8,
+    },
     /// A block comment was opened but never closed.
     UnterminatedComment,
     /// The source does not start with a `#version` directive.
@@ -83,7 +96,7 @@ impl fmt::Display for ShaderError {
             Self::UnsupportedVersion(version) => {
                 write!(
                     f,
-                    "unsupported shader version {version}; expected 110 or 120"
+                    "unsupported shader version {version}; expected 110, 120, or 330"
                 )
             }
             Self::MissingMain => f.write_str("shader source does not define void main(...)"),
@@ -105,11 +118,58 @@ impl fmt::Display for ShaderError {
 
 impl std::error::Error for ShaderError {}
 
+/// Deterministic cache key for a compiled shader program.
+///
+/// The key is ordered so callers can keep it in a `BTreeMap` for deterministic
+/// iteration. `version` is the GLSL version parsed from the vertex stage; the
+/// fragment stage's `#version` directive is covered by `fragment_hash`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ShaderCacheKey {
+    /// GLSL version declared by the vertex stage's leading `#version` directive.
+    pub version: u32,
+    /// Deterministic 64-bit hash of the vertex source text.
+    pub vertex_hash: u64,
+    /// Deterministic 64-bit hash of the fragment source text.
+    pub fragment_hash: u64,
+}
+
+impl ShaderCacheKey {
+    /// Validate `program` and derive its deterministic cache key.
+    pub fn from_program(program: &ShaderProgram) -> Result<Self, ShaderError> {
+        program.validate()?;
+        let vertex = strip_comments(&program.vertex)?;
+        let version = parse_version(&vertex)?;
+        Ok(Self {
+            version,
+            vertex_hash: shader_source_hash(&program.vertex),
+            fragment_hash: shader_source_hash(&program.fragment),
+        })
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash of shader source bytes.
+///
+/// This is a pure zero-dependency hash whose result is stable across runs and
+/// platforms, which keeps [`ShaderCacheKey`] values deterministic.
+pub fn shader_source_hash(source: &str) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in source.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 /// A named pair of vertex and fragment shader sources.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShaderProgram {
+    /// Program name.
     pub name: String,
+    /// Vertex stage GLSL source.
     pub vertex: String,
+    /// Fragment stage GLSL source.
     pub fragment: String,
 }
 
@@ -125,6 +185,15 @@ impl ShaderProgram {
             vertex: vertex.into(),
             fragment: fragment.into(),
         }
+    }
+
+    /// Derive the deterministic cache key for this program's source text.
+    ///
+    /// The key depends only on the GLSL version and the vertex/fragment source bytes,
+    /// never on the program name or process state. Sources are validated first, so an
+    /// invalid program returns the same [`ShaderError`] as [`Self::validate`].
+    pub fn cache_key(&self) -> Result<ShaderCacheKey, ShaderError> {
+        ShaderCacheKey::from_program(self)
     }
 
     /// Validate both shader stages.
@@ -148,8 +217,8 @@ impl ShaderProgram {
         let mut attributes = BTreeSet::new();
         let vertex = strip_comments(&self.vertex)?;
         let fragment = strip_comments(&self.fragment)?;
-        collect_declarations(&vertex, &mut uniforms, &mut attributes)?;
-        collect_declarations(&fragment, &mut uniforms, &mut attributes)?;
+        collect_declarations(&vertex, true, &mut uniforms, &mut attributes)?;
+        collect_declarations(&fragment, false, &mut uniforms, &mut attributes)?;
         let uniform_names = uniforms.keys().cloned().collect();
         let uniform_types = uniforms
             .into_iter()
@@ -575,6 +644,305 @@ void main() {
 }
 ";
 
+/// GLSL version used by the DQ skinned shader source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SkinnedShaderGlslVersion {
+    /// GLSL 1.20 (attribute/varying, widest compatibility).
+    Glsl120,
+    /// GLSL 3.30 core-style source branch (in/out). The runtime may still prefer
+    /// 120 depending on context; this is an explicit source branch, not a promise
+    /// that every platform context compiles it.
+    Glsl330,
+}
+
+impl SkinnedShaderGlslVersion {
+    #[must_use]
+    /// Return the `#version` directive line for this GLSL variant.
+    pub const fn version_line(self) -> &'static str {
+        match self {
+            Self::Glsl120 => "#version 120",
+            Self::Glsl330 => "#version 330",
+        }
+    }
+}
+
+/// Build the deterministic lit skinned DQ (dual-quaternion) standard material program.
+///
+/// The program uses the same public vertex/fragment contract as
+/// [`standard_material_shader_skinned_lit`] (attributes `a_position`, `a_uv`,
+/// `a_normal`, `a_joints`, `a_weights`; matrices and lighting uniforms unchanged)
+/// but replaces the matrix palette with two vec4 arrays:
+/// - `u_bone_real[i] = (rx, ry, rz, rw)` (scalar in `w`)
+/// - `u_bone_dual[i] = (dx, dy, dz, dw)` (scalar in `w`)
+///
+/// The shader performs DQS sign alignment (hemisphere alignment against the
+/// first active influence), weighted blend, normalization, and Study projection
+/// (`dual -= real * dot(real, dual)`) before applying the rigid transform. This
+/// preserves volume under twist better than LBS while keeping the same CPU
+/// palette source (`Motor`).
+#[must_use]
+pub fn standard_material_shader_skinned_dq_lit(
+    use_texture: bool,
+    version: SkinnedShaderGlslVersion,
+) -> ShaderProgram {
+    let (name, fragment) = match (use_texture, version) {
+        (true, SkinnedShaderGlslVersion::Glsl120) => {
+            ("standard_skinned_dq_lit_textured", LIT_TEXTURED_FRAGMENT)
+        }
+        (false, SkinnedShaderGlslVersion::Glsl120) => (
+            "standard_skinned_dq_lit_untextured",
+            LIT_UNTEXTURED_FRAGMENT,
+        ),
+        (true, SkinnedShaderGlslVersion::Glsl330) => (
+            "standard_skinned_dq_lit_textured_330",
+            LIT_TEXTURED_FRAGMENT_330,
+        ),
+        (false, SkinnedShaderGlslVersion::Glsl330) => (
+            "standard_skinned_dq_lit_untextured_330",
+            LIT_UNTEXTURED_FRAGMENT_330,
+        ),
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: skinned_dq_vertex_source(version),
+        fragment: fragment.to_owned(),
+    }
+}
+
+fn skinned_dq_vertex_source(version: SkinnedShaderGlslVersion) -> String {
+    match version {
+        SkinnedShaderGlslVersion::Glsl120 => SKINNED_DQ_LIT_VERTEX_120.to_owned(),
+        SkinnedShaderGlslVersion::Glsl330 => SKINNED_DQ_LIT_VERTEX_330.to_owned(),
+    }
+}
+
+const SKINNED_DQ_LIT_VERTEX_120: &str = "\
+#version 120
+attribute vec3 a_position;
+attribute vec2 a_uv;
+attribute vec3 a_normal;
+attribute vec4 a_joints;
+attribute vec4 a_weights;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+uniform vec4 u_bone_real[64];
+uniform vec4 u_bone_dual[64];
+varying vec2 v_uv;
+varying vec3 v_normal;
+varying vec3 v_world_pos;
+
+vec3 dq_rotate(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 dq_transform(vec4 qr, vec4 qd, vec3 v) {
+    vec3 rotated = dq_rotate(qr, v);
+    vec3 translation = 2.0 * vec3(
+        qr.w * qd.x - qr.x * qd.w + qr.y * qd.z - qr.z * qd.y,
+        qr.w * qd.y - qr.y * qd.w + qr.z * qd.x - qr.x * qd.z,
+        qr.w * qd.z - qr.z * qd.w + qr.x * qd.y - qr.y * qd.x
+    );
+    return rotated + translation;
+}
+
+void main() {
+    v_uv = a_uv;
+    ivec4 ji = ivec4(
+        int(clamp(a_joints.x, 0.0, 63.0)),
+        int(clamp(a_joints.y, 0.0, 63.0)),
+        int(clamp(a_joints.z, 0.0, 63.0)),
+        int(clamp(a_joints.w, 0.0, 63.0))
+    );
+    vec4 r0 = u_bone_real[ji.x];
+    vec4 r1 = u_bone_real[ji.y];
+    vec4 r2 = u_bone_real[ji.z];
+    vec4 r3 = u_bone_real[ji.w];
+    vec4 d0 = u_bone_dual[ji.x];
+    vec4 d1 = u_bone_dual[ji.y];
+    vec4 d2 = u_bone_dual[ji.z];
+    vec4 d3 = u_bone_dual[ji.w];
+    vec4 pivot = r0;
+    if (a_weights.x <= 0.0) {
+        if (a_weights.y > 0.0) { pivot = r1; }
+        else if (a_weights.z > 0.0) { pivot = r2; }
+        else { pivot = r3; }
+    }
+    if (dot(pivot, r1) < 0.0) { r1 = -r1; d1 = -d1; }
+    if (dot(pivot, r2) < 0.0) { r2 = -r2; d2 = -d2; }
+    if (dot(pivot, r3) < 0.0) { r3 = -r3; d3 = -d3; }
+    vec4 br = a_weights.x * r0 + a_weights.y * r1 + a_weights.z * r2 + a_weights.w * r3;
+    vec4 bd = a_weights.x * d0 + a_weights.y * d1 + a_weights.z * d2 + a_weights.w * d3;
+    float lenr = length(br);
+    if (lenr > 1e-6) {
+        br = br / lenr;
+        bd = bd / lenr;
+    } else {
+        br = vec4(0.0, 0.0, 0.0, 1.0);
+        bd = vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    bd = bd - br * dot(br, bd);
+    vec3 skinned = dq_transform(br, bd, a_position);
+    vec3 blended_normal = dq_rotate(br, a_normal);
+    vec3 skinned_normal = length(blended_normal) > 1e-6
+        ? normalize(blended_normal)
+        : vec3(0.0, 1.0, 0.0);
+    v_normal = mat3(u_model) * skinned_normal;
+    v_world_pos = (u_model * vec4(skinned, 1.0)).xyz;
+    gl_Position = u_projection * u_view * u_model * vec4(skinned, 1.0);
+}
+";
+
+const SKINNED_DQ_LIT_VERTEX_330: &str = "\
+#version 330
+in vec3 a_position;
+in vec2 a_uv;
+in vec3 a_normal;
+in vec4 a_joints;
+in vec4 a_weights;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+uniform vec4 u_bone_real[64];
+uniform vec4 u_bone_dual[64];
+out vec2 v_uv;
+out vec3 v_normal;
+out vec3 v_world_pos;
+
+vec3 dq_rotate(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 dq_transform(vec4 qr, vec4 qd, vec3 v) {
+    vec3 rotated = dq_rotate(qr, v);
+    vec3 translation = 2.0 * vec3(
+        qr.w * qd.x - qr.x * qd.w + qr.y * qd.z - qr.z * qd.y,
+        qr.w * qd.y - qr.y * qd.w + qr.z * qd.x - qr.x * qd.z,
+        qr.w * qd.z - qr.z * qd.w + qr.x * qd.y - qr.y * qd.x
+    );
+    return rotated + translation;
+}
+
+void main() {
+    v_uv = a_uv;
+    ivec4 ji = ivec4(
+        int(clamp(a_joints.x, 0.0, 63.0)),
+        int(clamp(a_joints.y, 0.0, 63.0)),
+        int(clamp(a_joints.z, 0.0, 63.0)),
+        int(clamp(a_joints.w, 0.0, 63.0))
+    );
+    vec4 r0 = u_bone_real[ji.x];
+    vec4 r1 = u_bone_real[ji.y];
+    vec4 r2 = u_bone_real[ji.z];
+    vec4 r3 = u_bone_real[ji.w];
+    vec4 d0 = u_bone_dual[ji.x];
+    vec4 d1 = u_bone_dual[ji.y];
+    vec4 d2 = u_bone_dual[ji.z];
+    vec4 d3 = u_bone_dual[ji.w];
+    vec4 pivot = r0;
+    if (a_weights.x <= 0.0) {
+        if (a_weights.y > 0.0) { pivot = r1; }
+        else if (a_weights.z > 0.0) { pivot = r2; }
+        else { pivot = r3; }
+    }
+    if (dot(pivot, r1) < 0.0) { r1 = -r1; d1 = -d1; }
+    if (dot(pivot, r2) < 0.0) { r2 = -r2; d2 = -d2; }
+    if (dot(pivot, r3) < 0.0) { r3 = -r3; d3 = -d3; }
+    vec4 br = a_weights.x * r0 + a_weights.y * r1 + a_weights.z * r2 + a_weights.w * r3;
+    vec4 bd = a_weights.x * d0 + a_weights.y * d1 + a_weights.z * d2 + a_weights.w * d3;
+    float lenr = length(br);
+    if (lenr > 1e-6) {
+        br = br / lenr;
+        bd = bd / lenr;
+    } else {
+        br = vec4(0.0, 0.0, 0.0, 1.0);
+        bd = vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    bd = bd - br * dot(br, bd);
+    vec3 skinned = dq_transform(br, bd, a_position);
+    vec3 blended_normal = dq_rotate(br, a_normal);
+    vec3 skinned_normal = length(blended_normal) > 1e-6
+        ? normalize(blended_normal)
+        : vec3(0.0, 1.0, 0.0);
+    v_normal = mat3(u_model) * skinned_normal;
+    v_world_pos = (u_model * vec4(skinned, 1.0)).xyz;
+    gl_Position = u_projection * u_view * u_model * vec4(skinned, 1.0);
+}
+";
+
+const LIT_UNTEXTURED_FRAGMENT_330: &str = "\
+#version 330
+in vec2 v_uv;
+in vec3 v_normal;
+in vec3 v_world_pos;
+uniform vec4 u_albedo;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+uniform vec4 u_point_pos[8];
+uniform vec4 u_point_color[8];
+uniform int u_point_light_count;
+out vec4 fragColor;
+void main() {
+    vec4 color = u_albedo;
+    vec3 lit = u_ambient
+        + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
+    for (int i = 0; i < 8; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            float diff = max(dot(normalize(v_normal), to / max(dist, 1e-5)), 0.0);
+            lit += diff * u_point_color[i].rgb * att;
+        }
+    }
+    color.rgb *= lit;
+    fragColor = color;
+}
+";
+
+const LIT_TEXTURED_FRAGMENT_330: &str = "\
+#version 330
+in vec2 v_uv;
+in vec3 v_normal;
+in vec3 v_world_pos;
+uniform vec4 u_albedo;
+uniform sampler2D u_texture;
+uniform int u_use_texture;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+uniform vec4 u_point_pos[8];
+uniform vec4 u_point_color[8];
+uniform int u_point_light_count;
+out vec4 fragColor;
+void main() {
+    vec4 color = u_albedo;
+    if (u_use_texture != 0) {
+        color *= texture(u_texture, v_uv);
+    }
+    vec3 lit = u_ambient
+        + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
+    for (int i = 0; i < 8; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            float diff = max(dot(normalize(v_normal), to / max(dist, 1e-5)), 0.0);
+            lit += diff * u_point_color[i].rgb * att;
+        }
+    }
+    color.rgb *= lit;
+    fragColor = color;
+}
+";
+
 /// Build the deterministic GLSL 120 billboard particle program.
 ///
 /// The vertex stage takes per-instance particle attributes (`a_center` vec3 world
@@ -808,6 +1176,10 @@ fn strip_comments(source: &str) -> Result<String, ShaderError> {
 }
 
 fn validate_version(stripped: &str) -> Result<(), ShaderError> {
+    parse_version(stripped).map(|_| ())
+}
+
+fn parse_version(stripped: &str) -> Result<u32, ShaderError> {
     let trimmed = stripped.trim_start();
     let Some(after_directive) = trimmed.strip_prefix("#version") else {
         return Err(ShaderError::MissingVersion);
@@ -836,7 +1208,7 @@ fn validate_version(stripped: &str) -> Result<(), ShaderError> {
     if !SUPPORTED_VERSIONS.contains(&version) {
         return Err(ShaderError::UnsupportedVersion(version));
     }
-    Ok(())
+    Ok(version)
 }
 
 fn validate_main(stripped: &str) -> Result<(), ShaderError> {
@@ -898,6 +1270,7 @@ fn validate_braces(stripped: &str) -> Result<(), ShaderError> {
 
 fn collect_declarations(
     stripped: &str,
+    is_vertex_stage: bool,
     uniforms: &mut BTreeMap<String, ShaderUniformKind>,
     attributes: &mut BTreeSet<String>,
 ) -> Result<(), ShaderError> {
@@ -921,7 +1294,7 @@ fn collect_declarations(
                 }
             }
             ";" if depth == 0 => {
-                parse_declaration(&statement, uniforms, attributes)?;
+                parse_declaration(&statement, is_vertex_stage, uniforms, attributes)?;
                 statement.clear();
             }
             _ if depth == 0 => statement.push(text),
@@ -969,6 +1342,7 @@ fn tokenize(source: &str) -> Vec<String> {
 
 fn parse_declaration(
     tokens: &[&str],
+    is_vertex_stage: bool,
     uniforms: &mut BTreeMap<String, ShaderUniformKind>,
     attributes: &mut BTreeSet<String>,
 ) -> Result<(), ShaderError> {
@@ -978,6 +1352,15 @@ fn parse_declaration(
     match tokens[0] {
         "uniform" => parse_uniform(tokens, uniforms),
         "attribute" => {
+            if is_identifier(tokens[1]) {
+                parse_declared_names(tokens, 2, |name| {
+                    attributes.insert(name.to_owned());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+        "in" if is_vertex_stage => {
             if is_identifier(tokens[1]) {
                 parse_declared_names(tokens, 2, |name| {
                     attributes.insert(name.to_owned());
@@ -1371,13 +1754,13 @@ mod tests {
         assert_eq!(missing, ShaderError::MissingVersion);
 
         let unsupported = ShaderProgram::new(
-            "330",
-            "#version 330\nvoid main() {}",
-            "#version 330\nvoid main() {}",
+            "450",
+            "#version 450\nvoid main() {}",
+            "#version 450\nvoid main() {}",
         )
         .validate()
         .unwrap_err();
-        assert_eq!(unsupported, ShaderError::UnsupportedVersion(330));
+        assert_eq!(unsupported, ShaderError::UnsupportedVersion(450));
 
         let malformed = ShaderProgram::new(
             "malformed",
@@ -1832,6 +2215,42 @@ void main() {
     }
 
     #[test]
+    fn skinned_dq_lit_shaders_validate_reflect_and_expose_contract() {
+        for version in [
+            SkinnedShaderGlslVersion::Glsl120,
+            SkinnedShaderGlslVersion::Glsl330,
+        ] {
+            let untextured = standard_material_shader_skinned_dq_lit(false, version);
+            let textured = standard_material_shader_skinned_dq_lit(true, version);
+            untextured.validate().unwrap();
+            textured.validate().unwrap();
+            let refl = untextured.reflect().unwrap();
+            assert_eq!(
+                refl.uniform_kind("u_bone_real"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(
+                refl.uniform_kind("u_bone_dual"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(refl.uniform_kind("u_bone"), None);
+            assert!(refl.attributes.iter().any(|name| name == "a_joints"));
+            assert!(refl.attributes.iter().any(|name| name == "a_weights"));
+            assert!(untextured.vertex.contains("dot(pivot, r1)"));
+            assert!(untextured.vertex.contains("bd = bd - br * dot(br, bd);"));
+            assert!(untextured.vertex.contains("u_bone_real[64]"));
+            assert!(untextured.vertex.contains("u_bone_dual[64]"));
+            assert_eq!(
+                textured.reflect().unwrap().uniform_kind("u_texture"),
+                Some(ShaderUniformKind::Sampler2D)
+            );
+            let version_line = version.version_line();
+            assert!(untextured.vertex.starts_with(version_line));
+            assert!(textured.fragment.starts_with(version_line));
+        }
+    }
+
+    #[test]
     fn reflection_handles_precision_arrays_initializers_and_other_types() {
         let vertex = "\
 #version 120
@@ -2086,5 +2505,95 @@ void main() {
             err,
             ShaderError::DuplicateName("particle_billboard_untextured".to_owned())
         );
+    }
+
+    #[test]
+    fn source_hash_matches_fnv1a_vectors_and_is_deterministic() {
+        // Standard 64-bit FNV-1a test vectors.
+        assert_eq!(shader_source_hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(shader_source_hash("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(shader_source_hash("foobar"), 0x8594_4171_f739_67e8);
+        let source = "#version 120\nvoid main() {}\n";
+        assert_eq!(shader_source_hash(source), shader_source_hash(source));
+    }
+
+    #[test]
+    fn cache_key_is_deterministic_and_depends_only_on_source_and_version() {
+        let vertex = "#version 120\nuniform vec4 u_tint;\nvoid main() { gl_Position = vec4(0.0); }";
+        let fragment = "#version 120\nuniform vec4 u_tint;\nvoid main() { gl_FragColor = u_tint; }";
+        let first = ShaderProgram::new("first", vertex, fragment);
+        let renamed = ShaderProgram::new("renamed", vertex, fragment);
+        let key_first = first.cache_key().unwrap();
+        let key_renamed = renamed.cache_key().unwrap();
+        assert_eq!(key_first, key_renamed);
+        assert_eq!(key_first, ShaderCacheKey::from_program(&first).unwrap());
+        assert_eq!(key_first.version, 120);
+        assert_eq!(key_first.vertex_hash, shader_source_hash(vertex));
+        assert_eq!(key_first.fragment_hash, shader_source_hash(fragment));
+
+        let other_fragment =
+            "#version 120\nuniform vec4 u_tint;\nvoid main() { gl_FragColor = vec4(1.0); }";
+        let changed_fragment = ShaderProgram::new("first", vertex, other_fragment);
+        let key_fragment = changed_fragment.cache_key().unwrap();
+        assert_eq!(key_fragment.vertex_hash, key_first.vertex_hash);
+        assert_ne!(key_fragment.fragment_hash, key_first.fragment_hash);
+        assert_ne!(key_fragment, key_first);
+
+        let other_vertex =
+            "#version 120\nuniform vec4 u_tint;\nvoid main() { gl_Position = vec4(1.0); }";
+        let changed_vertex = ShaderProgram::new("first", other_vertex, fragment);
+        let key_vertex = changed_vertex.cache_key().unwrap();
+        assert_ne!(key_vertex.vertex_hash, key_first.vertex_hash);
+        assert_eq!(key_vertex.fragment_hash, key_first.fragment_hash);
+        assert_ne!(key_vertex, key_first);
+
+        let older = ShaderProgram::new(
+            "old",
+            "#version 110\nuniform vec4 u_tint;\nvoid main() { gl_Position = vec4(0.0); }",
+            fragment,
+        );
+        let key_older = older.cache_key().unwrap();
+        assert_eq!(key_older.version, 110);
+        assert_ne!(key_older, key_first);
+    }
+
+    #[test]
+    fn cache_key_rejects_invalid_programs_with_typed_errors() {
+        let invalid = ShaderProgram::new(
+            "broken",
+            "#version 450\nvoid main() {}",
+            "#version 120\nvoid main() {}",
+        );
+        assert_eq!(
+            invalid.cache_key(),
+            Err(ShaderError::UnsupportedVersion(450))
+        );
+        assert_eq!(
+            ShaderCacheKey::from_program(&invalid),
+            Err(ShaderError::UnsupportedVersion(450))
+        );
+        let empty = ShaderProgram::new("empty", "", "#version 120\nvoid main() {}");
+        assert_eq!(empty.cache_key(), Err(ShaderError::EmptySource));
+    }
+
+    #[test]
+    fn cache_key_ordering_is_deterministic_in_btree_map() {
+        let mut keys = BTreeMap::new();
+        for tag in ["zeta", "alpha", "middle"] {
+            let source = ShaderProgram::new(
+                tag,
+                format!("#version 120\n// {tag}\nvoid main() {{}}"),
+                format!("#version 120\n// {tag}\nvoid main() {{}}"),
+            );
+            keys.insert(source.cache_key().unwrap(), tag);
+        }
+        let ordered: Vec<ShaderCacheKey> = keys.keys().copied().collect();
+        assert_eq!(ordered.len(), 3);
+        assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
+        let reversed: Vec<(ShaderCacheKey, &str)> =
+            keys.iter().rev().map(|(k, v)| (*k, *v)).collect();
+        let mut forward: Vec<(ShaderCacheKey, &str)> = keys.iter().map(|(k, v)| (*k, *v)).collect();
+        forward.reverse();
+        assert_eq!(reversed, forward);
     }
 }

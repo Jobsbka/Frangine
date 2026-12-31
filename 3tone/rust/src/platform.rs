@@ -15,10 +15,15 @@ use crate::render::Renderer;
 use std::fmt;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Errors reported by platform adapters.
 pub enum PlatformError {
+    /// Operation is unsupported on this platform or feature.
     Unsupported(&'static str),
+    /// Backend-specific platform error.
     Backend(String),
+    /// Platform configuration is invalid.
     InvalidConfig,
+    /// Native device or graphics context was lost.
     DeviceLost,
 }
 
@@ -38,9 +43,13 @@ impl std::error::Error for PlatformError {}
 /// Native window contract. Event translation belongs to the backend so the core only
 /// sees [`InputEvent`]. Implementations must be safe to drop without an active loop.
 pub trait Window: Send {
+    /// Return the window title.
     fn title(&self) -> &str;
+    /// Return the client size in pixels.
     fn size(&self) -> [u32; 2];
+    /// Whether the window remains open.
     fn is_open(&self) -> bool;
+    /// Drain and translate pending native events.
     fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError>;
 
     /// Enable/disable relative mouse capture (hidden cursor, clipped to the
@@ -54,11 +63,26 @@ pub trait Window: Send {
     fn is_cursor_captured(&self) -> bool {
         false
     }
+
+    /// Switch between windowed and borderless fullscreen modes.
+    ///
+    /// Implementations must be idempotent: requesting the current mode is a no-op.
+    /// On error the window mode, client size and saved windowed placement stay
+    /// unchanged. Backends without fullscreen support keep the default no-op.
+    fn set_fullscreen(&mut self, _fullscreen: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Whether the window is currently in fullscreen mode.
+    fn is_fullscreen(&self) -> bool {
+        false
+    }
 }
 
-/// Graphics context contract. Backends translate [`DrawCommand`] streams into the
+/// Graphics context contract. Backends translate [`crate::render::DrawCommand`] streams into the
 /// target graphics API; resource handles are validated by the engine before submit.
 pub trait GraphicsContext: Renderer + Send {
+    /// Present the back buffer and swap buffers.
     fn swap_buffers(&mut self) -> Result<(), PlatformError>;
 
     /// Optional framebuffer capture (RGBA8, bottom-up rows) used by render checks and
@@ -71,8 +95,11 @@ pub trait GraphicsContext: Renderer + Send {
 /// Native audio output contract. `render` is called on the audio thread and must not
 /// allocate, lock, or panic; processors are prepared before the device starts.
 pub trait AudioOutput: Send {
+    /// Return the output device audio format.
     fn spec(&self) -> AudioSpec;
+    /// Start audio playback.
     fn start(&mut self) -> Result<(), PlatformError>;
+    /// Stop audio playback.
     fn stop(&mut self) -> Result<(), PlatformError>;
 
     /// Non-fatal device/render-thread error observed by the backend. Real-time
@@ -100,19 +127,23 @@ pub type RenderTarget = (Box<dyn Window>, Box<dyn GraphicsContext>);
 /// Window and graphics context are created together because most native APIs bind a
 /// context to the window's device at creation time.
 pub trait Platform: Send + Sync {
+    /// Stable name of the platform backend.
     fn name(&self) -> &'static str;
+    /// Create a platform window with the given title and size in pixels.
     fn create_window(
         &self,
         title: &str,
         width: u32,
         height: u32,
     ) -> Result<Box<dyn Window>, PlatformError>;
+    /// Create a window together with its graphics context.
     fn create_render_target(
         &self,
         title: &str,
         width: u32,
         height: u32,
     ) -> Result<RenderTarget, PlatformError>;
+    /// Create a native audio output for a processor and format.
     fn create_audio_output(
         &self,
         _spec: AudioSpec,
@@ -183,6 +214,36 @@ mod tests {
         assert!(backend.contains("ошибка платформенного бэкенда"));
         assert!(invalid.contains("конфигурация"));
         assert!(lost.contains("устройство"));
+    }
+
+    struct MinimalWindow;
+
+    impl Window for MinimalWindow {
+        fn title(&self) -> &'static str {
+            "minimal"
+        }
+
+        fn size(&self) -> [u32; 2] {
+            [320, 240]
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn window_fullscreen_defaults_are_noop_and_non_fullscreen() {
+        let mut window = MinimalWindow;
+        assert!(!window.is_fullscreen());
+        assert_eq!(window.set_fullscreen(true), Ok(()));
+        assert!(!window.is_fullscreen());
+        assert_eq!(window.set_fullscreen(false), Ok(()));
+        assert!(!window.is_fullscreen());
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]

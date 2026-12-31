@@ -124,7 +124,9 @@ pub(crate) fn fill_particle_vertices(
     Ok(())
 }
 
+/// Column-major 4x4 matrix with 16 elements.
 pub type Mat4 = [f32; 16];
+/// 3D vector or point in mesh/world space.
 pub type Vec3 = [f32; 3];
 
 /// CPU-side material description uploaded to a renderer backend by handle. Backends own
@@ -132,11 +134,14 @@ pub type Vec3 = [f32; 3];
 /// handle is present the backend validates that it was uploaded before the material.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
+    /// Linear RGBA albedo colour.
     pub albedo: [f32; 4],
+    /// Optional texture handle uploaded before the material.
     pub texture: Option<ResourceHandle>,
 }
 
 impl Material {
+    /// Create a material with finite albedo and no texture.
     pub fn new(albedo: [f32; 4]) -> Result<Self, String> {
         if !albedo.iter().all(|component| component.is_finite()) {
             return Err("material albedo must be finite".into());
@@ -147,6 +152,7 @@ impl Material {
         })
     }
 
+    /// Create a material with finite albedo and an optional texture handle.
     pub fn with_texture(albedo: [f32; 4], texture: ResourceHandle) -> Result<Self, String> {
         let mut material = Self::new(albedo)?;
         material.texture = Some(texture);
@@ -155,8 +161,11 @@ impl Material {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Errors produced by camera pose and projection updates.
 pub enum CameraError {
+    /// Projection parameters are invalid or degenerate.
     InvalidProjection,
+    /// View pose is non-finite, degenerate, or not a rigid transform.
     DegenerateView,
 }
 impl fmt::Display for CameraError {
@@ -221,14 +230,17 @@ impl Camera {
     }
 
     #[must_use]
+    /// Return the cached column-major view matrix.
     pub fn view(&self) -> &Mat4 {
         &self.view
     }
     #[must_use]
+    /// Return the cached column-major projection matrix.
     pub fn projection(&self) -> &Mat4 {
         &self.projection
     }
 
+    /// Set a perspective projection with vertical field of view in radians (0..pi), positive aspect, and `0 < near < far`.
     pub fn set_perspective(
         &mut self,
         fov_y_radians: f32,
@@ -262,6 +274,7 @@ impl Camera {
         Ok(())
     }
 
+    /// Point the camera at `center` from `eye` with the given up direction, updating pose and view atomically.
     pub fn look_at(&mut self, eye: Vec3, center: Vec3, up: Vec3) -> Result<(), CameraError> {
         if !eye
             .iter()
@@ -316,6 +329,7 @@ fn view_from_pose(pose: &Motor) -> Result<Mat4, CameraError> {
 }
 
 #[must_use]
+/// Return the 4x4 identity matrix.
 pub const fn identity() -> Mat4 {
     [
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
@@ -402,6 +416,95 @@ pub(crate) fn validate_skinned_mesh(
     Ok(())
 }
 
+/// Validate a morphed skinned-mesh vertex update (positions/normals).
+///
+/// Used by both headless and GL backends before mutating any cached/uploaded state.
+pub(crate) fn validate_skinned_mesh_vertex_update(
+    expected_vertices: usize,
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+) -> Result<(), String> {
+    if expected_vertices == 0 {
+        return Err("cannot update vertices for an empty skinned mesh".into());
+    }
+    if positions.len() != expected_vertices {
+        return Err(format!(
+            "skinned mesh vertex update has {} positions but mesh expects {expected_vertices}",
+            positions.len()
+        ));
+    }
+    if normals.len() != expected_vertices {
+        return Err(format!(
+            "skinned mesh vertex update has {} normals but mesh expects {expected_vertices}",
+            normals.len()
+        ));
+    }
+    for (index, p) in positions.iter().enumerate() {
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "skinned mesh morphed position {index} is non-finite"
+            ));
+        }
+    }
+    for (index, n) in normals.iter().enumerate() {
+        if !n.iter().all(|v| v.is_finite()) {
+            return Err(format!("skinned mesh morphed normal {index} is non-finite"));
+        }
+        let len = (f64::from(n[0]) * f64::from(n[0])
+            + f64::from(n[1]) * f64::from(n[1])
+            + f64::from(n[2]) * f64::from(n[2]))
+        .sqrt();
+        if len <= 1.0e-6 {
+            return Err(format!("skinned mesh morphed normal {index} is degenerate"));
+        }
+    }
+    Ok(())
+}
+
+/// Apply a validated skinned-mesh vertex update to flat `xyz` buffers transactionally.
+///
+/// `positions` and `normals` are interleaved flat buffers (`vertex_count * 3` floats) owned
+/// by a backend. New vertex data is validated and normalized into temporary buffers before
+/// swapping, so any error leaves both destination buffers byte-for-byte unchanged.
+pub(crate) fn update_skinned_mesh_vertex_buffers(
+    vertex_count: usize,
+    positions: &mut Vec<f32>,
+    normals: &mut Vec<f32>,
+    new_positions: &[[f32; 3]],
+    new_normals: &[[f32; 3]],
+) -> Result<(), String> {
+    validate_skinned_mesh_vertex_update(vertex_count, new_positions, new_normals)?;
+    let capacity = vertex_count
+        .checked_mul(3)
+        .ok_or_else(|| "skinned mesh vertex buffer size overflows usize".to_string())?;
+    if positions.len() != capacity || normals.len() != capacity {
+        return Err(format!(
+            "skinned mesh buffers have lengths {}/{} but expected {capacity}",
+            positions.len(),
+            normals.len()
+        ));
+    }
+    let mut flat_positions = Vec::with_capacity(capacity);
+    let mut flat_normals = Vec::with_capacity(capacity);
+    for position in new_positions {
+        flat_positions.extend_from_slice(position);
+    }
+    for normal in new_normals {
+        let nx = f64::from(normal[0]);
+        let ny = f64::from(normal[1]);
+        let nz = f64::from(normal[2]);
+        let length = (nx * nx + ny * ny + nz * nz).sqrt();
+        // Validation above guarantees finite components and a non-degenerate length.
+        let inverse = 1.0 / length;
+        flat_normals.push((nx * inverse) as f32);
+        flat_normals.push((ny * inverse) as f32);
+        flat_normals.push((nz * inverse) as f32);
+    }
+    *positions = flat_positions;
+    *normals = flat_normals;
+    Ok(())
+}
+
 /// Highest joint index with a positive weight in canonical per-vertex skin weights.
 pub(crate) fn skinned_max_joint_used(weights: &[SkinWeights]) -> u16 {
     let mut max_joint = 0_u16;
@@ -467,20 +570,33 @@ pub trait Renderer: Send {
         None
     }
 
+    /// Physical framebuffer size of the current native target, when known.
+    /// Backends without a window/context return `[0, 0]` so callers can fall
+    /// back to a fixed logical viewport.
+    fn framebuffer_size(&self) -> [u32; 2] {
+        [0, 0]
+    }
+
+    /// Begin a frame targeting the given pixel viewport.
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String>;
+    /// Submit recorded draw commands for the current frame.
     fn submit(&mut self, commands: &[DrawCommand]) -> Result<(), String>;
+    /// Finish the current frame and present it.
     fn end_frame(&mut self) -> Result<(), String>;
 
     /// Submit a UI draw list over the current frame's framebuffer.
     ///
     /// Call after scene commands within a frame and before [`Renderer::end_frame`].
-    /// `viewport` is the physical framebuffer size in pixels used to map top-left UI
-    /// coordinates and clip rectangles; it must be non-zero. Batches are drawn strictly
+    /// `viewport` is the logical UI coordinate space in pixels used to map top-left UI
+    /// coordinates and clip rectangles; it must be non-zero. Backends with a native
+    /// target map it onto the physical framebuffer reported by
+    /// [`Renderer::framebuffer_size`] (scaling clip rectangles to physical pixels);
+    /// other backends draw in `viewport` pixels directly. Batches are drawn strictly
     /// in `list.batches` order with premultiplied alpha blending (source `ONE`,
-    /// destination `ONE_MINUS_SRC_ALPHA`), per-batch scissor clipping in physical
-    /// pixels, and temporary atlas textures from `atlases` for `Text`/`Sdf` batches.
-    /// The backend must restore any pipeline state it borrows and release temporary
-    /// resources on both success and failure.
+    /// destination `ONE_MINUS_SRC_ALPHA`), per-batch scissor clipping, and temporary
+    /// atlas textures from `atlases` for `Text`/`Sdf` batches. The backend must restore
+    /// any pipeline state it borrows and release temporary resources on both success
+    /// and failure.
     ///
     /// The default implementation returns an explicit error instead of silently
     /// dropping UI so unsupported backends are visible to the caller. Callers may fall
@@ -496,6 +612,7 @@ pub trait Renderer: Send {
         Err("UI submit is not supported by this renderer".into())
     }
 
+    /// Upload a bind-pose mesh by handle; the default reports unsupported.
     fn upload_mesh(&mut self, _handle: ResourceHandle, _mesh: &MeshAsset) -> Result<(), String> {
         Err("renderer does not support mesh uploads".into())
     }
@@ -545,6 +662,23 @@ pub trait Renderer: Send {
         Err("renderer does not support skinned palette updates".into())
     }
 
+    /// Update bind-pose positions/normals of a previously uploaded skinned mesh.
+    ///
+    /// This is the GPU upload path for CPU-applied morph targets: morph deltas are
+    /// applied on CPU to produce new bind-space positions/normals, then this method
+    /// updates the mesh vertex buffer before skinned draw. Lengths must match the
+    /// uploaded mesh vertex count and all values must be finite. Validation is
+    /// transactional: on error previous mesh data remains unchanged.
+    fn update_skinned_mesh_vertices(
+        &mut self,
+        _handle: ResourceHandle,
+        _positions: &[[f32; 3]],
+        _normals: &[[f32; 3]],
+    ) -> Result<(), String> {
+        Err("renderer does not support skinned mesh vertex updates".into())
+    }
+
+    /// Upload a texture by handle; the default reports unsupported.
     fn upload_texture(
         &mut self,
         _handle: ResourceHandle,
@@ -553,6 +687,7 @@ pub trait Renderer: Send {
         Err("renderer does not support texture uploads".into())
     }
 
+    /// Upload a CPU material description by handle; the default reports unsupported.
     fn upload_material(
         &mut self,
         _handle: ResourceHandle,
@@ -601,6 +736,7 @@ pub trait Renderer: Send {
         Err("renderer does not support particle batches".into())
     }
 
+    /// Release a previously uploaded resource; the default reports unsupported.
     fn release_resource(&mut self, _handle: ResourceHandle) -> Result<(), String> {
         Err("renderer does not support resource release".into())
     }
@@ -616,6 +752,14 @@ pub trait Renderer: Send {
 /// using the same generic `GameLoop` as statically typed test renderers. Every method
 /// must forward explicitly; the trait defaults would otherwise hide the inner backend.
 impl<T: Renderer + ?Sized> Renderer for Box<T> {
+    fn backend_info(&self) -> Option<String> {
+        (**self).backend_info()
+    }
+
+    fn framebuffer_size(&self) -> [u32; 2] {
+        (**self).framebuffer_size()
+    }
+
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         (**self).begin_frame(viewport)
     }
@@ -664,6 +808,15 @@ impl<T: Renderer + ?Sized> Renderer for Box<T> {
         palette: &[Motor],
     ) -> Result<(), String> {
         (**self).update_skinned_palette(handle, palette)
+    }
+
+    fn update_skinned_mesh_vertices(
+        &mut self,
+        handle: ResourceHandle,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> Result<(), String> {
+        (**self).update_skinned_mesh_vertices(handle, positions, normals)
     }
 
     fn upload_texture(
@@ -723,13 +876,16 @@ impl<T: Renderer + ?Sized> Renderer for Box<T> {
 /// recording [`DrawCommand::DrawIndexed`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Renderable {
+    /// Mesh resource handle.
     pub mesh: ResourceHandle,
+    /// Material resource handle.
     pub material: ResourceHandle,
     /// Object-to-world rigid pose motor.
     pub transform: Motor,
 }
 impl Renderable {
     #[must_use]
+    /// Create a renderable with the given resource handles and rigid pose motor.
     pub fn new(mesh: ResourceHandle, material: ResourceHandle, transform: Motor) -> Self {
         Self {
             mesh,
@@ -764,17 +920,25 @@ impl Renderable {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+/// Ordered collection of renderable scene objects with motor poses.
 pub struct RenderScene {
     renderables: Vec<Renderable>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Errors produced when validating or recording a render scene.
 pub enum RenderSceneError {
+    /// Renderable at the given index produces a non-finite model matrix.
     NonFiniteTransform(usize),
+    /// Renderable at the given index has an invalid pose motor.
     InvalidTransform(usize, GaError),
+    /// Renderable references a mesh handle with no known index count.
     UnknownMesh(ResourceHandle),
+    /// Clear colour contains non-finite components.
     InvalidClearColor,
+    /// Clear depth is non-finite or outside 0..=1.
     InvalidDepth,
+    /// Command buffer rejection while recording the scene.
     CommandBuffer(CommandBufferError),
 }
 impl RenderSceneError {
@@ -816,13 +980,16 @@ impl From<CommandBufferError> for RenderSceneError {
 }
 
 impl RenderScene {
+    /// Append a renderable to the scene.
     pub fn add(&mut self, renderable: Renderable) {
         self.renderables.push(renderable);
     }
     #[must_use]
+    /// Return the renderables in insertion order.
     pub fn renderables(&self) -> &[Renderable] {
         &self.renderables
     }
+    /// Remove all renderables from the scene.
     pub fn clear(&mut self) {
         self.renderables.clear();
     }
@@ -1013,7 +1180,7 @@ impl RenderLighting {
 
     /// Add a point light in the first free slot, making it active.
     ///
-    /// The light must pass [`validate_point_light`]; once added it is active
+    /// The light must pass `validate_point_light`; once added it is active
     /// because `point_light_count` is advanced.
     pub fn with_point_light(&mut self, light: PointLight) -> Result<(), String> {
         if self.point_light_count >= MAX_RENDER_POINT_LIGHTS as u8 {
@@ -1265,6 +1432,7 @@ impl Default for ReflectionSurfaceParams {
 }
 
 impl ReflectionSurfaceParams {
+    /// Validate tint, distortion, phase, and Fresnel parameters.
     pub fn validate(&self) -> Result<(), String> {
         if !self.tint.iter().all(|value| value.is_finite()) {
             return Err("reflection tint must be finite".into());
@@ -1286,26 +1454,44 @@ impl ReflectionSurfaceParams {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// A single renderer draw command; resource handles are validated by the command buffer.
 pub enum DrawCommand {
+    /// Bind an offscreen render target, or the default target when `None`.
     SetRenderTarget(Option<ResourceHandle>),
+    /// Set view and projection matrices for subsequent draws.
     SetCamera {
+        /// Column-major view matrix.
         view: Mat4,
+        /// Column-major projection matrix.
         projection: Mat4,
     },
+    /// Set the pixel viewport.
     SetViewport {
+        /// Left viewport coordinate in pixels.
         x: i32,
+        /// Top viewport coordinate in pixels.
         y: i32,
+        /// Viewport width in pixels (nonzero).
         width: u32,
+        /// Viewport height in pixels (nonzero).
         height: u32,
     },
+    /// Clear the current colour and depth buffers.
     Clear {
+        /// Linear RGBA clear colour.
         color: [f32; 4],
+        /// Depth clear value in 0..=1.
         depth: f32,
     },
+    /// Draw an indexed mesh instance.
     DrawIndexed {
+        /// Mesh resource handle.
         mesh: ResourceHandle,
+        /// Material resource handle.
         material: ResourceHandle,
+        /// Column-major model matrix.
         model: Mat4,
+        /// Number of indices to draw.
         index_count: u32,
     },
     /// Set the dynamic lighting state for subsequent lit draws.
@@ -1319,10 +1505,15 @@ pub enum DrawCommand {
     /// skinning runs in model space and `model` is applied exactly once. `index_count`
     /// must be nonzero and no larger than the uploaded skinned mesh's index count.
     DrawSkinned {
+        /// Skinned mesh resource handle.
         mesh: ResourceHandle,
+        /// Material resource handle.
         material: ResourceHandle,
+        /// Column-major model matrix.
         model: Mat4,
+        /// Number of indices to draw (nonzero).
         index_count: u32,
+        /// Joint palette resource handle.
         palette: ResourceHandle,
     },
     /// Draw a planar reflective surface by projectively sampling a reflection texture.
@@ -1334,13 +1525,21 @@ pub enum DrawCommand {
     /// `[nx, ny, nz, distance]` and fragments below it (`dot(n, world_pos) + d < 0`)
     /// are discarded. `index_count` must be > 0 and <= mesh index count.
     DrawPlanarReflection {
+        /// Mesh resource handle.
         mesh: ResourceHandle,
+        /// Material resource handle.
         material: ResourceHandle,
+        /// Column-major model matrix.
         model: Mat4,
+        /// Number of indices to draw (nonzero).
         index_count: u32,
+        /// Uploaded reflection texture or render-target handle.
         reflection_texture: ResourceHandle,
+        /// Projection-view matrix used to sample the reflection.
         reflection_view_projection: Mat4,
+        /// World-space clip plane `[nx, ny, nz, d]`.
         clip_plane: [f32; 4],
+        /// Surface tint, distortion, and Fresnel parameters.
         params: ReflectionSurfaceParams,
     },
     /// Draw instanced billboard particles from a preallocated particle batch.
@@ -1354,25 +1553,41 @@ pub enum DrawCommand {
     /// recording (the renderer must also treat it as a no-op). `additive` selects
     /// blending: `true` uses `SRC_ALPHA, ONE`, `false` uses standard alpha blending.
     DrawParticles {
+        /// Particle batch resource handle.
         buffer: ResourceHandle,
+        /// Material resource handle.
         material: ResourceHandle,
+        /// Column-major emitter model matrix.
         model: Mat4,
+        /// Number of particles to draw from the batch.
         count: u32,
+        /// Whether additive blending is used.
         additive: bool,
     },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Errors produced when pushing invalid commands into a command buffer.
 pub enum CommandBufferError {
+    /// Command buffer is already recording.
     AlreadyRecording,
+    /// Command buffer is not recording.
     NotRecording,
+    /// Viewport width or height is zero.
     InvalidViewport,
+    /// A matrix command field contains non-finite values.
     NonFiniteMatrix,
+    /// Clear colour contains non-finite values.
     NonFiniteColor,
+    /// Clear depth is non-finite or outside 0..=1.
     InvalidDepth,
+    /// Index count is zero where a positive count is required.
     InvalidIndexCount,
+    /// Lighting parameters failed validation.
     InvalidLighting,
+    /// Reflection surface parameters failed validation.
     InvalidReflectionParams,
+    /// Reflection clip plane is non-finite or has a zero normal.
     InvalidClipPlane,
 }
 impl fmt::Display for CommandBufferError {
@@ -1403,6 +1618,7 @@ pub struct CommandBuffer {
     commands: Vec<DrawCommand>,
 }
 impl CommandBuffer {
+    /// Begin recording a fresh command list.
     pub fn begin(&mut self) -> Result<(), CommandBufferError> {
         if self.recording {
             return Err(CommandBufferError::AlreadyRecording);
@@ -1411,6 +1627,7 @@ impl CommandBuffer {
         self.recording = true;
         Ok(())
     }
+    /// Stop recording the command list.
     pub fn end(&mut self) -> Result<(), CommandBufferError> {
         if !self.recording {
             return Err(CommandBufferError::NotRecording);
@@ -1418,6 +1635,7 @@ impl CommandBuffer {
         self.recording = false;
         Ok(())
     }
+    /// Validate and append one command while recording.
     pub fn push(&mut self, command: DrawCommand) -> Result<(), CommandBufferError> {
         if !self.recording {
             return Err(CommandBufferError::NotRecording);
@@ -1508,9 +1726,11 @@ impl CommandBuffer {
         Ok(())
     }
     #[must_use]
+    /// Return the recorded commands in order.
     pub fn commands(&self) -> &[DrawCommand] {
         &self.commands
     }
+    /// Record begin/submit/end around a renderer for the given viewport.
     pub fn execute<R: Renderer>(&self, renderer: &mut R, viewport: [u32; 2]) -> Result<(), String> {
         if self.recording {
             return Err("cannot execute an open command buffer".into());
@@ -1554,6 +1774,16 @@ mod tests {
     }
 
     impl Renderer for ForwardingMock {
+        fn backend_info(&self) -> Option<String> {
+            self.record("backend_info".to_owned());
+            Some("mock backend".to_owned())
+        }
+
+        fn framebuffer_size(&self) -> [u32; 2] {
+            self.record("framebuffer_size".to_owned());
+            [2560, 1440]
+        }
+
         fn begin_frame(&mut self, _viewport: [u32; 2]) -> Result<(), String> {
             Ok(())
         }
@@ -1594,6 +1824,22 @@ mod tests {
         ) -> Result<(), String> {
             validate_skinned_palette(palette)?;
             self.record(format!("update_skinned_palette:{handle:?}"));
+            Ok(())
+        }
+
+        fn update_skinned_mesh_vertices(
+            &mut self,
+            handle: ResourceHandle,
+            positions: &[[f32; 3]],
+            normals: &[[f32; 3]],
+        ) -> Result<(), String> {
+            if positions.len() != normals.len() {
+                return Err("mismatched vertex update".into());
+            }
+            self.record(format!(
+                "update_skinned_mesh_vertices:{handle:?}:{}",
+                positions.len()
+            ));
             Ok(())
         }
 
@@ -1808,6 +2054,150 @@ mod tests {
         assert!(calls[2].starts_with("update_skinned_palette:"));
         assert!(calls[3].starts_with("release_resource:"));
         assert_eq!(calls[4], "release_all");
+    }
+
+    #[test]
+    fn framebuffer_size_defaults_and_box_forwards_backend_info_and_vertex_updates() {
+        let mut minimal = MinimalRenderer;
+        assert_eq!(minimal.framebuffer_size(), [0, 0]);
+        assert_eq!(minimal.backend_info(), None);
+        let handle = ResourceArena::<()>::new().insert(()).unwrap();
+        let error = minimal
+            .update_skinned_mesh_vertices(handle, &[[0.0; 3]], &[[0.0, 0.0, 1.0]])
+            .unwrap_err();
+        assert!(
+            error.contains("does not support"),
+            "unexpected error: {error}"
+        );
+
+        let mock = ForwardingMock::default();
+        let calls = std::sync::Arc::clone(&mock.calls);
+        let mut boxed: Box<dyn Renderer> = Box::new(mock);
+        assert_eq!(boxed.framebuffer_size(), [2560, 1440]);
+        assert_eq!(boxed.backend_info().as_deref(), Some("mock backend"));
+        boxed
+            .update_skinned_mesh_vertices(handle, &[[1.0, 2.0, 3.0]], &[[0.0, 0.0, 1.0]])
+            .unwrap();
+        let error = boxed
+            .update_skinned_mesh_vertices(handle, &[[1.0, 2.0, 3.0]], &[])
+            .unwrap_err();
+        assert!(error.contains("mismatched"), "unexpected error: {error}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], "framebuffer_size");
+        assert_eq!(calls[1], "backend_info");
+        assert!(calls[2].starts_with("update_skinned_mesh_vertices:"));
+    }
+
+    #[test]
+    fn skinned_vertex_update_helper_is_transactional_and_normalizes_normals() {
+        let mut positions = vec![0.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut normals = vec![0.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let original_positions = positions.clone();
+        let original_normals = normals.clone();
+
+        let assert_unchanged = |positions: &[f32], normals: &[f32]| {
+            assert_eq!(positions, original_positions.as_slice());
+            assert_eq!(normals, original_normals.as_slice());
+        };
+
+        let error = update_skinned_mesh_vertex_buffers(
+            2,
+            &mut positions,
+            &mut normals,
+            &[[0.0; 3]],
+            &[[0.0, 0.0, 1.0]; 2],
+        )
+        .unwrap_err();
+        assert!(error.contains("positions"), "unexpected error: {error}");
+        assert_unchanged(&positions, &normals);
+
+        let nan_positions = [[0.0, f32::NAN, 0.0], [1.0, 1.0, 1.0]];
+        let error = update_skinned_mesh_vertex_buffers(
+            2,
+            &mut positions,
+            &mut normals,
+            &nan_positions,
+            &[[0.0, 0.0, 1.0]; 2],
+        )
+        .unwrap_err();
+        assert!(error.contains("non-finite"), "unexpected error: {error}");
+        assert_unchanged(&positions, &normals);
+
+        let inf_normals = [[0.0, 0.0, f32::INFINITY], [0.0, 0.0, 1.0]];
+        let error = update_skinned_mesh_vertex_buffers(
+            2,
+            &mut positions,
+            &mut normals,
+            &[[0.0; 3]; 2],
+            &inf_normals,
+        )
+        .unwrap_err();
+        assert!(error.contains("non-finite"), "unexpected error: {error}");
+        assert_unchanged(&positions, &normals);
+
+        let degenerate_normals = [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]];
+        let error = update_skinned_mesh_vertex_buffers(
+            2,
+            &mut positions,
+            &mut normals,
+            &[[0.0; 3]; 2],
+            &degenerate_normals,
+        )
+        .unwrap_err();
+        assert!(error.contains("degenerate"), "unexpected error: {error}");
+        assert_unchanged(&positions, &normals);
+
+        assert!(
+            update_skinned_mesh_vertex_buffers(0, &mut Vec::new(), &mut Vec::new(), &[], &[])
+                .is_err()
+        );
+
+        // Inconsistent pre-existing flat buffers are rejected without mutation.
+        let mut short_positions = vec![1.0_f32; 3];
+        let mut matching_normals = vec![0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0];
+        let error = update_skinned_mesh_vertex_buffers(
+            2,
+            &mut short_positions,
+            &mut matching_normals,
+            &[[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]],
+            &[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("buffers have lengths"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(short_positions, vec![1.0; 3]);
+
+        update_skinned_mesh_vertex_buffers(
+            2,
+            &mut positions,
+            &mut normals,
+            &[[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]],
+            &[[0.0, 0.0, 2.0], [3.0, 4.0, 0.0]],
+        )
+        .unwrap();
+        assert_eq!(positions, vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(normals.len(), 6);
+        assert!(normals[0].abs() < 1e-6 && normals[1].abs() < 1e-6);
+        assert!((normals[2] - 1.0).abs() < 1e-6);
+        assert!((normals[3] - 0.6).abs() < 1e-6);
+        assert!((normals[4] - 0.8).abs() < 1e-6);
+        assert!(normals[5].abs() < 1e-6);
+
+        let updated_positions = positions.clone();
+        let updated_normals = normals.clone();
+        assert!(update_skinned_mesh_vertex_buffers(
+            2,
+            &mut positions,
+            &mut normals,
+            &[[0.0, f32::NAN, 0.0], [1.0, 1.0, 1.0]],
+            &[[0.0, 0.0, 1.0]; 2],
+        )
+        .is_err());
+        assert_eq!(positions, updated_positions);
+        assert_eq!(normals, updated_normals);
     }
 
     #[test]

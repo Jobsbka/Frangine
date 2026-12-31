@@ -1,9 +1,19 @@
-//! Linear audio processing graph and offline rendering.
+//! Linear audio processing graph, named submix buses, and offline rendering.
 //!
-//! Ports the legacy `AudioGraph`: processors execute in insertion/topological order over a
-//! single interleaved buffer, preserving the real-time contract (no allocation, locking,
-//! or panics in [`AudioGraph::process_block`]). Offline rendering produces an
-//! [`AudioAsset`] or WAV file block by block using the same processing path.
+//! Ports the legacy `AudioGraph`: master chain processors execute in insertion/topological
+//! order over a single interleaved buffer, preserving the real-time contract (no allocation,
+//! locking, or panics in [`AudioGraph::process_block`]). Named buses form a deterministic
+//! bounded forest routed to a parent bus or to master; their outputs are summed linearly
+//! (without clipping/limiting — callers budget gains to keep headroom, clipping belongs to
+//! the device/output stage). Offline rendering produces an [`AudioAsset`] or WAV file block
+//! by block using the same processing path.
+//!
+//! A bus executes its own routed stage chain over its scratch buffer after all child bus
+//! sends have been summed into that buffer; a generator stage routed to a bus therefore
+//! replaces earlier sends on that bus, matching sequential chain semantics. All bus scratch
+//! buffers, processing order, mute/solo gates, and gains are prepared up front in
+//! [`AudioGraph::prepare`]; [`AudioGraph::process_block`] performs only slice arithmetic
+//! and processor calls.
 
 use std::fmt;
 use std::path::Path;
@@ -19,17 +29,63 @@ use crate::json;
 use crate::spatial::{SpatialError, SpatialProcessor, Spatializer};
 
 #[derive(Debug)]
+/// Typed errors produced by audio graph construction, bus routing, preset serialization, and processing.
 pub enum AudioGraphError {
+    /// Underlying audio buffer error.
     Audio(AudioError),
+    /// Underlying audio node error.
     Node(AudioNodeError),
+    /// Audio asset loading or WAV error.
     Asset(AudioAssetError),
+    /// Spatial audio error.
     Spatial(SpatialError),
+    /// Filesystem I/O error.
     Io(std::io::Error),
+    /// Preset or graph schema version is not supported.
     UnsupportedSchema(u32),
+    /// Preset JSON serialization or parsing failed.
     Serialization(String),
+    /// Preset validation failed.
     Preset(String),
+    /// Graph must be prepared before processing.
     NotPrepared,
+    /// Rendered duration is not finite or is negative.
     InvalidDuration,
+    /// Bus name is empty, too long, or contains control characters.
+    InvalidBusName(String),
+    /// Graph exceeds the maximum number of buses.
+    TooManyBuses {
+        /// Configured maximum bus count.
+        limit: usize,
+        /// Actual number of buses.
+        found: usize,
+    },
+    /// Bus chain nesting exceeds the maximum depth.
+    BusDepthLimit {
+        /// Configured maximum nesting depth.
+        limit: usize,
+        /// Actual bus chain depth.
+        depth: usize,
+    },
+    /// Bus with the same name already exists.
+    DuplicateBus(String),
+    /// Referenced bus name does not exist.
+    UnknownBus(String),
+    /// Bus parent chain contains a cycle.
+    BusCycle(String),
+    /// Bus gain is negative, non-finite, or above the limit.
+    InvalidBusGain(f32),
+    /// Bus routing reference is invalid.
+    InvalidBusRoute(String),
+    /// Prepared bus plan is missing or inconsistent.
+    InvalidPlan(&'static str),
+    /// Processing block exceeds the configured block size.
+    BlockTooLarge {
+        /// Number of frames in the block.
+        frames: usize,
+        /// Maximum configured frames per block.
+        max: usize,
+    },
 }
 impl fmt::Display for AudioGraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -50,6 +106,40 @@ impl fmt::Display for AudioGraphError {
             Self::InvalidDuration => {
                 f.write_str("длительность аудиографа должна быть конечной и неотрицательной")
             }
+            Self::InvalidBusName(name) => {
+                write!(f, "некорректное имя шины аудиографа: {name:?}")
+            }
+            Self::TooManyBuses { limit, found } => write!(
+                f,
+                "слишком много шин аудиографа: {found} при лимите {limit}"
+            ),
+            Self::BusDepthLimit { limit, depth } => write!(
+                f,
+                "слишком глубокая вложенность шин аудиографа: {depth} при лимите {limit}"
+            ),
+            Self::DuplicateBus(name) => {
+                write!(f, "шина аудиографа уже существует: {name:?}")
+            }
+            Self::UnknownBus(name) => {
+                write!(f, "неизвестная шина аудиографа: {name:?}")
+            }
+            Self::BusCycle(path) => {
+                write!(f, "циклическая маршрутизация шин аудиографа: {path}")
+            }
+            Self::InvalidBusGain(gain) => write!(
+                f,
+                "некорректный уровень шины аудиографа: {gain} (нужно 0..={MAX_AUDIO_BUS_GAIN})"
+            ),
+            Self::InvalidBusRoute(message) => {
+                write!(f, "некорректная маршрутизация шины аудиографа: {message}")
+            }
+            Self::InvalidPlan(message) => {
+                write!(f, "некорректный план шин аудиографа: {message}")
+            }
+            Self::BlockTooLarge { frames, max } => write!(
+                f,
+                "блок аудиографа слишком велик: {frames} кадров при лимите {max}"
+            ),
         }
     }
 }
@@ -80,66 +170,365 @@ impl From<std::io::Error> for AudioGraphError {
     }
 }
 
+/// Immutable description of a named submix bus.
+///
+/// A bus receives signals routed to it via [`AudioGraph::push_to_bus`] or
+/// [`AudioStage::BusSend`], sums child bus sends, and adds its own output scaled by `gain`
+/// to `parent` (or directly to master when `parent` is `None`). `muted` always silences a
+/// bus; when at least one bus is soloed, only soloed buses and their descendants are
+/// audible. Gains are linear and bounded by [`MAX_AUDIO_BUS_GAIN`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioBus {
+    /// Unique bus name.
+    pub name: String,
+    /// Optional parent bus name; `None` routes to master.
+    pub parent: Option<String>,
+    /// Linear output gain in `0..=64`.
+    pub gain: f32,
+    /// Whether the bus output is muted.
+    pub muted: bool,
+    /// Whether the bus is soloed.
+    pub solo: bool,
+}
+
+struct AudioBusRuntime {
+    bus: AudioBus,
+    processors: Vec<Box<dyn AudioProcessor>>,
+    scratch: Option<AudioBuffer>,
+}
+
+struct BusPlanEntry {
+    bus: usize,
+    parent: Option<usize>,
+    gain: f32,
+}
+
+/// Prepared audio processing graph with optional named submix buses.
 pub struct AudioGraph {
     spec: AudioSpec,
     processors: Vec<Box<dyn AudioProcessor>>,
+    buses: Vec<AudioBusRuntime>,
+    bus_plan: Option<Vec<BusPlanEntry>>,
     prepared: bool,
 }
 
 impl AudioGraph {
+    /// Create an empty unprepared graph from a validated audio specification.
     pub fn new(spec: AudioSpec) -> Result<Self, AudioGraphError> {
         let spec = spec.validate()?;
         Ok(Self {
             spec,
             processors: Vec::new(),
+            buses: Vec::new(),
+            bus_plan: None,
             prepared: false,
         })
     }
 
     #[must_use]
+    /// Return the validated audio specification.
     pub const fn spec(&self) -> AudioSpec {
         self.spec
     }
 
     #[must_use]
+    /// Number of processors in the master chain.
     pub fn len(&self) -> usize {
         self.processors.len()
     }
 
     #[must_use]
+    /// Whether the master chain has no processors.
     pub fn is_empty(&self) -> bool {
         self.processors.is_empty()
     }
 
-    /// Append a processor stage. Mutating the graph invalidates a previous `prepare`.
-    pub fn push(&mut self, processor: impl AudioProcessor + 'static) {
-        self.processors.push(Box::new(processor));
-        self.prepared = false;
+    /// Number of declared named buses.
+    #[must_use]
+    pub fn bus_count(&self) -> usize {
+        self.buses.len()
     }
 
-    /// Prepare every stage for the graph spec. On failure the graph stays unprepared.
+    /// Look up a bus description by name.
+    #[must_use]
+    pub fn bus(&self, name: &str) -> Option<&AudioBus> {
+        self.buses
+            .iter()
+            .find(|runtime| runtime.bus.name == name)
+            .map(|runtime| &runtime.bus)
+    }
+
+    /// Append a processor stage to the master chain. Mutating the graph invalidates a
+    /// previous `prepare`.
+    pub fn push(&mut self, processor: impl AudioProcessor + 'static) {
+        self.processors.push(Box::new(processor));
+        self.invalidate();
+    }
+
+    /// Declare a named bus. Validation is transactional: duplicates, unknown parent buses,
+    /// self/cyclic routes, invalid gains, and count/depth limit violations leave the graph
+    /// unchanged.
+    pub fn add_bus(&mut self, bus: AudioBus) -> Result<(), AudioGraphError> {
+        if self.buses.len() >= MAX_AUDIO_BUSES {
+            return Err(AudioGraphError::TooManyBuses {
+                limit: MAX_AUDIO_BUSES,
+                found: self.buses.len() + 1,
+            });
+        }
+        let mut descriptors: Vec<&AudioBus> =
+            self.buses.iter().map(|runtime| &runtime.bus).collect();
+        descriptors.push(&bus);
+        validate_bus_graph(&descriptors)?;
+        self.buses.push(AudioBusRuntime {
+            bus,
+            processors: Vec::new(),
+            scratch: None,
+        });
+        self.invalidate();
+        Ok(())
+    }
+
+    /// Append a processor stage to a named bus chain. Fails with
+    /// [`AudioGraphError::UnknownBus`] without mutation when the bus does not exist.
+    pub fn push_to_bus(
+        &mut self,
+        bus: &str,
+        processor: impl AudioProcessor + 'static,
+    ) -> Result<(), AudioGraphError> {
+        let index = self
+            .find_bus_index(bus)
+            .ok_or_else(|| AudioGraphError::UnknownBus(bus.to_owned()))?;
+        if let Some(runtime) = self.buses.get_mut(index) {
+            runtime.processors.push(Box::new(processor));
+            self.invalidate();
+            Ok(())
+        } else {
+            Err(AudioGraphError::UnknownBus(bus.to_owned()))
+        }
+    }
+
+    /// Update a bus send gain. Invalid gains or unknown buses leave state unchanged and
+    /// invalidate a previous `prepare`.
+    pub fn set_bus_gain(&mut self, name: &str, gain: f32) -> Result<(), AudioGraphError> {
+        let index = self
+            .find_bus_index(name)
+            .ok_or_else(|| AudioGraphError::UnknownBus(name.to_owned()))?;
+        validate_bus_gain(gain)?;
+        if let Some(runtime) = self.buses.get_mut(index) {
+            runtime.bus.gain = gain;
+            self.invalidate();
+            Ok(())
+        } else {
+            Err(AudioGraphError::UnknownBus(name.to_owned()))
+        }
+    }
+
+    /// Set a bus mute flag. Unknown buses leave state unchanged.
+    pub fn set_bus_muted(&mut self, name: &str, muted: bool) -> Result<(), AudioGraphError> {
+        let index = self
+            .find_bus_index(name)
+            .ok_or_else(|| AudioGraphError::UnknownBus(name.to_owned()))?;
+        if let Some(runtime) = self.buses.get_mut(index) {
+            runtime.bus.muted = muted;
+            self.invalidate();
+            Ok(())
+        } else {
+            Err(AudioGraphError::UnknownBus(name.to_owned()))
+        }
+    }
+
+    /// Set a bus solo flag. Unknown buses leave state unchanged.
+    pub fn set_bus_solo(&mut self, name: &str, solo: bool) -> Result<(), AudioGraphError> {
+        let index = self
+            .find_bus_index(name)
+            .ok_or_else(|| AudioGraphError::UnknownBus(name.to_owned()))?;
+        if let Some(runtime) = self.buses.get_mut(index) {
+            runtime.bus.solo = solo;
+            self.invalidate();
+            Ok(())
+        } else {
+            Err(AudioGraphError::UnknownBus(name.to_owned()))
+        }
+    }
+
+    fn find_bus_index(&self, name: &str) -> Option<usize> {
+        self.buses
+            .iter()
+            .position(|runtime| runtime.bus.name == name)
+    }
+
+    fn invalidate(&mut self) {
+        self.prepared = false;
+        self.bus_plan = None;
+    }
+
+    /// Prepare every master and bus stage for the graph spec and preallocate bus scratch
+    /// buffers/routing plans. On failure the graph stays unprepared.
     pub fn prepare(&mut self) -> Result<(), AudioGraphError> {
         self.prepared = false;
+        self.bus_plan = None;
+        let plan = self.compile_bus_plan()?;
+        let mut scratches = Vec::with_capacity(self.buses.len());
+        for _ in &self.buses {
+            scratches.push(AudioBuffer::new(
+                self.spec,
+                usize::from(self.spec.block_size),
+            )?);
+        }
         for processor in &mut self.processors {
             processor.prepare(self.spec)?;
+        }
+        for bus in &mut self.buses {
+            for processor in &mut bus.processors {
+                processor.prepare(self.spec)?;
+            }
+        }
+        for (runtime, scratch) in self.buses.iter_mut().zip(scratches) {
+            runtime.scratch = Some(scratch);
+        }
+        if !self.buses.is_empty() {
+            self.bus_plan = Some(plan);
         }
         self.prepared = true;
         Ok(())
     }
 
+    fn compile_bus_plan(&self) -> Result<Vec<BusPlanEntry>, AudioGraphError> {
+        let descriptors: Vec<&AudioBus> = self.buses.iter().map(|runtime| &runtime.bus).collect();
+        let info = validate_bus_graph(&descriptors)?;
+        let any_solo = descriptors.iter().any(|bus| bus.solo);
+        let mut entries = Vec::with_capacity(self.buses.len());
+        for &index in &info.processing_order {
+            let bus = descriptors[index];
+            let under_solo = {
+                let mut current = Some(index);
+                let mut active = false;
+                while let Some(cursor) = current {
+                    if descriptors[cursor].solo {
+                        active = true;
+                        break;
+                    }
+                    current = info.parent[cursor];
+                }
+                active
+            };
+            let audible = !bus.muted && (!any_solo || under_solo);
+            entries.push(BusPlanEntry {
+                bus: index,
+                parent: info.parent[index],
+                gain: if audible { bus.gain } else { 0.0 },
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Reset all master and bus processors to their initial state.
     pub fn reset(&mut self) {
         for processor in &mut self.processors {
             processor.reset();
         }
+        for bus in &mut self.buses {
+            for processor in &mut bus.processors {
+                processor.reset();
+            }
+        }
     }
 
-    /// Process one interleaved block through all stages in order. Allocation-free.
+    /// Process one interleaved block through all stages. Allocation-free.
+    ///
+    /// Graphs without buses keep legacy linear behavior (the master chain transforms the
+    /// caller buffer directly). Graphs with buses clear `output`, sum routed buses into it
+    /// in deterministic post-order (deepest buses first, ties by name), then run the master
+    /// chain over the summed signal. Bus blocks must not exceed `spec.block_size` frames;
+    /// larger blocks return [`AudioGraphError::BlockTooLarge`]. A missing or inconsistent
+    /// prepared plan returns [`AudioGraphError::InvalidPlan`] instead of panicking.
     pub fn process_block(&mut self, output: &mut AudioBuffer) -> Result<(), AudioGraphError> {
         if !self.prepared {
             return Err(AudioGraphError::NotPrepared);
         }
         if output.spec() != self.spec {
             return Err(AudioGraphError::Node(AudioNodeError::SpecMismatch));
+        }
+        if self.buses.is_empty() {
+            for processor in &mut self.processors {
+                processor.process(output)?;
+            }
+            return Ok(());
+        }
+        let max_frames = usize::from(self.spec.block_size);
+        if output.frames() > max_frames {
+            return Err(AudioGraphError::BlockTooLarge {
+                frames: output.frames(),
+                max: max_frames,
+            });
+        }
+        let frames = output.frames();
+        let plan = self
+            .bus_plan
+            .as_ref()
+            .ok_or(AudioGraphError::InvalidPlan("план шин не подготовлен"))?;
+        if plan.len() != self.buses.len() {
+            return Err(AudioGraphError::InvalidPlan(
+                "число записей плана не совпадает с числом шин",
+            ));
+        }
+        for bus in &mut self.buses {
+            let scratch = bus
+                .scratch
+                .as_mut()
+                .ok_or(AudioGraphError::InvalidPlan("буфер шины не выделен"))?;
+            if scratch.spec() != self.spec {
+                return Err(AudioGraphError::InvalidPlan(
+                    "формат буфера шины не совпадает с аудиографом",
+                ));
+            }
+            scratch.set_frames_realtime(frames)?;
+            scratch.clear();
+        }
+        output.clear();
+        for entry in plan {
+            if entry.bus >= self.buses.len() {
+                return Err(AudioGraphError::InvalidPlan(
+                    "индекс шины вне диапазона плана",
+                ));
+            }
+            if let Some(parent) = entry.parent {
+                if parent >= self.buses.len() || parent == entry.bus {
+                    return Err(AudioGraphError::InvalidPlan(
+                        "некорректная родительская шина в плане",
+                    ));
+                }
+            }
+            if !entry.gain.is_finite() {
+                return Err(AudioGraphError::InvalidPlan(
+                    "неконечный уровень шины в плане",
+                ));
+            }
+            let gain = entry.gain;
+            let bus = self
+                .buses
+                .get_mut(entry.bus)
+                .ok_or(AudioGraphError::InvalidPlan("шина плана не найдена"))?;
+            let scratch = bus
+                .scratch
+                .as_mut()
+                .ok_or(AudioGraphError::InvalidPlan("буфер шины не выделен"))?;
+            for processor in &mut bus.processors {
+                processor.process(scratch)?;
+            }
+            if let Some(parent) = entry.parent {
+                mix_bus_into_parent(&mut self.buses, entry.bus, parent, gain)?;
+            } else {
+                let bus = self
+                    .buses
+                    .get(entry.bus)
+                    .ok_or(AudioGraphError::InvalidPlan("шина плана не найдена"))?;
+                let scratch = bus
+                    .scratch
+                    .as_ref()
+                    .ok_or(AudioGraphError::InvalidPlan("буфер шины не выделен"))?;
+                mix_into_output(output, scratch, gain)?;
+            }
         }
         for processor in &mut self.processors {
             processor.process(output)?;
@@ -203,77 +592,503 @@ impl AudioGraph {
     }
 }
 
+fn mix_into_output(
+    output: &mut AudioBuffer,
+    source: &AudioBuffer,
+    gain: f32,
+) -> Result<(), AudioGraphError> {
+    if output.spec() != source.spec() || output.frames() != source.frames() {
+        return Err(AudioGraphError::InvalidPlan(
+            "формат выхода не совпадает с буфером шины",
+        ));
+    }
+    for (target, sample) in output.samples_mut().iter_mut().zip(source.samples().iter()) {
+        *target += *sample * gain;
+    }
+    Ok(())
+}
+
+fn mix_bus_into_parent(
+    buses: &mut [AudioBusRuntime],
+    source: usize,
+    destination: usize,
+    gain: f32,
+) -> Result<(), AudioGraphError> {
+    if source == destination {
+        return Err(AudioGraphError::InvalidPlan(
+            "шина не может отправлять сигнал сама в себя",
+        ));
+    }
+    let (source_bus, destination_bus) = if source < destination {
+        let (left, right) = buses.split_at_mut(destination);
+        let source_bus = left
+            .get(source)
+            .ok_or(AudioGraphError::InvalidPlan("источник шины не найден"))?;
+        let destination_bus = right
+            .first_mut()
+            .ok_or(AudioGraphError::InvalidPlan("приёмник шины не найден"))?;
+        (source_bus, destination_bus)
+    } else {
+        let (left, right) = buses.split_at_mut(source);
+        let destination_bus = left
+            .get_mut(destination)
+            .ok_or(AudioGraphError::InvalidPlan("приёмник шины не найден"))?;
+        let source_bus = right
+            .first()
+            .ok_or(AudioGraphError::InvalidPlan("источник шины не найден"))?;
+        (source_bus, destination_bus)
+    };
+    let source_scratch = source_bus
+        .scratch
+        .as_ref()
+        .ok_or(AudioGraphError::InvalidPlan(
+            "буфер шины-источника не выделен",
+        ))?;
+    let destination_scratch =
+        destination_bus
+            .scratch
+            .as_mut()
+            .ok_or(AudioGraphError::InvalidPlan(
+                "буфер шины-приёмника не выделен",
+            ))?;
+    if source_scratch.spec() != destination_scratch.spec()
+        || source_scratch.frames() != destination_scratch.frames()
+    {
+        return Err(AudioGraphError::InvalidPlan(
+            "форматы буферов шин не совпадают",
+        ));
+    }
+    for (target, sample) in destination_scratch
+        .samples_mut()
+        .iter_mut()
+        .zip(source_scratch.samples().iter())
+    {
+        *target += *sample * gain;
+    }
+    Ok(())
+}
+
 /// Serialized description of one audio processing stage.
 ///
 /// The mixer is deliberately one level deep: its sources are restricted to generator
 /// stages ([`AudioSourceStage`]), so presets cannot nest mixers without bound.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioStage {
+    /// Sine oscillator generator.
     Sine {
+        /// Oscillator frequency in hertz.
         frequency: f32,
+        /// Peak amplitude.
         amplitude: f32,
     },
+    /// Deterministic white-noise generator.
     WhiteNoise {
+        /// Peak amplitude.
         amplitude: f32,
+        /// PRNG seed.
         seed: u64,
     },
+    /// Linear gain stage.
     Gain {
+        /// Linear gain multiplier.
         gain: f32,
     },
+    /// Stereo panner stage.
     Panner {
+        /// Pan position in `-1..=1`.
         pan: f32,
     },
+    /// Biquad filter stage.
     Biquad {
+        /// Filter response type.
         filter: BiquadType,
+        /// Cutoff or center frequency in hertz.
         frequency: f32,
+        /// Quality factor.
         q: f32,
+        /// Gain in decibels for shelf and peak filters.
         gain_db: f32,
     },
+    /// Spatializer stage.
     Spatial {
+        /// Listener position in metres.
         listener_position: [f32; 3],
+        /// Listener forward unit direction.
         listener_forward: [f32; 3],
+        /// Listener up unit direction.
         listener_up: [f32; 3],
+        /// Source position in metres.
         source_position: [f32; 3],
     },
+    /// Audio clip source.
     Clip {
+        /// Path to the WAV file.
         path: String,
+        /// Whether playback loops.
         looping: bool,
     },
+    /// Mixer of generator sources.
     Mixer {
+        /// Bounded generator sources with per-source gain.
         sources: Vec<AudioMixerSource>,
+    },
+    /// Declares a named submix bus routed to `parent` (or master when `parent` is `None`).
+    Bus {
+        /// Bus name.
+        name: String,
+        /// Optional parent bus name; `None` routes to master.
+        parent: Option<String>,
+        /// Linear bus gain.
+        gain: f32,
+        /// Whether the bus is muted.
+        muted: bool,
+        /// Whether the bus is soloed.
+        solo: bool,
+    },
+    /// Routes one non-bus stage to the named bus instead of the master chain.
+    BusSend {
+        /// Target bus name.
+        bus: String,
+        /// Stage routed to the bus.
+        stage: Box<AudioStage>,
     },
 }
 
 /// Source stage accepted inside an [`AudioStage::Mixer`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioSourceStage {
-    Sine { frequency: f32, amplitude: f32 },
-    WhiteNoise { amplitude: f32, seed: u64 },
-    Clip { path: String, looping: bool },
+    /// Sine oscillator generator.
+    Sine {
+        /// Oscillator frequency in hertz.
+        frequency: f32,
+        /// Peak amplitude.
+        amplitude: f32,
+    },
+    /// Deterministic white-noise generator.
+    WhiteNoise {
+        /// Peak amplitude.
+        amplitude: f32,
+        /// PRNG seed.
+        seed: u64,
+    },
+    /// Audio clip source.
+    Clip {
+        /// Path to the WAV file.
+        path: String,
+        /// Whether playback loops.
+        looping: bool,
+    },
 }
 
 /// One mixer input with its own linear gain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioMixerSource {
+    /// Generator stage of the mixer source.
     pub stage: AudioSourceStage,
+    /// Linear gain applied to the source.
     pub gain: f32,
 }
 
 /// Versioned, serializable audio graph preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioPreset {
+    /// Audio output specification.
     pub spec: AudioSpec,
+    /// Ordered list of processing stages.
     pub stages: Vec<AudioStage>,
 }
 
 const PRESET_SCHEMA_VERSION: u64 = 1;
+/// Maximum number of stages in one audio preset.
 pub const MAX_AUDIO_PRESET_STAGES: usize = 256;
+/// Maximum number of generator sources in one mixer stage.
 pub const MAX_AUDIO_MIXER_SOURCES: usize = 64;
+/// Maximum byte length of a clip path in a preset.
 pub const MAX_AUDIO_PRESET_PATH_LEN: usize = 1024;
+/// Maximum number of named buses in one audio graph/preset.
+pub const MAX_AUDIO_BUSES: usize = 32;
+/// Maximum nesting depth of bus-to-parent chains (top-level bus has depth 1).
+pub const MAX_AUDIO_BUS_DEPTH: usize = 8;
+/// Maximum byte length of a bus name (UTF-8).
+pub const MAX_AUDIO_BUS_NAME_LEN: usize = 64;
+/// Maximum linear bus send/gain level (0 dB is 1.0; values are non-negative).
+pub const MAX_AUDIO_BUS_GAIN: f32 = 64.0;
+
+struct BusGraphInfo {
+    parent: Vec<Option<usize>>,
+    /// Deepest-first deterministic processing order (depth descending, name ascending).
+    processing_order: Vec<usize>,
+    /// Parent-first deterministic declaration order (depth ascending, name ascending).
+    insertion_order: Vec<usize>,
+}
+
+fn validate_bus_name(name: &str) -> Result<(), AudioGraphError> {
+    if name.is_empty() || name.len() > MAX_AUDIO_BUS_NAME_LEN || name.chars().any(char::is_control)
+    {
+        return Err(AudioGraphError::InvalidBusName(name.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_bus_gain(gain: f32) -> Result<(), AudioGraphError> {
+    if !gain.is_finite() || gain < 0.0 || gain > MAX_AUDIO_BUS_GAIN {
+        return Err(AudioGraphError::InvalidBusGain(gain));
+    }
+    Ok(())
+}
+
+/// Validate a complete bus forest and compute deterministic traversal orders.
+///
+/// Errors are transactional: callers only mutate state after this succeeds.
+fn validate_bus_graph(buses: &[&AudioBus]) -> Result<BusGraphInfo, AudioGraphError> {
+    if buses.len() > MAX_AUDIO_BUSES {
+        return Err(AudioGraphError::TooManyBuses {
+            limit: MAX_AUDIO_BUSES,
+            found: buses.len(),
+        });
+    }
+    let mut names = std::collections::BTreeMap::new();
+    for (index, bus) in buses.iter().enumerate() {
+        validate_bus_name(&bus.name)?;
+        validate_bus_gain(bus.gain)?;
+        if names.insert(bus.name.as_str(), index).is_some() {
+            return Err(AudioGraphError::DuplicateBus(bus.name.clone()));
+        }
+    }
+    let mut parent = vec![None; buses.len()];
+    for (index, bus) in buses.iter().enumerate() {
+        if let Some(parent_name) = bus.parent.as_deref() {
+            let parent_index = names
+                .get(parent_name)
+                .copied()
+                .ok_or_else(|| AudioGraphError::UnknownBus(parent_name.to_owned()))?;
+            if parent_index == index {
+                return Err(AudioGraphError::BusCycle(format!(
+                    "{} -> {}",
+                    bus.name, bus.name
+                )));
+            }
+            parent[index] = Some(parent_index);
+        }
+    }
+    let mut depth = vec![0_usize; buses.len()];
+    for start in 0..buses.len() {
+        if depth[start] != 0 {
+            continue;
+        }
+        let mut path: Vec<usize> = Vec::new();
+        let mut current = Some(start);
+        while let Some(index) = current {
+            if depth[index] != 0 {
+                break;
+            }
+            if let Some(position) = path.iter().position(|&existing| existing == index) {
+                let mut cycle: Vec<&str> = path[position..]
+                    .iter()
+                    .map(|&item| buses[item].name.as_str())
+                    .collect();
+                if let Some(first) = cycle.first().copied() {
+                    cycle.push(first);
+                }
+                return Err(AudioGraphError::BusCycle(cycle.join(" -> ")));
+            }
+            path.push(index);
+            current = parent[index];
+        }
+        let base_depth = current
+            .and_then(|index| depth.get(index).copied())
+            .unwrap_or(0);
+        for (offset, &index) in path.iter().rev().enumerate() {
+            let value = base_depth + offset + 1;
+            if value > MAX_AUDIO_BUS_DEPTH {
+                return Err(AudioGraphError::BusDepthLimit {
+                    limit: MAX_AUDIO_BUS_DEPTH,
+                    depth: value,
+                });
+            }
+            depth[index] = value;
+        }
+    }
+    let mut processing_order: Vec<usize> = (0..buses.len()).collect();
+    processing_order.sort_by(|&left, &right| {
+        depth[right]
+            .cmp(&depth[left])
+            .then_with(|| buses[left].name.cmp(&buses[right].name))
+    });
+    let mut insertion_order: Vec<usize> = (0..buses.len()).collect();
+    insertion_order.sort_by(|&left, &right| {
+        depth[left]
+            .cmp(&depth[right])
+            .then_with(|| buses[left].name.cmp(&buses[right].name))
+    });
+    Ok(BusGraphInfo {
+        parent,
+        processing_order,
+        insertion_order,
+    })
+}
+
+fn collect_bus_declarations(stages: &[AudioStage]) -> Result<Vec<AudioBus>, AudioGraphError> {
+    let mut buses = Vec::new();
+    for stage in stages {
+        if let AudioStage::Bus {
+            name,
+            parent,
+            gain,
+            muted,
+            solo,
+        } = stage
+        {
+            buses.push(AudioBus {
+                name: name.clone(),
+                parent: parent.clone(),
+                gain: *gain,
+                muted: *muted,
+                solo: *solo,
+            });
+        }
+    }
+    if buses.len() > MAX_AUDIO_BUSES {
+        return Err(AudioGraphError::TooManyBuses {
+            limit: MAX_AUDIO_BUSES,
+            found: buses.len(),
+        });
+    }
+    Ok(buses)
+}
+
+fn validate_stage_bus_routes(
+    stages: &[AudioStage],
+    buses: &[AudioBus],
+) -> Result<(), AudioGraphError> {
+    for stage in stages {
+        if let AudioStage::BusSend { bus, stage } = stage {
+            match stage.as_ref() {
+                AudioStage::Bus { .. } | AudioStage::BusSend { .. } => {
+                    return Err(AudioGraphError::InvalidBusRoute(
+                        "вложенные шины внутри bus_send запрещены".into(),
+                    ));
+                }
+                _ => {}
+            }
+            if !buses.iter().any(|declared| declared.name == *bus) {
+                return Err(AudioGraphError::UnknownBus(bus.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_preset_buses(stages: &[AudioStage]) -> Result<Vec<AudioBus>, AudioGraphError> {
+    let buses = collect_bus_declarations(stages)?;
+    let descriptors: Vec<&AudioBus> = buses.iter().collect();
+    validate_bus_graph(&descriptors)?;
+    validate_stage_bus_routes(stages, &buses)?;
+    Ok(buses)
+}
+
+fn push_processor(
+    graph: &mut AudioGraph,
+    bus: Option<&str>,
+    processor: impl AudioProcessor + 'static,
+) -> Result<(), AudioGraphError> {
+    if let Some(name) = bus {
+        graph.push_to_bus(name, processor)
+    } else {
+        graph.push(processor);
+        Ok(())
+    }
+}
+
+fn build_stage_into(
+    graph: &mut AudioGraph,
+    stage: &AudioStage,
+    bus: Option<&str>,
+) -> Result<(), AudioGraphError> {
+    match stage {
+        AudioStage::Bus { .. } => Ok(()),
+        AudioStage::BusSend { bus: target, stage } => match stage.as_ref() {
+            AudioStage::Bus { .. } | AudioStage::BusSend { .. } => Err(
+                AudioGraphError::InvalidBusRoute("вложенные шины внутри bus_send запрещены".into()),
+            ),
+            inner => build_stage_into(graph, inner, Some(target)),
+        },
+        AudioStage::Sine {
+            frequency,
+            amplitude,
+        } => push_processor(graph, bus, SineOscillator::new(*frequency, *amplitude)?),
+        AudioStage::WhiteNoise { amplitude, seed } => {
+            push_processor(graph, bus, WhiteNoise::new(*amplitude, *seed)?)
+        }
+        AudioStage::Gain { gain } => push_processor(graph, bus, Gain::new(*gain)?),
+        AudioStage::Panner { pan } => push_processor(graph, bus, Panner::new(*pan)?),
+        AudioStage::Biquad {
+            filter,
+            frequency,
+            q,
+            gain_db,
+        } => push_processor(
+            graph,
+            bus,
+            BiquadProcessor::new(
+                *filter,
+                f64::from(*frequency),
+                f64::from(*q),
+                f64::from(*gain_db),
+            ),
+        ),
+        AudioStage::Spatial {
+            listener_position,
+            listener_forward,
+            listener_up,
+            source_position,
+        } => {
+            let mut spatializer = Spatializer::new();
+            spatializer.set_listener_position(*listener_position)?;
+            spatializer.set_listener_orientation(*listener_forward, *listener_up)?;
+            spatializer.set_source_position(*source_position)?;
+            push_processor(graph, bus, SpatialProcessor::new(spatializer))
+        }
+        AudioStage::Clip { path, looping } => {
+            let mut clip = AudioClipSource::from_wav(path)?;
+            clip.set_loop(*looping);
+            push_processor(graph, bus, clip)
+        }
+        AudioStage::Mixer { sources } => {
+            let mut mixer = MixerProcessor::new();
+            for source in sources {
+                match &source.stage {
+                    AudioSourceStage::Sine {
+                        frequency,
+                        amplitude,
+                    } => {
+                        mixer.add_source(
+                            SineOscillator::new(*frequency, *amplitude)?,
+                            source.gain,
+                        )?;
+                    }
+                    AudioSourceStage::WhiteNoise { amplitude, seed } => {
+                        mixer.add_source(WhiteNoise::new(*amplitude, *seed)?, source.gain)?;
+                    }
+                    AudioSourceStage::Clip { path, looping } => {
+                        let mut clip = AudioClipSource::from_wav(path)?;
+                        clip.set_loop(*looping);
+                        mixer.add_source(clip, source.gain)?;
+                    }
+                }
+            }
+            push_processor(graph, bus, mixer)
+        }
+    }
+}
 
 impl AudioPreset {
     /// Serialize the preset as pretty-printed JSON with `schema_version: 1`.
+    ///
+    /// Bus declarations/sends are additive stage kinds (`bus` and `bus_send`) in the same
+    /// schema version, so presets without buses keep their exact historical format.
     pub fn to_json(&self) -> Result<String, AudioGraphError> {
+        validate_preset_buses(&self.stages)?;
         let mut document = json::Value::object();
         insert_json(
             &mut document,
@@ -318,14 +1133,17 @@ impl AudioPreset {
             validate_stage_values(&stage, &context)?;
             stages.push(stage);
         }
+        validate_preset_buses(&stages)?;
         Ok(Self { spec, stages })
     }
 
+    /// Load and validate a preset from a JSON file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, AudioGraphError> {
         let text = std::fs::read_to_string(path)?;
         Self::from_json(&text)
     }
 
+    /// Serialize the preset to a JSON file.
     pub fn to_file(&self, path: impl AsRef<Path>) -> Result<(), AudioGraphError> {
         let text = self.to_json()?;
         std::fs::write(path, text)?;
@@ -344,83 +1162,19 @@ impl AudioPreset {
                 self.stages.len()
             )));
         }
-        let mut graph = AudioGraph::new(self.spec)?;
         for (index, stage) in self.stages.iter().enumerate() {
             let context = format!("stages[{index}]");
             validate_stage_values(stage, &context)?;
-            match stage {
-                AudioStage::Sine {
-                    frequency,
-                    amplitude,
-                } => {
-                    graph.push(SineOscillator::new(*frequency, *amplitude)?);
-                }
-                AudioStage::WhiteNoise { amplitude, seed } => {
-                    graph.push(WhiteNoise::new(*amplitude, *seed)?);
-                }
-                AudioStage::Gain { gain } => {
-                    graph.push(Gain::new(*gain)?);
-                }
-                AudioStage::Panner { pan } => {
-                    graph.push(Panner::new(*pan)?);
-                }
-                AudioStage::Biquad {
-                    filter,
-                    frequency,
-                    q,
-                    gain_db,
-                } => {
-                    graph.push(BiquadProcessor::new(
-                        *filter,
-                        f64::from(*frequency),
-                        f64::from(*q),
-                        f64::from(*gain_db),
-                    ));
-                }
-                AudioStage::Spatial {
-                    listener_position,
-                    listener_forward,
-                    listener_up,
-                    source_position,
-                } => {
-                    let mut spatializer = Spatializer::new();
-                    spatializer.set_listener_position(*listener_position)?;
-                    spatializer.set_listener_orientation(*listener_forward, *listener_up)?;
-                    spatializer.set_source_position(*source_position)?;
-                    graph.push(SpatialProcessor::new(spatializer));
-                }
-                AudioStage::Clip { path, looping } => {
-                    let mut clip = AudioClipSource::from_wav(path)?;
-                    clip.set_loop(*looping);
-                    graph.push(clip);
-                }
-                AudioStage::Mixer { sources } => {
-                    let mut mixer = MixerProcessor::new();
-                    for source in sources {
-                        match &source.stage {
-                            AudioSourceStage::Sine {
-                                frequency,
-                                amplitude,
-                            } => {
-                                mixer.add_source(
-                                    SineOscillator::new(*frequency, *amplitude)?,
-                                    source.gain,
-                                )?;
-                            }
-                            AudioSourceStage::WhiteNoise { amplitude, seed } => {
-                                mixer
-                                    .add_source(WhiteNoise::new(*amplitude, *seed)?, source.gain)?;
-                            }
-                            AudioSourceStage::Clip { path, looping } => {
-                                let mut clip = AudioClipSource::from_wav(path)?;
-                                clip.set_loop(*looping);
-                                mixer.add_source(clip, source.gain)?;
-                            }
-                        }
-                    }
-                    graph.push(mixer);
-                }
-            }
+        }
+        let buses = validate_preset_buses(&self.stages)?;
+        let descriptors: Vec<&AudioBus> = buses.iter().collect();
+        let info = validate_bus_graph(&descriptors)?;
+        let mut graph = AudioGraph::new(self.spec)?;
+        for index in info.insertion_order {
+            graph.add_bus(buses[index].clone())?;
+        }
+        for stage in &self.stages {
+            build_stage_into(&mut graph, stage, None)?;
         }
         graph.prepare()?;
         Ok(graph)
@@ -646,6 +1400,29 @@ fn stage_to_json(stage: &AudioStage) -> Result<json::Value, AudioGraphError> {
                 .collect::<Result<Vec<_>, _>>()?;
             insert_json(&mut object, "sources", json::Value::Array(sources))?;
         }
+        AudioStage::Bus {
+            name,
+            parent,
+            gain,
+            muted,
+            solo,
+        } => {
+            insert_json(&mut object, "type", json::Value::string("bus"))?;
+            insert_json(&mut object, "name", json::Value::string(name))?;
+            let parent_value = match parent {
+                Some(parent) => json::Value::string(parent),
+                None => json::Value::Null,
+            };
+            insert_json(&mut object, "parent", parent_value)?;
+            insert_json(&mut object, "gain", f32_json(*gain)?)?;
+            insert_json(&mut object, "muted", json::Value::Bool(*muted))?;
+            insert_json(&mut object, "solo", json::Value::Bool(*solo))?;
+        }
+        AudioStage::BusSend { bus, stage } => {
+            insert_json(&mut object, "type", json::Value::string("bus_send"))?;
+            insert_json(&mut object, "bus", json::Value::string(bus))?;
+            insert_json(&mut object, "stage", stage_to_json(stage)?)?;
+        }
     }
     Ok(object)
 }
@@ -730,6 +1507,20 @@ fn f32_from_json(value: &json::Value, context: &str) -> Result<f32, AudioGraphEr
 fn f32_field(value: &json::Value, key: &str, context: &str) -> Result<f32, AudioGraphError> {
     let field_value = field(value, key, context)?;
     f32_from_json(field_value, &format!("{context}.{key}"))
+}
+
+fn optional_string_field(
+    value: &json::Value,
+    key: &str,
+    context: &str,
+) -> Result<Option<String>, AudioGraphError> {
+    match field(value, key, context)? {
+        json::Value::Null => Ok(None),
+        json::Value::String(text) => Ok(Some(text.clone())),
+        _ => Err(serialization_error(format!(
+            "{context}.{key}: expected string or null"
+        ))),
+    }
 }
 
 fn point_field(value: &json::Value, key: &str, context: &str) -> Result<[f32; 3], AudioGraphError> {
@@ -886,9 +1677,46 @@ fn stage_from_json(value: &json::Value, context: &str) -> Result<AudioStage, Aud
             }
             Ok(AudioStage::Mixer { sources })
         }
+        "bus" => bus_declaration_from_json(value, context),
+        "bus_send" => bus_send_from_json(value, context),
         _ => Err(serialization_error(format!(
             "{context}: unknown stage type {kind}"
         ))),
+    }
+}
+
+fn bus_declaration_from_json(
+    value: &json::Value,
+    context: &str,
+) -> Result<AudioStage, AudioGraphError> {
+    expect_fields(
+        value,
+        &["type", "name", "parent", "gain", "muted", "solo"],
+        context,
+    )?;
+    Ok(AudioStage::Bus {
+        name: string_field(value, "name", context)?.to_owned(),
+        parent: optional_string_field(value, "parent", context)?,
+        gain: f32_field(value, "gain", context)?,
+        muted: bool_field(value, "muted", context)?,
+        solo: bool_field(value, "solo", context)?,
+    })
+}
+
+fn bus_send_from_json(value: &json::Value, context: &str) -> Result<AudioStage, AudioGraphError> {
+    expect_fields(value, &["type", "bus", "stage"], context)?;
+    let bus = string_field(value, "bus", context)?.to_owned();
+    let nested = stage_from_json(field(value, "stage", context)?, &format!("{context}.stage"))?;
+    match nested {
+        AudioStage::Bus { .. } | AudioStage::BusSend { .. } => {
+            Err(AudioGraphError::InvalidBusRoute(format!(
+                "{context}: nested bus stages are not allowed in bus_send"
+            )))
+        }
+        stage => Ok(AudioStage::BusSend {
+            bus,
+            stage: Box::new(stage),
+        }),
     }
 }
 
@@ -1017,6 +1845,36 @@ fn validate_stage_values(stage: &AudioStage, context: &str) -> Result<(), AudioG
             }
             Ok(())
         }
+        AudioStage::Bus { .. } | AudioStage::BusSend { .. } => {
+            validate_bus_stage_values(stage, context)
+        }
+    }
+}
+
+fn validate_bus_stage_values(stage: &AudioStage, context: &str) -> Result<(), AudioGraphError> {
+    match stage {
+        AudioStage::Bus {
+            name, parent, gain, ..
+        } => {
+            validate_bus_name(name)?;
+            validate_bus_gain(*gain)?;
+            if let Some(parent) = parent {
+                validate_bus_name(parent)?;
+            }
+            Ok(())
+        }
+        AudioStage::BusSend { bus, stage } => {
+            validate_bus_name(bus)?;
+            match stage.as_ref() {
+                AudioStage::Bus { .. } | AudioStage::BusSend { .. } => {
+                    Err(AudioGraphError::InvalidBusRoute(format!(
+                        "{context}: nested bus stages are not allowed in bus_send"
+                    )))
+                }
+                inner => validate_stage_values(inner, context),
+            }
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1680,5 +2538,749 @@ mod tests {
             panic!("expected clip path length error")
         };
         assert!(matches!(err, AudioGraphError::Preset(_)));
+    }
+
+    fn mono_spec() -> AudioSpec {
+        AudioSpec {
+            sample_rate: 8_000,
+            channels: 1,
+            block_size: 16,
+        }
+    }
+
+    fn bus(name: &str, parent: Option<&str>, gain: f32) -> AudioBus {
+        AudioBus {
+            name: name.to_owned(),
+            parent: parent.map(str::to_owned),
+            gain,
+            muted: false,
+            solo: false,
+        }
+    }
+
+    fn preset_json_with_stages(stages: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"spec":{{"sample_rate":8000,"channels":1,"block_size":16}},"stages":[{stages}]}}"#
+        )
+    }
+
+    #[test]
+    fn named_buses_route_nested_submixes_deterministically_with_master_chain() {
+        let mono = mono_spec();
+        let build_graph = |order: &[AudioBus]| -> AudioGraph {
+            let mut graph = AudioGraph::new(mono).unwrap();
+            for item in order {
+                graph.add_bus(item.clone()).unwrap();
+            }
+            graph
+                .push_to_bus("lead", SineOscillator::new(100.0, 1.0).unwrap())
+                .unwrap();
+            graph
+                .push_to_bus("sfx", SineOscillator::new(300.0, 1.0).unwrap())
+                .unwrap();
+            graph.push(Gain::new(0.5).unwrap());
+            graph.prepare().unwrap();
+            graph
+        };
+        let lead = bus("lead", Some("music"), 0.5);
+        let music = bus("music", None, 0.5);
+        let sfx = bus("sfx", None, 0.75);
+        let mut graph_a = build_graph(&[music.clone(), lead.clone(), sfx.clone()]);
+        let mut graph_b = build_graph(&[music, sfx, lead]);
+
+        assert_eq!(graph_a.bus_count(), 3);
+        assert_eq!(
+            graph_a.bus("lead").and_then(|item| item.parent.as_deref()),
+            Some("music")
+        );
+        assert!(graph_a.bus("missing").is_none());
+
+        // Frame 20: 100 Hz sine is +1 (lead: 1 * 0.5 * 0.5 = 0.25), 300 Hz sine is -1
+        // (sfx: -1 * 1 * 0.75 = -0.75), master gain 0.5 -> -0.25.
+        let asset_a = graph_a.render_to_asset(0.01).unwrap();
+        let asset_b = graph_b.render_to_asset(0.01).unwrap();
+        assert_eq!(asset_a.buffer().frames(), 80);
+        assert_eq!(asset_a.buffer().samples(), asset_b.buffer().samples());
+        let sample = asset_a.buffer().channel_sample(0, 20).unwrap();
+        assert!((sample + 0.25).abs() < 1.0e-4, "sample was {sample}");
+
+        graph_a.reset();
+        let second = graph_a.render_to_asset(0.01).unwrap();
+        assert_eq!(asset_a.buffer().samples(), second.buffer().samples());
+    }
+
+    #[test]
+    fn bus_mute_solo_and_routed_effect_chain_are_deterministic() {
+        let mono = mono_spec();
+        let mut graph = AudioGraph::new(mono).unwrap();
+        graph.add_bus(bus("a", None, 0.5)).unwrap();
+        graph.add_bus(bus("b", None, 0.25)).unwrap();
+        graph
+            .push_to_bus("a", SineOscillator::new(100.0, 1.0).unwrap())
+            .unwrap();
+        graph.push_to_bus("a", Gain::new(0.5).unwrap()).unwrap();
+        graph
+            .push_to_bus("b", SineOscillator::new(100.0, 1.0).unwrap())
+            .unwrap();
+        graph.prepare().unwrap();
+
+        let mut first = graph.render_to_asset(0.01).unwrap();
+        // a: 1 * 0.5 * 0.5 = 0.25, b: 1 * 0.25 = 0.25.
+        assert!((first.buffer().channel_sample(0, 20).unwrap() - 0.5).abs() < 1.0e-4);
+
+        graph.set_bus_muted("a", true).unwrap();
+        assert!(matches!(
+            graph.process_block(&mut AudioBuffer::new(mono, 16).unwrap()),
+            Err(AudioGraphError::NotPrepared)
+        ));
+        graph.prepare().unwrap();
+        graph.reset();
+        first = graph.render_to_asset(0.01).unwrap();
+        assert!((first.buffer().channel_sample(0, 20).unwrap() - 0.25).abs() < 1.0e-4);
+
+        // Solo a while it is muted: solo isolates a (muted wins) and silences b.
+        graph.set_bus_solo("a", true).unwrap();
+        graph.prepare().unwrap();
+        graph.reset();
+        first = graph.render_to_asset(0.01).unwrap();
+        assert!(first.buffer().channel_sample(0, 20).unwrap().abs() < 1.0e-6);
+
+        graph.set_bus_muted("a", false).unwrap();
+        graph.prepare().unwrap();
+        graph.reset();
+        first = graph.render_to_asset(0.01).unwrap();
+        assert!((first.buffer().channel_sample(0, 20).unwrap() - 0.25).abs() < 1.0e-4);
+
+        graph.set_bus_solo("b", true).unwrap();
+        graph.prepare().unwrap();
+        graph.reset();
+        first = graph.render_to_asset(0.01).unwrap();
+        assert!((first.buffer().channel_sample(0, 20).unwrap() - 0.5).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn bus_solo_parent_includes_child_and_muted_ancestor_silences_child() {
+        let mono = mono_spec();
+        let mut graph = AudioGraph::new(mono).unwrap();
+        graph.add_bus(bus("group", None, 1.0)).unwrap();
+        graph.add_bus(bus("child", Some("group"), 0.5)).unwrap();
+        graph.add_bus(bus("other", None, 1.0)).unwrap();
+        graph
+            .push_to_bus("child", SineOscillator::new(100.0, 1.0).unwrap())
+            .unwrap();
+        graph
+            .push_to_bus("other", SineOscillator::new(100.0, 1.0).unwrap())
+            .unwrap();
+        graph.prepare().unwrap();
+
+        let mut asset = graph.render_to_asset(0.01).unwrap();
+        assert!((asset.buffer().channel_sample(0, 20).unwrap() - 1.5).abs() < 1.0e-4);
+
+        graph.set_bus_solo("group", true).unwrap();
+        graph.prepare().unwrap();
+        graph.reset();
+        asset = graph.render_to_asset(0.01).unwrap();
+        assert!((asset.buffer().channel_sample(0, 20).unwrap() - 0.5).abs() < 1.0e-4);
+
+        graph.set_bus_solo("group", false).unwrap();
+        graph.set_bus_muted("group", true).unwrap();
+        graph.prepare().unwrap();
+        graph.reset();
+        asset = graph.render_to_asset(0.01).unwrap();
+        assert!((asset.buffer().channel_sample(0, 20).unwrap() - 1.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn bus_declarations_reject_invalid_names_gains_and_collisions() {
+        let mut graph = AudioGraph::new(mono_spec()).unwrap();
+        assert!(matches!(
+            graph.add_bus(bus("", None, 1.0)),
+            Err(AudioGraphError::InvalidBusName(_))
+        ));
+        let long_name = "b".repeat(MAX_AUDIO_BUS_NAME_LEN + 1);
+        assert!(matches!(
+            graph.add_bus(bus(&long_name, None, 1.0)),
+            Err(AudioGraphError::InvalidBusName(_))
+        ));
+        assert!(matches!(
+            graph.add_bus(bus("bad\nname", None, 1.0)),
+            Err(AudioGraphError::InvalidBusName(_))
+        ));
+        for invalid_gain in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.1,
+            MAX_AUDIO_BUS_GAIN + 1.0,
+        ] {
+            assert!(matches!(
+                graph.add_bus(bus("a", None, invalid_gain)),
+                Err(AudioGraphError::InvalidBusGain(_))
+            ));
+        }
+        assert_eq!(graph.bus_count(), 0);
+
+        graph.add_bus(bus("a", None, 1.0)).unwrap();
+        assert!(matches!(
+            graph.add_bus(bus("a", None, 0.5)),
+            Err(AudioGraphError::DuplicateBus(name)) if name == "a"
+        ));
+        assert!(matches!(
+            graph.add_bus(bus("child", Some("missing"), 1.0)),
+            Err(AudioGraphError::UnknownBus(name)) if name == "missing"
+        ));
+        assert!(matches!(
+            graph.add_bus(bus("self", Some("self"), 1.0)),
+            Err(AudioGraphError::BusCycle(_))
+        ));
+        assert_eq!(graph.bus_count(), 1);
+
+        assert!(matches!(
+            graph.push_to_bus("missing", Gain::new(1.0).unwrap()),
+            Err(AudioGraphError::UnknownBus(name)) if name == "missing"
+        ));
+        assert!(matches!(
+            graph.set_bus_gain("a", -1.0),
+            Err(AudioGraphError::InvalidBusGain(_))
+        ));
+        assert_eq!(graph.bus("a").map_or(0.0, |item| item.gain), 1.0);
+        assert!(matches!(
+            graph.set_bus_gain("missing", 1.0),
+            Err(AudioGraphError::UnknownBus(_))
+        ));
+        assert!(matches!(
+            graph.set_bus_muted("missing", true),
+            Err(AudioGraphError::UnknownBus(_))
+        ));
+        assert!(matches!(
+            graph.set_bus_solo("missing", true),
+            Err(AudioGraphError::UnknownBus(_))
+        ));
+
+        // A failed push_to_bus leaves an already prepared graph prepared.
+        graph.prepare().unwrap();
+        assert!(matches!(
+            graph.push_to_bus("missing", Gain::new(1.0).unwrap()),
+            Err(AudioGraphError::UnknownBus(_))
+        ));
+        let mut block = AudioBuffer::new(mono_spec(), 4).unwrap();
+        graph.process_block(&mut block).unwrap();
+    }
+
+    #[test]
+    fn bus_limits_reject_depth_and_count_overflow_transactionally() {
+        let mut chain = AudioGraph::new(mono_spec()).unwrap();
+        for index in 0..MAX_AUDIO_BUS_DEPTH {
+            let name = format!("b{index}");
+            let parent = if index == 0 {
+                None
+            } else {
+                Some(format!("b{}", index - 1))
+            };
+            chain
+                .add_bus(AudioBus {
+                    name,
+                    parent,
+                    gain: 1.0,
+                    muted: false,
+                    solo: false,
+                })
+                .unwrap();
+        }
+        let too_deep = AudioBus {
+            name: "too_deep".to_owned(),
+            parent: Some(format!("b{}", MAX_AUDIO_BUS_DEPTH - 1)),
+            gain: 1.0,
+            muted: false,
+            solo: false,
+        };
+        let err = chain.add_bus(too_deep).unwrap_err();
+        assert!(matches!(
+            err,
+            AudioGraphError::BusDepthLimit { limit, depth }
+                if limit == MAX_AUDIO_BUS_DEPTH && depth == MAX_AUDIO_BUS_DEPTH + 1
+        ));
+        assert_eq!(chain.bus_count(), MAX_AUDIO_BUS_DEPTH);
+        assert!(err
+            .to_string()
+            .chars()
+            .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+
+        let mut many = AudioGraph::new(mono_spec()).unwrap();
+        for index in 0..MAX_AUDIO_BUSES {
+            many.add_bus(bus(&format!("m{index}"), None, 1.0)).unwrap();
+        }
+        let err = many.add_bus(bus("overflow", None, 1.0)).unwrap_err();
+        assert!(matches!(
+            err,
+            AudioGraphError::TooManyBuses { limit, found }
+                if limit == MAX_AUDIO_BUSES && found == MAX_AUDIO_BUSES + 1
+        ));
+        assert_eq!(many.bus_count(), MAX_AUDIO_BUSES);
+    }
+
+    #[test]
+    fn preset_json_round_trips_buses_and_bus_sends() {
+        let preset = AudioPreset {
+            spec: mono_spec(),
+            stages: vec![
+                AudioStage::Bus {
+                    name: "music".into(),
+                    parent: None,
+                    gain: 0.8,
+                    muted: false,
+                    solo: false,
+                },
+                AudioStage::Bus {
+                    name: "lead".into(),
+                    parent: Some("music".into()),
+                    gain: 0.5,
+                    muted: true,
+                    solo: true,
+                },
+                AudioStage::BusSend {
+                    bus: "lead".into(),
+                    stage: Box::new(AudioStage::Sine {
+                        frequency: 440.0,
+                        amplitude: 0.4,
+                    }),
+                },
+                AudioStage::BusSend {
+                    bus: "music".into(),
+                    stage: Box::new(AudioStage::Mixer {
+                        sources: vec![AudioMixerSource {
+                            stage: AudioSourceStage::WhiteNoise {
+                                amplitude: 0.1,
+                                seed: 7,
+                            },
+                            gain: 0.5,
+                        }],
+                    }),
+                },
+            ],
+        };
+        let text = preset.to_json().unwrap();
+        assert!(text.contains("\"type\": \"bus\""));
+        assert!(text.contains("\"type\": \"bus_send\""));
+        let restored = AudioPreset::from_json(&text).unwrap();
+        assert_eq!(restored, preset);
+        assert_eq!(restored.to_json().unwrap(), text);
+    }
+
+    fn malformed_bus_json_cases() -> &'static [(&'static str, &'static str)] {
+        &[
+            (
+                "duplicate buses",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false,"solo":false},{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false,"solo":false}"#,
+            ),
+            (
+                "unknown parent",
+                r#"{"type":"bus","name":"a","parent":"missing","gain":1.0,"muted":false,"solo":false}"#,
+            ),
+            (
+                "self parent",
+                r#"{"type":"bus","name":"a","parent":"a","gain":1.0,"muted":false,"solo":false}"#,
+            ),
+            (
+                "two-bus cycle",
+                r#"{"type":"bus","name":"a","parent":"b","gain":1.0,"muted":false,"solo":false},{"type":"bus","name":"b","parent":"a","gain":1.0,"muted":false,"solo":false}"#,
+            ),
+            (
+                "unknown send bus",
+                r#"{"type":"bus_send","bus":"missing","stage":{"type":"sine","frequency":440,"amplitude":0.5}}"#,
+            ),
+            (
+                "nested bus_send",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false,"solo":false},{"type":"bus_send","bus":"a","stage":{"type":"bus_send","bus":"a","stage":{"type":"sine","frequency":440,"amplitude":0.5}}}"#,
+            ),
+            (
+                "bus_send wraps bus declaration",
+                r#"{"type":"bus_send","bus":"a","stage":{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false,"solo":false}}"#,
+            ),
+            (
+                "negative bus gain",
+                r#"{"type":"bus","name":"a","parent":null,"gain":-1.0,"muted":false,"solo":false}"#,
+            ),
+            (
+                "huge bus gain",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1000.0,"muted":false,"solo":false}"#,
+            ),
+            (
+                "non-finite bus gain",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1e999,"muted":false,"solo":false}"#,
+            ),
+            (
+                "parent wrong type",
+                r#"{"type":"bus","name":"a","parent":1,"gain":1.0,"muted":false,"solo":false}"#,
+            ),
+            (
+                "missing solo field",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false}"#,
+            ),
+            (
+                "extra bus field",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false,"solo":false,"extra":1}"#,
+            ),
+            (
+                "wrong muted type",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":1,"solo":false}"#,
+            ),
+            (
+                "bus_send missing stage",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false,"solo":false},{"type":"bus_send","bus":"a"}"#,
+            ),
+            (
+                "bus_send invalid inner stage",
+                r#"{"type":"bus","name":"a","parent":null,"gain":1.0,"muted":false,"solo":false},{"type":"bus_send","bus":"a","stage":{"type":"sine","frequency":-1.0,"amplitude":0.5}}"#,
+            ),
+        ]
+    }
+
+    #[test]
+    fn preset_json_rejects_malformed_limited_and_cyclic_buses() {
+        for (name, stages) in malformed_bus_json_cases() {
+            let text = preset_json_with_stages(stages);
+            assert!(
+                AudioPreset::from_json(&text).is_err(),
+                "preset parser accepted: {name}"
+            );
+        }
+        assert!(matches!(
+            AudioPreset::from_json(&preset_json_with_stages(
+                r#"{"type":"bus","name":"a","parent":"b","gain":1.0,"muted":false,"solo":false},{"type":"bus","name":"b","parent":"a","gain":1.0,"muted":false,"solo":false}"#
+            )),
+            Err(AudioGraphError::BusCycle(_))
+        ));
+        assert!(matches!(
+            AudioPreset::from_json(&preset_json_with_stages(
+                r#"{"type":"bus_send","bus":"missing","stage":{"type":"sine","frequency":440,"amplitude":0.5}}"#
+            )),
+            Err(AudioGraphError::UnknownBus(_))
+        ));
+
+        let mut declarations = Vec::new();
+        for index in 0..=MAX_AUDIO_BUSES {
+            declarations.push(format!(
+                r#"{{"type":"bus","name":"b{index}","parent":null,"gain":1.0,"muted":false,"solo":false}}"#
+            ));
+        }
+        let too_many = declarations.join(",");
+        assert!(matches!(
+            AudioPreset::from_json(&preset_json_with_stages(&too_many)),
+            Err(AudioGraphError::TooManyBuses { .. })
+        ));
+    }
+
+    #[test]
+    fn preset_programmatic_buses_reject_cycles_unknown_and_nested_sends() {
+        let cyclic = AudioPreset {
+            spec: mono_spec(),
+            stages: vec![
+                AudioStage::Bus {
+                    name: "a".into(),
+                    parent: Some("b".into()),
+                    gain: 1.0,
+                    muted: false,
+                    solo: false,
+                },
+                AudioStage::Bus {
+                    name: "b".into(),
+                    parent: Some("a".into()),
+                    gain: 1.0,
+                    muted: false,
+                    solo: false,
+                },
+            ],
+        };
+        assert!(matches!(cyclic.build(), Err(AudioGraphError::BusCycle(_))));
+        assert!(matches!(
+            cyclic.to_json(),
+            Err(AudioGraphError::BusCycle(_))
+        ));
+
+        let unknown_send = AudioPreset {
+            spec: mono_spec(),
+            stages: vec![AudioStage::BusSend {
+                bus: "missing".into(),
+                stage: Box::new(AudioStage::Gain { gain: 1.0 }),
+            }],
+        };
+        assert!(matches!(
+            unknown_send.build(),
+            Err(AudioGraphError::UnknownBus(_))
+        ));
+        assert!(matches!(
+            unknown_send.to_json(),
+            Err(AudioGraphError::UnknownBus(_))
+        ));
+
+        let nested = AudioPreset {
+            spec: mono_spec(),
+            stages: vec![AudioStage::BusSend {
+                bus: "a".into(),
+                stage: Box::new(AudioStage::Bus {
+                    name: "b".into(),
+                    parent: None,
+                    gain: 1.0,
+                    muted: false,
+                    solo: false,
+                }),
+            }],
+        };
+        assert!(matches!(
+            nested.build(),
+            Err(AudioGraphError::InvalidBusRoute(_))
+        ));
+        assert!(matches!(
+            nested.to_json(),
+            Err(AudioGraphError::InvalidBusRoute(_))
+        ));
+    }
+
+    #[test]
+    fn preset_build_renders_buses_and_writes_wav() {
+        let mono = mono_spec();
+        let preset = AudioPreset {
+            spec: mono,
+            stages: vec![
+                AudioStage::Bus {
+                    name: "music".into(),
+                    parent: None,
+                    gain: 0.5,
+                    muted: false,
+                    solo: false,
+                },
+                AudioStage::Bus {
+                    name: "lead".into(),
+                    parent: Some("music".into()),
+                    gain: 0.5,
+                    muted: false,
+                    solo: false,
+                },
+                AudioStage::Bus {
+                    name: "sfx".into(),
+                    parent: None,
+                    gain: 0.75,
+                    muted: false,
+                    solo: false,
+                },
+                AudioStage::BusSend {
+                    bus: "lead".into(),
+                    stage: Box::new(AudioStage::Sine {
+                        frequency: 100.0,
+                        amplitude: 1.0,
+                    }),
+                },
+                AudioStage::BusSend {
+                    bus: "sfx".into(),
+                    stage: Box::new(AudioStage::Sine {
+                        frequency: 300.0,
+                        amplitude: 1.0,
+                    }),
+                },
+            ],
+        };
+        let mut graph = preset.build().unwrap();
+        assert_eq!(graph.bus_count(), 3);
+        assert_eq!(
+            graph.bus("lead").and_then(|item| item.parent.as_deref()),
+            Some("music")
+        );
+        let asset = graph.render_to_asset(0.01).unwrap();
+        assert_eq!(asset.buffer().frames(), 80);
+        // lead: +1 * 0.5 * 0.5 = 0.25; sfx: -1 * 0.75 = -0.75; sum = -0.5.
+        assert!((asset.buffer().channel_sample(0, 20).unwrap() + 0.5).abs() < 1.0e-4);
+
+        let mut second_graph = preset.build().unwrap();
+        let second = second_graph.render_to_asset(0.01).unwrap();
+        assert_eq!(asset.buffer().samples(), second.buffer().samples());
+
+        let path = temp_path("wav");
+        let mut wav_graph = preset.build().unwrap();
+        wav_graph.render_to_wav(&path, 0.01).unwrap();
+        let loaded = AudioAsset::load_wav(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.buffer().frames(), 80);
+        assert_eq!(loaded.buffer().spec().sample_rate, mono.sample_rate);
+        assert_eq!(loaded.buffer().spec().channels, mono.channels);
+        for (actual, expected) in loaded
+            .buffer()
+            .samples()
+            .iter()
+            .zip(asset.buffer().samples())
+        {
+            assert!((actual - expected).abs() < 1.0e-5);
+        }
+
+        let empty = graph.render_to_asset(0.0).unwrap();
+        assert_eq!(empty.buffer().frames(), 0);
+    }
+
+    #[test]
+    fn bus_process_block_reports_invalid_blocks_and_plans_without_panicking() {
+        let mono = mono_spec();
+        let mut graph = AudioGraph::new(mono).unwrap();
+        graph.add_bus(bus("a", None, 1.0)).unwrap();
+        graph
+            .push_to_bus("a", SineOscillator::new(100.0, 1.0).unwrap())
+            .unwrap();
+        let mut ok = AudioBuffer::new(mono, 8).unwrap();
+        assert!(matches!(
+            graph.process_block(&mut ok),
+            Err(AudioGraphError::NotPrepared)
+        ));
+        graph.prepare().unwrap();
+
+        let mut oversized = AudioBuffer::new(mono, usize::from(mono.block_size) + 1).unwrap();
+        assert!(matches!(
+            graph.process_block(&mut oversized),
+            Err(AudioGraphError::BlockTooLarge { frames, max })
+                if frames == usize::from(mono.block_size) + 1
+                    && max == usize::from(mono.block_size)
+        ));
+        let mut wrong_spec = AudioBuffer::new(
+            AudioSpec {
+                channels: 2,
+                ..mono
+            },
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            graph.process_block(&mut wrong_spec),
+            Err(AudioGraphError::Node(AudioNodeError::SpecMismatch))
+        ));
+        graph.process_block(&mut ok).unwrap();
+        assert!(ok.samples().iter().any(|sample| *sample != 0.0));
+
+        let saved_plan = graph.bus_plan.take();
+        assert!(matches!(
+            graph.process_block(&mut ok),
+            Err(AudioGraphError::InvalidPlan(_))
+        ));
+        graph.bus_plan = saved_plan;
+        let saved_scratch = graph.buses[0].scratch.take();
+        assert!(matches!(
+            graph.process_block(&mut ok),
+            Err(AudioGraphError::InvalidPlan(_))
+        ));
+        graph.buses[0].scratch = saved_scratch;
+        let mut bad_plan = graph.bus_plan.take().unwrap();
+        bad_plan[0].bus = 99;
+        bad_plan[0].parent = Some(0);
+        graph.bus_plan = Some(bad_plan);
+        assert!(matches!(
+            graph.process_block(&mut ok),
+            Err(AudioGraphError::InvalidPlan(_))
+        ));
+    }
+
+    #[test]
+    fn bus_process_block_keeps_prepared_buffers_and_plan_stable() {
+        let mono = mono_spec();
+        let mut graph = AudioGraph::new(mono).unwrap();
+        graph.add_bus(bus("group", None, 0.5)).unwrap();
+        graph.add_bus(bus("voice", Some("group"), 0.5)).unwrap();
+        graph
+            .push_to_bus("voice", SineOscillator::new(100.0, 1.0).unwrap())
+            .unwrap();
+        graph.push_to_bus("group", Gain::new(0.5).unwrap()).unwrap();
+        graph.push(Gain::new(1.0).unwrap());
+        graph.prepare().unwrap();
+
+        let scratch_pointers = |graph: &AudioGraph| -> Vec<usize> {
+            graph
+                .buses
+                .iter()
+                .map(|runtime| runtime.scratch.as_ref().unwrap().samples().as_ptr() as usize)
+                .collect()
+        };
+        let pointers = scratch_pointers(&graph);
+        let plan_len = graph.bus_plan.as_ref().unwrap().len();
+        let processor_capacities: Vec<usize> = graph
+            .buses
+            .iter()
+            .map(|runtime| runtime.processors.capacity())
+            .collect();
+
+        let mut full = AudioBuffer::new(mono, 16).unwrap();
+        let mut tail = AudioBuffer::new(mono, 5).unwrap();
+        for _ in 0..8 {
+            full.clear();
+            graph.process_block(&mut full).unwrap();
+            assert_eq!(scratch_pointers(&graph), pointers);
+            assert_eq!(graph.bus_plan.as_ref().unwrap().len(), plan_len);
+            for runtime in &graph.buses {
+                let scratch = runtime.scratch.as_ref().unwrap();
+                assert_eq!(scratch.frames(), 16);
+                assert_eq!(scratch.samples().len(), 16);
+            }
+            tail.clear();
+            graph.process_block(&mut tail).unwrap();
+            assert_eq!(scratch_pointers(&graph), pointers);
+            assert_eq!(graph.bus_plan.as_ref().unwrap().len(), plan_len);
+            for runtime in &graph.buses {
+                let scratch = runtime.scratch.as_ref().unwrap();
+                assert_eq!(scratch.frames(), 5);
+                assert_eq!(scratch.samples().len(), 5);
+            }
+            for (runtime, capacity) in graph.buses.iter().zip(&processor_capacities) {
+                assert_eq!(runtime.processors.capacity(), *capacity);
+            }
+        }
+
+        graph.reset();
+        full.clear();
+        graph.process_block(&mut full).unwrap();
+        let first = full.samples().to_vec();
+        graph.reset();
+        full.clear();
+        graph.process_block(&mut full).unwrap();
+        assert_eq!(full.samples(), first.as_slice());
+        assert!(first.iter().any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn max_depth_bus_chain_mixes_and_smoke_processes_many_blocks() {
+        let mono = mono_spec();
+        let mut graph = AudioGraph::new(mono).unwrap();
+        for index in 0..MAX_AUDIO_BUS_DEPTH {
+            let parent = if index == 0 {
+                None
+            } else {
+                Some(format!("b{}", index - 1))
+            };
+            graph
+                .add_bus(AudioBus {
+                    name: format!("b{index}"),
+                    parent,
+                    gain: 0.5,
+                    muted: false,
+                    solo: false,
+                })
+                .unwrap();
+        }
+        let deepest = format!("b{}", MAX_AUDIO_BUS_DEPTH - 1);
+        graph
+            .push_to_bus(&deepest, SineOscillator::new(100.0, 1.0).unwrap())
+            .unwrap();
+        graph.prepare().unwrap();
+        assert_eq!(graph.bus_count(), MAX_AUDIO_BUS_DEPTH);
+
+        let mut expected = 1.0_f32;
+        for _ in 0..MAX_AUDIO_BUS_DEPTH {
+            expected *= 0.5;
+        }
+        let asset = graph.render_to_asset(0.01).unwrap();
+        let sample = asset.buffer().channel_sample(0, 20).unwrap();
+        assert!((sample - expected).abs() < 1.0e-5, "sample was {sample}");
+
+        graph.reset();
+        let mut block = AudioBuffer::new(mono, 16).unwrap();
+        for _ in 0..256 {
+            block.clear();
+            graph.process_block(&mut block).unwrap();
+            assert!(block.samples().iter().all(|sample| sample.is_finite()));
+        }
     }
 }

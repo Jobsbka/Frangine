@@ -22,13 +22,21 @@ use crate::json::{self, Value as JsonValue};
 /// Identifies which draw-list budget was exceeded.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum UiLimitKind {
+    /// Batch count limit.
     Batches,
+    /// Vertices per batch limit.
     VerticesPerBatch,
+    /// Indices per batch limit.
     IndicesPerBatch,
+    /// Total vertex limit.
     TotalVertices,
+    /// Total index limit.
     TotalIndices,
+    /// Texture count limit.
     Textures,
+    /// Widget count limit.
     Widgets,
+    /// Layer count limit.
     Layers,
 }
 
@@ -36,17 +44,31 @@ pub enum UiLimitKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiError {
     /// A floating-point value was NaN or infinite where a finite value is required.
-    NonFiniteValue { context: &'static str },
+    NonFiniteValue {
+        /// Name of the operation or field that received the value.
+        context: &'static str,
+    },
     /// A rectangle, quad, or other geometric value failed validation.
-    InvalidGeometry { context: &'static str },
+    InvalidGeometry {
+        /// Name of the invalid geometry operation.
+        context: &'static str,
+    },
     /// A numeric range was empty, negative, or otherwise unusable.
-    InvalidRange { context: &'static str, value: f32 },
+    InvalidRange {
+        /// Name of the range operation or field.
+        context: &'static str,
+        /// Invalid range value.
+        value: f32,
+    },
     /// Checked integer arithmetic overflowed.
     ArithmeticOverflow(&'static str),
     /// A draw-list or routing budget was exceeded.
     LimitExceeded {
+        /// Kind of limit that was exceeded.
         kind: UiLimitKind,
+        /// Requested count.
         requested: usize,
+        /// Configured maximum count.
         limit: usize,
     },
     /// [`IdStack::pop`](crate::ui_core::IdStack::pop) was called on the stack root.
@@ -61,7 +83,9 @@ pub enum UiError {
     DuplicateLayer(LayerId),
     /// A frame operation was attempted outside the `begin`/`end` frame lifecycle.
     InvalidFrameState {
+        /// Expected frame lifecycle state.
         expected: &'static str,
+        /// Actual frame lifecycle state.
         actual: &'static str,
     },
     /// Theme serialization or deserialization failed.
@@ -1311,93 +1335,176 @@ impl BitAnd for Modifiers {
 pub enum KeyCode {
     /// Letter keys.
     KeyA,
+    /// Letter B key.
     KeyB,
+    /// Letter C key.
     KeyC,
+    /// Letter D key.
     KeyD,
+    /// Letter E key.
     KeyE,
+    /// Letter F key.
     KeyF,
+    /// Letter G key.
     KeyG,
+    /// Letter H key.
     KeyH,
+    /// Letter I key.
     KeyI,
+    /// Letter J key.
     KeyJ,
+    /// Letter K key.
     KeyK,
+    /// Letter L key.
     KeyL,
+    /// Letter M key.
     KeyM,
+    /// Letter N key.
     KeyN,
+    /// Letter O key.
     KeyO,
+    /// Letter P key.
     KeyP,
+    /// Letter Q key.
     KeyQ,
+    /// Letter R key.
     KeyR,
+    /// Letter S key.
     KeyS,
+    /// Letter T key.
     KeyT,
+    /// Letter U key.
     KeyU,
+    /// Letter V key.
     KeyV,
+    /// Letter W key.
     KeyW,
+    /// Letter X key.
     KeyX,
+    /// Letter Y key.
     KeyY,
+    /// Letter Z key.
     KeyZ,
     /// Digit keys.
+    /// Digit 0 key.
     Digit0,
+    /// Digit 1 key.
     Digit1,
+    /// Digit 2 key.
     Digit2,
+    /// Digit 3 key.
     Digit3,
+    /// Digit 4 key.
     Digit4,
+    /// Digit 5 key.
     Digit5,
+    /// Digit 6 key.
     Digit6,
+    /// Digit 7 key.
     Digit7,
+    /// Digit 8 key.
     Digit8,
+    /// Digit 9 key.
     Digit9,
     /// Navigation.
+    /// Up arrow key.
     ArrowUp,
+    /// Down arrow key.
     ArrowDown,
+    /// Left arrow key.
     ArrowLeft,
+    /// Right arrow key.
     ArrowRight,
+    /// Tab key.
     Tab,
+    /// Enter key.
     Enter,
+    /// Escape key.
     Escape,
+    /// Space bar key.
     Space,
+    /// Backspace key.
     Backspace,
+    /// Delete key.
     Delete,
+    /// Insert key.
     Insert,
+    /// Home key.
     Home,
+    /// End key.
     End,
+    /// Page up key.
     PageUp,
+    /// Page down key.
     PageDown,
     /// Function keys.
+    /// Function key F1.
     F1,
+    /// Function key F2.
     F2,
+    /// Function key F3.
     F3,
+    /// Function key F4.
     F4,
+    /// Function key F5.
     F5,
+    /// Function key F6.
     F6,
+    /// Function key F7.
     F7,
+    /// Function key F8.
     F8,
+    /// Function key F9.
     F9,
+    /// Function key F10.
     F10,
+    /// Function key F11.
     F11,
+    /// Function key F12.
     F12,
     /// Punctuation.
+    /// Comma key.
     Comma,
+    /// Period key.
     Period,
+    /// Slash key.
     Slash,
+    /// Backslash key.
     Backslash,
+    /// Semicolon key.
     Semicolon,
+    /// Quote key.
     Quote,
+    /// Left bracket key.
     BracketLeft,
+    /// Right bracket key.
     BracketRight,
+    /// Minus key.
     Minus,
+    /// Equal sign key.
     Equal,
+    /// Grave accent key.
     Grave,
     /// Modifier keys.
+    /// Caps Lock key.
     CapsLock,
+    /// Left Shift key.
     ShiftLeft,
+    /// Right Shift key.
     ShiftRight,
+    /// Left Control key.
     CtrlLeft,
+    /// Right Control key.
     CtrlRight,
+    /// Left Alt key.
     AltLeft,
+    /// Right Alt key.
     AltRight,
+    /// Left Meta/Super key.
     MetaLeft,
+    /// Right Meta/Super key.
     MetaRight,
+    /// Context menu key.
     ContextMenu,
     /// Backend-specific key code.
     Other(u32),
@@ -4028,14 +4135,16 @@ impl UiMemory {
         updated.last_position = position;
         updated.offset = position - drag.start_position;
         updated.distance = updated.offset.length();
+        let mut just_started = false;
         if !updated.started && updated.distance >= threshold {
             updated.started = true;
+            just_started = true;
         }
         self.drag = Some(updated);
         if let Some(state) = self.widgets.get_mut(&drag.widget) {
             state.drag = Some(updated);
         }
-        Ok(updated.started)
+        Ok(just_started)
     }
 
     /// End the drag for `pointer`, if it owns the active drag.
@@ -5055,7 +5164,14 @@ impl UiDrawList {
     /// Nested clips accumulate by intersection; [`UiDrawList::pop_clip`] restores the
     /// previous effective clip.
     pub fn push_clip(&mut self, clip: ClipRect) -> Result<(), UiError> {
+        const MAX_CLIP_DEPTH: usize = 256;
         clip.validate()?;
+        let next_depth = self.clip_stack.len().saturating_add(1);
+        if next_depth > MAX_CLIP_DEPTH {
+            return Err(UiError::InvalidGeometry {
+                context: "clip stack depth limit exceeded",
+            });
+        }
         let effective = match self.clip_stack.last().copied() {
             Some(current) => current.intersection(clip),
             None => clip,
@@ -5495,6 +5611,7 @@ impl UiRouter {
         if self.layers.contains_key(&id) {
             return Err(UiError::DuplicateLayer(id));
         }
+        UiLimits::DEFAULT.check_layers(self.layers.len().saturating_add(1))?;
         let layer = Layer { id, order, modal };
         self.layers.insert(id, layer);
         Ok(())
@@ -5540,8 +5657,18 @@ impl UiRouter {
             .filter(|pointer| input.pointer(*pointer).is_none())
             .collect();
         for pointer in stale {
-            let _ = memory.remove_capture(pointer);
+            if let Some(capture) = memory.remove_capture(pointer) {
+                memory.mark_captured(capture.widget, false);
+                if memory.pressed() == Some(capture.widget) {
+                    memory.set_pressed(None);
+                }
+                let _ = memory.end_drag(pointer);
+            }
         }
+        self.summary.hovered = memory.hovered();
+        self.summary.pressed = memory.pressed();
+        self.summary.focused = memory.focused();
+        self.summary.drag = memory.drag().map(|drag| drag.widget);
         Ok(())
     }
 
@@ -5555,6 +5682,7 @@ impl UiRouter {
         flags: WidgetFlags,
     ) -> Result<(), UiError> {
         rect.validate()?;
+        UiLimits::DEFAULT.check_widgets(self.widgets.len().saturating_add(1))?;
         let layer = self
             .layers
             .get(&layer_id)
@@ -5726,6 +5854,13 @@ impl UiRouter {
         self.modifiers = modifiers;
         match self.hit_test(position) {
             HitResult::Hit(id) => {
+                if let Some(previous) = memory.remove_capture(pointer) {
+                    memory.mark_captured(previous.widget, false);
+                    if memory.pressed() == Some(previous.widget) {
+                        memory.set_pressed(None);
+                    }
+                    let _ = memory.end_drag(pointer);
+                }
                 let focusable = self.widget_has_flag(id, WidgetFlags::FOCUSABLE);
                 let draggable = self.widget_has_flag(id, WidgetFlags::DRAGGABLE);
                 memory.set_hovered(Some(id));
@@ -5770,18 +5905,23 @@ impl UiRouter {
             .or_default()
             .remove(button);
         self.modifiers = modifiers;
-        if let Some(capture) = memory.remove_capture(pointer) {
-            let widget = capture.widget;
-            memory.set_pressed(None);
-            memory.mark_captured(widget, false);
-            let _ = memory.end_drag(pointer);
-            if capture.button == button
-                && self
+        if let Some(capture) = memory.capture(pointer) {
+            if capture.button == button {
+                let capture = memory.remove_capture(pointer).unwrap_or(capture);
+                let widget = capture.widget;
+                memory.set_pressed(None);
+                memory.mark_captured(widget, false);
+                let _ = memory.end_drag(pointer);
+                if self
                     .widget_rect(widget)
                     .is_some_and(|rect| rect.contains(position))
-            {
-                self.summary.clicked = Some(widget);
-                self.summary.clicks.push(widget);
+                {
+                    self.summary.clicked = Some(widget);
+                    self.summary.clicks.push(widget);
+                }
+            } else {
+                // Different button released: keep capture/drag owned by original button.
+                return self.hover_at(memory, position);
             }
         }
         self.hover_at(memory, position)
@@ -5900,6 +6040,9 @@ impl UiRouter {
     }
 
     fn hit_test(&self, point: Vec2) -> HitResult {
+        if !point.is_finite() {
+            return HitResult::Empty;
+        }
         let modal = self.modal_order();
         let mut best: Option<&HitWidget> = None;
         for widget in &self.widgets {
@@ -5934,6 +6077,9 @@ impl UiRouter {
     }
 
     fn topmost_scrollable_at(&self, point: Vec2) -> HitResult {
+        if !point.is_finite() {
+            return HitResult::Empty;
+        }
         let modal = self.modal_order();
         let mut best: Option<&HitWidget> = None;
         for widget in &self.widgets {
@@ -7721,5 +7867,247 @@ mod tests {
         assert_eq!(restored.spacing.padding.left, theme.spacing.padding.left);
         assert_eq!(restored.radii.pill, theme.radii.pill);
         assert_eq!(restored.text.line_height, theme.text.line_height);
+    }
+
+    #[test]
+    fn clip_stack_nests_intersects_and_limits_depth() {
+        let mut list = UiDrawList::new();
+        let outer = ClipRect::new(Rect::new(Vec2::new(0.0, 0.0), Vec2::new(100.0, 100.0)).unwrap())
+            .unwrap();
+        let inner = ClipRect::new(Rect::new(Vec2::new(20.0, 30.0), Vec2::new(80.0, 90.0)).unwrap())
+            .unwrap();
+        list.push_clip(outer).unwrap();
+        list.push_clip(inner).unwrap();
+        assert_eq!(
+            list.current_clip().unwrap().rect().min,
+            Vec2::new(20.0, 30.0)
+        );
+        assert_eq!(
+            list.current_clip().unwrap().rect().max,
+            Vec2::new(80.0, 90.0)
+        );
+        let popped = list.pop_clip().unwrap();
+        assert_eq!(popped.rect().min, Vec2::new(20.0, 30.0));
+        assert_eq!(list.current_clip().unwrap().rect().min, Vec2::new(0.0, 0.0));
+
+        list.clear();
+        for _ in 0..256 {
+            list.push_clip(outer).unwrap();
+        }
+        let err = list.push_clip(outer).unwrap_err();
+        assert!(
+            matches!(err, UiError::InvalidGeometry { context } if context.contains("clip stack depth"))
+        );
+    }
+
+    #[test]
+    fn input_routing_is_deterministic_for_hover_capture_drag_scroll_and_focus() {
+        let mut memory = UiMemory::new();
+        let mut router = UiRouter::new();
+        let a = UiId::named("a");
+        let b = UiId::named("b");
+        let scroll = UiId::named("scroll");
+        let rect = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(50.0, 50.0)).unwrap();
+        let scroll_rect = Rect::new(Vec2::new(100.0, 0.0), Vec2::new(200.0, 100.0)).unwrap();
+
+        let input = UiInput::new(Vec2::new(400.0, 300.0), 1.0).unwrap();
+        router.begin_frame(&mut memory, &input).unwrap();
+        router
+            .register(
+                &mut memory,
+                a,
+                rect,
+                LayerId::CONTENT,
+                WidgetFlags::HOVERABLE
+                    | WidgetFlags::CLICKABLE
+                    | WidgetFlags::FOCUSABLE
+                    | WidgetFlags::DRAGGABLE,
+            )
+            .unwrap();
+        router
+            .register(
+                &mut memory,
+                b,
+                Rect::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0)).unwrap(),
+                LayerId::PANEL,
+                WidgetFlags::HOVERABLE | WidgetFlags::CLICKABLE | WidgetFlags::FOCUSABLE,
+            )
+            .unwrap();
+        router
+            .register(
+                &mut memory,
+                scroll,
+                scroll_rect,
+                LayerId::CONTENT,
+                WidgetFlags::HOVERABLE | WidgetFlags::SCROLLABLE,
+            )
+            .unwrap();
+        memory
+            .set_scroll_extent(scroll, Vec2::new(0.0, 100.0))
+            .unwrap();
+
+        let mut input = UiInput::new(Vec2::new(400.0, 300.0), 1.0).unwrap();
+        input
+            .push_event(UiEvent::PointerMoved {
+                pointer: PointerId::MOUSE,
+                position: Vec2::new(5.0, 5.0),
+            })
+            .unwrap();
+        let s = router.dispatch(&mut memory, &input).unwrap();
+        assert_eq!(s.hovered, Some(b));
+
+        let mut input = UiInput::new(Vec2::new(400.0, 300.0), 1.0).unwrap();
+        input
+            .push_event(UiEvent::PointerDown {
+                pointer: PointerId::MOUSE,
+                position: Vec2::new(5.0, 5.0),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            })
+            .unwrap();
+        input
+            .push_event(UiEvent::PointerMoved {
+                pointer: PointerId::MOUSE,
+                position: Vec2::new(30.0, 5.0),
+            })
+            .unwrap();
+        input
+            .push_event(UiEvent::PointerUp {
+                pointer: PointerId::MOUSE,
+                position: Vec2::new(30.0, 5.0),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            })
+            .unwrap();
+        let s = router.dispatch(&mut memory, &input).unwrap();
+        assert_eq!(s.focused, Some(b));
+        assert_eq!(s.clicked, None); // moved outside b before release
+        assert!(memory.drag().is_none());
+        assert_eq!(memory.hovered(), Some(a));
+
+        let mut input = UiInput::new(Vec2::new(400.0, 300.0), 1.0).unwrap();
+        input
+            .push_event(UiEvent::Wheel {
+                pointer: PointerId::MOUSE,
+                position: Vec2::new(150.0, 10.0),
+                delta: Vec2::new(0.0, 20.0),
+                modifiers: Modifiers::empty(),
+            })
+            .unwrap();
+        let s = router.dispatch(&mut memory, &input).unwrap();
+        assert_eq!(s.scrolled, Some(scroll));
+        assert_eq!(memory.scroll_offset(scroll), Vec2::new(0.0, 20.0));
+    }
+
+    #[test]
+    fn rejects_invalid_routing_inputs_and_enforces_widget_limit() {
+        let mut input = UiInput::new(Vec2::new(100.0, 100.0), 1.0).unwrap();
+        let err = input
+            .push_event(UiEvent::PointerMoved {
+                pointer: PointerId::MOUSE,
+                position: Vec2::new(f32::NAN, 0.0),
+            })
+            .unwrap_err();
+        assert!(matches!(err, UiError::NonFiniteValue { .. }));
+
+        let mut memory = UiMemory::new();
+        let mut router = UiRouter::new();
+        let input = UiInput::new(Vec2::new(100.0, 100.0), 1.0).unwrap();
+        router.begin_frame(&mut memory, &input).unwrap();
+        let err = router
+            .register(
+                &mut memory,
+                UiId::named("bad"),
+                Rect {
+                    min: Vec2::new(0.0, 0.0),
+                    max: Vec2::new(-1.0, 1.0),
+                },
+                LayerId::CONTENT,
+                WidgetFlags::HOVERABLE,
+            )
+            .unwrap_err();
+        assert!(matches!(err, UiError::InvalidGeometry { .. }));
+
+        let mut router = UiRouter::new();
+        let mut memory = UiMemory::new();
+        let input = UiInput::new(Vec2::new(100.0, 100.0), 1.0).unwrap();
+        router.begin_frame(&mut memory, &input).unwrap();
+        for i in 0..UiLimits::DEFAULT.max_widgets {
+            let id = UiId::derive(UiId::ROOT, i as u64 + 1);
+            router
+                .register(
+                    &mut memory,
+                    id,
+                    Rect::new(Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)).unwrap(),
+                    LayerId::CONTENT,
+                    WidgetFlags::HOVERABLE,
+                )
+                .unwrap();
+        }
+        let err = router
+            .register(
+                &mut memory,
+                UiId::named("overflow"),
+                Rect::new(Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)).unwrap(),
+                LayerId::CONTENT,
+                WidgetFlags::HOVERABLE,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            UiError::LimitExceeded {
+                kind: UiLimitKind::Widgets,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn routing_benchmark_smoke() {
+        let mut memory = UiMemory::new();
+        let mut router = UiRouter::new();
+        let input = UiInput::new(Vec2::new(400.0, 300.0), 1.0).unwrap();
+        router.begin_frame(&mut memory, &input).unwrap();
+        for i in 0..256u64 {
+            let id = UiId::derive(UiId::ROOT, i + 1);
+            let x = (i % 16) as f32 * 20.0;
+            let y = (i / 16) as f32 * 20.0;
+            router
+                .register(
+                    &mut memory,
+                    id,
+                    Rect::new(Vec2::new(x, y), Vec2::new(x + 19.0, y + 19.0)).unwrap(),
+                    LayerId::CONTENT,
+                    WidgetFlags::HOVERABLE
+                        | WidgetFlags::CLICKABLE
+                        | WidgetFlags::FOCUSABLE
+                        | WidgetFlags::SCROLLABLE,
+                )
+                .unwrap();
+            memory.set_scroll_extent(id, Vec2::new(0.0, 10.0)).unwrap();
+        }
+        let mut input = UiInput::new(Vec2::new(400.0, 300.0), 1.0).unwrap();
+        for i in 0..100u32 {
+            let p = Vec2::new((i % 320) as f32, ((i * 3) % 160) as f32);
+            input
+                .push_event(UiEvent::PointerMoved {
+                    pointer: PointerId::MOUSE,
+                    position: p,
+                })
+                .unwrap();
+            input
+                .push_event(UiEvent::Wheel {
+                    pointer: PointerId::MOUSE,
+                    position: p,
+                    delta: Vec2::new(0.0, 1.0),
+                    modifiers: Modifiers::empty(),
+                })
+                .unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        let summary = router.dispatch(&mut memory, &input).unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(summary.events, 200);
+        assert!(dt.as_secs() < 5, "routing smoke too slow: {dt:?}");
     }
 }

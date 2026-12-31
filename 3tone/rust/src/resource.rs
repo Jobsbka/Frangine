@@ -3,29 +3,39 @@
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// Generational handle identifying a live arena slot.
 pub struct ResourceHandle {
     slot: u32,
     generation: u32,
 }
 impl ResourceHandle {
     #[must_use]
+    /// Return the slot index.
     pub const fn slot(self) -> u32 {
         self.slot
     }
     #[must_use]
+    /// Return the slot generation.
     pub const fn generation(self) -> u32 {
         self.generation
     }
     #[must_use]
+    /// Pack slot and generation into a raw 64-bit identifier.
     pub const fn to_raw(self) -> u64 {
         ((self.generation as u64) << 32) | self.slot as u64
     }
 }
 
 #[derive(Debug)]
+/// Errors produced by resource arena operations.
 pub enum ResourceError {
+    /// Arena slot capacity is exhausted.
     CapacityExceeded,
-    GenerationExhausted { slot: u32 },
+    /// Generation counter for the slot is exhausted.
+    GenerationExhausted {
+        /// Slot whose generation counter is exhausted.
+        slot: u32,
+    },
 }
 
 impl fmt::Display for ResourceError {
@@ -63,24 +73,35 @@ impl<T> Default for ResourceArena<T> {
 }
 impl<T> ResourceArena<T> {
     #[must_use]
+    /// Create an empty resource arena.
     pub fn new() -> Self {
         Self::default()
     }
     #[must_use]
+    /// Number of live resources.
     pub fn len(&self) -> usize {
         self.live
     }
     #[must_use]
+    /// Whether the arena has no live resources.
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
 
+    /// Insert a resource and return its generational handle.
     pub fn insert(&mut self, value: T) -> Result<ResourceHandle, ResourceError> {
         if let Some(slot_index) = self.free.pop() {
-            let slot = &mut self.slots[slot_index as usize];
+            let index = usize::try_from(slot_index).map_err(|_| ResourceError::CapacityExceeded)?;
+            let slot = self
+                .slots
+                .get_mut(index)
+                .ok_or(ResourceError::CapacityExceeded)?;
             debug_assert!(slot.value.is_none(), "free slot must not contain a value");
             slot.value = Some(value);
-            self.live += 1;
+            self.live = self
+                .live
+                .checked_add(1)
+                .ok_or(ResourceError::CapacityExceeded)?;
             return Ok(ResourceHandle {
                 slot: slot_index,
                 generation: slot.generation,
@@ -92,7 +113,10 @@ impl<T> ResourceArena<T> {
             generation: 1,
             value: Some(value),
         });
-        self.live += 1;
+        self.live = self
+            .live
+            .checked_add(1)
+            .ok_or(ResourceError::CapacityExceeded)?;
         Ok(ResourceHandle {
             slot: slot_index,
             generation: 1,
@@ -100,6 +124,7 @@ impl<T> ResourceArena<T> {
     }
 
     #[must_use]
+    /// Resolve a handle to a shared reference, or `None` if stale.
     pub fn get(&self, handle: ResourceHandle) -> Option<&T> {
         self.slots
             .get(handle.slot as usize)
@@ -107,6 +132,7 @@ impl<T> ResourceArena<T> {
             .value
             .as_ref()
     }
+    /// Resolve a handle to a mutable reference, or `None` if stale.
     pub fn get_mut(&mut self, handle: ResourceHandle) -> Option<&mut T> {
         self.slots
             .get_mut(handle.slot as usize)
@@ -134,6 +160,7 @@ impl<T> ResourceArena<T> {
         self.free.push(handle.slot);
         Ok(value)
     }
+    /// Iterate live resources with their handles in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (ResourceHandle, &T)> {
         self.slots.iter().enumerate().filter_map(|(index, slot)| {
             slot.value.as_ref().map(|value| {

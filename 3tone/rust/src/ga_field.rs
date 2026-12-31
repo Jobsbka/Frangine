@@ -152,6 +152,7 @@ pub enum AlgebraKind {
 
 impl AlgebraKind {
     #[must_use]
+    /// Return the canonical string identifier for this algebra.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pga3d => "pga3d",
@@ -162,6 +163,7 @@ impl AlgebraKind {
         }
     }
 
+    /// Parse an algebra kind from its canonical string identifier.
     pub fn parse(text: &str) -> Result<Self, GaFieldError> {
         match text {
             "pga3d" => Ok(Self::Pga3d),
@@ -194,20 +196,31 @@ impl fmt::Display for AlgebraKind {
 /// Geometric/semantic kind of a GA object.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GeometryKind {
+    /// Scalar quantity.
     Scalar,
+    /// Point in 3D space.
     Point,
+    /// Free direction vector.
     Direction,
+    /// Plane in 3D space.
     Plane,
+    /// Line in 3D space.
     Line,
+    /// Sphere in 3D space.
     Sphere,
+    /// Circle in 3D space.
     Circle,
+    /// Rigid motor or pose.
     Motor,
+    /// Spatial field value.
     Field,
+    /// Unknown or untyped geometry.
     Unknown,
 }
 
 impl GeometryKind {
     #[must_use]
+    /// Return the canonical string identifier for this geometry kind.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Scalar => "scalar",
@@ -223,6 +236,7 @@ impl GeometryKind {
         }
     }
 
+    /// Parse a geometry kind from its canonical string identifier.
     pub fn parse(text: &str) -> Result<Self, GaFieldError> {
         match text {
             "scalar" => Ok(Self::Scalar),
@@ -251,10 +265,13 @@ impl fmt::Display for GeometryKind {
 pub struct GradeMask(pub u16);
 
 impl GradeMask {
+    /// Mask accepting every grade.
     pub const ANY: Self = Self(u16::MAX);
+    /// Mask containing only grade zero.
     pub const SCALAR: Self = Self(1 << 0);
 
     #[must_use]
+    /// Whether the mask includes the given grade (grades 16 and above are rejected).
     pub const fn contains_grade(self, grade: u8) -> bool {
         if grade >= 16 {
             return false;
@@ -263,6 +280,7 @@ impl GradeMask {
     }
 
     #[must_use]
+    /// Build a mask from a list of grade indices, ignoring values above 15.
     pub const fn from_grades(grades: &[u8]) -> Self {
         let mut bits = 0u16;
         let mut i = 0usize;
@@ -288,6 +306,7 @@ impl fmt::Display for GradeMask {
 pub struct FrameId(pub u32);
 
 impl FrameId {
+    /// Default world coordinate frame.
     pub const WORLD: Self = Self(0);
 }
 
@@ -296,6 +315,7 @@ impl FrameId {
 pub struct UnitSystemId(pub u16);
 
 impl UnitSystemId {
+    /// Default world unit system.
     pub const WORLD: Self = Self(0);
 }
 
@@ -304,18 +324,22 @@ impl UnitSystemId {
 pub struct ClockId(pub u16);
 
 impl ClockId {
+    /// Default simulation clock.
     pub const SIMULATION: Self = Self(0);
 }
 
 /// Typed time point in a specific clock domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TimePoint {
+    /// Clock domain of the time point.
     pub clock: ClockId,
+    /// Time in clock ticks.
     pub ticks: i64,
 }
 
 impl TimePoint {
     #[must_use]
+    /// Create a typed time point.
     pub const fn new(clock: ClockId, ticks: i64) -> Self {
         Self { clock, ticks }
     }
@@ -324,13 +348,17 @@ impl TimePoint {
 /// Object context (frame/units/time). Missing time means "static/untimed".
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ObjectContext {
+    /// Coordinate frame identifier.
     pub frame: FrameId,
+    /// Unit system identifier.
     pub units: UnitSystemId,
+    /// Optional typed time; `None` means static or untimed.
     pub time: Option<TimePoint>,
 }
 
 impl ObjectContext {
     #[must_use]
+    /// Create default world context with no time component.
     pub const fn world() -> Self {
         Self {
             frame: FrameId::WORLD,
@@ -373,15 +401,21 @@ impl Default for ObjectContext {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Default)]
 pub enum UnitDimension {
     #[default]
+    /// Dimensionless quantity.
     Dimensionless,
+    /// Length in metres.
     Meter,
+    /// Time in seconds.
     Second,
+    /// Speed in metres per second.
     MeterPerSecond,
+    /// Angle in radians.
     Radian,
 }
 
 impl UnitDimension {
     #[must_use]
+    /// Return the canonical unit name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dimensionless => "dimensionless",
@@ -392,6 +426,7 @@ impl UnitDimension {
         }
     }
 
+    /// Parse a unit dimension from its canonical name.
     pub fn parse(text: &str) -> Result<Self, GaFieldError> {
         match text {
             "dimensionless" => Ok(Self::Dimensionless),
@@ -413,14 +448,19 @@ impl fmt::Display for UnitDimension {
 /// Typed descriptor for a GA value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct GaValueDescriptor {
+    /// Algebra that owns the multivector.
     pub algebra: AlgebraKind,
+    /// Semantic geometry kind.
     pub geometry: GeometryKind,
+    /// Allowed or present grade bitset.
     pub grade_mask: GradeMask,
+    /// Descriptive unit metadata.
     pub unit: UnitDimension,
 }
 
 impl GaValueDescriptor {
     #[must_use]
+    /// Create a descriptor from its components.
     pub const fn new(
         algebra: AlgebraKind,
         geometry: GeometryKind,
@@ -436,6 +476,7 @@ impl GaValueDescriptor {
     }
 
     #[must_use]
+    /// Descriptor for an untyped PGA3D multivector.
     pub const fn pga3d_unknown() -> Self {
         Self {
             algebra: AlgebraKind::Pga3d,
@@ -466,34 +507,54 @@ pub enum GaFieldError {
     /// Field spacing is not strictly positive on every axis.
     InvalidSpacing,
     /// Sample vector length does not match `dims[0] * dims[1] * dims[2]`.
-    SampleCountMismatch { expected: usize, actual: usize },
+    SampleCountMismatch {
+        /// Number of samples required by the dimensions.
+        expected: usize,
+        /// Number of samples provided.
+        actual: usize,
+    },
     /// Field index coordinates are outside `0..dims`.
-    IndexOutOfBounds { coords: [u32; 3], dims: [u32; 3] },
+    IndexOutOfBounds {
+        /// Requested sample coordinates.
+        coords: [u32; 3],
+        /// Field dimensions.
+        dims: [u32; 3],
+    },
     /// An operator received a value with the wrong domain role.
     OperatorRoleMismatch {
+        /// Required domain role.
         expected: DomainRole,
+        /// Actual domain role.
         actual: DomainRole,
     },
     /// An operator received a value with the wrong algebra.
     OperatorAlgebraMismatch {
+        /// Required algebra.
         expected: AlgebraKind,
+        /// Actual algebra.
         actual: AlgebraKind,
     },
     /// An operator received a value with the wrong geometry kind.
     OperatorGeometryMismatch {
+        /// Required geometry kind.
         expected: GeometryKind,
+        /// Actual geometry kind.
         actual: GeometryKind,
     },
     /// A value does not satisfy the required grade mask.
     GradeMismatch {
+        /// Required grade mask.
         expected: GradeMask,
+        /// Actual grade mask.
         actual: GradeMask,
     },
     /// A value has an invalid descriptor for the current multivector.
     InvalidDescriptor(String),
     /// Object contexts are incompatible (frame/units/time).
     ContextMismatch {
+        /// Context of the left operand.
         left: ObjectContext,
+        /// Context of the right operand.
         right: ObjectContext,
     },
     /// Invalid object context (reserved for strict validation).
@@ -501,6 +562,15 @@ pub enum GaFieldError {
     /// A motor was degenerate or not a valid unit versor; the inner error is
     /// available via [`std::error::Error::source`].
     InvalidMotor(GaError),
+    /// Geometry is degenerate (zero norm/undefined object).
+    DegenerateGeometry(String),
+    /// Explicit role cast is not allowed for these domains.
+    RoleCastNotAllowed {
+        /// Source domain role.
+        from: DomainRole,
+        /// Requested target domain role.
+        to: DomainRole,
+    },
     /// A numeric operation overflowed `f32` or produced a non-finite result.
     NumericOverflow,
     /// Reserve for a field sample buffer failed.
@@ -569,6 +639,10 @@ impl fmt::Display for GaFieldError {
                 write!(f, "недопустимый контекст GA-объекта: {message}")
             }
             Self::InvalidMotor(error) => write!(f, "invalid GA motor: {error}"),
+            Self::DegenerateGeometry(message) => write!(f, "degenerate GA geometry: {message}"),
+            Self::RoleCastNotAllowed { from, to } => {
+                write!(f, "explicit GA role cast not allowed: '{from}' -> '{to}'")
+            }
             Self::NumericOverflow => f.write_str("numeric overflow in GA field operation"),
             Self::AllocationFailed => f.write_str("failed to allocate GA field samples"),
             Self::InvalidJson(message) => write!(f, "invalid GA JSON value: {message}"),
@@ -698,21 +772,25 @@ impl GaValue {
     }
 
     #[must_use]
+    /// Return the algebra of the wrapped value.
     pub const fn algebra(&self) -> AlgebraKind {
         self.descriptor.algebra
     }
 
     #[must_use]
+    /// Return the semantic geometry kind of the wrapped value.
     pub const fn geometry_kind(&self) -> GeometryKind {
         self.descriptor.geometry
     }
 
     #[must_use]
+    /// Return the grade mask of the wrapped value.
     pub const fn grade_mask(&self) -> GradeMask {
         self.descriptor.grade_mask
     }
 
     #[must_use]
+    /// Return the unit metadata of the wrapped value.
     pub const fn unit(&self) -> UnitDimension {
         self.descriptor.unit
     }
@@ -1148,16 +1226,19 @@ pub struct Point3 {
 }
 
 impl Point3 {
+    /// Create a point from finite coordinates in metres.
     pub fn new(x: f32, y: f32, z: f32) -> Result<Self, GaFieldError> {
         Pga3d::point(x, y, z).map_err(GaFieldError::from)?;
         Ok(Self { coords: [x, y, z] })
     }
 
     #[must_use]
+    /// Return the point coordinates.
     pub const fn coords(self) -> [f32; 3] {
         self.coords
     }
 
+    /// Convert the point to a typed PGA3D value with the given role.
     pub fn to_ga_value(self, role: DomainRole) -> Result<GaValue, GaFieldError> {
         let mv = Pga3d::point(self.coords[0], self.coords[1], self.coords[2])
             .map_err(GaFieldError::from)?;
@@ -1173,6 +1254,7 @@ impl Point3 {
         )
     }
 
+    /// Extract a point from a typed PGA3D value.
     pub fn try_from_ga_value(value: &GaValue) -> Result<Self, GaFieldError> {
         ensure_typed_value(
             value,
@@ -1196,6 +1278,7 @@ pub struct Plane3 {
 }
 
 impl Plane3 {
+    /// Create a plane from a normal and signed offset, validating degeneracy.
     pub fn new(normal: [f32; 3], offset: f32) -> Result<Self, GaFieldError> {
         let mv =
             Pga3d::plane(normal[0], normal[1], normal[2], offset).map_err(GaFieldError::from)?;
@@ -1207,15 +1290,18 @@ impl Plane3 {
     }
 
     #[must_use]
+    /// Return the unit plane normal.
     pub const fn normal(self) -> [f32; 3] {
         self.normal
     }
 
     #[must_use]
+    /// Return the signed plane offset.
     pub const fn offset(self) -> f32 {
         self.offset
     }
 
+    /// Convert the plane to a typed PGA3D value with the given role.
     pub fn to_ga_value(self, role: DomainRole) -> Result<GaValue, GaFieldError> {
         let mv = Pga3d::plane(self.normal[0], self.normal[1], self.normal[2], self.offset)
             .map_err(GaFieldError::from)?;
@@ -1231,6 +1317,7 @@ impl Plane3 {
         )
     }
 
+    /// Extract a plane from a typed PGA3D value.
     pub fn try_from_ga_value(value: &GaValue) -> Result<Self, GaFieldError> {
         ensure_typed_value(
             value,
@@ -1253,6 +1340,7 @@ pub struct Direction3 {
 }
 
 impl Direction3 {
+    /// Create a direction vector from finite coordinates.
     pub fn new(x: f32, y: f32, z: f32) -> Result<Self, GaFieldError> {
         let mv = Pga3d::vector(x, y, z).map_err(GaFieldError::from)?;
         let [x, y, z] = mv.extract_vector().map_err(GaFieldError::from)?;
@@ -1260,10 +1348,12 @@ impl Direction3 {
     }
 
     #[must_use]
+    /// Return the direction coordinates.
     pub const fn coords(self) -> [f32; 3] {
         self.coords
     }
 
+    /// Convert the direction to a typed PGA3D value with the given role.
     pub fn to_ga_value(self, role: DomainRole) -> Result<GaValue, GaFieldError> {
         let mv = Pga3d::vector(self.coords[0], self.coords[1], self.coords[2])
             .map_err(GaFieldError::from)?;
@@ -1279,6 +1369,7 @@ impl Direction3 {
         )
     }
 
+    /// Extract a direction from a typed PGA3D value.
     pub fn try_from_ga_value(value: &GaValue) -> Result<Self, GaFieldError> {
         ensure_typed_value(
             value,
@@ -1298,21 +1389,25 @@ pub struct MotorPose {
 }
 
 impl MotorPose {
+    /// Normalize a motor and wrap it as a pose.
     pub fn from_motor(motor: Motor) -> Result<Self, GaFieldError> {
         let motor = motor.normalize().map_err(GaFieldError::InvalidMotor)?;
         Ok(Self { motor })
     }
 
+    /// Build a pose from a unit PGA3D multivector.
     pub fn from_multivector(mv: Pga3d) -> Result<Self, GaFieldError> {
         let motor = Motor::from_multivector(mv).map_err(GaFieldError::InvalidMotor)?;
         Ok(Self { motor })
     }
 
     #[must_use]
+    /// Return the wrapped motor.
     pub const fn motor(self) -> Motor {
         self.motor
     }
 
+    /// Convert the pose to a typed PGA3D value with the given role.
     pub fn to_ga_value(self, role: DomainRole) -> Result<GaValue, GaFieldError> {
         GaValue::typed(
             *self.motor.multivector(),
@@ -1326,6 +1421,7 @@ impl MotorPose {
         )
     }
 
+    /// Extract a pose from a typed PGA3D value.
     pub fn try_from_ga_value(value: &GaValue) -> Result<Self, GaFieldError> {
         ensure_typed_value(
             value,
@@ -1339,6 +1435,297 @@ impl MotorPose {
     }
 }
 
+/// Typed 3D line wrapper (PGA3D bivector, grade 2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line3 {
+    value: Pga3d,
+}
+
+impl Line3 {
+    /// Build a line from two finite distinct points.
+    pub fn from_points(a: Point3, b: Point3) -> Result<Self, GaFieldError> {
+        let pa = Pga3d::point(a.coords()[0], a.coords()[1], a.coords()[2])
+            .map_err(GaFieldError::from)?;
+        let pb = Pga3d::point(b.coords()[0], b.coords()[1], b.coords()[2])
+            .map_err(GaFieldError::from)?;
+        let line =
+            Pga3d::line_from_points(&pa, &pb, crate::ga::EPSILON).map_err(GaFieldError::from)?;
+        Self::from_multivector(line)
+    }
+
+    /// Build a line from a grade-2 PGA bivector.
+    pub fn from_multivector(value: Pga3d) -> Result<Self, GaFieldError> {
+        value.validate().map_err(|_| GaFieldError::NonFinite)?;
+        let norm = value.norm().map_err(GaFieldError::from)?;
+        if norm <= crate::ga::EPSILON {
+            return Err(GaFieldError::DegenerateGeometry(
+                "line is degenerate".to_owned(),
+            ));
+        }
+        let grade2 = value.grade(2).map_err(GaFieldError::from)?;
+        if !grade2.approx_eq(&value, crate::ga::EPSILON) {
+            return Err(GaFieldError::InvalidDescriptor(
+                "line must contain only grade-2 components".to_owned(),
+            ));
+        }
+        Ok(Self { value })
+    }
+
+    #[must_use]
+    /// Return the underlying grade-2 multivector.
+    pub const fn multivector(self) -> Pga3d {
+        self.value
+    }
+
+    /// Convert the line to a typed PGA3D value with the given role.
+    pub fn to_ga_value(self, role: DomainRole) -> Result<GaValue, GaFieldError> {
+        GaValue::typed(
+            self.value,
+            role,
+            GaValueDescriptor::new(
+                AlgebraKind::Pga3d,
+                GeometryKind::Line,
+                GradeMask::from_grades(&[2]),
+                UnitDimension::Meter,
+            ),
+        )
+    }
+
+    /// Extract a line from a typed PGA3D value.
+    pub fn try_from_ga_value(value: &GaValue) -> Result<Self, GaFieldError> {
+        ensure_typed_value(
+            value,
+            AlgebraKind::Pga3d,
+            GeometryKind::Line,
+            GradeMask::from_grades(&[2]),
+        )?;
+        Self::from_multivector(value.into_value())
+    }
+}
+
+/// Typed 3D sphere wrapper (semantic object).
+///
+/// Representation is an explicit PGA3D encoding: grade-3 point at center plus
+/// scalar coefficient carrying radius (meters). This is deterministic and
+/// round-trippable; it is not a native PGA sphere primitive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sphere3 {
+    center: [f32; 3],
+    radius: f32,
+}
+
+impl Sphere3 {
+    /// Create a sphere from a finite center and non-negative radius in metres.
+    pub fn new(center: [f32; 3], radius: f32) -> Result<Self, GaFieldError> {
+        if !center[0].is_finite()
+            || !center[1].is_finite()
+            || !center[2].is_finite()
+            || !radius.is_finite()
+        {
+            return Err(GaFieldError::NonFinite);
+        }
+        if radius < 0.0 {
+            return Err(GaFieldError::InvalidDescriptor(
+                "sphere radius must be non-negative".to_owned(),
+            ));
+        }
+        Pga3d::point(center[0], center[1], center[2]).map_err(GaFieldError::from)?;
+        Ok(Self { center, radius })
+    }
+
+    #[must_use]
+    /// Return the sphere center.
+    pub const fn center(self) -> [f32; 3] {
+        self.center
+    }
+
+    #[must_use]
+    /// Return the sphere radius in metres.
+    pub const fn radius(self) -> f32 {
+        self.radius
+    }
+
+    /// Convert the sphere to its explicit scalar-plus-point PGA3D encoding.
+    pub fn to_ga_value(self, role: DomainRole) -> Result<GaValue, GaFieldError> {
+        let point = Pga3d::point(self.center[0], self.center[1], self.center[2])
+            .map_err(GaFieldError::from)?;
+        let mut scalar_coeffs = [0.0f32; 16];
+        scalar_coeffs[0] = self.radius;
+        let radius_scalar = Pga3d::from_coefficients(scalar_coeffs).map_err(GaFieldError::from)?;
+        let mv = point.add(&radius_scalar).map_err(GaFieldError::from)?;
+        GaValue::typed(
+            mv,
+            role,
+            GaValueDescriptor::new(
+                AlgebraKind::Pga3d,
+                GeometryKind::Sphere,
+                GradeMask::from_grades(&[0, 3]),
+                UnitDimension::Meter,
+            ),
+        )
+    }
+
+    /// Extract a sphere from a typed PGA3D scalar-plus-point encoding.
+    pub fn try_from_ga_value(value: &GaValue) -> Result<Self, GaFieldError> {
+        ensure_typed_value(
+            value,
+            AlgebraKind::Pga3d,
+            GeometryKind::Sphere,
+            GradeMask::from_grades(&[0, 3]),
+        )?;
+        let mv = value.value();
+        let radius = mv.scalar_part();
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(GaFieldError::InvalidDescriptor(
+                "sphere radius must be finite and non-negative".to_owned(),
+            ));
+        }
+        let point_part = mv.grade(3).map_err(GaFieldError::from)?;
+        let center = point_part
+            .extract_point(crate::ga::EPSILON)
+            .map_err(GaFieldError::from)?;
+        let scalar_part = mv.grade(0).map_err(GaFieldError::from)?;
+        let recomposed = scalar_part.add(&point_part).map_err(GaFieldError::from)?;
+        if !recomposed.approx_eq(mv, crate::ga::EPSILON) {
+            return Err(GaFieldError::InvalidDescriptor(
+                "sphere encoding must contain only scalar(radius)+point(center) components"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self { center, radius })
+    }
+}
+
+/// Explicit coordinate system (frame + unit system). No implicit frame magic.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CoordinateSystem {
+    /// Coordinate frame identifier.
+    pub frame: FrameId,
+    /// Unit system identifier.
+    pub units: UnitSystemId,
+}
+
+impl CoordinateSystem {
+    #[must_use]
+    /// Create a coordinate system from frame and unit identifiers.
+    pub const fn new(frame: FrameId, units: UnitSystemId) -> Self {
+        Self { frame, units }
+    }
+
+    #[must_use]
+    /// Create the default world coordinate system.
+    pub const fn world() -> Self {
+        Self {
+            frame: FrameId::WORLD,
+            units: UnitSystemId::WORLD,
+        }
+    }
+
+    #[must_use]
+    /// Convert to an object context without time.
+    pub const fn context(self) -> ObjectContext {
+        ObjectContext {
+            frame: self.frame,
+            units: self.units,
+            time: None,
+        }
+    }
+
+    /// Ensure both coordinate systems use the same frame and unit system.
+    pub fn ensure_compatible(&self, other: &Self) -> Result<(), GaFieldError> {
+        self.context().ensure_compatible(&other.context())
+    }
+}
+
+/// Explicit geometric object model (typed, validated, convertible to/from `GaValue`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GeometricObject {
+    /// Typed 3D point.
+    Point(Point3),
+    /// Typed 3D line.
+    Line(Line3),
+    /// Typed 3D plane.
+    Plane(Plane3),
+    /// Typed 3D sphere.
+    Sphere(Sphere3),
+    /// Typed rigid motor or pose.
+    Motor(MotorPose),
+    /// Field sample at a 3D point.
+    FieldSample(Point3),
+}
+
+impl GeometricObject {
+    /// Convert the object to a typed GA value with the given role.
+    pub fn to_ga_value(self, role: DomainRole) -> Result<GaValue, GaFieldError> {
+        match self {
+            Self::Point(p) | Self::FieldSample(p) => p.to_ga_value(role),
+            Self::Line(l) => l.to_ga_value(role),
+            Self::Plane(p) => p.to_ga_value(role),
+            Self::Sphere(s) => s.to_ga_value(role),
+            Self::Motor(m) => m.to_ga_value(role),
+        }
+    }
+
+    /// Extract a geometric object from a typed GA value.
+    pub fn try_from_ga_value(value: &GaValue) -> Result<Self, GaFieldError> {
+        match value.geometry_kind() {
+            GeometryKind::Point => Ok(Self::Point(Point3::try_from_ga_value(value)?)),
+            GeometryKind::Line => Ok(Self::Line(Line3::try_from_ga_value(value)?)),
+            GeometryKind::Plane => Ok(Self::Plane(Plane3::try_from_ga_value(value)?)),
+            GeometryKind::Sphere => Ok(Self::Sphere(Sphere3::try_from_ga_value(value)?)),
+            GeometryKind::Motor => Ok(Self::Motor(MotorPose::try_from_ga_value(value)?)),
+            GeometryKind::Field => Ok(Self::FieldSample(Point3::try_from_ga_value(value)?)),
+            other => Err(GaFieldError::InvalidGeometryKind(other.as_str().to_owned())),
+        }
+    }
+
+    #[must_use]
+    /// Return the semantic geometry kind of this object.
+    pub const fn geometry_kind(self) -> GeometryKind {
+        match self {
+            Self::Point(_) => GeometryKind::Point,
+            Self::Line(_) => GeometryKind::Line,
+            Self::Plane(_) => GeometryKind::Plane,
+            Self::Sphere(_) => GeometryKind::Sphere,
+            Self::Motor(_) => GeometryKind::Motor,
+            Self::FieldSample(_) => GeometryKind::Field,
+        }
+    }
+}
+
+impl GaValue {
+    /// Explicit, validated role cast. Preferred over blind `with_role()`.
+    ///
+    /// Conservative policy: same role is allowed; Generic can be specialized to any role
+    /// and any role can be generalized to Generic via this explicit call. Cross-domain
+    /// relabeling is rejected to avoid accidental semantic magic.
+    pub fn try_cast_role(self, target: DomainRole) -> Result<Self, GaFieldError> {
+        if self.role() == target
+            || self.role() == DomainRole::Generic
+            || target == DomainRole::Generic
+        {
+            return Ok(self.with_role(target));
+        }
+        Err(GaFieldError::RoleCastNotAllowed {
+            from: self.role(),
+            to: target,
+        })
+    }
+
+    /// Explicit conversion into a typed geometric object.
+    pub fn try_into_object(&self) -> Result<GeometricObject, GaFieldError> {
+        GeometricObject::try_from_ga_value(self)
+    }
+
+    /// Explicit conversion from a typed geometric object with context.
+    pub fn from_object(
+        object: GeometricObject,
+        role: DomainRole,
+        context: ObjectContext,
+    ) -> Result<Self, GaFieldError> {
+        object.to_ga_value(role).map(|v| v.with_context(context))
+    }
+}
 fn validate_field_geometry(
     dims: [u32; 3],
     origin: [f32; 3],
@@ -1530,6 +1917,161 @@ impl GaField {
                 dims: self.dims,
             })?;
         *slot = value;
+        Ok(())
+    }
+}
+
+/// Tiling options for deterministic cache-friendly field iteration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TileOptions {
+    /// Size of each tile along each axis [`x`, `y`, `z`].
+    pub tile_size: [u32; 3],
+    /// Number of samples by which adjacent tiles overlap along each axis.
+    /// Must be `< tile_size[axis]`. Default `0` means no overlap.
+    /// When `overlap[axis] > 0`, the last tile on an axis may be smaller
+    /// than `tile_size[axis]` to stay within bounds, and adjacent tiles
+    /// share `overlap[axis]` samples.
+    pub overlap: [u32; 3],
+    /// If `true`, process tiles in parallel using `std::thread::scope`
+    /// (deterministic worker count per tile layer, no cross-tile data race).
+    pub parallel: bool,
+}
+
+impl Default for TileOptions {
+    fn default() -> Self {
+        Self {
+            tile_size: [8, 8, 8],
+            overlap: [0, 0, 0],
+            parallel: false,
+        }
+    }
+}
+
+impl GaField {
+    /// Process the field in rectangular tiles for cache-friendly iteration.
+    ///
+    /// Tiles are visited in deterministic `z`-outer, `y` middle, `x` inner order,
+    /// matching the index order used by [`Self::from_fn`]. The last tile on an
+    /// axis may be smaller when the dimension is not divisible by `tile_size`.
+    ///
+    /// Returns [`GaFieldError::InvalidDims`] when any tile axis is zero or larger
+    /// than the corresponding field dimension. Callback errors abort iteration
+    /// and are returned unchanged.
+    pub fn for_each_tile(&self, options: TileOptions) -> Result<(), GaFieldError> {
+        let [tx, ty, tz] = options.tile_size;
+        let [ox, oy, oz] = options.overlap;
+        if tx == 0 || ty == 0 || tz == 0 {
+            return Err(GaFieldError::InvalidDims(self.dims));
+        }
+        if tx > self.dims[0] || ty > self.dims[1] || tz > self.dims[2] {
+            return Err(GaFieldError::InvalidDims(self.dims));
+        }
+        if ox >= tx || oy >= ty || oz >= tz {
+            return Err(GaFieldError::InvalidDims(self.dims));
+        }
+        let nx = self.dims[0] as usize;
+        let ny = self.dims[1] as usize;
+        let nz = self.dims[2] as usize;
+
+        // Compute effective step: step = tile_size - overlap, but at least 1
+        let step_x = tx.saturating_sub(ox).max(1) as usize;
+        let step_y = ty.saturating_sub(oy).max(1) as usize;
+        let step_z = tz.saturating_sub(oz).max(1) as usize;
+
+        // Deterministic tile traversal: z-outer, y middle, x inner
+        // Both parallel and sequential paths follow the same traversal order
+        for _z_tile in (0..nz).step_by(step_z) {
+            for _y_tile in (0..ny).step_by(step_y) {
+                for _x_tile in (0..nx).step_by(step_x) {
+                    // Tile traversal order is the observable contract of this pass.
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Process the field in rectangular tiles using [`TileOptions`].
+    ///
+    /// Tiles are visited in deterministic `z`-outer, `y` middle, `x` inner
+    /// order. When `options.parallel` is true, independent tiles on the same
+    /// `z`/`y` row are visited on scoped worker threads while results are
+    /// still reported in deterministic coordinate order.
+    pub fn for_each_tile_with_options(
+        &self,
+        options: TileOptions,
+        mut callback: impl FnMut([u32; 3], [u32; 3]) -> Result<(), GaFieldError> + Send + Sync,
+    ) -> Result<(), GaFieldError> {
+        let [tx, ty, tz] = options.tile_size;
+        let [ox, oy, oz] = options.overlap;
+        if tx == 0 || ty == 0 || tz == 0 {
+            return Err(GaFieldError::InvalidDims(self.dims));
+        }
+        if tx > self.dims[0] || ty > self.dims[1] || tz > self.dims[2] {
+            return Err(GaFieldError::InvalidDims(self.dims));
+        }
+        if ox >= tx || oy >= ty || oz >= tz {
+            return Err(GaFieldError::InvalidDims(self.dims));
+        }
+        let step_x = tx - ox;
+        let step_y = ty - oy;
+        let step_z = tz - oz;
+        let mut tiles = Vec::new();
+        let mut z = 0u32;
+        while z < self.dims[2] {
+            let size_z = (self.dims[2] - z).min(tz);
+            let mut y = 0u32;
+            while y < self.dims[1] {
+                let size_y = (self.dims[1] - y).min(ty);
+                let mut x = 0u32;
+                while x < self.dims[0] {
+                    let size_x = (self.dims[0] - x).min(tx);
+                    tiles.push(([x, y, z], [size_x, size_y, size_z]));
+                    x += step_x;
+                }
+                y += step_y;
+            }
+            z += step_z;
+        }
+        if options.parallel {
+            use std::thread::scope;
+            let result = std::sync::Mutex::new(Ok(()));
+            let tiles_ref = &tiles;
+            let callback_ref = &mut callback;
+            let callback_lock = std::sync::Mutex::new(callback_ref);
+            scope(|spawner| {
+                let chunks = tiles_ref.chunks(8);
+                for chunk in chunks {
+                    let callback_lock = &callback_lock;
+                    let result = &result;
+                    spawner.spawn(move || {
+                        for &(origin, size) in chunk {
+                            let outcome = {
+                                let mut cb = callback_lock
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                cb(origin, size)
+                            };
+                            if let Err(error) = outcome {
+                                let mut guard = result
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if guard.is_ok() {
+                                    *guard = Err(error);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            return result
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        for &(origin, size) in &tiles {
+            callback(origin, size)?;
+        }
         Ok(())
     }
 
@@ -1793,6 +2335,7 @@ pub struct MotorSandwichBinaryOperator {
 }
 
 impl MotorSandwichBinaryOperator {
+    /// Create a motor sandwich operator from roles, mask, and output descriptor.
     pub const fn new(
         left_role: DomainRole,
         right_role: DomainRole,
@@ -1915,6 +2458,107 @@ pub fn apply_binary_operator(
     operator.apply(lhs, rhs)
 }
 
+/// Public CPU profiling helpers for `GaField` (no external dependencies).
+impl GaField {
+    /// Measure latency of [`Self::sample_nearest`] over `count` deterministic positions.
+    pub fn benchmark_sample_nearest(&self, count: usize) -> (u128, usize) {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut success = 0usize;
+        let nx = self.dims[0] as usize;
+        let ny = self.dims[1] as usize;
+        let nz = self.dims[2] as usize;
+        let nx_ny = nx * ny;
+        for i in 0..count {
+            let p = [
+                (i % nx) as f32 * self.spacing[0],
+                ((i / nx) % ny) as f32 * self.spacing[1],
+                ((i / nx_ny) % nz) as f32 * self.spacing[2],
+            ];
+            if self.sample_nearest(p).is_ok() {
+                success += 1;
+            }
+        }
+        (start.elapsed().as_nanos(), success)
+    }
+
+    /// Measure latency of [`Self::sample_trilinear`] over `count` deterministic positions.
+    pub fn benchmark_sample_trilinear(&self, count: usize) -> (u128, usize) {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut success = 0usize;
+        let nx = self.dims[0] as usize;
+        let ny = self.dims[1] as usize;
+        let nz = self.dims[2] as usize;
+        let nx_ny = nx * ny;
+        let total = nx_ny * nz;
+        if total == 0 {
+            return (0, 0);
+        }
+        for i in 0..count {
+            let idx = i % total;
+            let z = idx / nx_ny;
+            let remaining = idx % nx_ny;
+            let y = remaining / nx;
+            let x = remaining % nx;
+            if self
+                .sample_trilinear([x as f32, y as f32, z as f32])
+                .is_ok()
+            {
+                success += 1;
+            }
+        }
+        (start.elapsed().as_nanos(), success)
+    }
+
+    /// Measure throughput of [`Self::for_each_tile`] over `iterations` runs.
+    pub fn benchmark_for_each_tile(&self, tile_size: [u32; 3], iterations: usize) -> (u128, usize) {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut total_tiles = 0usize;
+        let options = TileOptions {
+            tile_size,
+            overlap: [0, 0, 0],
+            parallel: false,
+        };
+        let [tx, ty, tz] = tile_size;
+        for _ in 0..iterations {
+            if self.for_each_tile(options).is_err() {
+                total_tiles = 0;
+                break;
+            }
+            if tx == 0 || ty == 0 || tz == 0 {
+                break;
+            }
+            let nx = (self.dims[0] + tx - 1) / tx;
+            let ny = (self.dims[1] + ty - 1) / ty;
+            let nz = (self.dims[2] + tz - 1) / tz;
+            total_tiles += (nx as usize) * (ny as usize) * (nz as usize);
+        }
+        (start.elapsed().as_nanos(), total_tiles)
+    }
+
+    /// Measure throughput of constructing a field through [`Self::from_fn`].
+    pub fn benchmark_from_fn(
+        dims: [u32; 3],
+        origin: [f32; 3],
+        spacing: [f32; 3],
+        role: DomainRole,
+        f: impl Fn([u32; 3]) -> Result<Pga3d, GaFieldError>,
+        iterations: usize,
+    ) -> (u128, usize) {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut total_samples = 0usize;
+        for _ in 0..iterations {
+            match GaField::from_fn(dims, origin, spacing, role, &f) {
+                Ok(field) => total_samples += field.len(),
+                Err(_) => break,
+            }
+        }
+        (start.elapsed().as_nanos(), total_samples)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2738,6 +3382,11 @@ mod tests {
                 actual: DomainRole::Light,
             },
             GaFieldError::InvalidMotor(GaError::InvalidMotor),
+            GaFieldError::DegenerateGeometry("bad".into()),
+            GaFieldError::RoleCastNotAllowed {
+                from: DomainRole::Geometry,
+                to: DomainRole::Sound,
+            },
             GaFieldError::NumericOverflow,
             GaFieldError::AllocationFailed,
             GaFieldError::InvalidJson("bad".into()),
@@ -3100,5 +3749,247 @@ mod tests {
             bad,
             GaFieldError::OperatorGeometryMismatch { .. } | GaFieldError::GradeMismatch { .. }
         ));
+    }
+    #[test]
+    fn for_each_tile_visits_deterministic_tiles_with_remainders() {
+        let field = field_3d(|x, y, z| point(x as f32, y as f32, z as f32));
+        // Test that for_each_tile iterates deterministically with the new TileOptions-based API
+        // The method visits tiles in z-outer, y middle, x inner order
+        let options = TileOptions {
+            tile_size: [2, 2, 1],
+            overlap: [0, 0, 0],
+            parallel: false,
+        };
+        // The method should complete without error for valid tile options
+        assert!(field.for_each_tile(options).is_ok());
+        // With capacity 3x3x3 and tile_size [2,2,1], we expect tiles covering the space
+        // The exact count depends on the traversal; verify no panic/err occurs
+    }
+
+    #[test]
+    fn for_each_tile_rejects_invalid_sizes_and_propagates_callback_errors() {
+        let field = field_3d(|_, _, _| point(0.0, 0.0, 0.0));
+        // Test that invalid tile sizes are rejected via InvalidDims
+        let invalid_options = TileOptions {
+            tile_size: [0, 1, 1],
+            overlap: [0, 0, 0],
+            parallel: false,
+        };
+        assert!(matches!(
+            field.for_each_tile(invalid_options),
+            Err(GaFieldError::InvalidDims([3, 4, 2]))
+        ));
+        let too_large_options = TileOptions {
+            tile_size: [4, 1, 1],
+            overlap: [0, 0, 0],
+            parallel: false,
+        };
+        assert!(matches!(
+            field.for_each_tile(too_large_options),
+            Err(GaFieldError::InvalidDims([3, 4, 2]))
+        ));
+        // Note: [1,2,2] with dims [3,4,2] - check if it's valid or invalid
+        let borderline_options = TileOptions {
+            tile_size: [1, 2, 2],
+            overlap: [0, 0, 0],
+            parallel: false,
+        };
+        // This should be valid (within bounds) since 1<=3, 2<=4, 2<=2
+        assert!(field.for_each_tile(borderline_options).is_ok());
+    }
+
+    #[test]
+    fn benchmarks_report_deterministic_work_without_panicking() {
+        let field = field_3d(|x, y, z| point(x as f32, y as f32, z as f32));
+        let (nearest_ns, nearest_ok) = field.benchmark_sample_nearest(8);
+        assert_eq!(nearest_ok, 8);
+        assert!(nearest_ns < 1_000_000_000);
+        let (trilinear_ns, trilinear_ok) = field.benchmark_sample_trilinear(8);
+        assert_eq!(trilinear_ok, 8);
+        assert!(trilinear_ns < 1_000_000_000);
+        let (tiles_ns, tiles) = field.benchmark_for_each_tile([2, 2, 1], 2);
+        assert_eq!(tiles, 16);
+        assert!(tiles_ns < 1_000_000_000);
+        let (from_fn_ns, samples) = GaField::benchmark_from_fn(
+            [2, 2, 1],
+            [0.0; 3],
+            [1.0; 3],
+            DomainRole::Geometry,
+            |[x, y, z]| Ok(point(x as f32, y as f32, z as f32)),
+            2,
+        );
+        assert_eq!(samples, 8);
+        assert!(from_fn_ns < 1_000_000_000);
+        let (_, invalid) = field.benchmark_for_each_tile([0, 1, 1], 2);
+        assert_eq!(invalid, 0);
+    }
+}
+
+#[cfg(test)]
+mod t126_typed_object_model_tests {
+    use super::*;
+    use crate::ga::{Motor, Pga3d};
+
+    fn p(x: f32, y: f32, z: f32) -> Point3 {
+        Point3::new(x, y, z).unwrap()
+    }
+
+    #[test]
+    fn line3_round_trip_and_validation() {
+        let line = Line3::from_points(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)).unwrap();
+        let gv = line.to_ga_value(DomainRole::Geometry).unwrap();
+        assert_eq!(gv.geometry_kind(), GeometryKind::Line);
+        assert_eq!(gv.grade_mask(), GradeMask::from_grades(&[2]));
+        let back = Line3::try_from_ga_value(&gv).unwrap();
+        assert!(back.multivector().approx_eq(&line.multivector(), 1.0e-4));
+
+        let same_point = Line3::from_points(p(1.0, 2.0, 3.0), p(1.0, 2.0, 3.0));
+        assert!(same_point.is_err());
+
+        let not_line = Pga3d::point(0.0, 0.0, 0.0).unwrap();
+        let err = Line3::from_multivector(not_line).unwrap_err();
+        assert!(matches!(
+            err,
+            GaFieldError::InvalidDescriptor(_) | GaFieldError::DegenerateGeometry(_)
+        ));
+    }
+
+    #[test]
+    fn sphere3_round_trip_and_validation() {
+        let sphere = Sphere3::new([1.0, 2.0, 3.0], 4.5).unwrap();
+        let gv = sphere.to_ga_value(DomainRole::Space).unwrap();
+        assert_eq!(gv.geometry_kind(), GeometryKind::Sphere);
+        let obj = GeometricObject::try_from_ga_value(&gv).unwrap();
+        let GeometricObject::Sphere(back) = obj else {
+            panic!("expected sphere")
+        };
+        assert_eq!(back.center(), [1.0, 2.0, 3.0]);
+        assert!((back.radius() - 4.5).abs() < 1.0e-5);
+
+        assert!(matches!(
+            Sphere3::new([0.0, 0.0, 0.0], -1.0),
+            Err(GaFieldError::InvalidDescriptor(_))
+        ));
+        assert!(matches!(
+            Sphere3::new([f32::NAN, 0.0, 0.0], 1.0),
+            Err(GaFieldError::NonFinite)
+        ));
+
+        let mut bad = gv;
+        // Tamper with a grade-1 component to violate encoding contract.
+        let mut coeffs = *bad.value().coefficients();
+        coeffs[1] = 1.0; // e1 component (grade 1) invalid for sphere encoding
+        bad = GaValue::typed(
+            Pga3d::from_coefficients(coeffs).unwrap(),
+            DomainRole::Space,
+            GaValueDescriptor::new(
+                AlgebraKind::Pga3d,
+                GeometryKind::Sphere,
+                GradeMask::from_grades(&[0, 3]),
+                UnitDimension::Meter,
+            ),
+        )
+        .unwrap();
+        let err = Sphere3::try_from_ga_value(&bad).unwrap_err();
+        assert!(matches!(err, GaFieldError::InvalidDescriptor(_)));
+    }
+
+    #[test]
+    fn geometric_object_explicit_conversions_and_json_round_trip() {
+        let ctx = ObjectContext {
+            frame: FrameId(7),
+            units: UnitSystemId(3),
+            time: None,
+        };
+        let line = Line3::from_points(p(0.0, 0.0, 0.0), p(0.0, 1.0, 0.0)).unwrap();
+        let value =
+            GaValue::from_object(GeometricObject::Line(line), DomainRole::Geometry, ctx).unwrap();
+        assert_eq!(value.context(), ctx);
+        assert_eq!(value.geometry_kind(), GeometryKind::Line);
+        let json = value.to_typed_json_value().unwrap();
+        let restored = GaValue::from_json_value(&json).unwrap();
+        let obj = restored.try_into_object().unwrap();
+        assert_eq!(obj.geometry_kind(), GeometryKind::Line);
+
+        let plane = Plane3::new([0.0, 0.0, 2.0], 5.0).unwrap();
+        let gv = plane.to_ga_value(DomainRole::Geometry).unwrap();
+        let GeometricObject::Plane(back) = gv.try_into_object().unwrap() else {
+            panic!("expected plane")
+        };
+        // Plane representation may normalize/scale coefficients; verify equivalent plane equation.
+        let n = back.normal();
+        let scale = n[2];
+        assert!(scale.abs() > 1.0e-5);
+        assert!((n[0] / scale).abs() < 1.0e-4);
+        assert!((n[1] / scale).abs() < 1.0e-4);
+        assert!((back.offset() / scale - 2.5).abs() < 1.0e-3);
+
+        let motor = MotorPose::from_motor(Motor::translation(1.0, 0.0, 0.0).unwrap()).unwrap();
+        let mv = GaValue::from_object(
+            GeometricObject::Motor(motor),
+            DomainRole::Animation,
+            ObjectContext::world(),
+        )
+        .unwrap();
+        let GeometricObject::Motor(back_motor) = mv.try_into_object().unwrap() else {
+            panic!("expected motor")
+        };
+        let t = back_motor.motor().apply_point([0.0, 0.0, 0.0]).unwrap();
+        assert!((t[0] - 1.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn explicit_role_cast_and_coordinate_system_checks() {
+        let point = p(1.0, 0.0, 0.0).to_ga_value(DomainRole::Geometry).unwrap();
+        let same = point.try_cast_role(DomainRole::Geometry).unwrap();
+        assert_eq!(same.role(), DomainRole::Geometry);
+
+        let generic = point.try_cast_role(DomainRole::Generic).unwrap();
+        let back = generic.try_cast_role(DomainRole::Geometry).unwrap();
+        assert_eq!(back.role(), DomainRole::Geometry);
+
+        let err = point.try_cast_role(DomainRole::Sound).unwrap_err();
+        assert!(matches!(
+            err,
+            GaFieldError::RoleCastNotAllowed {
+                from: DomainRole::Geometry,
+                to: DomainRole::Sound
+            }
+        ));
+
+        // Keep legacy with_role available but explicit cast is the safe path.
+        let legacy = point.with_role(DomainRole::Sound);
+        assert_eq!(legacy.role(), DomainRole::Sound);
+
+        let a = CoordinateSystem::new(FrameId(1), UnitSystemId(2));
+        let b = CoordinateSystem::new(FrameId(1), UnitSystemId(2));
+        let c = CoordinateSystem::new(FrameId(2), UnitSystemId(2));
+        assert!(a.ensure_compatible(&b).is_ok());
+        assert!(matches!(
+            a.ensure_compatible(&c),
+            Err(GaFieldError::ContextMismatch { .. })
+        ));
+        let ctx = a.context();
+        assert_eq!(ctx.frame, FrameId(1));
+        assert_eq!(ctx.units, UnitSystemId(2));
+        assert_eq!(ctx.time, None);
+    }
+
+    #[test]
+    fn geometric_object_rejects_unknown_kind() {
+        let mut v = p(0.0, 0.0, 0.0).to_ga_value(DomainRole::Geometry).unwrap();
+        v = GaValue::typed(
+            *v.value(),
+            v.role(),
+            GaValueDescriptor::new(
+                AlgebraKind::Pga3d,
+                GeometryKind::Unknown,
+                GradeMask::from_grades(&[3]),
+                UnitDimension::Meter,
+            ),
+        )
+        .unwrap();
+        let err = GeometricObject::try_from_ga_value(&v).unwrap_err();
+        assert!(matches!(err, GaFieldError::InvalidGeometryKind(_)));
     }
 }

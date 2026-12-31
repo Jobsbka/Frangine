@@ -13,7 +13,11 @@
 //! The schema is parsed and written exclusively through [`crate::json`]. Documents are strict:
 //! duplicate keys, trailing data, malformed numbers, unknown fields, unknown type tags,
 //! wrong JSON types, dangling references, invalid names/text, and exceeded limits are
-//! rejected with typed [`DialogueError`] values. Every condition and effect is an object
+//! rejected with typed [`DialogueError`] values. Linear and choice cycles (including
+//! self-loops) are legal, and unreachable nodes are tolerated by [`DialogueGraph::validate`]
+//! and JSON round-trips; callers can diagnose them with [`DialogueGraph::unreachable_nodes`]
+//! or enforce reachability explicitly with [`DialogueGraph::validate_reachability`]. Every
+//! condition and effect is an object
 //! tagged by `"type"`; the tag spelling is lower `snake_case`.
 //!
 //! Top-level fields: `version` (required, must be [`DIALOGUE_SCHEMA_VERSION`]), `start`
@@ -174,7 +178,7 @@
 //! speaker, portrait, and event names are non-empty, at most [`MAX_DIALOGUE_NAME_CHARS`] scalar
 //! values, and reject all control characters.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crate::json::{self, JsonError, Value as JsonValue};
@@ -269,6 +273,8 @@ pub enum DialogueError {
         /// Missing target node id.
         next: String,
     },
+    /// Strict reachability reporting found a node not reachable from `start`.
+    UnreachableNode(String),
     /// A node defines both `next` and a non-empty `choices` list.
     TransitionConflict {
         /// Offending node id.
@@ -400,6 +406,7 @@ impl fmt::Display for DialogueError {
             | Self::UnknownStart(_)
             | Self::UnknownNode(_)
             | Self::UnknownNext { .. }
+            | Self::UnreachableNode(_)
             | Self::TransitionConflict { .. }
             | Self::TooManyChoices { .. }
             | Self::TooManyLines { .. }
@@ -465,6 +472,9 @@ fn fmt_graph_error(error: &DialogueError, f: &mut fmt::Formatter<'_>) -> fmt::Re
                 f,
                 "узел диалога {node:?} ссылается на неизвестный следующий узел {next:?}"
             )
+        }
+        DialogueError::UnreachableNode(node) => {
+            write!(f, "узел диалога {node:?} недостижим из стартового узла")
         }
         DialogueError::TransitionConflict { node } => {
             write!(
@@ -800,7 +810,10 @@ impl DialogueGraph {
     /// Validate schema version, limits, names, text, conditions, effects, and all references.
     ///
     /// Validation is read-only and never leaves partial state. The start node must be explicit;
-    /// there is no implicit fallback to the first node.
+    /// there is no implicit fallback to the first node. Cycles (linear `next` loops and choice
+    /// transitions, including self-loops) are legal, and unreachable nodes are allowed for
+    /// compatibility; use [`DialogueGraph::unreachable_nodes`] or
+    /// [`DialogueGraph::validate_reachability`] for reachability diagnostics.
     pub fn validate(&self) -> Result<(), DialogueError> {
         if self.version != DIALOGUE_SCHEMA_VERSION {
             return Err(DialogueError::UnsupportedVersion(self.version));
@@ -837,7 +850,42 @@ impl DialogueGraph {
         for node in &self.nodes {
             validate_node(node, &ids)?;
         }
+
         Ok(())
+    }
+
+    /// Return node ids not reachable from `start` through `next` and choice targets.
+    ///
+    /// This is a deterministic read-only BFS diagnostic in document order. It does not modify
+    /// the graph and is not part of [`DialogueGraph::validate`]; cycles (including self-loops)
+    /// are handled naturally by the visited set. If `start` is missing or empty every node is
+    /// reported as unreachable. For a strict validation error use
+    /// [`DialogueGraph::validate_reachability`].
+    #[must_use]
+    pub fn unreachable_nodes(&self) -> Vec<String> {
+        let reachable = collect_reachable(self, self.start.as_deref());
+        let mut seen = BTreeSet::new();
+        let mut unreachable = Vec::new();
+        for node in &self.nodes {
+            if !reachable.contains(&node.id) && seen.insert(node.id.as_str()) {
+                unreachable.push(node.id.clone());
+            }
+        }
+        unreachable
+    }
+
+    /// Validate the graph normally and reject the first unreachable node.
+    ///
+    /// This strict reachability check is opt-in and is not called by [`DialogueGraph::validate`],
+    /// [`DialogueGraph::from_json`], [`DialogueGraph::to_json`], or [`DialogueSession`]. On a
+    /// structurally invalid graph the regular validation error is returned first; otherwise the
+    /// first unreachable node in document order produces [`DialogueError::UnreachableNode`].
+    pub fn validate_reachability(&self) -> Result<(), DialogueError> {
+        self.validate()?;
+        self.unreachable_nodes()
+            .into_iter()
+            .next()
+            .map_or(Ok(()), |node| Err(DialogueError::UnreachableNode(node)))
     }
 
     /// Parse a strict schema-1 JSON string transactionally.
@@ -858,6 +906,35 @@ impl DialogueGraph {
         let document = graph_to_json_value(self)?;
         Ok(json::to_string_pretty(&document)?)
     }
+}
+
+fn collect_reachable(graph: &DialogueGraph, start: Option<&str>) -> BTreeSet<String> {
+    let mut reachable = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    if let Some(start) = start {
+        if !start.is_empty() {
+            reachable.insert(start.to_owned());
+            queue.push_back(start.to_owned());
+        }
+    }
+    while let Some(id) = queue.pop_front() {
+        let Some(node) = find_node(graph, &id) else {
+            continue;
+        };
+        if let Some(next) = &node.next {
+            if reachable.insert(next.clone()) {
+                queue.push_back(next.clone());
+            }
+        }
+        for choice in &node.choices {
+            if let Some(next) = &choice.next {
+                if reachable.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    reachable
 }
 
 fn validate_node_id(id: &str) -> Result<(), DialogueError> {
@@ -986,13 +1063,15 @@ fn validate_condition(condition: &DialogueCondition, depth: usize) -> Result<(),
         }
         DialogueCondition::VarCompare { name, value, .. } => {
             validate_name(name)?;
-            if is_safe_json_integer(*value) {
-                Ok(())
-            } else {
-                Err(DialogueError::InvalidCondition(format!(
+            // NaN/Inf protection: JSON numbers are parsed as f64; ensure the i64 value
+            // is within the exact safe round-trip range so that subsequent f64↔i64
+            // conversions in state arithmetic cannot produce non-finite values.
+            if *value > MAX_SAFE_JSON_INTEGER || *value < -MAX_SAFE_JSON_INTEGER {
+                return Err(DialogueError::InvalidCondition(format!(
                     "var_compare value {value} is outside the exact JSON integer range"
-                )))
+                )));
             }
+            Ok(())
         }
         DialogueCondition::HasItem { name, count } => {
             validate_name(name)?;
@@ -2670,11 +2749,20 @@ mod tests {
 
     #[test]
     fn node_and_line_limits_are_enforced_in_json() {
-        let mut nodes = Vec::with_capacity(MAX_DIALOGUE_NODES + 1);
-        for index in 0..=MAX_DIALOGUE_NODES {
-            let id = format!("n{index}");
-            nodes.push(format!(r#"{{"id":"{id}","speaker":"S","lines":["L"]}}"#));
-        }
+        let chain = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|index| {
+                    let id = format!("n{index}");
+                    let next = if index + 1 < count {
+                        format!("\"n{}\"", index + 1)
+                    } else {
+                        "null".to_owned()
+                    };
+                    format!(r#"{{"id":"{id}","speaker":"S","lines":["L"],"next":{next}}}"#)
+                })
+                .collect()
+        };
+        let nodes = chain(MAX_DIALOGUE_NODES + 1);
         let doc = format!(
             r#"{{"version":1,"start":"n0","nodes":[{}]}}"#,
             nodes.join(",")
@@ -2688,7 +2776,7 @@ mod tests {
         );
         let boundary = format!(
             r#"{{"version":1,"start":"n0","nodes":[{}]}}"#,
-            nodes[..MAX_DIALOGUE_NODES].join(",")
+            chain(MAX_DIALOGUE_NODES).join(",")
         );
         assert_eq!(parse_ok(&boundary).nodes.len(), MAX_DIALOGUE_NODES);
 
@@ -5709,5 +5797,237 @@ mod tests {
             parse_ok(&valid_linear).nodes[0].next.as_deref(),
             Some("start")
         );
+    }
+
+    fn choice_cycle_doc() -> &'static str {
+        r#"{
+            "version": 1,
+            "start": "loop",
+            "nodes": [
+                {
+                    "id": "loop",
+                    "speaker": "S",
+                    "lines": ["Again?"],
+                    "choices": [
+                        {
+                            "text": "Again",
+                            "next": "loop",
+                            "effects": [{"type": "add_var", "name": "count", "delta": 1}]
+                        },
+                        {
+                            "text": "Leave",
+                            "next": null,
+                            "condition": {
+                                "type": "var_compare",
+                                "name": "count",
+                                "op": "ge",
+                                "value": 2
+                            },
+                            "effects": [{"type": "emit_event", "name": "leave"}]
+                        }
+                    ]
+                }
+            ]
+        }"#
+    }
+
+    #[test]
+    fn linear_and_choice_cycles_are_valid_and_round_trip_json() {
+        let linear_doc = r#"{
+            "version": 1,
+            "start": "a",
+            "nodes": [
+                {
+                    "id": "a",
+                    "speaker": "S",
+                    "lines": ["A"],
+                    "next": "b",
+                    "on_enter": [
+                        {"type": "add_var", "name": "steps", "delta": 1},
+                        {"type": "emit_event", "name": "a.enter"}
+                    ]
+                },
+                {
+                    "id": "b",
+                    "speaker": "S",
+                    "lines": ["B"],
+                    "next": "a",
+                    "on_enter": [
+                        {"type": "add_var", "name": "steps", "delta": 1},
+                        {"type": "emit_event", "name": "b.enter"}
+                    ]
+                }
+            ]
+        }"#;
+        let linear = parse_ok(linear_doc);
+        assert_eq!(linear.validate(), Ok(()));
+        let linear_json = linear.to_json().unwrap();
+        let linear_reparsed = parse_ok(&linear_json);
+        assert_eq!(linear_reparsed, linear);
+        assert_eq!(linear_reparsed.to_json().unwrap(), linear_json);
+
+        let (mut session, start_events) = session_new(linear, DialogueState::new());
+        assert_eq!(start_events, event_list(&["a.enter"]));
+        assert_eq!(session.node_id(), Some("a"));
+        assert_eq!(session.state().var("steps"), 1);
+        let mut expected_events = [vec!["b.enter"], vec!["a.enter"], vec!["b.enter"]].into_iter();
+        for _ in 0..3 {
+            let step = session.advance_page().unwrap();
+            let expected = expected_events.next().unwrap();
+            assert_eq!(step.events, event_list(&expected));
+            assert_eq!(step.outcome, DialogueOutcome::Continue);
+        }
+        assert_eq!(session.node_id(), Some("b"));
+        assert_eq!(session.state().var("steps"), 4);
+        assert!(!session.is_ended());
+
+        let choice_cycle = parse_ok(choice_cycle_doc());
+        assert_eq!(choice_cycle.validate(), Ok(()));
+        let choice_json = choice_cycle.to_json().unwrap();
+        let choice_reparsed = parse_ok(&choice_json);
+        assert_eq!(choice_reparsed, choice_cycle);
+        assert_eq!(choice_reparsed.to_json().unwrap(), choice_json);
+
+        let (mut choice_session, _) = session_new(choice_cycle, DialogueState::new());
+        assert_eq!(
+            choice_session.select_choice(1),
+            Err(DialogueError::ChoiceUnavailable { index: 1 })
+        );
+        let step = choice_session.select_choice(0).unwrap();
+        assert_eq!(step.outcome, DialogueOutcome::WaitingForChoice);
+        assert_eq!(choice_session.node_id(), Some("loop"));
+        assert_eq!(choice_session.state().var("count"), 1);
+        let step = choice_session.select_choice(0).unwrap();
+        assert_eq!(step.outcome, DialogueOutcome::WaitingForChoice);
+        assert_eq!(choice_session.state().var("count"), 2);
+        let step = choice_session.select_choice(1).unwrap();
+        assert_eq!(step.events, event_list(&["leave"]));
+        assert_eq!(
+            step.outcome,
+            DialogueOutcome::Ended {
+                node: Some("loop".to_owned()),
+            }
+        );
+
+        let two_node_choice_cycle = graph_json(
+            r#"
+            {"id":"start","speaker":"S","lines":["A"],
+             "choices":[{"text":"To B","next":"b"},{"text":"Stay","next":"start"}]},
+            {"id":"b","speaker":"S","lines":["B"],
+             "choices":[{"text":"Back","next":"start"},{"text":"End","next":null}]}
+            "#,
+        );
+        let graph = parse_ok(&two_node_choice_cycle);
+        let json = graph.to_json().unwrap();
+        assert_eq!(parse_ok(&json), graph);
+    }
+
+    #[test]
+    fn unreachable_nodes_are_diagnosed_by_bfs_and_strict_check() {
+        let reachable_doc = graph_json(
+            r#"
+            {"id":"start","speaker":"S","lines":["L"],"next":null,
+             "choices":[{"text":"Left","next":"left"},{"text":"Right","next":"right"}]},
+            {"id":"left","speaker":"S","lines":["L"],"next":"tail"},
+            {"id":"tail","speaker":"S","lines":["L"],"next":null},
+            {"id":"right","speaker":"S","lines":["L"],"next":"start"}
+            "#,
+        );
+        let reachable = parse_ok(&reachable_doc);
+        assert_eq!(reachable.validate(), Ok(()));
+        assert_eq!(reachable.validate_reachability(), Ok(()));
+        assert!(reachable.unreachable_nodes().is_empty());
+        let reachable_json = reachable.to_json().unwrap();
+        let reachable_reparsed = parse_ok(&reachable_json);
+        assert_eq!(reachable_reparsed, reachable);
+        assert_eq!(reachable_reparsed.to_json().unwrap(), reachable_json);
+
+        let mut isolated = reachable.clone();
+        isolated.nodes.push(make_node("island"));
+        assert_eq!(isolated.validate(), Ok(()));
+        assert_eq!(isolated.unreachable_nodes(), vec!["island".to_owned()]);
+        assert_eq!(
+            isolated.validate_reachability(),
+            Err(DialogueError::UnreachableNode("island".to_owned()))
+        );
+        let isolated_json = isolated.to_json().unwrap();
+        let isolated_reparsed = parse_ok(&isolated_json);
+        assert_eq!(isolated_reparsed, isolated);
+        assert_eq!(
+            isolated_reparsed.unreachable_nodes(),
+            vec!["island".to_owned()]
+        );
+
+        let mut disconnected_cycle = base_graph();
+        let mut first = make_node("first");
+        first.next = Some("second".to_owned());
+        let mut second = make_node("second");
+        second.next = Some("first".to_owned());
+        disconnected_cycle.nodes.push(first);
+        disconnected_cycle.nodes.push(second);
+        assert_eq!(disconnected_cycle.validate(), Ok(()));
+        assert_eq!(
+            disconnected_cycle.unreachable_nodes(),
+            vec!["first".to_owned(), "second".to_owned()]
+        );
+        assert_eq!(
+            disconnected_cycle.validate_reachability(),
+            Err(DialogueError::UnreachableNode("first".to_owned()))
+        );
+
+        let json_unreachable = graph_json(
+            r#"
+            {"id":"start","speaker":"S","lines":["L"],"next":"reachable"},
+            {"id":"reachable","speaker":"S","lines":["L"]},
+            {"id":"island","speaker":"S","lines":["L"]}
+            "#,
+        );
+        let parsed_unreachable = parse_ok(&json_unreachable);
+        assert_eq!(parsed_unreachable.validate(), Ok(()));
+        assert_eq!(
+            parsed_unreachable.unreachable_nodes(),
+            vec!["island".to_owned()]
+        );
+        assert_eq!(
+            parsed_unreachable.validate_reachability(),
+            Err(DialogueError::UnreachableNode("island".to_owned()))
+        );
+
+        let json_choice_only_unreachable = graph_json(
+            r#"
+            {"id":"start","speaker":"S","lines":["L"],"next":null,
+             "choices":[{"text":"Go","next":"target"}]},
+            {"id":"target","speaker":"S","lines":["L"]},
+            {"id":"orphan","speaker":"S","lines":["L"]}
+            "#,
+        );
+        let parsed_choice_only = parse_ok(&json_choice_only_unreachable);
+        assert_eq!(parsed_choice_only.validate(), Ok(()));
+        assert_eq!(
+            parsed_choice_only.unreachable_nodes(),
+            vec!["orphan".to_owned()]
+        );
+        assert_eq!(
+            parsed_choice_only.validate_reachability(),
+            Err(DialogueError::UnreachableNode("orphan".to_owned()))
+        );
+
+        let mut missing_start = base_graph();
+        missing_start.nodes.push(make_node("orphan"));
+        missing_start.start = None;
+        assert_eq!(
+            missing_start.unreachable_nodes(),
+            vec!["start".to_owned(), "orphan".to_owned()]
+        );
+        assert_eq!(
+            missing_start.validate_reachability(),
+            Err(DialogueError::MissingStart)
+        );
+
+        let error = DialogueError::UnreachableNode("island".to_owned());
+        let text = error.to_string();
+        assert!(text.contains("недостижим"), "unexpected message: {text}");
+        assert!(text.contains("\"island\""), "unexpected message: {text}");
+        assert!(error.source().is_none());
     }
 }
