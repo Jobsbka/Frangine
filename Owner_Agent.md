@@ -78,7 +78,8 @@
 
 ## 3. Рабочий режим (смены)
 
-- Рабочее время смены: **13:00 – 03:00 (GMT+3, Europe/Moscow)**.
+- Рабочее время смены: **13:00 – 23:00 (GMT+3, Europe/Moscow)** (уточнено
+  владельцем 31.12.2026).
 - Смена может быть короткой (как 29.12.2026 23:16 → 30.12.2026 03:00).
 - **Завершать ход можно только если:**
   1. запущен субагент или процесс (например, automation), который меня разбудит; или
@@ -255,38 +256,35 @@ frontend-код, если это не мешает роли владельца (
   чтение/копии в temp), примеры, smoke/profile; результаты — в журнал смены.
 - Не копировать чужой код/ассеты; проверять лицензии и фиксировать решения.
 
-## 7. Текущий срез (на 30.12.2026, после UI/DEMO-002, до полных гейтов 02:40)
+## 7. Текущий срез (на 31.12.2026, после снятия DEMO-004 с разработки)
 
-- Версия крейта `0.5.0`; 562 lib-теста проходят локально; полные гейты
-  (fmt/clippy --all-targets/test --all-targets/MSRV 1.70/smoke) — в 02:40.
-- Ядро: строгий JSON, граф + executor (seq/parallel/DAG), конверсии, factory,
-  ассеты (image PNG/BMP/TGA, TTF+`kern`, `3PAK`, OBJ vn, Mesh v3 с нормалями),
-  `AssetManager` search paths/autoload/cache, baking/AssetNode, аудио
-  (AudioGraph, клипы/миксер/пресеты, spatial на GA, Doppler-фактор/скорость
-  звука), шейдерный слой (`shader.rs`), GL shader/lit пути с fallback,
-  Win32/WGL/WASAPI + X11/GLX/ALSA адаптеры, CLI.
-- **GA как центральный матаппарат** (ADR-011/013): `ga.rs` (PGA3D/моторы/
-  сигнатуры/конверсии), GA-узлы/`Value::Pga3d/Motor/GaValue/GaField`, GA
-  камера/renderable/меши (T-044a/b/c/d анимация), `ga_field.rs`
-  (GaValue/GaField/GaOperator), `ga_acoustics.rs` («звук × меш пространства»),
-  `ga_lighting.rs` («свет × материал»).
-- **UI-стек** (ADR-012, T-053): `ui_core` (UI-050, ветка Arena 346d369 +
-  ревью-фиксы), `ui_immediate` (UI-052), `ui_text` (UI-051a/b), `ui_render`
-  (UI-054a software), `Renderer::submit_ui` GL-адаптер (UI-054b, живой
-  GL-чек), `ui_dock` (UI-053 модель), `ui_hud` (UI-055) + `ui_hud_anim`
-  (UI-056), `ui_node_editor` (UI-057), `ui_ga` (T-053).
-- **DEMO-002**: `examples/arena_demo.rs` — играбельная 3D-арена с настоящим
-  главным меню (PLAY/CONTROLS/QUIT), HUD, паузой, результатом, на lit-GL и
-  UI через `submit_ui`; логика в `arena_demo.rs` (детерминированная,
-  headless-тесты).
-- Открытые крупные направления: UI-053b (отрисовка/drag dock), T-053b
-  (интеграция `ui_ga` в `ui_core`), звук в демо (опционально), render graph
-  nodes (T-031), execution backends (T-035), DSL/шader DSL/плагины/сжатие,
-  macOS/консоли/мобильные, лицензия и релизная упаковка, T-058 material
-  params.
-
-Точное состояние и очередь задач — в `docs/TASKS.md`, `docs/ROADMAP.md` и
-`docs/LEGACY_ANALYSIS.md` (разбор легаси/идей и приоритеты).
+- **DEMO-004 официально снято с разработки** (решение владельца продукта:
+  низкая исполнительность и слабый контроль агента-владельца за сборкой
+  демо; цели не достигнуты). Дальше развиваем только движок, редактор/
+  инструменты и системы; `examples/lan_demo` — архивный WIP, не цель.
+- Ориентир качества: production-grade решения уровня Godot+ с курсом на
+  UE/Unity в рамках наших инвариантов (zero-deps, MSRV 1.70, детерминизм,
+  typed-ошибки, real-time safety, строгий JSON); план и DoD —
+  `docs/ENGINE_PRODUCTION_ROADMAP.md`.
+- Состояние на 31.12 19:26: `cargo test --lib` — **1652 passed, 0 failed,
+  5 ignored**; `cargo test --examples` — arena_demo 11, editor 51, iso_rpg 43,
+  lan_demo 48 passed. Гейты `cargo fmt --check`, `cargo clippy --all-targets
+  -- -D warnings`, MSRV 1.70 — в работе (T-185, P0-долг).
+- Движковые/системные наработки смены: GA (PGA3D/CGA3D/GA-поля/операторы/
+  свет/акустика/анимация/IK), анимация (NLA/слои/sync/retarget/compression/
+  morph/LOD), рендер (MaterialDesc GL, DQ skinning, кэш/скоуп задач T-179),
+  ассеты (3PAK+LZ, image PNG 1/2/4/8-bit encode/decode, OBJ, FBX perf),
+  сеть (NET-003/004 репликация/лобби/симулятор), аудио (WAV/шины/bridge),
+  редактор (rigging, CommandHistory — T-180), UI (ui_core/ui_hud/ui_hud_anim/
+  ui_render/ui_text hardening), плагины/DSL/shader DSL, execution sandbox,
+  JSON/native scene.
+- Бэклог только движок/редактор/системы: `docs/tasks/T-111-parallel-engine-
+  batch.md` (T-178..T-188) и `docs/TASKS.md`.
+- Процесс владельца: код пишут только субагенты (не более 1 платного слота;
+  мёртвые бесплатные слоты не используются), владелец ставит задачи, строго
+  ревьюит, запускает гейты, принимает/возвращает и ведёт документацию.
+  Самовольные правки кода владельцем при разборе инцидентов фиксируются как
+  WIP и передаются на независимое ревью (пример — T-188).
 
 ## 8. Гигиена и безопасность
 
