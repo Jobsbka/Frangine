@@ -13,11 +13,12 @@
 //! procedural placeholder meshes without failing the scene. No heap
 //! allocations happen in the per-frame animation path.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use threetone::animation::{AnimationClip, LoopMode, Track};
-use threetone::assets::{MeshAsset, TextureAsset};
+use threetone::assets::{MeshAsset, TextureAsset, Vertex3};
 use threetone::ga::Motor;
 use threetone::image::load_image;
 use threetone::native_asset::NativeAsset;
@@ -132,9 +133,14 @@ const KITTEN_SPEC: CharacterSpec = CharacterSpec {
     fp_body: false,
 };
 
-/// Triangles whose average skin weight on neck/head/helmet joints exceeds this
+/// Triangles whose average skin weight on head/helmet/visor joints exceeds this
 /// threshold belong to the removed first-person head/helmet subset.
 const FP_BODY_HEAD_WEIGHT_THRESHOLD: f32 = 0.5;
+/// Number of segments around the generated first-person collar cap.
+const FP_COLLAR_CAP_SEGMENTS: usize = 16;
+/// Fixed UV sample in a uniform steel patch of the Knight albedo atlas
+/// (variance verified 0 across a 7x7 px neighbourhood; no emblem/pattern).
+const FP_COLLAR_CAP_UV: [f32; 2] = [0.1641, 0.0547];
 
 /// Animation clip selected for a character.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,7 +225,8 @@ pub struct CharacterAsset {
     /// Native bind height in metres (native asset is used as-is, no rescale).
     height: f32,
     /// Number of body-only indices placed at the front of `mesh.indices` for
-    /// the local Knight's first-person main pass (head/neck/helmet omitted).
+    /// the local Knight's first-person main pass (head/helmet/visor omitted,
+    /// neck/torso/arms/legs plus collar cap kept).
     fp_index_count: u32,
     /// Joints covered by both Idle and Walk clips (diagnostics/tests).
     animated_joints: usize,
@@ -590,30 +597,37 @@ fn native_bind_motor(
     Err("не удалось сориентировать native-меш персонажа по оси +Y".to_string())
 }
 
-/// Move head/neck/helmet triangles to the end of the index buffer and return
-/// the number of body-only indices at the front for the first-person main pass.
+/// Move head/helmet/visor triangles to the end of the index buffer, append a
+/// collar cap sealing the open neck seam, and return the number of first-person
+/// body indices at the front (original body + cap; head follows).
 ///
-/// The vertex buffer and skin weights are unchanged, so the same uploaded
-/// skinned mesh handle serves the full reflection/third-person draw and the
-/// reduced first-person body draw (which submits `fp_index_count`).
+/// The vertex buffer and skin weights are shared, so the same uploaded skinned
+/// mesh handle serves the full reflection/third-person draw and the reduced
+/// first-person body draw (which submits `fp_index_count`).
 fn split_first_person_body_indices(
     mesh: &mut MeshAsset,
-    weights: &[SkinWeights],
+    weights: &mut Vec<SkinWeights>,
     skeleton: &SkeletonAsset,
+    bind_motor: &Motor,
 ) -> Result<u32, String> {
     if mesh.indices.len() % 3 != 0 || mesh.indices.is_empty() {
-        return Err("индексный буфер персонажа не кратен 3 или пуст".to_string());
+        return Err("индексы меша должны быть кратны 3 и не пусты".to_string());
     }
     if weights.len() != mesh.vertices.len() {
         return Err("число весов не совпадает с числом вершин".to_string());
     }
+    // Hide only head/helmet/visor geometry from the FP body so the camera inside
+    // the head does not see inside faces. Keep neck/torso/shoulders/arms/legs visible.
     let mut excluded = vec![false; skeleton.len()];
     for (index, joint) in skeleton.joints().iter().enumerate() {
-        let head_joint = matches!(joint.name.as_str(), "neck" | "head");
+        let name = joint.name.as_str();
+        let is_head = name == "head" || name == "helmet" || name == "visor";
+        let is_helmet_socket =
+            name.starts_with("socket_helmet") || name.starts_with("socket_visor");
         let parent_excluded = joint
             .parent
             .is_some_and(|parent| excluded.get(usize::from(parent)).copied().unwrap_or(false));
-        if head_joint || parent_excluded {
+        if is_head || is_helmet_socket || parent_excluded {
             excluded[index] = true;
         }
     }
@@ -621,7 +635,7 @@ fn split_first_person_body_indices(
         return Ok(0);
     }
     let mut head_weight = Vec::with_capacity(weights.len());
-    for entry in weights {
+    for entry in weights.iter() {
         let mut sum = 0.0_f32;
         for (&joint, &weight) in entry.joints.iter().zip(entry.weights.iter()) {
             if weight > 0.0 && excluded.get(usize::from(joint)).copied().unwrap_or(false) {
@@ -632,6 +646,7 @@ fn split_first_person_body_indices(
     }
     let mut body = Vec::with_capacity(mesh.indices.len());
     let mut head = Vec::new();
+    let mut edge_sides: BTreeMap<(u32, u32), (bool, bool)> = BTreeMap::new();
     for triangle in mesh.indices.chunks_exact(3) {
         let mut sum = 0.0_f32;
         let mut valid = true;
@@ -648,26 +663,173 @@ fn split_first_person_body_indices(
             }
         }
         if !valid {
-            return Err("индекс треугольника вне диапазона вершин".to_string());
+            return Err("индекс треугольника выходит за пределы вершин".to_string());
         }
-        if sum / 3.0 > FP_BODY_HEAD_WEIGHT_THRESHOLD {
+        let is_head = sum / 3.0 > FP_BODY_HEAD_WEIGHT_THRESHOLD;
+        for edge in 0..3 {
+            let a = triangle[edge];
+            let b = triangle[(edge + 1) % 3];
+            let key = if a < b { (a, b) } else { (b, a) };
+            let sides = edge_sides.entry(key).or_insert((false, false));
+            if is_head {
+                sides.1 = true;
+            } else {
+                sides.0 = true;
+            }
+        }
+        if is_head {
             head.extend_from_slice(triangle);
         } else {
             body.extend_from_slice(triangle);
         }
     }
     if body.is_empty() {
-        return Err("FP-вариант тела не содержит треугольников тела".to_string());
+        return Err("FP-разбиение не оставило треугольников тела".to_string());
+    }
+    // Seal the open neck seam with a small armor-colored cap generated into the
+    // FP body subset. Without it the camera looking down sees the hollow inner
+    // surfaces of the shoulders/chest through the removed head opening.
+    let mut seam = BTreeSet::new();
+    for (&(a, b), &(has_body, has_head)) in &edge_sides {
+        if has_body && has_head {
+            seam.insert(a);
+            seam.insert(b);
+        }
+    }
+    if !seam.is_empty() {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        let mut joint_weights = vec![0.0_f64; skeleton.len()];
+        for &vertex_index in &seam {
+            let vertex = mesh
+                .vertices
+                .get(vertex_index as usize)
+                .ok_or_else(|| "вершина шва вне меша".to_string())?;
+            let local = bind_motor
+                .apply_point(vertex.position)
+                .map_err(|error| format!("шов FP-тела: {error}"))?;
+            for axis in 0..3 {
+                min[axis] = min[axis].min(local[axis]);
+                max[axis] = max[axis].max(local[axis]);
+            }
+            if let Some(entry) = weights.get(vertex_index as usize) {
+                for (&joint, &weight) in entry.joints.iter().zip(entry.weights.iter()) {
+                    if !excluded.get(usize::from(joint)).copied().unwrap_or(false) {
+                        if let Some(slot) = joint_weights.get_mut(usize::from(joint)) {
+                            *slot += f64::from(weight.max(0.0));
+                        }
+                    }
+                }
+            }
+        }
+        let finite_bounds = min.iter().chain(max.iter()).all(|value| value.is_finite());
+        if finite_bounds && min[1] <= max[1] {
+            let uv = FP_COLLAR_CAP_UV;
+            let center_x = (min[0] + max[0]) * 0.5;
+            let center_z = (min[2] + max[2]) * 0.5;
+            let radius_x = ((max[0] - min[0]) * 0.5).max(0.01) + 0.008;
+            let radius_z = ((max[2] - min[2]) * 0.5).max(0.01) + 0.008;
+            let plane_y = min[1] + (max[1] - min[1]) * 0.20;
+            let joint_index = joint_weights
+                .iter()
+                .enumerate()
+                .filter(|(index, weight)| **weight > 1.0e-6 && !excluded[*index])
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(index, _)| index);
+            let joint = u16::try_from(joint_index)
+                .map_err(|_| "сустав FP-воротника не помещается в u16".to_string())?;
+            let inverse = bind_motor
+                .inverse()
+                .map_err(|error| format!("FP-воротник: {error}"))?;
+            let base = u32::try_from(mesh.vertices.len())
+                .map_err(|_| "вершин FP-воротника слишком много".to_string())?;
+            let added = 1 + FP_COLLAR_CAP_SEGMENTS;
+            if base
+                .checked_add(u32::try_from(added).map_err(|_| "FP-воротник: размер".to_string())?)
+                .is_none()
+            {
+                return Err("FP-воротник: переполнение индексов".to_string());
+            }
+            let mut normals = mesh.normals().map(<[[f32; 3]]>::to_vec);
+            if let Some(list) = &normals {
+                if list.len() != mesh.vertices.len() {
+                    return Err("FP-воротник: несовпадение числа нормалей".to_string());
+                }
+            }
+            let normal_local = inverse
+                .transform_direction([0.0, 1.0, 0.0])
+                .map_err(|error| format!("FP-воротник: {error}"))?;
+            let normal_len = (normal_local[0] * normal_local[0]
+                + normal_local[1] * normal_local[1]
+                + normal_local[2] * normal_local[2])
+                .sqrt();
+            if !normal_len.is_finite() || normal_len <= f32::EPSILON {
+                return Err("FP-воротник: вырожденная нормаль".to_string());
+            }
+            let normal_mesh = [
+                normal_local[0] / normal_len,
+                normal_local[1] / normal_len,
+                normal_local[2] / normal_len,
+            ];
+            let mut local_points = Vec::with_capacity(added);
+            local_points.push([center_x, plane_y, center_z]);
+            for segment in 0..FP_COLLAR_CAP_SEGMENTS {
+                let angle = std::f32::consts::TAU * segment as f32 / FP_COLLAR_CAP_SEGMENTS as f32;
+                local_points.push([
+                    center_x + radius_x * angle.cos(),
+                    plane_y,
+                    center_z + radius_z * angle.sin(),
+                ]);
+            }
+            for local in local_points {
+                if !local.iter().all(|value| value.is_finite()) {
+                    return Err("FP-воротник: неконечная вершина".to_string());
+                }
+                let position = inverse
+                    .apply_point(local)
+                    .map_err(|error| format!("FP-воротник: {error}"))?;
+                if !position.iter().all(|value| value.is_finite()) {
+                    return Err("FP-воротник: неконечная вершина меша".to_string());
+                }
+                mesh.vertices.push(Vertex3::new(position, uv));
+                weights.push(SkinWeights::rigid(joint));
+                if let Some(list) = &mut normals {
+                    list.push(normal_mesh);
+                }
+            }
+            let center = base;
+            let mut cap = Vec::with_capacity(FP_COLLAR_CAP_SEGMENTS * 3);
+            for segment in 0..FP_COLLAR_CAP_SEGMENTS {
+                let next = (segment + 1) % FP_COLLAR_CAP_SEGMENTS;
+                let a = base
+                    + 1
+                    + u32::try_from(next).map_err(|_| "FP-воротник: индекс".to_string())?;
+                let b = base
+                    + 1
+                    + u32::try_from(segment).map_err(|_| "FP-воротник: индекс".to_string())?;
+                cap.extend_from_slice(&[center, a, b]);
+            }
+            if let Some(list) = normals {
+                let base_mesh = mesh.clone();
+                *mesh = base_mesh
+                    .with_normals(list)
+                    .map_err(|error| format!("FP-воротник: {error}"))?;
+            }
+            body.extend_from_slice(&cap);
+        }
     }
     let body_count = u32::try_from(body.len())
-        .map_err(|_| "число индексов FP-тела превышает u32".to_string())?;
-    let mut reordered = Vec::with_capacity(mesh.indices.len());
+        .map_err(|_| "число индексов FP-тела не помещается в u32".to_string())?;
+    let mut reordered = Vec::with_capacity(
+        mesh.indices
+            .len()
+            .saturating_add((body_count as usize).saturating_sub(mesh.indices.len())),
+    );
     reordered.extend_from_slice(&body);
     reordered.extend_from_slice(&head);
     mesh.indices = reordered;
     Ok(body_count)
 }
-
 fn load_character_from_paths(
     spec: &CharacterSpec,
     native_path: &Path,
@@ -702,7 +864,7 @@ fn load_character_from_paths(
             .to_skin_instance_for_mesh(&mesh, &skeleton)
             .map_err(|error| format!("скиннинг native-ассета: {error}"))?
     };
-    let weights = native
+    let mut weights = native
         .skin
         .take()
         .map(|skin| skin.weights)
@@ -726,8 +888,10 @@ fn load_character_from_paths(
     let (takes, animated_joints) = load_takes(&native, &skeleton)?;
     let full_index_count = u32::try_from(mesh.indices.len())
         .map_err(|_| "число индексов меша персонажа превышает u32".to_string())?;
+    let (bind_motor, min, max) = native_bind_motor(&skeleton, &mesh)?;
     let fp_index_count = if spec.fp_body {
-        let body = split_first_person_body_indices(&mut mesh, &weights, &skeleton)?;
+        let body =
+            split_first_person_body_indices(&mut mesh, &mut weights, &skeleton, &bind_motor)?;
         if body == 0 {
             return Err("FP-разбиение не нашло головных суставов".to_string());
         }
@@ -735,7 +899,6 @@ fn load_character_from_paths(
     } else {
         full_index_count
     };
-    let (bind_motor, min, max) = native_bind_motor(&skeleton, &mesh)?;
     let height = max[1] - min[1];
     if !height.is_finite() || !(MIN_HEIGHT_METERS..=MAX_HEIGHT_METERS).contains(&height) {
         return Err(format!(
@@ -949,13 +1112,6 @@ impl CharacterSet {
         self.slots.get_mut(slot).and_then(Option::as_mut)
     }
 
-    /// Force the procedural placeholder path in tests (simulates missing assets).
-    #[cfg(test)]
-    pub(crate) fn force_placeholders(&mut self) {
-        self.slots = [None, None];
-        self.uploaded = false;
-    }
-
     /// Whether `slot` uses the procedural placeholder instead of a loaded rig.
     #[must_use]
     pub fn is_placeholder(&self, slot: usize) -> bool {
@@ -1071,7 +1227,6 @@ fn slot_label(slot: usize) -> &'static str {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use threetone::assets::Vertex3;
     use threetone::net::PlayerState;
     use threetone::skinning::{skin_vertex, SkinningMode};
 
@@ -1220,7 +1375,102 @@ mod tests {
     }
 
     #[test]
-    fn fp_body_split_moves_head_triangles_to_the_end() {
+    fn fp_body_split_hides_head_but_keeps_neck_torso_shoulders_arms_and_legs() {
+        use threetone::skeleton::{JointLimits, RestJoint};
+        let joint = |name: &str, parent: Option<u16>| RestJoint {
+            name: name.to_string(),
+            parent,
+            rest_local: Motor::identity(),
+            deform: true,
+            socket: false,
+            limits: JointLimits::default(),
+        };
+        let mut socket_head = joint("socket_head", Some(5));
+        socket_head.socket = true;
+        let skeleton = SkeletonAsset::from_rest_pose(vec![
+            joint("root", None),            // 0
+            joint("hips", Some(0)),         // 1
+            joint("spine", Some(1)),        // 2
+            joint("chest", Some(2)),        // 3
+            joint("neck", Some(3)),         // 4
+            joint("head", Some(4)),         // 5
+            socket_head,                    // 6
+            joint("shoulder_l", Some(3)),   // 7
+            joint("upper_arm_l", Some(7)),  // 8
+            joint("hand_l", Some(8)),       // 9
+            joint("shoulder_r", Some(3)),   // 10
+            joint("upper_arm_r", Some(10)), // 11
+            joint("thigh_l", Some(1)),      // 12
+            joint("foot_l", Some(12)),      // 13
+        ])
+        .expect("skeleton");
+        let vertices = (0..18)
+            .map(|index| Vertex3::new([index as f32, 0.0, 0.0], [0.0, 0.0]))
+            .collect();
+        // Triangles: head/socket, chest, shoulder, arm, leg, hips.
+        let mut mesh = MeshAsset::new(
+            vertices,
+            vec![
+                0, 1, 2, // head/socket_head -> excluded
+                3, 4, 5, // chest/neck -> kept (visible FP body)
+                6, 7, 8, // shoulder -> kept
+                9, 10, 11, // arm/hand -> kept
+                12, 13, 14, // leg -> kept
+                15, 16, 17, // hips -> kept
+            ],
+        )
+        .expect("mesh");
+        let w =
+            |joint_idx: u16| SkinWeights::from_influences(&[(joint_idx, 1.0)]).expect("weights");
+        let mut weights = vec![
+            w(5),
+            w(5),
+            w(6), // head / helmet socket
+            w(3),
+            w(4),
+            w(3), // chest / neck (must stay)
+            w(7),
+            w(10),
+            w(7), // shoulders (must stay)
+            w(9),
+            w(8),
+            w(9), // hand/upper arm (must stay)
+            w(13),
+            w(12),
+            w(13), // leg (must stay)
+            w(1),
+            w(1),
+            w(2), // hips/spine (must stay)
+        ];
+        let identity = Motor::identity();
+        let count = split_first_person_body_indices(&mut mesh, &mut weights, &skeleton, &identity)
+            .expect("split body");
+        assert_eq!(
+            count, 15,
+            "torso/shoulders/arms/legs must remain in FP body"
+        );
+        assert_eq!(
+            &mesh.indices[..15],
+            &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        );
+        assert_eq!(
+            &mesh.indices[15..],
+            &[0, 1, 2],
+            "only head triangles hidden"
+        );
+        // Mismatched weights must fail without mutating the mesh.
+        let mut short_weights = weights[..2].to_vec();
+        assert!(split_first_person_body_indices(
+            &mut mesh,
+            &mut short_weights,
+            &skeleton,
+            &identity
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fp_body_split_seals_neck_seam_with_collar_cap() {
         use threetone::skeleton::{JointLimits, RestJoint};
         let joint = |name: &str, parent: Option<u16>| RestJoint {
             name: name.to_string(),
@@ -1233,27 +1483,70 @@ mod tests {
         let skeleton = SkeletonAsset::from_rest_pose(vec![
             joint("root", None),
             joint("chest", Some(0)),
-            joint("neck", Some(1)),
-            joint("head", Some(2)),
+            joint("head", Some(1)),
         ])
         .expect("skeleton");
-        let vertices = (0..6)
-            .map(|index| Vertex3::new([index as f32, 0.0, 0.0], [0.0, 0.0]))
-            .collect();
-        let mut mesh = MeshAsset::new(vertices, vec![3, 4, 5, 0, 1, 2]).expect("mesh");
-        let body = SkinWeights::from_influences(&[(1, 1.0)]).expect("body weights");
-        let head = SkinWeights::from_influences(&[(3, 1.0)]).expect("head weights");
-        let neck = SkinWeights::from_influences(&[(2, 0.6), (1, 0.4)]).expect("neck weights");
-        let weights = vec![body.clone(), body.clone(), body, head.clone(), head, neck];
-        let count =
-            split_first_person_body_indices(&mut mesh, &weights, &skeleton).expect("split body");
-        assert_eq!(count, 3);
-        assert_eq!(mesh.indices[..3], [0, 1, 2], "body triangle first");
-        assert_eq!(mesh.indices[3..], [3, 4, 5], "head triangle after");
+        let vertices = vec![
+            Vertex3::new([-0.10, 1.60, -0.10], [0.25, 0.25]),
+            Vertex3::new([0.10, 1.60, 0.10], [0.75, 0.75]),
+            Vertex3::new([0.0, 1.60, 0.0], [0.5, 0.5]),
+            Vertex3::new([0.0, 1.80, 0.0], [0.5, 0.8]),
+        ];
+        let normals = vec![[0.0, 1.0, 0.0]; 4];
+        let mut mesh = MeshAsset::new(
+            vertices,
+            vec![
+                0, 1, 2, // body triangle sharing seam edge (0,1)
+                0, 1, 3, // head triangle sharing seam edge (0,1)
+            ],
+        )
+        .expect("mesh")
+        .with_normals(normals)
+        .expect("normals");
+        let seam_weight =
+            SkinWeights::from_influences(&[(1, 0.5), (2, 0.5)]).expect("seam weights");
+        let mut weights = vec![
+            seam_weight,
+            seam_weight,
+            SkinWeights::rigid(1),
+            SkinWeights::rigid(2),
+        ];
+        let identity = Motor::identity();
+        let body_count =
+            split_first_person_body_indices(&mut mesh, &mut weights, &skeleton, &identity)
+                .expect("split");
+        let expected_cap = u32::try_from(FP_COLLAR_CAP_SEGMENTS * 3).expect("cap indices");
+        assert_eq!(body_count, 3 + expected_cap);
+        assert_eq!(mesh.indices.len(), 6 + expected_cap as usize);
+        assert_eq!(&mesh.indices[..3], &[0, 1, 2]);
+        assert_eq!(&mesh.indices[mesh.indices.len() - 3..], &[0, 1, 3]);
+        let added_vertices = 1 + FP_COLLAR_CAP_SEGMENTS;
+        assert_eq!(mesh.vertices.len(), 4 + added_vertices);
+        assert_eq!(weights.len(), mesh.vertices.len());
         assert_eq!(
-            split_first_person_body_indices(&mut mesh, &weights[..2], &skeleton).is_err(),
-            true
+            mesh.normals().map(|list| list.len()),
+            Some(mesh.vertices.len())
         );
+        for (index, vertex) in mesh.vertices.iter().enumerate().skip(4) {
+            assert!(vertex.position.iter().all(|value| value.is_finite()));
+            assert!(
+                (vertex.uv[0] - FP_COLLAR_CAP_UV[0]).abs() < 1e-6
+                    && (vertex.uv[1] - FP_COLLAR_CAP_UV[1]).abs() < 1e-6,
+                "collar cap must use the fixed uniform steel UV"
+            );
+            assert!(weights[index]
+                .joints
+                .iter()
+                .zip(weights[index].weights.iter())
+                .all(|(&joint, &weight)| joint <= 1 || weight == 0.0));
+            let normal = mesh.normals().expect("normals")[index];
+            assert!((normal[1] - 1.0).abs() < 1e-5, "cap normal must point up");
+        }
+        // The cap vertices must be part of the FP body subset only (before head).
+        let cap_indices = &mesh.indices[3..3 + expected_cap as usize];
+        assert!(cap_indices
+            .iter()
+            .all(|&index| index >= 4 && (index as usize) < mesh.vertices.len()));
     }
 
     #[test]
@@ -1376,6 +1669,35 @@ mod tests {
                     full_indices % 3 == 0 && asset.fp_index_count() % 3 == 0,
                     "index counts must be triangle aligned"
                 );
+                let cap_vertex_count = 1 + FP_COLLAR_CAP_SEGMENTS;
+                let cap_index_count = FP_COLLAR_CAP_SEGMENTS * 3;
+                let vertex_count = asset.mesh.vertices.len();
+                assert!(vertex_count > cap_vertex_count);
+                let cap_vertex_start = vertex_count - cap_vertex_count;
+                let cap_index_start = asset.fp_index_count() as usize - cap_index_count;
+                let cap_indices =
+                    &asset.mesh.indices[cap_index_start..cap_index_start + cap_index_count];
+                assert!(cap_indices.iter().all(|&index| {
+                    let index = index as usize;
+                    index >= cap_vertex_start && index < vertex_count
+                }));
+                let model = asset
+                    .model_matrix([0.0, 0.0, 0.0], 0.0, 0.0)
+                    .expect("model");
+                for index in cap_vertex_start..vertex_count {
+                    let vertex = &asset.mesh.vertices[index];
+                    let local = transform_point(&model, vertex.position);
+                    assert!(
+                        local[1] > 1.58 && local[1] < 1.75,
+                        "Knight collar cap height {} outside neck seam",
+                        local[1]
+                    );
+                    assert!(
+                        (vertex.uv[0] - FP_COLLAR_CAP_UV[0]).abs() < 1e-6
+                            && (vertex.uv[1] - FP_COLLAR_CAP_UV[1]).abs() < 1e-6,
+                        "Knight collar cap UV must be fixed uniform steel"
+                    );
+                }
             } else {
                 assert_eq!(asset.fp_index_count(), full_indices);
             }

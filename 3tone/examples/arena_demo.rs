@@ -1156,6 +1156,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Result<Rect, String> {
         .map_err(|error: UiError| format!("invalid UI rectangle: {error}"))
 }
 
+#[allow(clippy::large_types_passed_by_value)] // DrawCommand is moved into CommandBuffer without cloning.
 fn push_command(buffer: &mut CommandBuffer, command: DrawCommand) -> Result<(), String> {
     buffer.push(command).map_err(|error| error.to_string())
 }
