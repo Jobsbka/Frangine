@@ -131,7 +131,14 @@
   `GL_NEAREST` в `upload_texture` (UI-атлас оставлен `GL_LINEAR`).
 - Приняты: T-178, T-187, T-185, T-188, T-179, T-180, T-181, T-184, T-186,
   T-182, T-183, T-190, T-191, T-145, T-171, T-105, T-189 (owner docs).
-- Открыто: T-144 (collision3d), Linux-проверка X11-веток T-191/T-183,
+- 01.01.2027 (после синхронизации со сменой 31 на другой машине):
+  `T-144` принята — `collision3d.rs` получил GJK conservative-advancement
+  sweep без туннелирования и детерминированный `resolve_penetration`
+  (shape + world, MTD для всех пар, лимиты/итерации/стабильный порядок);
+  +17 тестов (30 в модуле), lib 1807, bins 12, examples 11/70/43/48;
+  fmt/clippy --all-targets/MSRV 1.70/rustdoc — зелёные (clippy-фикс под
+  1.95 в `65c63a2`). `docs/shifts/2026-01-01.md`.
+- Открыто: Linux-проверка X11-веток T-191/T-183,
   native-smoke/render-check на живом GL для T-179, снятие `dead_code` allow
   в `examples/editor` после подключения панелей; T-120/T-128 (review) —
   дальнейшее развитие сети/runtime.
