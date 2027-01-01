@@ -21,14 +21,14 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 
+#[cfg(test)]
+use threetone::collab::CollabAudit;
 use threetone::collab::{
     ClientEvent, CollabClient, CollabClientConfig, CollabError, CollabHost, CollabHostConfig,
     HostEvent, InviteError, LeaseInfo, LeaseOutcome, PeerId, PeerInfo, PeerPresence, PeerRole,
-    RejectCode, SessionToken, TokenError, COLLAB_VERSION, MAX_LEASE_KEY_BYTES, MAX_OP_BYTES,
-    MAX_PEER_NAME_BYTES, MAX_PREVIEW_BYTES,
+    RejectCode, SessionInvite, SessionToken, TokenError, COLLAB_VERSION, MAX_LEASE_KEY_BYTES,
+    MAX_OP_BYTES, MAX_PEER_NAME_BYTES, MAX_PREVIEW_BYTES,
 };
-#[cfg(test)]
-use threetone::collab::{CollabAudit, SessionInvite};
 use threetone::location_ops::{self, LocationDocument, LocationOp, OpEffect};
 use threetone::native_scene::NativeScene;
 #[cfg(test)]
@@ -863,6 +863,8 @@ pub struct SessionPanelState {
     pub message: Option<String>,
     /// Whether `message` is an error.
     pub message_is_error: bool,
+    /// Session invite string (host:port#token) for token-protected sessions.
+    pub invite: Option<String>,
     listener: Option<DiscoveryListener>,
     discovery_port: u16,
 }
@@ -883,6 +885,7 @@ impl SessionPanelState {
             selected_host: None,
             message: None,
             message_is_error: false,
+            invite: None,
             listener: None,
             discovery_port: DEFAULT_DISCOVERY_PORT,
         }
@@ -975,6 +978,7 @@ impl SessionPanelState {
         self.selected_host = None;
         self.message = None;
         self.message_is_error = false;
+        self.invite = None;
     }
 }
 
@@ -1527,6 +1531,7 @@ pub struct SessionState {
     commits_sent: u64,
     announcer: Option<DiscoveryAnnouncer>,
     discovery_error: Option<String>,
+    session_token: Option<SessionToken>,
     closed: bool,
 }
 
@@ -1680,6 +1685,7 @@ impl SessionState {
             commits_sent: 0,
             announcer: None,
             discovery_error: None,
+            session_token: token,
             closed: false,
         })
     }
@@ -1798,6 +1804,7 @@ impl SessionState {
             commits_sent: 0,
             announcer: None,
             discovery_error: None,
+            session_token: token,
             closed: false,
         })
     }
@@ -1849,6 +1856,27 @@ impl SessionState {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.bound_port
+    }
+
+    /// Invite string for sharing this session when a token is configured.
+    ///
+    /// For hosts this prefers the first discovered LAN IPv4 address; for guests
+    /// it uses the configured host address. Returns `None` when no token is set
+    /// or the address cannot form a valid invite.
+    #[must_use]
+    pub fn invite_string(&self) -> Option<String> {
+        let token = self.session_token?;
+        let addr = if self.is_host {
+            if let Some(ip) = self.lan_ips.first().copied() {
+                SocketAddr::V4(SocketAddrV4::new(ip, self.bound_port))
+            } else {
+                self.host_addr()
+            }
+        } else {
+            self.host_addr()
+        };
+        let invite = SessionInvite::new(addr, token).ok()?;
+        Some(invite.format_string())
     }
 
     /// LAN IPv4 hint addresses (host only; empty when unavailable).

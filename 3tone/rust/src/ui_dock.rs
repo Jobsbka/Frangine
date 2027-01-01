@@ -101,10 +101,11 @@
 //!   accepts both forms; numeric ids above `2^53 - 1` are rejected to prevent silent
 //!   precision loss. This keeps round-trips exact for every `u64` id.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::json::{self, Value as JsonValue};
+use crate::ogon::{self, OgonValue};
 use crate::ui_core::{Rect, Vec2};
 
 // ---------------------------------------------------------------------------
@@ -191,6 +192,10 @@ pub enum DockError {
     UnsupportedSchema(u64),
     /// The shared JSON parser or writer rejected the document.
     Json(json::JsonError),
+    /// OGON structure, keys, types, or semantic content are invalid.
+    InvalidOgon(String),
+    /// The shared OGON parser or writer rejected the document.
+    Ogon(ogon::OgonError),
 }
 
 impl fmt::Display for DockError {
@@ -226,6 +231,8 @@ impl fmt::Display for DockError {
                 write!(f, "unsupported dock JSON schema version {version}")
             }
             Self::Json(error) => write!(f, "dock JSON error: {error}"),
+            Self::InvalidOgon(message) => write!(f, "invalid dock OGON: {message}"),
+            Self::Ogon(error) => write!(f, "dock OGON error: {error}"),
         }
     }
 }
@@ -234,6 +241,7 @@ impl std::error::Error for DockError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Json(error) => Some(error),
+            Self::Ogon(error) => Some(error),
             _ => None,
         }
     }
@@ -245,8 +253,18 @@ impl From<json::JsonError> for DockError {
     }
 }
 
+impl From<ogon::OgonError> for DockError {
+    fn from(error: ogon::OgonError) -> Self {
+        Self::Ogon(error)
+    }
+}
+
 fn invalid_json(message: impl Into<String>) -> DockError {
     DockError::InvalidJson(message.into())
+}
+
+fn invalid_ogon(message: impl Into<String>) -> DockError {
+    DockError::InvalidOgon(message.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,6 +1426,119 @@ impl DockLayout {
         let value = json::parse(text).map_err(DockError::from)?;
         Self::from_json(&value)
     }
+
+    /// Serialize the layout to a strict schema-1 OGON value.
+    ///
+    /// The returned value is an object with keys `schema`, `root`, and `floating`,
+    /// matching the logical layout schema. The representation is deterministic
+    /// (object keys are emitted in canonical order by the OGON serializer).
+    pub fn to_ogon_value(&self) -> Result<OgonValue, DockError> {
+        self.validate()?;
+        let mut object = BTreeMap::new();
+        object.insert("schema".to_string(), OgonValue::Int(DOCK_SCHEMA as i64));
+        let root_value = match &self.root {
+            Some(root) => node_to_ogon(root)?,
+            None => OgonValue::Null,
+        };
+        object.insert("root".to_string(), root_value);
+        let floating = self
+            .floating
+            .iter()
+            .map(floating_to_ogon)
+            .collect::<Result<Vec<_>, DockError>>()?;
+        object.insert("floating".to_string(), OgonValue::Array(floating));
+        Ok(OgonValue::Object(object))
+    }
+
+    /// Parse a strict schema-1 OGON value into a new layout.
+    ///
+    /// Unknown fields, missing fields, wrong types, duplicate panel ids, invalid
+    /// ratios/rectangles, unsupported schema versions, and limit violations are
+    /// rejected with typed errors. A JSON document/value is not accepted here;
+    /// use the OGON codec.
+    pub fn from_ogon_value(value: &OgonValue) -> Result<Self, DockError> {
+        check_ogon_object_keys(value, &["schema", "root", "floating"], "dock layout")?;
+        let schema_value = required_ogon_field(value, "schema", "dock layout")?;
+        let version = match schema_value {
+            OgonValue::Int(number) => {
+                if *number < 0 {
+                    return Err(invalid_ogon("'schema' must be a non-negative integer"));
+                }
+                *number as u64
+            }
+            OgonValue::Float(number) => {
+                if !number.is_finite() || *number < 0.0 || number.fract() != 0.0 {
+                    return Err(invalid_ogon("'schema' must be a non-negative integer"));
+                }
+                *number as u64
+            }
+            _ => return Err(invalid_ogon("'schema' must be an integer")),
+        };
+        if version != DOCK_SCHEMA {
+            return Err(DockError::UnsupportedSchema(version));
+        }
+        let mut seen = BTreeSet::new();
+        let mut count = 0usize;
+        let root_value = required_ogon_field(value, "root", "dock layout")?;
+        let root = match root_value {
+            OgonValue::Null => None,
+            other => Some(node_from_ogon(other, 0, &mut seen, &mut count)?),
+        };
+        let floating_value = required_ogon_field(value, "floating", "dock layout")?;
+        let floating_array = floating_value
+            .as_array()
+            .ok_or_else(|| invalid_ogon("'floating' must be an array"))?;
+        let mut floating = Vec::with_capacity(floating_array.len());
+        for item in floating_array {
+            floating.push(floating_from_ogon(item, &mut seen, &mut count)?);
+        }
+        let focused = root
+            .as_ref()
+            .and_then(Node::active_panel_of)
+            .or_else(|| floating.first().map(|entry| entry.panel));
+        let layout = Self {
+            root,
+            floating,
+            focused,
+        };
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    /// Serialize the layout to a deterministic canonical OGON string.
+    ///
+    /// The string is the canonical OGON representation of the layout value.
+    pub fn to_ogon_string(&self) -> Result<String, DockError> {
+        let value = self.to_ogon_value()?;
+        value.to_ogon_string().map_err(DockError::from)
+    }
+
+    /// Parse a strict schema-1 OGON layout string.
+    ///
+    /// Accepts the canonical OGON value string produced by [`Self::to_ogon_string`].
+    /// JSON documents are rejected.
+    pub fn from_ogon_str(text: &str) -> Result<Self, DockError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_ogon("dock layout OGON is empty"));
+        }
+        // Parse as an OGON value by wrapping in a minimal OGON document.
+        let wrapped = format!(
+            "#!ogon version {}\n@Data _ (v={trimmed})\n",
+            ogon::OGON_VERSION
+        );
+        let document = ogon::OgonDocument::parse(&wrapped).map_err(DockError::from)?;
+        let node = document
+            .graph
+            .nodes
+            .first()
+            .ok_or_else(|| invalid_ogon("dock layout OGON wrapper is missing value"))?;
+        let value = node
+            .attributes
+            .get("v")
+            .ok_or_else(|| invalid_ogon("dock layout OGON wrapper is missing value"))?;
+        Self::from_ogon_value(value)
+    }
 }
 
 fn validate_layout_viewport(viewport: Rect, has_root: bool) -> Result<(), DockError> {
@@ -1977,6 +2108,348 @@ fn floating_to_json(entry: &FloatingPanel) -> Result<JsonValue, DockError> {
     object.insert("panel", panel_id_to_json(entry.panel)?)?;
     object.insert("rect", rect_to_json(entry.rect)?)?;
     Ok(object)
+}
+
+fn check_ogon_object_keys(
+    value: &OgonValue,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), DockError> {
+    let entries = value
+        .as_object()
+        .ok_or_else(|| invalid_ogon(format!("{context} must be an object")))?;
+    for key in entries.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(invalid_ogon(format!("unknown field '{key}' in {context}")));
+        }
+    }
+    Ok(())
+}
+
+fn required_ogon_field<'a>(
+    value: &'a OgonValue,
+    key: &str,
+    context: &str,
+) -> Result<&'a OgonValue, DockError> {
+    value
+        .get(key)
+        .ok_or_else(|| invalid_ogon(format!("missing field '{key}' in {context}")))
+}
+
+fn ogon_finite_f32(value: &OgonValue, key: &str, context: &str) -> Result<f32, DockError> {
+    let number = match value {
+        OgonValue::Int(number) => *number as f64,
+        OgonValue::Float(number) => *number,
+        _ => {
+            return Err(invalid_ogon(format!(
+                "'{key}' in {context} must be a number"
+            )))
+        }
+    };
+    if !number.is_finite() {
+        return Err(invalid_ogon(format!("'{key}' in {context} must be finite")));
+    }
+    let converted = number as f32;
+    if !converted.is_finite() {
+        return Err(invalid_ogon(format!(
+            "'{key}' in {context} is out of range"
+        )));
+    }
+    Ok(converted)
+}
+
+fn panel_id_to_ogon(panel: PanelId) -> OgonValue {
+    let raw = panel.get();
+    if raw <= MAX_SAFE_JSON_INT {
+        OgonValue::Int(raw as i64)
+    } else {
+        OgonValue::String(raw.to_string())
+    }
+}
+
+fn panel_id_from_ogon(value: &OgonValue) -> Result<PanelId, DockError> {
+    match value {
+        OgonValue::Int(number) => {
+            if *number < 0 {
+                return Err(invalid_ogon("panel id must be a non-negative integer"));
+            }
+            let raw = *number as u64;
+            if raw > MAX_SAFE_JSON_INT {
+                return Err(invalid_ogon(format!(
+                    "panel id integer {raw} exceeds 2^53 - 1 and would lose precision"
+                )));
+            }
+            Ok(PanelId::new(raw))
+        }
+        OgonValue::Float(number) => {
+            if !number.is_finite() || *number < 0.0 || number.fract() != 0.0 {
+                return Err(invalid_ogon("panel id must be a non-negative integer"));
+            }
+            let raw = *number as u64;
+            if raw > MAX_SAFE_JSON_INT {
+                return Err(invalid_ogon(format!(
+                    "panel id integer {raw} exceeds 2^53 - 1 and would lose precision"
+                )));
+            }
+            Ok(PanelId::new(raw))
+        }
+        OgonValue::String(text) => {
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid_ogon(
+                    "panel id string must be a canonical decimal u64",
+                ));
+            }
+            if text.len() > 1 && text.starts_with('0') {
+                return Err(invalid_ogon("panel id string must not have leading zeros"));
+            }
+            let raw = text
+                .parse::<u64>()
+                .map_err(|_| invalid_ogon(format!("panel id '{text}' is out of range for u64")))?;
+            Ok(PanelId::new(raw))
+        }
+        _ => Err(invalid_ogon(
+            "panel id must be an integer or canonical decimal string",
+        )),
+    }
+}
+
+fn point_to_ogon(point: Vec2) -> OgonValue {
+    let mut object = BTreeMap::new();
+    object.insert("x".to_string(), OgonValue::Float(f64::from(point.x)));
+    object.insert("y".to_string(), OgonValue::Float(f64::from(point.y)));
+    OgonValue::Object(object)
+}
+
+fn point_from_ogon(value: &OgonValue) -> Result<Vec2, DockError> {
+    check_ogon_object_keys(value, &["x", "y"], "rect point")?;
+    let x = ogon_finite_f32(
+        required_ogon_field(value, "x", "rect point")?,
+        "x",
+        "rect point",
+    )?;
+    let y = ogon_finite_f32(
+        required_ogon_field(value, "y", "rect point")?,
+        "y",
+        "rect point",
+    )?;
+    Ok(Vec2::new(x, y))
+}
+
+fn rect_to_ogon(rect: Rect) -> OgonValue {
+    let mut object = BTreeMap::new();
+    object.insert("min".to_string(), point_to_ogon(rect.min));
+    object.insert("max".to_string(), point_to_ogon(rect.max));
+    OgonValue::Object(object)
+}
+
+fn rect_from_ogon(value: &OgonValue) -> Result<Rect, DockError> {
+    check_ogon_object_keys(value, &["min", "max"], "rect")?;
+    let min = point_from_ogon(required_ogon_field(value, "min", "rect")?)?;
+    let max = point_from_ogon(required_ogon_field(value, "max", "rect")?)?;
+    validate_positive_rect(Rect { min, max })
+}
+
+fn ratio_from_ogon(value: &OgonValue) -> Result<f32, DockError> {
+    let number = match value {
+        OgonValue::Int(number) => *number as f64,
+        OgonValue::Float(number) => *number,
+        _ => return Err(invalid_ogon("split 'ratio' must be a number")),
+    };
+    if !number.is_finite() {
+        return Err(DockError::InvalidRatio(number as f32));
+    }
+    let ratio = number as f32;
+    if !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
+        return Err(DockError::InvalidRatio(ratio));
+    }
+    Ok(ratio)
+}
+
+fn node_to_ogon(node: &Node) -> Result<OgonValue, DockError> {
+    let mut object = BTreeMap::new();
+    match node {
+        Node::Leaf { tabs, active } => {
+            object.insert("kind".to_string(), OgonValue::String("leaf".to_string()));
+            let tabs_value = tabs.iter().map(|panel| panel_id_to_ogon(*panel)).collect();
+            object.insert("tabs".to_string(), OgonValue::Array(tabs_value));
+            object.insert("active".to_string(), OgonValue::Int(*active as i64));
+        }
+        Node::Split {
+            dir,
+            ratio,
+            first,
+            second,
+        } => {
+            object.insert("kind".to_string(), OgonValue::String("split".to_string()));
+            object.insert(
+                "dir".to_string(),
+                OgonValue::String(dir.as_str().to_string()),
+            );
+            object.insert("ratio".to_string(), OgonValue::Float(f64::from(*ratio)));
+            object.insert("first".to_string(), node_to_ogon(first)?);
+            object.insert("second".to_string(), node_to_ogon(second)?);
+        }
+    }
+    Ok(OgonValue::Object(object))
+}
+
+fn node_from_ogon(
+    value: &OgonValue,
+    depth: usize,
+    seen: &mut BTreeSet<PanelId>,
+    count: &mut usize,
+) -> Result<Node, DockError> {
+    let entries = value
+        .as_object()
+        .ok_or_else(|| invalid_ogon("dock node must be an object"))?;
+    let kind_value = required_ogon_field(value, "kind", "dock node")?;
+    let kind = kind_value
+        .as_str()
+        .ok_or_else(|| invalid_ogon("dock node 'kind' must be a string"))?;
+    match kind {
+        "leaf" => leaf_node_from_ogon(value, entries, seen, count),
+        "split" => split_node_from_ogon(value, entries, depth, seen, count),
+        other => Err(invalid_ogon(format!("unknown dock node kind '{other}'"))),
+    }
+}
+
+fn leaf_node_from_ogon(
+    value: &OgonValue,
+    entries: &BTreeMap<String, OgonValue>,
+    seen: &mut BTreeSet<PanelId>,
+    count: &mut usize,
+) -> Result<Node, DockError> {
+    for key in entries.keys() {
+        if !matches!(key.as_str(), "kind" | "tabs" | "active") {
+            return Err(invalid_ogon(format!("unknown field '{key}' in leaf node")));
+        }
+    }
+    let tabs_value = required_ogon_field(value, "tabs", "leaf node")?;
+    let tabs_array = tabs_value
+        .as_array()
+        .ok_or_else(|| invalid_ogon("leaf 'tabs' must be an array"))?;
+    if tabs_array.is_empty() {
+        return Err(invalid_ogon("leaf 'tabs' must not be empty"));
+    }
+    if tabs_array.len() > MAX_TABS_PER_LEAF {
+        return Err(DockError::TooManyTabs {
+            count: tabs_array.len(),
+            limit: MAX_TABS_PER_LEAF,
+        });
+    }
+    let mut tabs = Vec::with_capacity(tabs_array.len());
+    for item in tabs_array {
+        let panel = panel_id_from_ogon(item)?;
+        if !seen.insert(panel) {
+            return Err(invalid_ogon(format!("duplicate panel id {panel}")));
+        }
+        *count = count.saturating_add(1);
+        if *count > MAX_PANELS {
+            return Err(DockError::TooManyPanels {
+                count: *count,
+                limit: MAX_PANELS,
+            });
+        }
+        tabs.push(panel);
+    }
+    let active_value = required_ogon_field(value, "active", "leaf node")?;
+    let active_u64 = match active_value {
+        OgonValue::Int(number) if *number >= 0 => *number as u64,
+        OgonValue::Float(number)
+            if number.is_finite() && *number >= 0.0 && number.fract() == 0.0 =>
+        {
+            *number as u64
+        }
+        _ => return Err(invalid_ogon("leaf 'active' must be a non-negative integer")),
+    };
+    let active =
+        usize::try_from(active_u64).map_err(|_| invalid_ogon("leaf 'active' is out of range"))?;
+    if active >= tabs.len() {
+        return Err(invalid_ogon(format!(
+            "leaf 'active' {active} is out of range for {} tabs",
+            tabs.len()
+        )));
+    }
+    Ok(Node::Leaf { tabs, active })
+}
+
+fn split_node_from_ogon(
+    value: &OgonValue,
+    entries: &BTreeMap<String, OgonValue>,
+    depth: usize,
+    seen: &mut BTreeSet<PanelId>,
+    count: &mut usize,
+) -> Result<Node, DockError> {
+    let child_depth = depth.saturating_add(1);
+    if child_depth > MAX_DEPTH {
+        return Err(DockError::DepthExceeded {
+            depth: child_depth,
+            limit: MAX_DEPTH,
+        });
+    }
+    for key in entries.keys() {
+        if !matches!(key.as_str(), "kind" | "dir" | "ratio" | "first" | "second") {
+            return Err(invalid_ogon(format!("unknown field '{key}' in split node")));
+        }
+    }
+    let dir_value = required_ogon_field(value, "dir", "split node")?;
+    let dir_text = dir_value
+        .as_str()
+        .ok_or_else(|| invalid_ogon("split 'dir' must be a string"))?;
+    let dir = match dir_text {
+        "horizontal" => SplitDir::Horizontal,
+        "vertical" => SplitDir::Vertical,
+        other => {
+            return Err(invalid_ogon(format!("unknown split direction '{other}'")));
+        }
+    };
+    let ratio = ratio_from_ogon(required_ogon_field(value, "ratio", "split node")?)?;
+    let first = node_from_ogon(
+        required_ogon_field(value, "first", "split node")?,
+        child_depth,
+        seen,
+        count,
+    )?;
+    let second = node_from_ogon(
+        required_ogon_field(value, "second", "split node")?,
+        child_depth,
+        seen,
+        count,
+    )?;
+    Ok(Node::Split {
+        dir,
+        ratio,
+        first: Box::new(first),
+        second: Box::new(second),
+    })
+}
+
+fn floating_to_ogon(entry: &FloatingPanel) -> Result<OgonValue, DockError> {
+    let mut object = BTreeMap::new();
+    object.insert("panel".to_string(), panel_id_to_ogon(entry.panel));
+    object.insert("rect".to_string(), rect_to_ogon(entry.rect));
+    Ok(OgonValue::Object(object))
+}
+
+fn floating_from_ogon(
+    value: &OgonValue,
+    seen: &mut BTreeSet<PanelId>,
+    count: &mut usize,
+) -> Result<FloatingPanel, DockError> {
+    check_ogon_object_keys(value, &["panel", "rect"], "floating entry")?;
+    let panel = panel_id_from_ogon(required_ogon_field(value, "panel", "floating entry")?)?;
+    if !seen.insert(panel) {
+        return Err(invalid_ogon(format!("duplicate panel id {panel}")));
+    }
+    *count = count.saturating_add(1);
+    if *count > MAX_PANELS {
+        return Err(DockError::TooManyPanels {
+            count: *count,
+            limit: MAX_PANELS,
+        });
+    }
+    let rect = rect_from_ogon(required_ogon_field(value, "rect", "floating entry")?)?;
+    Ok(FloatingPanel { panel, rect })
 }
 
 #[cfg(test)]
@@ -3432,5 +3905,188 @@ mod tests {
         assert!(error.to_string().contains("[false, true]"));
         let dynamic: &dyn StdError = &error;
         assert!(dynamic.source().is_none());
+    }
+
+    fn sample_workspace_layout() -> DockLayout {
+        let mut dock = DockLayout::new();
+        let outliner = PanelId::named("workspace.outliner");
+        let viewport = PanelId::named("workspace.viewport");
+        let inspector = PanelId::named("workspace.inspector");
+        let console = PanelId::named("workspace.console");
+        let floating = PanelId::named("workspace.floating");
+        dock.open_panel(outliner).unwrap();
+        dock.split_leaf(outliner, SplitDir::Horizontal, 0.18, viewport)
+            .unwrap();
+        dock.split_leaf(viewport, SplitDir::Horizontal, 0.70, inspector)
+            .unwrap();
+        dock.focus_panel(inspector).unwrap();
+        dock.open_panel(console).unwrap();
+        dock.open_panel(floating).unwrap();
+        dock.float_panel(floating, rect(900.0, 40.0, 1200.0, 320.0))
+            .unwrap();
+        dock.focus_panel(outliner).unwrap();
+        dock
+    }
+
+    #[test]
+    fn ogon_round_trip_preserves_tree_tabs_active_ratio_and_floating() {
+        let dock = sample_workspace_layout();
+        let value = dock.to_ogon_value().unwrap();
+        let restored = DockLayout::from_ogon_value(&value).unwrap();
+        assert_eq!(restored, dock);
+        let text = dock.to_ogon_string().unwrap();
+        let reparsed = DockLayout::from_ogon_str(&text).unwrap();
+        assert_eq!(reparsed, dock);
+        let vp = rect(0.0, 0.0, 1280.0, 720.0);
+        let reparsed_layout = reparsed.layout(vp).unwrap();
+        let original_layout = dock.layout(vp).unwrap();
+        assert_eq!(reparsed_layout.len(), original_layout.len());
+        for (left, right) in reparsed_layout.iter().zip(original_layout.iter()) {
+            assert_eq!(left.panel, right.panel);
+            assert_eq!(left.tabs, right.tabs);
+            assert_eq!(left.active, right.active);
+            assert_rect_close(left.rect, right.rect);
+        }
+    }
+
+    #[test]
+    fn ogon_round_trip_empty_and_default_layouts() {
+        let empty = DockLayout::new();
+        let text = empty.to_ogon_string().unwrap();
+        let restored = DockLayout::from_ogon_str(&text).unwrap();
+        assert!(restored.is_empty());
+        assert_eq!(restored, empty);
+
+        let mut default_like = DockLayout::new();
+        default_like
+            .open_panel(PanelId::named("content.browser"))
+            .unwrap();
+        let text = default_like.to_ogon_string().unwrap();
+        let restored = DockLayout::from_ogon_str(&text).unwrap();
+        assert_eq!(restored, default_like);
+        assert_eq!(restored.focused(), Some(PanelId::named("content.browser")));
+    }
+
+    #[test]
+    fn ogon_codec_is_canonical_and_deterministic() {
+        let dock = sample_workspace_layout();
+        let a = dock.to_ogon_string().unwrap();
+        let b = dock.to_ogon_string().unwrap();
+        assert_eq!(a, b);
+        let reparsed = DockLayout::from_ogon_str(&a).unwrap();
+        let c = reparsed.to_ogon_string().unwrap();
+        assert_eq!(a, c);
+        assert!(a.contains("schema=1"));
+        assert!(
+            a.contains("kind=\"leaf\"") || a.contains("kind=leaf") || a.contains("kind=\"leaf\"")
+        );
+        assert!(a.contains("floating=["));
+    }
+
+    #[test]
+    fn ogon_codec_rejects_json_document_and_invalid_input() {
+        let json = r#"{"schema":1,"root":null,"floating":[]}"#;
+        let error = DockLayout::from_ogon_str(json).unwrap_err();
+        assert!(matches!(
+            error,
+            DockError::Ogon(_) | DockError::InvalidOgon(_)
+        ));
+
+        let error = DockLayout::from_ogon_str("").unwrap_err();
+        assert!(matches!(error, DockError::InvalidOgon(_)));
+
+        let bad = "{schema=1 root=null floating=[] extra=1}";
+        let error = DockLayout::from_ogon_str(bad).unwrap_err();
+        assert!(matches!(error, DockError::InvalidOgon(_)));
+        assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn ogon_codec_rejects_unsupported_version_broken_and_limits() {
+        use std::fmt::Write as _;
+
+        let wrong_schema = "{schema=2 root=null floating=[]}";
+        assert!(matches!(
+            DockLayout::from_ogon_str(wrong_schema),
+            Err(DockError::UnsupportedSchema(2))
+        ));
+
+        let bad_kind = "{schema=1 root={kind=\"wat\" tabs=[1] active=0} floating=[]}";
+        let error = DockLayout::from_ogon_str(bad_kind).unwrap_err();
+        assert!(matches!(
+            error,
+            DockError::InvalidOgon(_) | DockError::Ogon(_)
+        ));
+
+        let bad_ratio = "{schema=1 root={kind=\"split\" dir=\"horizontal\" ratio=0.0 first={kind=\"leaf\" tabs=[1] active=0} second={kind=\"leaf\" tabs=[2] active=0}} floating=[]}";
+        let error = DockLayout::from_ogon_str(bad_ratio).unwrap_err();
+        assert!(matches!(
+            error,
+            DockError::InvalidRatio(_) | DockError::Ogon(_) | DockError::InvalidOgon(_)
+        ));
+
+        let duplicate = "{schema=1 root={kind=\"leaf\" tabs=[1 1] active=0} floating=[]}";
+        let error = DockLayout::from_ogon_str(duplicate).unwrap_err();
+        assert!(matches!(
+            error,
+            DockError::InvalidOgon(_) | DockError::Ogon(_)
+        ));
+
+        let mut many_tabs = String::from("{schema=1 root={kind=\"leaf\" tabs=[");
+        for index in 0..=MAX_TABS_PER_LEAF {
+            if index > 0 {
+                many_tabs.push(' ');
+            }
+            many_tabs.push_str(&index.to_string());
+        }
+        many_tabs.push_str("] active=0} floating=[]}");
+        assert!(matches!(
+            DockLayout::from_ogon_str(&many_tabs),
+            Err(DockError::TooManyTabs { .. } | DockError::Ogon(_) | DockError::InvalidOgon(_))
+        ));
+
+        let mut many_panels =
+            String::from("{schema=1 root={kind=\"leaf\" tabs=[1] active=0} floating=[");
+        for index in 0..MAX_PANELS {
+            if index > 0 {
+                many_panels.push(' ');
+            }
+            let panel = index + 2;
+            let _ = write!(
+                many_panels,
+                "{{panel={panel} rect={{min={{x=0.0 y=0.0}} max={{x=10.0 y=10.0}}}}}}"
+            );
+        }
+        many_panels.push_str("]}");
+        assert!(matches!(
+            DockLayout::from_ogon_str(&many_panels),
+            Err(DockError::TooManyPanels { .. } | DockError::Ogon(_) | DockError::InvalidOgon(_))
+        ));
+    }
+
+    #[test]
+    fn ogon_codec_rejects_non_finite_numbers() {
+        let mut object = BTreeMap::new();
+        object.insert("schema".to_string(), OgonValue::Int(1));
+        let mut bad_leaf = BTreeMap::new();
+        bad_leaf.insert("kind".to_string(), OgonValue::String("leaf".to_string()));
+        bad_leaf.insert(
+            "tabs".to_string(),
+            OgonValue::Array(vec![OgonValue::Int(1)]),
+        );
+        bad_leaf.insert("active".to_string(), OgonValue::Int(0));
+        let mut split = BTreeMap::new();
+        split.insert("kind".to_string(), OgonValue::String("split".to_string()));
+        split.insert(
+            "dir".to_string(),
+            OgonValue::String("horizontal".to_string()),
+        );
+        split.insert("ratio".to_string(), OgonValue::Float(f64::NAN));
+        split.insert("first".to_string(), OgonValue::Object(bad_leaf.clone()));
+        split.insert("second".to_string(), OgonValue::Object(bad_leaf));
+        object.insert("root".to_string(), OgonValue::Object(split));
+        object.insert("floating".to_string(), OgonValue::Array(Vec::new()));
+        let err = DockLayout::from_ogon_value(&OgonValue::Object(object)).unwrap_err();
+        assert!(matches!(err, DockError::InvalidRatio(_)));
     }
 }

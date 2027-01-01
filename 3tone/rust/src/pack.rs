@@ -54,14 +54,30 @@
 //!   entry's `logical_len` as the output cap, then checked for exact length and
 //!   CRC-32. Corrupt streams, unknown flags, truncated entries, mismatched lengths,
 //!   and checksum mismatches return typed [`PackError`] values.
+//!
+//! # Project cook
+//!
+//! [`cook_project`] validates a canonical editor project (`project.ogon` in OGON
+//! v1 with metadata `format "3tone.editor.project"` and `schema
+//! "3tone.editor.project.v1"`), deterministically walks `assets/`, `scenes/` and
+//! `scripts/`, and writes a deterministic `.3pak` with raw-byte blob entries plus
+//! a generated `cook/manifest.ogon`. `saves/` is deliberately excluded because
+//! saves are mutable runtime data, not shipped project content. Output is written
+//! through a sibling temp file and renamed; a failed cook never truncates or
+//! removes an existing output file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::assets::{AssetError, MeshAsset, TextureAsset};
 use crate::compress::{self, CompressError};
+use crate::ogon::{
+    OgonDocument, OgonEdge, OgonGraph, OgonMetadata, OgonNode, OgonRole, OgonValue, OGON_VERSION,
+};
 
 const PACK_MAGIC: &[u8; 4] = b"3PAK";
 const PACK_VERSION_V1: u32 = 1;
@@ -156,7 +172,9 @@ impl fmt::Display for PackError {
             }
             Self::DuplicateEntry => f.write_str("повторяющееся имя записи пакета"),
             Self::InvalidName => f.write_str("недопустимое имя записи пакета"),
-            Self::EntryNotFound(name) => write!(f, "запись пакета не найдена: {name}"),
+            Self::EntryNotFound(name) => {
+                write!(f, "запись пакета не найдена: {name}")
+            }
             Self::WrongKind { entry, expected } => {
                 write!(
                     f,
@@ -742,6 +760,1242 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+// ---------------------------------------------------------------------------
+// Project cook
+// ---------------------------------------------------------------------------
+
+/// Name of the project manifest at the root of a project directory.
+pub const COOK_PROJECT_MANIFEST: &str = "project.ogon";
+/// Generated cook manifest entry name inside the resulting pack.
+pub const COOK_MANIFEST_NAME: &str = "cook/manifest.ogon";
+/// Cook manifest schema version written by this module.
+pub const COOK_VERSION: u32 = 1;
+/// Metadata `format` value of generated cook manifests.
+pub const COOK_MANIFEST_FORMAT: &str = "3tone.cook.manifest";
+/// Metadata `schema` value of generated cook manifests.
+pub const COOK_MANIFEST_SCHEMA: &str = "1";
+/// Metadata `format` value of canonical editor projects.
+pub const COOK_PROJECT_FORMAT: &str = "3tone.editor.project";
+/// Metadata `schema` value of canonical editor projects.
+pub const COOK_PROJECT_SCHEMA: &str = "3tone.editor.project.v1";
+/// Maximum number of cooked files by default (including `project.ogon`,
+/// excluding the generated manifest).
+pub const COOK_MAX_FILES: usize = 4_096;
+/// Maximum byte size of a single cooked file by default.
+pub const COOK_MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum total byte size of all cooked files by default.
+pub const COOK_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum pack-relative path depth (component count) by default.
+pub const COOK_MAX_DEPTH: usize = 16;
+/// Maximum UTF-8 byte length of a cooked entry name by default.
+pub const COOK_MAX_NAME_BYTES: usize = MAX_NAME_BYTES;
+/// Project subdirectories packaged by cook, in deterministic traversal order.
+pub const COOK_CONTENT_DIRS: [&str; 3] = ["assets", "scenes", "scripts"];
+/// Project subdirectories deliberately excluded from cook.
+pub const COOK_EXCLUDED_DIRS: [&str; 1] = ["saves"];
+
+const COOK_PROJECT_NODE_TYPE: &str = "Project";
+const COOK_PROJECT_NODE_ID: &str = "project";
+const COOK_GRAPH_NODE_TYPE: &str = "Node";
+const COOK_LINK_EDGE_TYPE: &str = "connection";
+const COOK_MANIFEST_NODE_TYPE: &str = "CookManifest";
+const COOK_MANIFEST_NODE_ID: &str = "manifest";
+const COOK_MAX_TEMP_ATTEMPTS: usize = 16;
+
+/// Resource limits enforced while cooking a project directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CookLimits {
+    /// Maximum number of cooked files (including `project.ogon`, excluding the
+    /// generated manifest).
+    pub max_files: usize,
+    /// Maximum logical size in bytes of one cooked file.
+    pub max_file_bytes: usize,
+    /// Maximum total logical size in bytes of all cooked files.
+    pub max_total_bytes: usize,
+    /// Maximum path depth in components (`assets/a.png` has depth 2).
+    pub max_depth: usize,
+    /// Maximum UTF-8 byte length of a pack-relative entry name.
+    pub max_name_bytes: usize,
+}
+
+impl Default for CookLimits {
+    fn default() -> Self {
+        Self {
+            max_files: COOK_MAX_FILES,
+            max_file_bytes: COOK_MAX_FILE_BYTES,
+            max_total_bytes: COOK_MAX_TOTAL_BYTES,
+            max_depth: COOK_MAX_DEPTH,
+            max_name_bytes: COOK_MAX_NAME_BYTES,
+        }
+    }
+}
+
+/// Summary of a completed project cook.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CookReport {
+    /// Number of entries in the produced pack (cooked files plus manifest).
+    pub entries: usize,
+    /// Sorted pack-relative names of cooked project files (`project.ogon` and
+    /// content files; the generated manifest is not listed).
+    pub files: Vec<String>,
+    /// Total logical payload bytes of cooked project files (excluding manifest).
+    pub bytes: usize,
+    /// Serialized `.3pak` archive size in bytes.
+    pub pack_bytes: usize,
+    /// Pack-relative name of the generated manifest.
+    pub manifest_name: String,
+    /// Deterministic FNV-1a 64 hash of the generated manifest bytes.
+    pub manifest_hash: u64,
+}
+
+impl CookReport {
+    /// Lowercase 16-digit hex representation of [`Self::manifest_hash`].
+    #[must_use]
+    pub fn manifest_hash_hex(&self) -> String {
+        format!("{:016x}", self.manifest_hash)
+    }
+}
+
+/// Typed errors produced by project cook.
+#[derive(Debug)]
+pub enum CookError {
+    /// Filesystem I/O failure for a specific path.
+    Io {
+        /// Affected path.
+        path: String,
+        /// Underlying I/O error.
+        error: std::io::Error,
+    },
+    /// The project directory has no `project.ogon`.
+    ProjectManifestMissing {
+        /// Expected manifest path.
+        path: String,
+    },
+    /// `project.ogon` contains JSON, which is not an internal project format.
+    ProjectJsonRejected {
+        /// Rejected manifest path.
+        path: String,
+    },
+    /// `project.ogon` is not valid OGON.
+    ProjectOgon {
+        /// Manifest path.
+        path: String,
+        /// Parser error.
+        error: crate::ogon::OgonError,
+    },
+    /// `project.ogon` metadata, schema, or structure is invalid.
+    ProjectInvalid {
+        /// Manifest or project path.
+        path: String,
+        /// Human-readable Russian reason.
+        message: String,
+    },
+    /// Unsafe path (symlink, non-UTF-8 name, `..`, absolute path, unsupported
+    /// file type, or escape outside the project root).
+    UnsafePath {
+        /// Offending path or entry name.
+        path: String,
+        /// Human-readable Russian reason.
+        reason: String,
+    },
+    /// A cook resource limit was exceeded.
+    LimitExceeded {
+        /// Limit kind in Russian (for example `файлов`).
+        resource: &'static str,
+        /// Offending path.
+        path: String,
+        /// Configured limit.
+        limit: usize,
+        /// Actual or requested value.
+        actual: usize,
+    },
+    /// Two cooked files map to the same pack entry name.
+    DuplicatePath(String),
+    /// The project has no cookable content files (only `project.ogon`).
+    EmptyProject {
+        /// Project directory path.
+        path: String,
+    },
+    /// The generated manifest failed OGON serialization.
+    ManifestOgon(crate::ogon::OgonError),
+    /// Pack assembly failed.
+    Pack(PackError),
+    /// The output path is empty, invalid, or points to a non-file.
+    InvalidOutput {
+        /// Output path.
+        path: String,
+        /// Human-readable Russian reason.
+        message: String,
+    },
+}
+
+impl fmt::Display for CookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, error } => write!(f, "ошибка ввода-вывода cook ({path}): {error}"),
+            Self::ProjectManifestMissing { path } => {
+                write!(f, "манифест проекта project.ogon не найден: {path}")
+            }
+            Self::ProjectJsonRejected { path } => write!(
+                f,
+                "project.ogon должен быть в формате OGON: JSON отвергнут ({path})"
+            ),
+            Self::ProjectOgon { path, error } => {
+                write!(f, "некорректный OGON проекта {path}: {error}")
+            }
+            Self::ProjectInvalid { path, message } => {
+                write!(f, "некорректный проект {path}: {message}")
+            }
+            Self::UnsafePath { path, reason } => {
+                write!(f, "небезопасный путь cook {path}: {reason}")
+            }
+            Self::LimitExceeded {
+                resource,
+                path,
+                limit,
+                actual,
+            } => write!(
+                f,
+                "превышен лимит cook «{resource}» для {path}: {actual} > {limit}"
+            ),
+            Self::DuplicatePath(path) => write!(f, "повторяющийся путь cook: {path}"),
+            Self::EmptyProject { path } => write!(
+                f,
+                "пустой проект {path}: нет файлов содержимого (assets/, scenes/, scripts/)"
+            ),
+            Self::ManifestOgon(error) => write!(f, "ошибка OGON манифеста cook: {error}"),
+            Self::Pack(error) => write!(f, "ошибка сборки пака cook: {error}"),
+            Self::InvalidOutput { path, message } => {
+                write!(f, "некорректный путь результата cook {path}: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CookError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { error, .. } => Some(error),
+            Self::ProjectOgon { error, .. } | Self::ManifestOgon(error) => Some(error),
+            Self::Pack(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<PackError> for CookError {
+    fn from(value: PackError) -> Self {
+        Self::Pack(value)
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash used by cook manifests.
+#[must_use]
+pub fn fnv1a64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in data {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn fnv1a64_hex(data: &[u8]) -> String {
+    format!("{:016x}", fnv1a64(data))
+}
+
+fn io_error(path: &Path, error: std::io::Error) -> CookError {
+    CookError::Io {
+        path: path.display().to_string(),
+        error,
+    }
+}
+
+fn invalid_project(path: &str, message: impl Into<String>) -> CookError {
+    CookError::ProjectInvalid {
+        path: path.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn limit_exceeded(
+    resource: &'static str,
+    path: impl Into<String>,
+    limit: usize,
+    actual: usize,
+) -> CookError {
+    CookError::LimitExceeded {
+        resource,
+        path: path.into(),
+        limit,
+        actual,
+    }
+}
+
+fn validate_pack_name(name: &str, limits: &CookLimits) -> Result<(), CookError> {
+    if name.is_empty() || name.starts_with('/') || name.ends_with('/') {
+        return Err(CookError::UnsafePath {
+            path: name.to_owned(),
+            reason: "пустой или абсолютный путь".to_owned(),
+        });
+    }
+    for component in name.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains('\\')
+            || component.contains('\0')
+        {
+            return Err(CookError::UnsafePath {
+                path: name.to_owned(),
+                reason: "недопустимый сегмент пути".to_owned(),
+            });
+        }
+    }
+    if name.len() > limits.max_name_bytes {
+        return Err(limit_exceeded(
+            "длина имени",
+            name,
+            limits.max_name_bytes,
+            name.len(),
+        ));
+    }
+    let depth = name.split('/').count();
+    if depth > limits.max_depth {
+        return Err(limit_exceeded(
+            "глубина пути",
+            name,
+            limits.max_depth,
+            depth,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_file_component(path: &Path, component: &str) -> Result<(), CookError> {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.contains('/')
+        || component.contains('\\')
+        || component.contains('\0')
+    {
+        return Err(CookError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "недопустимое имя файла".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn insert_cooked_file(
+    name: String,
+    data: Vec<u8>,
+    limits: &CookLimits,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
+) -> Result<(), CookError> {
+    validate_pack_name(&name, limits)?;
+    if data.len() > limits.max_file_bytes {
+        return Err(limit_exceeded(
+            "размер файла",
+            &name,
+            limits.max_file_bytes,
+            data.len(),
+        ));
+    }
+    if files.len() >= limits.max_files {
+        return Err(limit_exceeded(
+            "файлов",
+            &name,
+            limits.max_files,
+            files.len().saturating_add(1),
+        ));
+    }
+    if files.contains_key(&name) {
+        return Err(CookError::DuplicatePath(name));
+    }
+    let next_total = total_bytes.checked_add(data.len()).ok_or_else(|| {
+        limit_exceeded(
+            "суммарный размер",
+            &name,
+            limits.max_total_bytes,
+            usize::MAX,
+        )
+    })?;
+    if next_total > limits.max_total_bytes {
+        return Err(limit_exceeded(
+            "суммарный размер",
+            &name,
+            limits.max_total_bytes,
+            next_total,
+        ));
+    }
+    *total_bytes = next_total;
+    files.insert(name, data);
+    Ok(())
+}
+
+fn cook_file_kind(name: &str) -> &'static str {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("ogon") => "ogon",
+        Some("json") => "json",
+        Some("3tex" | "png" | "bmp" | "tga" | "jpg" | "jpeg") => "texture",
+        Some("3msh" | "obj" | "fbx") => "mesh",
+        Some("wav" | "ogg" | "flac" | "mp3") => "audio",
+        Some("glsl" | "wgsl" | "hlsl") => "shader",
+        Some("lua" | "py" | "dsl" | "scn" | "scenario") => "script",
+        Some("txt" | "md" | "toml" | "ini" | "yaml" | "yml") => "text",
+        _ => "blob",
+    }
+}
+
+fn validate_project_ogon(path: &str, bytes: &[u8]) -> Result<String, CookError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        invalid_project(path, format!("project.ogon должен быть UTF-8: {error}"))
+    })?;
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Err(CookError::ProjectJsonRejected {
+            path: path.to_owned(),
+        });
+    }
+    if !trimmed.starts_with("#!ogon") {
+        return Err(invalid_project(
+            path,
+            "ожидался заголовок #!ogon (JSON и другие форматы отвергаются)",
+        ));
+    }
+    let document = OgonDocument::parse(text).map_err(|error| CookError::ProjectOgon {
+        path: path.to_owned(),
+        error,
+    })?;
+    validate_project_document(path, &document)
+}
+
+fn validate_project_document(path: &str, document: &OgonDocument) -> Result<String, CookError> {
+    let metadata = &document.metadata;
+    if metadata.version.as_deref() != Some(OGON_VERSION) {
+        return Err(invalid_project(
+            path,
+            format!("project.ogon: версия OGON должна быть {OGON_VERSION}"),
+        ));
+    }
+    if metadata.author.is_some() || metadata.description.is_some() {
+        return Err(invalid_project(
+            path,
+            "project.ogon: недопустимые метаданные author/description",
+        ));
+    }
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(invalid_project(
+                path,
+                format!("project.ogon: неизвестный ключ метаданных «{key}»"),
+            ));
+        }
+    }
+    if metadata.custom.get("format").map(String::as_str) != Some(COOK_PROJECT_FORMAT) {
+        return Err(invalid_project(
+            path,
+            format!("project.ogon: формат должен быть «{COOK_PROJECT_FORMAT}»"),
+        ));
+    }
+    if metadata.custom.get("schema").map(String::as_str) != Some(COOK_PROJECT_SCHEMA) {
+        return Err(invalid_project(
+            path,
+            format!("project.ogon: схема должна быть «{COOK_PROJECT_SCHEMA}»"),
+        ));
+    }
+    if !document.schemas.is_empty()
+        || !document.graph.data_blocks.is_empty()
+        || !document.graph.tables.is_empty()
+        || !document.graph.templates.is_empty()
+    {
+        return Err(invalid_project(
+            path,
+            "project.ogon: недопустимые блоки schemas/@data/@table/@template",
+        ));
+    }
+    let mut project_node: Option<&OgonNode> = None;
+    let mut node_ids: BTreeSet<&str> = BTreeSet::new();
+    for node in &document.graph.nodes {
+        if !node_ids.insert(node.id.as_str()) {
+            return Err(invalid_project(
+                path,
+                format!("project.ogon: повторяющийся узел «{}»", node.id),
+            ));
+        }
+        if node.type_name == COOK_PROJECT_NODE_TYPE && node.id == COOK_PROJECT_NODE_ID {
+            if project_node.replace(node).is_some() {
+                return Err(invalid_project(
+                    path,
+                    "project.ogon: повторяющийся узел @Project project",
+                ));
+            }
+            validate_project_node(path, node)?;
+        } else if node.type_name == COOK_GRAPH_NODE_TYPE {
+            validate_graph_node(path, node)?;
+        } else {
+            return Err(invalid_project(
+                path,
+                format!(
+                    "project.ogon: неизвестный узел @{} {}",
+                    node.type_name, node.id
+                ),
+            ));
+        }
+    }
+    let Some(project_node) = project_node else {
+        return Err(invalid_project(
+            path,
+            "project.ogon: отсутствует узел @Project project",
+        ));
+    };
+    validate_project_edges(path, &document.graph.edges, &node_ids)?;
+    Ok(project_node.id.clone())
+}
+
+fn check_exact_keys(
+    path: &str,
+    context: &str,
+    object: &BTreeMap<String, OgonValue>,
+    expected: &[&str],
+) -> Result<(), CookError> {
+    for key in object.keys() {
+        if !expected.contains(&key.as_str()) {
+            return Err(invalid_project(
+                path,
+                format!("project.ogon: {context}: неизвестный атрибут «{key}»"),
+            ));
+        }
+    }
+    for key in expected {
+        if !object.contains_key(*key) {
+            return Err(invalid_project(
+                path,
+                format!("project.ogon: {context}: отсутствует атрибут «{key}»"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_project_node(path: &str, node: &OgonNode) -> Result<(), CookError> {
+    if !node.tags.is_empty() {
+        return Err(invalid_project(
+            path,
+            "project.ogon: узел project не должен иметь тегов",
+        ));
+    }
+    check_exact_keys(
+        path,
+        "project",
+        &node.attributes,
+        &[
+            "schema",
+            "language",
+            "theme",
+            "workspace",
+            "bottom_collapsed",
+            "dock",
+            "workspaces",
+            "viewport",
+        ],
+    )?;
+    match node.attributes.get("schema") {
+        Some(OgonValue::Int(1)) => {}
+        Some(OgonValue::Int(value)) => {
+            return Err(invalid_project(
+                path,
+                format!("project.ogon: неподдерживаемая схема проекта {value}"),
+            ));
+        }
+        _ => {
+            return Err(invalid_project(
+                path,
+                "project.ogon: project.schema должен быть целым числом",
+            ));
+        }
+    }
+    for key in ["language", "theme", "workspace"] {
+        if !matches!(node.attributes.get(key), Some(OgonValue::String(_))) {
+            return Err(invalid_project(
+                path,
+                format!("project.ogon: project.{key} должен быть строкой"),
+            ));
+        }
+    }
+    if !matches!(
+        node.attributes.get("bottom_collapsed"),
+        Some(OgonValue::Bool(_))
+    ) {
+        return Err(invalid_project(
+            path,
+            "project.ogon: project.bottom_collapsed должен быть bool",
+        ));
+    }
+    for key in ["dock", "workspaces", "viewport"] {
+        if !matches!(node.attributes.get(key), Some(OgonValue::Object(_))) {
+            return Err(invalid_project(
+                path,
+                format!("project.ogon: project.{key} должен быть объектом"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_graph_node(path: &str, node: &OgonNode) -> Result<(), CookError> {
+    if !node.tags.is_empty() {
+        return Err(invalid_project(
+            path,
+            format!("project.ogon: узел «{}» не должен иметь тегов", node.id),
+        ));
+    }
+    check_exact_keys(
+        path,
+        &format!("Node {}", node.id),
+        &node.attributes,
+        &["kind", "position", "parameters"],
+    )?;
+    if !matches!(node.attributes.get("kind"), Some(OgonValue::String(_))) {
+        return Err(invalid_project(
+            path,
+            format!("project.ogon: Node {}: kind должен быть строкой", node.id),
+        ));
+    }
+    let Some(OgonValue::Array(position)) = node.attributes.get("position") else {
+        return Err(invalid_project(
+            path,
+            format!(
+                "project.ogon: Node {}: position должен быть массивом",
+                node.id
+            ),
+        ));
+    };
+    if position.len() != 2
+        || !position
+            .iter()
+            .all(|value| matches!(value, OgonValue::Int(_) | OgonValue::Float(_)))
+    {
+        return Err(invalid_project(
+            path,
+            format!(
+                "project.ogon: Node {}: position должен содержать 2 числа",
+                node.id
+            ),
+        ));
+    }
+    if !matches!(
+        node.attributes.get("parameters"),
+        Some(OgonValue::Object(_))
+    ) {
+        return Err(invalid_project(
+            path,
+            format!(
+                "project.ogon: Node {}: parameters должен быть объектом",
+                node.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_project_edges(
+    path: &str,
+    edges: &[OgonEdge],
+    node_ids: &BTreeSet<&str>,
+) -> Result<(), CookError> {
+    for edge in edges {
+        if edge.bidirectional
+            || !edge.backward_type.is_empty()
+            || !edge.backward_endpoints.is_empty()
+        {
+            return Err(invalid_project(
+                path,
+                "project.ogon: связи должны быть направленными без обратной стороны",
+            ));
+        }
+        if edge.forward_type != COOK_LINK_EDGE_TYPE {
+            return Err(invalid_project(
+                path,
+                format!(
+                    "project.ogon: недопустимый тип связи «{}»",
+                    edge.forward_type
+                ),
+            ));
+        }
+        if !edge.attributes.is_empty() || !edge.tags.is_empty() {
+            return Err(invalid_project(
+                path,
+                "project.ogon: связь не должна иметь атрибутов и тегов",
+            ));
+        }
+        if edge.forward_endpoints.len() != 2 {
+            return Err(invalid_project(
+                path,
+                "project.ogon: связь должна иметь ровно две конечные точки",
+            ));
+        }
+        let mut endpoints = edge.forward_endpoints.iter();
+        let Some(source) = endpoints.next() else {
+            return Err(invalid_project(
+                path,
+                "project.ogon: связь должна иметь источник",
+            ));
+        };
+        let Some(target) = endpoints.next() else {
+            return Err(invalid_project(
+                path,
+                "project.ogon: связь должна иметь приёмник",
+            ));
+        };
+        if source.role != OgonRole::Out || target.role != OgonRole::In {
+            return Err(invalid_project(
+                path,
+                "project.ogon: роли связи должны быть out и in",
+            ));
+        }
+        if !node_ids.contains(source.node_id.as_str())
+            || !node_ids.contains(target.node_id.as_str())
+        {
+            return Err(invalid_project(
+                path,
+                "project.ogon: связь ссылается на неизвестный узел",
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct PendingDirectory {
+    path: PathBuf,
+    relative: String,
+    depth: usize,
+}
+
+fn check_inside_root(path: &Path, root_canonical: &Path) -> Result<(), CookError> {
+    let canonical = fs::canonicalize(path).map_err(|error| io_error(path, error))?;
+    if !canonical.starts_with(root_canonical) {
+        return Err(CookError::UnsafePath {
+            path: path.display().to_string(),
+            reason: "путь выходит за пределы проекта".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn collect_cook_directory(
+    root_canonical: &Path,
+    directory_path: &Path,
+    directory_relative: &str,
+    limits: &CookLimits,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut usize,
+) -> Result<(), CookError> {
+    let mut stack = vec![PendingDirectory {
+        path: directory_path.to_path_buf(),
+        relative: directory_relative.to_owned(),
+        depth: 1,
+    }];
+    while let Some(current) = stack.pop() {
+        if current.depth > limits.max_depth {
+            return Err(limit_exceeded(
+                "глубина пути",
+                &current.relative,
+                limits.max_depth,
+                current.depth,
+            ));
+        }
+        let read_dir =
+            fs::read_dir(&current.path).map_err(|error| io_error(&current.path, error))?;
+        let mut entries = Vec::new();
+        for item in read_dir {
+            entries.push(item.map_err(|error| io_error(&current.path, error))?);
+        }
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let path_text = path.display().to_string();
+            let raw_name = entry.file_name();
+            let Some(name) = raw_name.to_str() else {
+                return Err(CookError::UnsafePath {
+                    path: path_text,
+                    reason: "имя файла не является UTF-8".to_owned(),
+                });
+            };
+            validate_file_component(&path, name)?;
+            let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                return Err(CookError::UnsafePath {
+                    path: path_text,
+                    reason: "симлинки запрещены при cook".to_owned(),
+                });
+            }
+            let relative = format!("{}/{}", current.relative, name);
+            let depth = current.depth.saturating_add(1);
+            if file_type.is_dir() {
+                if depth > limits.max_depth {
+                    return Err(limit_exceeded(
+                        "глубина пути",
+                        &relative,
+                        limits.max_depth,
+                        depth,
+                    ));
+                }
+                check_inside_root(&path, root_canonical)?;
+                stack.push(PendingDirectory {
+                    path,
+                    relative,
+                    depth,
+                });
+            } else if file_type.is_file() {
+                if depth > limits.max_depth {
+                    return Err(limit_exceeded(
+                        "глубина пути",
+                        &relative,
+                        limits.max_depth,
+                        depth,
+                    ));
+                }
+                check_inside_root(&path, root_canonical)?;
+                let length = usize::try_from(metadata.len()).map_err(|_| {
+                    limit_exceeded("размер файла", &relative, limits.max_file_bytes, usize::MAX)
+                })?;
+                if length > limits.max_file_bytes {
+                    return Err(limit_exceeded(
+                        "размер файла",
+                        &relative,
+                        limits.max_file_bytes,
+                        length,
+                    ));
+                }
+                let data = fs::read(&path).map_err(|error| io_error(&path, error))?;
+                insert_cooked_file(relative, data, limits, files, total_bytes)?;
+            } else {
+                return Err(CookError::UnsafePath {
+                    path: path_text,
+                    reason: "неподдерживаемый тип файла".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_project_root(project_dir: &Path) -> Result<PathBuf, CookError> {
+    let text = project_dir.display().to_string();
+    if project_dir.as_os_str().is_empty() {
+        return Err(invalid_project(
+            &text,
+            "путь к каталогу проекта не должен быть пустым",
+        ));
+    }
+    let metadata = fs::metadata(project_dir).map_err(|error| io_error(project_dir, error))?;
+    if !metadata.is_dir() {
+        return Err(invalid_project(
+            &text,
+            "каталог проекта не является каталогом",
+        ));
+    }
+    fs::canonicalize(project_dir).map_err(|error| io_error(project_dir, error))
+}
+
+fn read_project_manifest(path: &Path, limits: &CookLimits) -> Result<Vec<u8>, CookError> {
+    let text = path.display().to_string();
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CookError::ProjectManifestMissing { path: text });
+        }
+        Err(error) => return Err(io_error(path, error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(CookError::UnsafePath {
+            path: text,
+            reason: "симлинки запрещены при cook".to_owned(),
+        });
+    }
+    if !metadata.is_file() {
+        return Err(invalid_project(
+            &text,
+            "project.ogon должен быть обычным файлом",
+        ));
+    }
+    let length = usize::try_from(metadata.len())
+        .map_err(|_| limit_exceeded("размер файла", &text, limits.max_file_bytes, usize::MAX))?;
+    if length > limits.max_file_bytes {
+        return Err(limit_exceeded(
+            "размер файла",
+            &text,
+            limits.max_file_bytes,
+            length,
+        ));
+    }
+    let bytes = fs::read(path).map_err(|error| io_error(path, error))?;
+    if bytes.len() > limits.max_file_bytes {
+        return Err(limit_exceeded(
+            "размер файла",
+            &text,
+            limits.max_file_bytes,
+            bytes.len(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn manifest_entry_value(path: &str, data: &[u8]) -> Result<OgonValue, CookError> {
+    let mut object = BTreeMap::new();
+    object.insert("path".to_owned(), OgonValue::String(path.to_owned()));
+    object.insert(
+        "kind".to_owned(),
+        OgonValue::String(cook_file_kind(path).to_owned()),
+    );
+    let size = i64::try_from(data.len())
+        .map_err(|_| limit_exceeded("размер файла", path, usize::MAX, data.len()))?;
+    object.insert("size".to_owned(), OgonValue::Int(size));
+    object.insert("hash".to_owned(), OgonValue::String(fnv1a64_hex(data)));
+    Ok(OgonValue::Object(object))
+}
+
+fn build_cook_manifest(
+    project_id: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, CookError> {
+    let mut custom = BTreeMap::new();
+    custom.insert("format".to_owned(), COOK_MANIFEST_FORMAT.to_owned());
+    custom.insert("schema".to_owned(), COOK_MANIFEST_SCHEMA.to_owned());
+    let metadata = OgonMetadata {
+        version: Some(OGON_VERSION.to_owned()),
+        author: None,
+        description: None,
+        custom,
+    };
+    let mut entries = Vec::with_capacity(files.len());
+    let mut total_bytes = 0usize;
+    for (path, data) in files {
+        total_bytes = total_bytes
+            .checked_add(data.len())
+            .ok_or_else(|| limit_exceeded("суммарный размер", path, usize::MAX, usize::MAX))?;
+        entries.push(manifest_entry_value(path, data)?);
+    }
+    let entry_count = i64::try_from(files.len())
+        .map_err(|_| invalid_project(COOK_MANIFEST_NAME, "слишком много записей манифеста"))?;
+    let total_bytes_i64 = i64::try_from(total_bytes)
+        .map_err(|_| invalid_project(COOK_MANIFEST_NAME, "слишком большой размер манифеста"))?;
+    let mut node = OgonNode::new(COOK_MANIFEST_NODE_TYPE, COOK_MANIFEST_NODE_ID);
+    node.attributes.insert(
+        "cook_version".to_owned(),
+        OgonValue::Int(i64::from(COOK_VERSION)),
+    );
+    node.attributes.insert(
+        "project_id".to_owned(),
+        OgonValue::String(project_id.to_owned()),
+    );
+    node.attributes.insert(
+        "hash_algorithm".to_owned(),
+        OgonValue::String("fnv1a64".to_owned()),
+    );
+    node.attributes
+        .insert("entry_count".to_owned(), OgonValue::Int(entry_count));
+    node.attributes
+        .insert("total_bytes".to_owned(), OgonValue::Int(total_bytes_i64));
+    node.attributes.insert(
+        "excluded_dirs".to_owned(),
+        OgonValue::Array(
+            COOK_EXCLUDED_DIRS
+                .iter()
+                .map(|directory| OgonValue::String((*directory).to_owned()))
+                .collect(),
+        ),
+    );
+    node.attributes
+        .insert("entries".to_owned(), OgonValue::Array(entries));
+    let mut graph = OgonGraph::new();
+    graph.add_node(node).map_err(CookError::ManifestOgon)?;
+    let document = OgonDocument::from_graph(graph, metadata);
+    let text = document.to_ogon().map_err(CookError::ManifestOgon)?;
+    Ok(text.into_bytes())
+}
+
+/// Cook a validated project into deterministic `.3pak` bytes and a report.
+///
+/// The project directory must contain a canonical OGON `project.ogon`. Files
+/// under `assets/`, `scenes/`, and `scripts/` are stored verbatim as
+/// [`PackKind::Blob`] entries with normalized `/` names sorted by path;
+/// `saves/` is excluded. A generated `cook/manifest.ogon` entry lists every
+/// cooked file with its extension-derived `kind`, `size` and FNV-1a 64 `hash`.
+/// A valid project with no content files returns [`CookError::EmptyProject`].
+pub fn cook_project_to_bytes(
+    project_dir: impl AsRef<Path>,
+) -> Result<(Vec<u8>, CookReport), CookError> {
+    cook_project_to_bytes_with_limits(project_dir, &CookLimits::default())
+}
+
+/// Cook a project into deterministic `.3pak` bytes using explicit [`CookLimits`].
+pub fn cook_project_to_bytes_with_limits(
+    project_dir: impl AsRef<Path>,
+    limits: &CookLimits,
+) -> Result<(Vec<u8>, CookReport), CookError> {
+    let project_dir = project_dir.as_ref();
+    let root_canonical = validate_project_root(project_dir)?;
+    let project_manifest_path = project_dir.join(COOK_PROJECT_MANIFEST);
+    let project_bytes = read_project_manifest(&project_manifest_path, limits)?;
+    let project_id =
+        validate_project_ogon(&project_manifest_path.display().to_string(), &project_bytes)?;
+    let mut files = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    insert_cooked_file(
+        COOK_PROJECT_MANIFEST.to_owned(),
+        project_bytes,
+        limits,
+        &mut files,
+        &mut total_bytes,
+    )?;
+    for directory in COOK_CONTENT_DIRS {
+        let directory_path = project_dir.join(directory);
+        match fs::symlink_metadata(&directory_path) {
+            Ok(metadata) => {
+                let path_text = directory_path.display().to_string();
+                if metadata.file_type().is_symlink() {
+                    return Err(CookError::UnsafePath {
+                        path: path_text,
+                        reason: "симлинки запрещены при cook".to_owned(),
+                    });
+                }
+                if !metadata.is_dir() {
+                    return Err(invalid_project(
+                        &path_text,
+                        format!("каталог {directory} должен быть каталогом"),
+                    ));
+                }
+                check_inside_root(&directory_path, &root_canonical)?;
+                collect_cook_directory(
+                    &root_canonical,
+                    &directory_path,
+                    directory,
+                    limits,
+                    &mut files,
+                    &mut total_bytes,
+                )?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&directory_path, error)),
+        }
+    }
+    if files.len() <= 1 {
+        return Err(CookError::EmptyProject {
+            path: project_dir.display().to_string(),
+        });
+    }
+    let content_files: Vec<String> = files.keys().cloned().collect();
+    let content_bytes = total_bytes;
+    let content_entries = files.len();
+    let manifest_bytes = build_cook_manifest(&project_id, &files)?;
+    let manifest_hash = fnv1a64(&manifest_bytes);
+    let mut writer = PackWriter::new();
+    for (name, data) in files {
+        writer.add_blob(&name, data)?;
+    }
+    writer.add_blob(COOK_MANIFEST_NAME, manifest_bytes)?;
+    let pack_bytes = writer.build()?;
+    let report = CookReport {
+        entries: content_entries + 1,
+        files: content_files,
+        bytes: content_bytes,
+        pack_bytes: pack_bytes.len(),
+        manifest_name: COOK_MANIFEST_NAME.to_owned(),
+        manifest_hash,
+    };
+    Ok((pack_bytes, report))
+}
+
+fn unique_sibling_name(file_name: &str, tag: &str) -> String {
+    let counter = NEXT_COOK_TEMP.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let nanos = u64::try_from(nanos).unwrap_or(u64::MAX);
+    format!(
+        ".{file_name}.{tag}-{}-{counter}-{nanos}",
+        std::process::id()
+    )
+}
+
+static NEXT_COOK_TEMP: AtomicU64 = AtomicU64::new(0);
+
+fn validate_cook_output_path(path: &Path) -> Result<(), CookError> {
+    let text = path.display().to_string();
+    if path.as_os_str().is_empty() {
+        return Err(CookError::InvalidOutput {
+            path: text,
+            message: "путь выхода не должен быть пустым".to_owned(),
+        });
+    }
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(CookError::InvalidOutput {
+            path: text,
+            message: "некорректное имя выходного файла".to_owned(),
+        });
+    };
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return Err(CookError::InvalidOutput {
+            path: text,
+            message: "некорректное имя выходного файла".to_owned(),
+        });
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(CookError::InvalidOutput {
+                    path: text,
+                    message: "существующий путь выхода не является обычным файлом".to_owned(),
+                });
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(path, error)),
+    }
+    Ok(())
+}
+
+fn create_temp_sibling(dir: &Path, file_name: &str) -> Result<(PathBuf, fs::File), CookError> {
+    for _ in 0..COOK_MAX_TEMP_ATTEMPTS {
+        let candidate = dir.join(unique_sibling_name(file_name, "tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(&candidate, error)),
+        }
+    }
+    let candidate = dir.join(unique_sibling_name(file_name, "tmp"));
+    Err(io_error(
+        &candidate,
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "не удалось создать уникальный временный файл",
+        ),
+    ))
+}
+
+fn find_unused_sibling(dir: &Path, file_name: &str) -> Result<PathBuf, CookError> {
+    for _ in 0..COOK_MAX_TEMP_ATTEMPTS {
+        let candidate = dir.join(unique_sibling_name(file_name, "bak"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    let candidate = dir.join(unique_sibling_name(file_name, "bak"));
+    Err(io_error(
+        &candidate,
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "не удалось подобрать путь резервной копии",
+        ),
+    ))
+}
+
+fn replace_output_file(
+    temp_path: &Path,
+    path: &Path,
+    dir: &Path,
+    file_name: &str,
+) -> Result<(), CookError> {
+    match fs::rename(temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            if fs::symlink_metadata(path).is_err() {
+                return Err(io_error(path, first_error));
+            }
+            let backup_path = find_unused_sibling(dir, file_name)?;
+            fs::rename(path, &backup_path).map_err(|error| io_error(path, error))?;
+            match fs::rename(temp_path, path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup_path);
+                    Ok(())
+                }
+                Err(second_error) => {
+                    let _ = fs::rename(&backup_path, path);
+                    Err(io_error(path, second_error))
+                }
+            }
+        }
+    }
+}
+
+fn write_cook_output(path: &Path, bytes: &[u8]) -> Result<(), CookError> {
+    validate_cook_output_path(path)?;
+    let path_text = path.display().to_string();
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+    }
+    let temp_dir = parent.unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| CookError::InvalidOutput {
+            path: path_text,
+            message: "некорректное имя выходного файла".to_owned(),
+        })?;
+    let (temp_path, mut file) = create_temp_sibling(temp_dir, file_name)?;
+    let write_result = file
+        .write_all(bytes)
+        .map_err(|error| io_error(&temp_path, error))
+        .and_then(|()| file.sync_all().map_err(|error| io_error(&temp_path, error)));
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    let result = replace_output_file(&temp_path, path, temp_dir, file_name);
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Cook a project directory and atomically write the resulting `.3pak` file.
+///
+/// Existing output is replaced only after the complete archive is written and
+/// synced to a sibling temporary file; on any failure the temporary file is
+/// removed and an existing output file is left intact.
+pub fn cook_project(
+    project_dir: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
+) -> Result<CookReport, CookError> {
+    cook_project_with_limits(project_dir, out_path, &CookLimits::default())
+}
+
+/// Cook a project directory with explicit [`CookLimits`] and atomically write
+/// the resulting `.3pak` file.
+pub fn cook_project_with_limits(
+    project_dir: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
+    limits: &CookLimits,
+) -> Result<CookReport, CookError> {
+    let (bytes, report) = cook_project_to_bytes_with_limits(project_dir, limits)?;
+    write_cook_output(out_path.as_ref(), &bytes)?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,5 +2466,539 @@ mod tests {
         assert!(error.to_string().contains("сжатия"));
         let source = std::error::Error::source(&error);
         assert!(source.is_some());
+    }
+
+    struct TempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "threetone-cook-test-{}-{id}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn project_ogon_text() -> String {
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), COOK_PROJECT_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), COOK_PROJECT_SCHEMA.to_owned());
+        let metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+        let mut node = OgonNode::new(COOK_PROJECT_NODE_TYPE, COOK_PROJECT_NODE_ID);
+        node.attributes
+            .insert("schema".to_owned(), OgonValue::Int(1));
+        node.attributes
+            .insert("language".to_owned(), OgonValue::String("ru".to_owned()));
+        node.attributes
+            .insert("theme".to_owned(), OgonValue::String("dark".to_owned()));
+        node.attributes.insert(
+            "workspace".to_owned(),
+            OgonValue::String("scene".to_owned()),
+        );
+        node.attributes
+            .insert("bottom_collapsed".to_owned(), OgonValue::Bool(false));
+        node.attributes
+            .insert("dock".to_owned(), OgonValue::Object(BTreeMap::new()));
+        node.attributes
+            .insert("workspaces".to_owned(), OgonValue::Object(BTreeMap::new()));
+        node.attributes
+            .insert("viewport".to_owned(), OgonValue::Object(BTreeMap::new()));
+        let mut graph = OgonGraph::new();
+        graph.add_node(node).unwrap();
+        OgonDocument::from_graph(graph, metadata).to_ogon().unwrap()
+    }
+
+    fn write_project_file(root: &Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn find_temp_files(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return found;
+        };
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".tmp-") || name.contains(".bak-") {
+                found.push(name);
+            }
+        }
+        found
+    }
+
+    #[cfg(unix)]
+    fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn create_file_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks unsupported",
+        ))
+    }
+
+    fn cook_project_fixture(root: &Path) -> (String, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let project_text = project_ogon_text();
+        write_project_file(root, COOK_PROJECT_MANIFEST, project_text.as_bytes());
+        let texture = vec![0_u8, 1, 2, 3, 255];
+        let nested = b"nested payload".to_vec();
+        let scene = b"#!ogon version 1.0\n".to_vec();
+        let script = b"print('hi')\n".to_vec();
+        write_project_file(root, "assets/tex.png", &texture);
+        write_project_file(root, "assets/sub/data.bin", &nested);
+        write_project_file(root, "scenes/level.native.ogon", &scene);
+        write_project_file(root, "scripts/story.ogon", &script);
+        write_project_file(root, "saves/slot1.sav", b"save data");
+        write_project_file(root, "unrelated.txt", b"ignored");
+        (project_text, texture, nested, scene, script)
+    }
+
+    fn assert_cook_manifest(
+        reader: &PackReader,
+        report: &CookReport,
+        expected_files: &[(&str, &[u8]); 5],
+    ) {
+        let manifest_bytes = reader.read_blob(COOK_MANIFEST_NAME).unwrap();
+        assert_eq!(report.manifest_hash, fnv1a64(manifest_bytes));
+        assert_eq!(
+            report.manifest_hash_hex(),
+            format!("{:016x}", report.manifest_hash)
+        );
+        let manifest_text = std::str::from_utf8(manifest_bytes).unwrap();
+        assert!(manifest_text.starts_with("#!ogon version 1.0\n"));
+        let document = OgonDocument::parse(manifest_text).unwrap();
+        assert_eq!(document.metadata.version.as_deref(), Some(OGON_VERSION));
+        assert_eq!(
+            document.metadata.custom.get("format").map(String::as_str),
+            Some(COOK_MANIFEST_FORMAT)
+        );
+        assert_eq!(
+            document.metadata.custom.get("schema").map(String::as_str),
+            Some(COOK_MANIFEST_SCHEMA)
+        );
+        let node = document.graph.node_by_id(COOK_MANIFEST_NODE_ID).unwrap();
+        assert_eq!(node.type_name, COOK_MANIFEST_NODE_TYPE);
+        assert_eq!(
+            node.attributes.get("cook_version"),
+            Some(&OgonValue::Int(i64::from(COOK_VERSION)))
+        );
+        assert_eq!(
+            node.attributes.get("project_id"),
+            Some(&OgonValue::String("project".to_owned()))
+        );
+        let entries = node.attributes.get("entries").unwrap().as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+        let expected_kinds: [(&str, &str); 5] = [
+            ("assets/sub/data.bin", "blob"),
+            ("assets/tex.png", "texture"),
+            ("project.ogon", "ogon"),
+            ("scenes/level.native.ogon", "ogon"),
+            ("scripts/story.ogon", "ogon"),
+        ];
+        for (index, entry) in entries.iter().enumerate() {
+            let object = entry.as_object().unwrap();
+            let (entry_path, kind) = expected_kinds[index];
+            let data = expected_files[index].1;
+            assert_eq!(
+                object.get("path").and_then(OgonValue::as_str),
+                Some(entry_path)
+            );
+            assert_eq!(object.get("kind").and_then(OgonValue::as_str), Some(kind));
+            assert_eq!(
+                object.get("size"),
+                Some(&OgonValue::Int(i64::try_from(data.len()).unwrap()))
+            );
+            let expected_hash = format!("{:016x}", fnv1a64(data));
+            assert_eq!(
+                object.get("hash").and_then(OgonValue::as_str),
+                Some(expected_hash.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn cooks_project_deterministically_and_round_trips_files_and_manifest() {
+        let project = TempDir::new("cook-ok");
+        let root = project.path();
+        let (project_text, texture, nested, scene, script) = cook_project_fixture(root);
+
+        let (first, report) = cook_project_to_bytes(root).unwrap();
+        let (second, second_report) = cook_project_to_bytes(root).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(report, second_report);
+        assert_eq!(report.entries, 6);
+        assert_eq!(
+            report.files,
+            vec![
+                "assets/sub/data.bin".to_owned(),
+                "assets/tex.png".to_owned(),
+                "project.ogon".to_owned(),
+                "scenes/level.native.ogon".to_owned(),
+                "scripts/story.ogon".to_owned(),
+            ]
+        );
+        assert_eq!(
+            report.bytes,
+            project_text.len() + texture.len() + nested.len() + scene.len() + script.len()
+        );
+        assert_eq!(report.pack_bytes, first.len());
+        assert_eq!(report.manifest_name, COOK_MANIFEST_NAME);
+
+        let reader = PackReader::from_bytes(&first).unwrap();
+        let expected_names = vec![
+            "assets/sub/data.bin",
+            "assets/tex.png",
+            "cook/manifest.ogon",
+            "project.ogon",
+            "scenes/level.native.ogon",
+            "scripts/story.ogon",
+        ];
+        assert_eq!(reader.names().collect::<Vec<_>>(), expected_names);
+        assert!(!reader.contains("saves/slot1.sav"));
+        assert!(!reader.contains("unrelated.txt"));
+        let expected_files: [(&str, &[u8]); 5] = [
+            ("assets/sub/data.bin", nested.as_slice()),
+            ("assets/tex.png", texture.as_slice()),
+            ("project.ogon", project_text.as_bytes()),
+            ("scenes/level.native.ogon", scene.as_slice()),
+            ("scripts/story.ogon", script.as_slice()),
+        ];
+        for (name, expected) in expected_files {
+            assert_eq!(reader.kind(name), Some(PackKind::Blob));
+            assert_eq!(reader.read_blob(name).unwrap(), expected);
+        }
+
+        assert_cook_manifest(&reader, &report, &expected_files);
+
+        let out_dir = TempDir::new("cook-out");
+        let out_path = out_dir.path().join("game.3pak");
+        let file_report = cook_project(root, &out_path).unwrap();
+        assert_eq!(file_report, report);
+        assert_eq!(fs::read(&out_path).unwrap(), first);
+    }
+
+    #[test]
+    fn rejects_missing_json_broken_and_invalid_project_manifests() {
+        let missing = TempDir::new("cook-missing");
+        assert!(matches!(
+            cook_project_to_bytes(missing.path()),
+            Err(CookError::ProjectManifestMissing { .. })
+        ));
+
+        let json = TempDir::new("cook-json");
+        write_project_file(
+            json.path(),
+            COOK_PROJECT_MANIFEST,
+            br#"{"format":"3tone.editor.project"}"#,
+        );
+        let error = cook_project_to_bytes(json.path()).unwrap_err();
+        assert!(matches!(error, CookError::ProjectJsonRejected { .. }));
+        assert!(error.to_string().contains("JSON"));
+
+        let broken = TempDir::new("cook-broken");
+        write_project_file(
+            broken.path(),
+            COOK_PROJECT_MANIFEST,
+            b"#!ogon version 1.0\n@Project project (schema=\n",
+        );
+        let error = cook_project_to_bytes(broken.path()).unwrap_err();
+        assert!(matches!(error, CookError::ProjectOgon { .. }));
+        assert!(std::error::Error::source(&error).is_some());
+
+        let not_ogon = TempDir::new("cook-not-ogon");
+        write_project_file(not_ogon.path(), COOK_PROJECT_MANIFEST, b"not ogon\n");
+        assert!(matches!(
+            cook_project_to_bytes(not_ogon.path()),
+            Err(CookError::ProjectInvalid { .. })
+        ));
+
+        let empty_manifest = TempDir::new("cook-empty-manifest");
+        write_project_file(empty_manifest.path(), COOK_PROJECT_MANIFEST, b"");
+        assert!(matches!(
+            cook_project_to_bytes(empty_manifest.path()),
+            Err(CookError::ProjectInvalid { .. })
+        ));
+
+        let bad_format = TempDir::new("cook-bad-format");
+        let text = project_ogon_text().replace(COOK_PROJECT_FORMAT, "wrong.format");
+        write_project_file(bad_format.path(), COOK_PROJECT_MANIFEST, text.as_bytes());
+        let error = cook_project_to_bytes(bad_format.path()).unwrap_err();
+        assert!(matches!(error, CookError::ProjectInvalid { .. }));
+        assert!(error.to_string().contains("формат"));
+
+        let bad_schema_attr = TempDir::new("cook-bad-schema");
+        let text = project_ogon_text().replace("schema=1", "schema=2");
+        assert_ne!(text, project_ogon_text());
+        write_project_file(
+            bad_schema_attr.path(),
+            COOK_PROJECT_MANIFEST,
+            text.as_bytes(),
+        );
+        assert!(matches!(
+            cook_project_to_bytes(bad_schema_attr.path()),
+            Err(CookError::ProjectInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_project_without_content_files() {
+        let project = TempDir::new("cook-empty");
+        write_project_file(
+            project.path(),
+            COOK_PROJECT_MANIFEST,
+            project_ogon_text().as_bytes(),
+        );
+        let error = cook_project_to_bytes(project.path()).unwrap_err();
+        assert!(matches!(error, CookError::EmptyProject { .. }));
+        assert!(error.to_string().contains("пустой проект"));
+
+        write_project_file(project.path(), "saves/slot.sav", b"save");
+        let error = cook_project_to_bytes(project.path()).unwrap_err();
+        assert!(matches!(error, CookError::EmptyProject { .. }));
+    }
+
+    #[test]
+    fn rejects_unsafe_names_symlinks_and_duplicates() {
+        let limits = CookLimits::default();
+        assert!(matches!(
+            validate_pack_name("../evil", &limits),
+            Err(CookError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            validate_pack_name("/etc/passwd", &limits),
+            Err(CookError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            validate_pack_name("assets//x", &limits),
+            Err(CookError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            validate_pack_name("", &limits),
+            Err(CookError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            validate_pack_name("assets\\x.bin", &limits),
+            Err(CookError::UnsafePath { .. })
+        ));
+        assert!(validate_pack_name("assets/ok.png", &limits).is_ok());
+
+        let mut files = BTreeMap::new();
+        let mut total = 0usize;
+        insert_cooked_file(
+            "assets/a.bin".to_owned(),
+            b"a".to_vec(),
+            &limits,
+            &mut files,
+            &mut total,
+        )
+        .unwrap();
+        let error = insert_cooked_file(
+            "assets/a.bin".to_owned(),
+            b"b".to_vec(),
+            &limits,
+            &mut files,
+            &mut total,
+        )
+        .unwrap_err();
+        assert!(matches!(error, CookError::DuplicatePath(name) if name == "assets/a.bin"));
+        assert_eq!(total, 1);
+
+        let project = TempDir::new("cook-symlink");
+        let outside = TempDir::new("cook-outside");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"outside secret").unwrap();
+        write_project_file(
+            project.path(),
+            COOK_PROJECT_MANIFEST,
+            project_ogon_text().as_bytes(),
+        );
+        fs::create_dir_all(project.path().join("assets")).unwrap();
+        let link = project.path().join("assets").join("escape.txt");
+        if create_file_symlink(&outside_file, &link).is_err() {
+            // Symlink creation may require privileges on Windows; skip gracefully.
+            return;
+        }
+        let error = cook_project_to_bytes(project.path()).unwrap_err();
+        assert!(matches!(error, CookError::UnsafePath { .. }));
+        assert!(error.to_string().contains("симлинк"));
+    }
+
+    #[test]
+    fn enforces_file_count_size_depth_and_name_limits() {
+        let project = TempDir::new("cook-limits");
+        let project_text = project_ogon_text();
+        write_project_file(
+            project.path(),
+            COOK_PROJECT_MANIFEST,
+            project_text.as_bytes(),
+        );
+        write_project_file(project.path(), "assets/a.bin", b"1234567890");
+        let big = vec![7_u8; project_text.len() + 64];
+        write_project_file(project.path(), "assets/big.bin", &big);
+        write_project_file(project.path(), "assets/sub/b.bin", b"12");
+        write_project_file(project.path(), "assets/very_long_file_name.bin", b"1");
+
+        let error = cook_project_to_bytes_with_limits(
+            project.path(),
+            &CookLimits {
+                max_files: 2,
+                ..CookLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CookError::LimitExceeded {
+                resource: "файлов",
+                limit: 2,
+                actual: 3,
+                ..
+            }
+        ));
+
+        let base = project_text.len();
+        let error = cook_project_to_bytes_with_limits(
+            project.path(),
+            &CookLimits {
+                max_file_bytes: base + 16,
+                ..CookLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CookError::LimitExceeded {
+                resource: "размер файла",
+                ..
+            }
+        ));
+
+        let error = cook_project_to_bytes_with_limits(
+            project.path(),
+            &CookLimits {
+                max_total_bytes: base + 5,
+                ..CookLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CookError::LimitExceeded {
+                resource: "суммарный размер",
+                ..
+            }
+        ));
+
+        let error = cook_project_to_bytes_with_limits(
+            project.path(),
+            &CookLimits {
+                max_depth: 2,
+                ..CookLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CookError::LimitExceeded {
+                resource: "глубина пути",
+                ..
+            }
+        ));
+
+        let error = cook_project_to_bytes_with_limits(
+            project.path(),
+            &CookLimits {
+                max_name_bytes: 16,
+                ..CookLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CookError::LimitExceeded {
+                resource: "длина имени",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn atomic_output_preserves_existing_file_and_cleans_temp_files() {
+        let project = TempDir::new("cook-atomic-project");
+        let out_dir = TempDir::new("cook-atomic-out");
+        let out_path = out_dir.path().join("game.3pak");
+        write_project_file(
+            project.path(),
+            COOK_PROJECT_MANIFEST,
+            project_ogon_text().as_bytes(),
+        );
+        write_project_file(project.path(), "assets/a.bin", b"hello");
+
+        fs::write(&out_path, b"old-output").unwrap();
+        write_project_file(project.path(), COOK_PROJECT_MANIFEST, b"{\"json\":true}");
+        let error = cook_project(project.path(), &out_path).unwrap_err();
+        assert!(matches!(error, CookError::ProjectJsonRejected { .. }));
+        assert_eq!(fs::read(&out_path).unwrap(), b"old-output");
+        assert!(find_temp_files(out_dir.path()).is_empty());
+
+        write_project_file(
+            project.path(),
+            COOK_PROJECT_MANIFEST,
+            project_ogon_text().as_bytes(),
+        );
+        let report = cook_project(project.path(), &out_path).unwrap();
+        let bytes = fs::read(&out_path).unwrap();
+        assert_eq!(bytes.len(), report.pack_bytes);
+        let reader = PackReader::load_from_file(&out_path).unwrap();
+        assert_eq!(reader.read_blob("assets/a.bin").unwrap(), b"hello");
+        assert_eq!(
+            reader.read_blob(COOK_PROJECT_MANIFEST).unwrap(),
+            project_ogon_text().as_bytes()
+        );
+        assert!(find_temp_files(out_dir.path()).is_empty());
+
+        let directory_output = out_dir.path().join("directory-output");
+        fs::create_dir_all(&directory_output).unwrap();
+        let error = cook_project(project.path(), &directory_output).unwrap_err();
+        assert!(matches!(error, CookError::InvalidOutput { .. }));
+        assert!(directory_output.is_dir());
+        assert!(find_temp_files(out_dir.path()).is_empty());
+
+        let nested = out_dir.path().join("nested").join("deep").join("game.3pak");
+        cook_project(project.path(), &nested).unwrap();
+        assert!(nested.is_file());
+        assert!(find_temp_files(out_dir.path()).is_empty());
     }
 }

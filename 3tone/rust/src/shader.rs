@@ -585,6 +585,551 @@ void main() {
 }
 ";
 
+/// Build the deterministic GLSL 120 metallic-roughness PBR lit material program.
+///
+/// The program keeps the [`standard_material_shader_lit`] contract: attributes `a_position`,
+/// `a_uv`, `a_normal`; uniforms `u_projection`, `u_view`, `u_model`, `u_albedo`, textured
+/// `u_texture`/`u_use_texture`, `u_light_dir`, `u_light_color`, `u_ambient`,
+/// `u_point_pos[16]` (`vec4`, xyz + range), `u_point_color[16]` (`vec4`, rgb + alpha), and
+/// `u_point_light_count` (`int`). The fragment stage adds `u_metallic` (`float` in `[0, 1]`),
+/// `u_roughness` (`float` clamped to `[0.04, 1]`), and `u_emissive` (`vec3`, non-negative).
+///
+/// Shading is Cook-Torrance GGX specular + Lambert diffuse with Fresnel-Schlick (`f0 =
+/// mix(0.04, base_color, metallic)`), ambient diffuse, emissive, one directional light, and
+/// up to 16 point lights using the same `(max(0, 1 - dist / range))^2` attenuation loop as
+/// [`standard_material_shader_lit`]. The view direction is derived in world space from the
+/// rigid orthonormal `u_view` matrix (camera position `-R^T * t`), so no extra camera uniform
+/// is required. Fresnel uses multiplication instead of `pow` on non-negative bases, all
+/// divisions are clamped, zero-length normals fall back to `(0, 1, 0)`, and zero-length view
+/// or light directions skip their contribution. Names are `standard_pbr_lit_untextured` and
+/// `standard_pbr_lit_textured`.
+#[must_use]
+pub fn standard_material_shader_pbr_lit(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        ("standard_pbr_lit_textured", PBR_LIT_120_TEXTURED_FRAGMENT)
+    } else {
+        (
+            "standard_pbr_lit_untextured",
+            PBR_LIT_120_UNTEXTURED_FRAGMENT,
+        )
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: STANDARD_LIT_VERTEX.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+/// Build the deterministic GLSL 330 core-style metallic-roughness PBR lit program.
+///
+/// Same public contract and shading formula as [`standard_material_shader_pbr_lit`], expressed
+/// in GLSL 3.30 (`in`/`out` instead of `attribute`/`varying`, `texture()` instead of
+/// `texture2D`, `fragColor` output). Names are `standard_pbr_lit_untextured_330` and
+/// `standard_pbr_lit_textured_330`. The runtime may still prefer the 120 variant depending on
+/// context; this is an explicit source branch.
+#[must_use]
+pub fn standard_material_shader_pbr_lit_330(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        (
+            "standard_pbr_lit_textured_330",
+            PBR_LIT_330_TEXTURED_FRAGMENT,
+        )
+    } else {
+        (
+            "standard_pbr_lit_untextured_330",
+            PBR_LIT_330_UNTEXTURED_FRAGMENT,
+        )
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: STANDARD_LIT_VERTEX_330.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+const STANDARD_LIT_VERTEX_330: &str = "\
+#version 330
+in vec3 a_position;
+in vec2 a_uv;
+in vec3 a_normal;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+out vec2 v_uv;
+out vec3 v_normal;
+out vec3 v_world_pos;
+void main() {
+    v_uv = a_uv;
+    v_normal = mat3(u_model) * a_normal;
+    v_world_pos = (u_model * vec4(a_position, 1.0)).xyz;
+    gl_Position = u_projection * u_view * u_model * vec4(a_position, 1.0);
+}
+";
+
+const PBR_LIT_120_UNTEXTURED_FRAGMENT: &str = "\
+#version 120
+varying vec2 v_uv;
+varying vec3 v_normal;
+varying vec3 v_world_pos;
+uniform vec4 u_albedo;
+uniform float u_metallic;
+uniform float u_roughness;
+uniform vec3 u_emissive;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
+uniform int u_point_light_count;
+const float PBR_PI = 3.141592653589793;
+const float PBR_MIN_ROUGHNESS = 0.04;
+const float PBR_MAX_ROUGHNESS = 1.0;
+const float PBR_DIELECTRIC_F0 = 0.04;
+// GGX / Trowbridge-Reitz normal distribution.
+float ggx_distribution(float n_dot_h, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float a = r * r;
+    float a2 = a * a;
+    float denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(PBR_PI * denom * denom, 1e-20);
+}
+// Schlick-GGX geometry term (Smith, direct lighting).
+float geometry_schlick_ggx(float n_dot_x, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float k = (r + 1.0) * (r + 1.0) / 8.0;
+    return n_dot_x / max(n_dot_x * (1.0 - k) + k, 1e-8);
+}
+float geometry_smith_schlick(float n_dot_v, float n_dot_l, float roughness) {
+    return geometry_schlick_ggx(max(n_dot_v, 0.0), roughness)
+        * geometry_schlick_ggx(max(n_dot_l, 0.0), roughness);
+}
+// Fresnel-Schlick without pow on potentially negative bases.
+vec3 fresnel_schlick(float cos_theta, vec3 f0) {
+    float c = clamp(1.0 - clamp(cos_theta, 0.0, 1.0), 0.0, 1.0);
+    float c2 = c * c;
+    float c5 = c2 * c2 * c;
+    return f0 + (vec3(1.0, 1.0, 1.0) - f0) * c5;
+}
+// Cook-Torrance GGX specular plus Lambert diffuse for one light.
+vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float roughness, vec3 f0, vec3 light_color) {
+    float n_dot_l = dot(n, l);
+    if (n_dot_l <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    float n_dot_v = dot(n, v);
+    if (n_dot_v <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 half_sum = l + v;
+    float half_len = length(half_sum);
+    if (half_len <= 1e-6) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 h = half_sum / half_len;
+    float n_dot_h = max(dot(n, h), 0.0);
+    float v_dot_h = max(dot(v, h), 0.0);
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float m = clamp(metallic, 0.0, 1.0);
+    float d = ggx_distribution(n_dot_h, r);
+    float g = geometry_smith_schlick(n_dot_v, n_dot_l, r);
+    vec3 f = fresnel_schlick(v_dot_h, f0);
+    vec3 specular = (d * g) * f / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    vec3 kd = (vec3(1.0, 1.0, 1.0) - f) * (1.0 - m);
+    vec3 diffuse = kd * base_color / PBR_PI;
+    return (diffuse + specular) * light_color * n_dot_l;
+}
+void main() {
+    vec4 color = u_albedo;
+    vec3 base_color = color.rgb;
+    float metallic = clamp(u_metallic, 0.0, 1.0);
+    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    float normal_len = length(v_normal);
+    if (normal_len > 1e-6) {
+        n = normalize(v_normal);
+    }
+    mat3 view_rot = mat3(u_view);
+    vec3 view_t = u_view[3].xyz;
+    vec3 camera_pos = -(view_rot[0] * view_t.x + view_rot[1] * view_t.y + view_rot[2] * view_t.z);
+    vec3 to_view = camera_pos - v_world_pos;
+    float view_len = length(to_view);
+    vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
+    vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
+    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    vec3 lit = u_ambient * base_color + emissive;
+    float light_len = length(u_light_dir);
+    if (light_len > 1e-6) {
+        lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
+    }
+    for (int i = 0; i < 16; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            if (dist > 1e-5 && att > 0.0) {
+                vec3 point_color = u_point_color[i].rgb * att;
+                lit += pbr_brdf(n, to / dist, view_dir, base_color, metallic, roughness, f0, point_color);
+            }
+        }
+    }
+    color.rgb = lit;
+    gl_FragColor = color;
+}
+";
+
+const PBR_LIT_120_TEXTURED_FRAGMENT: &str = "\
+#version 120
+varying vec2 v_uv;
+varying vec3 v_normal;
+varying vec3 v_world_pos;
+uniform vec4 u_albedo;
+uniform sampler2D u_texture;
+uniform int u_use_texture;
+uniform float u_metallic;
+uniform float u_roughness;
+uniform vec3 u_emissive;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
+uniform int u_point_light_count;
+const float PBR_PI = 3.141592653589793;
+const float PBR_MIN_ROUGHNESS = 0.04;
+const float PBR_MAX_ROUGHNESS = 1.0;
+const float PBR_DIELECTRIC_F0 = 0.04;
+// GGX / Trowbridge-Reitz normal distribution.
+float ggx_distribution(float n_dot_h, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float a = r * r;
+    float a2 = a * a;
+    float denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(PBR_PI * denom * denom, 1e-20);
+}
+// Schlick-GGX geometry term (Smith, direct lighting).
+float geometry_schlick_ggx(float n_dot_x, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float k = (r + 1.0) * (r + 1.0) / 8.0;
+    return n_dot_x / max(n_dot_x * (1.0 - k) + k, 1e-8);
+}
+float geometry_smith_schlick(float n_dot_v, float n_dot_l, float roughness) {
+    return geometry_schlick_ggx(max(n_dot_v, 0.0), roughness)
+        * geometry_schlick_ggx(max(n_dot_l, 0.0), roughness);
+}
+// Fresnel-Schlick without pow on potentially negative bases.
+vec3 fresnel_schlick(float cos_theta, vec3 f0) {
+    float c = clamp(1.0 - clamp(cos_theta, 0.0, 1.0), 0.0, 1.0);
+    float c2 = c * c;
+    float c5 = c2 * c2 * c;
+    return f0 + (vec3(1.0, 1.0, 1.0) - f0) * c5;
+}
+// Cook-Torrance GGX specular plus Lambert diffuse for one light.
+vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float roughness, vec3 f0, vec3 light_color) {
+    float n_dot_l = dot(n, l);
+    if (n_dot_l <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    float n_dot_v = dot(n, v);
+    if (n_dot_v <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 half_sum = l + v;
+    float half_len = length(half_sum);
+    if (half_len <= 1e-6) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 h = half_sum / half_len;
+    float n_dot_h = max(dot(n, h), 0.0);
+    float v_dot_h = max(dot(v, h), 0.0);
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float m = clamp(metallic, 0.0, 1.0);
+    float d = ggx_distribution(n_dot_h, r);
+    float g = geometry_smith_schlick(n_dot_v, n_dot_l, r);
+    vec3 f = fresnel_schlick(v_dot_h, f0);
+    vec3 specular = (d * g) * f / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    vec3 kd = (vec3(1.0, 1.0, 1.0) - f) * (1.0 - m);
+    vec3 diffuse = kd * base_color / PBR_PI;
+    return (diffuse + specular) * light_color * n_dot_l;
+}
+void main() {
+    vec4 color = u_albedo;
+    if (u_use_texture != 0) {
+        color *= texture2D(u_texture, v_uv);
+    }
+    vec3 base_color = color.rgb;
+    float metallic = clamp(u_metallic, 0.0, 1.0);
+    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    float normal_len = length(v_normal);
+    if (normal_len > 1e-6) {
+        n = normalize(v_normal);
+    }
+    mat3 view_rot = mat3(u_view);
+    vec3 view_t = u_view[3].xyz;
+    vec3 camera_pos = -(view_rot[0] * view_t.x + view_rot[1] * view_t.y + view_rot[2] * view_t.z);
+    vec3 to_view = camera_pos - v_world_pos;
+    float view_len = length(to_view);
+    vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
+    vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
+    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    vec3 lit = u_ambient * base_color + emissive;
+    float light_len = length(u_light_dir);
+    if (light_len > 1e-6) {
+        lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
+    }
+    for (int i = 0; i < 16; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            if (dist > 1e-5 && att > 0.0) {
+                vec3 point_color = u_point_color[i].rgb * att;
+                lit += pbr_brdf(n, to / dist, view_dir, base_color, metallic, roughness, f0, point_color);
+            }
+        }
+    }
+    color.rgb = lit;
+    gl_FragColor = color;
+}
+";
+
+const PBR_LIT_330_UNTEXTURED_FRAGMENT: &str = "\
+#version 330
+in vec2 v_uv;
+in vec3 v_normal;
+in vec3 v_world_pos;
+uniform vec4 u_albedo;
+uniform float u_metallic;
+uniform float u_roughness;
+uniform vec3 u_emissive;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
+uniform int u_point_light_count;
+out vec4 fragColor;
+const float PBR_PI = 3.141592653589793;
+const float PBR_MIN_ROUGHNESS = 0.04;
+const float PBR_MAX_ROUGHNESS = 1.0;
+const float PBR_DIELECTRIC_F0 = 0.04;
+// GGX / Trowbridge-Reitz normal distribution.
+float ggx_distribution(float n_dot_h, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float a = r * r;
+    float a2 = a * a;
+    float denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(PBR_PI * denom * denom, 1e-20);
+}
+// Schlick-GGX geometry term (Smith, direct lighting).
+float geometry_schlick_ggx(float n_dot_x, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float k = (r + 1.0) * (r + 1.0) / 8.0;
+    return n_dot_x / max(n_dot_x * (1.0 - k) + k, 1e-8);
+}
+float geometry_smith_schlick(float n_dot_v, float n_dot_l, float roughness) {
+    return geometry_schlick_ggx(max(n_dot_v, 0.0), roughness)
+        * geometry_schlick_ggx(max(n_dot_l, 0.0), roughness);
+}
+// Fresnel-Schlick without pow on potentially negative bases.
+vec3 fresnel_schlick(float cos_theta, vec3 f0) {
+    float c = clamp(1.0 - clamp(cos_theta, 0.0, 1.0), 0.0, 1.0);
+    float c2 = c * c;
+    float c5 = c2 * c2 * c;
+    return f0 + (vec3(1.0, 1.0, 1.0) - f0) * c5;
+}
+// Cook-Torrance GGX specular plus Lambert diffuse for one light.
+vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float roughness, vec3 f0, vec3 light_color) {
+    float n_dot_l = dot(n, l);
+    if (n_dot_l <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    float n_dot_v = dot(n, v);
+    if (n_dot_v <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 half_sum = l + v;
+    float half_len = length(half_sum);
+    if (half_len <= 1e-6) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 h = half_sum / half_len;
+    float n_dot_h = max(dot(n, h), 0.0);
+    float v_dot_h = max(dot(v, h), 0.0);
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float m = clamp(metallic, 0.0, 1.0);
+    float d = ggx_distribution(n_dot_h, r);
+    float g = geometry_smith_schlick(n_dot_v, n_dot_l, r);
+    vec3 f = fresnel_schlick(v_dot_h, f0);
+    vec3 specular = (d * g) * f / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    vec3 kd = (vec3(1.0, 1.0, 1.0) - f) * (1.0 - m);
+    vec3 diffuse = kd * base_color / PBR_PI;
+    return (diffuse + specular) * light_color * n_dot_l;
+}
+void main() {
+    vec4 color = u_albedo;
+    vec3 base_color = color.rgb;
+    float metallic = clamp(u_metallic, 0.0, 1.0);
+    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    float normal_len = length(v_normal);
+    if (normal_len > 1e-6) {
+        n = normalize(v_normal);
+    }
+    mat3 view_rot = mat3(u_view);
+    vec3 view_t = u_view[3].xyz;
+    vec3 camera_pos = -(view_rot[0] * view_t.x + view_rot[1] * view_t.y + view_rot[2] * view_t.z);
+    vec3 to_view = camera_pos - v_world_pos;
+    float view_len = length(to_view);
+    vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
+    vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
+    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    vec3 lit = u_ambient * base_color + emissive;
+    float light_len = length(u_light_dir);
+    if (light_len > 1e-6) {
+        lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
+    }
+    for (int i = 0; i < 16; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            if (dist > 1e-5 && att > 0.0) {
+                vec3 point_color = u_point_color[i].rgb * att;
+                lit += pbr_brdf(n, to / dist, view_dir, base_color, metallic, roughness, f0, point_color);
+            }
+        }
+    }
+    color.rgb = lit;
+    fragColor = color;
+}
+";
+
+const PBR_LIT_330_TEXTURED_FRAGMENT: &str = "\
+#version 330
+in vec2 v_uv;
+in vec3 v_normal;
+in vec3 v_world_pos;
+uniform vec4 u_albedo;
+uniform sampler2D u_texture;
+uniform int u_use_texture;
+uniform float u_metallic;
+uniform float u_roughness;
+uniform vec3 u_emissive;
+uniform vec3 u_light_dir;
+uniform vec3 u_light_color;
+uniform vec3 u_ambient;
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
+uniform int u_point_light_count;
+out vec4 fragColor;
+const float PBR_PI = 3.141592653589793;
+const float PBR_MIN_ROUGHNESS = 0.04;
+const float PBR_MAX_ROUGHNESS = 1.0;
+const float PBR_DIELECTRIC_F0 = 0.04;
+// GGX / Trowbridge-Reitz normal distribution.
+float ggx_distribution(float n_dot_h, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float a = r * r;
+    float a2 = a * a;
+    float denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(PBR_PI * denom * denom, 1e-20);
+}
+// Schlick-GGX geometry term (Smith, direct lighting).
+float geometry_schlick_ggx(float n_dot_x, float roughness) {
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float k = (r + 1.0) * (r + 1.0) / 8.0;
+    return n_dot_x / max(n_dot_x * (1.0 - k) + k, 1e-8);
+}
+float geometry_smith_schlick(float n_dot_v, float n_dot_l, float roughness) {
+    return geometry_schlick_ggx(max(n_dot_v, 0.0), roughness)
+        * geometry_schlick_ggx(max(n_dot_l, 0.0), roughness);
+}
+// Fresnel-Schlick without pow on potentially negative bases.
+vec3 fresnel_schlick(float cos_theta, vec3 f0) {
+    float c = clamp(1.0 - clamp(cos_theta, 0.0, 1.0), 0.0, 1.0);
+    float c2 = c * c;
+    float c5 = c2 * c2 * c;
+    return f0 + (vec3(1.0, 1.0, 1.0) - f0) * c5;
+}
+// Cook-Torrance GGX specular plus Lambert diffuse for one light.
+vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float roughness, vec3 f0, vec3 light_color) {
+    float n_dot_l = dot(n, l);
+    if (n_dot_l <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    float n_dot_v = dot(n, v);
+    if (n_dot_v <= 0.0) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 half_sum = l + v;
+    float half_len = length(half_sum);
+    if (half_len <= 1e-6) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3 h = half_sum / half_len;
+    float n_dot_h = max(dot(n, h), 0.0);
+    float v_dot_h = max(dot(v, h), 0.0);
+    float r = clamp(roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float m = clamp(metallic, 0.0, 1.0);
+    float d = ggx_distribution(n_dot_h, r);
+    float g = geometry_smith_schlick(n_dot_v, n_dot_l, r);
+    vec3 f = fresnel_schlick(v_dot_h, f0);
+    vec3 specular = (d * g) * f / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    vec3 kd = (vec3(1.0, 1.0, 1.0) - f) * (1.0 - m);
+    vec3 diffuse = kd * base_color / PBR_PI;
+    return (diffuse + specular) * light_color * n_dot_l;
+}
+void main() {
+    vec4 color = u_albedo;
+    if (u_use_texture != 0) {
+        color *= texture(u_texture, v_uv);
+    }
+    vec3 base_color = color.rgb;
+    float metallic = clamp(u_metallic, 0.0, 1.0);
+    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    float normal_len = length(v_normal);
+    if (normal_len > 1e-6) {
+        n = normalize(v_normal);
+    }
+    mat3 view_rot = mat3(u_view);
+    vec3 view_t = u_view[3].xyz;
+    vec3 camera_pos = -(view_rot[0] * view_t.x + view_rot[1] * view_t.y + view_rot[2] * view_t.z);
+    vec3 to_view = camera_pos - v_world_pos;
+    float view_len = length(to_view);
+    vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
+    vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
+    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    vec3 lit = u_ambient * base_color + emissive;
+    float light_len = length(u_light_dir);
+    if (light_len > 1e-6) {
+        lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
+    }
+    for (int i = 0; i < 16; i++) {
+        if (i < u_point_light_count) {
+            vec3 to = u_point_pos[i].xyz - v_world_pos;
+            float dist = length(to);
+            float range = max(u_point_pos[i].w, 1e-4);
+            float att = max(0.0, 1.0 - dist / range);
+            att = att * att;
+            if (dist > 1e-5 && att > 0.0) {
+                vec3 point_color = u_point_color[i].rgb * att;
+                lit += pbr_brdf(n, to / dist, view_dir, base_color, metallic, roughness, f0, point_color);
+            }
+        }
+    }
+    color.rgb = lit;
+    fragColor = color;
+}
+";
+
 /// Build the deterministic GLSL 120 lit skinned standard material program.
 ///
 /// The program extends [`standard_material_shader_lit`] with linear blend skinning (LBS)
@@ -2771,5 +3316,253 @@ void main() {
         let mut forward: Vec<(ShaderCacheKey, &str)> = keys.iter().map(|(k, v)| (*k, *v)).collect();
         forward.reverse();
         assert_eq!(reversed, forward);
+    }
+
+    fn pbr_shader_cases() -> [(ShaderProgram, bool, u32, bool); 4] {
+        [
+            (standard_material_shader_pbr_lit(false), false, 120, false),
+            (standard_material_shader_pbr_lit(true), true, 120, true),
+            (
+                standard_material_shader_pbr_lit_330(false),
+                false,
+                330,
+                false,
+            ),
+            (standard_material_shader_pbr_lit_330(true), true, 330, true),
+        ]
+    }
+
+    #[test]
+    fn pbr_shaders_validate_reflect_contract() {
+        for (program, textured, _, _) in &pbr_shader_cases() {
+            program.validate().unwrap();
+            let reflection = program.reflect().unwrap();
+            assert_eq!(
+                reflection.attributes,
+                vec![
+                    "a_normal".to_owned(),
+                    "a_position".to_owned(),
+                    "a_uv".to_owned()
+                ]
+            );
+            let mut expected_uniforms = vec![
+                "u_albedo".to_owned(),
+                "u_ambient".to_owned(),
+                "u_emissive".to_owned(),
+                "u_light_color".to_owned(),
+                "u_light_dir".to_owned(),
+                "u_metallic".to_owned(),
+                "u_model".to_owned(),
+                "u_point_color".to_owned(),
+                "u_point_light_count".to_owned(),
+                "u_point_pos".to_owned(),
+                "u_projection".to_owned(),
+                "u_roughness".to_owned(),
+                "u_view".to_owned(),
+            ];
+            if *textured {
+                expected_uniforms.push("u_texture".to_owned());
+                expected_uniforms.push("u_use_texture".to_owned());
+                expected_uniforms.sort();
+            }
+            assert_eq!(reflection.uniforms, expected_uniforms, "{}", program.name);
+            assert_eq!(
+                reflection.uniform_kind("u_albedo"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_metallic"),
+                Some(ShaderUniformKind::Float)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_roughness"),
+                Some(ShaderUniformKind::Float)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_emissive"),
+                Some(ShaderUniformKind::Vec3)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_point_pos"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_point_color"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_point_light_count"),
+                Some(ShaderUniformKind::Int)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_model"),
+                Some(ShaderUniformKind::Mat4)
+            );
+            if *textured {
+                assert_eq!(
+                    reflection.uniform_kind("u_texture"),
+                    Some(ShaderUniformKind::Sampler2D)
+                );
+                assert_eq!(
+                    reflection.uniform_kind("u_use_texture"),
+                    Some(ShaderUniformKind::Int)
+                );
+                assert_eq!(
+                    reflection.uniform_kind("u_light_dir"),
+                    Some(ShaderUniformKind::Vec3)
+                );
+            } else {
+                assert_eq!(reflection.uniform_kind("u_texture"), None);
+                assert_eq!(reflection.uniform_kind("u_use_texture"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn pbr_shader_sources_contain_pbr_terms() {
+        for (program, _textured, version, has_texture_stage) in &pbr_shader_cases() {
+            let expected_version = format!("#version {version}\n");
+            assert!(program.vertex.starts_with(&expected_version));
+            assert!(program.fragment.starts_with(&expected_version));
+            assert!(program.vertex.contains("a_position"));
+            assert!(program.vertex.contains("a_uv"));
+            assert!(program.vertex.contains("a_normal"));
+            assert!(program.fragment.contains("GGX"));
+            assert!(program.fragment.contains("Fresnel"));
+            assert!(program.fragment.contains("Schlick"));
+            assert!(program.fragment.contains("u_metallic"));
+            assert!(program.fragment.contains("u_roughness"));
+            assert!(program.fragment.contains("u_emissive"));
+            assert!(program.fragment.contains("uniform vec4 u_point_pos[16];"));
+            assert!(program.fragment.contains("uniform vec4 u_point_color[16];"));
+            assert!(program
+                .fragment
+                .contains("uniform int u_point_light_count;"));
+            assert!(program.fragment.contains("for (int i = 0; i < 16; i++)"));
+            assert!(program.fragment.contains("if (i < u_point_light_count)"));
+            assert!(program
+                .fragment
+                .contains("float att = max(0.0, 1.0 - dist / range);"));
+            assert!(program.fragment.contains("att = att * att;"));
+            assert!(program.fragment.contains("normalize(v_normal)"));
+            assert!(program.fragment.contains("length(v_normal)"));
+            assert!(!program.fragment.contains("pow("));
+            assert!(!program.fragment.contains("pow(-"));
+
+            if *version == 120 {
+                assert!(program.vertex.contains("attribute vec3 a_position;"));
+                assert!(program.vertex.contains("attribute vec2 a_uv;"));
+                assert!(program.vertex.contains("attribute vec3 a_normal;"));
+                assert!(!program.fragment.contains("fragColor"));
+                if *has_texture_stage {
+                    assert!(program.fragment.contains("texture2D(u_texture, v_uv)"));
+                    assert!(program.fragment.contains("u_use_texture != 0"));
+                } else {
+                    assert!(!program.fragment.contains("texture2D"));
+                    assert!(!program.fragment.contains("u_texture"));
+                    assert!(!program.fragment.contains("u_use_texture"));
+                }
+            } else {
+                assert!(program.vertex.contains("in vec3 a_position;"));
+                assert!(program.vertex.contains("in vec2 a_uv;"));
+                assert!(program.vertex.contains("in vec3 a_normal;"));
+                assert!(program.fragment.contains("out vec4 fragColor;"));
+                assert!(!program.vertex.contains("attribute "));
+                assert!(!program.fragment.contains("varying "));
+                assert!(!program.fragment.contains("gl_FragColor"));
+                if *has_texture_stage {
+                    assert!(program.fragment.contains("texture(u_texture, v_uv)"));
+                    assert!(program.fragment.contains("u_use_texture != 0"));
+                } else {
+                    assert!(!program.fragment.contains("texture("));
+                    assert!(!program.fragment.contains("u_texture"));
+                    assert!(!program.fragment.contains("u_use_texture"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pbr_shader_names_and_hashes_are_unique_and_deterministic() {
+        let lambert_before = [
+            standard_material_shader_lit(false).cache_key().unwrap(),
+            standard_material_shader_lit(true).cache_key().unwrap(),
+        ];
+        let programs = [
+            standard_material_shader_pbr_lit(false),
+            standard_material_shader_pbr_lit(true),
+            standard_material_shader_pbr_lit_330(false),
+            standard_material_shader_pbr_lit_330(true),
+        ];
+        let expected_names = [
+            "standard_pbr_lit_untextured",
+            "standard_pbr_lit_textured",
+            "standard_pbr_lit_untextured_330",
+            "standard_pbr_lit_textured_330",
+        ];
+        for (program, expected_name) in programs.iter().zip(expected_names) {
+            assert_eq!(program.name, expected_name);
+            assert_eq!(program.cache_key().unwrap(), program.cache_key().unwrap());
+            assert_eq!(
+                shader_source_hash(&program.vertex),
+                program.cache_key().unwrap().vertex_hash
+            );
+            assert_eq!(
+                shader_source_hash(&program.fragment),
+                program.cache_key().unwrap().fragment_hash
+            );
+        }
+        let names: BTreeSet<&str> = programs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names.len(), programs.len());
+        let keys: BTreeSet<ShaderCacheKey> = programs
+            .iter()
+            .map(|program| program.cache_key().unwrap())
+            .collect();
+        assert_eq!(keys.len(), programs.len());
+        // Freshly built PBR programs equal the first build (deterministic source).
+        assert_eq!(standard_material_shader_pbr_lit(false), programs[0]);
+        assert_eq!(standard_material_shader_pbr_lit(true), programs[1]);
+        assert_eq!(standard_material_shader_pbr_lit_330(false), programs[2]);
+        assert_eq!(standard_material_shader_pbr_lit_330(true), programs[3]);
+
+        // PBR sources never collide with Lambert programs and never alter them.
+        let lambert_after = [
+            standard_material_shader_lit(false).cache_key().unwrap(),
+            standard_material_shader_lit(true).cache_key().unwrap(),
+        ];
+        assert_eq!(lambert_before, lambert_after);
+        for key in &keys {
+            assert!(!lambert_before.contains(key));
+        }
+        assert_ne!(
+            standard_material_shader_lit(false).fragment,
+            programs[0].fragment
+        );
+
+        let mut library = ShaderLibrary::new();
+        for program in programs {
+            library.register(program).unwrap();
+        }
+        library
+            .register(standard_material_shader_lit(false))
+            .unwrap();
+        library
+            .register(standard_material_shader_lit(true))
+            .unwrap();
+        library.register(standard_material_shader(false)).unwrap();
+        library.register(standard_material_shader(true)).unwrap();
+        assert_eq!(
+            library.names(),
+            vec![
+                "standard_lit_textured",
+                "standard_lit_untextured",
+                "standard_pbr_lit_textured",
+                "standard_pbr_lit_textured_330",
+                "standard_pbr_lit_untextured",
+                "standard_pbr_lit_untextured_330",
+                "standard_textured",
+                "standard_untextured",
+            ]
+        );
     }
 }

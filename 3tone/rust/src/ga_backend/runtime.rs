@@ -9,6 +9,7 @@ use crate::ga_backend::ir::{Function, Inst, Module, MAX_SLOTS, MAX_VALUES};
 use crate::ga_backend::lower::lower_ga_ops;
 use crate::ga_backend_aliases::{label, localize_quantity, BackendLocale, TermId};
 use crate::platform_cuda::{CudaArg, CudaBuffer, CudaContext, CudaError, CudaFunction, CudaModule};
+use crate::platform_simd;
 use std::error::Error;
 use std::fmt;
 
@@ -629,6 +630,317 @@ fn execute_lowered_function(
     })
 }
 
+#[derive(Clone)]
+struct LaneError {
+    index: usize,
+    error: RuntimeError,
+}
+
+fn first_lane_error<const N: usize>(errors: &[Option<RuntimeError>; N]) -> Option<LaneError> {
+    let mut i = 0usize;
+    while i < N {
+        if let Some(error) = errors[i].clone() {
+            return Some(LaneError { index: i, error });
+        }
+        i += 1;
+    }
+    None
+}
+
+fn set_lane_error<const N: usize>(
+    errors: &mut [Option<RuntimeError>; N],
+    lane: usize,
+    err: RuntimeError,
+) {
+    if errors[lane].is_none() {
+        errors[lane] = Some(err);
+    }
+}
+
+fn ensure_finite_lane<const N: usize>(
+    value: f32,
+    lane: usize,
+    errors: &mut [Option<RuntimeError>; N],
+) {
+    if !value.is_finite() {
+        set_lane_error(errors, lane, RuntimeError::NonFinite(value));
+    }
+}
+
+trait LaneArith<const N: usize> {
+    fn add(a: [f32; N], b: [f32; N]) -> [f32; N];
+    fn mul(a: [f32; N], b: [f32; N]) -> [f32; N];
+    fn div(a: [f32; N], b: [f32; N]) -> [f32; N];
+}
+
+struct LaneArith4;
+
+impl LaneArith<4> for LaneArith4 {
+    fn add(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        platform_simd::add4(a, b)
+    }
+
+    fn mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        platform_simd::mul4(a, b)
+    }
+
+    fn div(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        platform_simd::div4(a, b)
+    }
+}
+
+struct LaneArith8;
+
+impl LaneArith<8> for LaneArith8 {
+    fn add(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
+        platform_simd::add8(a, b)
+    }
+
+    fn mul(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
+        platform_simd::mul8(a, b)
+    }
+
+    fn div(a: [f32; 8], b: [f32; 8]) -> [f32; 8] {
+        platform_simd::div8(a, b)
+    }
+}
+
+fn execute_ir_unary_lanes<const N: usize>(
+    inst: &Inst,
+    values: &mut [[f32; N]],
+    errors: &mut [Option<RuntimeError>; N],
+) {
+    match inst {
+        Inst::FSqrt { dst, src } => {
+            let v = values[src.0 as usize];
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                let x = v[lane];
+                if x < 0.0 {
+                    set_lane_error(errors, lane, RuntimeError::NonFinite(x));
+                    r[lane] = f32::NAN;
+                } else {
+                    r[lane] = x.sqrt();
+                    ensure_finite_lane(r[lane], lane, errors);
+                }
+            }
+            values[dst.0 as usize] = r;
+        }
+        Inst::FSin { dst, src } => {
+            let v = values[src.0 as usize];
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                r[lane] = v[lane].sin();
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[dst.0 as usize] = r;
+        }
+        Inst::FCos { dst, src } => {
+            let v = values[src.0 as usize];
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                r[lane] = v[lane].cos();
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[dst.0 as usize] = r;
+        }
+        _ => {}
+    }
+}
+
+fn execute_ir_inst_lanes<const N: usize, K: LaneArith<N>>(
+    inst: &Inst,
+    values: &mut [[f32; N]],
+    slots: &mut [[f32; N]],
+    errors: &mut [Option<RuntimeError>; N],
+) {
+    match inst {
+        Inst::Const { dst, value } => {
+            let lanes = [*value; N];
+            for lane in 0..N {
+                ensure_finite_lane(lanes[lane], lane, errors);
+            }
+            values[dst.0 as usize] = lanes;
+        }
+        Inst::FAdd { dst, lhs, rhs } => {
+            let a = values[lhs.0 as usize];
+            let b = values[rhs.0 as usize];
+            let r = K::add(a, b);
+            for lane in 0..N {
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[dst.0 as usize] = r;
+        }
+        Inst::FMul { dst, lhs, rhs } => {
+            let a = values[lhs.0 as usize];
+            let b = values[rhs.0 as usize];
+            let r = K::mul(a, b);
+            for lane in 0..N {
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[dst.0 as usize] = r;
+        }
+        Inst::FDiv { dst, lhs, rhs } => {
+            let a = values[lhs.0 as usize];
+            let b = values[rhs.0 as usize];
+            for lane in 0..N {
+                if b[lane] == 0.0 {
+                    set_lane_error(errors, lane, RuntimeError::DivisionByZero);
+                }
+            }
+            let r = K::div(a, b);
+            for lane in 0..N {
+                if errors[lane].is_none() {
+                    ensure_finite_lane(r[lane], lane, errors);
+                }
+            }
+            values[dst.0 as usize] = r;
+        }
+        Inst::FSqrt { .. } | Inst::FSin { .. } | Inst::FCos { .. } => {
+            execute_ir_unary_lanes(inst, values, errors);
+        }
+        Inst::Load { dst, slot } => {
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                match check_slot(*slot, slots.len()) {
+                    Ok(s) => r[lane] = slots[s][lane],
+                    Err(err) => set_lane_error(errors, lane, err),
+                }
+            }
+            values[dst.0 as usize] = r;
+        }
+        Inst::Store { src, slot } => {
+            let v = values[src.0 as usize];
+            for lane in 0..N {
+                match check_slot(*slot, slots.len()) {
+                    Ok(s) => {
+                        ensure_finite_lane(v[lane], lane, errors);
+                        slots[s][lane] = v[lane];
+                    }
+                    Err(err) => set_lane_error(errors, lane, err),
+                }
+            }
+        }
+        Inst::GeomMul { .. }
+        | Inst::Sandwich { .. }
+        | Inst::Exp { .. }
+        | Inst::GaAdd { .. }
+        | Inst::GaSub { .. }
+        | Inst::GaScale { .. }
+        | Inst::Reverse { .. }
+        | Inst::GradeProject { .. }
+        | Inst::Wedge { .. }
+        | Inst::LeftContraction { .. } => {
+            for lane in 0..N {
+                set_lane_error(
+                    errors,
+                    lane,
+                    RuntimeError::InvalidBytecode("unlowered GA instruction".into()),
+                );
+            }
+        }
+    }
+}
+
+fn finish_lane_results<const N: usize>(
+    values: &[[f32; N]],
+    slots: &[[f32; N]],
+    ret: Option<u32>,
+    errors: &mut [Option<RuntimeError>; N],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    for lane in 0..N {
+        if errors[lane].is_some() {
+            continue;
+        }
+        if let Some(v) = ret {
+            if v as usize >= values.len() {
+                set_lane_error(errors, lane, RuntimeError::InvalidValue(v));
+                continue;
+            }
+            let r = values[v as usize][lane];
+            if !r.is_finite() {
+                set_lane_error(errors, lane, RuntimeError::NonFinite(r));
+            }
+        }
+    }
+
+    if let Some(le) = first_lane_error(errors) {
+        return Err((le.index, le.error));
+    }
+
+    let mut out = Vec::with_capacity(N);
+    for lane in 0..N {
+        let return_value = ret.map(|v| values[v as usize][lane]);
+        let mut slot_vec = Vec::with_capacity(slots.len());
+        for s in slots {
+            slot_vec.push(s[lane]);
+        }
+        out.push(ExecutionResult {
+            return_value,
+            slots: slot_vec,
+        });
+    }
+    Ok(out)
+}
+
+fn execute_lowered_function_lanes<const N: usize, K: LaneArith<N>>(
+    func: &Function,
+    inputs_lanes: [&[f32]; N],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    let mut errors: [Option<RuntimeError>; N] = std::array::from_fn(|_| None);
+    for lane in 0..N {
+        if let Err(err) = validate_inputs(func.params.len(), inputs_lanes[lane]) {
+            set_lane_error(&mut errors, lane, err);
+        }
+    }
+
+    let max_id = max_id_ir(func);
+    if max_id as usize >= MAX_VALUES {
+        let error = match errors[0].clone() {
+            Some(err) => err,
+            None => RuntimeError::LimitExceeded {
+                what: "SSA value count",
+                value: max_id as usize,
+                max: MAX_VALUES,
+            },
+        };
+        return Err((0, error));
+    }
+    let mut values = vec![[0.0f32; N]; max_id as usize + 1];
+    for (i, &p) in func.params.iter().enumerate() {
+        let mut lanes = [0.0f32; N];
+        for lane in 0..N {
+            lanes[lane] = match inputs_lanes[lane].get(i) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+        }
+        values[p.0 as usize] = lanes;
+    }
+
+    let mut slots = vec![[0.0f32; N]; slot_count_ir(func)];
+    for inst in &func.insts {
+        execute_ir_inst_lanes::<N, K>(inst, &mut values, &mut slots, &mut errors);
+        // Keep going; first-index error is selected after full evaluation.
+    }
+
+    finish_lane_results(&values, &slots, func.ret.map(|v| v.0), &mut errors)
+}
+
+fn execute_lowered_function_4(
+    func: &Function,
+    inputs4: [&[f32]; 4],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    execute_lowered_function_lanes::<4, LaneArith4>(func, inputs4)
+}
+
+fn execute_lowered_function_8(
+    func: &Function,
+    inputs8: [&[f32]; 8],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    execute_lowered_function_lanes::<8, LaneArith8>(func, inputs8)
+}
+
 /// Lower a module once and resolve the entry function index for a batch run.
 fn prepare_lowered_entry(module: &Module, entry: &str) -> Result<(Module, usize), RuntimeError> {
     let lowered = lower_ga_ops(module).map_err(|e| RuntimeError::LoweringFailed(e.to_string()))?;
@@ -665,6 +977,63 @@ fn validate_worker_count(workers: usize) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// SIMD batch path for lowered IR functions.
+///
+/// Uses 8-lane AVX2 kernels when available, then 4-lane SIMD for the 4-item
+/// tail, then scalar items for `< 4` remainder. Errors carry the absolute input
+/// index of the lowest failing lane and are bit-identical to scalar execution.
+fn run_ir_batch_lanes(
+    func: &Function,
+    inputs_batch: &[&[f32]],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    let mut results = Vec::with_capacity(inputs_batch.len());
+    let mut index = 0usize;
+    let len = inputs_batch.len();
+    if platform_simd::has_avx2_8lane() {
+        while index + 8 <= len {
+            let out8 = execute_lowered_function_8(
+                func,
+                [
+                    inputs_batch[index],
+                    inputs_batch[index + 1],
+                    inputs_batch[index + 2],
+                    inputs_batch[index + 3],
+                    inputs_batch[index + 4],
+                    inputs_batch[index + 5],
+                    inputs_batch[index + 6],
+                    inputs_batch[index + 7],
+                ],
+            )
+            .map_err(|(lane, err)| (index + lane, err))?;
+            results.extend(out8);
+            index += 8;
+        }
+    }
+    if platform_simd::has_simd() {
+        while index + 4 <= len {
+            let out4 = execute_lowered_function_4(
+                func,
+                [
+                    inputs_batch[index],
+                    inputs_batch[index + 1],
+                    inputs_batch[index + 2],
+                    inputs_batch[index + 3],
+                ],
+            )
+            .map_err(|(lane, err)| (index + lane, err))?;
+            results.extend(out4);
+            index += 4;
+        }
+    }
+    while index < len {
+        let item =
+            execute_lowered_function(func, inputs_batch[index]).map_err(|err| (index, err))?;
+        results.push(item);
+        index += 1;
+    }
+    Ok(results)
+}
+
 /// Execute a batch of independent input sets on the CPU.
 ///
 /// Contract:
@@ -681,6 +1050,11 @@ fn validate_worker_count(workers: usize) -> Result<(), RuntimeError> {
 ///   failing index is returned (no results are returned on failure). This
 ///   matches calling [`execute_module`] on the first failing item.
 /// - An empty batch with a valid module and entry returns `Ok(vec![])`.
+/// - On `x86_64` CPUs with runtime-detected AVX2, the hot batch path uses real
+///   8-lane AVX2 kernels (`platform_simd`) with deterministic 4-lane/1-lane
+///   tails; otherwise it uses 4-lane SIMD when available and scalar items for
+///   the remainder. All paths are bit-exact with scalar semantics and report
+///   the typed error of the lowest failing input index.
 pub fn execute_module_batch(
     module: &Module,
     entry: &str,
@@ -693,9 +1067,7 @@ pub fn execute_module_batch(
         .get(index)
         .ok_or_else(|| RuntimeError::UnknownFunction(entry.to_string()))?;
 
-    run_batch_sequential_unrolled_4(inputs_batch, &|inputs| {
-        execute_lowered_function(func, inputs)
-    })
+    run_ir_batch_lanes(func, inputs_batch).map_err(|(_, err)| err)
 }
 
 /// Execute a batch of independent input sets using safe scoped threads.
@@ -730,85 +1102,27 @@ pub fn execute_module_batch_parallel(
         .ok_or_else(|| RuntimeError::UnknownFunction(entry.to_string()))?;
 
     run_batch_parallel(inputs_batch, workers, |inputs| {
-        execute_lowered_function(func, inputs)
+        run_ir_batch_lanes(func, inputs)
     })
 }
 
+type BatchLaneResult<T> = Result<Vec<T>, (usize, RuntimeError)>;
+
 /// Shared deterministic batch runner for both IR and decoded bytecode paths.
 ///
-/// Honest safe sequential batch path with explicit 4-lane unroll.
-///
-/// This is not SIMD/vectorization: each lane is an independent scalar
-/// execution in deterministic input order. The unroll only reduces loop
-/// overhead while preserving first-index error semantics and avoiding
-/// per-element allocations beyond the result vector.
-fn run_batch_sequential_unrolled_4<T, F>(
-    inputs_batch: &[&[f32]],
-    run: &F,
-) -> Result<Vec<T>, RuntimeError>
-where
-    F: Fn(&[f32]) -> Result<T, RuntimeError>,
-{
-    let mut results = Vec::with_capacity(inputs_batch.len());
-    let mut index = 0usize;
-    let len = inputs_batch.len();
-    while index + 4 <= len {
-        let r0 = run(inputs_batch[index])?;
-        let r1 = run(inputs_batch[index + 1])?;
-        let r2 = run(inputs_batch[index + 2])?;
-        let r3 = run(inputs_batch[index + 3])?;
-        results.push(r0);
-        results.push(r1);
-        results.push(r2);
-        results.push(r3);
-        index += 4;
-    }
-    while index < len {
-        results.push(run(inputs_batch[index])?);
-        index += 1;
-    }
-    Ok(results)
-}
-
-/// Worker-local batch path: collects per-item results (including errors) in
-/// deterministic order. Uses the same honest 4-lane unroll shape as the
-/// sequential path, but does not bail early so the caller can select the
-/// lowest failing index across workers.
-fn run_batch_chunk_unrolled_4<T, F>(
-    inputs_batch: &[&[f32]],
-    run: &F,
-) -> Vec<Result<T, RuntimeError>>
-where
-    F: Fn(&[f32]) -> Result<T, RuntimeError>,
-{
-    let mut local = Vec::with_capacity(inputs_batch.len());
-    let mut index = 0usize;
-    let len = inputs_batch.len();
-    while index + 4 <= len {
-        local.push(run(inputs_batch[index]));
-        local.push(run(inputs_batch[index + 1]));
-        local.push(run(inputs_batch[index + 2]));
-        local.push(run(inputs_batch[index + 3]));
-        index += 4;
-    }
-    while index < len {
-        local.push(run(inputs_batch[index]));
-        index += 1;
-    }
-    local
-}
-
-/// The caller must have validated the batch length and worker count already;
-/// this helper re-validates workers defensively because it is also a natural
-/// boundary for future internal callers.
+/// `run_batch` executes a contiguous slice of input items using the SIMD lane
+/// kernels (8-lane AVX2, 4-lane SIMD, scalar remainder) and returns either all
+/// results in order or `(local_index, error)` for the lowest failing item of
+/// that slice. The sequential path calls it once; parallel workers call it per
+/// chunk, and the collector selects the lowest global failing index.
 fn run_batch_parallel<T, F>(
     inputs_batch: &[&[f32]],
     workers: usize,
-    run: F,
+    run_batch: F,
 ) -> Result<Vec<T>, RuntimeError>
 where
     T: Send,
-    F: Fn(&[f32]) -> Result<T, RuntimeError> + Sync,
+    F: Fn(&[&[f32]]) -> BatchLaneResult<T> + Sync,
 {
     validate_worker_count(workers)?;
     let count = inputs_batch.len();
@@ -817,12 +1131,12 @@ where
     }
 
     if workers == 1 || count < MIN_PARALLEL_BATCH_ITEMS {
-        return run_batch_sequential_unrolled_4(inputs_batch, &run);
+        return run_batch(inputs_batch).map_err(|(_, err)| err);
     }
 
     let effective_workers = workers.min(count);
     if effective_workers <= 1 {
-        return run_batch_sequential_unrolled_4(inputs_batch, &run);
+        return run_batch(inputs_batch).map_err(|(_, err)| err);
     }
 
     // Ceiling division without relying on `usize::div_ceil` (MSRV 1.70).
@@ -834,20 +1148,18 @@ where
         chunk_size = 1;
     }
 
-    let mut collected: Vec<Result<T, RuntimeError>> = Vec::with_capacity(count);
+    let mut collected: Vec<(usize, BatchLaneResult<T>)> = Vec::with_capacity(effective_workers);
     std::thread::scope(|scope| -> Result<(), RuntimeError> {
         let mut handles = Vec::with_capacity(effective_workers);
         let mut start = 0usize;
         while start < count {
             let end = start.saturating_add(chunk_size).min(count);
             let batch_slice = &inputs_batch[start..end];
-            let run_ref = &run;
+            let batch_ref = &run_batch;
             let worker_name = format!("ga-cpu-batch-{}", handles.len());
             let handle = std::thread::Builder::new()
                 .name(worker_name)
-                .spawn_scoped(scope, move || {
-                    run_batch_chunk_unrolled_4(batch_slice, run_ref)
-                })
+                .spawn_scoped(scope, move || (start, batch_ref(batch_slice)))
                 .map_err(|error| {
                     RuntimeError::BatchWorkerFailed(format!("failed to spawn worker: {error}"))
                 })?;
@@ -856,7 +1168,7 @@ where
         }
         for handle in handles {
             match handle.join() {
-                Ok(local) => collected.extend(local),
+                Ok(local) => collected.push(local),
                 Err(_) => {
                     return Err(RuntimeError::BatchWorkerFailed(
                         "batch worker panicked".to_string(),
@@ -867,9 +1179,25 @@ where
         Ok(())
     })?;
 
+    let mut first_error: Option<(usize, RuntimeError)> = None;
     let mut results = Vec::with_capacity(count);
-    for item in collected {
-        results.push(item?);
+    for (chunk_start, outcome) in collected {
+        match outcome {
+            Ok(chunk_results) => results.extend(chunk_results),
+            Err((local_index, error)) => {
+                let global_index = chunk_start.saturating_add(local_index);
+                let replace = match &first_error {
+                    Some((best, _)) => global_index < *best,
+                    None => true,
+                };
+                if replace {
+                    first_error = Some((global_index, error));
+                }
+            }
+        }
+    }
+    if let Some((_, error)) = first_error {
+        return Err(error);
     }
     Ok(results)
 }
@@ -1043,9 +1371,7 @@ pub fn execute_bytecode_batch(
         .get(index)
         .ok_or_else(|| RuntimeError::UnknownFunction(entry.to_string()))?;
 
-    run_batch_sequential_unrolled_4(inputs_batch, &|inputs| {
-        execute_decoded_function(func, inputs)
-    })
+    run_decoded_batch_lanes(func, inputs_batch).map_err(|(_, err)| err)
 }
 
 /// Decode bytecode once and execute a batch using safe scoped threads.
@@ -1068,7 +1394,7 @@ pub fn execute_bytecode_batch_parallel(
         .ok_or_else(|| RuntimeError::UnknownFunction(entry.to_string()))?;
 
     run_batch_parallel(inputs_batch, workers, |inputs| {
-        execute_decoded_function(func, inputs)
+        run_decoded_batch_lanes(func, inputs)
     })
 }
 
@@ -1134,6 +1460,225 @@ fn execute_decoded_function(
         return_value: ret,
         slots,
     })
+}
+
+fn execute_decoded_inst_lanes<const N: usize, K: LaneArith<N>>(
+    inst: &DecodedInst,
+    values: &mut [[f32; N]],
+    slots: &mut [[f32; N]],
+    errors: &mut [Option<RuntimeError>; N],
+) {
+    match inst {
+        DecodedInst::Const { dst, value } => {
+            let lanes = [*value; N];
+            for lane in 0..N {
+                ensure_finite_lane(lanes[lane], lane, errors);
+            }
+            values[*dst as usize] = lanes;
+        }
+        DecodedInst::FAdd { dst, lhs, rhs } => {
+            let a = values[*lhs as usize];
+            let b = values[*rhs as usize];
+            let r = K::add(a, b);
+            for lane in 0..N {
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[*dst as usize] = r;
+        }
+        DecodedInst::FMul { dst, lhs, rhs } => {
+            let a = values[*lhs as usize];
+            let b = values[*rhs as usize];
+            let r = K::mul(a, b);
+            for lane in 0..N {
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[*dst as usize] = r;
+        }
+        DecodedInst::FDiv { dst, lhs, rhs } => {
+            let a = values[*lhs as usize];
+            let b = values[*rhs as usize];
+            for lane in 0..N {
+                if b[lane] == 0.0 {
+                    set_lane_error(errors, lane, RuntimeError::DivisionByZero);
+                }
+            }
+            let r = K::div(a, b);
+            for lane in 0..N {
+                if errors[lane].is_none() {
+                    ensure_finite_lane(r[lane], lane, errors);
+                }
+            }
+            values[*dst as usize] = r;
+        }
+        DecodedInst::FSqrt { dst, src } => {
+            let v = values[*src as usize];
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                let x = v[lane];
+                if x < 0.0 {
+                    set_lane_error(errors, lane, RuntimeError::NonFinite(x));
+                    r[lane] = f32::NAN;
+                } else {
+                    r[lane] = x.sqrt();
+                    ensure_finite_lane(r[lane], lane, errors);
+                }
+            }
+            values[*dst as usize] = r;
+        }
+        DecodedInst::FSin { dst, src } => {
+            let v = values[*src as usize];
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                r[lane] = v[lane].sin();
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[*dst as usize] = r;
+        }
+        DecodedInst::FCos { dst, src } => {
+            let v = values[*src as usize];
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                r[lane] = v[lane].cos();
+                ensure_finite_lane(r[lane], lane, errors);
+            }
+            values[*dst as usize] = r;
+        }
+        DecodedInst::Load { dst, slot } => {
+            let mut r = [0.0f32; N];
+            for lane in 0..N {
+                match check_slot(*slot, slots.len()) {
+                    Ok(s) => r[lane] = slots[s][lane],
+                    Err(err) => set_lane_error(errors, lane, err),
+                }
+            }
+            values[*dst as usize] = r;
+        }
+        DecodedInst::Store { src, slot } => {
+            let v = values[*src as usize];
+            for lane in 0..N {
+                match check_slot(*slot, slots.len()) {
+                    Ok(s) => {
+                        ensure_finite_lane(v[lane], lane, errors);
+                        slots[s][lane] = v[lane];
+                    }
+                    Err(err) => set_lane_error(errors, lane, err),
+                }
+            }
+        }
+    }
+}
+
+fn execute_decoded_function_lanes<const N: usize, K: LaneArith<N>>(
+    func: &DecodedFunction,
+    inputs_lanes: [&[f32]; N],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    let mut errors: [Option<RuntimeError>; N] = std::array::from_fn(|_| None);
+    for lane in 0..N {
+        if let Err(err) = validate_inputs(func.params.len(), inputs_lanes[lane]) {
+            set_lane_error(&mut errors, lane, err);
+        }
+    }
+
+    let max_id = max_id_decoded(func);
+    if max_id as usize >= MAX_VALUES {
+        let error = match errors[0].clone() {
+            Some(err) => err,
+            None => RuntimeError::LimitExceeded {
+                what: "SSA value count",
+                value: max_id as usize,
+                max: MAX_VALUES,
+            },
+        };
+        return Err((0, error));
+    }
+    let mut values = vec![[0.0f32; N]; max_id as usize + 1];
+    for (i, &p) in func.params.iter().enumerate() {
+        let mut lanes = [0.0f32; N];
+        for lane in 0..N {
+            lanes[lane] = match inputs_lanes[lane].get(i) {
+                Some(&v) => v,
+                None => 0.0,
+            };
+        }
+        values[p as usize] = lanes;
+    }
+
+    let mut slots = vec![[0.0f32; N]; slot_count_decoded(func)];
+    for inst in &func.insts {
+        execute_decoded_inst_lanes::<N, K>(inst, &mut values, &mut slots, &mut errors);
+    }
+
+    finish_lane_results(&values, &slots, func.ret, &mut errors)
+}
+
+fn execute_decoded_function_4(
+    func: &DecodedFunction,
+    inputs4: [&[f32]; 4],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    execute_decoded_function_lanes::<4, LaneArith4>(func, inputs4)
+}
+
+fn execute_decoded_function_8(
+    func: &DecodedFunction,
+    inputs8: [&[f32]; 8],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    execute_decoded_function_lanes::<8, LaneArith8>(func, inputs8)
+}
+
+/// SIMD batch path for decoded bytecode functions.
+///
+/// Mirrors [`run_ir_batch_lanes`]: 8-lane AVX2, 4-lane SIMD tail, scalar
+/// remainder, deterministic result order and lowest failing input index.
+fn run_decoded_batch_lanes(
+    func: &DecodedFunction,
+    inputs_batch: &[&[f32]],
+) -> Result<Vec<ExecutionResult>, (usize, RuntimeError)> {
+    let mut results = Vec::with_capacity(inputs_batch.len());
+    let mut index = 0usize;
+    let len = inputs_batch.len();
+    if platform_simd::has_avx2_8lane() {
+        while index + 8 <= len {
+            let out8 = execute_decoded_function_8(
+                func,
+                [
+                    inputs_batch[index],
+                    inputs_batch[index + 1],
+                    inputs_batch[index + 2],
+                    inputs_batch[index + 3],
+                    inputs_batch[index + 4],
+                    inputs_batch[index + 5],
+                    inputs_batch[index + 6],
+                    inputs_batch[index + 7],
+                ],
+            )
+            .map_err(|(lane, err)| (index + lane, err))?;
+            results.extend(out8);
+            index += 8;
+        }
+    }
+    if platform_simd::has_simd() {
+        while index + 4 <= len {
+            let out4 = execute_decoded_function_4(
+                func,
+                [
+                    inputs_batch[index],
+                    inputs_batch[index + 1],
+                    inputs_batch[index + 2],
+                    inputs_batch[index + 3],
+                ],
+            )
+            .map_err(|(lane, err)| (index + lane, err))?;
+            results.extend(out4);
+            index += 4;
+        }
+    }
+    while index < len {
+        let item =
+            execute_decoded_function(func, inputs_batch[index]).map_err(|err| (index, err))?;
+        results.push(item);
+        index += 1;
+    }
+    Ok(results)
 }
 
 fn max_id_decoded(func: &DecodedFunction) -> u32 {
@@ -2679,6 +3224,72 @@ mod tests {
         for (a, b) in sequential.iter().zip(&sequential_again) {
             assert_result_bits_eq(a, b);
         }
+    }
+
+    #[test]
+    fn batch_simd_8lane_tails_and_errors_match_scalar_ir() {
+        let module = batch_ga_scalar_fixture();
+        for n in 0usize..=35 {
+            let owned: Vec<[f32; 2]> = (0..n)
+                .map(|i| [i as f32 * 0.25 - 2.0, (i % 7) as f32 + 0.5])
+                .collect();
+            let refs: Vec<&[f32]> = owned.iter().map(<[f32; 2]>::as_slice).collect();
+            let batch = execute_module_batch(&module, "mix", &refs).unwrap();
+            assert_eq!(batch.len(), n);
+            for idx in 0..n {
+                let scalar = execute_module(&module, "mix", &owned[idx]).unwrap();
+                assert_result_bits_eq(&batch[idx], &scalar);
+            }
+            for workers in [1usize, 2, 4, 8] {
+                let parallel =
+                    execute_module_batch_parallel(&module, "mix", &refs, workers).unwrap();
+                assert_eq!(parallel.len(), n);
+                for idx in 0..n {
+                    assert_result_bits_eq(&parallel[idx], &batch[idx]);
+                }
+            }
+        }
+
+        // Error in any lane/tail position must be the lowest failing index.
+        let ratio = batch_ratio_fixture();
+        for n in 1usize..=19 {
+            for bad_index in 0..n {
+                let mut owned: Vec<[f32; 2]> = (0..n).map(|i| [i as f32 + 1.0, 2.0]).collect();
+                owned[bad_index] = [1.0, 0.0];
+                let refs: Vec<&[f32]> = owned.iter().map(<[f32; 2]>::as_slice).collect();
+                assert_eq!(
+                    execute_module_batch(&ratio, "ratio", &refs),
+                    Err(RuntimeError::DivisionByZero),
+                    "sequential n={n} bad={bad_index}"
+                );
+                for workers in [1usize, 2, 4, 8] {
+                    assert_eq!(
+                        execute_module_batch_parallel(&ratio, "ratio", &refs, workers),
+                        Err(RuntimeError::DivisionByZero),
+                        "parallel n={n} bad={bad_index} workers={workers}"
+                    );
+                }
+            }
+        }
+
+        // Two errors in one 8-lane group: lowest index wins deterministically.
+        let mut owned: Vec<[f32; 2]> = (0..24).map(|i| [i as f32 + 1.0, 2.0]).collect();
+        owned[3] = [1.0, 0.0];
+        owned[7] = [f32::NAN, 1.0];
+        let refs: Vec<&[f32]> = owned.iter().map(<[f32; 2]>::as_slice).collect();
+        assert_eq!(
+            execute_module_batch(&ratio, "ratio", &refs),
+            Err(RuntimeError::DivisionByZero)
+        );
+
+        let mut owned2: Vec<[f32; 2]> = (0..24).map(|i| [i as f32 + 1.0, 2.0]).collect();
+        owned2[3] = [f32::NAN, 1.0];
+        owned2[7] = [1.0, 0.0];
+        let refs2: Vec<&[f32]> = owned2.iter().map(<[f32; 2]>::as_slice).collect();
+        assert!(matches!(
+            execute_module_batch(&ratio, "ratio", &refs2),
+            Err(RuntimeError::NonFinite(v)) if v.is_nan()
+        ));
     }
 
     #[test]

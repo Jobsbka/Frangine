@@ -5,9 +5,9 @@
 //! a concrete backend. It is intentionally honest:
 //!
 //! - `CpuSimd` is available and emits compact `3TBC` bytecode executed by a
-//!   safe scalar interpreter. It supports deterministic batch execution and
-//!   safe scoped-thread parallelism over independent input sets. Despite the
-//!   historical canonical name it does not perform SIMD vectorization yet.
+//!   safe CPU interpreter with deterministic batch execution, runtime SIMD lane
+//!   kernels (AVX2 8-lane when detected, SSE2/NEON 4-lane, scalar fallback) and
+//!   safe scoped-thread parallelism over independent input sets.
 //! - `Nvptx` is an emitter only: it deterministically produces PTX 8.0 text
 //!   for `sm_80`, but execution requires a GPU driver that is not available.
 //!   Selecting it returns a typed [`RegistryError::DriverUnavailable`]; no
@@ -15,8 +15,8 @@
 //!
 //! Canonical Rust/wire identifiers stay English; user-facing names are taken
 //! from the RU/EN alias catalog in `ga_backend_aliases`. Registry-specific
-//! capability descriptions are deliberately honest about the current CPU
-//! scalar interpreter and the absent GPU driver.
+//! capability descriptions are deliberately honest about the CPU interpreter
+//! SIMD availability and the absent GPU driver.
 
 use crate::ga_backend::backend::cpu_simd;
 use crate::ga_backend::backend::{
@@ -37,7 +37,8 @@ use std::sync::OnceLock;
 /// Stable identifier of a registered GA backend.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BackendId {
-    /// Safe CPU backend emitting `3TBC` bytecode (scalar interpreter, no SIMD).
+    /// Safe CPU backend emitting `3TBC` bytecode (SIMD batch kernels when
+    /// available, deterministic scalar fallback otherwise).
     CpuSimd,
     /// Deterministic PTX 8.0 emitter without a GPU execution driver yet.
     Nvptx,
@@ -162,7 +163,8 @@ pub enum BackendRequest {
 /// How a backend can execute modules today.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackendExecution {
-    /// Executes on the CPU via a safe scalar `3TBC` bytecode interpreter.
+    /// Executes on the CPU via a safe `3TBC` bytecode interpreter (SIMD batch
+    /// kernels when available, scalar fallback otherwise).
     CpuScalarBytecode,
     /// Executes PTX kernels on the GPU through the CUDA Driver API.
     GpuCudaKernel,
@@ -183,10 +185,14 @@ impl BackendExecution {
         matches!(self, Self::GpuCudaKernel)
     }
 
-    /// Whether the backend uses SIMD vectorization today.
+    /// Whether the backend uses real SIMD vectorization today.
+    ///
+    /// True for the CPU bytecode backend when the platform exposes a usable
+    /// SIMD path (AVX2 8-lane or SSE2/NEON 4-lane); false on scalar-only
+    /// targets and for GPU contract backends.
     #[must_use]
-    pub const fn uses_simd(self) -> bool {
-        false
+    pub fn uses_simd(self) -> bool {
+        matches!(self, Self::CpuScalarBytecode) && crate::platform_simd::has_simd()
     }
 
     /// Whether the backend requires a platform GPU driver to execute.
@@ -226,7 +232,7 @@ impl BackendCapabilities {
 
     /// Whether the backend uses SIMD vectorization today.
     #[must_use]
-    pub const fn uses_simd(self) -> bool {
+    pub fn uses_simd(self) -> bool {
         self.execution.uses_simd()
     }
 
@@ -443,10 +449,18 @@ impl BackendRunOutput {
 fn backend_description(id: BackendId, locale: BackendLocale) -> &'static str {
     match (id, locale) {
         (BackendId::CpuSimd, BackendLocale::Ru) => {
-            "безопасный байткод 3TBC, скалярный интерпретатор CPU с детерминированным батчем и потоками std::thread::scope (без SIMD-векторизации)"
+            if crate::platform_simd::has_simd() {
+                "безопасный байткод 3TBC, интерпретатор CPU с SIMD-ядрами (AVX2 8-lane при поддержке CPU; SSE2/NEON 4-lane) для пакетных операций и потоками std::thread::scope"
+            } else {
+                "безопасный байткод 3TBC, скалярный интерпретатор CPU с детерминированным батчем и потоками std::thread::scope (SIMD недоступен, scalar fallback)"
+            }
         }
         (BackendId::CpuSimd, BackendLocale::En) => {
-            "safe 3TBC bytecode, scalar CPU interpreter with deterministic batch and std::thread::scope parallel workers (no SIMD vectorization)"
+            if crate::platform_simd::has_simd() {
+                "safe 3TBC bytecode, CPU interpreter with SIMD kernels (AVX2 8-lane when supported by the CPU; SSE2/NEON 4-lane) for batch operations and std::thread::scope parallel workers"
+            } else {
+                "safe 3TBC bytecode, scalar CPU interpreter with deterministic batch and std::thread::scope parallel workers (SIMD unavailable, scalar fallback)"
+            }
         }
         (BackendId::Nvptx, BackendLocale::Ru) => {
             "детерминированный эмиттер PTX 8.0 для sm_80; CUDA-ядро исполняется на GPU через platform_cuda при наличии драйвера и устройства, иначе typed DriverUnavailable"
@@ -1016,7 +1030,8 @@ mod tests {
         );
         assert!(cpu.capabilities.executes_on_cpu());
         assert!(!cpu.capabilities.executes_on_gpu());
-        assert!(!cpu.capabilities.uses_simd());
+        let expected_simd = crate::platform_simd::has_simd();
+        assert_eq!(cpu.capabilities.uses_simd(), expected_simd);
         assert!(!cpu.capabilities.requires_gpu_driver());
         assert!(cpu.capabilities.supports_batch);
         assert!(cpu.capabilities.parallel_threads);
@@ -1027,18 +1042,25 @@ mod tests {
         assert_eq!(cpu.localized_name(BackendLocale::En), "CPU-SIMD");
         let cpu_ru = cpu.localized_description(BackendLocale::Ru);
         assert!(cpu_ru.contains("3TBC"));
-        assert!(cpu_ru.contains("скалярн"));
-        assert!(cpu_ru.contains("без SIMD"));
-        assert!(!cpu_ru.contains("авто-векториз"));
+        assert!(cpu_ru.contains("std::thread::scope"));
         let cpu_en = cpu.localized_description(BackendLocale::En);
         assert!(cpu_en.contains("3TBC"));
-        assert!(cpu_en.contains("scalar"));
-        assert!(cpu_en.contains("no SIMD"));
-        assert!(!cpu_en.contains("vectorized loops"));
-        assert!(cpu_ru.contains("батч"));
-        assert!(cpu_ru.contains("std::thread::scope"));
-        assert!(cpu_en.contains("batch"));
         assert!(cpu_en.contains("std::thread::scope"));
+        if expected_simd {
+            assert!(cpu_ru.contains("SIMD"));
+            assert!(cpu_en.contains("SIMD"));
+            assert!(cpu_ru.contains("4-lane") && cpu_ru.contains("8-lane"));
+            assert!(cpu_en.contains("4-lane") && cpu_en.contains("8-lane"));
+            assert_eq!(
+                crate::platform_simd::has_avx2_8lane(),
+                crate::platform_simd::has_avx2()
+            );
+        } else {
+            assert!(
+                cpu_ru.contains("SIMD недоступен") || cpu_ru.to_lowercase().contains("fallback")
+            );
+            assert!(cpu_en.contains("SIMD unavailable") || cpu_en.contains("scalar fallback"));
+        }
     }
 
     #[test]

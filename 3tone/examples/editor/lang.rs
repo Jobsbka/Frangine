@@ -1,4 +1,4 @@
-//! Compact localization layer for the editor and demo UI.
+﻿//! Compact localization layer for the editor and demo UI.
 //!
 //! Russian is the default and primary locale; English is available as an
 //! optional secondary locale. Internal identifiers, OGON attribute keys,
@@ -85,6 +85,7 @@ define_strings! {
     panel_location: ("Локация", "Location"),
     panel_rigging: ("Риггинг", "Rigging"),
     panel_story: ("Сюжет", "Story"),
+    panel_dcc: ("DCC / Модель", "DCC / Model"),
     panel_outliner: ("Сцена", "Outliner"),
     panel_timeline_log: ("Таймлайн-Лог", "Timeline-Log"),
     panel_fallback: ("панель", "panel"),
@@ -97,18 +98,21 @@ define_strings! {
     toggle_location: ("Лок", "Loc"),
     toggle_rigging: ("Риг", "Rig"),
     toggle_story: ("Сюжет", "Story"),
+    toggle_dcc: ("DCC", "DCC"),
     toggle_outliner: ("Сцена", "Scene"),
     toggle_timeline_log: ("Лог", "Log"),
     ws_world: ("Мир", "World"),
     ws_nodes: ("Узлы", "Nodes"),
     ws_location: ("Локация", "Location"),
     ws_rigging: ("Риггинг", "Rigging"),
+    ws_model: ("Модель", "Model"),
     ws_assets: ("Ассеты", "Assets"),
     ws_diagnostics: ("Диагностика", "Diagnostics"),
     ws_tip_world: ("Сцена, иерархия и Transform", "Scene, hierarchy and transform"),
     ws_tip_nodes: ("Граф узлов и параметры", "Node graph and parameters"),
     ws_tip_location: ("NativeScene и окружение", "NativeScene and environment"),
     ws_tip_rigging: ("Риггинг и анимация", "Rigging and animation"),
+    ws_tip_model: ("GA-DCC: примитивы, меш-редактирование, экспорт", "GA-DCC: primitives, mesh editing, export"),
     ws_tip_assets: ("Браузер ресурсов и инспектор", "Asset browser and inspector"),
     ws_tip_diagnostics: ("Консоль, профайлер и ошибки", "Console, profiler and errors"),
     tb_project: ("Проект", "Project"),
@@ -405,6 +409,67 @@ define_strings! {
     story_choices: ("Выборы", "Choices"),
     story_step: ("Шаг", "Step"),
 
+
+    // DCC / Model workspace.
+    dcc_title: ("DCC / Модель", "DCC / Model"),
+    dcc_primitive: ("Примитив", "Primitive"),
+    dcc_create: ("Создать", "Create"),
+    dcc_add: ("Добавить", "Add"),
+    dcc_extrude: ("Выдавить", "Extrude"),
+    dcc_inset: ("Вставка", "Inset"),
+    dcc_bevel: ("Фаска", "Bevel"),
+    dcc_loop_cut: ("Loop cut", "Loop cut"),
+    dcc_weld: ("Сварить", "Weld"),
+    dcc_flip: ("Развернуть", "Flip"),
+    dcc_normals: ("Нормали", "Normals"),
+    dcc_undo: ("Отмена", "Undo"),
+    dcc_redo: ("Повтор", "Redo"),
+    dcc_validate: ("Проверить", "Validate"),
+    dcc_save: ("Сохранить", "Save"),
+    dcc_open: ("Открыть", "Open"),
+    dcc_stats: ("Статистика", "Stats"),
+    dcc_vertices: ("вершины", "vertices"),
+    dcc_edges: ("рёбра", "edges"),
+    dcc_faces: ("грани", "faces"),
+    dcc_bounds: ("границы", "bounds"),
+    dcc_centroid: ("центр", "centroid"),
+    dcc_no_mesh: ("меш не создан", "no mesh"),
+    dcc_preview: ("Предпросмотр", "Preview"),
+    dcc_ready: ("готово", "ready"),
+    dcc_primitive_box: ("Куб", "Box"),
+    dcc_primitive_plane: ("Плоскость", "Plane"),
+    dcc_primitive_cylinder: ("Цилиндр", "Cylinder"),
+    dcc_primitive_sphere: ("Сфера", "Sphere"),
+    dcc_primitive_torus: ("Тор", "Torus"),
+
+    // Asset browser / manifest (T-317b).
+    assets_title: ("Манифест ассетов", "Asset manifest"),
+    assets_refresh: ("Сканировать", "Refresh"),
+    assets_validate: ("Проверить", "Validate"),
+    assets_save: ("Сохранить манифест", "Save manifest"),
+    assets_reimport: ("План реимпорта", "Reimport plan"),
+    assets_import: ("Импорт", "Import"),
+    assets_take_source: ("Взять из Content", "Use content file"),
+    assets_clear_source: ("Очистить", "Clear"),
+    assets_overwrite: ("Перезапись", "Overwrite"),
+    assets_entries: ("записей", "entries"),
+    assets_bytes: ("байт", "bytes"),
+    assets_none: ("не выбран", "none"),
+    assets_status: ("статус", "status"),
+    assets_source: ("источник", "source"),
+    assets_manifest_path: ("манифест", "manifest"),
+    assets_deps: ("завис.", "deps"),
+    assets_hash: ("хеш", "hash"),
+    assets_kind: ("тип", "kind"),
+    assets_path: ("путь", "path"),
+    assets_size: ("размер", "size"),
+    assets_id: ("id", "id"),
+    assets_imported_from: ("импорт из", "imported from"),
+    assets_no_source: ("источник импорта не задан", "import source is not set"),
+    assets_plan_changed: ("изменено", "changed"),
+    assets_plan_missing: ("отсутствует", "missing"),
+    assets_plan_added: ("добавлено", "added"),
+    assets_plan_uptodate: ("актуально", "up to date"),
     // LAN location session (T-288 / T-289).
     menu_session_host: ("Сессия: создать (LAN)", "Session: create (LAN)"),
     menu_session_stop: ("Сессия: остановить", "Session: stop"),
@@ -932,6 +997,59 @@ msg_fn!(msg_sample_graph_reset(lang) => {
     ru: "пример графа сброшен",
     en: "sample graph reset"
 });
+
+msg_fn!(msg_dcc_created(lang, name: &str, verts: usize, faces: usize) => {
+    ru: "DCC: создан примитив {} ({} вершин, {} граней)",
+    en: "DCC: created primitive {} ({} vertices, {} faces)"
+});
+msg_fn!(msg_dcc_saved(lang, path: &str) => {
+    ru: "DCC: документ сохранён: {}",
+    en: "DCC: document saved: {}"
+});
+msg_fn!(msg_dcc_loaded(lang, path: &str) => {
+    ru: "DCC: документ загружен: {}",
+    en: "DCC: document loaded: {}"
+});
+msg_fn!(msg_dcc_load_failed(lang, path: &str, error: &str) => {
+    ru: "DCC: ошибка загрузки '{}': {}",
+    en: "DCC: load failed '{}': {}"
+});
+msg_fn!(msg_dcc_save_failed(lang, path: &str, error: &str) => {
+    ru: "DCC: ошибка сохранения '{}': {}",
+    en: "DCC: save failed '{}': {}"
+});
+msg_fn!(msg_dcc_op_failed(lang, op: &str, error: &str) => {
+    ru: "DCC: ошибка операции {}: {}",
+    en: "DCC: {} failed: {}"
+});
+msg_fn!(msg_dcc_valid(lang) => {
+    ru: "DCC: документ валиден",
+    en: "DCC: document is valid"
+});
+msg_fn!(msg_dcc_invalid(lang, error: &str) => {
+    ru: "DCC: документ невалиден: {}",
+    en: "DCC: document invalid: {}"
+});
+msg_fn!(msg_dcc_undo(lang) => {
+    ru: "DCC: отмена выполнена",
+    en: "DCC: undo applied"
+});
+msg_fn!(msg_dcc_redo(lang) => {
+    ru: "DCC: повтор выполнен",
+    en: "DCC: redo applied"
+});
+msg_fn!(msg_dcc_nothing_to_undo(lang) => {
+    ru: "DCC: нечего отменять",
+    en: "DCC: nothing to undo"
+});
+msg_fn!(msg_dcc_nothing_to_redo(lang) => {
+    ru: "DCC: нечего повторять",
+    en: "DCC: nothing to redo"
+});
+msg_fn!(msg_dcc_no_selection(lang, what: &str) => {
+    ru: "DCC: нет подходящего выделения для {}",
+    en: "DCC: no suitable selection for {}"
+});
 msg_fn!(msg_added_node(lang, id: u64, title: &str) => {
     ru: "добавлен узел #{} '{}'",
     en: "added node #{} '{}'"
@@ -1291,14 +1409,6 @@ msg_fn!(msg_location_saved(lang, format: &str, path: &str) => {
 msg_fn!(msg_location_loaded(lang, format: &str, name: &str, count: usize) => {
     ru: "загружено '{}' ({} объектов, {})",
     en: "loaded '{}' ({} objects, {})"
-});
-msg_fn!(msg_project_ogon_duplicate_field(lang, context: &str, key: &str) => {
-    ru: "{}: поле '{}' повторяется",
-    en: "{}: duplicate field '{}'"
-});
-msg_fn!(msg_json_field(lang, key: &str, error: &str) => {
-    ru: "поле '{}': {}",
-    en: "field '{}': {}"
 });
 msg_fn!(msg_json_unknown_field(lang, context: &str, key: &str) => {
     ru: "{}: неизвестное поле '{}'",
@@ -1660,6 +1770,10 @@ msg_fn!(msg_rigging_preview_error(lang, error: &str) => {
 msg_fn!(msg_session_host_started(lang, addrs: &str, port: u16, revision: u64) => {
     ru: "Хост сессии: LAN {}:{} · ревизия {}",
     en: "Session host: LAN {}:{} · revision {}"
+});
+msg_fn!(msg_session_invite(lang, invite: &str) => {
+    ru: "Invite сессии: {}",
+    en: "Session invite: {}"
 });
 msg_fn!(msg_session_guest_connecting(lang, host: &str) => {
     ru: "подключение к хосту сессии {}…",

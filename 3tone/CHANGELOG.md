@@ -86,6 +86,42 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - Post-feature-freeze roadmap T-317..T-337 and **T-338 GA-DCC (in-engine
   GA-Blender, approved feature)** in `docs/ROLES_CJM_GAPS.md`.
 
+
+### 02.01.2027 — ночная волна (gates 02:57 GMT+3 green)
+
+- **GA-DCC / встроенный GA-Blender:** новый `ga_dcc.rs` (примитивы
+  Box/Plane/Cylinder/UvSphere/Torus, DccDocument/CommandHistory, строгий
+  OGON `3tone.ga.dcc.mesh`, OGON round-trip/отказы) + workspace «Модель»
+  в редакторе (`dcc.rs`: примитивы, extrude/inset/bevel/loop-cut/weld/flip/
+  normals, undo/redo, validate, save/load `scenes/mesh.ga.dcc.ogon`,
+  wireframe-превью), `T-338a1/a2`.
+- **Asset pipeline:** `asset_pipeline.rs` (manifest `3tone.asset.manifest`,
+  детерминированный FNV-1a64, зависимости/циклы, безопасные пути, атомарный
+  импорт/reimport-plan, `assets/manifest.ogon`) + Asset Browser в Assets
+  workspace (`assets_ui.rs`), `T-317a/b`.
+- **Cook/релиз:** `cook_project` (детерминированный 3PAK с
+  `cook/manifest.ogon`,атомарная запись, лимиты, path-safety, `saves/`
+  исключён) + CLI `cook <project_dir> <out.3pak>`, `T-328a`.
+- **Interchange:** glTF 2.0 importer/exporter (`.gltf`/`.glb`, embedded
+  base64/внешние .bin с path-safety, accessors/stride/normalized,
+  TRIANGLES/STRIP/FAN, материалы/primitive ranges, round-trip, лимиты),
+  `gltf.rs` 51 тест, `T-326a/b`.
+- **AI/навигация:** `navgrid.rs` (A* 4/8 без срезания углов, LOS, string
+  pulling, nearest_walkable, distance_field) и `ai.rs` (behavior tree +
+  blackboard + steering/follow_path), `T-324a/b`.
+- **Render PBR-фундамент:** `PbrMaterialParams` + CPU BRDF (GGX/Schlick/
+  Smith) + GLSL 120/330 PBR lit-шейдеры, `T-323a`.
+- **Audio MIDI:** `midi.rs` (SMF format 0/1, VLQ/running status/meta/sysex,
+  TempoMap, MidiTimeline, MidiSequencer loop/seek, note pairs), `T-320a`.
+- **GPU/SIMD:** `platform_simd.rs` (SSE2/AVX2 4/8-lane + NEON + scalar
+  fallback, bit-exact parity), AVX2 8-lane и SIMD в parallel batch;
+  `uses_simd` честный; mask-aware/lazy lowering GA IR (`T-303f/g/h`).
+- **Co-op/редактор:** `--session-token`/invite (`host:port#token`) в
+  editor CLI/model, invite в панели сессии; кодеки `DockLayout` OGON
+  (JSON-мост удалён из editor/model), T-290c/T-302c.
+- **Editor UI:** Workspace::Model/DCC, Asset Browser в Assets, адаптивный
+  top bar на 7 воркспейсов, RU/EN строки, тесты editor 176.
+
 ## 0.5.0
 
 ### Added

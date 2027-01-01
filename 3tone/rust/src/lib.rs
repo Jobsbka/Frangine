@@ -23,10 +23,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+pub mod ai;
 pub mod animation;
 pub mod animation_controller;
 pub mod arena_demo;
 pub mod asset_lint;
+pub mod asset_pipeline;
 pub mod assets;
 pub mod audio;
 pub mod audio_asset;
@@ -67,6 +69,7 @@ pub mod ga_animation;
 pub mod ga_backend;
 pub mod ga_backend_aliases;
 pub mod ga_clifford;
+pub mod ga_dcc;
 pub mod ga_field;
 pub mod ga_ik;
 pub mod ga_lighting;
@@ -74,6 +77,7 @@ pub mod ga_operators;
 pub mod ga_precomputed;
 pub mod ga_scene;
 pub mod game;
+pub mod gltf;
 pub mod headless;
 pub mod ik_chain;
 pub mod image;
@@ -89,11 +93,14 @@ pub mod math;
 /// Editable mesh topology and attribute operations with typed validation errors.
 pub mod mesh_edit;
 pub mod mesh_import;
+/// Zero-dependency Standard MIDI File parser, tempo map, timeline, and sequencer core.
+pub mod midi;
 /// Morph target (blend shape) storage, validation, and deterministic vertex blending.
 pub mod morph;
 pub mod native;
 pub mod native_asset;
 pub mod native_scene;
+pub mod navgrid;
 pub mod net;
 /// Deterministic network simulation helpers (interpolation, prediction, rollback data).
 pub mod net_sim;
@@ -114,6 +121,8 @@ pub mod platform_gl;
 /// Safe HSA/AMDGPU runtime wrapper skeleton (probe + typed errors, no fake execution).
 pub mod platform_hsa;
 pub mod platform_net;
+/// Safe 4-lane SIMD kernels (SSE2/AVX2/NEON) with scalar fallback for GA backend.
+pub mod platform_simd;
 pub mod platform_time;
 #[cfg(target_os = "windows")]
 pub mod platform_wasapi;

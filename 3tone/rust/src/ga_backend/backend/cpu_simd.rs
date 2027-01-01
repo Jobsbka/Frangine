@@ -1,11 +1,14 @@
 //! Safe CPU backend: compact deterministic bytecode (no unsafe).
 //!
-//! The backend itself emits `3TBC` bytecode; execution is performed by the
-//! safe scalar interpreter in `ga_backend::runtime`. The runtime provides a
-//! deterministic batch path with an honest unrolled 4-lane scalar loop (no SIMD,
-//! no `unsafe`, no `std::arch`) and optional scoped-thread parallel execution of
-//! the same bytecode (see [`MAX_BATCH_ITEMS`], [`MAX_BATCH_WORKERS`]). This
-//! backend performs no SIMD vectorization (`uses_simd` is honestly `false`).
+//! The backend itself emits `3TBC` bytecode; execution is performed by the safe
+//! interpreter in `ga_backend::runtime`. The runtime provides a deterministic
+//! batch path using platform SIMD lane kernels through safe wrappers in
+//! `platform_simd` (AVX2 8-lane when runtime-detected, SSE2/NEON 4-lane, with
+//! deterministic 4-lane/scalar tails and scalar fallback) and optional
+//! scoped-thread parallel execution of the same bytecode (see
+//! [`MAX_BATCH_ITEMS`], [`MAX_BATCH_WORKERS`]). `uses_simd` is true exactly
+//! when the platform exposes a real SIMD path; the emitted bytecode format
+//! remains unchanged.
 
 use crate::ga_backend::backend::BackendError;
 use crate::ga_backend::ir::{Inst, Module};
@@ -486,7 +489,7 @@ mod tests {
                 .collect()
         };
 
-        for &n in &[1usize, 32, 512, 2048] {
+        for &n in &[1usize, 3, 4, 7, 8, 9, 15, 32, 512, 2048] {
             let owned = make_inputs(n);
             let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
             let batch = execute_bytecode_batch(&bytes, "mix", &refs).unwrap();
@@ -544,5 +547,68 @@ mod tests {
             unknown,
             RuntimeError::UnknownFunction("missing".to_string())
         );
+    }
+
+    #[test]
+    fn bytecode_batch_8lane_errors_pick_lowest_index_across_lanes_and_tails() {
+        use crate::ga_backend::runtime::{
+            execute_bytecode_batch, execute_bytecode_batch_parallel, RuntimeError,
+        };
+
+        let f = Function::new(
+            "ratio",
+            vec![Value(0), Value(1)],
+            vec![Inst::FDiv {
+                dst: Value(2),
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        );
+        let m = Module::new(vec![f]);
+        let bytes = encode_module(&m).unwrap();
+
+        // Exercise every lane position in an 8-lane group, plus 4-lane and
+        // scalar tails (sizes 1..=19).
+        for n in 1usize..=19 {
+            for bad_index in 0..n {
+                let mut owned: Vec<[f32; 2]> = (0..n).map(|i| [i as f32 + 1.0, 2.0]).collect();
+                let bad = owned[bad_index];
+                owned[bad_index] = [bad[0], 0.0];
+                let refs: Vec<&[f32]> = owned.iter().map(<[f32; 2]>::as_slice).collect();
+                assert_eq!(
+                    execute_bytecode_batch(&bytes, "ratio", &refs),
+                    Err(RuntimeError::DivisionByZero),
+                    "sequential n={n} bad={bad_index}"
+                );
+                for workers in [1usize, 2, 4, 8] {
+                    assert_eq!(
+                        execute_bytecode_batch_parallel(&bytes, "ratio", &refs, workers),
+                        Err(RuntimeError::DivisionByZero),
+                        "parallel n={n} bad={bad_index} workers={workers}"
+                    );
+                }
+            }
+        }
+
+        // First-index error across two lanes in one 8-lane group: lower index
+        // DivisionByZero beats higher index NonFinite(NaN) and vice versa.
+        let mut refs_owned: Vec<[f32; 2]> = (0..8).map(|i| [i as f32 + 1.0, 2.0]).collect();
+        refs_owned[1] = [1.0, 0.0];
+        refs_owned[6] = [f32::NAN, 1.0];
+        let refs: Vec<&[f32]> = refs_owned.iter().map(<[f32; 2]>::as_slice).collect();
+        assert_eq!(
+            execute_bytecode_batch(&bytes, "ratio", &refs),
+            Err(RuntimeError::DivisionByZero)
+        );
+
+        let mut refs_owned2: Vec<[f32; 2]> = (0..8).map(|i| [i as f32 + 1.0, 2.0]).collect();
+        refs_owned2[1] = [f32::NAN, 1.0];
+        refs_owned2[6] = [1.0, 0.0];
+        let refs2: Vec<&[f32]> = refs_owned2.iter().map(<[f32; 2]>::as_slice).collect();
+        assert!(matches!(
+            execute_bytecode_batch(&bytes, "ratio", &refs2),
+            Err(RuntimeError::NonFinite(v)) if v.is_nan()
+        ));
     }
 }

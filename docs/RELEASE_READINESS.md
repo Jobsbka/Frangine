@@ -268,8 +268,35 @@ Rigging/Assets/Diagnostics) + OGON-first форматы + GA-backend CPU-пут�
   мейнстрима, карта прорех T-317..T-337) + **поправка владельца: T-338
   встроенный GA-Blender (свой GA-DCC внутри движка) — утверждённая P0-фича**,
   внешние DCC/форматы — только мост для легаси.
-- **Осталось до feature freeze 13:00:** T-290c (проброс `--session-token`/
-  invite в editor CLI), T-302c (DockLayout bridge), T-303f (SIMD/sparse),
-  T-076 GPU Motor palette, T-290b co-op review UI, при наличии времени
-  T-294c follow-up; затем release-сборка/повтор smoke, финальные гейты
-  18:00–20:00, push и проверка automation на 03.01 13:00.
+- **Решение владельца 02.01 ~01:10:** feature freeze — **02.01.2027 20:00
+  GMT+3** = дедлайн 21:00 минус 1 час (не 13:00). После фриза —
+  только стабилизация/релиз/гейты/доки; новые фичи (T-338 GA-DCC, T-317+)
+  идут после релиза/по плану.
+- **Волна 0958491 запушена 02.01 ~01:07** (gates fmt/clippy/test 2495/24/
+  editor 166/43/48/11/MSRV/doc/smokes зелёные); release-editor в
+  `D:\\Frangine-lan` пересобирается из 0958491.
+- **В работе (до feature freeze 20:00):** T-290c (free iceman-contributor: проброс
+  `--session-token`/invite в editor CLI), T-303f (free iceman-free: реальные
+  SIMD-ядра AVX2/SSE/NEON в platform_simd + ga_backend); затем приёмка,
+  локальные проверки, финальные гейты, release-сборка/повтор smoke,
+  обновление журнала/automation, push. T-302c/T-076/T-290b — после
+  приёмки T-290c/T-303f или после релиза.
+
+
+## 9. Срез 02.01.2027 02:57 GMT+3 (волна 02.01b, gates green)
+
+- **Гейты (02.01 02:56–02:57):** fmt ok; clippy --all-targets -D warnings ok;
+  test --all-targets: lib **2683 passed, 0 failed, 4 ignored**, bins 27,
+  editor 176, iso_rpg 43, lan_demo 48, arena_demo 11; MSRV 1.70 ok;
+  cargo doc ok; headless-smoke 8/profile 4, native-smoke 3/native-profile 3,
+  native-render-check ok.
+- **Принятые задачи волны:** T-290c, T-302c, T-303f/g/h, T-305a, T-338a1/a2,
+  T-324a/b, T-317a/b, T-328a, T-326a/b, T-323a, T-320a; T-076/T-086 закрыты.
+- **Осталось до feature freeze 20:00 (кандидаты):** T-323b (интеграция PBR
+  в Renderer/platform_gl/headless), T-318 Materials workspace UI, T-319
+  Animation workspace UI, T-290b co-op review/lobby UI, T-332 Story
+  follow-up, T-338b/c (UV/текстуры/скульпт/риг/анимация GA-DCC), T-325
+  physics ragdoll/транспорт, T-327 localization/accessibility, T-330 QA
+  replay, T-320b MIDI→audio integration, T-331 scripting/plugin runtime.
+- **Финальный релиз 20:00–21:00:** финальные гейты, release build/smoke,
+  обновление журнала/automation, push.

@@ -24,7 +24,6 @@ use threetone::assets::TextureAsset;
 use threetone::collab::{PeerId, PeerPresence};
 use threetone::environment_kit::{KitModuleId, SceneLayer, MAX_PARAMS_SCALE, MIN_PARAMS_SCALE};
 use threetone::ga::Motor;
-use threetone::json::Value as JsonValue;
 use threetone::location_ops::LocationOp;
 use threetone::native_scene::NativeScene;
 #[cfg(test)]
@@ -46,10 +45,12 @@ use threetone::ui_node_editor::{
 };
 use threetone::{Connection, Graph, Node, NodeId};
 
+use crate::assets_ui::AssetBrowserState;
 use crate::command_history::{
     CommandHistory, CommandMeta, CommandOutcome, EditorEdit, EditorEditKind, EditorHistory,
     EditorSnapshot, GraphSnapshot, HistoryError, LocationSnapshot, ViewportSnapshot,
 };
+use crate::dcc::DccWorkspaceState;
 use crate::lang::{self, Lang};
 use crate::location::{LocationParamField, LocationState};
 use crate::rigging::{
@@ -780,6 +781,8 @@ pub enum Panel {
     Rigging,
     /// Story/scenario workspace panel.
     Story,
+    /// GA-DCC mesh modeling workspace panel.
+    Dcc,
     /// Scene hierarchy / outliner list.
     Outliner,
     /// Combined timeline/log view for the bottom dock.
@@ -788,7 +791,7 @@ pub enum Panel {
 
 impl Panel {
     /// Panel order used by digit shortcuts 1..6, F6/F7 and the view menu.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Viewport,
         Self::NodeGraph,
         Self::Inspector,
@@ -798,6 +801,7 @@ impl Panel {
         Self::Location,
         Self::Rigging,
         Self::Story,
+        Self::Dcc,
         Self::Outliner,
         Self::TimelineLog,
     ];
@@ -829,6 +833,7 @@ impl Panel {
             Self::Location => "editor.location",
             Self::Rigging => "editor.rigging",
             Self::Story => "editor.story",
+            Self::Dcc => "editor.dcc",
             Self::Outliner => "editor.outliner",
             Self::TimelineLog => "editor.timeline_log",
         }
@@ -848,6 +853,7 @@ impl Panel {
             Self::Location => s.panel_location,
             Self::Rigging => s.panel_rigging,
             Self::Story => s.panel_story,
+            Self::Dcc => s.panel_dcc,
             Self::Outliner => s.panel_outliner,
             Self::TimelineLog => s.panel_timeline_log,
         }
@@ -867,6 +873,7 @@ impl Panel {
             Self::Location => s.toggle_location,
             Self::Rigging => s.toggle_rigging,
             Self::Story => s.toggle_story,
+            Self::Dcc => s.toggle_dcc,
             Self::Outliner => s.toggle_outliner,
             Self::TimelineLog => s.toggle_timeline_log,
         }
@@ -879,6 +886,7 @@ impl Panel {
             Self::NodeGraph => Workspace::Nodes,
             Self::Location => Workspace::Location,
             Self::Rigging => Workspace::Rigging,
+            Self::Dcc => Workspace::Model,
             Self::Story
             | Self::Viewport
             | Self::Inspector
@@ -907,6 +915,8 @@ pub enum Workspace {
     Location,
     /// Rigging/animation workspace: skeleton Outliner + Viewport + Rigging.
     Rigging,
+    /// GA-DCC modeling workspace: mesh primitives/editing/preview.
+    Model,
     /// Assets workspace: Asset Browser + Resource Inspector.
     Assets,
     /// Diagnostics workspace: Console + Profiler + diagnostic Inspector.
@@ -924,6 +934,8 @@ pub enum WorkspaceContext {
     Location,
     /// Rigging and animation.
     Rigging,
+    /// GA-DCC mesh modeling.
+    Dcc,
     /// Asset/library browsing.
     Assets,
     /// Diagnostics and profiling.
@@ -941,6 +953,8 @@ pub enum DocumentKind {
     LocationScene,
     /// Rig document.
     Rig,
+    /// GA-DCC mesh document.
+    DccMesh,
     /// Content library / asset.
     ContentLibrary,
     /// Diagnostics log/profile snapshots.
@@ -956,6 +970,7 @@ impl DocumentKind {
             Self::Graph => "graph",
             Self::LocationScene => "location_scene",
             Self::Rig => "rig",
+            Self::DccMesh => "dcc_mesh",
             Self::ContentLibrary => "content_library",
             Self::Diagnostics => "diagnostics",
         }
@@ -996,11 +1011,12 @@ pub struct WorkspaceDescriptor {
 
 impl Workspace {
     /// All workspaces in deterministic switcher order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::World,
         Self::Nodes,
         Self::Location,
         Self::Rigging,
+        Self::Model,
         Self::Assets,
         Self::Diagnostics,
     ];
@@ -1013,6 +1029,7 @@ impl Workspace {
             Self::Nodes => "nodes",
             Self::Location => "location",
             Self::Rigging => "rigging",
+            Self::Model => "dcc",
             Self::Assets => "assets",
             Self::Diagnostics => "diagnostics",
         }
@@ -1027,6 +1044,7 @@ impl Workspace {
             "nodes" => Ok(Self::Nodes),
             "location" => Ok(Self::Location),
             "rigging" => Ok(Self::Rigging),
+            "dcc" => Ok(Self::Model),
             "assets" => Ok(Self::Assets),
             "diagnostics" => Ok(Self::Diagnostics),
             other => Err(lang::msg_unknown_workspace(lang, other)),
@@ -1042,6 +1060,7 @@ impl Workspace {
             Self::Nodes => s.ws_nodes,
             Self::Location => s.ws_location,
             Self::Rigging => s.ws_rigging,
+            Self::Model => s.ws_model,
             Self::Assets => s.ws_assets,
             Self::Diagnostics => s.ws_diagnostics,
         }
@@ -1056,6 +1075,7 @@ impl Workspace {
             Self::Nodes => s.ws_tip_nodes,
             Self::Location => s.ws_tip_location,
             Self::Rigging => s.ws_tip_rigging,
+            Self::Model => s.ws_tip_model,
             Self::Assets => s.ws_tip_assets,
             Self::Diagnostics => s.ws_tip_diagnostics,
         }
@@ -1091,6 +1111,13 @@ impl Workspace {
                 document: DocumentKind::Rig,
                 host_view: HostViewKind::RiggingViewport,
                 default_panel: Panel::Rigging,
+                bottom_tool_dock: false,
+            },
+            Self::Model => WorkspaceDescriptor {
+                context: WorkspaceContext::Dcc,
+                document: DocumentKind::DccMesh,
+                host_view: HostViewKind::WorldViewport,
+                default_panel: Panel::Dcc,
                 bottom_tool_dock: false,
             },
             Self::Assets => WorkspaceDescriptor {
@@ -1136,8 +1163,9 @@ impl Workspace {
             Self::Nodes => 1,
             Self::Location => 2,
             Self::Rigging => 3,
-            Self::Assets => 4,
-            Self::Diagnostics => 5,
+            Self::Model => 4,
+            Self::Assets => 5,
+            Self::Diagnostics => 6,
         }
     }
 
@@ -1456,6 +1484,7 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
         let location = Panel::Location.id();
         let rigging = Panel::Rigging.id();
         let story = Panel::Story.id();
+        let dcc = Panel::Dcc.id();
         match workspace {
             Workspace::World => {
                 layout.open_panel(outliner)?;
@@ -1495,6 +1524,13 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
                 layout.split_leaf(outliner, SplitDir::Horizontal, 0.16, viewport)?;
                 layout.split_leaf(viewport, SplitDir::Horizontal, 0.60, rigging)?;
                 layout.focus_panel(rigging)?;
+            }
+            Workspace::Model => {
+                layout.open_panel(outliner)?;
+                layout.split_leaf(outliner, SplitDir::Vertical, 0.76, console)?;
+                layout.split_leaf(outliner, SplitDir::Horizontal, 0.18, dcc)?;
+                layout.split_leaf(dcc, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.focus_panel(dcc)?;
             }
             Workspace::Assets => {
                 layout.open_panel(content)?;
@@ -2988,11 +3024,11 @@ pub struct EditorModel {
     /// Active workbench workspace.
     pub workspace: Workspace,
     /// Stored full layout per workspace (indexed by [`Workspace`] order).
-    workspace_layouts: [DockLayout; 6],
+    workspace_layouts: [DockLayout; 7],
     /// Last fitted dock viewport size used to clamp layouts on resize.
     layout_viewport: [f32; 2],
     /// Per-workspace scene selection so switching workspaces preserves context.
-    workspace_selections: [SceneSelection; 6],
+    workspace_selections: [SceneSelection; 7],
     /// Whether the bottom tab strip is collapsed in the active workspace.
     pub bottom_collapsed: bool,
     /// Shared Outliner / Inspector / viewport-overlay scene selection.
@@ -3049,6 +3085,10 @@ pub struct EditorModel {
     pub location: LocationState,
     /// Story/scenario workspace state (OGON `scripts/story.scenario.ogon`).
     pub story: StoryWorkspaceState,
+    /// DCC mesh modeling workspace state (OGON `scenes/mesh.ga.dcc.ogon`).
+    pub dcc: DccWorkspaceState,
+    /// Asset browser / manifest state for the Assets workspace.
+    pub asset_browser: AssetBrowserState,
     /// Active LAN location collaboration session, if any.
     pub session: Option<SessionState>,
     /// Session modal and LAN discovery listener state.
@@ -3120,7 +3160,7 @@ impl EditorModel {
             workspace: Workspace::World,
             workspace_layouts,
             layout_viewport: [1280.0, 748.0],
-            workspace_selections: [SceneSelection::None; 6],
+            workspace_selections: [SceneSelection::None; 7],
             bottom_collapsed: false,
             selection: SceneSelection::None,
             viewport_tool: ViewportTool::Select,
@@ -3152,6 +3192,8 @@ impl EditorModel {
             content: ContentBrowser::new(),
             location: LocationState::new(location_path),
             story: StoryWorkspaceState::new(&project_dir),
+            dcc: DccWorkspaceState::new(&project_dir),
+            asset_browser: AssetBrowserState::new(&project_dir),
             session: None,
             session_panel: SessionPanelState::new(),
             session_preferred_name: None,
@@ -3277,6 +3319,7 @@ impl EditorModel {
             Workspace::World
             | Workspace::Nodes
             | Workspace::Rigging
+            | Workspace::Model
             | Workspace::Assets
             | Workspace::Diagnostics => {
                 if let SceneSelection::LocationObject(index) = self.selection {
@@ -3719,7 +3762,7 @@ impl EditorModel {
         let s = lang.s();
         let mut entries = Vec::new();
         match self.workspace {
-            Workspace::World | Workspace::Nodes => {
+            Workspace::World | Workspace::Nodes | Workspace::Model => {
                 let group_label = s.outliner_group_preview;
                 let mesh_name = self.viewport.mesh_shape.display_name(lang);
                 let object_label = format!("{}: {}", s.outliner_object, mesh_name);
@@ -5314,6 +5357,16 @@ impl EditorModel {
         port: u16,
         name: Option<&str>,
     ) -> Result<(), String> {
+        self.start_host_session_named_with_token(port, name, None)
+    }
+
+    /// Starts a UDP session host with an optional participant name and token.
+    pub fn start_host_session_named_with_token(
+        &mut self,
+        port: u16,
+        name: Option<&str>,
+        token: Option<threetone::collab::SessionToken>,
+    ) -> Result<(), String> {
         if self.session.is_some() {
             return Err(self.report_session_error(&SessionError::AlreadyInSession));
         }
@@ -5330,7 +5383,13 @@ impl EditorModel {
             return Err(self.report_session_error(&SessionError::NoScene));
         };
         let now_ms = self.session_clock_ms;
-        let session = match SessionState::start_host_udp(port, &name, scene, lang) {
+        let session = match token {
+            Some(token) => {
+                SessionState::start_host_udp_with_token(port, &name, scene, lang, Some(token))
+            }
+            None => SessionState::start_host_udp(port, &name, scene, lang),
+        };
+        let session = match session {
             Ok(session) => session,
             Err(error) => return Err(self.report_session_error(&error)),
         };
@@ -5346,6 +5405,18 @@ impl EditorModel {
         endpoint_port: u16,
         name: &str,
     ) -> Result<(), String> {
+        self.start_host_session_with_network_with_token(network, endpoint_port, name, None)
+    }
+
+    /// Starts an in-memory session host with an optional token for tests.
+    #[cfg(test)]
+    pub fn start_host_session_with_network_with_token(
+        &mut self,
+        network: &InMemoryNetwork,
+        endpoint_port: u16,
+        name: &str,
+        token: Option<threetone::collab::SessionToken>,
+    ) -> Result<(), String> {
         if self.session.is_some() {
             return Err(self.report_session_error(&SessionError::AlreadyInSession));
         }
@@ -5354,17 +5425,33 @@ impl EditorModel {
             return Err(self.report_session_error(&SessionError::NoScene));
         };
         let now_ms = self.session_clock_ms;
-        let session =
-            match SessionState::start_host_memory(network, endpoint_port, name, scene, lang) {
-                Ok(session) => session,
-                Err(error) => return Err(self.report_session_error(&error)),
-            };
+        let session = match SessionState::start_host_memory_with_token(
+            network,
+            endpoint_port,
+            name,
+            scene,
+            lang,
+            token,
+        ) {
+            Ok(session) => session,
+            Err(error) => return Err(self.report_session_error(&error)),
+        };
         self.install_session(session, true, now_ms);
         Ok(())
     }
 
     /// Joins a UDP host at `host` with an optional participant name.
     pub fn join_session(&mut self, host: SocketAddr, name: Option<&str>) -> Result<(), String> {
+        self.join_session_with_token(host, name, None)
+    }
+
+    /// Joins a UDP host at `host` with an optional participant name and token.
+    pub fn join_session_with_token(
+        &mut self,
+        host: SocketAddr,
+        name: Option<&str>,
+        token: Option<threetone::collab::SessionToken>,
+    ) -> Result<(), String> {
         if self.session.is_some() {
             return Err(self.report_session_error(&SessionError::AlreadyInSession));
         }
@@ -5378,7 +5465,11 @@ impl EditorModel {
             Err(error) => return Err(self.report_session_error(&error)),
         };
         let now_ms = self.session_clock_ms;
-        let session = match SessionState::start_join_udp(host, &name, lang) {
+        let session = match token {
+            Some(token) => SessionState::start_join_udp_with_token(host, &name, lang, Some(token)),
+            None => SessionState::start_join_udp(host, &name, lang),
+        };
+        let session = match session {
             Ok(session) => session,
             Err(error) => return Err(self.report_session_error(&error)),
         };
@@ -5394,28 +5485,44 @@ impl EditorModel {
         host: SocketAddr,
         name: &str,
     ) -> Result<(), String> {
+        self.join_session_with_network_with_token(network, host, name, None)
+    }
+
+    /// Joins an in-memory host with an optional token for tests.
+    #[cfg(test)]
+    pub fn join_session_with_network_with_token(
+        &mut self,
+        network: &InMemoryNetwork,
+        host: SocketAddr,
+        name: &str,
+        token: Option<threetone::collab::SessionToken>,
+    ) -> Result<(), String> {
         if self.session.is_some() {
             return Err(self.report_session_error(&SessionError::AlreadyInSession));
         }
         let lang = self.lang;
         let now_ms = self.session_clock_ms;
-        let session = match SessionState::start_join_memory(network, host, name, lang) {
-            Ok(session) => session,
-            Err(error) => return Err(self.report_session_error(&error)),
-        };
+        let session =
+            match SessionState::start_join_memory_with_token(network, host, name, lang, token) {
+                Ok(session) => session,
+                Err(error) => return Err(self.report_session_error(&error)),
+            };
         self.install_session(session, false, now_ms);
         Ok(())
     }
 
-    /// Applies parsed CLI session arguments (host/join/name).
+    /// Applies parsed CLI session arguments (host/join/name/token).
     pub fn apply_session_args(&mut self, args: &SessionArgs) -> Result<(), String> {
         self.session_preferred_name.clone_from(&args.name);
         let launch = args.mode();
         let name = args.name.as_deref();
+        let token = args.session_token;
         match launch {
             SessionLaunch::None => Ok(()),
-            SessionLaunch::Host { port } => self.start_host_session_named(port, name),
-            SessionLaunch::Join { host } => self.join_session(host, name),
+            SessionLaunch::Host { port } => {
+                self.start_host_session_named_with_token(port, name, token)
+            }
+            SessionLaunch::Join { host } => self.join_session_with_token(host, name, token),
         }
     }
 
@@ -5427,6 +5534,7 @@ impl EditorModel {
         let lan = session.lan_hint_text(lang);
         let has_lan = !session.lan_ips().is_empty();
         let discovery_error = session.discovery_error().map(ToOwned::to_owned);
+        let invite = session.invite_string();
         self.history.clear();
         self.viewport_drag = None;
         self.hover_query = None;
@@ -5436,9 +5544,15 @@ impl EditorModel {
         if let Some(session) = self.session.as_mut() {
             session.update_presence(desired, now_ms);
         }
+        self.session_panel.invite.clone_from(&invite);
         if is_host {
             let text = lang::msg_session_host_started(lang, &lan, port, revision);
             self.log_info(&text);
+            if let Some(invite) = invite.as_ref() {
+                self.log_info(lang::msg_session_invite(lang, invite));
+                self.session_panel.message = Some(lang::msg_session_invite(lang, invite));
+                self.session_panel.message_is_error = false;
+            }
             self.log_info(lang.s().session_firewall_hint);
             if !has_lan {
                 self.log_warn(lang.s().session_lan_ip_unknown);
@@ -5451,6 +5565,12 @@ impl EditorModel {
             let host_text = host_addr.to_string();
             let text = lang::msg_session_guest_connecting(lang, &host_text);
             self.log_info(&text);
+            if let Some(invite) = invite.as_ref() {
+                let invite_text = lang::msg_session_invite(lang, invite);
+                self.log_info(&invite_text);
+                self.session_panel.message = Some(invite_text);
+                self.session_panel.message_is_error = false;
+            }
             self.status = text;
         }
     }
@@ -6875,7 +6995,7 @@ impl EditorModel {
     pub fn new_project(&mut self) {
         self.theme = ThemeMode::Dark;
         self.workspace_layouts = Workspace::ALL.map(default_workspace_layout);
-        self.workspace_selections = [SceneSelection::None; 6];
+        self.workspace_selections = [SceneSelection::None; 7];
         self.workspace = Workspace::World;
         self.bottom_collapsed = false;
         self.selection = SceneSelection::None;
@@ -6916,6 +7036,29 @@ impl EditorModel {
         self.location = LocationState::new(self.location_path());
         self.story.reset_default();
         self.story.set_project_dir(&self.project_dir);
+        self.dcc.reset_default();
+        self.dcc.set_project_dir(&self.project_dir);
+        self.asset_browser.reset_for_project(&self.project_dir);
+        match self
+            .asset_browser
+            .load_manifest_from_disk(&self.project_dir)
+        {
+            Ok(true) => {
+                self.asset_browser.set_status(
+                    true,
+                    format!(
+                        "Asset manifest loaded: {}",
+                        self.asset_browser.manifest.entries.len()
+                    ),
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let msg = format!("Asset manifest load failed: {err}");
+                self.asset_browser.set_status(false, msg.clone());
+                self.log_warn(&msg);
+            }
+        }
         self.rigging = RiggingState::new();
         self.rig_preview = None;
         self.console.clear();
@@ -9554,10 +9697,12 @@ impl EditorModel {
         self.project_ogon_string()?;
         let location_text = self.location_scene_ogon_text()?;
         let story_text = crate::story::serialize_story_ogon(&self.story.document)?;
+        let dcc_text = crate::dcc::serialize_dcc_ogon(&self.dcc.document)?;
         create_project_directories(dir, lang)?;
         let project_path = dir.join(PROJECT_MANIFEST_NAME);
         let location_path = dir.join(PROJECT_LOCATION_RELATIVE);
         let story_path = crate::story::story_path(dir);
+        let dcc_path = crate::dcc::dcc_path(dir);
         let location_parent = location_path
             .parent()
             .ok_or_else(|| lang::msg_project_dir_invalid(lang, &dir.display().to_string()))?;
@@ -9570,8 +9715,11 @@ impl EditorModel {
         })?;
         let previous_manifest = fs::read(&project_path).ok();
         let previous_story = fs::read(&story_path).ok();
+        let previous_dcc = fs::read(&dcc_path).ok();
         // Save story atomically (independent OGON file in scripts/).
         crate::story::write_atomic(&story_path, &story_text)?;
+        // Save DCC atomically (independent OGON file in scenes/).
+        crate::dcc::write_atomic(&dcc_path, &dcc_text)?;
         self.save_to_path(&project_path)?;
         if let Err(error) =
             write_project_file_atomic(&location_path, &location_text).map_err(|error| {
@@ -9604,6 +9752,15 @@ impl EditorModel {
                 }
                 None => {
                     let _ = fs::remove_file(&story_path);
+                }
+            }
+            // restore dcc best-effort
+            match previous_dcc {
+                Some(previous) => {
+                    let _ = fs::write(&dcc_path, previous);
+                }
+                None => {
+                    let _ = fs::remove_file(&dcc_path);
                 }
             }
             return Err(error);
@@ -9677,6 +9834,7 @@ impl EditorModel {
         let new_dir = absolute_project_path(dir);
         self.project_dir.clone_from(&new_dir);
         self.location.path = self.location_path();
+        self.asset_browser.sync_project_identity(&self.project_dir);
         self.dirty = false;
         self.record_recent_project(&new_dir);
         let path_text = self.project_path().display().to_string();
@@ -9758,6 +9916,17 @@ impl EditorModel {
         } else {
             None
         };
+        let dcc_path = crate::dcc::dcc_path(&dir);
+        let loaded_dcc = if dcc_path.exists() {
+            if !dcc_path.is_file() {
+                return Err(format!("DCC path is not a file: '{}'", dcc_path.display()));
+            }
+            let dcc_text = fs::read_to_string(&dcc_path)
+                .map_err(|error| format!("failed to read DCC '{}': {error}", dcc_path.display()))?;
+            Some(crate::dcc::parse_dcc_ogon(&dcc_text, &dcc_path)?)
+        } else {
+            None
+        };
         // Manifest parsing/validation is transactional; location/story were already
         // validated above so no partial state is possible.
         self.load_from_path(&manifest_path)?;
@@ -9794,6 +9963,42 @@ impl EditorModel {
             self.story.reset_default();
             self.story.set_project_dir(&self.project_dir);
             self.story.last_status = "Файл сценария не найден, создан новый документ".to_string();
+        }
+        if let Some(document) = loaded_dcc {
+            self.dcc.document = document;
+            self.dcc.path = crate::dcc::dcc_path(&self.project_dir);
+            self.dcc.dirty = false;
+            self.dcc.last_error = None;
+            self.dcc.last_status = format!("DCC loaded: {}", self.dcc.path.display());
+        } else {
+            self.dcc.reset_default();
+            self.dcc.set_project_dir(&self.project_dir);
+        }
+        self.asset_browser.reset_for_project(&self.project_dir);
+        match self
+            .asset_browser
+            .load_manifest_from_disk(&self.project_dir)
+        {
+            Ok(true) => {
+                self.asset_browser.set_status(
+                    true,
+                    format!(
+                        "Asset manifest loaded: {} entries",
+                        self.asset_browser.manifest.entries.len()
+                    ),
+                );
+            }
+            Ok(false) => {
+                self.asset_browser.set_status(
+                    true,
+                    "Asset manifest: not found (use Refresh/Save)".to_owned(),
+                );
+            }
+            Err(err) => {
+                let msg = format!("Asset manifest load failed: {err}");
+                self.asset_browser.set_status(false, msg.clone());
+                self.log_warn(&msg);
+            }
         }
         self.dirty = false;
         self.record_recent_project(&dir);
@@ -10283,25 +10488,19 @@ impl EditorModel {
             "bottom_collapsed".to_string(),
             OgonValue::Bool(self.bottom_collapsed),
         );
-        let dock_json = self
+        let dock_value = self
             .dock
             .layout()
-            .to_json()
+            .to_ogon_value()
             .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-        project.attributes.insert(
-            "dock".to_string(),
-            json_to_ogon_value(&dock_json, "project.dock", lang)?,
-        );
+        project.attributes.insert("dock".to_string(), dock_value);
         let mut workspaces = BTreeMap::new();
         for workspace in Workspace::ALL {
-            let layout_json = self
+            let layout_value = self
                 .workspace_layout(workspace)
-                .to_json()
+                .to_ogon_value()
                 .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-            workspaces.insert(
-                workspace.id().to_string(),
-                json_to_ogon_value(&layout_json, "project.workspaces", lang)?,
-            );
+            workspaces.insert(workspace.id().to_string(), layout_value);
         }
         project
             .attributes
@@ -10407,7 +10606,7 @@ impl EditorModel {
         self.theme = loaded.theme;
         self.workspace = loaded.workspace;
         self.workspace_layouts = loaded.workspace_layouts;
-        self.workspace_selections = [SceneSelection::None; 6];
+        self.workspace_selections = [SceneSelection::None; 7];
         self.bottom_collapsed = loaded.bottom_collapsed;
         self.dock = loaded.dock;
         self.dock.set_style(dock_style(self.theme));
@@ -10506,7 +10705,7 @@ pub struct LoadedProject {
     /// Active workspace persisted in the project.
     pub workspace: Workspace,
     /// Full stored layout per workspace.
-    pub workspace_layouts: [DockLayout; 6],
+    pub workspace_layouts: [DockLayout; 7],
     /// Whether the bottom strip was collapsed when saved.
     pub bottom_collapsed: bool,
     /// Rebuilt node editor.
@@ -10655,7 +10854,7 @@ fn clamp_workspace_layout(layout: &mut DockLayout, workspace: Workspace, viewpor
     }
 
     match workspace {
-        Workspace::World | Workspace::Location | Workspace::Rigging => {
+        Workspace::World | Workspace::Location | Workspace::Rigging | Workspace::Model => {
             let out_candidates: [&[bool]; 2] = [&SPLIT_OUT_WORLD, &SPLIT_ROOT];
             let second_candidates: [&[bool]; 2] = [&SPLIT_SECOND_WORLD, &SPLIT_SECOND_RIGHT];
             let Some((out_path, r_out)) =
@@ -10929,8 +11128,6 @@ fn quaternion_mul(
     }
 }
 
-const PROJECT_OGON_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
-const PROJECT_OGON_MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
 static PROJECT_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct ProjectOgonFields {
@@ -10939,7 +11136,7 @@ struct ProjectOgonFields {
     workspace: Workspace,
     bottom_collapsed: bool,
     dock_layout: DockLayout,
-    workspace_layouts: [DockLayout; 6],
+    workspace_layouts: [DockLayout; 7],
     viewport: ViewportState,
 }
 
@@ -11046,89 +11243,6 @@ fn load_location_scene_source(
         .map_err(|error| lang::msg_read_file(lang, &path_text, &error.to_string()))?;
     let format = detect_scene_file_format(path, &text, lang)?;
     Ok((format, text))
-}
-
-fn json_to_ogon_value(value: &JsonValue, context: &str, lang: Lang) -> Result<OgonValue, String> {
-    match value {
-        JsonValue::Null => Ok(OgonValue::Null),
-        JsonValue::Bool(flag) => Ok(OgonValue::Bool(*flag)),
-        JsonValue::Number(number) => {
-            if !number.is_finite() {
-                return Err(lang::msg_project_ogon_nonfinite(lang, context));
-            }
-            let negative_zero = *number == 0.0 && number.is_sign_negative();
-            if number.fract() == 0.0
-                && !negative_zero
-                && *number >= -PROJECT_OGON_MAX_SAFE_F64
-                && *number <= PROJECT_OGON_MAX_SAFE_F64
-            {
-                Ok(OgonValue::Int(*number as i64))
-            } else {
-                Ok(OgonValue::Float(*number))
-            }
-        }
-        JsonValue::String(text) => Ok(OgonValue::String(text.clone())),
-        JsonValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(json_to_ogon_value(item, context, lang)?);
-            }
-            Ok(OgonValue::Array(out))
-        }
-        JsonValue::Object(entries) => {
-            let mut out = BTreeMap::new();
-            for (key, item) in entries {
-                let converted = json_to_ogon_value(item, context, lang)?;
-                if out.insert(key.clone(), converted).is_some() {
-                    return Err(lang::msg_project_ogon_duplicate_field(lang, context, key));
-                }
-            }
-            Ok(OgonValue::Object(out))
-        }
-    }
-}
-
-fn ogon_to_json_value(value: &OgonValue, context: &str, lang: Lang) -> Result<JsonValue, String> {
-    match value {
-        OgonValue::Null => Ok(JsonValue::Null),
-        OgonValue::Bool(flag) => Ok(JsonValue::Bool(*flag)),
-        OgonValue::Int(number) => {
-            if !(-PROJECT_OGON_MAX_SAFE_INT..=PROJECT_OGON_MAX_SAFE_INT).contains(number) {
-                return Err(lang::msg_json_out_of_range(lang, context));
-            }
-            JsonValue::number(*number as f64)
-                .map_err(|_| lang::msg_json_out_of_range(lang, context))
-        }
-        OgonValue::Float(number) => {
-            if !number.is_finite() {
-                return Err(lang::msg_project_ogon_nonfinite(lang, context));
-            }
-            JsonValue::number(*number).map_err(|_| lang::msg_project_ogon_nonfinite(lang, context))
-        }
-        OgonValue::String(text) => Ok(JsonValue::string(text.clone())),
-        OgonValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(ogon_to_json_value(item, context, lang)?);
-            }
-            Ok(JsonValue::Array(out))
-        }
-        OgonValue::Object(entries) => {
-            let mut out = JsonValue::object();
-            for (key, item) in entries {
-                let converted = ogon_to_json_value(item, context, lang)?;
-                out.insert(key.clone(), converted)
-                    .map_err(|error| lang::msg_json_field(lang, key, &error.to_string()))?;
-            }
-            Ok(out)
-        }
-        OgonValue::Ref(_) | OgonValue::Base64(_) => Err(lang::msg_ogon_expected_type(
-            lang,
-            context,
-            "scalar/array/object",
-            value.type_name(),
-        )),
-    }
 }
 
 fn ogon_f32_value(value: f32, field: &str, lang: Lang) -> Result<OgonValue, String> {
@@ -11330,13 +11444,8 @@ fn parse_ogon_node_id(id: &str, lang: Lang) -> Result<u64, String> {
     Ok(value)
 }
 
-fn parse_dock_layout_ogon(
-    value: &OgonValue,
-    context: &str,
-    lang: Lang,
-) -> Result<DockLayout, String> {
-    let json_value = ogon_to_json_value(value, context, lang)?;
-    let layout = DockLayout::from_json(&json_value)
+fn parse_dock_layout_ogon(value: &OgonValue, lang: Lang) -> Result<DockLayout, String> {
+    let layout = DockLayout::from_ogon_value(value)
         .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
     layout
         .validate()
@@ -11770,11 +11879,8 @@ fn parse_project_ogon_node(node: &OgonNode, error_lang: Lang) -> Result<ProjectO
         "project.bottom_collapsed",
         lang,
     )?;
-    let dock_layout = parse_dock_layout_ogon(
-        ogon_field(&node.attributes, "dock", "project", lang)?,
-        "project.dock",
-        lang,
-    )?;
+    let dock_layout =
+        parse_dock_layout_ogon(ogon_field(&node.attributes, "dock", "project", lang)?, lang)?;
     let workspaces = ogon_object(
         ogon_field(&node.attributes, "workspaces", "project", lang)?,
         "project.workspaces",
@@ -11784,7 +11890,7 @@ fn parse_project_ogon_node(node: &OgonNode, error_lang: Lang) -> Result<ProjectO
     let mut active_in_map = false;
     for (key, entry) in workspaces {
         let parsed_workspace = Workspace::parse_for(key, lang)?;
-        let layout = parse_dock_layout_ogon(entry, "project.workspaces", lang)?;
+        let layout = parse_dock_layout_ogon(entry, lang)?;
         if parsed_workspace == workspace {
             active_in_map = true;
         }
@@ -12463,8 +12569,8 @@ mod tests {
         assert_eq!(loaded.viewport.texture_preview, TexturePreview::Noise);
         assert_eq!(loaded.dock.layout().is_open(Panel::Profiler.id()), false);
         assert_eq!(
-            loaded.dock.layout().to_json_str().unwrap(),
-            model.dock.layout().to_json_str().unwrap()
+            loaded.dock.layout().to_ogon_string().unwrap(),
+            model.dock.layout().to_ogon_string().unwrap()
         );
         assert_eq!(
             loaded.project_ogon_string().unwrap(),
@@ -12598,8 +12704,8 @@ mod tests {
         assert_eq!(loaded.graph.node_count(), model.graph.node_count());
         assert_eq!(loaded.graph.link_count(), model.graph.link_count());
         assert_eq!(
-            loaded.dock.layout().to_json_str().unwrap(),
-            model.dock.layout().to_json_str().unwrap()
+            loaded.dock.layout().to_ogon_string().unwrap(),
+            model.dock.layout().to_ogon_string().unwrap()
         );
         assert_eq!(loaded.viewport.yaw.to_bits(), model.viewport.yaw.to_bits());
         assert_eq!(
@@ -12677,7 +12783,7 @@ mod tests {
             }
             expected.push((
                 workspace,
-                model.workspace_layout(workspace).to_json_str().unwrap(),
+                model.workspace_layout(workspace).to_ogon_string().unwrap(),
             ));
         }
         assert!(model.toggle_bottom_panel());
@@ -12693,7 +12799,7 @@ mod tests {
                 "floating layout lost for {workspace:?}"
             );
             assert_eq!(
-                loaded.workspace_layout(workspace).to_json_str().unwrap(),
+                loaded.workspace_layout(workspace).to_ogon_string().unwrap(),
                 layout_json,
                 "layout mismatch for {workspace:?}"
             );
@@ -13787,7 +13893,7 @@ mod tests {
             HostViewKind,
             Panel,
             bool,
-        ); 6] = [
+        ); 7] = [
             (
                 Workspace::World,
                 WorkspaceContext::World,
@@ -13818,6 +13924,14 @@ mod tests {
                 DocumentKind::Rig,
                 HostViewKind::RiggingViewport,
                 Panel::Rigging,
+                false,
+            ),
+            (
+                Workspace::Model,
+                WorkspaceContext::Dcc,
+                DocumentKind::DccMesh,
+                HostViewKind::WorldViewport,
+                Panel::Dcc,
                 false,
             ),
             (
@@ -14162,6 +14276,20 @@ mod tests {
                     assert!(profiler.height() >= 130.0);
                     assert!(inspector.width() >= 255.0 && inspector.width() <= 310.0);
                 }
+                Workspace::Model => {
+                    let outliner = leaf_rect(layout, small, Panel::Outliner);
+                    let dcc = leaf_rect(layout, small, Panel::Dcc);
+                    let inspector = leaf_rect(layout, small, Panel::Inspector);
+                    let console = leaf_rect(layout, small, Panel::Console);
+                    assert!(outliner.width() >= 160.0, "outliner {}", outliner.width());
+                    assert!(dcc.width() >= 400.0, "dcc {}", dcc.width());
+                    assert!(
+                        inspector.width() >= 200.0,
+                        "inspector {}",
+                        inspector.width()
+                    );
+                    assert!(console.height() >= 90.0, "console {}", console.height());
+                }
             }
         }
     }
@@ -14218,8 +14346,8 @@ mod tests {
         assert!(loaded_model.bottom_collapsed);
         assert_eq!(loaded_model.project_ogon_string().unwrap(), text);
         assert_eq!(
-            loaded_model.dock.layout().to_json_str().unwrap(),
-            model.dock.layout().to_json_str().unwrap()
+            loaded_model.dock.layout().to_ogon_string().unwrap(),
+            model.dock.layout().to_ogon_string().unwrap()
         );
         assert!(!loaded_model
             .workspace_layout(Workspace::Nodes)
@@ -16171,7 +16299,7 @@ mod tests {
             .is_some_and(|entry| entry == &target));
         let expected_project_ogon = model.project_ogon_string().unwrap();
         let expected_scene = model.location.scene().unwrap().clone();
-        let expected_layout = model.dock.layout().to_json_str().unwrap();
+        let expected_layout = model.dock.layout().to_ogon_string().unwrap();
         let expected_positions: Vec<[f32; 2]> =
             model.graph.nodes().map(|node| node.position()).collect();
         let expected_links = model.graph.link_count();
@@ -16194,7 +16322,10 @@ mod tests {
             loaded.location.path,
             target.join("scenes/location.native.ogon")
         );
-        assert_eq!(loaded.dock.layout().to_json_str().unwrap(), expected_layout);
+        assert_eq!(
+            loaded.dock.layout().to_ogon_string().unwrap(),
+            expected_layout
+        );
         assert_eq!(loaded.graph.link_count(), expected_links);
         assert_eq!(
             loaded

@@ -157,6 +157,8 @@ fn lower_function_impl(f: &Function, optimize: bool) -> Result<Function, LowerEr
         return Ok(out_f);
     }
 
+    let demand = compute_ga_demand(f);
+
     // Precompute max value id.
     let mut counter = max_value_id(f).saturating_add(1);
     if counter == 0 {
@@ -183,7 +185,12 @@ fn lower_function_impl(f: &Function, optimize: bool) -> Result<Function, LowerEr
     let mut new_insts: Vec<Inst> = Vec::new();
     for inst in &f.insts {
         if inst.is_ga() {
-            lower_ga_inst(&mut mapping, &mut new_insts, &mut counter, inst)?;
+            let default_mask = full_blade_mask(inst_blade_count(inst)?);
+            let out_mask = inst
+                .dst()
+                .and_then(|d| demand.get(&d).copied())
+                .unwrap_or(default_mask);
+            lower_ga_inst(&mut mapping, &mut new_insts, &mut counter, inst, out_mask)?;
         } else {
             new_insts.push(lower_scalar_inst(&mapping, inst)?);
         }
@@ -208,32 +215,30 @@ fn lower_ga_inst(
     new_insts: &mut Vec<Inst>,
     counter: &mut u32,
     inst: &Inst,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
+    let mut ctx = LowerCtx {
+        mapping,
+        new_insts,
+        counter,
+    };
     match inst {
         Inst::GeomMul { dst, ty, lhs, rhs } => {
-            lower_geom_mul(mapping, new_insts, counter, *dst, ty, *lhs, *rhs)?;
+            lower_geom_mul(&mut ctx, *dst, ty, *lhs, *rhs, out_mask)?;
         }
         Inst::Sandwich { dst, ty, m, a } => {
-            lower_sandwich(mapping, new_insts, counter, *dst, ty, *m, *a)?;
+            lower_sandwich(&mut ctx, *dst, ty, *m, *a, out_mask)?;
         }
         Inst::Exp { dst, ty, src } => {
-            lower_exp(mapping, new_insts, counter, *dst, ty, *src)?;
+            // Conservative: Taylor recurrence mixes blades internally.
+            let full = full_blade_mask(ty.blade_count());
+            lower_exp(&mut ctx, *dst, ty, *src, full)?;
         }
         Inst::GaAdd { dst, ty, lhs, rhs } => {
-            let mut ctx = LowerCtx {
-                mapping,
-                new_insts,
-                counter,
-            };
-            lower_ga_add_sub(&mut ctx, *dst, ty, *lhs, *rhs, false)?;
+            lower_ga_add_sub(&mut ctx, *dst, ty, *lhs, *rhs, false, out_mask)?;
         }
         Inst::GaSub { dst, ty, lhs, rhs } => {
-            let mut ctx = LowerCtx {
-                mapping,
-                new_insts,
-                counter,
-            };
-            lower_ga_add_sub(&mut ctx, *dst, ty, *lhs, *rhs, true)?;
+            lower_ga_add_sub(&mut ctx, *dst, ty, *lhs, *rhs, true, out_mask)?;
         }
         Inst::GaScale {
             dst,
@@ -241,10 +246,10 @@ fn lower_ga_inst(
             src,
             scalar,
         } => {
-            lower_ga_scale(mapping, new_insts, counter, *dst, ty, *src, *scalar)?;
+            lower_ga_scale(&mut ctx, *dst, ty, *src, *scalar, out_mask)?;
         }
         Inst::Reverse { dst, ty, src } => {
-            lower_reverse(mapping, new_insts, counter, *dst, ty, *src)?;
+            lower_reverse(&mut ctx, *dst, ty, *src, out_mask)?;
         }
         Inst::GradeProject {
             dst,
@@ -252,80 +257,102 @@ fn lower_ga_inst(
             src,
             grade,
         } => {
-            lower_grade_project(mapping, new_insts, counter, *dst, ty, *src, *grade)?;
+            lower_grade_project(&mut ctx, *dst, ty, *src, *grade, out_mask)?;
         }
         Inst::Wedge { dst, ty, lhs, rhs } => {
-            let mut ctx = LowerCtx {
-                mapping,
-                new_insts,
-                counter,
-            };
-            lower_wedge_or_contract(&mut ctx, *dst, ty, *lhs, *rhs, ProductKind::Wedge)?;
+            lower_wedge_or_contract(&mut ctx, *dst, ty, *lhs, *rhs, ProductKind::Wedge, out_mask)?;
         }
         Inst::LeftContraction { dst, ty, lhs, rhs } => {
-            let mut ctx = LowerCtx {
-                mapping,
-                new_insts,
-                counter,
-            };
-            lower_wedge_or_contract(&mut ctx, *dst, ty, *lhs, *rhs, ProductKind::LeftContraction)?;
+            lower_wedge_or_contract(
+                &mut ctx,
+                *dst,
+                ty,
+                *lhs,
+                *rhs,
+                ProductKind::LeftContraction,
+                out_mask,
+            )?;
         }
         _ => return Err(LowerError::UnsupportedInst(format!("{inst:?}"))),
     }
     Ok(())
 }
 fn lower_geom_mul(
-    mapping: &mut BTreeMap<Value, Vec<Value>>,
-    new_insts: &mut Vec<Inst>,
-    counter: &mut u32,
+    ctx: &mut LowerCtx<'_>,
     dst: Value,
     ty: &GaType,
     lhs: Value,
     rhs: Value,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let blades = ty.blade_count();
-    let dst_scalars = mapping
+    let dst_scalars = ctx
+        .mapping
         .get(&dst)
         .cloned()
         .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
-    let lhs_scalars = ensure_scalars(mapping, new_insts, counter, lhs, blades)?;
-    let rhs_scalars = ensure_scalars(mapping, new_insts, counter, rhs, blades)?;
+    let lhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, lhs, blades)?;
+    let rhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, rhs, blades)?;
     check_sig(ty.sig, ty.sig)?;
     gen_geom_product(
-        new_insts,
-        counter,
+        ctx.new_insts,
+        ctx.counter,
         ty.sig,
         &lhs_scalars,
         &rhs_scalars,
         &dst_scalars,
+        out_mask,
     )
 }
 
 fn lower_sandwich(
-    mapping: &mut BTreeMap<Value, Vec<Value>>,
-    new_insts: &mut Vec<Inst>,
-    counter: &mut u32,
+    ctx: &mut LowerCtx<'_>,
     dst: Value,
     ty: &GaType,
     m: Value,
     a: Value,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let blades = ty.blade_count();
-    let dst_scalars = mapping
+    let dst_scalars = ctx
+        .mapping
         .get(&dst)
         .cloned()
         .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
-    let m_scalars = ensure_scalars(mapping, new_insts, counter, m, blades)?;
-    let a_scalars = ensure_scalars(mapping, new_insts, counter, a, blades)?;
-    // t = m * a
+    let m_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, m, blades)?;
+    let a_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, a, blades)?;
+
+    // out = (m * a) * reverse(m). Propagate demand backward through both products.
+    let (t_mask, rev_m_mask) = product_input_masks(ty.sig, out_mask, ProductKind::Geom);
+
+    // t = m * a (only blades needed by final product)
     let mut t = Vec::with_capacity(blades);
     for _ in 0..blades {
-        t.push(Value(next_value(counter)?));
+        t.push(Value(next_value(ctx.counter)?));
     }
-    gen_geom_product(new_insts, counter, ty.sig, &m_scalars, &a_scalars, &t)?;
-    // reverse(m)
+    gen_geom_product(
+        ctx.new_insts,
+        ctx.counter,
+        ty.sig,
+        &m_scalars,
+        &a_scalars,
+        &t,
+        t_mask,
+    )?;
+
+    // reverse(m) (only blades needed by final product)
     let mut rev_m = Vec::with_capacity(blades);
-    for (idx, &mv) in m_scalars.iter().enumerate() {
+    for idx in 0..blades {
+        if !blade_demanded(rev_m_mask, idx) {
+            let z = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::Const {
+                dst: Value(z),
+                value: 0.0,
+            });
+            rev_m.push(Value(z));
+            continue;
+        }
+        let mv = m_scalars[idx];
         let grade = usize::from(Signature::grade_of_blade(idx)) as u32;
         // reverse sign = (-1)^(grade*(grade-1)/2)
         let parity = (grade * (grade.saturating_sub(1)) / 2) & 1;
@@ -333,13 +360,13 @@ fn lower_sandwich(
         if sign > 0.0 {
             rev_m.push(mv);
         } else {
-            let tmp = next_value(counter)?;
-            let c = next_value(counter)?;
-            new_insts.push(Inst::Const {
+            let tmp = next_value(ctx.counter)?;
+            let c = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::Const {
                 dst: Value(c),
                 value: -1.0,
             });
-            new_insts.push(Inst::FMul {
+            ctx.new_insts.push(Inst::FMul {
                 dst: Value(tmp),
                 lhs: mv,
                 rhs: Value(c),
@@ -347,24 +374,22 @@ fn lower_sandwich(
             rev_m.push(Value(tmp));
         }
     }
-    gen_geom_product(new_insts, counter, ty.sig, &t, &rev_m, &dst_scalars)
+    gen_geom_product(
+        ctx.new_insts,
+        ctx.counter,
+        ty.sig,
+        &t,
+        &rev_m,
+        &dst_scalars,
+        out_mask,
+    )
 }
 
-fn lower_exp(
-    mapping: &mut BTreeMap<Value, Vec<Value>>,
+fn emit_exp_scalar_arg_guard(
     new_insts: &mut Vec<Inst>,
     counter: &mut u32,
-    dst: Value,
-    ty: &GaType,
-    src: Value,
-) -> Result<(), LowerError> {
-    let blades = ty.blade_count();
-    let dst_scalars = mapping
-        .get(&dst)
-        .cloned()
-        .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
-    let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
-
+    scalar: Value,
+) -> Result<Value, LowerError> {
     // Domain guard for large scalar argument: for |src0| >= ~89 the Taylor sum is
     // meaningless and f32 exp overflows; force NonFinite via Inf*0 => NaN poison.
     let c10 = next_value(counter)?;
@@ -375,8 +400,8 @@ fn lower_exp(
     let g1 = next_value(counter)?;
     new_insts.push(Inst::FMul {
         dst: Value(g1),
-        lhs: src_scalars[0],
-        rhs: src_scalars[0],
+        lhs: scalar,
+        rhs: scalar,
     });
     let g1s = next_value(counter)?;
     new_insts.push(Inst::FMul {
@@ -413,9 +438,30 @@ fn lower_exp(
         lhs: Value(g8),
         rhs: Value(c0),
     });
+    Ok(Value(poison))
+}
+
+fn lower_exp(
+    ctx: &mut LowerCtx<'_>,
+    dst: Value,
+    ty: &GaType,
+    src: Value,
+    out_mask: u64,
+) -> Result<(), LowerError> {
+    let blades = ty.blade_count();
+    let full = full_blade_mask(blades);
+    // Conservative: Taylor recurrence mixes blades internally. Keep full output.
+    let _ = out_mask;
+    let dst_scalars = ctx
+        .mapping
+        .get(&dst)
+        .cloned()
+        .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
+    let src_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, src, blades)?;
+    let poison = emit_exp_scalar_arg_guard(ctx.new_insts, ctx.counter, src_scalars[0])?;
 
     // result accumulators start at identity
-    let mut result_acc = init_identity(new_insts, counter, blades)?;
+    let mut result_acc = init_identity(ctx.new_insts, ctx.counter, blades)?;
 
     // term = src (power 1)
     let mut term: Vec<Value> = src_scalars.clone();
@@ -432,19 +478,19 @@ fn lower_exp(
         let cf = inv_fact[k];
         // result_acc += term * cf
         for b in 0..blades {
-            let t = next_value(counter)?;
-            new_insts.push(Inst::Const {
+            let t = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::Const {
                 dst: Value(t),
                 value: cf,
             });
-            let p = next_value(counter)?;
-            new_insts.push(Inst::FMul {
+            let p = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::FMul {
                 dst: Value(p),
                 lhs: term[b],
                 rhs: Value(t),
             });
-            let nv = next_value(counter)?;
-            new_insts.push(Inst::FAdd {
+            let nv = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::FAdd {
                 dst: Value(nv),
                 lhs: result_acc[b],
                 rhs: Value(p),
@@ -457,23 +503,31 @@ fn lower_exp(
         // term = term * src
         let mut new_term = Vec::with_capacity(blades);
         for _ in 0..blades {
-            new_term.push(Value(next_value(counter)?));
+            new_term.push(Value(next_value(ctx.counter)?));
         }
-        gen_geom_product(new_insts, counter, ty.sig, &term, &src_scalars, &new_term)?;
+        gen_geom_product(
+            ctx.new_insts,
+            ctx.counter,
+            ty.sig,
+            &term,
+            &src_scalars,
+            &new_term,
+            full,
+        )?;
         term = new_term;
     }
 
     // Fold domain guard poison (NaN for too-large args, 0.0 otherwise) into scalar.
-    let guarded = next_value(counter)?;
-    new_insts.push(Inst::FAdd {
+    let guarded = next_value(ctx.counter)?;
+    ctx.new_insts.push(Inst::FAdd {
         dst: Value(guarded),
         lhs: result_acc[0],
-        rhs: Value(poison),
+        rhs: poison,
     });
     result_acc[0] = Value(guarded);
 
     // copy result_acc to dst_scalars
-    copy_scalars(new_insts, counter, &result_acc, &dst_scalars)
+    copy_scalars(ctx.new_insts, ctx.counter, &result_acc, &dst_scalars)
 }
 
 fn init_identity(
@@ -503,8 +557,258 @@ fn init_identity(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProductKind {
+    Geom,
     Wedge,
     LeftContraction,
+}
+
+#[inline]
+fn full_blade_mask(blade_count: usize) -> u64 {
+    if blade_count >= 64 {
+        u64::MAX
+    } else if blade_count == 0 {
+        0
+    } else {
+        (1u64 << blade_count) - 1
+    }
+}
+
+#[inline]
+fn blade_bit(index: usize) -> u64 {
+    if index >= 64 {
+        0
+    } else {
+        1u64 << index
+    }
+}
+
+#[inline]
+fn blade_demanded(mask: u64, index: usize) -> bool {
+    (mask & blade_bit(index)) != 0
+}
+
+/// Compute which input blades of lhs/rhs are needed to produce the demanded
+/// output blades of a product. Conservative on unexpected signature errors.
+fn product_input_masks(sig: Signature, out_mask: u64, kind: ProductKind) -> (u64, u64) {
+    let n = sig.blade_count();
+    if out_mask == 0 {
+        return (0, 0);
+    }
+    let mut lhs_mask: u64 = 0;
+    let mut rhs_mask: u64 = 0;
+    let full = full_blade_mask(n);
+    for k in 0..n {
+        if !blade_demanded(out_mask, k) {
+            continue;
+        }
+        let gk = Signature::grade_of_blade(k);
+        for i in 0..n {
+            let gi = Signature::grade_of_blade(i);
+            for j in 0..n {
+                let gj = Signature::grade_of_blade(j);
+                let include = match kind {
+                    ProductKind::Geom => true,
+                    ProductKind::Wedge => {
+                        let sum = u16::from(gi) + u16::from(gj);
+                        sum == u16::from(gk)
+                    }
+                    ProductKind::LeftContraction => gj >= gi && (gj - gi) == gk,
+                };
+                if !include {
+                    continue;
+                }
+                match sig.blade_product(i, j) {
+                    Ok((sign, kk)) => {
+                        if kk == k && sign != 0 {
+                            lhs_mask |= blade_bit(i);
+                            rhs_mask |= blade_bit(j);
+                            if lhs_mask == full && rhs_mask == full {
+                                return (lhs_mask, rhs_mask);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        return (full, full);
+                    }
+                }
+            }
+        }
+    }
+    (lhs_mask, rhs_mask)
+}
+
+fn ga_operand_values(inst: &Inst) -> [Option<Value>; 3] {
+    match *inst {
+        Inst::GeomMul { lhs, rhs, .. }
+        | Inst::GaAdd { lhs, rhs, .. }
+        | Inst::GaSub { lhs, rhs, .. }
+        | Inst::Wedge { lhs, rhs, .. }
+        | Inst::LeftContraction { lhs, rhs, .. } => [Some(lhs), Some(rhs), None],
+        Inst::Sandwich { m, a, .. } => [Some(m), Some(a), None],
+        Inst::GaScale { src, scalar, .. } => [Some(src), Some(scalar), None],
+        Inst::Exp { src, .. } | Inst::Reverse { src, .. } | Inst::GradeProject { src, .. } => {
+            [Some(src), None, None]
+        }
+        _ => [None, None, None],
+    }
+}
+
+fn propagate_demand(
+    inst: &Inst,
+    out_mask: u64,
+    demand: &mut BTreeMap<Value, u64>,
+    ga_dsts: &BTreeSet<Value>,
+) -> bool {
+    let mut changed = false;
+    let mut add = |v: Value, m: u64| {
+        if !ga_dsts.contains(&v) || m == 0 {
+            return;
+        }
+        let entry = demand.entry(v).or_insert(0);
+        let before = *entry;
+        *entry |= m;
+        if *entry != before {
+            changed = true;
+        }
+    };
+    match *inst {
+        Inst::GaAdd { lhs, rhs, .. } | Inst::GaSub { lhs, rhs, .. } => {
+            add(lhs, out_mask);
+            add(rhs, out_mask);
+        }
+        Inst::GaScale { src, .. } | Inst::Reverse { src, .. } | Inst::GradeProject { src, .. } => {
+            // Same blade indices. GradeProject could be narrowed to its grade, but
+            // index-based mask propagation is conservative and safe.
+            add(src, out_mask);
+        }
+        Inst::GeomMul { ty, lhs, rhs, .. } => {
+            let (lm, rm) = product_input_masks(ty.sig, out_mask, ProductKind::Geom);
+            add(lhs, lm);
+            add(rhs, rm);
+        }
+        Inst::Wedge { ty, lhs, rhs, .. } => {
+            let (lm, rm) = product_input_masks(ty.sig, out_mask, ProductKind::Wedge);
+            add(lhs, lm);
+            add(rhs, rm);
+        }
+        Inst::LeftContraction { ty, lhs, rhs, .. } => {
+            let (lm, rm) = product_input_masks(ty.sig, out_mask, ProductKind::LeftContraction);
+            add(lhs, lm);
+            add(rhs, rm);
+        }
+        Inst::Sandwich { ty, m, a, .. } => {
+            // out = (m * a) * reverse(m)
+            let (t_mask, rev_m_mask) = product_input_masks(ty.sig, out_mask, ProductKind::Geom);
+            let (m_from_t, a_mask) = product_input_masks(ty.sig, t_mask, ProductKind::Geom);
+            // reverse uses same blade index.
+            let m_mask = m_from_t | rev_m_mask;
+            add(m, m_mask);
+            add(a, a_mask);
+        }
+        Inst::Exp { ty, src, .. } => {
+            // Taylor series mixes blades across terms; conservative full demand.
+            let full = full_blade_mask(ty.blade_count());
+            add(src, full);
+        }
+        _ => {
+            // Unknown GA op: demand all referenced GA values conservatively.
+            let full = out_mask;
+            for v in ga_operand_values(inst).into_iter().flatten() {
+                add(v, if full == 0 { 0 } else { full });
+            }
+            // If we couldn't classify operands, be conservative by ignoring
+            // (no unknown GA ops exist today; this branch is defensive).
+        }
+    }
+    // For Exp, also force dst to full in caller by returning changed when needed.
+    let _ = inst;
+    changed
+}
+
+/// Compute demanded output blade masks for GA-defined SSA values.
+///
+/// Only blades observable through `ret`/`Store`/scalar uses (blade 0 projection)
+/// or required by demanded GA consumers are marked. Unknown/defensive cases are
+/// treated conservatively by callers.
+fn compute_ga_demand(f: &Function) -> BTreeMap<Value, u64> {
+    let mut ga_dsts: BTreeSet<Value> = BTreeSet::new();
+    for inst in &f.insts {
+        if inst.is_ga() {
+            if let Some(dst) = inst.dst() {
+                ga_dsts.insert(dst);
+            }
+        }
+    }
+
+    let mut demand: BTreeMap<Value, u64> = BTreeMap::new();
+    let mut demand_scalar = |v: Value| {
+        if ga_dsts.contains(&v) {
+            let e = demand.entry(v).or_insert(0u64);
+            *e |= 1u64; // blade 0
+        }
+    };
+
+    if let Some(r) = f.ret {
+        demand_scalar(r);
+    }
+    for inst in &f.insts {
+        if !inst.is_ga() {
+            match *inst {
+                Inst::Store { src, .. } => demand_scalar(src),
+                Inst::FAdd { lhs, rhs, .. }
+                | Inst::FMul { lhs, rhs, .. }
+                | Inst::FDiv { lhs, rhs, .. } => {
+                    demand_scalar(lhs);
+                    demand_scalar(rhs);
+                }
+                Inst::FSqrt { src, .. } | Inst::FSin { src, .. } | Inst::FCos { src, .. } => {
+                    demand_scalar(src);
+                }
+                Inst::Const { .. } | Inst::Load { .. } => {}
+                _ => {
+                    for v in inst.referenced_values() {
+                        demand_scalar(v);
+                    }
+                }
+            }
+        }
+    }
+
+    // Exp is conservatively full-output when present as a producer, because its
+    // Taylor recurrence mixes blades internally. Mark it full before back-prop.
+    for inst in &f.insts {
+        if let Inst::Exp { dst, ty, .. } = *inst {
+            let full = full_blade_mask(ty.blade_count());
+            let e = demand.entry(dst).or_insert(0);
+            *e |= full;
+        }
+    }
+
+    let ga_insts: Vec<&Inst> = f.insts.iter().filter(|i| i.is_ga()).collect();
+    for _ in 0..4 {
+        let mut changed = false;
+        for inst in ga_insts.iter().rev() {
+            let Some(dst) = inst.dst() else { continue };
+            let out_mask = *demand.get(&dst).unwrap_or(&0u64);
+            if propagate_demand(inst, out_mask, &mut demand, &ga_dsts) {
+                changed = true;
+            }
+            // Keep Exp fully demanded (conservative internal mixing).
+            if let Inst::Exp { dst, ty, .. } = **inst {
+                let full = full_blade_mask(ty.blade_count());
+                let e = demand.entry(dst).or_insert(0);
+                if (*e | full) != *e {
+                    *e |= full;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    demand
 }
 
 struct LowerCtx<'a> {
@@ -520,6 +824,7 @@ fn lower_ga_add_sub(
     lhs: Value,
     rhs: Value,
     is_sub: bool,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let blades = ty.blade_count();
     let dst_scalars = ctx
@@ -530,6 +835,13 @@ fn lower_ga_add_sub(
     let lhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, lhs, blades)?;
     let rhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, rhs, blades)?;
     for i in 0..blades {
+        if !blade_demanded(out_mask, i) {
+            ctx.new_insts.push(Inst::Const {
+                dst: dst_scalars[i],
+                value: 0.0,
+            });
+            continue;
+        }
         if is_sub {
             // dst = lhs + (-1 * rhs)
             let c = next_value(ctx.counter)?;
@@ -560,23 +872,30 @@ fn lower_ga_add_sub(
 }
 
 fn lower_ga_scale(
-    mapping: &mut BTreeMap<Value, Vec<Value>>,
-    new_insts: &mut Vec<Inst>,
-    counter: &mut u32,
+    ctx: &mut LowerCtx<'_>,
     dst: Value,
     ty: &GaType,
     src: Value,
     scalar: Value,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let blades = ty.blade_count();
-    let dst_scalars = mapping
+    let dst_scalars = ctx
+        .mapping
         .get(&dst)
         .cloned()
         .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
-    let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
-    let scalar_value = scalar_projection(mapping, scalar)?;
+    let src_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, src, blades)?;
+    let scalar_value = scalar_projection(ctx.mapping, scalar)?;
     for i in 0..blades {
-        new_insts.push(Inst::FMul {
+        if !blade_demanded(out_mask, i) {
+            ctx.new_insts.push(Inst::Const {
+                dst: dst_scalars[i],
+                value: 0.0,
+            });
+            continue;
+        }
+        ctx.new_insts.push(Inst::FMul {
             dst: dst_scalars[i],
             lhs: src_scalars[i],
             rhs: scalar_value,
@@ -586,40 +905,47 @@ fn lower_ga_scale(
 }
 
 fn lower_reverse(
-    mapping: &mut BTreeMap<Value, Vec<Value>>,
-    new_insts: &mut Vec<Inst>,
-    counter: &mut u32,
+    ctx: &mut LowerCtx<'_>,
     dst: Value,
     ty: &GaType,
     src: Value,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let blades = ty.blade_count();
-    let dst_scalars = mapping
+    let dst_scalars = ctx
+        .mapping
         .get(&dst)
         .cloned()
         .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
-    let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
+    let src_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, src, blades)?;
     for (idx, &sv) in src_scalars.iter().enumerate().take(blades) {
+        if !blade_demanded(out_mask, idx) {
+            ctx.new_insts.push(Inst::Const {
+                dst: dst_scalars[idx],
+                value: 0.0,
+            });
+            continue;
+        }
         let grade = u32::from(Signature::grade_of_blade(idx));
         let parity = (grade * (grade.saturating_sub(1)) / 2) & 1;
         if parity == 0 {
-            let z = next_value(counter)?;
-            new_insts.push(Inst::Const {
+            let z = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::Const {
                 dst: Value(z),
                 value: 0.0,
             });
-            new_insts.push(Inst::FAdd {
+            ctx.new_insts.push(Inst::FAdd {
                 dst: dst_scalars[idx],
                 lhs: sv,
                 rhs: Value(z),
             });
         } else {
-            let c = next_value(counter)?;
-            new_insts.push(Inst::Const {
+            let c = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::Const {
                 dst: Value(c),
                 value: -1.0,
             });
-            new_insts.push(Inst::FMul {
+            ctx.new_insts.push(Inst::FMul {
                 dst: dst_scalars[idx],
                 lhs: sv,
                 rhs: Value(c),
@@ -630,13 +956,12 @@ fn lower_reverse(
 }
 
 fn lower_grade_project(
-    mapping: &mut BTreeMap<Value, Vec<Value>>,
-    new_insts: &mut Vec<Inst>,
-    counter: &mut u32,
+    ctx: &mut LowerCtx<'_>,
     dst: Value,
     ty: &GaType,
     src: Value,
     grade: u8,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let dim = ty.sig.dimension();
     if grade > dim {
@@ -645,26 +970,34 @@ fn lower_grade_project(
         )));
     }
     let blades = ty.blade_count();
-    let dst_scalars = mapping
+    let dst_scalars = ctx
+        .mapping
         .get(&dst)
         .cloned()
         .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
-    let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
+    let src_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, src, blades)?;
     for (idx, &sv) in src_scalars.iter().enumerate().take(blades) {
+        if !blade_demanded(out_mask, idx) {
+            ctx.new_insts.push(Inst::Const {
+                dst: dst_scalars[idx],
+                value: 0.0,
+            });
+            continue;
+        }
         let g = Signature::grade_of_blade(idx);
         if g == grade {
-            let z = next_value(counter)?;
-            new_insts.push(Inst::Const {
+            let z = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::Const {
                 dst: Value(z),
                 value: 0.0,
             });
-            new_insts.push(Inst::FAdd {
+            ctx.new_insts.push(Inst::FAdd {
                 dst: dst_scalars[idx],
                 lhs: sv,
                 rhs: Value(z),
             });
         } else {
-            new_insts.push(Inst::Const {
+            ctx.new_insts.push(Inst::Const {
                 dst: dst_scalars[idx],
                 value: 0.0,
             });
@@ -680,6 +1013,7 @@ fn lower_wedge_or_contract(
     lhs: Value,
     rhs: Value,
     kind: ProductKind,
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let blades = ty.blade_count();
     let dst_scalars = ctx
@@ -691,6 +1025,13 @@ fn lower_wedge_or_contract(
     let rhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, rhs, blades)?;
     let n = blades;
     for k in 0..n {
+        if !blade_demanded(out_mask, k) {
+            ctx.new_insts.push(Inst::Const {
+                dst: dst_scalars[k],
+                value: 0.0,
+            });
+            continue;
+        }
         let mut current: Option<Value> = None;
         let gk = Signature::grade_of_blade(k);
         for i in 0..n {
@@ -698,6 +1039,7 @@ fn lower_wedge_or_contract(
             for j in 0..n {
                 let gj = Signature::grade_of_blade(j);
                 let include = match kind {
+                    ProductKind::Geom => true,
                     ProductKind::Wedge => {
                         let sum = u16::from(gi) + u16::from(gj);
                         sum == u16::from(gk)
@@ -1319,6 +1661,7 @@ fn gen_geom_product(
     lhs: &[Value],
     rhs: &[Value],
     dst: &[Value],
+    out_mask: u64,
 ) -> Result<(), LowerError> {
     let n = sig.blade_count();
     if lhs.len() != n || rhs.len() != n || dst.len() != n {
@@ -1328,6 +1671,13 @@ fn gen_geom_product(
         });
     }
     for k in 0..n {
+        if !blade_demanded(out_mask, k) {
+            new_insts.push(Inst::Const {
+                dst: dst[k],
+                value: 0.0,
+            });
+            continue;
+        }
         let mut current: Option<Value> = None;
         for i in 0..n {
             for j in 0..n {
@@ -2118,7 +2468,18 @@ mod tests {
             .iter()
             .any(|i| matches!(i, Inst::Load { .. })));
         assert!(after.functions[0].ret.is_some());
-        // Optimization must reduce the naive explosion.
+        // Mask-aware lowering (T-303g) reduces generation even before DCE/CSE:
+        // only blade 0 is observable (Store + scalar ret projection) in this fixture.
+        // The remaining work is the mathematically needed blade-0 contribution chain.
+        assert!(
+            before_total < 18_500,
+            "unoptimized generation should be below pre-T-303g baseline: before_total={before_total} before_f32={before_f32}"
+        );
+        assert!(
+            before_f32 < 15_300,
+            "unoptimized f32 generation should be below pre-T-303g baseline: before_total={before_total} before_f32={before_f32}"
+        );
+        // Optimization must still reduce further.
         assert!(
             after_total < before_total,
             "expected optimized total < before: before_total={before_total} before_f32={before_f32} after_total={after_total} after_f32={after_f32}"
@@ -2126,6 +2487,12 @@ mod tests {
         assert!(
             after_f32 < before_f32,
             "expected optimized f32 ops < before: before_total={before_total} before_f32={before_f32} after_total={after_total} after_f32={after_f32}"
+        );
+        // Honest post-T-303g numbers (update if a proven-safe improvement changes them).
+        assert_eq!(
+            (before_total, before_f32, after_total, after_f32),
+            (15503, 12760, 5008, 5003),
+            "T-314 fixture counts changed; verify semantics and update this honest baseline"
         );
         // Deterministic.
         let after2 = lower_ga_ops(&m).unwrap();
@@ -2144,11 +2511,6 @@ mod tests {
                 "parity mismatch p={p} s={s} t={t} before={b} after={a}"
             );
         }
-        // Keep actual numbers visible in test output on failure; also ensures they are computed.
-        assert!(
-            before_total > 1000,
-            "fixture should be large: {before_total}"
-        );
         eprintln!(
             "T-314 fixture lower.rs: before_total={before_total} before_f32={before_f32} after_total={after_total} after_f32={after_f32}"
         );
@@ -2431,5 +2793,140 @@ mod tests {
         let l1 = lower_ga_ops(&m2).unwrap();
         let l2 = lower_ga_ops(&m2).unwrap();
         assert_eq!(l1, l2);
+    }
+
+    fn assert_chain_laziness_parity() {
+        let sig = Signature::new(3, 0, 0).unwrap(); // 8 blades
+        let mask = BladeMask::full(sig.dimension()).unwrap();
+        let ty = GaType { sig, mask };
+
+        // Chain where only blade 0 is observable via ret/Store; internal blades must
+        // still contribute correctly through products/sandwich.
+        let chain = Module::new(vec![Function::new(
+            "chain",
+            vec![Value(0), Value(1), Value(2)],
+            vec![
+                Inst::GeomMul {
+                    dst: Value(3),
+                    ty,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::Sandwich {
+                    dst: Value(4),
+                    ty,
+                    m: Value(1),
+                    a: Value(3),
+                },
+                Inst::GeomMul {
+                    dst: Value(5),
+                    ty,
+                    lhs: Value(4),
+                    rhs: Value(2),
+                },
+                Inst::Store {
+                    src: Value(5),
+                    slot: 0,
+                },
+                Inst::Load {
+                    dst: Value(6),
+                    slot: 0,
+                },
+            ],
+            Some(Value(6)),
+        )]);
+        let unopt = lower_ga_ops_unoptimized(&chain).unwrap();
+        let opt = lower_ga_ops(&chain).unwrap();
+        for &(a, b, c) in &[
+            (0.0f32, 1.0, 1.0),
+            (1.0, 2.0, 3.0),
+            (-0.5, 0.25, 4.0),
+            (0.125, -2.0, 0.75),
+            (1000.0, 0.001, -3.0),
+        ] {
+            let u = run_scalar(&unopt, "chain", &[a, b, c]);
+            let o = run_scalar(&opt, "chain", &[a, b, c]);
+            assert!(
+                (u - o).abs() <= 1e-3,
+                "parity a={a} b={b} c={c} unopt={u} opt={o}"
+            );
+        }
+        // Determinism.
+        let opt2 = lower_ga_ops(&chain).unwrap();
+        assert_eq!(opt, opt2);
+    }
+
+    fn assert_observable_errors_preserved_after_lowering() {
+        let sig = Signature::new(3, 0, 0).unwrap(); // 8 blades
+        let mask = BladeMask::full(sig.dimension()).unwrap();
+        let ty = GaType { sig, mask };
+
+        // Observable div0 must still error after lazy lowering.
+        let div0 = Module::new(vec![Function::new(
+            "div0",
+            vec![Value(0)],
+            vec![
+                Inst::Const {
+                    dst: Value(1),
+                    value: 0.0,
+                },
+                Inst::FDiv {
+                    dst: Value(2),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+            ],
+            Some(Value(2)),
+        )]);
+        let lowered = lower_ga_ops(&div0).unwrap();
+        let err = crate::ga_backend::runtime::execute_module(&lowered, "div0", &[1.0]).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::ga_backend::runtime::RuntimeError::DivisionByZero
+        ));
+
+        // Observable sqrt(-1) must still error.
+        let sqrt_neg = Module::new(vec![Function::new(
+            "sqrt_neg",
+            vec![],
+            vec![
+                Inst::Const {
+                    dst: Value(0),
+                    value: -1.0,
+                },
+                Inst::FSqrt {
+                    dst: Value(1),
+                    src: Value(0),
+                },
+            ],
+            Some(Value(1)),
+        )]);
+        let lowered = lower_ga_ops(&sqrt_neg).unwrap();
+        let err =
+            crate::ga_backend::runtime::execute_module(&lowered, "sqrt_neg", &[]).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::ga_backend::runtime::RuntimeError::NonFinite(_)
+        ));
+
+        // Undefined operand is rejected conservatively (no partial mutation).
+        let bad = Module::new(vec![Function::new(
+            "bad",
+            vec![],
+            vec![Inst::GeomMul {
+                dst: Value(1),
+                ty,
+                lhs: Value(2),
+                rhs: Value(3),
+            }],
+            None,
+        )]);
+        assert!(lower_ga_ops(&bad).is_err());
+    }
+
+    #[test]
+    fn mask_aware_laziness_parity_and_observable_errors() {
+        assert_chain_laziness_parity();
+        assert_observable_errors_preserved_after_lowering();
     }
 }

@@ -1,0 +1,5026 @@
+//! Dependency-free glTF 2.0 importer and exporter for `.gltf` (JSON) and `.glb`
+//! (binary) files.
+//!
+//! The interchange layer is deliberately limited to the core geometry/material
+//! subset and returns [`GltfAsset`] built on existing engine types ([`MeshAsset`],
+//! [`Vertex3`]). All JSON reading/writing goes through the strict crate-local
+//! `json` module and the existing strict Base64 codec in `ogon`; no third-party
+//! crates, no network access, and no `unsafe`.
+//!
+//! # Supported subset and documented contract
+//!
+//! * Container: `.gltf` JSON text and `.glb` version 2 (header magic `glTF`,
+//!   first chunk `JSON`, optional single `BIN` chunk; unknown trailing chunks
+//!   are skipped; chunk lengths must be 4-byte aligned and stay inside the
+//!   declared file length). UTF-8 BOM at the start of the JSON text is ignored.
+//! * `asset.version` must be `"2.0"`; any other version (including a GLB header
+//!   version other than 2) fails with [`GltfError::UnsupportedVersion`]. An
+//!   `asset.minVersion` other than `"2.0"` is rejected the same way.
+//! * Buffers: embedded data URIs (`data:application/octet-stream;base64,...` or
+//!   `data:application/gltf-buffer;base64,...`), the GLB `BIN` chunk for buffer 0
+//!   without `uri`, or external relative files loaded through a sanitized loader.
+//!   External URIs are percent-decoded, then rejected with
+//!   [`GltfError::PathEscape`] if they are absolute, contain a scheme/colon,
+//!   a backslash, an empty/`.`/`..` path segment, control characters, or NUL.
+//!   Decoded buffer length must match `buffer.byteLength` exactly (the GLB `BIN`
+//!   chunk may carry up to 3 zero padding bytes, per the glTF 2.0 specification).
+//! * Buffer views and accessors: component types `BYTE` (5120),
+//!   `UNSIGNED_BYTE` (5121), `SHORT` (5122), `UNSIGNED_SHORT` (5123),
+//!   `UNSIGNED_INT` (5125), `FLOAT`
+//!   (5126); types `SCALAR`, `VEC2`, `VEC3`, `VEC4`; interleaved `byteStride`
+//!   (multiple of 4 in `4..=252`) and `normalized` integer-to-float conversion
+//!   (`max(v / 127, -1)`, `v / 255`, `max(v / 32767, -1)`, `v / 65535`,
+//!   `v / 4294967295`). Sparse accessors and `MAT2`/`MAT3`/`MAT4` are rejected
+//!   with typed errors. Accessors without `bufferView` read as all zeros.
+//! * Meshes and primitives: mode `TRIANGLES` (4, default) is required for the
+//!   primitive kind; `TRIANGLE_STRIP` (5) and `TRIANGLE_FAN` (6) are converted to
+//!   triangle lists (strip winding alternates for odd triangles); all other modes
+//!   fail with [`GltfError::UnsupportedPrimitiveMode`]. Attributes `POSITION`
+//!   (`VEC3` `FLOAT`, required), `NORMAL` (`VEC3` `FLOAT`, optional) and
+//!   `TEXCOORD_0` (`VEC2` `FLOAT`, or normalized `UNSIGNED_BYTE`/`UNSIGNED_SHORT`;
+//!   optional, zero when absent) are imported; other attributes are validated as
+//!   accessor references but ignored. Indices may be `UNSIGNED_BYTE`,
+//!   `UNSIGNED_SHORT`, or `UNSIGNED_INT`; without indices sequential indices are
+//!   used. Morph targets (`primitive.targets`) are rejected because they are not
+//!   imported.
+//! * All primitives of one glTF mesh are merged into one [`MeshAsset`] in document
+//!   order. Vertex indices of later primitives are offset accordingly, and
+//!   [`GltfAsset::primitive_ranges`] records vertex/index ranges and optional
+//!   material indices per primitive. [`GltfAsset::mesh_names`] is aligned with
+//!   `meshes` (missing glTF mesh names become empty strings).
+//! * Non-finite float values (`NaN`/`Inf`) in accessor data are rejected with
+//!   [`GltfError::NonFinite`]. When a primitive has no `NORMAL` attribute, smooth
+//!   per-vertex normals are computed by area-weighted face normal accumulation
+//!   (in `f64` for determinism); isolated/degenerate vertices receive the
+//!   deterministic fallback `[0.0, 0.0, 1.0]`.
+//! * Materials: name (default `material_<index>`), `pbrMetallicRoughness.
+//!   baseColorFactor` (default `[1, 1, 1, 1]`, values validated in `[0, 1]`),
+//!   `doubleSided` (default `false`), `alphaMode` (`OPAQUE` default, `MASK`,
+//!   `BLEND`). Primitive `material` indices are validated against the material
+//!   table and stored in [`GltfPrimitiveRange::material`].
+//! * Nodes/scenes are summarized deterministically (`node_count`, `scene_count`,
+//!   `default_scene`) with reference-index validation; transforms and hierarchy
+//!   are not applied to geometry in this task.
+//! * All inputs are bounded by [`GltfLimits`]; errors are typed [`GltfError`].
+//!
+//! # Export contract
+//!
+//! * [`export_gltf_json`] writes a self-contained `.gltf` document whose single
+//!   buffer is embedded as a `data:application/octet-stream;base64,...` URI;
+//!   [`export_glb`] writes the same document into a GLB v2 container (JSON chunk
+//!   padded with spaces, BIN chunk padded with zeros). External `.bin` files are
+//!   never emitted.
+//! * Output is deterministic: JSON keys are inserted in a fixed order through
+//!   `crate::json`, buffer views are emitted in mesh/primitive order, and all
+//!   buffers, views, and chunks are 4-byte aligned with zero/space padding.
+//! * Every [`GltfPrimitiveRange`] becomes one glTF primitive with tightly packed
+//!   `POSITION` (`VEC3` `FLOAT`, required `min`/`max`), optional `NORMAL` when the
+//!   source mesh carries normals, `TEXCOORD_0` (`VEC2` `FLOAT` — every
+//!   [`Vertex3`] has UV coordinates), and triangle-list indices (`UNSIGNED_SHORT`
+//!   when the primitive has at most 65 536 vertices, otherwise `UNSIGNED_INT`).
+//!   Materials preserve name, `baseColorFactor`, `doubleSided`, and `alphaMode`.
+//! * Export emits one node per mesh, one scene referencing all nodes, and
+//!   `scene: 0`; the input summary fields `node_count`, `scene_count`, and
+//!   `default_scene` are therefore normalized to `meshes.len()`, `1`, and
+//!   `Some(0)` and are not copied verbatim.
+//! * Export requires `asset.version == "2.0"`, at least one mesh, and primitive
+//!   ranges that contiguously cover the entire mesh (triangle lists of at least
+//!   three indices, multiple of three, referencing only their own vertex range).
+//!   Non-finite coordinates return [`GltfError::NonFinite`]; malformed ranges,
+//!   indices, materials, or names return typed errors without partial output.
+//!   All [`GltfLimits`] bounds (including `max_file_bytes`) are enforced for
+//!   export, so an exported document is accepted by the importer with the same
+//!   limits. `max_uri_len` applies to external URIs only; embedded data URIs are
+//!   bounded by `max_buffer_bytes` and `max_file_bytes`.
+//! * [`GltfAsset::from_mesh`] builds a single-mesh exportable asset from a
+//!   [`MeshAsset`]. [`NativeAsset`](crate::native_asset::NativeAsset) is not
+//!   converted directly because its skeleton, skin, animation, and submesh
+//!   model is outside this triangle-mesh interchange subset.
+
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::assets::{MeshAsset, Vertex3};
+use crate::json::{self, JsonError, Value as Json};
+use crate::ogon;
+
+const GLB_MAGIC: &[u8; 4] = b"glTF";
+const GLB_HEADER_BYTES: usize = 12;
+const GLB_CHUNK_HEADER_BYTES: usize = 8;
+const GLB_CHUNK_JSON: u32 = 0x4E4F_534A;
+const GLB_CHUNK_BIN: u32 = 0x004E_4942;
+
+const GLB_VERSION_2: u32 = 2;
+const GLTF_VERSION_2_0: &str = "2.0";
+
+const COMPONENT_BYTE: u32 = 5120;
+const COMPONENT_UNSIGNED_BYTE: u32 = 5121;
+const COMPONENT_SHORT: u32 = 5122;
+const COMPONENT_UNSIGNED_SHORT: u32 = 5123;
+const COMPONENT_UNSIGNED_INT: u32 = 5125;
+const COMPONENT_FLOAT: u32 = 5126;
+
+const MODE_TRIANGLES: u32 = 4;
+const MODE_TRIANGLE_STRIP: u32 = 5;
+const MODE_TRIANGLE_FAN: u32 = 6;
+
+const TARGET_ARRAY_BUFFER: u64 = 34_962;
+const TARGET_ELEMENT_ARRAY_BUFFER: u64 = 34_963;
+
+/// External buffer loader callback used by the `.gltf` entry points.
+///
+/// Receives a sanitized, percent-decoded relative URI path with `/` separators
+/// (never absolute, never containing `..`, backslash, colon, or NUL) and returns
+/// the exact buffer bytes declared by `buffer.byteLength`.
+pub type GltfExternalLoader<'a> = &'a mut dyn FnMut(&str) -> Result<Vec<u8>, GltfError>;
+
+/// Tuning limits for one glTF import.
+///
+/// Defaults are initial production bounds with typed [`GltfError::LimitExceeded`]
+/// / [`GltfError::TooLarge`] failures. Callers that need larger assets can pass
+/// increased limits through the `*_with_limits` entry points; the absolute
+/// `MeshAsset` and JSON limits of the engine still apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GltfLimits {
+    /// Maximum accepted `.gltf`/`.glb` input size in bytes.
+    pub max_file_bytes: usize,
+    /// Maximum number of entries in `buffers`.
+    pub max_buffers: usize,
+    /// Maximum declared/decoded size of a single buffer in bytes.
+    pub max_buffer_bytes: usize,
+    /// Maximum sum of all declared buffer sizes in bytes.
+    pub max_total_buffer_bytes: usize,
+    /// Maximum number of entries in `bufferViews`.
+    pub max_buffer_views: usize,
+    /// Maximum number of entries in `accessors`.
+    pub max_accessors: usize,
+    /// Maximum element count of a single accessor.
+    pub max_accessor_count: usize,
+    /// Maximum number of glTF meshes (each becomes one `MeshAsset`).
+    pub max_meshes: usize,
+    /// Maximum number of primitives per glTF mesh.
+    pub max_primitives_per_mesh: usize,
+    /// Maximum number of materials.
+    pub max_materials: usize,
+    /// Maximum number of nodes in the summary.
+    pub max_nodes: usize,
+    /// Maximum number of scenes in the summary.
+    pub max_scenes: usize,
+    /// Maximum merged vertices in one mesh.
+    pub max_vertices_per_mesh: usize,
+    /// Maximum merged indices in one mesh.
+    pub max_indices_per_mesh: usize,
+    /// Maximum merged vertices across all meshes.
+    pub max_total_vertices: usize,
+    /// Maximum merged indices across all meshes.
+    pub max_total_indices: usize,
+    /// Maximum byte length of imported strings (names, generator, attributes).
+    pub max_string_bytes: usize,
+    /// Maximum byte length of an external relative buffer URI.
+    pub max_uri_len: usize,
+}
+
+impl Default for GltfLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 256 * 1024 * 1024,
+            max_buffers: 64,
+            max_buffer_bytes: 256 * 1024 * 1024,
+            max_total_buffer_bytes: 512 * 1024 * 1024,
+            max_buffer_views: 65_536,
+            max_accessors: 65_536,
+            max_accessor_count: 8_000_000,
+            max_meshes: 4_096,
+            max_primitives_per_mesh: 4_096,
+            max_materials: 1_024,
+            max_nodes: 65_536,
+            max_scenes: 1_024,
+            max_vertices_per_mesh: 2_000_000,
+            max_indices_per_mesh: 8_000_000,
+            max_total_vertices: 8_000_000,
+            max_total_indices: 24_000_000,
+            max_string_bytes: 16_384,
+            max_uri_len: 4_096,
+        }
+    }
+}
+
+/// glTF alpha mode of a material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GltfAlphaMode {
+    /// Fully opaque (glTF default).
+    Opaque,
+    /// Alpha-tested cutout.
+    Mask,
+    /// Alpha-blended.
+    Blend,
+}
+
+/// Basic PBR material description imported from glTF.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfMaterial {
+    /// Material name; missing names become `material_<index>`.
+    pub name: String,
+    /// Linear base color factor (`baseColorFactor`), default `[1, 1, 1, 1]`.
+    pub base_color_factor: [f32; 4],
+    /// Whether back faces are rendered (`doubleSided`), default `false`.
+    pub double_sided: bool,
+    /// Alpha mode (`alphaMode`), default [`GltfAlphaMode::Opaque`].
+    pub alpha_mode: GltfAlphaMode,
+}
+
+/// Mapping of one glTF primitive inside a merged [`MeshAsset`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GltfPrimitiveRange {
+    /// Material table index referenced by `primitive.material`, if any.
+    pub material: Option<usize>,
+    /// First vertex index of the primitive in the merged mesh.
+    pub vertex_start: usize,
+    /// Number of vertices contributed by the primitive.
+    pub vertex_count: usize,
+    /// First triangle-list index of the primitive in the merged mesh.
+    pub index_start: usize,
+    /// Number of triangle-list indices contributed by the primitive.
+    pub index_count: usize,
+}
+
+/// Parsed glTF 2.0 asset with geometry, materials, and document summary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfAsset {
+    /// `asset.version` string of the imported document (always `"2.0"`).
+    pub version: String,
+    /// Optional `asset.generator` string.
+    pub generator: Option<String>,
+    /// One validated [`MeshAsset`] per glTF mesh, in document order.
+    pub meshes: Vec<MeshAsset>,
+    /// Mesh names aligned with `meshes`; missing glTF names are empty strings.
+    pub mesh_names: Vec<String>,
+    /// Per-mesh primitive ranges aligned with `meshes` and document order.
+    pub primitive_ranges: Vec<Vec<GltfPrimitiveRange>>,
+    /// Material table in document order.
+    pub materials: Vec<GltfMaterial>,
+    /// Number of entries in `nodes` (summary only, hierarchy not imported).
+    pub node_count: usize,
+    /// Number of entries in `scenes` (summary only).
+    pub scene_count: usize,
+    /// Index of the default scene from `scene`, validated against `scenes`.
+    pub default_scene: Option<usize>,
+}
+
+/// Typed errors produced by glTF parsing, validation, and loading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GltfError {
+    /// Strict JSON parser error.
+    Json(JsonError),
+    /// Structurally invalid glTF/GLB document.
+    InvalidGltf(String),
+    /// Unsupported asset or GLB container version.
+    UnsupportedVersion(String),
+    /// Buffer has neither a `uri` nor a GLB `BIN` chunk.
+    MissingBuffer(usize),
+    /// External buffer URI is absolute, escapes the base directory, or has a scheme.
+    PathEscape(String),
+    /// External buffer could not be loaded.
+    ExternalFile {
+        /// Original buffer URI from the document.
+        uri: String,
+        /// Underlying failure description.
+        message: String,
+    },
+    /// Malformed data URI or invalid Base64 payload.
+    Base64(String),
+    /// Buffer view range lies outside its buffer or overflows.
+    BufferOutOfBounds(String),
+    /// Accessor range/index lies outside its view, buffer, or vertex array.
+    AccessorOutOfBounds(String),
+    /// Accessor metadata, alignment, or usage is invalid.
+    InvalidAccessor(String),
+    /// Primitive `mode` is not supported (only triangles/strip/fan are converted).
+    UnsupportedPrimitiveMode(u32),
+    /// Accessor `componentType` is not supported.
+    UnsupportedComponentType(u32),
+    /// Accessor `type` is not `SCALAR`/`VEC2`/`VEC3`/`VEC4`.
+    UnsupportedAccessorType(String),
+    /// File, buffer, or decoded payload exceeds a byte-size limit.
+    TooLarge(String),
+    /// A count/length limit from [`GltfLimits`] was exceeded.
+    LimitExceeded {
+        /// Limit name.
+        what: &'static str,
+        /// Supplied value.
+        value: usize,
+        /// Maximum allowed value.
+        limit: usize,
+    },
+    /// Accessor data contains `NaN` or infinity.
+    NonFinite(String),
+    /// Filesystem I/O failure while reading the main file or external buffer.
+    Io(String),
+}
+
+impl fmt::Display for GltfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "ошибка JSON glTF: {error}"),
+            Self::InvalidGltf(message) => write!(f, "некорректный glTF: {message}"),
+            Self::UnsupportedVersion(message) => {
+                write!(f, "неподдерживаемая версия glTF: {message}")
+            }
+            Self::MissingBuffer(index) => {
+                write!(f, "буфер {index} не имеет данных (нет URI и BIN-чанка)")
+            }
+            Self::PathEscape(uri) => write!(f, "небезопасный путь в URI буфера: {uri:?}"),
+            Self::ExternalFile { uri, message } => {
+                write!(f, "ошибка внешнего файла {uri:?}: {message}")
+            }
+            Self::Base64(message) => write!(f, "ошибка Base64: {message}"),
+            Self::BufferOutOfBounds(message) => write!(f, "выход за границы буфера: {message}"),
+            Self::AccessorOutOfBounds(message) => {
+                write!(f, "выход за границы аксессора: {message}")
+            }
+            Self::InvalidAccessor(message) => write!(f, "некорректный аксессор: {message}"),
+            Self::UnsupportedPrimitiveMode(mode) => {
+                write!(f, "режим примитива {mode} не поддерживается")
+            }
+            Self::UnsupportedComponentType(code) => {
+                write!(f, "тип компонента аксессора {code} не поддерживается")
+            }
+            Self::UnsupportedAccessorType(name) => {
+                write!(f, "тип аксессора {name:?} не поддерживается")
+            }
+            Self::TooLarge(message) => write!(f, "слишком большой объём данных glTF: {message}"),
+            Self::LimitExceeded { what, value, limit } => {
+                write!(f, "превышен лимит {what}: {value} при максимуме {limit}")
+            }
+            Self::NonFinite(message) => {
+                write!(f, "нечисловое значение (NaN/Inf) в данных glTF: {message}")
+            }
+            Self::Io(message) => write!(f, "ошибка ввода-вывода glTF: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for GltfError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Parse `.gltf` JSON text using default limits and embedded data URIs only.
+///
+/// External buffer URIs fail with [`GltfError::ExternalFile`]; use
+/// [`parse_gltf_json_with_loader`] to supply external buffer bytes.
+pub fn parse_gltf_json(text: &str) -> Result<GltfAsset, GltfError> {
+    let limits = GltfLimits::default();
+    parse_document(text, None, &limits, None)
+}
+
+/// Parse `.gltf` JSON text using default limits and a caller-provided external loader.
+///
+/// The loader receives a validated, percent-decoded relative URI path with `/`
+/// separators (never absolute, never containing `..`, backslash, colon, or NUL),
+/// and must return the exact buffer bytes declared by `buffer.byteLength`.
+pub fn parse_gltf_json_with_loader(
+    text: &str,
+    loader: GltfExternalLoader<'_>,
+) -> Result<GltfAsset, GltfError> {
+    let limits = GltfLimits::default();
+    parse_document(text, None, &limits, Some(loader))
+}
+
+/// Parse `.gltf` JSON text with explicit limits and an optional external loader.
+pub fn parse_gltf_json_with_limits(
+    text: &str,
+    limits: &GltfLimits,
+    loader: Option<GltfExternalLoader<'_>>,
+) -> Result<GltfAsset, GltfError> {
+    parse_document(text, None, limits, loader)
+}
+
+/// Detect `.gltf` JSON vs `.glb` binary from `bytes`, using default limits.
+///
+/// For `.gltf` input, external relative buffers are read from `base_dir` with
+/// bounded allocation. For `.glb` input, buffer 0 without `uri` resolves to the
+/// `BIN` chunk; other external buffers (if any) resolve under `base_dir`.
+pub fn load_gltf_bytes(bytes: &[u8], base_dir: &Path) -> Result<GltfAsset, GltfError> {
+    let limits = GltfLimits::default();
+    load_gltf_bytes_with_limits(bytes, base_dir, &limits)
+}
+
+/// [`load_gltf_bytes`] with explicit limits.
+pub fn load_gltf_bytes_with_limits(
+    bytes: &[u8],
+    base_dir: &Path,
+    limits: &GltfLimits,
+) -> Result<GltfAsset, GltfError> {
+    ensure_byte_limit(bytes.len(), limits.max_file_bytes, "размер файла glTF")?;
+    let mut loader = |relative: &str| -> Result<Vec<u8>, GltfError> {
+        let path = join_relative_path(base_dir, relative);
+        read_bounded_file(&path, limits.max_buffer_bytes)
+    };
+    if bytes.starts_with(GLB_MAGIC) {
+        let (json_text, bin) = parse_glb_parts(bytes, limits)?;
+        parse_document(json_text, bin, limits, Some(&mut loader))
+    } else {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| GltfError::InvalidGltf("файл glTF не является корректным UTF-8".into()))?;
+        parse_document(text, None, limits, Some(&mut loader))
+    }
+}
+
+/// Load a `.gltf` or `.glb` file from disk with default limits.
+///
+/// External buffers are resolved relative to the file's parent directory.
+pub fn load_gltf_file(path: &Path) -> Result<GltfAsset, GltfError> {
+    let limits = GltfLimits::default();
+    load_gltf_file_with_limits(path, &limits)
+}
+
+/// [`load_gltf_file`] with explicit limits.
+pub fn load_gltf_file_with_limits(
+    path: &Path,
+    limits: &GltfLimits,
+) -> Result<GltfAsset, GltfError> {
+    let bytes = read_bounded_file(path, limits.max_file_bytes)?;
+    let base_dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    load_gltf_bytes_with_limits(&bytes, base_dir, limits)
+}
+
+// ---------------------------------------------------------------------------
+// GLB container parsing
+// ---------------------------------------------------------------------------
+
+fn parse_glb_parts<'a>(
+    bytes: &'a [u8],
+    limits: &GltfLimits,
+) -> Result<(&'a str, Option<&'a [u8]>), GltfError> {
+    ensure_byte_limit(bytes.len(), limits.max_file_bytes, "размер файла GLB")?;
+    if bytes.len() < GLB_HEADER_BYTES {
+        return Err(GltfError::InvalidGltf(
+            "заголовок GLB усечён (меньше 12 байт)".into(),
+        ));
+    }
+    let magic = bytes
+        .get(..4)
+        .ok_or_else(|| GltfError::InvalidGltf("заголовок GLB усечён".into()))?;
+    if magic != GLB_MAGIC {
+        return Err(GltfError::InvalidGltf(
+            "неверная сигнатура GLB (ожидается glTF)".into(),
+        ));
+    }
+    let version = read_u32_le(bytes, 4)?;
+    if version != GLB_VERSION_2 {
+        return Err(GltfError::UnsupportedVersion(format!(
+            "версия контейнера GLB {version}"
+        )));
+    }
+    let declared_len = read_u32_le(bytes, 8)? as usize;
+    if declared_len != bytes.len() {
+        return Err(GltfError::InvalidGltf(format!(
+            "заявленная длина GLB {declared_len} не совпадает с фактической {}",
+            bytes.len()
+        )));
+    }
+    let mut offset = GLB_HEADER_BYTES;
+    let mut chunk_index = 0usize;
+    let mut json_chunk: Option<&'a [u8]> = None;
+    let mut bin_chunk: Option<&'a [u8]> = None;
+    while offset < declared_len {
+        let header_end = offset
+            .checked_add(GLB_CHUNK_HEADER_BYTES)
+            .ok_or_else(|| GltfError::InvalidGltf("переполнение смещения чанка GLB".into()))?;
+        if header_end > declared_len {
+            return Err(GltfError::InvalidGltf(
+                "заголовок чанка GLB выходит за пределы файла".into(),
+            ));
+        }
+        let chunk_len = read_u32_le(bytes, offset)? as usize;
+        let chunk_type = read_u32_le(bytes, offset + 4)?;
+        if chunk_len % 4 != 0 {
+            return Err(GltfError::InvalidGltf(format!(
+                "длина чанка GLB {chunk_len} не кратна 4"
+            )));
+        }
+        let chunk_end = header_end
+            .checked_add(chunk_len)
+            .ok_or_else(|| GltfError::InvalidGltf("переполнение длины чанка GLB".into()))?;
+        if chunk_end > declared_len {
+            return Err(GltfError::InvalidGltf(
+                "чанк GLB выходит за пределы файла".into(),
+            ));
+        }
+        let chunk_data = bytes
+            .get(header_end..chunk_end)
+            .ok_or_else(|| GltfError::InvalidGltf("данные чанка GLB недоступны".into()))?;
+        accept_glb_chunk(
+            chunk_index,
+            chunk_type,
+            chunk_data,
+            &mut json_chunk,
+            &mut bin_chunk,
+        )?;
+        chunk_index = chunk_index.saturating_add(1);
+        offset = chunk_end;
+    }
+    if offset != declared_len {
+        return Err(GltfError::InvalidGltf(
+            "граница чанков GLB не совпадает с длиной файла".into(),
+        ));
+    }
+    let json_data =
+        json_chunk.ok_or_else(|| GltfError::InvalidGltf("в GLB отсутствует JSON-чанк".into()))?;
+    let json_text = std::str::from_utf8(json_data)
+        .map_err(|_| GltfError::InvalidGltf("JSON-чанк GLB не является UTF-8".into()))?;
+    Ok((json_text, bin_chunk))
+}
+
+fn accept_glb_chunk<'a>(
+    chunk_index: usize,
+    chunk_type: u32,
+    chunk_data: &'a [u8],
+    json_chunk: &mut Option<&'a [u8]>,
+    bin_chunk: &mut Option<&'a [u8]>,
+) -> Result<(), GltfError> {
+    match chunk_type {
+        GLB_CHUNK_JSON => {
+            if chunk_index != 0 {
+                return Err(GltfError::InvalidGltf(
+                    "первый чанк GLB должен быть JSON".into(),
+                ));
+            }
+            if json_chunk.is_some() {
+                return Err(GltfError::InvalidGltf("повторяющийся JSON-чанк GLB".into()));
+            }
+            *json_chunk = Some(chunk_data);
+        }
+        GLB_CHUNK_BIN => {
+            if json_chunk.is_none() {
+                return Err(GltfError::InvalidGltf(
+                    "BIN-чанк GLB должен следовать после JSON-чанка".into(),
+                ));
+            }
+            if bin_chunk.is_some() {
+                return Err(GltfError::InvalidGltf("повторяющийся BIN-чанк GLB".into()));
+            }
+            *bin_chunk = Some(chunk_data);
+        }
+        _ => {
+            if chunk_index == 0 {
+                return Err(GltfError::InvalidGltf(
+                    "первый чанк GLB должен быть JSON".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, GltfError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| GltfError::InvalidGltf("переполнение смещения чтения".into()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| GltfError::InvalidGltf("усечённые двоичные данные".into()))?;
+    let array: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| GltfError::InvalidGltf("усечённые двоичные данные".into()))?;
+    Ok(u32::from_le_bytes(array))
+}
+
+// ---------------------------------------------------------------------------
+// Document parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccessorShape {
+    Scalar,
+    Vec2,
+    Vec3,
+    Vec4,
+}
+
+impl AccessorShape {
+    fn parse(name: &str) -> Result<Self, GltfError> {
+        match name {
+            "SCALAR" => Ok(Self::Scalar),
+            "VEC2" => Ok(Self::Vec2),
+            "VEC3" => Ok(Self::Vec3),
+            "VEC4" => Ok(Self::Vec4),
+            other => Err(GltfError::UnsupportedAccessorType(other.to_owned())),
+        }
+    }
+
+    const fn components(self) -> usize {
+        match self {
+            Self::Scalar => 1,
+            Self::Vec2 => 2,
+            Self::Vec3 => 3,
+            Self::Vec4 => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ComponentKind {
+    Byte,
+    UnsignedByte,
+    Short,
+    UnsignedShort,
+    UnsignedInt,
+    Float,
+}
+
+impl ComponentKind {
+    fn from_code(code: u32) -> Result<Self, GltfError> {
+        match code {
+            COMPONENT_BYTE => Ok(Self::Byte),
+            COMPONENT_UNSIGNED_BYTE => Ok(Self::UnsignedByte),
+            COMPONENT_SHORT => Ok(Self::Short),
+            COMPONENT_UNSIGNED_SHORT => Ok(Self::UnsignedShort),
+            COMPONENT_UNSIGNED_INT => Ok(Self::UnsignedInt),
+            COMPONENT_FLOAT => Ok(Self::Float),
+            other => Err(GltfError::UnsupportedComponentType(other)),
+        }
+    }
+
+    const fn size(self) -> usize {
+        match self {
+            Self::Byte | Self::UnsignedByte => 1,
+            Self::Short | Self::UnsignedShort => 2,
+            Self::UnsignedInt | Self::Float => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BufferViewInfo {
+    buffer: usize,
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AccessorInfo {
+    buffer_view: Option<usize>,
+    byte_offset: usize,
+    component: ComponentKind,
+    shape: AccessorShape,
+    count: usize,
+    normalized: bool,
+}
+
+struct GltfContext<'a> {
+    buffers: &'a [Vec<u8>],
+    views: &'a [BufferViewInfo],
+    accessors: &'a [AccessorInfo],
+    limits: &'a GltfLimits,
+}
+
+type AccessorLayout<'a> = Option<(&'a [u8], usize, usize)>;
+
+fn parse_document(
+    text: &str,
+    glb_bin: Option<&[u8]>,
+    limits: &GltfLimits,
+    loader: Option<GltfExternalLoader<'_>>,
+) -> Result<GltfAsset, GltfError> {
+    ensure_byte_limit(text.len(), limits.max_file_bytes, "размер JSON glTF")?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let value = json::parse(text).map_err(GltfError::Json)?;
+    let root = json_object(&value, "корень")?;
+    let (version, generator) = parse_asset_info(root, limits)?;
+    let buffers = resolve_buffers(root, glb_bin, limits, loader)?;
+    let views = parse_buffer_views(root, &buffers, limits)?;
+    let accessors = parse_accessors(root, &views, limits)?;
+    let materials = parse_materials(root, limits)?;
+    let context = GltfContext {
+        buffers: &buffers,
+        views: &views,
+        accessors: &accessors,
+        limits,
+    };
+    let (meshes, mesh_names, primitive_ranges) = parse_meshes(root, &context, materials.len())?;
+    let node_count = parse_nodes(root, meshes.len(), limits)?;
+    let (scene_count, default_scene) = parse_scenes(root, node_count, limits)?;
+    Ok(GltfAsset {
+        version,
+        generator,
+        meshes,
+        mesh_names,
+        primitive_ranges,
+        materials,
+        node_count,
+        scene_count,
+        default_scene,
+    })
+}
+
+fn parse_asset_info(
+    root: &[(String, Json)],
+    limits: &GltfLimits,
+) -> Result<(String, Option<String>), GltfError> {
+    let asset_value = json_field(root, "asset")
+        .ok_or_else(|| GltfError::InvalidGltf("отсутствует обязательный объект asset".into()))?;
+    let asset = json_object(asset_value, "asset")?;
+    let version_value = json_field(asset, "version")
+        .ok_or_else(|| GltfError::InvalidGltf("отсутствует asset.version".into()))?;
+    let version = json_string(version_value, "asset.version")?;
+    if version != GLTF_VERSION_2_0 {
+        return Err(GltfError::UnsupportedVersion(format!(
+            "asset.version {version:?}"
+        )));
+    }
+    if let Some(min_value) = json_field(asset, "minVersion") {
+        let min = json_string(min_value, "asset.minVersion")?;
+        if min != GLTF_VERSION_2_0 {
+            return Err(GltfError::UnsupportedVersion(format!(
+                "asset.minVersion {min:?}"
+            )));
+        }
+    }
+    let generator = match json_field(asset, "generator") {
+        None => None,
+        Some(value) => {
+            let text = json_string(value, "asset.generator")?;
+            ensure_string_len(text, "asset.generator", limits)?;
+            Some(text.to_owned())
+        }
+    };
+    Ok((version.to_owned(), generator))
+}
+
+// ---------------------------------------------------------------------------
+// Buffers, data URIs, external files
+// ---------------------------------------------------------------------------
+
+fn resolve_buffers(
+    root: &[(String, Json)],
+    glb_bin: Option<&[u8]>,
+    limits: &GltfLimits,
+    mut loader: Option<GltfExternalLoader<'_>>,
+) -> Result<Vec<Vec<u8>>, GltfError> {
+    let entries = optional_array(root, "buffers", "корень")?;
+    ensure_count(entries.len(), limits.max_buffers, "buffers")?;
+    let mut buffers: Vec<Vec<u8>> = try_vec_capacity(entries.len(), "buffers")?;
+    let mut total_bytes = 0usize;
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("buffers[{index}]");
+        let object = json_object(entry, &path)?;
+        let declared_len = parse_buffer_length(object, &path, limits)?;
+        total_bytes = total_bytes
+            .checked_add(declared_len)
+            .ok_or_else(|| GltfError::TooLarge("переполнение суммарного размера буферов".into()))?;
+        ensure_byte_limit(
+            total_bytes,
+            limits.max_total_buffer_bytes,
+            "суммарный размер буферов",
+        )?;
+        let uri = match json_field(object, "uri") {
+            None => None,
+            Some(value) => Some(json_string(value, &format!("{path}.uri"))?),
+        };
+        let data = match uri {
+            Some(uri_text) if uri_text.starts_with("data:") => {
+                let decoded = decode_data_uri(uri_text, limits)?;
+                if decoded.len() != declared_len {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}: длина декодированного data URI {} не совпадает с byteLength {declared_len}",
+                        decoded.len()
+                    )));
+                }
+                decoded
+            }
+            Some(uri_text) => {
+                let callback: Option<GltfExternalLoader<'_>> = match loader.as_mut() {
+                    Some(inner) => Some(&mut **inner),
+                    None => None,
+                };
+                resolve_external_buffer(uri_text, &path, declared_len, limits, callback)?
+            }
+            None => resolve_binary_chunk(index, declared_len, glb_bin)?,
+        };
+        buffers.push(data);
+    }
+    Ok(buffers)
+}
+
+fn parse_buffer_length(
+    object: &[(String, Json)],
+    path: &str,
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    let value = json_required(object, "byteLength", path)?;
+    let raw = json_u64(value, &format!("{path}.byteLength"))?;
+    if raw == 0 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}.byteLength должен быть положительным"
+        )));
+    }
+    let declared = usize::try_from(raw)
+        .map_err(|_| GltfError::TooLarge(format!("{path}.byteLength {raw} вне диапазона")))?;
+    ensure_byte_limit(declared, limits.max_buffer_bytes, "размер буфера")?;
+    Ok(declared)
+}
+
+fn resolve_binary_chunk(
+    index: usize,
+    declared_len: usize,
+    glb_bin: Option<&[u8]>,
+) -> Result<Vec<u8>, GltfError> {
+    if index != 0 {
+        return Err(GltfError::MissingBuffer(index));
+    }
+    let bin = glb_bin.ok_or(GltfError::MissingBuffer(index))?;
+    if declared_len > bin.len() || bin.len() - declared_len > 3 {
+        return Err(GltfError::InvalidGltf(format!(
+            "byteLength буфера 0 ({declared_len}) не согласован с BIN-чанком ({} байт)",
+            bin.len()
+        )));
+    }
+    let slice = bin
+        .get(..declared_len)
+        .ok_or_else(|| GltfError::InvalidGltf("BIN-чанк короче byteLength буфера 0".into()))?;
+    let mut data = try_vec_capacity(declared_len, "BIN-чанк")?;
+    data.extend_from_slice(slice);
+    Ok(data)
+}
+
+fn resolve_external_buffer(
+    uri_text: &str,
+    path: &str,
+    declared_len: usize,
+    limits: &GltfLimits,
+    loader: Option<GltfExternalLoader<'_>>,
+) -> Result<Vec<u8>, GltfError> {
+    let relative = resolve_relative_uri(uri_text, limits)?;
+    let loader = loader.ok_or_else(|| GltfError::ExternalFile {
+        uri: uri_text.to_owned(),
+        message: "загрузка внешних буферов отключена".into(),
+    })?;
+    let data = match loader(&relative) {
+        Ok(bytes) => bytes,
+        Err(GltfError::Io(message)) => {
+            return Err(GltfError::ExternalFile {
+                uri: uri_text.to_owned(),
+                message,
+            })
+        }
+        Err(other) => return Err(other),
+    };
+    ensure_byte_limit(
+        data.len(),
+        limits.max_buffer_bytes,
+        "размер внешнего буфера",
+    )?;
+    if data.len() != declared_len {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: внешний буфер {relative:?} имеет длину {} вместо byteLength {declared_len}",
+            data.len()
+        )));
+    }
+    Ok(data)
+}
+
+fn decode_data_uri(uri_text: &str, limits: &GltfLimits) -> Result<Vec<u8>, GltfError> {
+    let rest = uri_text
+        .strip_prefix("data:")
+        .ok_or_else(|| GltfError::Base64("data URI должен начинаться с data:".into()))?;
+    let comma = rest
+        .find(',')
+        .ok_or_else(|| GltfError::Base64("data URI не содержит запятой".into()))?;
+    let header = rest.get(..comma).unwrap_or_default();
+    let payload = rest.get(comma + 1..).unwrap_or_default();
+    let mut parts = header.split(';');
+    let media = parts.next().unwrap_or_default();
+    if !media.is_empty()
+        && !media.eq_ignore_ascii_case("application/octet-stream")
+        && !media.eq_ignore_ascii_case("application/gltf-buffer")
+    {
+        return Err(GltfError::InvalidGltf(format!(
+            "неподдерживаемый media type data URI {media:?}"
+        )));
+    }
+    let mut is_base64 = false;
+    for part in parts {
+        if part.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        } else if !part.is_empty() {
+            return Err(GltfError::InvalidGltf(format!(
+                "неподдерживаемый параметр data URI {part:?}"
+            )));
+        }
+    }
+    if !is_base64 {
+        return Err(GltfError::Base64(
+            "data URI обязан использовать base64-кодирование".into(),
+        ));
+    }
+    if let Some(max_payload) = limits
+        .max_buffer_bytes
+        .checked_mul(4)
+        .and_then(|value| value.checked_div(3))
+        .and_then(|value| value.checked_add(4))
+    {
+        if payload.len() > max_payload {
+            return Err(GltfError::TooLarge(format!(
+                "payload data URI {} байт превышает лимит буфера",
+                payload.len()
+            )));
+        }
+    }
+    let decoded =
+        ogon::base64_decode(payload).map_err(|error| GltfError::Base64(format!("{error}")))?;
+    ensure_byte_limit(
+        decoded.len(),
+        limits.max_buffer_bytes,
+        "размер data URI буфера",
+    )?;
+    Ok(decoded)
+}
+
+fn resolve_relative_uri(uri_text: &str, limits: &GltfLimits) -> Result<String, GltfError> {
+    if uri_text.is_empty() {
+        return Err(GltfError::InvalidGltf("пустой URI буфера".into()));
+    }
+    if uri_text.len() > limits.max_uri_len {
+        return Err(GltfError::LimitExceeded {
+            what: "buffer uri length",
+            value: uri_text.len(),
+            limit: limits.max_uri_len,
+        });
+    }
+    let decoded = percent_decode(uri_text)?;
+    if decoded.starts_with('/') || decoded.contains('\\') {
+        return Err(GltfError::PathEscape(uri_text.to_owned()));
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(GltfError::PathEscape(uri_text.to_owned()));
+        }
+        if segment.contains(':') || segment.contains('\0') || segment.chars().any(char::is_control)
+        {
+            return Err(GltfError::PathEscape(uri_text.to_owned()));
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        return Err(GltfError::InvalidGltf("пустой URI буфера".into()));
+    }
+    Ok(segments.join("/"))
+}
+
+fn percent_decode(uri_text: &str) -> Result<String, GltfError> {
+    let bytes = uri_text.as_bytes();
+    let mut decoded = Vec::new();
+    decoded
+        .try_reserve_exact(bytes.len())
+        .map_err(|_| GltfError::TooLarge("недостаточно памяти для URI".into()))?;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = *bytes
+            .get(index)
+            .ok_or_else(|| GltfError::InvalidGltf("переполнение при декодировании URI".into()))?;
+        if byte == b'%' {
+            let high = bytes
+                .get(index + 1)
+                .copied()
+                .and_then(hex_value)
+                .ok_or_else(|| {
+                    GltfError::InvalidGltf(format!("некорректный percent-URI {uri_text:?}"))
+                })?;
+            let low = bytes
+                .get(index + 2)
+                .copied()
+                .and_then(hex_value)
+                .ok_or_else(|| {
+                    GltfError::InvalidGltf(format!("некорректный percent-URI {uri_text:?}"))
+                })?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded)
+        .map_err(|_| GltfError::InvalidGltf(format!("URI не является UTF-8: {uri_text:?}")))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn join_relative_path(base_dir: &Path, relative: &str) -> PathBuf {
+    let mut path = base_dir.to_path_buf();
+    for segment in relative.split('/') {
+        path.push(segment);
+    }
+    path
+}
+
+fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, GltfError> {
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        GltfError::Io(format!("не удалось открыть {}: {error}", path.display()))
+    })?;
+    if !metadata.is_file() {
+        return Err(GltfError::Io(format!(
+            "путь не является файлом: {}",
+            path.display()
+        )));
+    }
+    let len = usize::try_from(metadata.len()).map_err(|_| {
+        GltfError::TooLarge(format!("размер файла {} вне диапазона", path.display()))
+    })?;
+    ensure_byte_limit(len, limit, "размер файла")?;
+    let file = File::open(path).map_err(|error| {
+        GltfError::Io(format!("не удалось открыть {}: {error}", path.display()))
+    })?;
+    let mut bytes: Vec<u8> = try_vec_capacity(len, "файл")?;
+    let read_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            GltfError::Io(format!("не удалось прочитать {}: {error}", path.display()))
+        })?;
+    ensure_byte_limit(bytes.len(), limit, "размер файла")?;
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Buffer views and accessors
+// ---------------------------------------------------------------------------
+
+fn parse_buffer_views(
+    root: &[(String, Json)],
+    buffers: &[Vec<u8>],
+    limits: &GltfLimits,
+) -> Result<Vec<BufferViewInfo>, GltfError> {
+    let entries = optional_array(root, "bufferViews", "корень")?;
+    ensure_count(entries.len(), limits.max_buffer_views, "bufferViews")?;
+    let mut views = try_vec_capacity(entries.len(), "bufferViews")?;
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("bufferViews[{index}]");
+        let object = json_object(entry, &path)?;
+        let buffer_raw = json_u64(
+            json_required(object, "buffer", &path)?,
+            &format!("{path}.buffer"),
+        )?;
+        let buffer = usize::try_from(buffer_raw)
+            .map_err(|_| GltfError::InvalidGltf(format!("{path}.buffer вне диапазона")))?;
+        let buffer_len = buffers.get(buffer).map(Vec::len).ok_or_else(|| {
+            GltfError::InvalidGltf(format!(
+                "{path}.buffer {buffer} вне диапазона буферов {}",
+                buffers.len()
+            ))
+        })?;
+        let byte_offset = optional_usize(object, "byteOffset", &path)?;
+        let byte_length = json_u64(
+            json_required(object, "byteLength", &path)?,
+            &format!("{path}.byteLength"),
+        )
+        .and_then(|raw| {
+            usize::try_from(raw)
+                .map_err(|_| GltfError::InvalidGltf(format!("{path}.byteLength вне диапазона")))
+        })?;
+        if byte_length == 0 {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.byteLength должен быть положительным"
+            )));
+        }
+        let end = byte_offset.checked_add(byte_length).ok_or_else(|| {
+            GltfError::BufferOutOfBounds(format!("{path}: переполнение диапазона"))
+        })?;
+        if end > buffer_len {
+            return Err(GltfError::BufferOutOfBounds(format!(
+                "{path}: конец диапазона {end} превышает длину буфера {buffer_len}"
+            )));
+        }
+        let byte_stride = match json_field(object, "byteStride") {
+            None => None,
+            Some(value) => {
+                let stride = json_u64(value, &format!("{path}.byteStride"))?;
+                if !(4..=252).contains(&stride) || stride % 4 != 0 {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.byteStride {stride} должен быть кратен 4 в диапазоне 4..=252"
+                    )));
+                }
+                Some(stride as usize)
+            }
+        };
+        if let Some(target_value) = json_field(object, "target") {
+            let target = json_u64(target_value, &format!("{path}.target"))?;
+            if target != TARGET_ARRAY_BUFFER && target != TARGET_ELEMENT_ARRAY_BUFFER {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.target {target} не поддерживается"
+                )));
+            }
+        }
+        views.push(BufferViewInfo {
+            buffer,
+            byte_offset,
+            byte_length,
+            byte_stride,
+        });
+    }
+    Ok(views)
+}
+
+fn parse_accessors(
+    root: &[(String, Json)],
+    views: &[BufferViewInfo],
+    limits: &GltfLimits,
+) -> Result<Vec<AccessorInfo>, GltfError> {
+    let entries = optional_array(root, "accessors", "корень")?;
+    ensure_count(entries.len(), limits.max_accessors, "accessors")?;
+    let mut accessors = try_vec_capacity(entries.len(), "accessors")?;
+    for (index, entry) in entries.iter().enumerate() {
+        accessors.push(parse_accessor(entry, index, views, limits)?);
+    }
+    Ok(accessors)
+}
+
+fn parse_accessor(
+    value: &Json,
+    index: usize,
+    views: &[BufferViewInfo],
+    limits: &GltfLimits,
+) -> Result<AccessorInfo, GltfError> {
+    let path = format!("accessors[{index}]");
+    let object = json_object(value, &path)?;
+    let component_raw = json_u64(
+        json_required(object, "componentType", &path)?,
+        &format!("{path}.componentType"),
+    )?;
+    let component_code = u32::try_from(component_raw)
+        .map_err(|_| GltfError::InvalidGltf(format!("{path}.componentType вне диапазона")))?;
+    let component = ComponentKind::from_code(component_code)?;
+    let shape_name = json_string(
+        json_required(object, "type", &path)?,
+        &format!("{path}.type"),
+    )?;
+    let shape = AccessorShape::parse(shape_name)?;
+    let count_raw = json_u64(
+        json_required(object, "count", &path)?,
+        &format!("{path}.count"),
+    )?;
+    let count = usize::try_from(count_raw)
+        .map_err(|_| GltfError::InvalidAccessor(format!("{path}.count вне диапазона")))?;
+    if count == 0 {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}.count должен быть положительным"
+        )));
+    }
+    ensure_count(count, limits.max_accessor_count, "accessor count")?;
+    let normalized = match json_field(object, "normalized") {
+        None => false,
+        Some(value) => json_bool(value, &format!("{path}.normalized"))?,
+    };
+    if normalized && component == ComponentKind::Float {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: FLOAT-аксессор не может быть normalized"
+        )));
+    }
+    if json_field(object, "sparse").is_some() {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: sparse-аксессоры не поддерживаются"
+        )));
+    }
+    validate_accessor_min_max(object, shape, &path)?;
+    let byte_offset = optional_usize(object, "byteOffset", &path)?;
+    let buffer_view = match json_field(object, "bufferView") {
+        None => None,
+        Some(value) => {
+            let raw = json_u64(value, &format!("{path}.bufferView"))?;
+            let view_index = usize::try_from(raw).map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!("{path}.bufferView вне диапазона"))
+            })?;
+            let view = views.get(view_index).ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "{path}.bufferView {view_index} вне диапазона {}",
+                    views.len()
+                ))
+            })?;
+            validate_accessor_bounds(view, component, shape, count, byte_offset, &path)?;
+            Some(view_index)
+        }
+    };
+    Ok(AccessorInfo {
+        buffer_view,
+        byte_offset,
+        component,
+        shape,
+        count,
+        normalized,
+    })
+}
+
+fn validate_accessor_min_max(
+    object: &[(String, Json)],
+    shape: AccessorShape,
+    path: &str,
+) -> Result<(), GltfError> {
+    for key in ["min", "max"] {
+        if let Some(value) = json_field(object, key) {
+            let values = value
+                .as_array()
+                .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.{key}: ожидается массив")))?;
+            if values.len() != shape.components() {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.{key}: длина {} не совпадает с числом компонент {}",
+                    values.len(),
+                    shape.components()
+                )));
+            }
+            for (position, item) in values.iter().enumerate() {
+                match item {
+                    Json::Number(number) if number.is_finite() => {}
+                    _ => {
+                        return Err(GltfError::InvalidGltf(format!(
+                            "{path}.{key}[{position}]: ожидается конечное число"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_accessor_bounds(
+    view: &BufferViewInfo,
+    component: ComponentKind,
+    shape: AccessorShape,
+    count: usize,
+    byte_offset: usize,
+    path: &str,
+) -> Result<(), GltfError> {
+    let component_size = component.size();
+    let element_size = component_size
+        .checked_mul(shape.components())
+        .ok_or_else(|| {
+            GltfError::InvalidAccessor(format!("{path}: переполнение размера элемента"))
+        })?;
+    let stride = view.byte_stride.unwrap_or(element_size);
+    if stride < element_size {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: byteStride {stride} меньше размера элемента {element_size}"
+        )));
+    }
+    if byte_offset % component_size != 0 {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: byteOffset {byte_offset} не выровнен по размеру компонента {component_size}"
+        )));
+    }
+    let absolute = view
+        .byte_offset
+        .checked_add(byte_offset)
+        .ok_or_else(|| GltfError::AccessorOutOfBounds(format!("{path}: переполнение смещения")))?;
+    if absolute % component_size != 0 {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: смещение {absolute} в буфере не выровнено по размеру компонента {component_size}"
+        )));
+    }
+    let span = count
+        .checked_sub(1)
+        .and_then(|value| value.checked_mul(stride))
+        .and_then(|value| value.checked_add(element_size))
+        .ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!("{path}: переполнение диапазона аксессора"))
+        })?;
+    let end = byte_offset.checked_add(span).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!("{path}: переполнение диапазона аксессора"))
+    })?;
+    if end > view.byte_length {
+        return Err(GltfError::AccessorOutOfBounds(format!(
+            "{path}: диапазон {end} превышает byteLength bufferView {}",
+            view.byte_length
+        )));
+    }
+    Ok(())
+}
+
+impl GltfContext<'_> {
+    fn accessor(&self, index: usize) -> Result<&AccessorInfo, GltfError> {
+        self.accessors.get(index).ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!(
+                "accessor {index} вне диапазона {}",
+                self.accessors.len()
+            ))
+        })
+    }
+
+    fn element_layout(
+        &self,
+        accessor_index: usize,
+        expected_shape: AccessorShape,
+    ) -> Result<(&AccessorInfo, AccessorLayout<'_>), GltfError> {
+        let accessor = self.accessor(accessor_index)?;
+        if accessor.shape != expected_shape {
+            return Err(GltfError::InvalidAccessor(format!(
+                "accessor {accessor_index}: ожидается форма {expected_shape:?}, получена {:?}",
+                accessor.shape
+            )));
+        }
+        let element_size = accessor
+            .component
+            .size()
+            .checked_mul(expected_shape.components())
+            .ok_or_else(|| {
+                GltfError::InvalidAccessor(format!(
+                    "accessor {accessor_index}: переполнение размера элемента"
+                ))
+            })?;
+        let Some(view_index) = accessor.buffer_view else {
+            return Ok((accessor, None));
+        };
+        let view = self.views.get(view_index).ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!(
+                "accessor {accessor_index}: bufferView {view_index} вне диапазона"
+            ))
+        })?;
+        let buffer = self.buffers.get(view.buffer).ok_or_else(|| {
+            GltfError::BufferOutOfBounds(format!(
+                "bufferView {view_index}: буфер {} вне диапазона",
+                view.buffer
+            ))
+        })?;
+        let stride = view.byte_stride.unwrap_or(element_size);
+        let base = view
+            .byte_offset
+            .checked_add(accessor.byte_offset)
+            .ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: переполнение смещения"
+                ))
+            })?;
+        Ok((accessor, Some((buffer.as_slice(), base, stride))))
+    }
+
+    fn read_floats(
+        &self,
+        accessor_index: usize,
+        shape: AccessorShape,
+    ) -> Result<Vec<f32>, GltfError> {
+        let (accessor, layout) = self.element_layout(accessor_index, shape)?;
+        let components = shape.components();
+        let total = accessor.count.checked_mul(components).ok_or_else(|| {
+            GltfError::TooLarge(format!(
+                "accessor {accessor_index}: переполнение числа элементов"
+            ))
+        })?;
+        let mut output = try_vec_capacity(total, "значения аксессора")?;
+        let Some((buffer, base, stride)) = layout else {
+            output.resize(total, 0.0);
+            return Ok(output);
+        };
+        let component_size = accessor.component.size();
+        for element in 0..accessor.count {
+            let element_base = element_offset(base, element, stride, accessor_index)?;
+            for component_index in 0..components {
+                let component_offset = element_base
+                    .checked_add(component_index.checked_mul(component_size).ok_or_else(|| {
+                        GltfError::AccessorOutOfBounds(format!(
+                            "accessor {accessor_index}: переполнение смещения компоненты"
+                        ))
+                    })?)
+                    .ok_or_else(|| {
+                        GltfError::AccessorOutOfBounds(format!(
+                            "accessor {accessor_index}: переполнение смещения"
+                        ))
+                    })?;
+                output.push(read_float_component(
+                    buffer,
+                    component_offset,
+                    accessor.component,
+                    accessor.normalized,
+                    accessor_index,
+                )?);
+            }
+        }
+        Ok(output)
+    }
+
+    fn read_indices(&self, accessor_index: usize) -> Result<Vec<u32>, GltfError> {
+        let (accessor, layout) = self.element_layout(accessor_index, AccessorShape::Scalar)?;
+        if accessor.normalized {
+            return Err(GltfError::InvalidAccessor(format!(
+                "accessor {accessor_index}: индексы не могут быть normalized"
+            )));
+        }
+        if !matches!(
+            accessor.component,
+            ComponentKind::UnsignedByte | ComponentKind::UnsignedShort | ComponentKind::UnsignedInt
+        ) {
+            return Err(GltfError::InvalidAccessor(format!(
+                "accessor {accessor_index}: тип компонента индексов {:?} не поддерживается",
+                accessor.component
+            )));
+        }
+        let mut output = try_vec_capacity(accessor.count, "индексы аксессора")?;
+        let Some((buffer, base, stride)) = layout else {
+            output.resize(accessor.count, 0);
+            return Ok(output);
+        };
+        for element in 0..accessor.count {
+            let offset = element_offset(base, element, stride, accessor_index)?;
+            output.push(read_unsigned_component(
+                buffer,
+                offset,
+                accessor.component,
+                accessor_index,
+            )?);
+        }
+        Ok(output)
+    }
+}
+
+fn element_offset(
+    base: usize,
+    element: usize,
+    stride: usize,
+    accessor_index: usize,
+) -> Result<usize, GltfError> {
+    element
+        .checked_mul(stride)
+        .and_then(|delta| base.checked_add(delta))
+        .ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!(
+                "accessor {accessor_index}: переполнение смещения элемента"
+            ))
+        })
+}
+
+fn read_component_slice(
+    buffer: &[u8],
+    offset: usize,
+    size: usize,
+    accessor_index: usize,
+) -> Result<&[u8], GltfError> {
+    let end = offset.checked_add(size).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!(
+            "accessor {accessor_index}: переполнение смещения чтения"
+        ))
+    })?;
+    buffer.get(offset..end).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!(
+            "accessor {accessor_index}: чтение по смещению {offset} выходит за границу буфера"
+        ))
+    })
+}
+
+fn read_float_component(
+    buffer: &[u8],
+    offset: usize,
+    component: ComponentKind,
+    normalized: bool,
+    accessor_index: usize,
+) -> Result<f32, GltfError> {
+    let slice = read_component_slice(buffer, offset, component.size(), accessor_index)?;
+    match component {
+        ComponentKind::Float => {
+            let array: [u8; 4] = slice.try_into().map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: усечённое FLOAT-значение"
+                ))
+            })?;
+            let value = f32::from_le_bytes(array);
+            if !value.is_finite() {
+                return Err(GltfError::NonFinite(format!(
+                    "accessor {accessor_index}: NaN/Inf по смещению {offset}"
+                )));
+            }
+            Ok(value)
+        }
+        ComponentKind::Byte => {
+            let byte = slice.first().copied().ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: пустое BYTE-значение"
+                ))
+            })?;
+            let raw = f32::from(byte as i8);
+            Ok(if normalized {
+                (raw / 127.0).max(-1.0)
+            } else {
+                raw
+            })
+        }
+        ComponentKind::UnsignedByte => {
+            let byte = slice.first().copied().ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: пустое UNSIGNED_BYTE-значение"
+                ))
+            })?;
+            let raw = f32::from(byte);
+            Ok(if normalized { raw / 255.0 } else { raw })
+        }
+        ComponentKind::Short => {
+            let array: [u8; 2] = slice.try_into().map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: усечённое SHORT-значение"
+                ))
+            })?;
+            let raw = f32::from(i16::from_le_bytes(array));
+            Ok(if normalized {
+                (raw / 32_767.0).max(-1.0)
+            } else {
+                raw
+            })
+        }
+        ComponentKind::UnsignedShort => {
+            let array: [u8; 2] = slice.try_into().map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: усечённое UNSIGNED_SHORT-значение"
+                ))
+            })?;
+            let raw = f32::from(u16::from_le_bytes(array));
+            Ok(if normalized { raw / 65_535.0 } else { raw })
+        }
+        ComponentKind::UnsignedInt => {
+            let array: [u8; 4] = slice.try_into().map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: усечённое UNSIGNED_INT-значение"
+                ))
+            })?;
+            let raw = u32::from_le_bytes(array);
+            let value = raw as f32;
+            Ok(if normalized {
+                value / 4_294_967_295.0
+            } else {
+                value
+            })
+        }
+    }
+}
+
+fn read_unsigned_component(
+    buffer: &[u8],
+    offset: usize,
+    component: ComponentKind,
+    accessor_index: usize,
+) -> Result<u32, GltfError> {
+    let slice = read_component_slice(buffer, offset, component.size(), accessor_index)?;
+    match component {
+        ComponentKind::UnsignedByte => slice.first().copied().map(u32::from).ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!(
+                "accessor {accessor_index}: пустое UNSIGNED_BYTE-значение"
+            ))
+        }),
+        ComponentKind::UnsignedShort => {
+            let array: [u8; 2] = slice.try_into().map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: усечённое UNSIGNED_SHORT-значение"
+                ))
+            })?;
+            Ok(u32::from(u16::from_le_bytes(array)))
+        }
+        ComponentKind::UnsignedInt => {
+            let array: [u8; 4] = slice.try_into().map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: усечённое UNSIGNED_INT-значение"
+                ))
+            })?;
+            Ok(u32::from_le_bytes(array))
+        }
+        other => Err(GltfError::InvalidAccessor(format!(
+            "accessor {accessor_index}: компонент {other:?} не может быть индексом"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+fn parse_materials(
+    root: &[(String, Json)],
+    limits: &GltfLimits,
+) -> Result<Vec<GltfMaterial>, GltfError> {
+    let entries = optional_array(root, "materials", "корень")?;
+    ensure_count(entries.len(), limits.max_materials, "materials")?;
+    let mut materials = try_vec_capacity(entries.len(), "materials")?;
+    for (index, entry) in entries.iter().enumerate() {
+        materials.push(parse_material(entry, index, limits)?);
+    }
+    Ok(materials)
+}
+
+fn parse_material(
+    value: &Json,
+    index: usize,
+    limits: &GltfLimits,
+) -> Result<GltfMaterial, GltfError> {
+    let path = format!("materials[{index}]");
+    let object = json_object(value, &path)?;
+    let name = match json_field(object, "name") {
+        None => format!("material_{index}"),
+        Some(name_value) => {
+            let text = json_string(name_value, &format!("{path}.name"))?;
+            ensure_string_len(text, "material name", limits)?;
+            text.to_owned()
+        }
+    };
+    let base_color_factor = parse_base_color_factor(object, &path)?;
+    let double_sided = match json_field(object, "doubleSided") {
+        None => false,
+        Some(value) => json_bool(value, &format!("{path}.doubleSided"))?,
+    };
+    let alpha_mode = match json_field(object, "alphaMode") {
+        None => GltfAlphaMode::Opaque,
+        Some(value) => match json_string(value, &format!("{path}.alphaMode"))? {
+            "OPAQUE" => GltfAlphaMode::Opaque,
+            "MASK" => GltfAlphaMode::Mask,
+            "BLEND" => GltfAlphaMode::Blend,
+            other => {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.alphaMode {other:?} не поддерживается"
+                )))
+            }
+        },
+    };
+    Ok(GltfMaterial {
+        name,
+        base_color_factor,
+        double_sided,
+        alpha_mode,
+    })
+}
+
+fn parse_base_color_factor(object: &[(String, Json)], path: &str) -> Result<[f32; 4], GltfError> {
+    let mut factor = [1.0f32; 4];
+    let Some(pbr_value) = json_field(object, "pbrMetallicRoughness") else {
+        return Ok(factor);
+    };
+    let pbr = json_object(pbr_value, &format!("{path}.pbrMetallicRoughness"))?;
+    let Some(factor_value) = json_field(pbr, "baseColorFactor") else {
+        return Ok(factor);
+    };
+    let values = factor_value.as_array().ok_or_else(|| {
+        GltfError::InvalidGltf(format!("{path}.baseColorFactor: ожидается массив"))
+    })?;
+    if values.len() != 4 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}.baseColorFactor: ожидается 4 компоненты, получено {}",
+            values.len()
+        )));
+    }
+    for (position, item) in values.iter().enumerate() {
+        let number = match item {
+            Json::Number(number) if number.is_finite() => *number,
+            _ => {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.baseColorFactor[{position}]: ожидается число"
+                )))
+            }
+        };
+        if !(0.0..=1.0).contains(&number) {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.baseColorFactor[{position}]={number} вне диапазона [0, 1]"
+            )));
+        }
+        factor[position] = number as f32;
+    }
+    Ok(factor)
+}
+
+// ---------------------------------------------------------------------------
+// Meshes and primitives
+// ---------------------------------------------------------------------------
+
+struct PrimitiveOutput {
+    vertices: Vec<Vertex3>,
+    normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    material: Option<usize>,
+}
+
+type ParsedMeshes = (Vec<MeshAsset>, Vec<String>, Vec<Vec<GltfPrimitiveRange>>);
+
+struct MeshMergeState {
+    vertices: Vec<Vertex3>,
+    normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    ranges: Vec<GltfPrimitiveRange>,
+}
+
+fn parse_meshes(
+    root: &[(String, Json)],
+    context: &GltfContext<'_>,
+    material_count: usize,
+) -> Result<ParsedMeshes, GltfError> {
+    let meshes_value = json_required(root, "meshes", "корень")?;
+    let entries = meshes_value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidGltf("поле meshes должно быть массивом".into()))?;
+    if entries.is_empty() {
+        return Err(GltfError::InvalidGltf("документ не содержит мешей".into()));
+    }
+    ensure_count(entries.len(), context.limits.max_meshes, "meshes")?;
+    let mut meshes: Vec<MeshAsset> = try_vec_capacity(entries.len(), "meshes")?;
+    let mut mesh_names: Vec<String> = try_vec_capacity(entries.len(), "mesh names")?;
+    let mut primitive_ranges: Vec<Vec<GltfPrimitiveRange>> =
+        try_vec_capacity(entries.len(), "primitive ranges")?;
+    let mut total_vertices = 0usize;
+    let mut total_indices = 0usize;
+    for (mesh_index, entry) in entries.iter().enumerate() {
+        let (mesh, name, ranges) = parse_one_mesh(
+            entry,
+            mesh_index,
+            context,
+            material_count,
+            &mut total_vertices,
+            &mut total_indices,
+        )?;
+        meshes.push(mesh);
+        mesh_names.push(name);
+        primitive_ranges.push(ranges);
+    }
+    Ok((meshes, mesh_names, primitive_ranges))
+}
+
+fn parse_one_mesh(
+    entry: &Json,
+    mesh_index: usize,
+    context: &GltfContext<'_>,
+    material_count: usize,
+    total_vertices: &mut usize,
+    total_indices: &mut usize,
+) -> Result<(MeshAsset, String, Vec<GltfPrimitiveRange>), GltfError> {
+    let path = format!("meshes[{mesh_index}]");
+    let object = json_object(entry, &path)?;
+    let name = match json_field(object, "name") {
+        None => String::new(),
+        Some(value) => {
+            let text = json_string(value, &format!("{path}.name"))?;
+            ensure_string_len(text, "mesh name", context.limits)?;
+            text.to_owned()
+        }
+    };
+    let primitives_value = json_required(object, "primitives", &path)?;
+    let primitives = primitives_value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.primitives: ожидается массив")))?;
+    if primitives.is_empty() {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: пустой список primitives"
+        )));
+    }
+    ensure_count(
+        primitives.len(),
+        context.limits.max_primitives_per_mesh,
+        "primitives per mesh",
+    )?;
+    let mut state = MeshMergeState {
+        vertices: Vec::new(),
+        normals: Vec::new(),
+        indices: Vec::new(),
+        ranges: Vec::new(),
+    };
+    for (primitive_index, primitive_value) in primitives.iter().enumerate() {
+        let primitive_path = format!("{path}.primitives[{primitive_index}]");
+        let primitive_object = json_object(primitive_value, &primitive_path)?;
+        let output = parse_primitive(primitive_object, &primitive_path, context, material_count)?;
+        merge_primitive(
+            &mut state,
+            output,
+            &path,
+            context.limits,
+            total_vertices,
+            total_indices,
+        )?;
+    }
+    let mesh = MeshAsset::new(state.vertices, state.indices)
+        .and_then(|mesh| mesh.with_normals(state.normals))
+        .map_err(|error| GltfError::InvalidGltf(format!("{path}: недопустимый меш: {error}")))?;
+    Ok((mesh, name, state.ranges))
+}
+
+fn merge_primitive(
+    state: &mut MeshMergeState,
+    output: PrimitiveOutput,
+    path: &str,
+    limits: &GltfLimits,
+    total_vertices: &mut usize,
+    total_indices: &mut usize,
+) -> Result<(), GltfError> {
+    *total_vertices = accumulate_limit(
+        *total_vertices,
+        output.vertices.len(),
+        limits.max_total_vertices,
+        "total vertices",
+    )?;
+    *total_indices = accumulate_limit(
+        *total_indices,
+        output.indices.len(),
+        limits.max_total_indices,
+        "total indices",
+    )?;
+    let primitive_vertex_count = output.vertices.len();
+    let primitive_index_count = output.indices.len();
+    let vertex_start = state.vertices.len();
+    let index_start = state.indices.len();
+    let new_vertex_count = state
+        .vertices
+        .len()
+        .checked_add(primitive_vertex_count)
+        .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение вершин")))?;
+    ensure_count(
+        new_vertex_count,
+        limits.max_vertices_per_mesh,
+        "vertices per mesh",
+    )?;
+    let new_index_count = state
+        .indices
+        .len()
+        .checked_add(primitive_index_count)
+        .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение индексов")))?;
+    ensure_count(
+        new_index_count,
+        limits.max_indices_per_mesh,
+        "indices per mesh",
+    )?;
+    let offset = u32::try_from(vertex_start)
+        .map_err(|_| GltfError::TooLarge(format!("{path}: vertex_start вне u32")))?;
+    if state.vertices.try_reserve(primitive_vertex_count).is_err()
+        || state.normals.try_reserve(output.normals.len()).is_err()
+        || state.indices.try_reserve(primitive_index_count).is_err()
+    {
+        return Err(GltfError::TooLarge(format!(
+            "{path}: недостаточно памяти для объединения примитивов"
+        )));
+    }
+    state.vertices.extend(output.vertices);
+    state.normals.extend(output.normals);
+    for index in output.indices {
+        state.indices.push(index.checked_add(offset).ok_or_else(|| {
+            GltfError::TooLarge(format!("{path}: переполнение глобального индекса"))
+        })?);
+    }
+    state.ranges.push(GltfPrimitiveRange {
+        material: output.material,
+        vertex_start,
+        vertex_count: primitive_vertex_count,
+        index_start,
+        index_count: primitive_index_count,
+    });
+    Ok(())
+}
+
+fn accumulate_limit(
+    total: usize,
+    added: usize,
+    limit: usize,
+    what: &'static str,
+) -> Result<usize, GltfError> {
+    let value = total.checked_add(added).ok_or(GltfError::LimitExceeded {
+        what,
+        value: usize::MAX,
+        limit,
+    })?;
+    ensure_count(value, limit, what)?;
+    Ok(value)
+}
+
+fn parse_primitive(
+    object: &[(String, Json)],
+    path: &str,
+    context: &GltfContext<'_>,
+    material_count: usize,
+) -> Result<PrimitiveOutput, GltfError> {
+    if let Some(targets_value) = json_field(object, "targets") {
+        let targets = targets_value
+            .as_array()
+            .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.targets: ожидается массив")))?;
+        if !targets.is_empty() {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}: morph targets не поддерживаются"
+            )));
+        }
+    }
+    let attributes_value = json_required(object, "attributes", path)?;
+    let attributes = json_object(attributes_value, &format!("{path}.attributes"))?;
+    for (name, value) in attributes {
+        ensure_string_len(name, "attribute name", context.limits)?;
+        accessor_ref(
+            value,
+            &format!("{path}.attributes.{name}"),
+            context.accessors.len(),
+        )?;
+    }
+    let material = parse_primitive_material(object, path, material_count)?;
+    let mode = parse_primitive_mode(object, path)?;
+    if !matches!(
+        mode,
+        MODE_TRIANGLES | MODE_TRIANGLE_STRIP | MODE_TRIANGLE_FAN
+    ) {
+        return Err(GltfError::UnsupportedPrimitiveMode(mode));
+    }
+    let position_index = accessor_ref(
+        json_required(attributes, "POSITION", &format!("{path}.attributes"))?,
+        &format!("{path}.attributes.POSITION"),
+        context.accessors.len(),
+    )?;
+    let position_accessor = context.accessor(position_index)?;
+    if position_accessor.shape != AccessorShape::Vec3
+        || position_accessor.component != ComponentKind::Float
+        || position_accessor.normalized
+    {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: POSITION должен быть VEC3 FLOAT без normalized"
+        )));
+    }
+    let vertex_count = position_accessor.count;
+    ensure_count(
+        vertex_count,
+        context.limits.max_vertices_per_mesh,
+        "vertices per mesh",
+    )?;
+    let positions = read_vec3_attribute(context, position_index, vertex_count, path)?;
+    let uvs = read_uv_attribute(attributes, context, vertex_count, path)?;
+    let provided_normals = read_normal_attribute(attributes, context, vertex_count, path)?;
+    let indices = build_primitive_indices(object, path, context, mode, vertex_count)?;
+    let normals = match provided_normals {
+        Some(list) => list,
+        None => compute_smooth_normals(&positions, &indices)?,
+    };
+    let mut vertices = try_vec_capacity(vertex_count, "вершины примитива")?;
+    for (position, uv) in positions.iter().zip(uvs.iter()) {
+        vertices.push(Vertex3::new(*position, *uv));
+    }
+    Ok(PrimitiveOutput {
+        vertices,
+        normals,
+        indices,
+        material,
+    })
+}
+
+fn parse_primitive_material(
+    object: &[(String, Json)],
+    path: &str,
+    material_count: usize,
+) -> Result<Option<usize>, GltfError> {
+    let Some(value) = json_field(object, "material") else {
+        return Ok(None);
+    };
+    let raw = json_u64(value, &format!("{path}.material"))?;
+    let index = usize::try_from(raw)
+        .map_err(|_| GltfError::InvalidGltf(format!("{path}.material вне диапазона")))?;
+    if index >= material_count {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}.material {index} вне диапазона материалов {material_count}"
+        )));
+    }
+    Ok(Some(index))
+}
+
+fn parse_primitive_mode(object: &[(String, Json)], path: &str) -> Result<u32, GltfError> {
+    let Some(value) = json_field(object, "mode") else {
+        return Ok(MODE_TRIANGLES);
+    };
+    let raw = json_u64(value, &format!("{path}.mode"))?;
+    u32::try_from(raw).map_err(|_| GltfError::InvalidGltf(format!("{path}.mode вне диапазона")))
+}
+
+fn read_vec3_attribute(
+    context: &GltfContext<'_>,
+    accessor_index: usize,
+    vertex_count: usize,
+    path: &str,
+) -> Result<Vec<[f32; 3]>, GltfError> {
+    let flat = context.read_floats(accessor_index, AccessorShape::Vec3)?;
+    let mut result = try_vec_capacity(vertex_count, "позиции примитива")?;
+    for chunk in flat.chunks_exact(3) {
+        result.push([chunk[0], chunk[1], chunk[2]]);
+    }
+    if result.len() != vertex_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: число позиций {} не совпадает с count {vertex_count}",
+            result.len()
+        )));
+    }
+    Ok(result)
+}
+
+fn read_normal_attribute(
+    attributes: &[(String, Json)],
+    context: &GltfContext<'_>,
+    vertex_count: usize,
+    path: &str,
+) -> Result<Option<Vec<[f32; 3]>>, GltfError> {
+    let Some(value) = json_field(attributes, "NORMAL") else {
+        return Ok(None);
+    };
+    let accessor_index = accessor_ref(
+        value,
+        &format!("{path}.attributes.NORMAL"),
+        context.accessors.len(),
+    )?;
+    let accessor = context.accessor(accessor_index)?;
+    if accessor.shape != AccessorShape::Vec3
+        || accessor.component != ComponentKind::Float
+        || accessor.normalized
+    {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: NORMAL должен быть VEC3 FLOAT без normalized"
+        )));
+    }
+    if accessor.count != vertex_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: число нормалей {} не совпадает с числом вершин {vertex_count}",
+            accessor.count
+        )));
+    }
+    let flat = context.read_floats(accessor_index, AccessorShape::Vec3)?;
+    let mut result = try_vec_capacity(vertex_count, "нормали примитива")?;
+    for chunk in flat.chunks_exact(3) {
+        result.push([chunk[0], chunk[1], chunk[2]]);
+    }
+    Ok(Some(result))
+}
+
+fn read_uv_attribute(
+    attributes: &[(String, Json)],
+    context: &GltfContext<'_>,
+    vertex_count: usize,
+    path: &str,
+) -> Result<Vec<[f32; 2]>, GltfError> {
+    let Some(value) = json_field(attributes, "TEXCOORD_0") else {
+        let mut result = try_vec_capacity(vertex_count, "UV примитива")?;
+        result.resize(vertex_count, [0.0, 0.0]);
+        return Ok(result);
+    };
+    let accessor_index = accessor_ref(
+        value,
+        &format!("{path}.attributes.TEXCOORD_0"),
+        context.accessors.len(),
+    )?;
+    let accessor = context.accessor(accessor_index)?;
+    if accessor.shape != AccessorShape::Vec2 {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: TEXCOORD_0 должен быть VEC2"
+        )));
+    }
+    let supported_component = accessor.component == ComponentKind::Float
+        || (accessor.normalized
+            && matches!(
+                accessor.component,
+                ComponentKind::UnsignedByte | ComponentKind::UnsignedShort
+            ));
+    if !supported_component {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: TEXCOORD_0 должен быть FLOAT или normalized UNSIGNED_BYTE/UNSIGNED_SHORT"
+        )));
+    }
+    if accessor.count != vertex_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: число TEXCOORD_0 {} не совпадает с числом вершин {vertex_count}",
+            accessor.count
+        )));
+    }
+    let flat = context.read_floats(accessor_index, AccessorShape::Vec2)?;
+    let mut result = try_vec_capacity(vertex_count, "UV примитива")?;
+    for chunk in flat.chunks_exact(2) {
+        result.push([chunk[0], chunk[1]]);
+    }
+    Ok(result)
+}
+
+fn build_primitive_indices(
+    object: &[(String, Json)],
+    path: &str,
+    context: &GltfContext<'_>,
+    mode: u32,
+    vertex_count: usize,
+) -> Result<Vec<u32>, GltfError> {
+    let source = if let Some(value) = json_field(object, "indices") {
+        let accessor_index =
+            accessor_ref(value, &format!("{path}.indices"), context.accessors.len())?;
+        let list = context.read_indices(accessor_index)?;
+        for (position, &index) in list.iter().enumerate() {
+            if usize::try_from(index).map_or(true, |value| value >= vertex_count) {
+                return Err(GltfError::AccessorOutOfBounds(format!(
+                    "{path}: индекс {index} в позиции {position} вне диапазона вершин {vertex_count}"
+                )));
+            }
+        }
+        list
+    } else {
+        let mut sequential = try_vec_capacity(vertex_count, "последовательные индексы")?;
+        for index in 0..vertex_count {
+            sequential.push(u32::try_from(index).map_err(|_| {
+                GltfError::TooLarge(format!("{path}: последовательный индекс вне u32"))
+            })?);
+        }
+        sequential
+    };
+    let indices = match mode {
+        MODE_TRIANGLES => {
+            if source.len() < 3 || source.len() % 3 != 0 {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}: для TRIANGLES число индексов {} должно быть кратно 3 и не меньше 3",
+                    source.len()
+                )));
+            }
+            source
+        }
+        MODE_TRIANGLE_STRIP => triangulate_strip(&source, path)?,
+        MODE_TRIANGLE_FAN => triangulate_fan(&source, path)?,
+        other => return Err(GltfError::UnsupportedPrimitiveMode(other)),
+    };
+    ensure_count(
+        indices.len(),
+        context.limits.max_indices_per_mesh,
+        "indices per mesh",
+    )?;
+    Ok(indices)
+}
+
+fn triangulate_strip(source: &[u32], path: &str) -> Result<Vec<u32>, GltfError> {
+    if source.len() < 3 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: для TRIANGLE_STRIP нужно не менее 3 вершин"
+        )));
+    }
+    let triangle_count = source.len() - 2;
+    let output_len = triangle_count
+        .checked_mul(3)
+        .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение числа индексов")))?;
+    let mut output = try_vec_capacity(output_len, "индексы strip")?;
+    for triangle in 0..triangle_count {
+        let (a, b) = if triangle % 2 == 0 {
+            (triangle, triangle + 1)
+        } else {
+            (triangle + 1, triangle)
+        };
+        output.push(source[a]);
+        output.push(source[b]);
+        output.push(source[triangle + 2]);
+    }
+    Ok(output)
+}
+
+fn triangulate_fan(source: &[u32], path: &str) -> Result<Vec<u32>, GltfError> {
+    if source.len() < 3 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: для TRIANGLE_FAN нужно не менее 3 вершин"
+        )));
+    }
+    let first = *source
+        .first()
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}: пустой TRIANGLE_FAN")))?;
+    let output_len = (source.len() - 2)
+        .checked_mul(3)
+        .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение числа индексов")))?;
+    let mut output = try_vec_capacity(output_len, "индексы fan")?;
+    for index in 1..source.len().saturating_sub(1) {
+        let current = *source.get(index).ok_or_else(|| {
+            GltfError::InvalidGltf(format!("{path}: переполнение индекса TRIANGLE_FAN"))
+        })?;
+        let next = *source.get(index + 1).ok_or_else(|| {
+            GltfError::InvalidGltf(format!("{path}: переполнение индекса TRIANGLE_FAN"))
+        })?;
+        output.push(first);
+        output.push(current);
+        output.push(next);
+    }
+    Ok(output)
+}
+
+fn compute_smooth_normals(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+) -> Result<Vec<[f32; 3]>, GltfError> {
+    let mut accum = try_vec_capacity(positions.len(), "накопление нормалей")?;
+    accum.resize(positions.len(), [0.0f64; 3]);
+    for triangle in indices.chunks_exact(3) {
+        let ia = usize::try_from(triangle[0]).unwrap_or(usize::MAX);
+        let ib = usize::try_from(triangle[1]).unwrap_or(usize::MAX);
+        let ic = usize::try_from(triangle[2]).unwrap_or(usize::MAX);
+        let (Some(a), Some(b), Some(c)) = (positions.get(ia), positions.get(ib), positions.get(ic))
+        else {
+            continue;
+        };
+        let ab = [
+            f64::from(b[0]) - f64::from(a[0]),
+            f64::from(b[1]) - f64::from(a[1]),
+            f64::from(b[2]) - f64::from(a[2]),
+        ];
+        let ac = [
+            f64::from(c[0]) - f64::from(a[0]),
+            f64::from(c[1]) - f64::from(a[1]),
+            f64::from(c[2]) - f64::from(a[2]),
+        ];
+        let normal = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        for vertex in [ia, ib, ic] {
+            if let Some(slot) = accum.get_mut(vertex) {
+                slot[0] += normal[0];
+                slot[1] += normal[1];
+                slot[2] += normal[2];
+            }
+        }
+    }
+    let mut normals = try_vec_capacity(positions.len(), "нормали примитива")?;
+    for sum in &accum {
+        let length = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+        let normal = if length.is_finite() && length > 1.0e-12 {
+            [
+                (sum[0] / length) as f32,
+                (sum[1] / length) as f32,
+                (sum[2] / length) as f32,
+            ]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        if normal.iter().all(|component| component.is_finite()) {
+            normals.push(normal);
+        } else {
+            normals.push([0.0, 0.0, 1.0]);
+        }
+    }
+    Ok(normals)
+}
+
+// ---------------------------------------------------------------------------
+// Nodes and scenes summary
+// ---------------------------------------------------------------------------
+
+fn parse_nodes(
+    root: &[(String, Json)],
+    mesh_count: usize,
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    let entries = optional_array(root, "nodes", "корень")?;
+    ensure_count(entries.len(), limits.max_nodes, "nodes")?;
+    let node_count = entries.len();
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("nodes[{index}]");
+        let object = json_object(entry, &path)?;
+        if let Some(mesh_value) = json_field(object, "mesh") {
+            let raw = json_u64(mesh_value, &format!("{path}.mesh"))?;
+            let mesh_index = usize::try_from(raw)
+                .map_err(|_| GltfError::InvalidGltf(format!("{path}.mesh вне диапазона")))?;
+            if mesh_index >= mesh_count {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.mesh {mesh_index} вне диапазона мешей {mesh_count}"
+                )));
+            }
+        }
+        if let Some(children_value) = json_field(object, "children") {
+            let children = children_value.as_array().ok_or_else(|| {
+                GltfError::InvalidGltf(format!("{path}.children: ожидается массив"))
+            })?;
+            ensure_count(children.len(), limits.max_nodes, "node children")?;
+            for (position, child) in children.iter().enumerate() {
+                let raw = json_u64(child, &format!("{path}.children[{position}]"))?;
+                let child_index = usize::try_from(raw).map_err(|_| {
+                    GltfError::InvalidGltf(format!("{path}.children[{position}] вне диапазона"))
+                })?;
+                if child_index >= node_count {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.children[{position}] {child_index} вне диапазона узлов {node_count}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(node_count)
+}
+
+fn parse_scenes(
+    root: &[(String, Json)],
+    node_count: usize,
+    limits: &GltfLimits,
+) -> Result<(usize, Option<usize>), GltfError> {
+    let entries = optional_array(root, "scenes", "корень")?;
+    ensure_count(entries.len(), limits.max_scenes, "scenes")?;
+    let scene_count = entries.len();
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("scenes[{index}]");
+        let object = json_object(entry, &path)?;
+        if let Some(nodes_value) = json_field(object, "nodes") {
+            let nodes = nodes_value
+                .as_array()
+                .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.nodes: ожидается массив")))?;
+            ensure_count(nodes.len(), limits.max_nodes, "scene nodes")?;
+            for (position, node) in nodes.iter().enumerate() {
+                let raw = json_u64(node, &format!("{path}.nodes[{position}]"))?;
+                let node_index = usize::try_from(raw).map_err(|_| {
+                    GltfError::InvalidGltf(format!("{path}.nodes[{position}] вне диапазона"))
+                })?;
+                if node_index >= node_count {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.nodes[{position}] {node_index} вне диапазона узлов {node_count}"
+                    )));
+                }
+            }
+        }
+    }
+    let default_scene = match json_field(root, "scene") {
+        None => None,
+        Some(value) => {
+            let raw = json_u64(value, "scene")?;
+            let index = usize::try_from(raw)
+                .map_err(|_| GltfError::InvalidGltf("scene вне диапазона".into()))?;
+            if index >= scene_count {
+                return Err(GltfError::InvalidGltf(format!(
+                    "scene {index} вне диапазона сцен {scene_count}"
+                )));
+            }
+            Some(index)
+        }
+    };
+    Ok((scene_count, default_scene))
+}
+
+// ---------------------------------------------------------------------------
+// JSON and limit helpers
+// ---------------------------------------------------------------------------
+
+fn json_object<'a>(value: &'a Json, path: &str) -> Result<&'a [(String, Json)], GltfError> {
+    value
+        .as_object()
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}: ожидается JSON-объект")))
+}
+
+fn json_field<'a>(object: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    object
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+
+fn json_required<'a>(
+    object: &'a [(String, Json)],
+    key: &str,
+    path: &str,
+) -> Result<&'a Json, GltfError> {
+    json_field(object, key)
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}: отсутствует поле {key}")))
+}
+
+fn json_string<'a>(value: &'a Json, path: &str) -> Result<&'a str, GltfError> {
+    value
+        .as_str()
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}: ожидается строка")))
+}
+
+fn json_bool(value: &Json, path: &str) -> Result<bool, GltfError> {
+    match value {
+        Json::Bool(flag) => Ok(*flag),
+        _ => Err(GltfError::InvalidGltf(format!(
+            "{path}: ожидается булево значение"
+        ))),
+    }
+}
+
+fn json_u64(value: &Json, path: &str) -> Result<u64, GltfError> {
+    value.as_u64().ok_or_else(|| {
+        GltfError::InvalidGltf(format!("{path}: ожидается неотрицательное целое число"))
+    })
+}
+
+fn optional_usize(object: &[(String, Json)], key: &str, path: &str) -> Result<usize, GltfError> {
+    let Some(value) = json_field(object, key) else {
+        return Ok(0);
+    };
+    let raw = json_u64(value, &format!("{path}.{key}"))?;
+    usize::try_from(raw).map_err(|_| GltfError::InvalidGltf(format!("{path}.{key} вне диапазона")))
+}
+
+fn optional_array<'a>(
+    root: &'a [(String, Json)],
+    key: &str,
+    path: &str,
+) -> Result<&'a [Json], GltfError> {
+    let Some(value) = json_field(root, key) else {
+        return Ok(&[]);
+    };
+    value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.{key}: ожидается массив")))
+}
+
+fn accessor_ref(value: &Json, path: &str, count: usize) -> Result<usize, GltfError> {
+    let raw = json_u64(value, path)?;
+    let index = usize::try_from(raw).map_err(|_| {
+        GltfError::AccessorOutOfBounds(format!("{path}: индекс {raw} вне диапазона"))
+    })?;
+    if index >= count {
+        return Err(GltfError::AccessorOutOfBounds(format!(
+            "{path}: индекс аксессора {index} вне диапазона {count}"
+        )));
+    }
+    Ok(index)
+}
+
+fn ensure_count(value: usize, limit: usize, what: &'static str) -> Result<(), GltfError> {
+    if value > limit {
+        return Err(GltfError::LimitExceeded { what, value, limit });
+    }
+    Ok(())
+}
+
+fn ensure_byte_limit(value: usize, limit: usize, what: &'static str) -> Result<(), GltfError> {
+    if value > limit {
+        return Err(GltfError::TooLarge(format!(
+            "{what}: {value} байт при лимите {limit}"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_string_len(text: &str, what: &'static str, limits: &GltfLimits) -> Result<(), GltfError> {
+    ensure_count(text.len(), limits.max_string_bytes, what)
+}
+
+fn try_vec_capacity<T>(capacity: usize, what: &'static str) -> Result<Vec<T>, GltfError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(capacity).map_err(|_| {
+        GltfError::TooLarge(format!(
+            "недостаточно памяти для {what} ({capacity} элементов)"
+        ))
+    })?;
+    Ok(values)
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+const DATA_URI_PREFIX: &str = "data:application/octet-stream;base64,";
+/// Largest integer that JSON (IEEE-754 double) represents without loss.
+const MAX_EXACT_JSON_INTEGER: u64 = 9_007_199_254_740_992;
+/// A primitive with this many vertices or fewer fits `UNSIGNED_SHORT` indices.
+const INDEX_U16_MAX_VERTICES: usize = 65_536;
+
+struct ExportStats {
+    accessor_count: usize,
+    view_count: usize,
+}
+
+struct PreparedExport {
+    document: Json,
+    buffer: Vec<u8>,
+}
+
+impl GltfAsset {
+    /// Build a single-mesh exportable asset from a [`MeshAsset`] and a mesh name.
+    ///
+    /// The mesh becomes one primitive without material assignment. Validation
+    /// uses default [`GltfLimits`] (finite coordinates/normals, in-range indices,
+    /// non-empty triangle list whose length is a multiple of three, name length);
+    /// invalid or unrepresentable geometry returns a typed [`GltfError`]. Callers
+    /// that need larger limits can construct [`GltfAsset`] directly and use the
+    /// `*_with_limits` exporters.
+    pub fn from_mesh(mesh: &MeshAsset, name: &str) -> Result<Self, GltfError> {
+        let limits = GltfLimits::default();
+        ensure_string_len(name, "mesh name", &limits)?;
+        let mut meshes = try_vec_capacity(1, "meshes")?;
+        meshes.push(mesh.clone());
+        let mut mesh_names = try_vec_capacity(1, "mesh names")?;
+        mesh_names.push(name.to_owned());
+        let mut ranges = try_vec_capacity(1, "primitive ranges")?;
+        ranges.push(GltfPrimitiveRange {
+            material: None,
+            vertex_start: 0,
+            vertex_count: mesh.vertices.len(),
+            index_start: 0,
+            index_count: mesh.indices.len(),
+        });
+        let mut primitive_ranges = try_vec_capacity(1, "primitive ranges")?;
+        primitive_ranges.push(ranges);
+        let asset = Self {
+            version: GLTF_VERSION_2_0.to_owned(),
+            generator: Some("3tone".to_owned()),
+            meshes,
+            mesh_names,
+            primitive_ranges,
+            materials: Vec::new(),
+            node_count: 1,
+            scene_count: 1,
+            default_scene: Some(0),
+        };
+        validate_export_asset(&asset, &limits)?;
+        Ok(asset)
+    }
+}
+
+/// Export a [`GltfAsset`] as a self-contained glTF 2.0 `.gltf` JSON string.
+///
+/// The single buffer is embedded as a Base64 data URI, so no external `.bin`
+/// file is needed. The result is deterministic and valid for
+/// [`parse_gltf_json`] with default limits.
+pub fn export_gltf_json(asset: &GltfAsset) -> Result<String, GltfError> {
+    export_gltf_json_with_limits(asset, &GltfLimits::default())
+}
+
+/// [`export_gltf_json`] with explicit [`GltfLimits`].
+///
+/// Both the buffer size and the final JSON file size are bounded by `limits`;
+/// the output is guaranteed to be accepted by the importer with the same limits
+/// (aside from normalized node/scene summary fields).
+pub fn export_gltf_json_with_limits(
+    asset: &GltfAsset,
+    limits: &GltfLimits,
+) -> Result<String, GltfError> {
+    let prepared = build_export(asset, limits, true)?;
+    let text = json::to_string(&prepared.document).map_err(GltfError::Json)?;
+    ensure_byte_limit(text.len(), limits.max_file_bytes, "размер JSON glTF")?;
+    Ok(text)
+}
+
+/// Export a [`GltfAsset`] as binary glTF 2.0 (GLB v2).
+///
+/// The JSON chunk is padded with spaces to a 4-byte boundary, the BIN chunk is
+/// padded with zeros to a 4-byte boundary, and all lengths/offsets are checked
+/// before allocation. The result is deterministic and accepted by
+/// [`load_gltf_bytes`] with default limits.
+pub fn export_glb(asset: &GltfAsset) -> Result<Vec<u8>, GltfError> {
+    export_glb_with_limits(asset, &GltfLimits::default())
+}
+
+/// [`export_glb`] with explicit [`GltfLimits`].
+pub fn export_glb_with_limits(
+    asset: &GltfAsset,
+    limits: &GltfLimits,
+) -> Result<Vec<u8>, GltfError> {
+    let prepared = build_export(asset, limits, false)?;
+    let document = prepared.document;
+    let buffer = prepared.buffer;
+    let json_text = json::to_string(&document).map_err(GltfError::Json)?;
+    let json_bytes = json_text.as_bytes();
+    let json_padded_len = align_to_four(json_bytes.len())?;
+    let bin_padded_len = align_to_four(buffer.len())?;
+    let json_chunk_len = u32::try_from(json_padded_len)
+        .map_err(|_| GltfError::TooLarge("JSON-чанк GLB превышает u32".into()))?;
+    let bin_chunk_len = u32::try_from(bin_padded_len)
+        .map_err(|_| GltfError::TooLarge("BIN-чанк GLB превышает u32".into()))?;
+    let total = GLB_HEADER_BYTES
+        .checked_add(GLB_CHUNK_HEADER_BYTES)
+        .and_then(|value| value.checked_add(json_padded_len))
+        .and_then(|value| value.checked_add(GLB_CHUNK_HEADER_BYTES))
+        .and_then(|value| value.checked_add(bin_padded_len))
+        .ok_or_else(|| GltfError::TooLarge("переполнение размера GLB".into()))?;
+    let total_u32 =
+        u32::try_from(total).map_err(|_| GltfError::TooLarge("размер GLB превышает u32".into()))?;
+    ensure_byte_limit(total, limits.max_file_bytes, "размер GLB")?;
+    let mut glb = try_vec_capacity(total, "GLB")?;
+    glb.extend_from_slice(GLB_MAGIC);
+    glb.extend_from_slice(&GLB_VERSION_2.to_le_bytes());
+    glb.extend_from_slice(&total_u32.to_le_bytes());
+    glb.extend_from_slice(&json_chunk_len.to_le_bytes());
+    glb.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+    glb.extend_from_slice(json_bytes);
+    let json_end = GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES + json_padded_len;
+    glb.resize(json_end, b' ');
+    glb.extend_from_slice(&bin_chunk_len.to_le_bytes());
+    glb.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+    glb.extend_from_slice(&buffer);
+    glb.resize(total, 0);
+    if glb.len() != total {
+        return Err(GltfError::InvalidGltf(
+            "внутренняя ошибка размера GLB при экспорте".into(),
+        ));
+    }
+    Ok(glb)
+}
+
+fn align_to_four(value: usize) -> Result<usize, GltfError> {
+    value
+        .checked_add(3)
+        .map(|padded| padded & !3usize)
+        .ok_or_else(|| GltfError::TooLarge("переполнение выравнивания по 4 байта".into()))
+}
+
+fn insert_json(object: &mut Json, key: &str, value: Json) -> Result<(), GltfError> {
+    object.insert(key, value).map_err(GltfError::Json)
+}
+
+fn json_uint(value: u64, what: &str) -> Result<Json, GltfError> {
+    if value > MAX_EXACT_JSON_INTEGER {
+        return Err(GltfError::TooLarge(format!(
+            "{what}: число {value} вне точного диапазона JSON"
+        )));
+    }
+    Json::number(value as f64).map_err(GltfError::Json)
+}
+
+fn json_usize(value: usize, what: &str) -> Result<Json, GltfError> {
+    let converted = u64::try_from(value)
+        .map_err(|_| GltfError::TooLarge(format!("{what}: значение {value} вне диапазона")))?;
+    json_uint(converted, what)
+}
+
+fn encode_positions(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    vertices: &[Vertex3],
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    align_buffer_to_four(buffer, limits)?;
+    let start = buffer.len();
+    let bytes = vertices
+        .len()
+        .checked_mul(12)
+        .ok_or_else(|| GltfError::TooLarge("переполнение размера POSITION".into()))?;
+    reserve_buffer(buffer, bytes, limits)?;
+    for vertex in vertices {
+        for component in vertex.position {
+            buffer.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let view = finish_view(buffer, views, start, TARGET_ARRAY_BUFFER)?;
+    let bounds = position_bounds(vertices)?;
+    push_accessor(
+        accessors,
+        view,
+        COMPONENT_FLOAT,
+        vertices.len(),
+        "VEC3",
+        Some(bounds),
+    )
+}
+
+fn encode_normals(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    normals: &[[f32; 3]],
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    align_buffer_to_four(buffer, limits)?;
+    let start = buffer.len();
+    let bytes = normals
+        .len()
+        .checked_mul(12)
+        .ok_or_else(|| GltfError::TooLarge("переполнение размера NORMAL".into()))?;
+    reserve_buffer(buffer, bytes, limits)?;
+    for normal in normals {
+        for component in *normal {
+            buffer.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let view = finish_view(buffer, views, start, TARGET_ARRAY_BUFFER)?;
+    push_accessor(
+        accessors,
+        view,
+        COMPONENT_FLOAT,
+        normals.len(),
+        "VEC3",
+        None,
+    )
+}
+
+fn encode_uvs(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    vertices: &[Vertex3],
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    align_buffer_to_four(buffer, limits)?;
+    let start = buffer.len();
+    let bytes = vertices
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| GltfError::TooLarge("переполнение размера TEXCOORD_0".into()))?;
+    reserve_buffer(buffer, bytes, limits)?;
+    for vertex in vertices {
+        for component in vertex.uv {
+            buffer.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let view = finish_view(buffer, views, start, TARGET_ARRAY_BUFFER)?;
+    push_accessor(
+        accessors,
+        view,
+        COMPONENT_FLOAT,
+        vertices.len(),
+        "VEC2",
+        None,
+    )
+}
+
+fn encode_indices(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    indices: &[u32],
+    vertex_start: usize,
+    vertex_count: usize,
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    let use_u16 = vertex_count <= INDEX_U16_MAX_VERTICES;
+    let index_size = if use_u16 { 2usize } else { 4usize };
+    align_buffer_to_four(buffer, limits)?;
+    let start = buffer.len();
+    let bytes = indices
+        .len()
+        .checked_mul(index_size)
+        .ok_or_else(|| GltfError::TooLarge("переполнение размера индексов".into()))?;
+    reserve_buffer(buffer, bytes, limits)?;
+    for &index in indices {
+        let converted = usize::try_from(index)
+            .map_err(|_| GltfError::InvalidGltf(format!("индекс {index} вне диапазона usize")))?;
+        let local = converted.checked_sub(vertex_start).ok_or_else(|| {
+            GltfError::InvalidGltf(format!(
+                "индекс {index} меньше начала диапазона вершин {vertex_start}"
+            ))
+        })?;
+        if use_u16 {
+            let value = u16::try_from(local).map_err(|_| {
+                GltfError::InvalidGltf(format!(
+                    "локальный индекс {local} не помещается в UNSIGNED_SHORT"
+                ))
+            })?;
+            buffer.extend_from_slice(&value.to_le_bytes());
+        } else {
+            let value = u32::try_from(local)
+                .map_err(|_| GltfError::TooLarge(format!("локальный индекс {local} вне u32")))?;
+            buffer.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let view = finish_view(buffer, views, start, TARGET_ELEMENT_ARRAY_BUFFER)?;
+    let component = if use_u16 {
+        COMPONENT_UNSIGNED_SHORT
+    } else {
+        COMPONENT_UNSIGNED_INT
+    };
+    push_accessor(accessors, view, component, indices.len(), "SCALAR", None)
+}
+
+fn encode_primitive(
+    mesh: &MeshAsset,
+    range: &GltfPrimitiveRange,
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    limits: &GltfLimits,
+) -> Result<Json, GltfError> {
+    let vertex_end = range
+        .vertex_start
+        .checked_add(range.vertex_count)
+        .ok_or_else(|| {
+            GltfError::InvalidGltf("переполнение диапазона вершин при экспорте".into())
+        })?;
+    let index_end = range
+        .index_start
+        .checked_add(range.index_count)
+        .ok_or_else(|| {
+            GltfError::InvalidGltf("переполнение диапазона индексов при экспорте".into())
+        })?;
+    let vertices = mesh
+        .vertices
+        .get(range.vertex_start..vertex_end)
+        .ok_or_else(|| GltfError::InvalidGltf("диапазон вершин вне меша при экспорте".into()))?;
+    let indices = mesh
+        .indices
+        .get(range.index_start..index_end)
+        .ok_or_else(|| GltfError::InvalidGltf("диапазон индексов вне меша при экспорте".into()))?;
+
+    let mut attributes = Json::object();
+    let position = encode_positions(buffer, views, accessors, vertices, limits)?;
+    insert_json(
+        &mut attributes,
+        "POSITION",
+        json_usize(position, "POSITION accessor")?,
+    )?;
+    if let Some(normals) = mesh.normals() {
+        let normal_slice = normals.get(range.vertex_start..vertex_end).ok_or_else(|| {
+            GltfError::InvalidGltf("диапазон нормалей вне меша при экспорте".into())
+        })?;
+        let normal_accessor = encode_normals(buffer, views, accessors, normal_slice, limits)?;
+        insert_json(
+            &mut attributes,
+            "NORMAL",
+            json_usize(normal_accessor, "NORMAL accessor")?,
+        )?;
+    }
+    let uv = encode_uvs(buffer, views, accessors, vertices, limits)?;
+    insert_json(
+        &mut attributes,
+        "TEXCOORD_0",
+        json_usize(uv, "TEXCOORD_0 accessor")?,
+    )?;
+    let indices_accessor = encode_indices(
+        buffer,
+        views,
+        accessors,
+        indices,
+        range.vertex_start,
+        range.vertex_count,
+        limits,
+    )?;
+
+    let mut primitive = Json::object();
+    insert_json(&mut primitive, "attributes", attributes)?;
+    insert_json(
+        &mut primitive,
+        "indices",
+        json_usize(indices_accessor, "indices accessor")?,
+    )?;
+    if let Some(material_index) = range.material {
+        insert_json(
+            &mut primitive,
+            "material",
+            json_usize(material_index, "material index")?,
+        )?;
+    }
+    Ok(primitive)
+}
+
+fn encode_mesh(
+    mesh: &MeshAsset,
+    name: &str,
+    ranges: &[GltfPrimitiveRange],
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    limits: &GltfLimits,
+) -> Result<Json, GltfError> {
+    let mut primitives = try_vec_capacity(ranges.len(), "primitives JSON")?;
+    for range in ranges {
+        primitives.push(encode_primitive(
+            mesh, range, buffer, views, accessors, limits,
+        )?);
+    }
+    let mut mesh_json = Json::object();
+    insert_json(&mut mesh_json, "name", Json::string(name.to_owned()))?;
+    insert_json(&mut mesh_json, "primitives", Json::Array(primitives))?;
+    Ok(mesh_json)
+}
+
+fn build_buffer_entry(buffer: &[u8], embed_uri: bool) -> Result<Json, GltfError> {
+    let mut entry = Json::object();
+    insert_json(
+        &mut entry,
+        "byteLength",
+        json_usize(buffer.len(), "buffer byteLength")?,
+    )?;
+    if embed_uri {
+        let encoded = ogon::base64_encode(buffer);
+        let uri_capacity = DATA_URI_PREFIX
+            .len()
+            .checked_add(encoded.len())
+            .ok_or_else(|| GltfError::TooLarge("переполнение длины data URI".into()))?;
+        let mut uri = String::new();
+        uri.try_reserve_exact(uri_capacity)
+            .map_err(|_| GltfError::TooLarge("недостаточно памяти для data URI буфера".into()))?;
+        uri.push_str(DATA_URI_PREFIX);
+        uri.push_str(&encoded);
+        insert_json(&mut entry, "uri", Json::string(uri))?;
+    }
+    Ok(entry)
+}
+
+struct ExportParts {
+    meshes: Vec<Json>,
+    nodes: Vec<Json>,
+    materials: Vec<Json>,
+    accessors: Vec<Json>,
+    views: Vec<Json>,
+    buffers: Vec<Json>,
+}
+
+fn build_root_document(asset: &GltfAsset, parts: ExportParts) -> Result<Json, GltfError> {
+    let mut scene_nodes = try_vec_capacity(parts.nodes.len(), "scene nodes JSON")?;
+    for node_index in 0..parts.nodes.len() {
+        scene_nodes.push(json_usize(node_index, "node index")?);
+    }
+    let mut scene = Json::object();
+    insert_json(&mut scene, "nodes", Json::Array(scene_nodes))?;
+    let mut scenes_json = try_vec_capacity(1, "scenes JSON")?;
+    scenes_json.push(scene);
+
+    let mut asset_info = Json::object();
+    insert_json(&mut asset_info, "version", Json::string(GLTF_VERSION_2_0))?;
+    if let Some(generator) = &asset.generator {
+        insert_json(
+            &mut asset_info,
+            "generator",
+            Json::string(generator.clone()),
+        )?;
+    }
+
+    let mut root = Json::object();
+    insert_json(&mut root, "asset", asset_info)?;
+    insert_json(&mut root, "scene", json_uint(0, "scene")?)?;
+    insert_json(&mut root, "scenes", Json::Array(scenes_json))?;
+    insert_json(&mut root, "nodes", Json::Array(parts.nodes))?;
+    insert_json(&mut root, "meshes", Json::Array(parts.meshes))?;
+    if !parts.materials.is_empty() {
+        insert_json(&mut root, "materials", Json::Array(parts.materials))?;
+    }
+    insert_json(&mut root, "accessors", Json::Array(parts.accessors))?;
+    insert_json(&mut root, "bufferViews", Json::Array(parts.views))?;
+    insert_json(&mut root, "buffers", Json::Array(parts.buffers))?;
+    Ok(root)
+}
+
+fn build_export(
+    asset: &GltfAsset,
+    limits: &GltfLimits,
+    embed_uri: bool,
+) -> Result<PreparedExport, GltfError> {
+    let stats = validate_export_asset(asset, limits)?;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut views: Vec<Json> = try_vec_capacity(stats.view_count, "bufferViews JSON")?;
+    let mut accessors: Vec<Json> = try_vec_capacity(stats.accessor_count, "accessors JSON")?;
+    let mut meshes: Vec<Json> = try_vec_capacity(asset.meshes.len(), "meshes JSON")?;
+    let mut nodes: Vec<Json> = try_vec_capacity(asset.meshes.len(), "nodes JSON")?;
+
+    for mesh_index in 0..asset.meshes.len() {
+        let mesh = asset.meshes.get(mesh_index).ok_or_else(|| {
+            GltfError::InvalidGltf(format!("меш {mesh_index} недоступен при экспорте"))
+        })?;
+        let mesh_name = asset.mesh_names.get(mesh_index).ok_or_else(|| {
+            GltfError::InvalidGltf(format!("имя меша {mesh_index} недоступно при экспорте"))
+        })?;
+        let ranges = asset.primitive_ranges.get(mesh_index).ok_or_else(|| {
+            GltfError::InvalidGltf(format!(
+                "диапазоны примитивов {mesh_index} недоступны при экспорте"
+            ))
+        })?;
+        meshes.push(encode_mesh(
+            mesh,
+            mesh_name,
+            ranges,
+            &mut buffer,
+            &mut views,
+            &mut accessors,
+            limits,
+        )?);
+        let mut node = Json::object();
+        insert_json(&mut node, "mesh", json_usize(mesh_index, "mesh index")?)?;
+        nodes.push(node);
+    }
+
+    align_buffer_to_four(&mut buffer, limits)?;
+    if buffer.is_empty() {
+        return Err(GltfError::InvalidGltf(
+            "пустой буфер при экспорте glTF".into(),
+        ));
+    }
+
+    let mut materials: Vec<Json> = try_vec_capacity(asset.materials.len(), "materials JSON")?;
+    for material in &asset.materials {
+        materials.push(material_to_json(material)?);
+    }
+    let mut buffers = try_vec_capacity(1, "buffers JSON")?;
+    buffers.push(build_buffer_entry(&buffer, embed_uri)?);
+    let document = build_root_document(
+        asset,
+        ExportParts {
+            meshes,
+            nodes,
+            materials,
+            accessors,
+            views,
+            buffers,
+        },
+    )?;
+    Ok(PreparedExport { document, buffer })
+}
+
+fn validate_export_tables(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), GltfError> {
+    if asset.version != GLTF_VERSION_2_0 {
+        return Err(GltfError::UnsupportedVersion(format!(
+            "asset.version {:?}",
+            asset.version
+        )));
+    }
+    if let Some(generator) = &asset.generator {
+        ensure_string_len(generator, "asset.generator", limits)?;
+    }
+    if asset.meshes.len() != asset.mesh_names.len()
+        || asset.meshes.len() != asset.primitive_ranges.len()
+    {
+        return Err(GltfError::InvalidGltf(
+            "размеры meshes, mesh_names и primitive_ranges не совпадают".into(),
+        ));
+    }
+    if asset.meshes.is_empty() {
+        return Err(GltfError::InvalidGltf("документ не содержит мешей".into()));
+    }
+    ensure_count(asset.meshes.len(), limits.max_meshes, "meshes")?;
+    ensure_count(asset.meshes.len(), limits.max_nodes, "nodes")?;
+    ensure_count(1, limits.max_scenes, "scenes")?;
+    ensure_count(1, limits.max_buffers, "buffers")?;
+    ensure_count(asset.materials.len(), limits.max_materials, "materials")?;
+    for (material_index, material) in asset.materials.iter().enumerate() {
+        validate_export_material(material, material_index, limits)?;
+    }
+    Ok(())
+}
+
+fn validate_mesh_geometry(mesh: &MeshAsset, mesh_path: &str) -> Result<(), GltfError> {
+    for (vertex_index, vertex) in mesh.vertices.iter().enumerate() {
+        if vertex
+            .position
+            .iter()
+            .chain(vertex.uv.iter())
+            .any(|component| !component.is_finite())
+        {
+            return Err(GltfError::NonFinite(format!(
+                "{mesh_path}.vertices[{vertex_index}]"
+            )));
+        }
+    }
+    if let Some(normals) = mesh.normals() {
+        if normals.len() != mesh.vertices.len() {
+            return Err(GltfError::InvalidGltf(format!(
+                "{mesh_path}: число нормалей {} не совпадает с числом вершин {}",
+                normals.len(),
+                mesh.vertices.len()
+            )));
+        }
+        for (normal_index, normal) in normals.iter().enumerate() {
+            if normal.iter().any(|component| !component.is_finite()) {
+                return Err(GltfError::NonFinite(format!(
+                    "{mesh_path}.normals[{normal_index}]"
+                )));
+            }
+        }
+    }
+    for (index_position, &index) in mesh.indices.iter().enumerate() {
+        if usize::try_from(index).map_or(true, |value| value >= mesh.vertices.len()) {
+            return Err(GltfError::InvalidGltf(format!(
+                "{mesh_path}.indices[{index_position}] = {index} вне диапазона вершин {}",
+                mesh.vertices.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_primitive_range(
+    mesh: &MeshAsset,
+    range: &GltfPrimitiveRange,
+    path: &str,
+    expected_vertex: usize,
+    expected_index: usize,
+    material_count: usize,
+) -> Result<(usize, usize), GltfError> {
+    if let Some(material) = range.material {
+        if material >= material_count {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.material {material} вне диапазона материалов {material_count}"
+            )));
+        }
+    }
+    if range.vertex_start != expected_vertex {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: vertex_start {} нарушает непрерывное покрытие (ожидается {expected_vertex})",
+            range.vertex_start
+        )));
+    }
+    if range.index_start != expected_index {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: index_start {} нарушает непрерывное покрытие (ожидается {expected_index})",
+            range.index_start
+        )));
+    }
+    if range.vertex_count == 0 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: пустой диапазон вершин"
+        )));
+    }
+    if range.index_count < 3 || range.index_count % 3 != 0 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: число индексов {} должно быть кратно 3 и не меньше 3",
+            range.index_count
+        )));
+    }
+    let vertex_end = range
+        .vertex_start
+        .checked_add(range.vertex_count)
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}: переполнение диапазона вершин")))?;
+    if vertex_end > mesh.vertices.len() {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: диапазон вершин {}..{vertex_end} выходит за пределы {}",
+            range.vertex_start,
+            mesh.vertices.len()
+        )));
+    }
+    let index_end = range
+        .index_start
+        .checked_add(range.index_count)
+        .ok_or_else(|| {
+            GltfError::InvalidGltf(format!("{path}: переполнение диапазона индексов"))
+        })?;
+    if index_end > mesh.indices.len() {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: диапазон индексов {}..{index_end} выходит за пределы {}",
+            range.index_start,
+            mesh.indices.len()
+        )));
+    }
+    let index_slice = mesh
+        .indices
+        .get(range.index_start..index_end)
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}: индексы недоступны")))?;
+    for (position, &index) in index_slice.iter().enumerate() {
+        let converted = usize::try_from(index)
+            .map_err(|_| GltfError::InvalidGltf(format!("{path}: индекс {index} вне диапазона")))?;
+        if converted < range.vertex_start || converted >= vertex_end {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}: индекс {index} в позиции {position} вне диапазона вершин примитива {}..{vertex_end}",
+                range.vertex_start
+            )));
+        }
+    }
+    Ok((vertex_end, index_end))
+}
+
+struct ExportTotals {
+    vertices: usize,
+    indices: usize,
+    accessors: usize,
+    views: usize,
+}
+
+fn validate_export_asset(asset: &GltfAsset, limits: &GltfLimits) -> Result<ExportStats, GltfError> {
+    validate_export_tables(asset, limits)?;
+    let mut totals = ExportTotals {
+        vertices: 0,
+        indices: 0,
+        accessors: 0,
+        views: 0,
+    };
+    for (mesh_index, mesh) in asset.meshes.iter().enumerate() {
+        validate_export_mesh(asset, mesh_index, mesh, limits, &mut totals)?;
+    }
+    Ok(ExportStats {
+        accessor_count: totals.accessors,
+        view_count: totals.views,
+    })
+}
+
+fn validate_export_mesh(
+    asset: &GltfAsset,
+    mesh_index: usize,
+    mesh: &MeshAsset,
+    limits: &GltfLimits,
+    totals: &mut ExportTotals,
+) -> Result<(), GltfError> {
+    let mesh_path = format!("meshes[{mesh_index}]");
+    let mesh_name = asset
+        .mesh_names
+        .get(mesh_index)
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{mesh_path}: отсутствует имя меша")))?;
+    ensure_string_len(mesh_name, "mesh name", limits)?;
+    let ranges = asset.primitive_ranges.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidGltf(format!("{mesh_path}: отсутствуют диапазоны примитивов"))
+    })?;
+    validate_mesh_geometry(mesh, &mesh_path)?;
+    ensure_count(
+        ranges.len(),
+        limits.max_primitives_per_mesh,
+        "primitives per mesh",
+    )?;
+    if ranges.is_empty() {
+        return Err(GltfError::InvalidGltf(format!(
+            "{mesh_path}: нет примитивов"
+        )));
+    }
+    let mut expected_vertex = 0usize;
+    let mut expected_index = 0usize;
+    let mut mesh_vertices = 0usize;
+    let mut mesh_indices = 0usize;
+    for (range_index, range) in ranges.iter().enumerate() {
+        let range_path = format!("{mesh_path}.primitives[{range_index}]");
+        let (vertex_end, index_end) = validate_primitive_range(
+            mesh,
+            range,
+            &range_path,
+            expected_vertex,
+            expected_index,
+            asset.materials.len(),
+        )?;
+        ensure_count(
+            range.vertex_count,
+            limits.max_accessor_count,
+            "accessor count",
+        )?;
+        ensure_count(
+            range.index_count,
+            limits.max_accessor_count,
+            "accessor count",
+        )?;
+        mesh_vertices = accumulate_limit(
+            mesh_vertices,
+            range.vertex_count,
+            limits.max_vertices_per_mesh,
+            "vertices per mesh",
+        )?;
+        mesh_indices = accumulate_limit(
+            mesh_indices,
+            range.index_count,
+            limits.max_indices_per_mesh,
+            "indices per mesh",
+        )?;
+        let accessor_count = if mesh.normals().is_some() { 4 } else { 3 };
+        totals.vertices = accumulate_limit(
+            totals.vertices,
+            range.vertex_count,
+            limits.max_total_vertices,
+            "total vertices",
+        )?;
+        totals.indices = accumulate_limit(
+            totals.indices,
+            range.index_count,
+            limits.max_total_indices,
+            "total indices",
+        )?;
+        totals.accessors = accumulate_limit(
+            totals.accessors,
+            accessor_count,
+            limits.max_accessors,
+            "accessors",
+        )?;
+        totals.views = accumulate_limit(
+            totals.views,
+            accessor_count,
+            limits.max_buffer_views,
+            "bufferViews",
+        )?;
+        expected_vertex = vertex_end;
+        expected_index = index_end;
+    }
+    if expected_vertex != mesh.vertices.len() || expected_index != mesh.indices.len() {
+        return Err(GltfError::InvalidGltf(format!(
+            "{mesh_path}: примитивы покрывают {expected_vertex} из {} вершин и {expected_index} из {} индексов",
+            mesh.vertices.len(),
+            mesh.indices.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_export_material(
+    material: &GltfMaterial,
+    index: usize,
+    limits: &GltfLimits,
+) -> Result<(), GltfError> {
+    ensure_string_len(&material.name, "material name", limits)?;
+    for (component_index, value) in material.base_color_factor.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(GltfError::NonFinite(format!(
+                "materials[{index}].baseColorFactor[{component_index}]"
+            )));
+        }
+        if !(0.0..=1.0).contains(value) {
+            return Err(GltfError::InvalidGltf(format!(
+                "materials[{index}].baseColorFactor[{component_index}]={value} вне диапазона [0, 1]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn material_to_json(material: &GltfMaterial) -> Result<Json, GltfError> {
+    let mut factor = try_vec_capacity(4, "baseColorFactor")?;
+    for (component_index, value) in material.base_color_factor.iter().enumerate() {
+        let number = f64::from(*value);
+        if !number.is_finite() {
+            return Err(GltfError::NonFinite(format!(
+                "baseColorFactor[{component_index}]"
+            )));
+        }
+        factor.push(Json::number(number).map_err(GltfError::Json)?);
+    }
+    let mut pbr = Json::object();
+    insert_json(&mut pbr, "baseColorFactor", Json::Array(factor))?;
+    let alpha_mode = match material.alpha_mode {
+        GltfAlphaMode::Opaque => "OPAQUE",
+        GltfAlphaMode::Mask => "MASK",
+        GltfAlphaMode::Blend => "BLEND",
+    };
+    let mut object = Json::object();
+    insert_json(&mut object, "name", Json::string(material.name.clone()))?;
+    insert_json(&mut object, "pbrMetallicRoughness", pbr)?;
+    insert_json(
+        &mut object,
+        "doubleSided",
+        Json::Bool(material.double_sided),
+    )?;
+    insert_json(&mut object, "alphaMode", Json::string(alpha_mode))?;
+    Ok(object)
+}
+
+fn position_bounds(vertices: &[Vertex3]) -> Result<([f32; 3], [f32; 3]), GltfError> {
+    let first = vertices
+        .first()
+        .ok_or_else(|| GltfError::InvalidGltf("примитив без вершин при экспорте".into()))?;
+    let mut min = first.position;
+    let mut max = first.position;
+    for vertex in vertices.iter().skip(1) {
+        for component in 0..3 {
+            if vertex.position[component] < min[component] {
+                min[component] = vertex.position[component];
+            }
+            if vertex.position[component] > max[component] {
+                max[component] = vertex.position[component];
+            }
+        }
+    }
+    Ok((min, max))
+}
+
+fn align_buffer_to_four(buffer: &mut Vec<u8>, limits: &GltfLimits) -> Result<(), GltfError> {
+    let remainder = buffer.len() % 4;
+    if remainder != 0 {
+        let padding = 4 - remainder;
+        reserve_buffer(buffer, padding, limits)?;
+        for _ in 0..padding {
+            buffer.push(0);
+        }
+    }
+    Ok(())
+}
+
+fn reserve_buffer(
+    buffer: &mut Vec<u8>,
+    additional: usize,
+    limits: &GltfLimits,
+) -> Result<(), GltfError> {
+    let new_len = buffer
+        .len()
+        .checked_add(additional)
+        .ok_or_else(|| GltfError::TooLarge("переполнение размера буфера glTF".into()))?;
+    ensure_byte_limit(new_len, limits.max_buffer_bytes, "размер буфера")?;
+    ensure_byte_limit(
+        new_len,
+        limits.max_total_buffer_bytes,
+        "суммарный размер буферов",
+    )?;
+    if additional > 0 {
+        buffer
+            .try_reserve(additional)
+            .map_err(|_| GltfError::TooLarge("недостаточно памяти для буфера glTF".into()))?;
+    }
+    Ok(())
+}
+
+fn finish_view(
+    buffer: &[u8],
+    views: &mut Vec<Json>,
+    start_offset: usize,
+    target: u64,
+) -> Result<usize, GltfError> {
+    let byte_length = buffer
+        .len()
+        .checked_sub(start_offset)
+        .ok_or_else(|| GltfError::InvalidGltf("внутренняя ошибка смещения bufferView".into()))?;
+    if byte_length == 0 {
+        return Err(GltfError::InvalidGltf(
+            "пустой bufferView при экспорте".into(),
+        ));
+    }
+    let view_index = views.len();
+    let mut view = Json::object();
+    insert_json(&mut view, "buffer", json_uint(0, "buffer index")?)?;
+    insert_json(
+        &mut view,
+        "byteOffset",
+        json_usize(start_offset, "bufferView byteOffset")?,
+    )?;
+    insert_json(
+        &mut view,
+        "byteLength",
+        json_usize(byte_length, "bufferView byteLength")?,
+    )?;
+    insert_json(&mut view, "target", json_uint(target, "bufferView target")?)?;
+    views.push(view);
+    Ok(view_index)
+}
+
+fn push_accessor(
+    accessors: &mut Vec<Json>,
+    view_index: usize,
+    component_type: u32,
+    count: usize,
+    shape: &'static str,
+    bounds: Option<([f32; 3], [f32; 3])>,
+) -> Result<usize, GltfError> {
+    let accessor_index = accessors.len();
+    let mut accessor = Json::object();
+    insert_json(
+        &mut accessor,
+        "bufferView",
+        json_usize(view_index, "accessor bufferView")?,
+    )?;
+    insert_json(
+        &mut accessor,
+        "byteOffset",
+        json_uint(0, "accessor byteOffset")?,
+    )?;
+    insert_json(
+        &mut accessor,
+        "componentType",
+        json_uint(u64::from(component_type), "accessor componentType")?,
+    )?;
+    insert_json(&mut accessor, "count", json_usize(count, "accessor count")?)?;
+    insert_json(&mut accessor, "type", Json::string(shape))?;
+    if let Some((min, max)) = bounds {
+        let mut min_values = try_vec_capacity(3, "accessor min")?;
+        let mut max_values = try_vec_capacity(3, "accessor max")?;
+        for component in min {
+            min_values.push(Json::number(f64::from(component)).map_err(GltfError::Json)?);
+        }
+        for component in max {
+            max_values.push(Json::number(f64::from(component)).map_err(GltfError::Json)?);
+        }
+        insert_json(&mut accessor, "min", Json::Array(min_values))?;
+        insert_json(&mut accessor, "max", Json::Array(max_values))?;
+    }
+    accessors.push(accessor);
+    Ok(accessor_index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::ogon::base64_encode;
+
+    const JSON_CHUNK: u32 = GLB_CHUNK_JSON;
+    const BIN_CHUNK: u32 = GLB_CHUNK_BIN;
+
+    fn data_uri(bytes: &[u8]) -> String {
+        format!(
+            "data:application/octet-stream;base64,{}",
+            base64_encode(bytes)
+        )
+    }
+
+    fn push_f32(bytes: &mut Vec<u8>, values: &[f32]) {
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn push_u16(bytes: &mut Vec<u8>, values: &[u16]) {
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn push_u32(bytes: &mut Vec<u8>, values: &[u32]) {
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn triangle_buffer() -> Vec<u8> {
+        let mut buffer = Vec::new();
+        push_f32(&mut buffer, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        push_f32(&mut buffer, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        push_f32(&mut buffer, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        push_u16(&mut buffer, &[0, 1, 2]);
+        buffer
+    }
+
+    fn simple_triangle_doc(uri: &str) -> String {
+        format!(
+            r#"{{"asset":{{"version":"2.0","generator":"3tone-test"}},"buffers":[{{"byteLength":102,"uri":"{uri}"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":36}},{{"buffer":0,"byteOffset":72,"byteLength":24}},{{"buffer":0,"byteOffset":96,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}}],"materials":[{{"name":"Mat","pbrMetallicRoughness":{{"baseColorFactor":[0.25,0.5,0.75,1.0]}},"doubleSided":true,"alphaMode":"MASK"}}],"meshes":[{{"name":"Tri","primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#
+        )
+    }
+
+    fn triangle_doc() -> String {
+        simple_triangle_doc(&data_uri(&triangle_buffer()))
+    }
+
+    fn build_glb(json: &str, bin: Option<&[u8]>) -> Vec<u8> {
+        let mut json_bytes = json.as_bytes().to_vec();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(&JSON_CHUNK.to_le_bytes());
+        body.extend_from_slice(&json_bytes);
+        if let Some(bin) = bin {
+            let mut bin_bytes = bin.to_vec();
+            while bin_bytes.len() % 4 != 0 {
+                bin_bytes.push(0);
+            }
+            body.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+            body.extend_from_slice(&BIN_CHUNK.to_le_bytes());
+            body.extend_from_slice(&bin_bytes);
+        }
+        let total = 12 + body.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&body);
+        glb
+    }
+
+    fn glb_triangle_json() -> String {
+        r#"{"asset":{"version":"2.0","generator":"3tone-test"},"buffers":[{"byteLength":102}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":36},{"buffer":0,"byteOffset":72,"byteLength":24},{"buffer":0,"byteOffset":96,"byteLength":6}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}],"materials":[{"name":"Mat","pbrMetallicRoughness":{"baseColorFactor":[0.25,0.5,0.75,1.0]},"doubleSided":true,"alphaMode":"MASK"}],"meshes":[{"name":"Tri","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#.to_owned()
+    }
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1.0e-5
+    }
+
+    fn assert_vec3_approx(actual: [f32; 3], expected: [f32; 3]) {
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!(approx(a, e), "expected {expected:?}, got {actual:?}");
+        }
+    }
+
+    fn assert_vec2_approx(actual: [f32; 2], expected: [f32; 2]) {
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!(approx(a, e), "expected {expected:?}, got {actual:?}");
+        }
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "3tone_gltf_{}_{}_{}",
+                std::process::id(),
+                tag,
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn parses_minimal_gltf_triangle() {
+        let asset = parse_gltf_json(&triangle_doc()).expect("triangle gltf");
+        assert_eq!(asset.version, "2.0");
+        assert_eq!(asset.generator.as_deref(), Some("3tone-test"));
+        assert_eq!(asset.meshes.len(), 1);
+        assert_eq!(asset.mesh_names, vec!["Tri".to_owned()]);
+        let mesh = &asset.meshes[0];
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert_vec3_approx(mesh.vertices[0].position, [0.0, 0.0, 0.0]);
+        assert_vec3_approx(mesh.vertices[1].position, [1.0, 0.0, 0.0]);
+        assert_vec3_approx(mesh.vertices[2].position, [0.0, 1.0, 0.0]);
+        assert_vec2_approx(mesh.vertices[0].uv, [0.0, 0.0]);
+        assert_vec2_approx(mesh.vertices[1].uv, [1.0, 0.0]);
+        assert_vec2_approx(mesh.vertices[2].uv, [0.0, 1.0]);
+        let normals = mesh.normals().expect("normals");
+        assert_eq!(normals.len(), 3);
+        for normal in normals {
+            assert_vec3_approx(*normal, [0.0, 0.0, 1.0]);
+        }
+        assert_eq!(asset.materials.len(), 1);
+        assert_eq!(asset.materials[0].name, "Mat");
+        assert!(approx(asset.materials[0].base_color_factor[0], 0.25));
+        assert!(approx(asset.materials[0].base_color_factor[1], 0.5));
+        assert!(approx(asset.materials[0].base_color_factor[2], 0.75));
+        assert!(approx(asset.materials[0].base_color_factor[3], 1.0));
+        assert!(asset.materials[0].double_sided);
+        assert_eq!(asset.materials[0].alpha_mode, GltfAlphaMode::Mask);
+        assert_eq!(
+            asset.primitive_ranges,
+            vec![vec![GltfPrimitiveRange {
+                material: Some(0),
+                vertex_start: 0,
+                vertex_count: 3,
+                index_start: 0,
+                index_count: 3,
+            }]]
+        );
+        assert_eq!(asset.node_count, 1);
+        assert_eq!(asset.scene_count, 1);
+        assert_eq!(asset.default_scene, Some(0));
+    }
+
+    #[test]
+    fn repeated_parse_is_deterministic() {
+        let text = triangle_doc();
+        assert_eq!(
+            parse_gltf_json(&text).expect("first"),
+            parse_gltf_json(&text).expect("second")
+        );
+    }
+
+    #[test]
+    fn parses_glb_and_matches_gltf() {
+        let glb = build_glb(&glb_triangle_json(), Some(&triangle_buffer()));
+        let from_glb = load_gltf_bytes(&glb, Path::new(".")).expect("glb");
+        let from_gltf = parse_gltf_json(&triangle_doc()).expect("gltf");
+        assert_eq!(from_glb, from_gltf);
+        assert_eq!(
+            load_gltf_bytes(&glb, Path::new(".")).expect("glb again"),
+            from_glb
+        );
+    }
+
+    #[test]
+    fn glb_bin_chunk_allows_up_to_three_padding_bytes() {
+        // The 102-byte buffer is padded to 104 bytes in the BIN chunk (2 bytes
+        // of zero padding), which the specification allows and the importer must
+        // accept because the declared byteLength still matches the actual data.
+        let glb = build_glb(&glb_triangle_json(), Some(&triangle_buffer()));
+        let from_glb = load_gltf_bytes(&glb, Path::new(".")).expect("padded glb");
+        assert_eq!(from_glb.meshes[0].vertices.len(), 3);
+
+        // More than 3 bytes of unexplained BIN padding is rejected.
+        let doc = glb_triangle_json().replace(r#""byteLength":102"#, r#""byteLength":97"#);
+        let glb = build_glb(&doc, Some(&triangle_buffer()));
+        assert!(matches!(
+            load_gltf_bytes(&glb, Path::new(".")).expect_err("padding"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn parses_quad_with_u32_indices_and_default_material() {
+        let mut buffer = Vec::new();
+        push_f32(
+            &mut buffer,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+        );
+        push_u32(&mut buffer, &[0, 1, 2, 0, 3, 2]);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":24}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":1,"componentType":5125,"count":6,"type":"SCALAR"}}],"materials":[{{}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"material":0}}]}}]}}"#,
+            buffer.len(),
+            data_uri(&buffer)
+        );
+        let asset = parse_gltf_json(&json).expect("quad");
+        let mesh = &asset.meshes[0];
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 3, 2]);
+        assert_eq!(asset.materials[0].name, "material_0");
+        assert_eq!(asset.materials[0].base_color_factor, [1.0; 4]);
+        assert!(!asset.materials[0].double_sided);
+        assert_eq!(asset.materials[0].alpha_mode, GltfAlphaMode::Opaque);
+        for vertex in &mesh.vertices {
+            assert_eq!(vertex.uv, [0.0, 0.0]);
+        }
+        // Normals are computed smooth and both triangles face +Z.
+        let normals = mesh.normals().expect("computed normals");
+        for normal in normals {
+            assert_vec3_approx(*normal, [0.0, 0.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn merges_multiple_primitives_with_material_ranges() {
+        let mut buffer = Vec::new();
+        push_f32(&mut buffer, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        push_f32(&mut buffer, &[0.0, 0.0, 2.0, 1.0, 0.0, 2.0, 0.0, 1.0, 2.0]);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}}],"materials":[{{"name":"A"}},{{"name":"B"}}],"meshes":[{{"name":"Two","primitives":[{{"attributes":{{"POSITION":0}},"material":0}},{{"attributes":{{"POSITION":1}},"material":1}}]}}]}}"#,
+            buffer.len(),
+            data_uri(&buffer)
+        );
+        let asset = parse_gltf_json(&json).expect("two primitives");
+        let mesh = &asset.meshes[0];
+        assert_eq!(mesh.vertices.len(), 6);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 3, 4, 5]);
+        assert_vec3_approx(mesh.vertices[3].position, [0.0, 0.0, 2.0]);
+        assert_eq!(
+            asset.primitive_ranges[0],
+            vec![
+                GltfPrimitiveRange {
+                    material: Some(0),
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    index_start: 0,
+                    index_count: 3,
+                },
+                GltfPrimitiveRange {
+                    material: Some(1),
+                    vertex_start: 3,
+                    vertex_count: 3,
+                    index_start: 3,
+                    index_count: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_interleaved_stride() {
+        let mut buffer = Vec::new();
+        let samples: [[f32; 8]; 3] = [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+        ];
+        for sample in samples {
+            push_f32(&mut buffer, &sample);
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteLength":96,"byteStride":32}}],"accessors":[{{"bufferView":0,"byteOffset":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":0,"byteOffset":12,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":0,"byteOffset":24,"componentType":5126,"count":3,"type":"VEC2"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}}}}]}}]}}"#,
+            buffer.len(),
+            data_uri(&buffer)
+        );
+        let asset = parse_gltf_json(&json).expect("interleaved");
+        let mesh = &asset.meshes[0];
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_vec3_approx(mesh.vertices[1].position, [1.0, 0.0, 0.0]);
+        assert_vec2_approx(mesh.vertices[2].uv, [0.0, 1.0]);
+        assert_vec3_approx(mesh.normals().expect("normals")[1], [0.0, 0.0, 1.0]);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn converts_normalized_unsigned_short_uv() {
+        let mut buffer = Vec::new();
+        push_f32(&mut buffer, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        push_u16(&mut buffer, &[0, 0, 65_535, 0, 0, 32_768]);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"normalized":true,"count":3,"type":"VEC2"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}}}}]}}]}}"#,
+            buffer.len(),
+            data_uri(&buffer)
+        );
+        let asset = parse_gltf_json(&json).expect("normalized uv");
+        let mesh = &asset.meshes[0];
+        assert_vec2_approx(mesh.vertices[0].uv, [0.0, 0.0]);
+        assert_vec2_approx(mesh.vertices[1].uv, [1.0, 0.0]);
+        assert!(approx(mesh.vertices[2].uv[1], 32_768.0 / 65_535.0));
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn converts_triangle_strip_and_fan() {
+        let mut buffer = Vec::new();
+        push_f32(
+            &mut buffer,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+        );
+        push_u16(&mut buffer, &[0, 1, 2, 3]);
+        let make_doc = |mode: u32| {
+            format!(
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":8}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":4,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"mode":{mode}}}]}}]}}"#,
+                buffer.len(),
+                data_uri(&buffer)
+            )
+        };
+        let strip = parse_gltf_json(&make_doc(5)).expect("strip");
+        assert_eq!(strip.meshes[0].indices, vec![0, 1, 2, 2, 1, 3]);
+        let fan = parse_gltf_json(&make_doc(6)).expect("fan");
+        assert_eq!(fan.meshes[0].indices, vec![0, 1, 2, 0, 2, 3]);
+    }
+
+    #[test]
+    fn accessor_without_buffer_view_reads_zeros() {
+        let json = r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let asset = parse_gltf_json(json).expect("zero fill");
+        let mesh = &asset.meshes[0];
+        assert_eq!(mesh.vertices.len(), 3);
+        for vertex in &mesh.vertices {
+            assert_eq!(vertex.position, [0.0, 0.0, 0.0]);
+        }
+        // Degenerate zero-area triangles get the deterministic fallback normal.
+        for normal in mesh.normals().expect("fallback normals") {
+            assert_eq!(*normal, [0.0, 0.0, 1.0]);
+        }
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn uses_sequential_indices_without_accessor() {
+        let gltf = triangle_doc().replace(r#""indices":3,"#, "");
+        let asset = parse_gltf_json(&gltf).expect("sequential");
+        assert_eq!(asset.meshes[0].indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn accepts_data_uri_without_media_type_and_bom() {
+        let uri = format!("data:;base64,{}", base64_encode(&triangle_buffer()));
+        let doc = format!("\u{feff}{}", simple_triangle_doc(&uri));
+        let asset = parse_gltf_json(&doc).expect("bom + minimal data uri");
+        assert_eq!(asset.meshes.len(), 1);
+    }
+
+    #[test]
+    fn external_loader_receives_sanitized_relative_path() {
+        let uri = "bufs%20dir/tri%20mesh.bin";
+        let doc = simple_triangle_doc(uri);
+        let expected = triangle_buffer();
+        let mut loader = |relative: &str| -> Result<Vec<u8>, GltfError> {
+            assert_eq!(relative, "bufs dir/tri mesh.bin");
+            Ok(expected.clone())
+        };
+        let asset = parse_gltf_json_with_loader(&doc, &mut loader).expect("loader");
+        assert_eq!(asset.meshes[0].vertices.len(), 3);
+    }
+
+    #[test]
+    fn loads_gltf_directory_with_external_and_percent_encoded_buffer() {
+        let guard = TempDirGuard::new("external");
+        let buffer_path = guard.path.join("mesh data.bin");
+        std::fs::write(&buffer_path, triangle_buffer()).expect("write bin");
+        let gltf_path = guard.path.join("scene.gltf");
+        std::fs::write(&gltf_path, simple_triangle_doc("mesh%20data.bin")).expect("write gltf");
+        let asset = load_gltf_file(&gltf_path).expect("load file");
+        assert_eq!(asset.meshes[0].vertices.len(), 3);
+
+        // Same JSON through load_gltf_bytes with explicit base dir.
+        let bytes = std::fs::read(&gltf_path).expect("read gltf");
+        let asset = load_gltf_bytes(&bytes, &guard.path).expect("load bytes");
+        assert_eq!(asset.meshes[0].vertices.len(), 3);
+    }
+
+    #[test]
+    fn missing_external_file_is_typed_error() {
+        let guard = TempDirGuard::new("missing_external");
+        let gltf_path = guard.path.join("scene.gltf");
+        std::fs::write(&gltf_path, simple_triangle_doc("absent.bin")).expect("write gltf");
+        let error = load_gltf_file(&gltf_path).expect_err("missing file");
+        assert!(matches!(error, GltfError::ExternalFile { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_broken_json() {
+        let error = parse_gltf_json("{not json").expect_err("broken json");
+        assert!(matches!(error, GltfError::Json(_)), "{error:?}");
+        let error = parse_gltf_json("").expect_err("empty");
+        assert!(matches!(error, GltfError::Json(_)), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_non_utf8_json_bytes() {
+        let error = load_gltf_bytes(&[0xff, 0xfe, 0x00], Path::new(".")).expect_err("utf8");
+        assert!(matches!(error, GltfError::InvalidGltf(_)), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_unsupported_asset_version() {
+        let doc = triangle_doc().replace(r#""version":"2.0""#, r#""version":"1.0""#);
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("version"),
+            GltfError::UnsupportedVersion(_)
+        ));
+        let doc = triangle_doc().replace(
+            r#""version":"2.0""#,
+            r#""version":"2.0","minVersion":"2.1""#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("minVersion"),
+            GltfError::UnsupportedVersion(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_asset() {
+        let error = parse_gltf_json(r#"{"meshes":[]}"#).expect_err("asset");
+        assert!(matches!(error, GltfError::InvalidGltf(_)));
+    }
+
+    #[test]
+    fn rejects_unsupported_mode() {
+        let doc = simple_triangle_doc(&data_uri(&triangle_buffer())).replace(
+            r#""indices":3,"material":0"#,
+            r#""indices":3,"material":0,"mode":1"#,
+        );
+        assert_eq!(
+            parse_gltf_json(&doc).expect_err("mode"),
+            GltfError::UnsupportedPrimitiveMode(1)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_component_type_and_accessor_type() {
+        let doc = triangle_doc().replace(
+            r#"{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}"#,
+            r#"{"bufferView":3,"componentType":5124,"count":3,"type":"SCALAR"}"#,
+        );
+        assert_eq!(
+            parse_gltf_json(&doc).expect_err("component"),
+            GltfError::UnsupportedComponentType(5124)
+        );
+        let doc = triangle_doc().replace(
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"MAT4"}"#,
+        );
+        assert_eq!(
+            parse_gltf_json(&doc).expect_err("type"),
+            GltfError::UnsupportedAccessorType("MAT4".into())
+        );
+    }
+
+    #[test]
+    fn rejects_accessor_out_of_bounds() {
+        let doc = triangle_doc().replace(
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"bufferView":0,"componentType":5126,"count":100,"type":"VEC3"}"#,
+        );
+        assert!(
+            matches!(
+                parse_gltf_json(&doc).expect_err("oob"),
+                GltfError::AccessorOutOfBounds(_)
+            ),
+            "expected AccessorOutOfBounds"
+        );
+    }
+
+    #[test]
+    fn rejects_buffer_view_out_of_buffer() {
+        let doc = triangle_doc().replace(
+            r#"{"buffer":0,"byteOffset":96,"byteLength":6}"#,
+            r#"{"buffer":0,"byteOffset":96,"byteLength":60}"#,
+        );
+        assert!(
+            matches!(
+                parse_gltf_json(&doc).expect_err("view oob"),
+                GltfError::BufferOutOfBounds(_)
+            ),
+            "expected BufferOutOfBounds"
+        );
+    }
+
+    #[test]
+    fn rejects_buffer_length_mismatch() {
+        let buffer = triangle_buffer();
+        let uri = data_uri(&buffer);
+        let doc = simple_triangle_doc(&uri).replace(r#""byteLength":102"#, r#""byteLength":101"#);
+        let error = parse_gltf_json(&doc).expect_err("length mismatch");
+        assert!(matches!(error, GltfError::InvalidGltf(_)), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_missing_buffer() {
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}],"meshes":[{"primitives":[]}]}"#;
+        assert_eq!(
+            parse_gltf_json(json).expect_err("missing buffer"),
+            GltfError::MissingBuffer(0)
+        );
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_absolute_uris() {
+        for uri in [
+            "../escape.bin",
+            "dir/../../escape.bin",
+            "/absolute.bin",
+            "C:/windows.bin",
+            r"..\\escape.bin",
+            "..%5Cescape.bin",
+            "%2e%2e/escape.bin",
+            "dir/%2e%2e/escape.bin",
+            "http://example.com/buf.bin",
+            "file:///tmp/buf.bin",
+        ] {
+            let doc = simple_triangle_doc(uri);
+            let error = parse_gltf_json(&doc).expect_err("path escape");
+            assert!(
+                matches!(error, GltfError::PathEscape(_)),
+                "uri {uri:?} produced {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_external_uri_without_loader() {
+        let doc = simple_triangle_doc("buf.bin");
+        let error = parse_gltf_json(&doc).expect_err("no loader");
+        assert!(matches!(error, GltfError::ExternalFile { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_invalid_base64_and_media_type() {
+        let doc = simple_triangle_doc("data:application/octet-stream;base64,!!!!");
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("base64"),
+            GltfError::Base64(_)
+        ));
+        let doc = simple_triangle_doc(&format!(
+            "data:application/octet-stream,{}",
+            base64_encode(&triangle_buffer())
+        ));
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("no base64"),
+            GltfError::Base64(_)
+        ));
+        let doc = simple_triangle_doc(&format!(
+            "data:text/plain;base64,{}",
+            base64_encode(&triangle_buffer())
+        ));
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("media"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_non_finite_accessor_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut buffer = triangle_buffer();
+            buffer[..4].copy_from_slice(&bad.to_le_bytes());
+            let doc = simple_triangle_doc(&data_uri(&buffer));
+            let error = parse_gltf_json(&doc).expect_err("non finite");
+            assert!(matches!(error, GltfError::NonFinite(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_meshes_primitives_and_zero_vertices() {
+        let empty_primitives = triangle_doc().replace(
+            r#""primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]"#,
+            r#""primitives":[]"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&empty_primitives).expect_err("empty primitives"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        let no_meshes = r#"{"asset":{"version":"2.0"},"meshes":[]}"#;
+        assert!(matches!(
+            parse_gltf_json(no_meshes).expect_err("no meshes"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        let zero_vertices = triangle_doc().replace(
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"bufferView":0,"componentType":5126,"count":0,"type":"VEC3"}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&zero_vertices).expect_err("zero vertices"),
+            GltfError::InvalidAccessor(_)
+        ));
+
+        let two_vertices = triangle_doc()
+            .replace(
+                r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
+                r#"{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}"#,
+            )
+            .replace(
+                r#"{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}"#,
+                r#"{"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}"#,
+            )
+            .replace(
+                r#"{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}"#,
+                r#"{"bufferView":2,"componentType":5126,"count":2,"type":"VEC2"}"#,
+            )
+            .replace(
+                r#"{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}"#,
+                r#"{"bufferView":3,"componentType":5123,"count":2,"type":"SCALAR"}"#,
+            );
+        assert!(matches!(
+            parse_gltf_json(&two_vertices).expect_err("two vertices"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_position_attribute() {
+        let doc = triangle_doc().replace(
+            r#""attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}"#,
+            r#""attributes":{"NORMAL":1,"TEXCOORD_0":2}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("missing position"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_index_out_of_vertex_range() {
+        let mut buffer = Vec::new();
+        push_f32(&mut buffer, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        push_u16(&mut buffer, &[0, 1, 7]);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}]}}"#,
+            buffer.len(),
+            data_uri(&buffer)
+        );
+        assert!(matches!(
+            parse_gltf_json(&json).expect_err("index range"),
+            GltfError::AccessorOutOfBounds(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_normals_count_mismatch_and_material_out_of_range() {
+        let mismatch = triangle_doc().replace(
+            r#"{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&mismatch).expect_err("normal count"),
+            GltfError::InvalidAccessor(_)
+        ));
+        let material = triangle_doc().replace(r#""material":0"#, r#""material":3"#);
+        assert!(matches!(
+            parse_gltf_json(&material).expect_err("material"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_material_fields() {
+        let doc = triangle_doc().replace(r#""alphaMode":"MASK""#, r#""alphaMode":"ADD""#);
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("alpha mode"),
+            GltfError::InvalidGltf(_)
+        ));
+        let doc = triangle_doc().replace(
+            r#""baseColorFactor":[0.25,0.5,0.75,1.0]"#,
+            r#""baseColorFactor":[0.25,0.5,1.5,1.0]"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("base color"),
+            GltfError::InvalidGltf(_)
+        ));
+        let doc = triangle_doc().replace(
+            r#""baseColorFactor":[0.25,0.5,0.75,1.0]"#,
+            r#""baseColorFactor":[0.25,0.5,0.75]"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("base color len"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_sparse_accessor_and_bad_alignment_and_stride() {
+        let sparse = triangle_doc().replace(
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","sparse":{}}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&sparse).expect_err("sparse"),
+            GltfError::InvalidAccessor(_)
+        ));
+        let unaligned = triangle_doc().replace(
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"bufferView":0,"byteOffset":1,"componentType":5126,"count":3,"type":"VEC3"}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&unaligned).expect_err("alignment"),
+            GltfError::InvalidAccessor(_)
+        ));
+        let bad_stride = triangle_doc().replace(
+            r#"{"buffer":0,"byteOffset":0,"byteLength":36}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":36,"byteStride":2}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&bad_stride).expect_err("stride"),
+            GltfError::InvalidGltf(_)
+        ));
+        let short_stride = triangle_doc().replace(
+            r#"{"buffer":0,"byteOffset":0,"byteLength":36}"#,
+            r#"{"buffer":0,"byteOffset":0,"byteLength":36,"byteStride":4}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&short_stride).expect_err("short stride"),
+            GltfError::InvalidAccessor(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_morph_targets() {
+        let doc = triangle_doc().replace(
+            r#""indices":3,"material":0"#,
+            r#""indices":3,"material":0,"targets":[{"POSITION":0}]"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("targets"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn enforces_limits() {
+        let doc = triangle_doc();
+        let limits = GltfLimits {
+            max_meshes: 0,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("meshes limit"),
+            GltfError::LimitExceeded {
+                what: "meshes",
+                value: 1,
+                limit: 0
+            }
+        );
+        let limits = GltfLimits {
+            max_vertices_per_mesh: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("vertex limit"),
+            GltfError::LimitExceeded {
+                what: "vertices per mesh",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_file_bytes: 16,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("file limit"),
+            GltfError::TooLarge(_)
+        ));
+        let limits = GltfLimits {
+            max_string_bytes: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("string limit"),
+            GltfError::LimitExceeded { .. }
+        ));
+        let limits = GltfLimits {
+            max_materials: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("material limit"),
+            GltfError::LimitExceeded {
+                what: "materials",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_accessor_count: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("accessor count"),
+            GltfError::LimitExceeded {
+                what: "accessor count",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn validates_scene_and_node_summary_references() {
+        let bad_scene = triangle_doc().replace(r#""scene":0"#, r#""scene":1"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_scene).expect_err("scene index"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_node =
+            triangle_doc().replace(r#""scenes":[{"nodes":[0]}]"#, r#""scenes":[{"nodes":[2]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_node).expect_err("node index"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_mesh = triangle_doc().replace(r#""nodes":[{"mesh":0}]"#, r#""nodes":[{"mesh":1}]"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_mesh).expect_err("mesh index"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn glb_rejects_bad_magic_version_and_lengths() {
+        let mut bytes = build_glb(&glb_triangle_json(), Some(&triangle_buffer()));
+        let error = parse_glb_parts(b"NOPE", &GltfLimits::default()).expect_err("magic");
+        assert!(matches!(error, GltfError::InvalidGltf(_)));
+
+        let error = parse_glb_parts(&bytes[..8], &GltfLimits::default()).expect_err("short");
+        assert!(matches!(error, GltfError::InvalidGltf(_)));
+
+        // Wrong version in the GLB header.
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            parse_glb_parts(&bytes, &GltfLimits::default()).expect_err("version"),
+            GltfError::UnsupportedVersion(_)
+        ));
+
+        // Declared length mismatch.
+        let mut bytes = build_glb(&glb_triangle_json(), Some(&triangle_buffer()));
+        let len = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&(len - 4).to_le_bytes());
+        assert!(matches!(
+            parse_glb_parts(&bytes, &GltfLimits::default()).expect_err("length"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        // Chunk length pointing past the end of the file.
+        let mut bytes = build_glb(&glb_triangle_json(), Some(&triangle_buffer()));
+        bytes[12..16].copy_from_slice(&(u32::MAX - 3).to_le_bytes());
+        assert!(matches!(
+            parse_glb_parts(&bytes, &GltfLimits::default()).expect_err("chunk length"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        // Non-4-byte-aligned chunk length.
+        let mut bytes = build_glb(&glb_triangle_json(), None);
+        bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let error = parse_glb_parts(&bytes, &GltfLimits::default()).expect_err("alignment");
+        assert!(matches!(error, GltfError::InvalidGltf(_)), "{error:?}");
+    }
+
+    #[test]
+    fn glb_rejects_missing_json_invalid_utf8_and_short_bin() {
+        // BIN as first chunk.
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&BIN_CHUNK.to_le_bytes());
+        body.extend_from_slice(&[0u8; 4]);
+        let total = 12 + body.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&body);
+        assert!(matches!(
+            parse_glb_parts(&glb, &GltfLimits::default()).expect_err("bin first"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        // Only unknown chunk -> no JSON.
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 4]);
+        let total = 12 + body.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&body);
+        assert!(matches!(
+            parse_glb_parts(&glb, &GltfLimits::default()).expect_err("no json"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        // Invalid UTF-8 JSON chunk.
+        let mut json_chunk = vec![0xffu8; 4];
+        json_chunk[0] = b'{';
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&JSON_CHUNK.to_le_bytes());
+        body.extend_from_slice(&json_chunk);
+        let total = 12 + body.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&body);
+        assert!(matches!(
+            parse_glb_parts(&glb, &GltfLimits::default()).expect_err("utf8"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        // BIN chunk shorter than declared buffer byteLength.
+        let glb = build_glb(&glb_triangle_json(), Some(&triangle_buffer()[..96]));
+        assert!(matches!(
+            load_gltf_bytes(&glb, Path::new(".")).expect_err("short bin"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn external_file_length_mismatch_is_rejected() {
+        let error =
+            parse_gltf_json_with_loader(&simple_triangle_doc("buf.bin"), &mut |relative: &str| {
+                assert_eq!(relative, "buf.bin");
+                Ok(vec![0u8; 64])
+            })
+            .expect_err("mismatch");
+        assert!(matches!(error, GltfError::InvalidGltf(_)), "{error:?}");
+    }
+
+    fn sample_export_asset() -> GltfAsset {
+        parse_gltf_json(&triangle_doc()).expect("sample gltf")
+    }
+
+    fn json_numbers(values: &[Json]) -> Vec<f64> {
+        values
+            .iter()
+            .map(|value| match value {
+                Json::Number(number) => *number,
+                other => panic!("expected number, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn export_gltf_json_round_trips_triangle_and_materials() {
+        let original = sample_export_asset();
+        let text = export_gltf_json(&original).expect("export json");
+        let reparsed = parse_gltf_json(&text).expect("reparse exported gltf");
+        assert_eq!(reparsed, original);
+        assert_eq!(export_gltf_json(&original).expect("again"), text);
+        assert_eq!(export_gltf_json(&reparsed).expect("re-export"), text);
+
+        let json_value = json::parse(&text).expect("valid json");
+        assert_eq!(
+            json_value
+                .get("asset")
+                .and_then(|asset| asset.get("version"))
+                .and_then(Json::as_str),
+            Some("2.0")
+        );
+        let buffers = json_value
+            .get("buffers")
+            .and_then(Json::as_array)
+            .expect("buffers");
+        assert_eq!(buffers.len(), 1);
+        let uri = buffers[0].get("uri").and_then(Json::as_str).expect("uri");
+        assert!(uri.starts_with(DATA_URI_PREFIX));
+        let payload = uri.strip_prefix(DATA_URI_PREFIX).expect("prefix");
+        let decoded = ogon::base64_decode(payload).expect("base64 decode");
+        assert_eq!(decoded.len() % 4, 0);
+        assert_eq!(
+            u64::try_from(decoded.len()).expect("decoded length"),
+            buffers[0]
+                .get("byteLength")
+                .and_then(Json::as_u64)
+                .expect("byteLength")
+        );
+        let views = json_value
+            .get("bufferViews")
+            .and_then(Json::as_array)
+            .expect("views");
+        assert_eq!(views.len(), 4);
+        for view in views {
+            let offset = view
+                .get("byteOffset")
+                .and_then(Json::as_u64)
+                .expect("offset");
+            assert_eq!(offset % 4, 0);
+            let length = view
+                .get("byteLength")
+                .and_then(Json::as_u64)
+                .expect("length");
+            assert!(length > 0);
+            assert!(offset + length <= u64::try_from(decoded.len()).expect("len"));
+            let target = view.get("target").and_then(Json::as_u64).expect("target");
+            assert!(target == TARGET_ARRAY_BUFFER || target == TARGET_ELEMENT_ARRAY_BUFFER);
+        }
+        let accessors = json_value
+            .get("accessors")
+            .and_then(Json::as_array)
+            .expect("accessors");
+        let position = &accessors[0];
+        assert_eq!(position.get("type").and_then(Json::as_str), Some("VEC3"));
+        assert_eq!(
+            position.get("componentType").and_then(Json::as_u64),
+            Some(u64::from(COMPONENT_FLOAT))
+        );
+        assert_eq!(position.get("count").and_then(Json::as_u64), Some(3));
+        assert_eq!(position.get("byteOffset").and_then(Json::as_u64), Some(0));
+        let min = position.get("min").and_then(Json::as_array).expect("min");
+        let max = position.get("max").and_then(Json::as_array).expect("max");
+        assert_eq!(json_numbers(min), vec![0.0, 0.0, 0.0]);
+        assert_eq!(json_numbers(max), vec![1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn export_glb_round_trips_and_has_aligned_chunks() {
+        let original = sample_export_asset();
+        let glb = export_glb(&original).expect("export glb");
+        assert_eq!(export_glb(&original).expect("again"), glb);
+
+        assert_eq!(&glb[..4], &GLB_MAGIC[..]);
+        assert_eq!(
+            u32::from_le_bytes(glb[4..8].try_into().expect("version")),
+            GLB_VERSION_2
+        );
+        assert_eq!(
+            u32::from_le_bytes(glb[8..12].try_into().expect("length")) as usize,
+            glb.len()
+        );
+
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().expect("json len")) as usize;
+        let json_type = u32::from_le_bytes(glb[16..20].try_into().expect("json type"));
+        assert_eq!(json_type, GLB_CHUNK_JSON);
+        assert_eq!(json_len % 4, 0);
+        let json_chunk = glb.get(20..20 + json_len).expect("json chunk");
+        let json_text = std::str::from_utf8(json_chunk).expect("utf8");
+        let trimmed = json_text.trim_end_matches(' ');
+        assert!(trimmed.ends_with('}'));
+        assert!(json_text.len() - trimmed.len() < 4);
+
+        let bin_header = 20 + json_len;
+        let bin_len = u32::from_le_bytes(
+            glb.get(bin_header..bin_header + 4)
+                .expect("bin len bytes")
+                .try_into()
+                .expect("bin len"),
+        ) as usize;
+        let bin_type = u32::from_le_bytes(
+            glb.get(bin_header + 4..bin_header + 8)
+                .expect("bin type bytes")
+                .try_into()
+                .expect("bin type"),
+        );
+        assert_eq!(bin_type, GLB_CHUNK_BIN);
+        assert_eq!(bin_len % 4, 0);
+        assert_eq!(bin_header + 8 + bin_len, glb.len());
+
+        let reparsed = load_gltf_bytes(&glb, Path::new(".")).expect("load exported glb");
+        assert_eq!(reparsed, original);
+        let from_json = parse_gltf_json(&export_gltf_json(&original).expect("json")).expect("json");
+        assert_eq!(reparsed, from_json);
+    }
+
+    #[test]
+    fn export_from_mesh_without_normals_and_rejects_invalid() {
+        let mesh = MeshAsset::new(
+            vec![
+                Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                Vertex3::new([2.0, 0.0, 0.0], [1.0, 0.0]),
+                Vertex3::new([0.0, 2.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .expect("mesh");
+        let asset = GltfAsset::from_mesh(&mesh, "Плоский треугольник").expect("from_mesh");
+        let text = export_gltf_json(&asset).expect("export");
+        let value = json::parse(&text).expect("json");
+        let attributes = value
+            .get("meshes")
+            .and_then(Json::as_array)
+            .and_then(|meshes| meshes.first())
+            .and_then(|mesh| mesh.get("primitives"))
+            .and_then(Json::as_array)
+            .and_then(|primitives| primitives.first())
+            .and_then(|primitive| primitive.get("attributes"))
+            .expect("attributes");
+        assert!(attributes.get("POSITION").is_some());
+        assert!(attributes.get("TEXCOORD_0").is_some());
+        assert!(attributes.get("NORMAL").is_none());
+
+        let reparsed = parse_gltf_json(&text).expect("reparse");
+        assert_eq!(reparsed.meshes[0].vertices, mesh.vertices);
+        assert_eq!(reparsed.meshes[0].indices, mesh.indices);
+        let normals = reparsed.meshes[0].normals().expect("computed normals");
+        assert_eq!(normals.len(), 3);
+        for normal in normals {
+            assert!(normal.iter().all(|component| component.is_finite()));
+        }
+        assert_eq!(reparsed.mesh_names, vec!["Плоский треугольник".to_owned()]);
+        assert!(reparsed.materials.is_empty());
+        assert_eq!(reparsed.primitive_ranges[0][0].material, None);
+
+        let empty = MeshAsset::new(Vec::new(), Vec::new()).expect("empty mesh");
+        assert!(matches!(
+            GltfAsset::from_mesh(&empty, "empty"),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut bad_topology = mesh.clone();
+        bad_topology.indices = vec![0, 1];
+        assert!(matches!(
+            GltfAsset::from_mesh(&bad_topology, "bad"),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut non_finite = mesh.clone();
+        non_finite.vertices[0].position[0] = f32::NAN;
+        assert!(matches!(
+            GltfAsset::from_mesh(&non_finite, "nan"),
+            Err(GltfError::NonFinite(_))
+        ));
+        let mut out_of_range = mesh.clone();
+        out_of_range.indices = vec![0, 1, 9];
+        assert!(matches!(
+            GltfAsset::from_mesh(&out_of_range, "index"),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let long_name = "x".repeat(GltfLimits::default().max_string_bytes + 1);
+        assert!(matches!(
+            GltfAsset::from_mesh(&mesh, &long_name),
+            Err(GltfError::LimitExceeded {
+                what: "mesh name",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn export_preserves_multi_primitive_ranges_materials_and_escapes() {
+        let vertices = vec![
+            Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+            Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+            Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            Vertex3::new([0.0, 0.0, 2.5], [0.25, 0.5]),
+            Vertex3::new([1.0, 0.0, 2.5], [0.75, 0.5]),
+            Vertex3::new([0.0, 1.0, 2.5], [0.25, 0.75]),
+        ];
+        let mesh = MeshAsset::new(vertices, vec![0, 1, 2, 3, 4, 5])
+            .and_then(|mesh| mesh.with_normals(vec![[0.0, 0.0, 1.0]; 6]))
+            .expect("mesh");
+        let asset = GltfAsset {
+            version: "2.0".to_owned(),
+            generator: Some("3tone-export-test".to_owned()),
+            meshes: vec![mesh],
+            mesh_names: vec!["Два \"примитива\" \\ 😀".to_owned()],
+            primitive_ranges: vec![vec![
+                GltfPrimitiveRange {
+                    material: Some(0),
+                    vertex_start: 0,
+                    vertex_count: 3,
+                    index_start: 0,
+                    index_count: 3,
+                },
+                GltfPrimitiveRange {
+                    material: Some(1),
+                    vertex_start: 3,
+                    vertex_count: 3,
+                    index_start: 3,
+                    index_count: 3,
+                },
+            ]],
+            materials: vec![
+                GltfMaterial {
+                    name: "Материал \"A\"\n\t\\".to_owned(),
+                    base_color_factor: [0.25, 0.5, 0.75, 1.0],
+                    double_sided: true,
+                    alpha_mode: GltfAlphaMode::Mask,
+                },
+                GltfMaterial {
+                    name: "Материал B 😀".to_owned(),
+                    base_color_factor: [0.1, 0.2, 0.3, 0.4],
+                    double_sided: false,
+                    alpha_mode: GltfAlphaMode::Blend,
+                },
+            ],
+            node_count: 1,
+            scene_count: 1,
+            default_scene: Some(0),
+        };
+        let text = export_gltf_json(&asset).expect("export multi");
+        assert!(text.contains("\\\""));
+        assert!(text.contains("\\n"));
+        assert!(text.contains("Материал"));
+        let reparsed = parse_gltf_json(&text).expect("reparse multi");
+        assert_eq!(reparsed, asset);
+        let glb = export_glb(&asset).expect("glb multi");
+        let from_glb = load_gltf_bytes(&glb, Path::new(".")).expect("load glb multi");
+        assert_eq!(from_glb, asset);
+    }
+
+    #[test]
+    fn export_multiple_meshes_normalizes_nodes_and_scene_summary() {
+        let base = sample_export_asset();
+        let asset = GltfAsset {
+            version: "2.0".to_owned(),
+            generator: None,
+            meshes: vec![base.meshes[0].clone(), base.meshes[0].clone()],
+            mesh_names: vec!["A".to_owned(), String::new()],
+            primitive_ranges: vec![
+                base.primitive_ranges[0].clone(),
+                base.primitive_ranges[0].clone(),
+            ],
+            materials: base.materials.clone(),
+            node_count: 7,
+            scene_count: 9,
+            default_scene: Some(3),
+        };
+        let text = export_gltf_json(&asset).expect("export two meshes");
+        let reparsed = parse_gltf_json(&text).expect("reparse two meshes");
+        assert_eq!(reparsed.meshes.len(), 2);
+        assert_eq!(reparsed.mesh_names, vec!["A".to_owned(), String::new()]);
+        assert_eq!(reparsed.node_count, 2);
+        assert_eq!(reparsed.scene_count, 1);
+        assert_eq!(reparsed.default_scene, Some(0));
+        assert_eq!(reparsed.primitive_ranges, asset.primitive_ranges);
+        assert_eq!(reparsed.materials, asset.materials);
+        assert_eq!(reparsed.generator, None);
+    }
+
+    #[test]
+    fn export_rejects_invalid_assets() {
+        let base = sample_export_asset();
+
+        let mut nan_asset = base.clone();
+        nan_asset.meshes[0].vertices[0].position[1] = f32::INFINITY;
+        assert!(matches!(
+            export_gltf_json(&nan_asset),
+            Err(GltfError::NonFinite(_))
+        ));
+        assert!(matches!(
+            export_glb(&nan_asset),
+            Err(GltfError::NonFinite(_))
+        ));
+
+        let mut bad_material = base.clone();
+        bad_material.materials[0].base_color_factor[0] = f32::NAN;
+        assert!(matches!(
+            export_gltf_json(&bad_material),
+            Err(GltfError::NonFinite(_))
+        ));
+        let mut out_of_range_factor = base.clone();
+        out_of_range_factor.materials[0].base_color_factor[0] = 1.5;
+        assert!(matches!(
+            export_gltf_json(&out_of_range_factor),
+            Err(GltfError::InvalidGltf(_))
+        ));
+
+        let mut bad_material_ref = base.clone();
+        bad_material_ref.primitive_ranges[0][0].material = Some(3);
+        assert!(matches!(
+            export_gltf_json(&bad_material_ref),
+            Err(GltfError::InvalidGltf(_))
+        ));
+
+        let mut bad_index = base.clone();
+        bad_index.meshes[0].indices[0] = 99;
+        assert!(matches!(
+            export_gltf_json(&bad_index),
+            Err(GltfError::InvalidGltf(_))
+        ));
+
+        let mut bad_range = base.clone();
+        bad_range.primitive_ranges[0][0].index_start = 1;
+        assert!(matches!(
+            export_gltf_json(&bad_range),
+            Err(GltfError::InvalidGltf(_))
+        ));
+
+        let mut bad_version = base.clone();
+        bad_version.version = "1.0".to_owned();
+        assert!(matches!(
+            export_gltf_json(&bad_version),
+            Err(GltfError::UnsupportedVersion(_))
+        ));
+
+        let mut empty = base.clone();
+        empty.meshes.clear();
+        empty.mesh_names.clear();
+        empty.primitive_ranges.clear();
+        assert!(matches!(
+            export_gltf_json(&empty),
+            Err(GltfError::InvalidGltf(_))
+        ));
+
+        let mut mismatched = base.clone();
+        mismatched.mesh_names.clear();
+        assert!(matches!(
+            export_gltf_json(&mismatched),
+            Err(GltfError::InvalidGltf(_))
+        ));
+    }
+
+    #[test]
+    fn export_enforces_mesh_and_primitive_limits() {
+        let base = sample_export_asset();
+        let limits = GltfLimits {
+            max_meshes: 0,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            export_gltf_json_with_limits(&base, &limits).expect_err("mesh limit"),
+            GltfError::LimitExceeded {
+                what: "meshes",
+                value: 1,
+                limit: 0
+            }
+        );
+        let limits = GltfLimits {
+            max_materials: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "materials",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_primitives_per_mesh: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "primitives per mesh",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_accessors: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "accessors",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_buffer_views: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "bufferViews",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_vertices_per_mesh: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "vertices per mesh",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_indices_per_mesh: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "indices per mesh",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn export_enforces_total_and_accessor_count_limits() {
+        let base = sample_export_asset();
+        let limits = GltfLimits {
+            max_total_vertices: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "total vertices",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_total_indices: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "total indices",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_accessor_count: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "accessor count",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn export_enforces_buffer_string_and_file_limits() {
+        let base = sample_export_asset();
+        let limits = GltfLimits {
+            max_string_bytes: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded { .. })
+        ));
+        let limits = GltfLimits {
+            max_file_bytes: 16,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::TooLarge(_))
+        ));
+        assert!(matches!(
+            export_glb_with_limits(&base, &limits),
+            Err(GltfError::TooLarge(_))
+        ));
+        let limits = GltfLimits {
+            max_buffer_bytes: 16,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::TooLarge(_))
+        ));
+        let limits = GltfLimits {
+            max_total_buffer_bytes: 16,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::TooLarge(_))
+        ));
+        let limits = GltfLimits {
+            max_buffers: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "buffers",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_nodes: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded { what: "nodes", .. })
+        ));
+        let limits = GltfLimits {
+            max_scenes: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&base, &limits),
+            Err(GltfError::LimitExceeded { what: "scenes", .. })
+        ));
+    }
+
+    #[test]
+    fn export_uses_u16_and_u32_indices_by_primitive_size() {
+        let build = |vertex_count: usize| -> MeshAsset {
+            let mut vertices = Vec::with_capacity(vertex_count);
+            for index in 0..vertex_count {
+                let value = index as f32;
+                vertices.push(Vertex3::new([value, 0.0, 0.0], [0.0, 0.0]));
+            }
+            let last = u32::try_from(vertex_count - 1).expect("index");
+            MeshAsset::new(vertices, vec![0, 1, last]).expect("mesh")
+        };
+
+        let small = GltfAsset::from_mesh(&build(65_536), "u16").expect("small");
+        let small_text = export_gltf_json(&small).expect("export small");
+        let small_json = json::parse(&small_text).expect("json small");
+        let small_indices = small_json
+            .get("accessors")
+            .and_then(Json::as_array)
+            .expect("accessors")
+            .last()
+            .expect("indices accessor");
+        assert_eq!(
+            small_indices.get("componentType").and_then(Json::as_u64),
+            Some(u64::from(COMPONENT_UNSIGNED_SHORT))
+        );
+        let reparsed_small = parse_gltf_json(&small_text).expect("reparse small");
+        assert_eq!(reparsed_small.meshes[0].vertices.len(), 65_536);
+        assert_eq!(reparsed_small.meshes[0].indices, vec![0, 1, 65_535]);
+
+        let large = GltfAsset::from_mesh(&build(65_537), "u32").expect("large");
+        let large_text = export_gltf_json(&large).expect("export large");
+        let large_json = json::parse(&large_text).expect("json large");
+        let large_indices = large_json
+            .get("accessors")
+            .and_then(Json::as_array)
+            .expect("accessors")
+            .last()
+            .expect("indices accessor");
+        assert_eq!(
+            large_indices.get("componentType").and_then(Json::as_u64),
+            Some(u64::from(COMPONENT_UNSIGNED_INT))
+        );
+        let reparsed_large = parse_gltf_json(&large_text).expect("reparse large");
+        assert_eq!(reparsed_large.meshes[0].vertices.len(), 65_537);
+        assert_eq!(reparsed_large.meshes[0].indices, vec![0, 1, 65_536]);
+    }
+}

@@ -1,0 +1,2134 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+use crate::navgrid::NavPoint;
+
+/// Maximum number of keys in a [`Blackboard`].
+pub const MAX_BLACKBOARD_KEYS: usize = 4096;
+/// Maximum key length in Unicode scalar values.
+pub const MAX_BLACKBOARD_KEY_LEN: usize = 256;
+/// Maximum number of nodes in a behavior tree.
+pub const MAX_BT_NODES: usize = 4096;
+/// Maximum behavior tree nesting depth (root depth is 1).
+pub const MAX_BT_DEPTH: usize = 64;
+/// Maximum number of children in a composite node.
+pub const MAX_BT_CHILDREN: usize = 256;
+/// Maximum number of waypoints accepted by [`follow_path`].
+pub const MAX_FOLLOW_PATH_WAYPOINTS: usize = 262_144;
+
+/// Typed AI module errors.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AiError {
+    /// Behavior tree structure or runtime configuration is invalid.
+    InvalidTree(String),
+    /// Behavior tree nesting exceeds the configured limit.
+    TooDeep { depth: usize, limit: usize },
+    /// Behavior tree node count exceeds the configured limit.
+    TooManyNodes { count: usize, limit: usize },
+    /// Blackboard key count exceeds the configured limit.
+    TooManyKeys { count: usize, limit: usize },
+    /// A required blackboard key is missing.
+    MissingKey(String),
+    /// Blackboard value type does not match the requested operation.
+    TypeMismatch {
+        key: String,
+        expected: &'static str,
+        actual: &'static str,
+    },
+    /// A numeric input is NaN or infinite.
+    NonFinite(&'static str),
+    /// A parameter is invalid.
+    InvalidParameter(String),
+    /// A runtime or configuration limit was exceeded.
+    LimitExceeded(String),
+}
+
+impl fmt::Display for AiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTree(msg) => write!(f, "invalid behavior tree: {msg}"),
+            Self::TooDeep { depth, limit } => {
+                write!(f, "behavior tree depth {depth} exceeds limit {limit}")
+            }
+            Self::TooManyNodes { count, limit } => {
+                write!(f, "behavior tree node count {count} exceeds limit {limit}")
+            }
+            Self::TooManyKeys { count, limit } => {
+                write!(f, "blackboard key count {count} exceeds limit {limit}")
+            }
+            Self::MissingKey(key) => write!(f, "missing blackboard key: {key}"),
+            Self::TypeMismatch {
+                key,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "blackboard type mismatch for key '{key}': expected {expected}, got {actual}"
+            ),
+            Self::NonFinite(name) => write!(f, "non-finite value: {name}"),
+            Self::InvalidParameter(msg) => write!(f, "invalid AI parameter: {msg}"),
+            Self::LimitExceeded(msg) => write!(f, "AI limit exceeded: {msg}"),
+        }
+    }
+}
+
+impl Error for AiError {}
+
+fn validate_finite_f32(value: f32, name: &'static str) -> Result<(), AiError> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(AiError::NonFinite(name))
+    }
+}
+
+fn validate_finite_vec2(value: [f32; 2], name: &'static str) -> Result<(), AiError> {
+    validate_finite_f32(value[0], name)?;
+    validate_finite_f32(value[1], name)
+}
+
+fn validate_finite_vec3(value: [f32; 3], name: &'static str) -> Result<(), AiError> {
+    validate_finite_f32(value[0], name)?;
+    validate_finite_f32(value[1], name)?;
+    validate_finite_f32(value[2], name)
+}
+
+fn validate_key(key: &str) -> Result<(), AiError> {
+    if key.is_empty() {
+        return Err(AiError::InvalidParameter(
+            "blackboard key must not be empty".to_owned(),
+        ));
+    }
+    let len = key.chars().count();
+    if len > MAX_BLACKBOARD_KEY_LEN {
+        return Err(AiError::LimitExceeded(format!(
+            "blackboard key length {len} exceeds MAX_BLACKBOARD_KEY_LEN {MAX_BLACKBOARD_KEY_LEN}"
+        )));
+    }
+    Ok(())
+}
+
+/// A typed blackboard value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AiValue {
+    Bool(bool),
+    Int(i64),
+    Float(f32),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+}
+
+impl AiValue {
+    /// Returns a stable type name for diagnostics.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Bool(_) => "bool",
+            Self::Int(_) => "int",
+            Self::Float(_) => "float",
+            Self::Vec2(_) => "vec2",
+            Self::Vec3(_) => "vec3",
+        }
+    }
+
+    fn validate_finite(&self) -> Result<(), AiError> {
+        match self {
+            Self::Bool(_) | Self::Int(_) => Ok(()),
+            Self::Float(v) => validate_finite_f32(*v, "blackboard float"),
+            Self::Vec2(v) => validate_finite_vec2(*v, "blackboard vec2"),
+            Self::Vec3(v) => validate_finite_vec3(*v, "blackboard vec3"),
+        }
+    }
+}
+
+/// Deterministic blackboard storage for AI state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Blackboard {
+    values: BTreeMap<String, AiValue>,
+}
+
+impl Blackboard {
+    /// Creates an empty blackboard.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            values: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of stored keys.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` when no keys are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Returns `true` when the key exists.
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    /// Returns a value by key.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&AiValue> {
+        self.values.get(key)
+    }
+
+    /// Inserts or replaces a value after validation.
+    pub fn set(&mut self, key: impl Into<String>, value: AiValue) -> Result<(), AiError> {
+        let key = key.into();
+        validate_key(&key)?;
+        value.validate_finite()?;
+        if !self.values.contains_key(&key) && self.values.len() >= MAX_BLACKBOARD_KEYS {
+            return Err(AiError::TooManyKeys {
+                count: self.values.len().saturating_add(1),
+                limit: MAX_BLACKBOARD_KEYS,
+            });
+        }
+        self.values.insert(key, value);
+        Ok(())
+    }
+
+    /// Removes a key and returns its value if present.
+    pub fn remove(&mut self, key: &str) -> Option<AiValue> {
+        self.values.remove(key)
+    }
+
+    /// Clears all keys.
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    /// Returns a bool value or a typed error.
+    pub fn get_bool(&self, key: &str) -> Result<bool, AiError> {
+        match self.get_checked(key)? {
+            AiValue::Bool(v) => Ok(*v),
+            other => Err(type_mismatch(key, "bool", other.type_name())),
+        }
+    }
+
+    /// Returns an integer value or a typed error.
+    pub fn get_int(&self, key: &str) -> Result<i64, AiError> {
+        match self.get_checked(key)? {
+            AiValue::Int(v) => Ok(*v),
+            other => Err(type_mismatch(key, "int", other.type_name())),
+        }
+    }
+
+    /// Returns a float value or a typed error.
+    pub fn get_float(&self, key: &str) -> Result<f32, AiError> {
+        match self.get_checked(key)? {
+            AiValue::Float(v) => Ok(*v),
+            other => Err(type_mismatch(key, "float", other.type_name())),
+        }
+    }
+
+    /// Returns a vec2 value or a typed error.
+    pub fn get_vec2(&self, key: &str) -> Result<[f32; 2], AiError> {
+        match self.get_checked(key)? {
+            AiValue::Vec2(v) => Ok(*v),
+            other => Err(type_mismatch(key, "vec2", other.type_name())),
+        }
+    }
+
+    /// Returns a vec3 value or a typed error.
+    pub fn get_vec3(&self, key: &str) -> Result<[f32; 3], AiError> {
+        match self.get_checked(key)? {
+            AiValue::Vec3(v) => Ok(*v),
+            other => Err(type_mismatch(key, "vec3", other.type_name())),
+        }
+    }
+
+    fn get_checked(&self, key: &str) -> Result<&AiValue, AiError> {
+        self.values
+            .get(key)
+            .ok_or_else(|| AiError::MissingKey(key.to_owned()))
+    }
+}
+
+fn type_mismatch(key: &str, expected: &'static str, actual: &'static str) -> AiError {
+    AiError::TypeMismatch {
+        key: key.to_owned(),
+        expected,
+        actual,
+    }
+}
+
+/// Behavior tree tick result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtStatus {
+    Success,
+    Failure,
+    Running,
+}
+
+/// Comparison operator for blackboard conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A deterministic blackboard comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompareCondition {
+    pub key: String,
+    pub op: CompareOp,
+    pub value: AiValue,
+}
+
+impl CompareCondition {
+    pub fn validate(&self) -> Result<(), AiError> {
+        validate_key(&self.key)?;
+        self.value.validate_finite()?;
+        match (&self.op, &self.value) {
+            (CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge, AiValue::Bool(_)) => {
+                Err(AiError::InvalidParameter(
+                    "ordered comparison is not supported for bool".to_owned(),
+                ))
+            }
+            (
+                CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
+                AiValue::Vec2(_) | AiValue::Vec3(_),
+            ) => Err(AiError::InvalidParameter(
+                "ordered comparison is not supported for vec2/vec3".to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn evaluate(&self, bb: &Blackboard) -> Result<bool, AiError> {
+        let actual = bb.get_checked(&self.key)?;
+        compare_values(actual, self.op, &self.value, &self.key)
+    }
+}
+
+fn compare_values(
+    actual: &AiValue,
+    op: CompareOp,
+    expected: &AiValue,
+    key: &str,
+) -> Result<bool, AiError> {
+    match (actual, expected) {
+        (AiValue::Bool(a), AiValue::Bool(b)) => Ok(match op {
+            CompareOp::Eq => a == b,
+            CompareOp::NotEq => a != b,
+            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+                return Err(AiError::InvalidParameter(
+                    "ordered comparison is not supported for bool".to_owned(),
+                ))
+            }
+        }),
+        (AiValue::Int(a), AiValue::Int(b)) => Ok(match op {
+            CompareOp::Eq => a == b,
+            CompareOp::NotEq => a != b,
+            CompareOp::Lt => a < b,
+            CompareOp::Le => a <= b,
+            CompareOp::Gt => a > b,
+            CompareOp::Ge => a >= b,
+        }),
+        (AiValue::Float(a), AiValue::Float(b)) => {
+            // Values are validated finite on insertion/condition validation.
+            let ord = a.total_cmp(b);
+            Ok(match op {
+                CompareOp::Eq => ord == std::cmp::Ordering::Equal,
+                CompareOp::NotEq => ord != std::cmp::Ordering::Equal,
+                CompareOp::Lt => ord == std::cmp::Ordering::Less,
+                CompareOp::Le => ord != std::cmp::Ordering::Greater,
+                CompareOp::Gt => ord == std::cmp::Ordering::Greater,
+                CompareOp::Ge => ord != std::cmp::Ordering::Less,
+            })
+        }
+        (AiValue::Vec2(a), AiValue::Vec2(b)) => Ok(match op {
+            CompareOp::Eq => a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits(),
+            CompareOp::NotEq => {
+                !(a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits())
+            }
+            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+                return Err(AiError::InvalidParameter(
+                    "ordered comparison is not supported for vec2".to_owned(),
+                ))
+            }
+        }),
+        (AiValue::Vec3(a), AiValue::Vec3(b)) => Ok(match op {
+            CompareOp::Eq => {
+                a[0].to_bits() == b[0].to_bits()
+                    && a[1].to_bits() == b[1].to_bits()
+                    && a[2].to_bits() == b[2].to_bits()
+            }
+            CompareOp::NotEq => {
+                !(a[0].to_bits() == b[0].to_bits()
+                    && a[1].to_bits() == b[1].to_bits()
+                    && a[2].to_bits() == b[2].to_bits())
+            }
+            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+                return Err(AiError::InvalidParameter(
+                    "ordered comparison is not supported for vec3".to_owned(),
+                ))
+            }
+        }),
+        _ => Err(AiError::TypeMismatch {
+            key: key.to_owned(),
+            expected: expected.type_name(),
+            actual: actual.type_name(),
+        }),
+    }
+}
+
+/// Runtime state for actions that span multiple ticks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionRuntime {
+    pub elapsed: f32,
+}
+
+impl Default for ActionRuntime {
+    fn default() -> Self {
+        Self { elapsed: 0.0 }
+    }
+}
+
+impl ActionRuntime {
+    fn reset(&mut self) {
+        self.elapsed = 0.0;
+    }
+}
+
+/// Built-in deterministic behavior tree actions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    SetBool {
+        key: String,
+        value: bool,
+    },
+    SetInt {
+        key: String,
+        value: i64,
+    },
+    SetFloat {
+        key: String,
+        value: f32,
+    },
+    ClearKey {
+        key: String,
+    },
+    /// Returns Running until accumulated dt reaches `seconds`, then Success.
+    Wait {
+        seconds: f32,
+    },
+    /// Moves a Vec2 blackboard position toward a Vec2 target by `speed * dt`.
+    /// Succeeds when within `arrive_radius`.
+    MoveToward {
+        position_key: String,
+        target_key: String,
+        speed: f32,
+        arrive_radius: f32,
+    },
+}
+
+impl Action {
+    fn validate(&self) -> Result<(), AiError> {
+        match self {
+            Self::SetBool { key, .. } | Self::SetInt { key, .. } | Self::ClearKey { key } => {
+                validate_key(key)
+            }
+            Self::SetFloat { key, value } => {
+                validate_key(key)?;
+                validate_finite_f32(*value, "action float value")
+            }
+            Self::Wait { seconds } => {
+                validate_finite_f32(*seconds, "wait seconds")?;
+                if *seconds < 0.0 {
+                    return Err(AiError::InvalidParameter(
+                        "wait seconds must be >= 0".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::MoveToward {
+                position_key,
+                target_key,
+                speed,
+                arrive_radius,
+            } => {
+                validate_key(position_key)?;
+                validate_key(target_key)?;
+                validate_finite_f32(*speed, "move_toward speed")?;
+                validate_finite_f32(*arrive_radius, "move_toward arrive_radius")?;
+                if *speed < 0.0 {
+                    return Err(AiError::InvalidParameter(
+                        "move_toward speed must be >= 0".to_owned(),
+                    ));
+                }
+                if *arrive_radius < 0.0 {
+                    return Err(AiError::InvalidParameter(
+                        "move_toward arrive_radius must be >= 0".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn tick(
+        &self,
+        runtime: &mut ActionRuntime,
+        bb: &mut Blackboard,
+        dt: f32,
+    ) -> Result<BtStatus, AiError> {
+        match self {
+            Self::SetBool { key, value } => {
+                bb.set(key.clone(), AiValue::Bool(*value))?;
+                Ok(BtStatus::Success)
+            }
+            Self::SetInt { key, value } => {
+                bb.set(key.clone(), AiValue::Int(*value))?;
+                Ok(BtStatus::Success)
+            }
+            Self::SetFloat { key, value } => {
+                bb.set(key.clone(), AiValue::Float(*value))?;
+                Ok(BtStatus::Success)
+            }
+            Self::ClearKey { key } => {
+                bb.remove(key);
+                Ok(BtStatus::Success)
+            }
+            Self::Wait { seconds } => {
+                runtime.elapsed += dt;
+                if !runtime.elapsed.is_finite() {
+                    runtime.elapsed = f32::INFINITY;
+                }
+                if runtime.elapsed >= *seconds {
+                    runtime.elapsed = 0.0;
+                    Ok(BtStatus::Success)
+                } else {
+                    Ok(BtStatus::Running)
+                }
+            }
+            Self::MoveToward {
+                position_key,
+                target_key,
+                speed,
+                arrive_radius,
+            } => {
+                let pos = bb.get_vec2(position_key)?;
+                let target = bb.get_vec2(target_key)?;
+                let dx = target[0] - pos[0];
+                let dy = target[1] - pos[1];
+                let dist_sq = dx * dx + dy * dy;
+                if !dist_sq.is_finite() {
+                    return Err(AiError::InvalidParameter(
+                        "move_toward produced non-finite distance".to_owned(),
+                    ));
+                }
+                let dist = dist_sq.sqrt();
+                if dist <= *arrive_radius {
+                    return Ok(BtStatus::Success);
+                }
+                if *speed == 0.0 || dt == 0.0 {
+                    return Ok(BtStatus::Running);
+                }
+                let step = (*speed * dt).min(dist);
+                if !step.is_finite() {
+                    return Err(AiError::InvalidParameter(
+                        "move_toward produced non-finite step".to_owned(),
+                    ));
+                }
+                let nx = pos[0] + dx / dist * step;
+                let ny = pos[1] + dy / dist * step;
+                if !nx.is_finite() || !ny.is_finite() {
+                    return Err(AiError::InvalidParameter(
+                        "move_toward produced non-finite position".to_owned(),
+                    ));
+                }
+                bb.set(position_key.clone(), AiValue::Vec2([nx, ny]))?;
+                let ndx = target[0] - nx;
+                let ndy = target[1] - ny;
+                let ndist = (ndx * ndx + ndy * ndy).sqrt();
+                if ndist <= *arrive_radius {
+                    Ok(BtStatus::Success)
+                } else {
+                    Ok(BtStatus::Running)
+                }
+            }
+        }
+    }
+}
+
+/// Behavior tree node.
+///
+/// Composite nodes keep runtime cursor/state:
+/// - `Sequence`/`Selector` resume from the current child while `Running` and reset on completion.
+/// - `Repeat` consumes one iteration per child `Success`.
+/// - `Cooldown` blocks child execution for `seconds` after a successful child tick.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BtNode {
+    Sequence {
+        children: Vec<BtNode>,
+        current: usize,
+    },
+    Selector {
+        children: Vec<BtNode>,
+        current: usize,
+    },
+    Invert {
+        child: Box<BtNode>,
+    },
+    Succeed {
+        child: Box<BtNode>,
+    },
+    Fail {
+        child: Box<BtNode>,
+    },
+    Repeat {
+        child: Box<BtNode>,
+        count: u32,
+        remaining: u32,
+    },
+    Cooldown {
+        child: Box<BtNode>,
+        seconds: f32,
+        elapsed_since_success: f32,
+        ready: bool,
+    },
+    Condition {
+        condition: CompareCondition,
+    },
+    Action {
+        action: Action,
+        runtime: ActionRuntime,
+    },
+}
+
+impl BtNode {
+    /// Creates a sequence node.
+    #[must_use]
+    pub fn sequence(children: Vec<BtNode>) -> Self {
+        Self::Sequence {
+            children,
+            current: 0,
+        }
+    }
+
+    /// Creates a selector node.
+    #[must_use]
+    pub fn selector(children: Vec<BtNode>) -> Self {
+        Self::Selector {
+            children,
+            current: 0,
+        }
+    }
+
+    /// Creates an inverter decorator.
+    #[must_use]
+    pub fn invert(child: BtNode) -> Self {
+        Self::Invert {
+            child: Box::new(child),
+        }
+    }
+
+    /// Creates a decorator that converts completion to Success.
+    #[must_use]
+    pub fn succeed(child: BtNode) -> Self {
+        Self::Succeed {
+            child: Box::new(child),
+        }
+    }
+
+    /// Creates a decorator that converts completion to Failure.
+    #[must_use]
+    pub fn fail(child: BtNode) -> Self {
+        Self::Fail {
+            child: Box::new(child),
+        }
+    }
+
+    /// Creates a repeat decorator. `count` must be > 0.
+    #[must_use]
+    pub fn repeat(child: BtNode, count: u32) -> Self {
+        Self::Repeat {
+            child: Box::new(child),
+            count,
+            remaining: count,
+        }
+    }
+
+    /// Creates a cooldown decorator. `seconds` must be finite and >= 0.
+    #[must_use]
+    pub fn cooldown(child: BtNode, seconds: f32) -> Self {
+        Self::Cooldown {
+            child: Box::new(child),
+            seconds,
+            elapsed_since_success: 0.0,
+            ready: true,
+        }
+    }
+
+    /// Creates a condition leaf.
+    #[must_use]
+    pub fn condition(condition: CompareCondition) -> Self {
+        Self::Condition { condition }
+    }
+
+    /// Creates an action leaf.
+    #[must_use]
+    pub fn action(action: Action) -> Self {
+        Self::Action {
+            action,
+            runtime: ActionRuntime::default(),
+        }
+    }
+
+    /// Resets runtime state recursively.
+    pub fn reset(&mut self) {
+        match self {
+            Self::Sequence { children, current } | Self::Selector { children, current } => {
+                *current = 0;
+                for child in children {
+                    child.reset();
+                }
+            }
+            Self::Invert { child } | Self::Succeed { child } | Self::Fail { child } => {
+                child.reset();
+            }
+            Self::Repeat {
+                child,
+                count,
+                remaining,
+            } => {
+                *remaining = *count;
+                child.reset();
+            }
+            Self::Cooldown {
+                child,
+                elapsed_since_success,
+                ready,
+                ..
+            } => {
+                *elapsed_since_success = 0.0;
+                *ready = true;
+                child.reset();
+            }
+            Self::Condition { .. } => {}
+            Self::Action { runtime, .. } => runtime.reset(),
+        }
+    }
+
+    fn validate(&self, depth: usize) -> Result<usize, AiError> {
+        if depth > MAX_BT_DEPTH {
+            return Err(AiError::TooDeep {
+                depth,
+                limit: MAX_BT_DEPTH,
+            });
+        }
+        let mut count: usize = 1;
+        match self {
+            Self::Sequence { children, .. } | Self::Selector { children, .. } => {
+                if children.is_empty() {
+                    return Err(AiError::InvalidTree(
+                        "composite node must have at least one child".to_owned(),
+                    ));
+                }
+                if children.len() > MAX_BT_CHILDREN {
+                    return Err(AiError::InvalidTree(format!(
+                        "composite node child count {} exceeds MAX_BT_CHILDREN {}",
+                        children.len(),
+                        MAX_BT_CHILDREN
+                    )));
+                }
+                for child in children {
+                    count = count.saturating_add(child.validate(depth + 1)?);
+                    if count > MAX_BT_NODES {
+                        return Err(AiError::TooManyNodes {
+                            count,
+                            limit: MAX_BT_NODES,
+                        });
+                    }
+                }
+            }
+            Self::Invert { child } | Self::Succeed { child } | Self::Fail { child } => {
+                count = count.saturating_add(child.validate(depth + 1)?);
+            }
+            Self::Repeat {
+                child,
+                count: repeat_count,
+                ..
+            } => {
+                if *repeat_count == 0 {
+                    return Err(AiError::InvalidTree(
+                        "repeat count must be greater than zero".to_owned(),
+                    ));
+                }
+                count = count.saturating_add(child.validate(depth + 1)?);
+            }
+            Self::Cooldown { child, seconds, .. } => {
+                validate_finite_f32(*seconds, "cooldown seconds")?;
+                if *seconds < 0.0 {
+                    return Err(AiError::InvalidTree(
+                        "cooldown seconds must be >= 0".to_owned(),
+                    ));
+                }
+                count = count.saturating_add(child.validate(depth + 1)?);
+            }
+            Self::Condition { condition } => {
+                condition.validate()?;
+            }
+            Self::Action { action, .. } => {
+                action.validate()?;
+            }
+        }
+        if count > MAX_BT_NODES {
+            return Err(AiError::TooManyNodes {
+                count,
+                limit: MAX_BT_NODES,
+            });
+        }
+        Ok(count)
+    }
+
+    fn tick(&mut self, bb: &mut Blackboard, dt: f32) -> Result<BtStatus, AiError> {
+        match self {
+            Self::Sequence { children, current } => tick_sequence(children, current, bb, dt),
+            Self::Selector { children, current } => tick_selector(children, current, bb, dt),
+            Self::Invert { child } => tick_invert(child, bb, dt),
+            Self::Succeed { child } => tick_succeed(child, bb, dt),
+            Self::Fail { child } => tick_fail(child, bb, dt),
+            Self::Repeat {
+                child,
+                count,
+                remaining,
+            } => tick_repeat(child, *count, remaining, bb, dt),
+            Self::Cooldown {
+                child,
+                seconds,
+                elapsed_since_success,
+                ready,
+            } => tick_cooldown(child, *seconds, elapsed_since_success, ready, bb, dt),
+            Self::Condition { condition } => {
+                if condition.evaluate(bb)? {
+                    Ok(BtStatus::Success)
+                } else {
+                    Ok(BtStatus::Failure)
+                }
+            }
+            Self::Action { action, runtime } => action.tick(runtime, bb, dt),
+        }
+    }
+}
+
+fn reset_children(children: &mut [BtNode]) {
+    for child in children {
+        child.reset();
+    }
+}
+
+fn tick_sequence(
+    children: &mut [BtNode],
+    current: &mut usize,
+    bb: &mut Blackboard,
+    dt: f32,
+) -> Result<BtStatus, AiError> {
+    while *current < children.len() {
+        match children[*current].tick(bb, dt)? {
+            BtStatus::Success => {
+                *current += 1;
+            }
+            BtStatus::Running => return Ok(BtStatus::Running),
+            BtStatus::Failure => {
+                reset_children(children);
+                *current = 0;
+                return Ok(BtStatus::Failure);
+            }
+        }
+    }
+    reset_children(children);
+    *current = 0;
+    Ok(BtStatus::Success)
+}
+
+fn tick_selector(
+    children: &mut [BtNode],
+    current: &mut usize,
+    bb: &mut Blackboard,
+    dt: f32,
+) -> Result<BtStatus, AiError> {
+    while *current < children.len() {
+        match children[*current].tick(bb, dt)? {
+            BtStatus::Success => {
+                reset_children(children);
+                *current = 0;
+                return Ok(BtStatus::Success);
+            }
+            BtStatus::Running => return Ok(BtStatus::Running),
+            BtStatus::Failure => {
+                *current += 1;
+            }
+        }
+    }
+    reset_children(children);
+    *current = 0;
+    Ok(BtStatus::Failure)
+}
+
+fn tick_invert(child: &mut BtNode, bb: &mut Blackboard, dt: f32) -> Result<BtStatus, AiError> {
+    match child.tick(bb, dt)? {
+        BtStatus::Success => {
+            child.reset();
+            Ok(BtStatus::Failure)
+        }
+        BtStatus::Failure => {
+            child.reset();
+            Ok(BtStatus::Success)
+        }
+        BtStatus::Running => Ok(BtStatus::Running),
+    }
+}
+
+fn tick_succeed(child: &mut BtNode, bb: &mut Blackboard, dt: f32) -> Result<BtStatus, AiError> {
+    match child.tick(bb, dt)? {
+        BtStatus::Running => Ok(BtStatus::Running),
+        BtStatus::Success | BtStatus::Failure => {
+            child.reset();
+            Ok(BtStatus::Success)
+        }
+    }
+}
+
+fn tick_fail(child: &mut BtNode, bb: &mut Blackboard, dt: f32) -> Result<BtStatus, AiError> {
+    match child.tick(bb, dt)? {
+        BtStatus::Running => Ok(BtStatus::Running),
+        BtStatus::Success | BtStatus::Failure => {
+            child.reset();
+            Ok(BtStatus::Failure)
+        }
+    }
+}
+
+fn tick_repeat(
+    child: &mut BtNode,
+    count: u32,
+    remaining: &mut u32,
+    bb: &mut Blackboard,
+    dt: f32,
+) -> Result<BtStatus, AiError> {
+    if count == 0 {
+        return Err(AiError::InvalidTree(
+            "repeat count must be greater than zero".to_owned(),
+        ));
+    }
+    if *remaining == 0 {
+        *remaining = count;
+    }
+    loop {
+        match child.tick(bb, dt)? {
+            BtStatus::Running => return Ok(BtStatus::Running),
+            BtStatus::Failure => {
+                child.reset();
+                *remaining = count;
+                return Ok(BtStatus::Failure);
+            }
+            BtStatus::Success => {
+                child.reset();
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    *remaining = count;
+                    return Ok(BtStatus::Success);
+                }
+            }
+        }
+    }
+}
+
+fn tick_cooldown(
+    child: &mut BtNode,
+    seconds: f32,
+    elapsed_since_success: &mut f32,
+    ready: &mut bool,
+    bb: &mut Blackboard,
+    dt: f32,
+) -> Result<BtStatus, AiError> {
+    validate_finite_f32(seconds, "cooldown seconds")?;
+    if seconds < 0.0 {
+        return Err(AiError::InvalidTree(
+            "cooldown seconds must be >= 0".to_owned(),
+        ));
+    }
+    if !*ready {
+        *elapsed_since_success += dt;
+        if !elapsed_since_success.is_finite() {
+            *elapsed_since_success = f32::INFINITY;
+        }
+        if *elapsed_since_success >= seconds {
+            *ready = true;
+            *elapsed_since_success = 0.0;
+        } else {
+            return Ok(BtStatus::Failure);
+        }
+    }
+    match child.tick(bb, dt)? {
+        BtStatus::Success => {
+            child.reset();
+            if seconds > 0.0 {
+                *ready = false;
+                *elapsed_since_success = 0.0;
+            } else {
+                *ready = true;
+                *elapsed_since_success = 0.0;
+            }
+            Ok(BtStatus::Success)
+        }
+        BtStatus::Failure => {
+            child.reset();
+            Ok(BtStatus::Failure)
+        }
+        BtStatus::Running => Ok(BtStatus::Running),
+    }
+}
+
+/// Validated behavior tree wrapper.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BehaviorTree {
+    root: BtNode,
+    node_count: usize,
+}
+
+impl BehaviorTree {
+    /// Validates and creates a behavior tree.
+    pub fn new(root: BtNode) -> Result<Self, AiError> {
+        let node_count = root.validate(1)?;
+        if node_count > MAX_BT_NODES {
+            return Err(AiError::TooManyNodes {
+                count: node_count,
+                limit: MAX_BT_NODES,
+            });
+        }
+        Ok(Self { root, node_count })
+    }
+
+    /// Returns the validated node count.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.node_count
+    }
+
+    /// Returns the root node.
+    #[must_use]
+    pub fn root(&self) -> &BtNode {
+        &self.root
+    }
+
+    /// Returns the root node mutably.
+    pub fn root_mut(&mut self) -> &mut BtNode {
+        &mut self.root
+    }
+
+    /// Resets all runtime state.
+    pub fn reset(&mut self) {
+        self.root.reset();
+    }
+
+    /// Ticks the tree with a finite non-negative delta time in seconds.
+    pub fn tick(&mut self, bb: &mut Blackboard, dt: f32) -> Result<BtStatus, AiError> {
+        validate_finite_f32(dt, "dt")?;
+        if dt < 0.0 {
+            return Err(AiError::InvalidParameter("dt must be >= 0".to_owned()));
+        }
+        self.root.tick(bb, dt)
+    }
+}
+
+/// Returns the squared length of a 2D vector.
+#[must_use]
+fn len_sq2(v: [f32; 2]) -> f32 {
+    v[0] * v[0] + v[1] * v[1]
+}
+
+/// Returns the length of a 2D vector.
+#[must_use]
+fn len2(v: [f32; 2]) -> f32 {
+    len_sq2(v).sqrt()
+}
+
+fn normalize2(v: [f32; 2]) -> Option<[f32; 2]> {
+    let len = len2(v);
+    if !len.is_finite() || len <= 1.0e-6 {
+        None
+    } else {
+        Some([v[0] / len, v[1] / len])
+    }
+}
+
+fn clamp_vec2_len(v: [f32; 2], max_len: f32) -> [f32; 2] {
+    let len = len2(v);
+    if !len.is_finite() || len <= max_len || len <= 1.0e-6 {
+        if len.is_finite() && len <= max_len {
+            return v;
+        }
+        if !len.is_finite() {
+            return [0.0, 0.0];
+        }
+    }
+    if len <= max_len {
+        return v;
+    }
+    let scale = max_len / len;
+    [v[0] * scale, v[1] * scale]
+}
+
+/// Computes a seek steering velocity toward `target`.
+pub fn seek(current: [f32; 2], target: [f32; 2], max_speed: f32) -> Result<[f32; 2], AiError> {
+    validate_finite_vec2(current, "seek.current")?;
+    validate_finite_vec2(target, "seek.target")?;
+    validate_finite_f32(max_speed, "seek.max_speed")?;
+    if max_speed < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "seek.max_speed must be >= 0".to_owned(),
+        ));
+    }
+    let desired = [target[0] - current[0], target[1] - current[1]];
+    Ok(match normalize2(desired) {
+        Some(dir) => [dir[0] * max_speed, dir[1] * max_speed],
+        None => [0.0, 0.0],
+    })
+}
+
+/// Computes a flee steering velocity away from `target`.
+pub fn flee(current: [f32; 2], target: [f32; 2], max_speed: f32) -> Result<[f32; 2], AiError> {
+    validate_finite_vec2(current, "flee.current")?;
+    validate_finite_vec2(target, "flee.target")?;
+    validate_finite_f32(max_speed, "flee.max_speed")?;
+    if max_speed < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "flee.max_speed must be >= 0".to_owned(),
+        ));
+    }
+    let desired = [current[0] - target[0], current[1] - target[1]];
+    Ok(match normalize2(desired) {
+        Some(dir) => [dir[0] * max_speed, dir[1] * max_speed],
+        None => [0.0, 0.0],
+    })
+}
+
+/// Computes an arrive steering velocity that slows down inside `slow_radius`.
+pub fn arrive(
+    current: [f32; 2],
+    target: [f32; 2],
+    max_speed: f32,
+    slow_radius: f32,
+) -> Result<[f32; 2], AiError> {
+    validate_finite_vec2(current, "arrive.current")?;
+    validate_finite_vec2(target, "arrive.target")?;
+    validate_finite_f32(max_speed, "arrive.max_speed")?;
+    validate_finite_f32(slow_radius, "arrive.slow_radius")?;
+    if max_speed < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "arrive.max_speed must be >= 0".to_owned(),
+        ));
+    }
+    if slow_radius <= 0.0 {
+        return Err(AiError::InvalidParameter(
+            "arrive.slow_radius must be > 0".to_owned(),
+        ));
+    }
+    let offset = [target[0] - current[0], target[1] - current[1]];
+    let dist = len2(offset);
+    if !dist.is_finite() {
+        return Err(AiError::InvalidParameter(
+            "arrive distance is not finite".to_owned(),
+        ));
+    }
+    if dist <= 1.0e-6 {
+        return Ok([0.0, 0.0]);
+    }
+    let speed = if dist < slow_radius {
+        max_speed * (dist / slow_radius)
+    } else {
+        max_speed
+    };
+    let scale = speed / dist;
+    let out = [offset[0] * scale, offset[1] * scale];
+    if !out[0].is_finite() || !out[1].is_finite() {
+        return Err(AiError::InvalidParameter(
+            "arrive produced non-finite velocity".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Integrates velocity and position with acceleration and speed clamping.
+pub fn integrate(
+    position: [f32; 2],
+    velocity: [f32; 2],
+    acceleration: [f32; 2],
+    max_speed: f32,
+    dt: f32,
+) -> Result<([f32; 2], [f32; 2]), AiError> {
+    validate_finite_vec2(position, "integrate.position")?;
+    validate_finite_vec2(velocity, "integrate.velocity")?;
+    validate_finite_vec2(acceleration, "integrate.acceleration")?;
+    validate_finite_f32(max_speed, "integrate.max_speed")?;
+    validate_finite_f32(dt, "integrate.dt")?;
+    if max_speed < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "integrate.max_speed must be >= 0".to_owned(),
+        ));
+    }
+    if dt < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "integrate.dt must be >= 0".to_owned(),
+        ));
+    }
+    let mut next_vel = [
+        velocity[0] + acceleration[0] * dt,
+        velocity[1] + acceleration[1] * dt,
+    ];
+    if !next_vel[0].is_finite() || !next_vel[1].is_finite() {
+        return Err(AiError::InvalidParameter(
+            "integrate produced non-finite velocity".to_owned(),
+        ));
+    }
+    next_vel = clamp_vec2_len(next_vel, max_speed);
+    let next_pos = [
+        position[0] + next_vel[0] * dt,
+        position[1] + next_vel[1] * dt,
+    ];
+    if !next_pos[0].is_finite() || !next_pos[1].is_finite() {
+        return Err(AiError::InvalidParameter(
+            "integrate produced non-finite position".to_owned(),
+        ));
+    }
+    Ok((next_pos, next_vel))
+}
+
+/// A simple deterministic wandering steering agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteeringAgent {
+    state: u32,
+}
+
+impl SteeringAgent {
+    /// Creates a wander agent with a deterministic non-zero seed.
+    #[must_use]
+    pub fn new(seed: u32) -> Self {
+        Self {
+            state: if seed == 0 { 0x6D2B_79F5 } else { seed },
+        }
+    }
+
+    /// Returns the current internal RNG state.
+    #[must_use]
+    pub fn state(&self) -> u32 {
+        self.state
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        // Xorshift32 (deterministic, no external deps).
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        if x == 0 {
+            x = 0x6D2B_79F5;
+        }
+        self.state = x;
+        x
+    }
+
+    /// Returns a deterministic wander direction scaled by `max_speed`.
+    pub fn wander(&mut self, max_speed: f32) -> Result<[f32; 2], AiError> {
+        validate_finite_f32(max_speed, "wander.max_speed")?;
+        if max_speed < 0.0 {
+            return Err(AiError::InvalidParameter(
+                "wander.max_speed must be >= 0".to_owned(),
+            ));
+        }
+        let a = self.next_u32();
+        let b = self.next_u32();
+        // Map to [-1, 1].
+        let x = (a as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        let y = (b as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        let v = [x, y];
+        Ok(match normalize2(v) {
+            Some(dir) => [dir[0] * max_speed, dir[1] * max_speed],
+            None => [max_speed, 0.0],
+        })
+    }
+}
+
+/// Computes a separation velocity away from nearby neighbors.
+pub fn separation(
+    current: [f32; 2],
+    neighbors: &[[f32; 2]],
+    desired_distance: f32,
+) -> Result<[f32; 2], AiError> {
+    validate_finite_vec2(current, "separation.current")?;
+    validate_finite_f32(desired_distance, "separation.desired_distance")?;
+    if desired_distance < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "separation.desired_distance must be >= 0".to_owned(),
+        ));
+    }
+    let mut out = [0.0_f32, 0.0_f32];
+    let mut count: u32 = 0;
+    for (idx, n) in neighbors.iter().enumerate() {
+        validate_finite_vec2(*n, "separation.neighbor")?;
+        let dx = current[0] - n[0];
+        let dy = current[1] - n[1];
+        let dist = (dx * dx + dy * dy).sqrt();
+        if !dist.is_finite() {
+            return Err(AiError::InvalidParameter(format!(
+                "separation neighbor {idx} produced non-finite distance"
+            )));
+        }
+        if dist > 0.0 && dist < desired_distance {
+            let scale = (desired_distance - dist) / dist;
+            out[0] += dx * scale;
+            out[1] += dy * scale;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        let inv = 1.0 / count as f32;
+        out[0] *= inv;
+        out[1] *= inv;
+    }
+    if !out[0].is_finite() || !out[1].is_finite() {
+        return Err(AiError::InvalidParameter(
+            "separation produced non-finite velocity".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// A simple avoidance force that pushes away from an obstacle when inside `radius`.
+pub fn avoidance(
+    current: [f32; 2],
+    velocity: [f32; 2],
+    obstacle: [f32; 2],
+    radius: f32,
+) -> Result<[f32; 2], AiError> {
+    validate_finite_vec2(current, "avoidance.current")?;
+    validate_finite_vec2(velocity, "avoidance.velocity")?;
+    validate_finite_vec2(obstacle, "avoidance.obstacle")?;
+    validate_finite_f32(radius, "avoidance.radius")?;
+    if radius <= 0.0 {
+        return Err(AiError::InvalidParameter(
+            "avoidance.radius must be > 0".to_owned(),
+        ));
+    }
+    let to_obstacle = [obstacle[0] - current[0], obstacle[1] - current[1]];
+    let dist = len2(to_obstacle);
+    if !dist.is_finite() {
+        return Err(AiError::InvalidParameter(
+            "avoidance distance is not finite".to_owned(),
+        ));
+    }
+    if dist >= radius || dist <= 1.0e-6 {
+        return Ok([0.0, 0.0]);
+    }
+    // Only avoid when moving roughly toward the obstacle.
+    let speed = len2(velocity);
+    if speed > 1.0e-6 {
+        let vel_dir = [velocity[0] / speed, velocity[1] / speed];
+        let obs_dir = [to_obstacle[0] / dist, to_obstacle[1] / dist];
+        let dot = vel_dir[0] * obs_dir[0] + vel_dir[1] * obs_dir[1];
+        if dot <= 0.0 {
+            return Ok([0.0, 0.0]);
+        }
+    }
+    let strength = (radius - dist) / radius;
+    let away = [-to_obstacle[0] / dist, -to_obstacle[1] / dist];
+    let out = [
+        away[0] * strength * speed.max(1.0),
+        away[1] * strength * speed.max(1.0),
+    ];
+    if !out[0].is_finite() || !out[1].is_finite() {
+        return Err(AiError::InvalidParameter(
+            "avoidance produced non-finite velocity".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Result of [`follow_path`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowPathResult {
+    /// Updated position.
+    pub position: [f32; 2],
+    /// Current waypoint index after advancement.
+    pub waypoint_index: usize,
+    /// `true` when the final waypoint has been reached.
+    pub arrived: bool,
+}
+
+fn validate_follow_path_args(
+    position: [f32; 2],
+    path: &[[f32; 2]],
+    speed: f32,
+    dt: f32,
+    waypoint_radius: f32,
+) -> Result<(), AiError> {
+    validate_finite_vec2(position, "follow_path.position")?;
+    validate_finite_f32(speed, "follow_path.speed")?;
+    validate_finite_f32(dt, "follow_path.dt")?;
+    validate_finite_f32(waypoint_radius, "follow_path.waypoint_radius")?;
+    if speed < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "follow_path.speed must be >= 0".to_owned(),
+        ));
+    }
+    if dt < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "follow_path.dt must be >= 0".to_owned(),
+        ));
+    }
+    if waypoint_radius < 0.0 {
+        return Err(AiError::InvalidParameter(
+            "follow_path.waypoint_radius must be >= 0".to_owned(),
+        ));
+    }
+    if path.len() > MAX_FOLLOW_PATH_WAYPOINTS {
+        return Err(AiError::LimitExceeded(format!(
+            "follow_path waypoint count {} exceeds MAX_FOLLOW_PATH_WAYPOINTS {}",
+            path.len(),
+            MAX_FOLLOW_PATH_WAYPOINTS
+        )));
+    }
+    for point in path {
+        validate_finite_vec2(*point, "follow_path.waypoint")?;
+    }
+    Ok(())
+}
+
+/// Advances a position along a 2D waypoint path using simple steering.
+///
+/// Waypoints are consumed in order when within `waypoint_radius`. The final
+/// waypoint is considered arrived when reached within `waypoint_radius`.
+pub fn follow_path(
+    position: [f32; 2],
+    path: &[[f32; 2]],
+    waypoint_index: usize,
+    speed: f32,
+    dt: f32,
+    waypoint_radius: f32,
+) -> Result<FollowPathResult, AiError> {
+    validate_follow_path_args(position, path, speed, dt, waypoint_radius)?;
+    if path.is_empty() {
+        return Ok(FollowPathResult {
+            position,
+            waypoint_index: 0,
+            arrived: true,
+        });
+    }
+    let mut idx = waypoint_index.min(path.len().saturating_sub(1));
+    let mut pos = position;
+    let mut remaining = speed * dt;
+    if !remaining.is_finite() {
+        return Err(AiError::InvalidParameter(
+            "follow_path step is not finite".to_owned(),
+        ));
+    }
+    let max_steps = path.len().saturating_add(1);
+    let mut steps: usize = 0;
+    loop {
+        let target = path[idx];
+        let dx = target[0] - pos[0];
+        let dy = target[1] - pos[1];
+        let dist = (dx * dx + dy * dy).sqrt();
+        if !dist.is_finite() {
+            return Err(AiError::InvalidParameter(
+                "follow_path distance is not finite".to_owned(),
+            ));
+        }
+        if dist <= waypoint_radius {
+            if idx + 1 >= path.len() {
+                return Ok(FollowPathResult {
+                    position: pos,
+                    waypoint_index: idx,
+                    arrived: true,
+                });
+            }
+            idx += 1;
+            steps += 1;
+            if steps > max_steps {
+                return Err(AiError::LimitExceeded(
+                    "follow_path exceeded waypoint advancement bound".to_owned(),
+                ));
+            }
+            continue;
+        }
+        if remaining <= 0.0 {
+            return Ok(FollowPathResult {
+                position: pos,
+                waypoint_index: idx,
+                arrived: false,
+            });
+        }
+        let step = remaining.min(dist);
+        let nx = pos[0] + dx / dist * step;
+        let ny = pos[1] + dy / dist * step;
+        if !nx.is_finite() || !ny.is_finite() {
+            return Err(AiError::InvalidParameter(
+                "follow_path produced non-finite position".to_owned(),
+            ));
+        }
+        pos = [nx, ny];
+        remaining -= step;
+        let ndx = target[0] - pos[0];
+        let ndy = target[1] - pos[1];
+        let ndist = (ndx * ndx + ndy * ndy).sqrt();
+        if ndist <= waypoint_radius {
+            if idx + 1 >= path.len() {
+                return Ok(FollowPathResult {
+                    position: pos,
+                    waypoint_index: idx,
+                    arrived: true,
+                });
+            }
+            idx += 1;
+            steps += 1;
+            if steps > max_steps {
+                return Err(AiError::LimitExceeded(
+                    "follow_path exceeded waypoint advancement bound".to_owned(),
+                ));
+            }
+            // keep remaining budget for next waypoint
+            continue;
+        }
+        return Ok(FollowPathResult {
+            position: pos,
+            waypoint_index: idx,
+            arrived: false,
+        });
+    }
+}
+
+/// Convenience: converts [`NavPoint`] path to `[f32;2]` waypoints and follows it.
+pub fn follow_nav_points(
+    position: [f32; 2],
+    path: &[NavPoint],
+    waypoint_index: usize,
+    speed: f32,
+    dt: f32,
+    waypoint_radius: f32,
+) -> Result<FollowPathResult, AiError> {
+    if path.len() > MAX_FOLLOW_PATH_WAYPOINTS {
+        return Err(AiError::LimitExceeded(format!(
+            "follow_nav_points waypoint count {} exceeds MAX_FOLLOW_PATH_WAYPOINTS {}",
+            path.len(),
+            MAX_FOLLOW_PATH_WAYPOINTS
+        )));
+    }
+    let mut points: Vec<[f32; 2]> = Vec::with_capacity(path.len());
+    for p in path {
+        points.push([p.x, p.y]);
+    }
+    follow_path(
+        position,
+        &points,
+        waypoint_index,
+        speed,
+        dt,
+        waypoint_radius,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::navgrid::NavPoint;
+
+    fn bb() -> Blackboard {
+        Blackboard::new()
+    }
+
+    #[test]
+    fn blackboard_set_get_typed_and_remove() {
+        let mut b = bb();
+        b.set("alive", AiValue::Bool(true)).unwrap();
+        b.set("hp", AiValue::Int(10)).unwrap();
+        b.set("speed", AiValue::Float(1.5)).unwrap();
+        b.set("pos", AiValue::Vec2([1.0, 2.0])).unwrap();
+        b.set("p3", AiValue::Vec3([1.0, 2.0, 3.0])).unwrap();
+        assert!(b.contains("alive"));
+        assert!(b.get_bool("alive").unwrap());
+        assert_eq!(b.get_int("hp").unwrap(), 10);
+        assert_eq!(b.get_float("speed").unwrap(), 1.5);
+        assert_eq!(b.get_vec2("pos").unwrap(), [1.0, 2.0]);
+        assert_eq!(b.get_vec3("p3").unwrap(), [1.0, 2.0, 3.0]);
+        assert_eq!(b.len(), 5);
+        let removed = b.remove("hp").unwrap();
+        assert_eq!(removed, AiValue::Int(10));
+        assert!(!b.contains("hp"));
+        b.clear();
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn blackboard_type_mismatch_and_missing() {
+        let mut b = bb();
+        b.set("v", AiValue::Bool(true)).unwrap();
+        let err = b.get_int("v").unwrap_err();
+        assert!(matches!(err, AiError::TypeMismatch { .. }));
+        let err = b.get_float("missing").unwrap_err();
+        assert!(matches!(err, AiError::MissingKey(_)));
+    }
+
+    #[test]
+    fn blackboard_rejects_nan_inf_and_bad_keys() {
+        let mut b = bb();
+        assert!(matches!(
+            b.set("x", AiValue::Float(f32::NAN)).unwrap_err(),
+            AiError::NonFinite("blackboard float")
+        ));
+        assert!(matches!(
+            b.set("x", AiValue::Vec2([0.0, f32::INFINITY])).unwrap_err(),
+            AiError::NonFinite("blackboard vec2")
+        ));
+        assert!(matches!(
+            b.set("x", AiValue::Vec3([f32::NEG_INFINITY, 0.0, 1.0]))
+                .unwrap_err(),
+            AiError::NonFinite("blackboard vec3")
+        ));
+        assert!(matches!(
+            b.set("", AiValue::Bool(true)).unwrap_err(),
+            AiError::InvalidParameter(_)
+        ));
+        let long_key = "k".repeat(MAX_BLACKBOARD_KEY_LEN + 1);
+        assert!(matches!(
+            b.set(long_key, AiValue::Bool(true)).unwrap_err(),
+            AiError::LimitExceeded(_)
+        ));
+    }
+
+    #[test]
+    fn blackboard_key_limit() {
+        let mut b = bb();
+        for i in 0..MAX_BLACKBOARD_KEYS {
+            b.set(format!("k{i}"), AiValue::Int(i as i64)).unwrap();
+        }
+        let err = b.set("overflow", AiValue::Int(1)).unwrap_err();
+        assert!(matches!(err, AiError::TooManyKeys { .. }));
+        // replacing existing key is allowed
+        b.set("k0", AiValue::Int(999)).unwrap();
+        assert_eq!(b.get_int("k0").unwrap(), 999);
+    }
+
+    #[test]
+    fn sequence_breaks_on_failure_and_resumes_on_running() {
+        let mut b = bb();
+        b.set("a", AiValue::Bool(false)).unwrap();
+        b.set("b", AiValue::Bool(true)).unwrap();
+        let mut tree = BehaviorTree::new(BtNode::sequence(vec![
+            BtNode::action(Action::SetBool {
+                key: "a".to_owned(),
+                value: true,
+            }),
+            BtNode::action(Action::Wait { seconds: 1.0 }),
+            BtNode::action(Action::SetBool {
+                key: "b".to_owned(),
+                value: false,
+            }),
+        ]))
+        .unwrap();
+
+        let s1 = tree.tick(&mut b, 0.25).unwrap();
+        assert_eq!(s1, BtStatus::Running);
+        assert!(b.get_bool("a").unwrap());
+        assert!(b.get_bool("b").unwrap()); // not reached yet
+
+        let s2 = tree.tick(&mut b, 0.25).unwrap();
+        assert_eq!(s2, BtStatus::Running);
+        assert!(b.get_bool("b").unwrap());
+
+        let s3 = tree.tick(&mut b, 0.6).unwrap();
+        assert_eq!(s3, BtStatus::Success);
+        assert!(!b.get_bool("b").unwrap());
+
+        // Failure case
+        let mut tree2 = BehaviorTree::new(BtNode::sequence(vec![
+            BtNode::condition(CompareCondition {
+                key: "a".to_owned(),
+                op: CompareOp::Eq,
+                value: AiValue::Bool(false),
+            }),
+            BtNode::action(Action::SetBool {
+                key: "b".to_owned(),
+                value: true,
+            }),
+        ]))
+        .unwrap();
+        let s = tree2.tick(&mut b, 0.1).unwrap();
+        assert_eq!(s, BtStatus::Failure);
+        assert!(!b.get_bool("b").unwrap()); // not executed
+    }
+
+    #[test]
+    fn selector_returns_success_on_first_success() {
+        let mut b = bb();
+        b.set("x", AiValue::Int(1)).unwrap();
+        let mut tree = BehaviorTree::new(BtNode::selector(vec![
+            BtNode::condition(CompareCondition {
+                key: "x".to_owned(),
+                op: CompareOp::Eq,
+                value: AiValue::Int(2),
+            }),
+            BtNode::action(Action::SetInt {
+                key: "x".to_owned(),
+                value: 42,
+            }),
+            BtNode::action(Action::SetInt {
+                key: "x".to_owned(),
+                value: 99,
+            }),
+        ]))
+        .unwrap();
+        let s = tree.tick(&mut b, 0.0).unwrap();
+        assert_eq!(s, BtStatus::Success);
+        assert_eq!(b.get_int("x").unwrap(), 42);
+    }
+
+    #[test]
+    fn invert_succeed_fail_and_repeat() {
+        let mut b = bb();
+        b.set("flag", AiValue::Bool(false)).unwrap();
+        let mut inv = BehaviorTree::new(BtNode::invert(BtNode::condition(CompareCondition {
+            key: "flag".to_owned(),
+            op: CompareOp::Eq,
+            value: AiValue::Bool(true),
+        })))
+        .unwrap();
+        assert_eq!(inv.tick(&mut b, 0.0).unwrap(), BtStatus::Success);
+
+        let mut ok = BehaviorTree::new(BtNode::succeed(BtNode::condition(CompareCondition {
+            key: "flag".to_owned(),
+            op: CompareOp::Eq,
+            value: AiValue::Bool(true),
+        })))
+        .unwrap();
+        assert_eq!(ok.tick(&mut b, 0.0).unwrap(), BtStatus::Success);
+
+        let mut bad = BehaviorTree::new(BtNode::fail(BtNode::action(Action::SetBool {
+            key: "flag".to_owned(),
+            value: true,
+        })))
+        .unwrap();
+        assert_eq!(bad.tick(&mut b, 0.0).unwrap(), BtStatus::Failure);
+        assert!(b.get_bool("flag").unwrap()); // action ran
+
+        let mut b2 = bb();
+        b2.set("n", AiValue::Int(0)).unwrap();
+        // Repeat a sequence that increments n via SetInt is not possible without custom action,
+        // so use MoveToward-like effect? Easier: use Wait(0) as success action and count ticks.
+        let mut rep = BehaviorTree::new(BtNode::repeat(
+            BtNode::action(Action::SetBool {
+                key: "done".to_owned(),
+                value: true,
+            }),
+            3,
+        ))
+        .unwrap();
+        b2.set("done", AiValue::Bool(false)).unwrap();
+        let s = rep.tick(&mut b2, 0.0).unwrap();
+        assert_eq!(s, BtStatus::Success);
+        assert!(b2.get_bool("done").unwrap());
+    }
+
+    #[test]
+    fn repeat_with_running_child_counts_iterations() {
+        let mut b = bb();
+        // Repeat 2 times a wait of 0.5s. Each iteration completes when accumulated dt >= 0.5.
+        let mut tree = BehaviorTree::new(BtNode::repeat(
+            BtNode::action(Action::Wait { seconds: 0.5 }),
+            2,
+        ))
+        .unwrap();
+        // Iteration 1: 0.3 < 0.5 => Running.
+        assert_eq!(tree.tick(&mut b, 0.3).unwrap(), BtStatus::Running);
+        // Iteration 1 completes (0.6 >= 0.5), loop starts iteration 2 in same tick with same dt (0.3) => Running.
+        assert_eq!(tree.tick(&mut b, 0.3).unwrap(), BtStatus::Running);
+        // Iteration 2 accumulates to 0.6 >= 0.5 => Success, repeat completes.
+        assert_eq!(tree.tick(&mut b, 0.3).unwrap(), BtStatus::Success);
+
+        // After completion, repeating again starts fresh.
+        assert_eq!(tree.tick(&mut b, 0.3).unwrap(), BtStatus::Running);
+    }
+
+    #[test]
+    fn cooldown_blocks_after_success() {
+        let mut b = bb();
+        b.set("v", AiValue::Int(0)).unwrap();
+        let mut tree = BehaviorTree::new(BtNode::cooldown(
+            BtNode::action(Action::SetInt {
+                key: "v".to_owned(),
+                value: 1,
+            }),
+            1.0,
+        ))
+        .unwrap();
+        // First tick: ready, action succeeds => returns Success, starts cooldown.
+        assert_eq!(tree.tick(&mut b, 0.0).unwrap(), BtStatus::Success);
+        // Now cooling down.
+        assert_eq!(tree.tick(&mut b, 0.4).unwrap(), BtStatus::Failure);
+        assert_eq!(tree.tick(&mut b, 0.4).unwrap(), BtStatus::Failure);
+        // Total 0.8 < 1.0 still cooling. Next tick adds 0.3 => 1.1 >= 1.0 becomes ready and ticks child.
+        b.set("v", AiValue::Int(0)).unwrap();
+        assert_eq!(tree.tick(&mut b, 0.3).unwrap(), BtStatus::Success);
+        assert_eq!(b.get_int("v").unwrap(), 1);
+    }
+
+    #[test]
+    fn validation_rejects_bad_trees() {
+        let err = BehaviorTree::new(BtNode::sequence(vec![])).unwrap_err();
+        assert!(matches!(err, AiError::InvalidTree(_)));
+
+        let err = BehaviorTree::new(BtNode::selector(vec![])).unwrap_err();
+        assert!(matches!(err, AiError::InvalidTree(_)));
+
+        let err = BehaviorTree::new(BtNode::repeat(
+            BtNode::action(Action::SetBool {
+                key: "k".to_owned(),
+                value: true,
+            }),
+            0,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidTree(_)));
+
+        let err = BehaviorTree::new(BtNode::cooldown(
+            BtNode::action(Action::SetBool {
+                key: "k".to_owned(),
+                value: true,
+            }),
+            f32::NAN,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AiError::NonFinite("cooldown seconds")));
+
+        let err = BehaviorTree::new(BtNode::cooldown(
+            BtNode::action(Action::SetBool {
+                key: "k".to_owned(),
+                value: true,
+            }),
+            -1.0,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidTree(_)));
+
+        // too deep
+        let mut node = BtNode::action(Action::SetBool {
+            key: "k".to_owned(),
+            value: true,
+        });
+        for _ in 0..(MAX_BT_DEPTH + 5) {
+            node = BtNode::invert(node);
+        }
+        let err = BehaviorTree::new(node).unwrap_err();
+        assert!(matches!(err, AiError::TooDeep { .. }));
+
+        // too many nodes
+        let mut children: Vec<BtNode> = Vec::new();
+        for _ in 0..300 {
+            children.push(BtNode::action(Action::SetBool {
+                key: "k".to_owned(),
+                value: true,
+            }));
+        }
+        // Nest to exceed MAX_BT_NODES: 1 + 300 + ... build wide tree
+        let mut root_children: Vec<BtNode> = Vec::new();
+        for _ in 0..20 {
+            let mut inner: Vec<BtNode> = Vec::new();
+            for _ in 0..250 {
+                inner.push(BtNode::action(Action::SetBool {
+                    key: "k".to_owned(),
+                    value: true,
+                }));
+            }
+            root_children.push(BtNode::sequence(inner));
+        }
+        let err = BehaviorTree::new(BtNode::sequence(root_children)).unwrap_err();
+        assert!(matches!(
+            err,
+            AiError::TooManyNodes { .. } | AiError::InvalidTree(_)
+        ));
+    }
+
+    #[test]
+    fn condition_compare_and_type_errors() {
+        let mut b = bb();
+        b.set("i", AiValue::Int(5)).unwrap();
+        b.set("f", AiValue::Float(1.0)).unwrap();
+        b.set("flag", AiValue::Bool(true)).unwrap();
+        let mut t = BehaviorTree::new(BtNode::condition(CompareCondition {
+            key: "i".to_owned(),
+            op: CompareOp::Gt,
+            value: AiValue::Int(3),
+        }))
+        .unwrap();
+        assert_eq!(t.tick(&mut b, 0.0).unwrap(), BtStatus::Success);
+        t = BehaviorTree::new(BtNode::condition(CompareCondition {
+            key: "f".to_owned(),
+            op: CompareOp::Le,
+            value: AiValue::Float(1.0),
+        }))
+        .unwrap();
+        assert_eq!(t.tick(&mut b, 0.0).unwrap(), BtStatus::Success);
+
+        // type mismatch
+        let mut t2 = BehaviorTree::new(BtNode::condition(CompareCondition {
+            key: "i".to_owned(),
+            op: CompareOp::Eq,
+            value: AiValue::Float(5.0),
+        }))
+        .unwrap();
+        let err = t2.tick(&mut b, 0.0).unwrap_err();
+        assert!(matches!(err, AiError::TypeMismatch { .. }));
+
+        // missing key
+        let mut t3 = BehaviorTree::new(BtNode::condition(CompareCondition {
+            key: "nope".to_owned(),
+            op: CompareOp::Eq,
+            value: AiValue::Bool(true),
+        }))
+        .unwrap();
+        let err = t3.tick(&mut b, 0.0).unwrap_err();
+        assert!(matches!(err, AiError::MissingKey(_)));
+
+        // ordered compare on bool rejected at validation
+        let err = BehaviorTree::new(BtNode::condition(CompareCondition {
+            key: "flag".to_owned(),
+            op: CompareOp::Lt,
+            value: AiValue::Bool(false),
+        }))
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+    }
+
+    #[test]
+    fn move_toward_action_updates_blackboard() {
+        let mut b = bb();
+        b.set("pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+        b.set("target", AiValue::Vec2([10.0, 0.0])).unwrap();
+        let mut tree = BehaviorTree::new(BtNode::action(Action::MoveToward {
+            position_key: "pos".to_owned(),
+            target_key: "target".to_owned(),
+            speed: 2.0,
+            arrive_radius: 0.5,
+        }))
+        .unwrap();
+        let s1 = tree.tick(&mut b, 1.0).unwrap();
+        assert_eq!(s1, BtStatus::Running);
+        assert_eq!(b.get_vec2("pos").unwrap(), [2.0, 0.0]);
+        let s2 = tree.tick(&mut b, 10.0).unwrap();
+        assert_eq!(s2, BtStatus::Success);
+        let p = b.get_vec2("pos").unwrap();
+        assert!((p[0] - 10.0).abs() <= 0.5 + 0.001);
+        assert!(p[1].abs() < 0.001);
+    }
+
+    #[test]
+    fn steering_seek_flee_arrive_and_integrate() {
+        let v = seek([0.0, 0.0], [10.0, 0.0], 5.0).unwrap();
+        assert_eq!(v, [5.0, 0.0]);
+        let v = flee([0.0, 0.0], [10.0, 0.0], 5.0).unwrap();
+        assert_eq!(v, [-5.0, 0.0]);
+
+        // arrive slows down inside radius
+        let far = arrive([0.0, 0.0], [10.0, 0.0], 5.0, 4.0).unwrap();
+        assert_eq!(far, [5.0, 0.0]);
+        let near = arrive([8.0, 0.0], [10.0, 0.0], 5.0, 4.0).unwrap();
+        assert!(near[0] > 0.0 && near[0] < 5.0);
+        let at = arrive([10.0, 0.0], [10.0, 0.0], 5.0, 4.0).unwrap();
+        assert_eq!(at, [0.0, 0.0]);
+
+        // integrate clamps speed
+        let (pos, vel) = integrate([0.0, 0.0], [10.0, 0.0], [100.0, 0.0], 5.0, 1.0).unwrap();
+        assert_eq!(vel, [5.0, 0.0]);
+        assert_eq!(pos, [5.0, 0.0]);
+    }
+
+    #[test]
+    fn steering_invalid_inputs() {
+        assert!(matches!(
+            seek([f32::NAN, 0.0], [0.0, 0.0], 1.0),
+            Err(AiError::NonFinite(_))
+        ));
+        assert!(matches!(
+            flee([0.0, 0.0], [0.0, f32::INFINITY], 1.0),
+            Err(AiError::NonFinite(_))
+        ));
+        assert!(matches!(
+            arrive([0.0, 0.0], [1.0, 0.0], 1.0, 0.0),
+            Err(AiError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            arrive([0.0, 0.0], [1.0, 0.0], -1.0, 1.0),
+            Err(AiError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            integrate([0.0, 0.0], [0.0, 0.0], [0.0, 0.0], 1.0, -1.0),
+            Err(AiError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            integrate([0.0, 0.0], [0.0, 0.0], [0.0, 0.0], -1.0, 1.0),
+            Err(AiError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            separation([0.0, 0.0], &[[0.0, f32::NAN]], 1.0),
+            Err(AiError::NonFinite(_))
+        ));
+        assert!(matches!(
+            avoidance([0.0, 0.0], [1.0, 0.0], [1.0, 0.0], 0.0),
+            Err(AiError::InvalidParameter(_))
+        ));
+    }
+
+    #[test]
+    fn wander_is_deterministic_and_finite() {
+        let mut a = SteeringAgent::new(12345);
+        let mut b = SteeringAgent::new(12345);
+        let va = a.wander(3.0).unwrap();
+        let vb = b.wander(3.0).unwrap();
+        assert_eq!(va, vb);
+        assert!(va[0].is_finite() && va[1].is_finite());
+        let len = (va[0] * va[0] + va[1] * va[1]).sqrt();
+        assert!(len <= 3.0 + 0.001);
+        // different seed gives different sequence (usually)
+        let mut c = SteeringAgent::new(999);
+        let vc = c.wander(3.0).unwrap();
+        assert!(vc[0].is_finite());
+    }
+
+    #[test]
+    fn separation_and_avoidance_basic() {
+        let v = separation([0.0, 0.0], &[[0.5, 0.0], [0.0, 0.5]], 2.0).unwrap();
+        assert!(v[0] < 0.0);
+        assert!(v[1] < 0.0);
+
+        let av = avoidance([0.0, 0.0], [1.0, 0.0], [1.0, 0.0], 2.0).unwrap();
+        // moving toward obstacle => push away (negative x)
+        assert!(av[0] < 0.0);
+        let none = avoidance([0.0, 0.0], [-1.0, 0.0], [1.0, 0.0], 2.0).unwrap();
+        assert_eq!(none, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn follow_path_advances_and_reaches_goal() {
+        let path = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        let r1 = follow_path([0.0, 0.0], &path, 0, 0.5, 1.0, 0.1).unwrap();
+        assert!(!r1.arrived);
+        assert!(r1.position[0] > 0.0);
+        let r2 = follow_path(r1.position, &path, r1.waypoint_index, 1.0, 10.0, 0.1).unwrap();
+        assert!(r2.arrived);
+        assert!((r2.position[0] - 1.0).abs() < 0.2);
+        assert!((r2.position[1] - 1.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn follow_nav_points_convenience() {
+        let path = vec![NavPoint::new(0.0, 0.0), NavPoint::new(1.0, 0.0)];
+        let r = follow_nav_points([0.0, 0.0], &path, 0, 1.0, 1.0, 0.01).unwrap();
+        assert!(r.arrived || r.position[0] > 0.0);
+    }
+
+    #[test]
+    fn follow_path_rejects_invalid_inputs() {
+        let path = vec![[0.0, 0.0], [1.0, 0.0]];
+        assert!(matches!(
+            follow_path([f32::NAN, 0.0], &path, 0, 1.0, 1.0, 0.1),
+            Err(AiError::NonFinite(_))
+        ));
+        assert!(matches!(
+            follow_path([0.0, 0.0], &path, 0, -1.0, 1.0, 0.1),
+            Err(AiError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            follow_path([0.0, 0.0], &path, 0, 1.0, -1.0, 0.1),
+            Err(AiError::InvalidParameter(_))
+        ));
+    }
+
+    #[test]
+    fn determinism_repeated_runs() {
+        let build = || {
+            let mut bb = Blackboard::new();
+            bb.set("pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+            bb.set("target", AiValue::Vec2([5.0, 0.0])).unwrap();
+            let tree = BehaviorTree::new(BtNode::sequence(vec![
+                BtNode::action(Action::MoveToward {
+                    position_key: "pos".to_owned(),
+                    target_key: "target".to_owned(),
+                    speed: 1.0,
+                    arrive_radius: 0.1,
+                }),
+                BtNode::action(Action::SetBool {
+                    key: "done".to_owned(),
+                    value: true,
+                }),
+            ]))
+            .unwrap();
+            (bb, tree)
+        };
+        let (mut bb1, mut t1) = build();
+        let (mut bb2, mut t2) = build();
+        let mut last = BtStatus::Running;
+        for _ in 0..10 {
+            let s1 = t1.tick(&mut bb1, 0.5).unwrap();
+            let s2 = t2.tick(&mut bb2, 0.5).unwrap();
+            assert_eq!(s1, s2);
+            assert_eq!(bb1, bb2);
+            last = s1;
+        }
+        assert_eq!(last, BtStatus::Success);
+        assert!(bb1.get_bool("done").unwrap());
+    }
+
+    #[test]
+    fn no_panic_on_large_invalid_inputs() {
+        let mut b = bb();
+        // huge dt / speed but finite
+        b.set("pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+        b.set("target", AiValue::Vec2([1.0, 0.0])).unwrap();
+        let mut t = BehaviorTree::new(BtNode::action(Action::MoveToward {
+            position_key: "pos".to_owned(),
+            target_key: "target".to_owned(),
+            speed: f32::MAX,
+            arrive_radius: 0.0,
+        }))
+        .unwrap();
+        let _ = t.tick(&mut b, f32::MAX);
+
+        // invalid dt
+        let err = t.tick(&mut b, f32::NAN).unwrap_err();
+        assert!(matches!(err, AiError::NonFinite("dt")));
+        let err = t.tick(&mut b, -1.0).unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        // deep nesting but within limit is ok; beyond limit rejected
+        let mut node = BtNode::action(Action::SetBool {
+            key: "k".to_owned(),
+            value: true,
+        });
+        for _ in 0..MAX_BT_DEPTH {
+            node = BtNode::invert(node);
+        }
+        // depth becomes MAX_BT_DEPTH+1 => should fail
+        let err = BehaviorTree::new(node).unwrap_err();
+        assert!(matches!(err, AiError::TooDeep { .. }));
+
+        // separation with many neighbors
+        let neighbors = vec![[0.1, 0.0]; 1000];
+        let v = separation([0.0, 0.0], &neighbors, 1.0).unwrap();
+        assert!(v[0].is_finite() && v[1].is_finite());
+    }
+}

@@ -900,6 +900,595 @@ fn parse_i32(value: &JsonValue, name: &str) -> Result<i32, MaterialError> {
     Ok(*number as i32)
 }
 
+/// Uniform name of the PBR base color (`vec4`, RGBA in `[0, 1]`).
+pub const PBR_UNIFORM_ALBEDO: &str = "u_albedo";
+/// Uniform name of the PBR metallic factor (`float` in `[0, 1]`).
+pub const PBR_UNIFORM_METALLIC: &str = "u_metallic";
+/// Uniform name of the PBR roughness factor (`float` in
+/// `[PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS]`).
+pub const PBR_UNIFORM_ROUGHNESS: &str = "u_roughness";
+/// Uniform name of the PBR emissive radiance (`vec3`, non-negative, unbounded HDR).
+pub const PBR_UNIFORM_EMISSIVE: &str = "u_emissive";
+
+/// Minimum PBR roughness accepted by validation and clamped by the CPU/GLSL BRDFs.
+///
+/// A zero roughness GGX lobe degenerates into a Dirac delta and divides by zero, so production
+/// metallic-roughness pipelines clamp roughness to a small positive floor. The same value is
+/// used by [`PbrMaterialParams`], the CPU reference BRDF, and the GLSL PBR shaders.
+pub const PBR_MIN_ROUGHNESS: f32 = 0.04;
+
+/// Maximum PBR roughness (fully rough surface).
+pub const PBR_MAX_ROUGHNESS: f32 = 1.0;
+
+/// Dielectric base reflectance `F0` at normal incidence used by the Cook-Torrance BRDF.
+pub const PBR_DIELECTRIC_F0: f32 = 0.04;
+
+const PBR_BASE_COLOR_FIELDS: [&str; 4] = [
+    "base_color[0]",
+    "base_color[1]",
+    "base_color[2]",
+    "base_color[3]",
+];
+const PBR_EMISSIVE_FIELDS: [&str; 3] = ["emissive[0]", "emissive[1]", "emissive[2]"];
+const PBR_LIGHT_COLOR_FIELDS: [&str; 3] = ["light_color[0]", "light_color[1]", "light_color[2]"];
+const PBR_F0_FIELDS: [&str; 3] = ["f0[0]", "f0[1]", "f0[2]"];
+
+/// Typed errors produced by PBR material validation and CPU BRDF evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PbrMaterialError {
+    /// A floating-point input is `NaN` or infinite.
+    NonFinite {
+        /// Name of the offending field or argument.
+        field: &'static str,
+    },
+    /// A field is strictly below its allowed minimum.
+    BelowMinimum {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected value.
+        value: f32,
+        /// Inclusive lower bound.
+        minimum: f32,
+    },
+    /// A field is strictly above its allowed maximum.
+    AboveMaximum {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Rejected value.
+        value: f32,
+        /// Inclusive upper bound.
+        maximum: f32,
+    },
+    /// A direction vector input is zero-length (normalization is undefined).
+    DegenerateVector {
+        /// Name of the offending argument.
+        field: &'static str,
+    },
+    /// [`PbrMaterialParams::from_material_desc`] found a parameter with an unexpected kind.
+    InvalidParameter {
+        /// Uniform name of the offending parameter.
+        name: &'static str,
+        /// GLSL kind required for that parameter.
+        expected: &'static str,
+    },
+    /// Installing parameters into a [`MaterialDesc`] failed (for example the parameter limit).
+    Material(MaterialError),
+}
+
+impl fmt::Display for PbrMaterialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFinite { field } => write!(f, "PBR field '{field}' must be finite"),
+            Self::BelowMinimum {
+                field,
+                value,
+                minimum,
+            } => write!(
+                f,
+                "PBR field '{field}' value {value} is below the minimum {minimum}"
+            ),
+            Self::AboveMaximum {
+                field,
+                value,
+                maximum,
+            } => write!(
+                f,
+                "PBR field '{field}' value {value} exceeds the maximum {maximum}"
+            ),
+            Self::DegenerateVector { field } => {
+                write!(f, "PBR vector '{field}' must have non-zero length")
+            }
+            Self::InvalidParameter { name, expected } => {
+                write!(f, "PBR material parameter '{name}' must be {expected}")
+            }
+            Self::Material(error) => write!(f, "PBR material binding error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PbrMaterialError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Material(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Validated metallic-roughness PBR surface parameters.
+///
+/// # Ranges
+///
+/// * `base_color`: all four RGBA components finite and in `[0, 1]`.
+/// * `metallic`: finite and in `[0, 1]` (`0` dielectric, `1` metal).
+/// * `roughness`: finite and in `[PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS]`.
+/// * `emissive`: each RGB component finite and `>= 0` (HDR, no upper bound).
+/// * `normal_scale`: when `Some`, finite and `>= 0` (normal-map intensity).
+/// * `occlusion_strength`: when `Some`, finite and in `[0, 1]`.
+///
+/// The struct holds plain public fields for convenient construction; every consumer that turns
+/// it into uniforms or evaluates the BRDF calls [`PbrMaterialParams::validate`] first so an
+/// unvalidated value can never reach the GPU or a shading calculation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PbrMaterialParams {
+    /// Linear base color RGBA in `[0, 1]`.
+    pub base_color: [f32; 4],
+    /// Metallic factor in `[0, 1]`.
+    pub metallic: f32,
+    /// Perceptual roughness in `[PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS]`.
+    pub roughness: f32,
+    /// Emissive radiance RGB, non-negative (HDR allowed).
+    pub emissive: [f32; 3],
+    /// Optional normal-map scale; `None` means no normal map contribution.
+    pub normal_scale: Option<f32>,
+    /// Optional occlusion-map strength; `None` means no occlusion map.
+    pub occlusion_strength: Option<f32>,
+}
+
+impl Default for PbrMaterialParams {
+    /// Neutral dielectric: white base color, `metallic = 0`, `roughness = 0.55`.
+    fn default() -> Self {
+        Self {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.55,
+            emissive: [0.0, 0.0, 0.0],
+            normal_scale: None,
+            occlusion_strength: None,
+        }
+    }
+}
+
+impl PbrMaterialParams {
+    /// Validate finiteness and physical ranges of every field.
+    ///
+    /// Fields are checked in deterministic order: `base_color[0..4]`, `metallic`, `roughness`,
+    /// `emissive[0..3]`, `normal_scale`, `occlusion_strength`. The first violation is returned.
+    pub fn validate(&self) -> Result<(), PbrMaterialError> {
+        for (component, field) in self
+            .base_color
+            .iter()
+            .zip(PBR_BASE_COLOR_FIELDS.iter().copied())
+        {
+            pbr_check_range(field, *component, 0.0, 1.0)?;
+        }
+        pbr_check_range("metallic", self.metallic, 0.0, 1.0)?;
+        pbr_check_range(
+            "roughness",
+            self.roughness,
+            PBR_MIN_ROUGHNESS,
+            PBR_MAX_ROUGHNESS,
+        )?;
+        for (component, field) in self
+            .emissive
+            .iter()
+            .zip(PBR_EMISSIVE_FIELDS.iter().copied())
+        {
+            pbr_check_non_negative(field, *component)?;
+        }
+        if let Some(scale) = self.normal_scale {
+            pbr_check_non_negative("normal_scale", scale)?;
+        }
+        if let Some(strength) = self.occlusion_strength {
+            pbr_check_range("occlusion_strength", strength, 0.0, 1.0)?;
+        }
+        Ok(())
+    }
+
+    /// Convert to validated uniform parameters in deterministic lexicographic order.
+    ///
+    /// The produced names are [`PBR_UNIFORM_ALBEDO`] (`vec4`), [`PBR_UNIFORM_EMISSIVE`]
+    /// (`vec3`), [`PBR_UNIFORM_METALLIC`] (`float`), and [`PBR_UNIFORM_ROUGHNESS`] (`float`).
+    /// `normal_scale` and `occlusion_strength` are not bound by the core PBR shader contract
+    /// yet (normal/occlusion texture sampling is a renderer task, T-323b).
+    pub fn to_parameters(&self) -> Result<Vec<(&'static str, MaterialValue)>, PbrMaterialError> {
+        self.validate()?;
+        Ok(vec![
+            (
+                PBR_UNIFORM_ALBEDO,
+                MaterialValue::vec4(self.base_color).map_err(PbrMaterialError::Material)?,
+            ),
+            (
+                PBR_UNIFORM_EMISSIVE,
+                MaterialValue::vec3(self.emissive).map_err(PbrMaterialError::Material)?,
+            ),
+            (
+                PBR_UNIFORM_METALLIC,
+                MaterialValue::float(self.metallic).map_err(PbrMaterialError::Material)?,
+            ),
+            (
+                PBR_UNIFORM_ROUGHNESS,
+                MaterialValue::float(self.roughness).map_err(PbrMaterialError::Material)?,
+            ),
+        ])
+    }
+
+    /// Write the PBR uniform parameters into `material` atomically.
+    ///
+    /// Existing unrelated parameters and texture bindings are preserved; the four PBR
+    /// uniforms are inserted or replaced. Validation and all fallible mutations run on a
+    /// clone first, so on any error the original `material` is unchanged.
+    pub fn apply_to(&self, material: &mut MaterialDesc) -> Result<(), PbrMaterialError> {
+        let parameters = self.to_parameters()?;
+        let mut candidate = material.clone();
+        for (name, value) in parameters {
+            candidate
+                .set_value(name, value)
+                .map_err(PbrMaterialError::Material)?;
+        }
+        *material = candidate;
+        Ok(())
+    }
+
+    /// Extract PBR parameters from a [`MaterialDesc`].
+    ///
+    /// Present PBR uniforms are read with strict kind checks (`u_albedo` = `vec4`,
+    /// `u_metallic`/`u_roughness` = `float`, `u_emissive` = `vec3`); absent uniforms keep
+    /// [`Default`] values. Unrelated parameters (transforms, lights) are ignored. The resulting
+    /// parameters are validated before being returned.
+    pub fn from_material_desc(material: &MaterialDesc) -> Result<Self, PbrMaterialError> {
+        let mut params = Self::default();
+        if let Some(value) = material.value(PBR_UNIFORM_ALBEDO) {
+            match value {
+                MaterialValue::Vec4(components) => params.base_color = *components,
+                _ => {
+                    return Err(PbrMaterialError::InvalidParameter {
+                        name: PBR_UNIFORM_ALBEDO,
+                        expected: "vec4",
+                    });
+                }
+            }
+        }
+        if let Some(value) = material.value(PBR_UNIFORM_METALLIC) {
+            match value {
+                MaterialValue::Float(component) => params.metallic = *component,
+                _ => {
+                    return Err(PbrMaterialError::InvalidParameter {
+                        name: PBR_UNIFORM_METALLIC,
+                        expected: "float",
+                    });
+                }
+            }
+        }
+        if let Some(value) = material.value(PBR_UNIFORM_ROUGHNESS) {
+            match value {
+                MaterialValue::Float(component) => params.roughness = *component,
+                _ => {
+                    return Err(PbrMaterialError::InvalidParameter {
+                        name: PBR_UNIFORM_ROUGHNESS,
+                        expected: "float",
+                    });
+                }
+            }
+        }
+        if let Some(value) = material.value(PBR_UNIFORM_EMISSIVE) {
+            match value {
+                MaterialValue::Vec3(components) => params.emissive = *components,
+                _ => {
+                    return Err(PbrMaterialError::InvalidParameter {
+                        name: PBR_UNIFORM_EMISSIVE,
+                        expected: "vec3",
+                    });
+                }
+            }
+        }
+        params.validate()?;
+        Ok(params)
+    }
+}
+
+fn pbr_check_range(
+    field: &'static str,
+    value: f32,
+    minimum: f32,
+    maximum: f32,
+) -> Result<(), PbrMaterialError> {
+    if !value.is_finite() {
+        return Err(PbrMaterialError::NonFinite { field });
+    }
+    if value < minimum {
+        return Err(PbrMaterialError::BelowMinimum {
+            field,
+            value,
+            minimum,
+        });
+    }
+    if value > maximum {
+        return Err(PbrMaterialError::AboveMaximum {
+            field,
+            value,
+            maximum,
+        });
+    }
+    Ok(())
+}
+
+fn pbr_check_non_negative(field: &'static str, value: f32) -> Result<(), PbrMaterialError> {
+    if !value.is_finite() {
+        return Err(PbrMaterialError::NonFinite { field });
+    }
+    if value < 0.0 {
+        return Err(PbrMaterialError::BelowMinimum {
+            field,
+            value,
+            minimum: 0.0,
+        });
+    }
+    Ok(())
+}
+
+fn pbr_finite_scalar(field: &'static str, value: f32) -> Result<f64, PbrMaterialError> {
+    if value.is_finite() {
+        Ok(f64::from(value))
+    } else {
+        Err(PbrMaterialError::NonFinite { field })
+    }
+}
+
+fn pbr_finite_output(field: &'static str, value: f64) -> Result<f32, PbrMaterialError> {
+    let converted = value as f32;
+    if converted.is_finite() {
+        Ok(converted)
+    } else {
+        Err(PbrMaterialError::NonFinite { field })
+    }
+}
+
+fn pbr_normalize3(field: &'static str, vector: [f32; 3]) -> Result<[f64; 3], PbrMaterialError> {
+    let mut components = [0.0_f64; 3];
+    for (slot, raw) in components.iter_mut().zip(vector.iter()) {
+        if !raw.is_finite() {
+            return Err(PbrMaterialError::NonFinite { field });
+        }
+        *slot = f64::from(*raw);
+    }
+    let length_squared = components[0] * components[0]
+        + components[1] * components[1]
+        + components[2] * components[2];
+    if !length_squared.is_finite() || length_squared <= 1e-24 {
+        return Err(PbrMaterialError::DegenerateVector { field });
+    }
+    let inverse_length = 1.0 / length_squared.sqrt();
+    Ok([
+        components[0] * inverse_length,
+        components[1] * inverse_length,
+        components[2] * inverse_length,
+    ])
+}
+
+fn pbr_dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn pbr_clamp_roughness(roughness: f64) -> f64 {
+    roughness.clamp(f64::from(PBR_MIN_ROUGHNESS), f64::from(PBR_MAX_ROUGHNESS))
+}
+
+fn ggx_distribution_f64(n_dot_h: f64, roughness: f64) -> f64 {
+    let n = n_dot_h.clamp(0.0, 1.0);
+    let roughness = pbr_clamp_roughness(roughness);
+    let alpha = roughness * roughness;
+    let alpha_squared = alpha * alpha;
+    let denominator = n * n * (alpha_squared - 1.0) + 1.0;
+    alpha_squared / (std::f64::consts::PI * denominator * denominator).max(1e-20)
+}
+
+fn geometry_smith_f64(n_dot_v: f64, n_dot_l: f64, roughness: f64) -> f64 {
+    let nv = n_dot_v.clamp(0.0, 1.0);
+    let nl = n_dot_l.clamp(0.0, 1.0);
+    if nv <= 0.0 || nl <= 0.0 {
+        return 0.0;
+    }
+    let r = pbr_clamp_roughness(roughness);
+    let k = (r + 1.0) * (r + 1.0) / 8.0;
+    let gv = nv / (nv * (1.0 - k) + k);
+    let gl = nl / (nl * (1.0 - k) + k);
+    gv * gl
+}
+
+fn fresnel_schlick_f64(cos_theta: f64, f0: [f64; 3]) -> [f64; 3] {
+    let x = 1.0 - cos_theta.clamp(0.0, 1.0);
+    let x2 = x * x;
+    let x5 = x2 * x2 * x;
+    [
+        f0[0] + (1.0 - f0[0]) * x5,
+        f0[1] + (1.0 - f0[1]) * x5,
+        f0[2] + (1.0 - f0[2]) * x5,
+    ]
+}
+
+/// GGX/Trowbridge-Reitz normal distribution function `D`.
+///
+/// `n_dot_h` is clamped to `[0, 1]` and `roughness` to
+/// `[PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS]`; non-finite inputs are rejected with
+/// [`PbrMaterialError::NonFinite`]. Computed in `f64` and returned as `f32`.
+pub fn distribution_ggx(n_dot_h: f32, roughness: f32) -> Result<f32, PbrMaterialError> {
+    let n_dot_h = pbr_finite_scalar("n_dot_h", n_dot_h)?;
+    let roughness = pbr_finite_scalar("roughness", roughness)?;
+    pbr_finite_output("distribution_ggx", ggx_distribution_f64(n_dot_h, roughness))
+}
+
+/// Smith geometry term with Schlick-GGX remapping for direct lighting.
+///
+/// Returns `0` when either `n_dot_v <= 0` or `n_dot_l <= 0`. Dots are clamped to `[0, 1]`,
+/// `roughness` is clamped to `[PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS]`, and non-finite inputs
+/// are rejected.
+pub fn geometry_smith_schlick_ggx(
+    n_dot_v: f32,
+    n_dot_l: f32,
+    roughness: f32,
+) -> Result<f32, PbrMaterialError> {
+    let n_dot_v = pbr_finite_scalar("n_dot_v", n_dot_v)?;
+    let n_dot_l = pbr_finite_scalar("n_dot_l", n_dot_l)?;
+    let roughness = pbr_finite_scalar("roughness", roughness)?;
+    pbr_finite_output(
+        "geometry_smith_schlick_ggx",
+        geometry_smith_f64(n_dot_v, n_dot_l, roughness),
+    )
+}
+
+/// Fresnel-Schlick reflectance for a scalar `cos_theta` and RGB `f0`.
+///
+/// `cos_theta` is clamped to `[0, 1]` and `f0` components are clamped to `[0, 1]`. Non-finite
+/// inputs are rejected. At grazing incidence (`cos_theta = 0`) the result is `1` per channel;
+/// at normal incidence (`cos_theta = 1`) it is `f0`.
+pub fn fresnel_schlick(cos_theta: f32, f0: [f32; 3]) -> Result<[f32; 3], PbrMaterialError> {
+    let cos_theta = pbr_finite_scalar("cos_theta", cos_theta)?;
+    let mut f0_components = [0.0_f64; 3];
+    for ((slot, raw), field) in f0_components
+        .iter_mut()
+        .zip(f0.iter())
+        .zip(PBR_F0_FIELDS.iter().copied())
+    {
+        let value = pbr_finite_scalar(field, *raw)?;
+        *slot = value.clamp(0.0, 1.0);
+    }
+    let result = fresnel_schlick_f64(cos_theta, f0_components);
+    Ok([
+        pbr_finite_output(PBR_F0_FIELDS[0], result[0])?,
+        pbr_finite_output(PBR_F0_FIELDS[1], result[1])?,
+        pbr_finite_output(PBR_F0_FIELDS[2], result[2])?,
+    ])
+}
+
+/// CPU reference direct-light metallic-roughness BRDF (Cook-Torrance + Lambert).
+///
+/// Evaluates a single directional light against a surface:
+///
+/// * `f0 = mix(vec3(PBR_DIELECTRIC_F0), base_color.rgb, metallic)`
+/// * `specular = D_GGX * G_Smith * F_Schlick / max(4 * n·v * n·l, 1e-4)`
+/// * `diffuse = (1 - F) * (1 - metallic) * base_color.rgb / PI`
+/// * `Lo = (diffuse + specular) * light_color * max(n·l, 0)`
+///
+/// Direction vectors are normalized; zero-length or non-finite directions are typed errors.
+/// `base_color` channels are clamped to `[0, 1]`, `metallic` to `[0, 1]`, `roughness` to
+/// `[PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS]`, and `light_color` components to `>= 0`. When
+/// `n·l <= 0`, `n·v <= 0`, or `l + v` is degenerate the result is `[0, 0, 0]`. All arithmetic
+/// runs in `f64` for deterministic cross-platform parity with the GLSL shader.
+pub fn pbr_direct_light(
+    light_dir: [f32; 3],
+    view_dir: [f32; 3],
+    normal: [f32; 3],
+    base_color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    light_color: [f32; 3],
+) -> Result<[f32; 3], PbrMaterialError> {
+    let l = pbr_normalize3("light_dir", light_dir)?;
+    let v = pbr_normalize3("view_dir", view_dir)?;
+    let n = pbr_normalize3("normal", normal)?;
+
+    let mut albedo = [0.0_f64; 3];
+    for (index, (raw, field)) in base_color
+        .iter()
+        .zip(PBR_BASE_COLOR_FIELDS.iter().copied())
+        .enumerate()
+    {
+        let value = pbr_finite_scalar(field, *raw)?.clamp(0.0, 1.0);
+        if let Some(slot) = albedo.get_mut(index) {
+            *slot = value;
+        }
+    }
+    let metallic = pbr_finite_scalar("metallic", metallic)?.clamp(0.0, 1.0);
+    let roughness = pbr_clamp_roughness(pbr_finite_scalar("roughness", roughness)?);
+    let mut radiance = [0.0_f64; 3];
+    for ((slot, raw), field) in radiance
+        .iter_mut()
+        .zip(light_color.iter())
+        .zip(PBR_LIGHT_COLOR_FIELDS.iter().copied())
+    {
+        *slot = pbr_finite_scalar(field, *raw)?.max(0.0);
+    }
+
+    let n_dot_l = pbr_dot3(n, l);
+    if n_dot_l <= 0.0 {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    let n_dot_v = pbr_dot3(n, v);
+    if n_dot_v <= 0.0 {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    let half_sum = [l[0] + v[0], l[1] + v[1], l[2] + v[2]];
+    let half_length_squared =
+        half_sum[0] * half_sum[0] + half_sum[1] * half_sum[1] + half_sum[2] * half_sum[2];
+    if !half_length_squared.is_finite() || half_length_squared <= 1e-24 {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    let inverse_half = 1.0 / half_length_squared.sqrt();
+    let h = [
+        half_sum[0] * inverse_half,
+        half_sum[1] * inverse_half,
+        half_sum[2] * inverse_half,
+    ];
+    let n_dot_h = pbr_dot3(n, h).max(0.0);
+    let v_dot_h = pbr_dot3(v, h).max(0.0);
+
+    let f0 = [
+        f64::from(PBR_DIELECTRIC_F0) + (albedo[0] - f64::from(PBR_DIELECTRIC_F0)) * metallic,
+        f64::from(PBR_DIELECTRIC_F0) + (albedo[1] - f64::from(PBR_DIELECTRIC_F0)) * metallic,
+        f64::from(PBR_DIELECTRIC_F0) + (albedo[2] - f64::from(PBR_DIELECTRIC_F0)) * metallic,
+    ];
+    let distribution = ggx_distribution_f64(n_dot_h, roughness);
+    let geometry = geometry_smith_f64(n_dot_v, n_dot_l, roughness);
+    let fresnel = fresnel_schlick_f64(v_dot_h, f0);
+    let specular_scale = distribution * geometry / (4.0 * n_dot_v * n_dot_l).max(1e-4);
+    let mut output = [0.0_f32; 3];
+    for (index, slot) in output.iter_mut().enumerate() {
+        let diffuse =
+            (1.0 - fresnel[index]) * (1.0 - metallic) * albedo[index] / std::f64::consts::PI;
+        let specular = fresnel[index] * specular_scale;
+        let value = (diffuse + specular) * radiance[index] * n_dot_l;
+        if !value.is_finite() || value < 0.0 {
+            return Err(PbrMaterialError::NonFinite {
+                field: "pbr_direct_light",
+            });
+        }
+        *slot = pbr_finite_output("pbr_direct_light", value)?;
+    }
+    Ok(output)
+}
+
+/// Alias of [`pbr_direct_light`] kept for the shader-style name used in documentation/tests.
+pub fn pbr_brdf(
+    light_dir: [f32; 3],
+    view_dir: [f32; 3],
+    normal: [f32; 3],
+    base_color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    light_color: [f32; 3],
+) -> Result<[f32; 3], PbrMaterialError> {
+    pbr_direct_light(
+        light_dir,
+        view_dir,
+        normal,
+        base_color,
+        metallic,
+        roughness,
+        light_color,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1990,6 +2579,717 @@ void main() {
         assert_eq!(first, second);
         assert!(first.1 > 0);
         assert_eq!(first.2, 256 * (4 + 1));
+    }
+
+    fn assert_close(actual: f32, expected: f32, tolerance: f32) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn pbr_default_is_valid_dielectric() {
+        let params = PbrMaterialParams::default();
+        assert_eq!(params.validate(), Ok(()));
+        assert_eq!(params.base_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(params.metallic, 0.0);
+        assert!((0.5..=0.6).contains(&params.roughness));
+        assert_eq!(params.emissive, [0.0, 0.0, 0.0]);
+        assert_eq!(params.normal_scale, None);
+        assert_eq!(params.occlusion_strength, None);
+        assert_eq!(PBR_DIELECTRIC_F0, 0.04);
+        assert!(params.roughness > PBR_MIN_ROUGHNESS && params.roughness < PBR_MAX_ROUGHNESS);
+    }
+
+    fn pbr_invalid(params: PbrMaterialParams) -> PbrMaterialError {
+        params.validate().unwrap_err()
+    }
+
+    #[test]
+    fn pbr_validation_accepts_boundaries() {
+        let min_params = PbrMaterialParams {
+            base_color: [0.0, 0.0, 0.0, 0.0],
+            metallic: 0.0,
+            roughness: PBR_MIN_ROUGHNESS,
+            emissive: [0.0, 0.0, 0.0],
+            normal_scale: Some(0.0),
+            occlusion_strength: Some(0.0),
+        };
+        assert_eq!(min_params.validate(), Ok(()));
+        let max_params = PbrMaterialParams {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 1.0,
+            roughness: PBR_MAX_ROUGHNESS,
+            emissive: [12.5, 0.0, 100.0],
+            normal_scale: Some(8.0),
+            occlusion_strength: Some(1.0),
+        };
+        assert_eq!(max_params.validate(), Ok(()));
+    }
+
+    #[test]
+    fn pbr_validation_rejects_non_finite_fields() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                pbr_invalid(PbrMaterialParams {
+                    base_color: [1.0, 1.0, bad, 1.0],
+                    ..PbrMaterialParams::default()
+                }),
+                PbrMaterialError::NonFinite {
+                    field: "base_color[2]"
+                }
+            );
+            assert_eq!(
+                pbr_invalid(PbrMaterialParams {
+                    metallic: bad,
+                    ..PbrMaterialParams::default()
+                }),
+                PbrMaterialError::NonFinite { field: "metallic" }
+            );
+            assert_eq!(
+                pbr_invalid(PbrMaterialParams {
+                    roughness: bad,
+                    ..PbrMaterialParams::default()
+                }),
+                PbrMaterialError::NonFinite { field: "roughness" }
+            );
+            assert_eq!(
+                pbr_invalid(PbrMaterialParams {
+                    emissive: [0.0, bad, 0.0],
+                    ..PbrMaterialParams::default()
+                }),
+                PbrMaterialError::NonFinite {
+                    field: "emissive[1]"
+                }
+            );
+            assert_eq!(
+                pbr_invalid(PbrMaterialParams {
+                    normal_scale: Some(bad),
+                    ..PbrMaterialParams::default()
+                }),
+                PbrMaterialError::NonFinite {
+                    field: "normal_scale"
+                }
+            );
+            assert_eq!(
+                pbr_invalid(PbrMaterialParams {
+                    occlusion_strength: Some(bad),
+                    ..PbrMaterialParams::default()
+                }),
+                PbrMaterialError::NonFinite {
+                    field: "occlusion_strength"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn pbr_validation_rejects_out_of_range_fields() {
+        assert_eq!(
+            pbr_invalid(PbrMaterialParams {
+                base_color: [-0.01, 1.0, 1.0, 1.0],
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::BelowMinimum {
+                field: "base_color[0]",
+                value: -0.01,
+                minimum: 0.0
+            }
+        );
+        assert_eq!(
+            pbr_invalid(PbrMaterialParams {
+                base_color: [1.0, 1.0, 1.0, 1.5],
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::AboveMaximum {
+                field: "base_color[3]",
+                value: 1.5,
+                maximum: 1.0
+            }
+        );
+        assert!(matches!(
+            pbr_invalid(PbrMaterialParams {
+                metallic: -0.001,
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::BelowMinimum {
+                field: "metallic",
+                ..
+            }
+        ));
+        assert!(matches!(
+            pbr_invalid(PbrMaterialParams {
+                metallic: 1.0001,
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::AboveMaximum {
+                field: "metallic",
+                ..
+            }
+        ));
+        assert_eq!(
+            pbr_invalid(PbrMaterialParams {
+                roughness: 0.0,
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::BelowMinimum {
+                field: "roughness",
+                value: 0.0,
+                minimum: PBR_MIN_ROUGHNESS
+            }
+        );
+        assert!(matches!(
+            pbr_invalid(PbrMaterialParams {
+                roughness: 1.01,
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::AboveMaximum {
+                field: "roughness",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pbr_validation_rejects_invalid_optional_and_emissive_fields() {
+        assert!(matches!(
+            pbr_invalid(PbrMaterialParams {
+                emissive: [0.0, 0.0, -1e-4],
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::BelowMinimum {
+                field: "emissive[2]",
+                minimum: 0.0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            pbr_invalid(PbrMaterialParams {
+                normal_scale: Some(-0.5),
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::BelowMinimum {
+                field: "normal_scale",
+                ..
+            }
+        ));
+        assert!(matches!(
+            pbr_invalid(PbrMaterialParams {
+                occlusion_strength: Some(1.2),
+                ..PbrMaterialParams::default()
+            }),
+            PbrMaterialError::AboveMaximum {
+                field: "occlusion_strength",
+                maximum: 1.0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pbr_errors_display_and_implement_std_error() {
+        let errors = [
+            PbrMaterialError::NonFinite { field: "metallic" },
+            PbrMaterialError::BelowMinimum {
+                field: "metallic",
+                value: -1.0,
+                minimum: 0.0,
+            },
+            PbrMaterialError::AboveMaximum {
+                field: "metallic",
+                value: 2.0,
+                maximum: 1.0,
+            },
+            PbrMaterialError::DegenerateVector { field: "normal" },
+            PbrMaterialError::InvalidParameter {
+                name: PBR_UNIFORM_ALBEDO,
+                expected: "vec4",
+            },
+            PbrMaterialError::Material(MaterialError::NonFinite),
+        ];
+        for error in &errors {
+            let text = error.to_string();
+            assert!(!text.is_empty());
+        }
+        let material_error = PbrMaterialError::Material(MaterialError::NonFinite);
+        let source: &dyn std::error::Error = &material_error;
+        assert!(source.source().is_some());
+        let plain: &dyn std::error::Error = &PbrMaterialError::NonFinite { field: "metallic" };
+        assert!(plain.source().is_none());
+    }
+
+    #[test]
+    fn pbr_parameters_bind_to_pbr_shader_reflections() {
+        let params = PbrMaterialParams {
+            base_color: [0.8, 0.7, 0.6, 1.0],
+            metallic: 0.25,
+            roughness: 0.4,
+            emissive: [0.1, 0.0, 0.3],
+            normal_scale: None,
+            occlusion_strength: None,
+        };
+        let parameters = params.to_parameters().unwrap();
+        assert_eq!(
+            parameters.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            vec![
+                PBR_UNIFORM_ALBEDO,
+                PBR_UNIFORM_EMISSIVE,
+                PBR_UNIFORM_METALLIC,
+                PBR_UNIFORM_ROUGHNESS
+            ]
+        );
+        assert_eq!(parameters[0].1, MaterialValue::Vec4([0.8, 0.7, 0.6, 1.0]));
+        assert_eq!(parameters[1].1, MaterialValue::Vec3([0.1, 0.0, 0.3]));
+        assert_eq!(parameters[2].1, MaterialValue::Float(0.25));
+        assert_eq!(parameters[3].1, MaterialValue::Float(0.4));
+
+        let mut material = MaterialDesc::new("pbr").unwrap();
+        material
+            .set_value("u_model", MaterialValue::mat4([0.0; 16]).unwrap())
+            .unwrap();
+        material
+            .set_value("u_use_texture", MaterialValue::int(1))
+            .unwrap();
+        material.set_texture("u_texture", "checker").unwrap();
+        params.apply_to(&mut material).unwrap();
+        assert!(material.value("u_model").is_some());
+        assert_eq!(
+            material.value("u_use_texture"),
+            Some(&MaterialValue::Int(1))
+        );
+        assert_eq!(material.texture("u_texture"), Some("checker"));
+
+        for program in [
+            crate::shader::standard_material_shader_pbr_lit(true),
+            crate::shader::standard_material_shader_pbr_lit_330(true),
+        ] {
+            let reflection = program.reflect().unwrap();
+            assert_eq!(material.validate_against(&reflection), Ok(()));
+        }
+
+        let mut untextured = MaterialDesc::new("pbr-untextured").unwrap();
+        params.apply_to(&mut untextured).unwrap();
+        for program in [
+            crate::shader::standard_material_shader_pbr_lit(false),
+            crate::shader::standard_material_shader_pbr_lit_330(false),
+        ] {
+            let reflection = program.reflect().unwrap();
+            assert_eq!(untextured.validate_against(&reflection), Ok(()));
+        }
+    }
+
+    #[test]
+    fn pbr_apply_to_is_atomic_on_error() {
+        let params = PbrMaterialParams {
+            metallic: 0.5,
+            roughness: 0.3,
+            ..PbrMaterialParams::default()
+        };
+        let mut material = MaterialDesc::new("full").unwrap();
+        for index in 0..MAX_PARAMETERS {
+            material
+                .set_value(format!("u_p{index}"), MaterialValue::int(index as i32))
+                .unwrap();
+        }
+        let before = material.clone();
+        assert_eq!(
+            params.apply_to(&mut material),
+            Err(PbrMaterialError::Material(
+                MaterialError::TooManyParameters {
+                    count: MAX_PARAMETERS + 1,
+                    limit: MAX_PARAMETERS,
+                }
+            ))
+        );
+        assert_eq!(material, before);
+        assert_eq!(material.value(PBR_UNIFORM_ALBEDO), None);
+        assert_eq!(material.value(PBR_UNIFORM_METALLIC), None);
+
+        let mut target = MaterialDesc::new("unchanged").unwrap();
+        target
+            .set_value(
+                PBR_UNIFORM_ALBEDO,
+                MaterialValue::Vec4([0.1, 0.2, 0.3, 1.0]),
+            )
+            .unwrap();
+        let before = target.clone();
+        let invalid = PbrMaterialParams {
+            roughness: f32::NAN,
+            ..PbrMaterialParams::default()
+        };
+        assert_eq!(
+            invalid.apply_to(&mut target),
+            Err(PbrMaterialError::NonFinite { field: "roughness" })
+        );
+        assert_eq!(target, before);
+    }
+
+    #[test]
+    fn pbr_from_material_desc_roundtrips_and_rejects_mismatches() {
+        let params = PbrMaterialParams {
+            base_color: [0.3, 0.4, 0.5, 0.9],
+            metallic: 0.75,
+            roughness: 0.25,
+            emissive: [0.0, 0.2, 0.0],
+            normal_scale: None,
+            occlusion_strength: None,
+        };
+        let mut material = MaterialDesc::new("roundtrip").unwrap();
+        params.apply_to(&mut material).unwrap();
+        assert_eq!(PbrMaterialParams::from_material_desc(&material), Ok(params));
+
+        let empty = MaterialDesc::new("empty").unwrap();
+        assert_eq!(
+            PbrMaterialParams::from_material_desc(&empty),
+            Ok(PbrMaterialParams::default())
+        );
+
+        let mut wrong_type = MaterialDesc::new("wrong").unwrap();
+        wrong_type
+            .set_value(PBR_UNIFORM_METALLIC, MaterialValue::vec3([0.0; 3]).unwrap())
+            .unwrap();
+        assert_eq!(
+            PbrMaterialParams::from_material_desc(&wrong_type),
+            Err(PbrMaterialError::InvalidParameter {
+                name: PBR_UNIFORM_METALLIC,
+                expected: "float"
+            })
+        );
+
+        let mut out_of_range = MaterialDesc::new("range").unwrap();
+        out_of_range
+            .set_value(PBR_UNIFORM_ROUGHNESS, MaterialValue::float(0.0).unwrap())
+            .unwrap();
+        assert_eq!(
+            PbrMaterialParams::from_material_desc(&out_of_range),
+            Err(PbrMaterialError::BelowMinimum {
+                field: "roughness",
+                value: 0.0,
+                minimum: PBR_MIN_ROUGHNESS
+            })
+        );
+    }
+
+    #[test]
+    fn pbr_brdf_helpers_cover_ggx_geometry_and_fresnel() {
+        // Fresnel: normal incidence returns f0, grazing incidence returns 1.
+        let dielectric_f0 = [PBR_DIELECTRIC_F0; 3];
+        let at_normal = fresnel_schlick(1.0, dielectric_f0).unwrap();
+        for channel in 0..3 {
+            assert_close(at_normal[channel], PBR_DIELECTRIC_F0, 1e-6);
+        }
+        let at_grazing = fresnel_schlick(0.0, dielectric_f0).unwrap();
+        for channel in 0..3 {
+            assert_close(at_grazing[channel], 1.0, 1e-6);
+        }
+        let metal_f0 = [0.8, 0.5, 0.2];
+        assert_eq!(fresnel_schlick(1.0, metal_f0).unwrap(), metal_f0);
+        let grazing_metal = fresnel_schlick(0.0, metal_f0).unwrap();
+        for channel in 0..3 {
+            assert_close(grazing_metal[channel], 1.0, 1e-6);
+        }
+        let mid = fresnel_schlick(0.5, dielectric_f0).unwrap();
+        assert!(mid[0] > PBR_DIELECTRIC_F0 && mid[0] < 1.0);
+        // Clamps: cos outside [0, 1] saturates, f0 above 1 clamps to 1.
+        assert_eq!(fresnel_schlick(2.0, dielectric_f0).unwrap(), at_normal);
+        assert_eq!(fresnel_schlick(-1.0, dielectric_f0).unwrap(), at_grazing);
+        assert_eq!(fresnel_schlick(1.0, [2.0, 2.0, 2.0]).unwrap(), [1.0; 3]);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                fresnel_schlick(bad, dielectric_f0),
+                Err(PbrMaterialError::NonFinite { field: "cos_theta" })
+            );
+            assert_eq!(
+                fresnel_schlick(0.5, [0.1, bad, 0.2]),
+                Err(PbrMaterialError::NonFinite { field: "f0[1]" })
+            );
+        }
+
+        // GGX: roughness 1 flattens to 1/PI; sharper roughness concentrates the lobe at N=H.
+        let flat = distribution_ggx(0.5, 1.0).unwrap();
+        assert_close(flat, 1.0 / std::f32::consts::PI, 1e-6);
+        assert_close(
+            distribution_ggx(0.0, 1.0).unwrap(),
+            1.0 / std::f32::consts::PI,
+            1e-6,
+        );
+        let smooth_peak = distribution_ggx(1.0, PBR_MIN_ROUGHNESS).unwrap();
+        let rough_peak = distribution_ggx(1.0, 1.0).unwrap();
+        assert!(smooth_peak > rough_peak);
+        let mut previous = f32::INFINITY;
+        for roughness in [0.04_f32, 0.1, 0.3, 0.6, 1.0] {
+            let value = distribution_ggx(1.0, roughness).unwrap();
+            assert!(value.is_finite() && value > 0.0);
+            assert!(value <= previous);
+            previous = value;
+        }
+        // Roughness below the floor clamps to the floor instead of dividing by zero.
+        assert_eq!(
+            distribution_ggx(1.0, 0.0).unwrap(),
+            distribution_ggx(1.0, PBR_MIN_ROUGHNESS).unwrap()
+        );
+        assert_eq!(
+            distribution_ggx(1.0, -5.0).unwrap(),
+            distribution_ggx(1.0, PBR_MIN_ROUGHNESS).unwrap()
+        );
+        assert_eq!(
+            distribution_ggx(f32::NAN, 0.5),
+            Err(PbrMaterialError::NonFinite { field: "n_dot_h" })
+        );
+        assert_eq!(
+            distribution_ggx(0.5, f32::INFINITY),
+            Err(PbrMaterialError::NonFinite { field: "roughness" })
+        );
+
+        // Geometry term: zero for non-positive dots, bounded by 1, rougher is darker.
+        assert_eq!(geometry_smith_schlick_ggx(0.0, 1.0, 0.5).unwrap(), 0.0);
+        assert_eq!(geometry_smith_schlick_ggx(1.0, -0.5, 0.5).unwrap(), 0.0);
+        assert_close(
+            geometry_smith_schlick_ggx(1.0, 1.0, 0.5).unwrap(),
+            1.0,
+            1e-6,
+        );
+        let smooth_g = geometry_smith_schlick_ggx(0.5, 0.5, PBR_MIN_ROUGHNESS).unwrap();
+        let rough_g = geometry_smith_schlick_ggx(0.5, 0.5, 1.0).unwrap();
+        assert!(smooth_g > rough_g);
+        assert!(smooth_g <= 1.0 && rough_g >= 0.0);
+        assert_eq!(
+            geometry_smith_schlick_ggx(f32::NAN, 0.5, 0.5),
+            Err(PbrMaterialError::NonFinite { field: "n_dot_v" })
+        );
+        assert_eq!(
+            geometry_smith_schlick_ggx(0.5, f32::INFINITY, 0.5),
+            Err(PbrMaterialError::NonFinite { field: "n_dot_l" })
+        );
+    }
+
+    #[test]
+    fn pbr_direct_light_zero_backface_and_clamps() {
+        let normal = [0.0, 1.0, 0.0];
+        let view = [0.0, 1.0, 0.0];
+        let light = [0.0, 1.0, 0.0];
+        let base_color = [1.0, 0.8, 0.6, 1.0];
+        let light_color = [1.0, 1.0, 1.0];
+
+        // Zero light produces zero radiance.
+        assert_eq!(
+            pbr_brdf(light, view, normal, base_color, 0.0, 0.5, [0.0; 3]).unwrap(),
+            [0.0; 3]
+        );
+        // Back-facing light or view gets no direct contribution.
+        assert_eq!(
+            pbr_brdf(
+                [0.0, -1.0, 0.0],
+                view,
+                normal,
+                base_color,
+                0.0,
+                0.5,
+                light_color
+            )
+            .unwrap(),
+            [0.0; 3]
+        );
+        assert_eq!(
+            pbr_brdf(
+                light,
+                [0.0, -1.0, 0.0],
+                normal,
+                base_color,
+                0.0,
+                0.5,
+                light_color
+            )
+            .unwrap(),
+            [0.0; 3]
+        );
+    }
+
+    #[test]
+    fn pbr_direct_light_energy_roughness_and_scaling() {
+        let normal = [0.0, 1.0, 0.0];
+        let view = [0.0, 1.0, 0.0];
+        let light = [0.0, 1.0, 0.0];
+        let base_color = [1.0, 0.8, 0.6, 1.0];
+        let light_color = [1.0, 1.0, 1.0];
+        // Metallic surfaces have no diffuse term and a higher colored specular than dielectrics.
+        let metal = pbr_brdf(light, view, normal, base_color, 1.0, 0.25, light_color).unwrap();
+        let dielectric = pbr_brdf(light, view, normal, base_color, 0.0, 0.25, light_color).unwrap();
+        for value in metal.iter().chain(dielectric.iter()) {
+            assert!(value.is_finite() && *value >= 0.0);
+        }
+        assert!(metal[0] > dielectric[0]);
+        assert!(metal[0] > metal[2]);
+
+        // Roughness monotonicity at the aligned peak (Fresnel/Schlick geometry stay identical).
+        let smooth = pbr_brdf(light, view, normal, base_color, 1.0, 0.05, light_color).unwrap();
+        let rough = pbr_brdf(light, view, normal, base_color, 1.0, 1.0, light_color).unwrap();
+        assert!(smooth[0] > rough[0]);
+
+        // Light color scaling is linear.
+        let scaled = pbr_brdf(light, view, normal, base_color, 0.4, 0.6, [2.0, 0.5, 0.25]).unwrap();
+        let unit = pbr_brdf(
+            light,
+            view,
+            normal,
+            base_color,
+            0.4,
+            0.6,
+            [1.0, 0.25, 0.125],
+        )
+        .unwrap();
+        for channel in 0..3 {
+            assert_close(scaled[channel], unit[channel] * 2.0, 1e-5);
+        }
+
+        // Deterministic and f64-computed: repeated calls are bit-identical.
+        assert_eq!(
+            scaled,
+            pbr_brdf(light, view, normal, base_color, 0.4, 0.6, [2.0, 0.5, 0.25]).unwrap()
+        );
+
+        // Opposite light/view directions make l + v degenerate and return no light.
+        assert_eq!(
+            pbr_brdf(
+                light,
+                [0.0, -1.0, 0.0],
+                normal,
+                base_color,
+                0.0,
+                0.5,
+                light_color
+            )
+            .unwrap(),
+            [0.0; 3]
+        );
+
+        // Negative light color clamps to zero; negative base color clamps to zero.
+        assert_eq!(
+            pbr_brdf(
+                light,
+                view,
+                normal,
+                base_color,
+                0.0,
+                0.5,
+                [-1.0, -1.0, -1.0]
+            )
+            .unwrap(),
+            [0.0; 3]
+        );
+        assert_eq!(
+            pbr_brdf(
+                [1.0, 0.0, 0.0],
+                view,
+                normal,
+                [-1.0, -1.0, -1.0, 1.0],
+                0.0,
+                0.5,
+                light_color
+            )
+            .unwrap(),
+            [0.0; 3]
+        );
+    }
+
+    fn pbr_non_finite(result: Result<[f32; 3], PbrMaterialError>, field: &'static str) {
+        assert_eq!(result, Err(PbrMaterialError::NonFinite { field }));
+    }
+
+    #[test]
+    fn pbr_direct_light_rejects_non_finite_and_degenerate_inputs() {
+        let normal = [0.0, 1.0, 0.0];
+        let view = [0.0, 1.0, 0.0];
+        let light = [0.0, 1.0, 0.0];
+        let base_color = [1.0, 0.8, 0.6, 1.0];
+        let light_color = [1.0, 1.0, 1.0];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            pbr_non_finite(
+                pbr_brdf(
+                    [bad, 1.0, 0.0],
+                    view,
+                    normal,
+                    base_color,
+                    0.0,
+                    0.5,
+                    light_color,
+                ),
+                "light_dir",
+            );
+            pbr_non_finite(
+                pbr_brdf(
+                    light,
+                    [0.0, bad, 0.0],
+                    normal,
+                    base_color,
+                    0.0,
+                    0.5,
+                    light_color,
+                ),
+                "view_dir",
+            );
+            pbr_non_finite(
+                pbr_brdf(
+                    light,
+                    view,
+                    [0.0, bad, 0.0],
+                    base_color,
+                    0.0,
+                    0.5,
+                    light_color,
+                ),
+                "normal",
+            );
+            pbr_non_finite(
+                pbr_brdf(
+                    light,
+                    view,
+                    normal,
+                    [bad, 0.0, 0.0, 1.0],
+                    0.0,
+                    0.5,
+                    light_color,
+                ),
+                "base_color[0]",
+            );
+            pbr_non_finite(
+                pbr_brdf(light, view, normal, base_color, bad, 0.5, light_color),
+                "metallic",
+            );
+            pbr_non_finite(
+                pbr_brdf(light, view, normal, base_color, 0.0, bad, light_color),
+                "roughness",
+            );
+            pbr_non_finite(
+                pbr_brdf(light, view, normal, base_color, 0.0, 0.5, [0.0, bad, 0.0]),
+                "light_color[1]",
+            );
+        }
+        assert_eq!(
+            pbr_brdf(
+                [0.0, 0.0, 0.0],
+                view,
+                normal,
+                base_color,
+                0.0,
+                0.5,
+                light_color
+            ),
+            Err(PbrMaterialError::DegenerateVector { field: "light_dir" })
+        );
+        assert_eq!(
+            pbr_brdf(
+                light,
+                view,
+                [0.0, 0.0, 0.0],
+                base_color,
+                0.0,
+                0.5,
+                light_color
+            ),
+            Err(PbrMaterialError::DegenerateVector { field: "normal" })
+        );
     }
 
     fn replace_field(document: &mut JsonValue, key: &str, replacement: JsonValue) {

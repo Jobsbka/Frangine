@@ -635,7 +635,8 @@ impl EditorApp {
                     | Panel::Rigging
                     | Panel::Outliner
                     | Panel::TimelineLog
-                    | Panel::Story => {}
+                    | Panel::Story
+                    | Panel::Dcc => {}
                 }
             }
         }
@@ -692,7 +693,8 @@ impl EditorApp {
                     | Panel::Rigging
                     | Panel::Outliner
                     | Panel::TimelineLog
-                    | Panel::Story => {}
+                    | Panel::Story
+                    | Panel::Dcc => {}
                 }
             }
         }
@@ -807,7 +809,22 @@ impl EditorApp {
                     }
                     Panel::Content => {
                         let lines = (frame.wheel * 3.0).round() as i32;
-                        if lines > 0 {
+                        if self.model.workspace == crate::model::Workspace::Assets {
+                            if lines > 0 {
+                                self.model.asset_browser.scroll = self
+                                    .model
+                                    .asset_browser
+                                    .scroll
+                                    .saturating_sub(lines as usize);
+                            } else {
+                                self.model.asset_browser.scroll = self
+                                    .model
+                                    .asset_browser
+                                    .scroll
+                                    .saturating_add(lines.unsigned_abs() as usize)
+                                    .min(self.content_max_scroll);
+                            }
+                        } else if lines > 0 {
                             self.model.content.scroll =
                                 self.model.content.scroll.saturating_sub(lines as usize);
                         } else {
@@ -837,7 +854,7 @@ impl EditorApp {
                         };
                         self.outliner_scroll = next.min(self.outliner_max_scroll);
                     }
-                    Panel::Profiler | Panel::Location | Panel::Story => {}
+                    Panel::Profiler | Panel::Location | Panel::Story | Panel::Dcc => {}
                 }
             }
         }
@@ -2932,6 +2949,7 @@ fn draw_panel(
             Panel::Location => draw_location_panel(ctx, content),
             Panel::Rigging => draw_rigging_panel(ctx, content),
             Panel::Story => draw_story_panel(ctx, content),
+            Panel::Dcc => draw_dcc_panel(ctx, content),
             Panel::Outliner => draw_outliner_panel(ctx, content),
             Panel::TimelineLog => draw_timeline_log_panel(ctx, content),
         }?;
@@ -2960,7 +2978,7 @@ struct TopBarLayout {
     search: Rect,
     commands: Rect,
     session: Rect,
-    workspaces: [Rect; 6],
+    workspaces: [Rect; 7],
     lang: Rect,
 }
 
@@ -2969,7 +2987,7 @@ fn empty_rect() -> Rect {
 }
 
 fn toolbar_label_width(label: &str) -> f32 {
-    compact_label_width(label, 8.5, 8.0, 28.0)
+    compact_label_width(label, 8.5, 5.0, 24.0)
 }
 
 fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
@@ -2983,83 +3001,175 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
         search: empty_rect(),
         commands: empty_rect(),
         session: empty_rect(),
-        workspaces: [empty_rect(); 6],
+        workspaces: [empty_rect(); 7],
         lang: empty_rect(),
     };
     if !window_width.is_finite() || window_width <= 1.0 {
         return layout;
     }
-    let s = lang.s();
-    let y = TOP_BAR_BUTTON_Y;
-    let h = TOP_BAR_BUTTON_HEIGHT;
+    let strings = lang.s();
+    let top_y = TOP_BAR_BUTTON_Y;
+    let button_height = TOP_BAR_BUTTON_HEIGHT;
     let margin = 8.0_f32.min(window_width * 0.25);
-    let gap = 3.0;
+    let gap = 2.0;
     let brand_w =
-        compact_label_width("3Tone", 13.0, 4.0, 38.0).min((window_width - margin).max(0.0));
-    let brand = make_rect(margin, y, margin + brand_w, y + h, empty_rect());
+        compact_label_width("3Tone", 13.0, 3.0, 32.0).min((window_width - margin).max(0.0));
+    let brand = make_rect(
+        margin,
+        top_y,
+        margin + brand_w,
+        top_y + button_height,
+        empty_rect(),
+    );
     layout.brand = brand;
 
-    let save_w = toolbar_label_width(s.cmd_save);
-    let undo_w = toolbar_label_width(s.cmd_undo);
-    let redo_w = toolbar_label_width(s.cmd_redo);
-    let run_w = toolbar_label_width(s.cmd_run);
-    let search_w = toolbar_label_width(s.tb_search);
-    let commands_w = toolbar_label_width(s.tb_commands);
-    let session_w = toolbar_label_width(s.tb_session);
+    let save_w = toolbar_label_width(strings.cmd_save);
+    let undo_w = toolbar_label_width(strings.cmd_undo);
+    let redo_w = toolbar_label_width(strings.cmd_redo);
+    let run_w = toolbar_label_width(strings.cmd_run);
+    let search_w = toolbar_label_width(strings.tb_search);
+    let commands_w = toolbar_label_width(strings.tb_commands);
+    let session_w = toolbar_label_width(strings.tb_session);
     let lang_label = if lang == Lang::Ru {
-        s.lang_button_ru
+        strings.lang_button_ru
     } else {
-        s.lang_button_en
+        strings.lang_button_en
     };
     let lang_w = toolbar_label_width(lang_label);
     let actions_total =
         save_w + undo_w + redo_w + run_w + search_w + commands_w + session_w + gap * 6.0;
-    let ws_widths: [f32; 6] =
-        Workspace::ALL.map(|workspace| compact_label_width(workspace.label(lang), 8.5, 8.0, 28.0));
-    let ws_total: f32 = ws_widths.iter().sum::<f32>() + gap * 5.0;
+    let ws_widths: [f32; 7] =
+        Workspace::ALL.map(|workspace| compact_label_width(workspace.label(lang), 7.8, 4.0, 20.0));
+    let ws_total: f32 = ws_widths.iter().sum::<f32>() + gap * 6.0;
     let fixed_without_project =
         brand.max.x + gap + gap + actions_total + 8.0 + ws_total + gap + lang_w + margin;
-    let rich_required = fixed_without_project + 56.0;
+    let rich_required = fixed_without_project + 48.0;
     let limit = window_width - margin;
 
     if window_width >= rich_required {
-        let project_w = (window_width - fixed_without_project).clamp(56.0, 220.0);
-        let mut x = brand.max.x + gap;
-        layout.project = make_rect(x, y, x + project_w, y + h, empty_rect());
-        x += project_w + gap;
-        layout.save = make_rect(x, y, x + save_w, y + h, empty_rect());
-        x += save_w + gap;
-        layout.undo = make_rect(x, y, x + undo_w, y + h, empty_rect());
-        x += undo_w + gap;
-        layout.redo = make_rect(x, y, x + redo_w, y + h, empty_rect());
-        x += redo_w + gap;
-        layout.run = make_rect(x, y, x + run_w, y + h, empty_rect());
-        x += run_w + gap;
-        layout.search = make_rect(x, y, x + search_w, y + h, empty_rect());
-        x += search_w + gap;
-        layout.commands = make_rect(x, y, x + commands_w, y + h, empty_rect());
-        x += commands_w + gap;
-        layout.session = make_rect(x, y, x + session_w, y + h, empty_rect());
-        let actions_end = x + session_w;
+        let project_w = (window_width - fixed_without_project).clamp(48.0, 220.0);
+        let mut cursor_x = brand.max.x + gap;
+        layout.project = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + project_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += project_w + gap;
+        layout.save = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + save_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += save_w + gap;
+        layout.undo = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + undo_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += undo_w + gap;
+        layout.redo = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + redo_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += redo_w + gap;
+        layout.run = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + run_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += run_w + gap;
+        layout.search = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + search_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += search_w + gap;
+        layout.commands = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + commands_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += commands_w + gap;
+        layout.session = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + session_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        let actions_end = cursor_x + session_w;
         let lang_x = window_width - margin - lang_w;
         let region_start = actions_end + 8.0;
         let region_end = lang_x - gap;
         let ws_region = (region_end - region_start).max(0.0);
-        if ws_region + 0.05 >= ws_total && lang_x >= actions_end + 8.0 {
-            let mut x = region_start + (ws_region - ws_total).max(0.0) * 0.5;
+        if ws_region > 0.0 && lang_x >= actions_end + 8.0 {
+            let scale = if ws_total > 0.0 {
+                (ws_region / ws_total).min(1.0)
+            } else {
+                1.0
+            };
+            let scaled_gap = gap * scale;
+            let scaled_total: f32 =
+                ws_widths.iter().map(|width| width * scale).sum::<f32>() + scaled_gap * 6.0;
+            let mut cursor_x = region_start + (ws_region - scaled_total).max(0.0) * 0.5;
             for (index, width) in ws_widths.iter().enumerate() {
-                layout.workspaces[index] = make_rect(x, y, x + *width, y + h, empty_rect());
-                x += *width + gap;
+                let scaled_width = (width * scale).max(1.0);
+                layout.workspaces[index] = make_rect(
+                    cursor_x,
+                    top_y,
+                    cursor_x + scaled_width,
+                    top_y + button_height,
+                    empty_rect(),
+                );
+                cursor_x += scaled_width + scaled_gap;
             }
-            layout.lang = make_rect(lang_x, y, lang_x + lang_w, y + h, empty_rect());
+            layout.lang = make_rect(
+                lang_x,
+                top_y,
+                lang_x + lang_w,
+                top_y + button_height,
+                empty_rect(),
+            );
         } else {
-            layout.lang = make_rect(lang_x, y, lang_x + lang_w, y + h, empty_rect());
+            layout.lang = make_rect(
+                lang_x,
+                top_y,
+                lang_x + lang_w,
+                top_y + button_height,
+                empty_rect(),
+            );
         }
         return layout;
     }
 
     // Narrow fallback: keep brand and place controls left-to-right while they fit.
-    let mut x = brand.max.x + gap;
+    let mut cursor_x = brand.max.x + gap;
+    let project_w = (limit - cursor_x - actions_total - lang_w - gap * 2.0).clamp(24.0, 120.0);
+    if cursor_x + project_w <= limit + 0.01 {
+        layout.project = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + project_w,
+            top_y + button_height,
+            empty_rect(),
+        );
+        cursor_x += project_w + gap;
+    }
     let slots: [(&mut Rect, f32); 7] = [
         (&mut layout.save, save_w),
         (&mut layout.undo, undo_w),
@@ -3070,13 +3180,25 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
         (&mut layout.session, session_w),
     ];
     for (slot, width) in slots {
-        if x + width <= limit + 0.01 {
-            *slot = make_rect(x, y, x + width, y + h, empty_rect());
-            x += width + gap;
+        if cursor_x + width <= limit + 0.01 {
+            *slot = make_rect(
+                cursor_x,
+                top_y,
+                cursor_x + width,
+                top_y + button_height,
+                empty_rect(),
+            );
+            cursor_x += width + gap;
         }
     }
-    if x + lang_w <= limit + 0.01 {
-        layout.lang = make_rect(x, y, x + lang_w, y + h, empty_rect());
+    if cursor_x + lang_w <= limit + 0.01 {
+        layout.lang = make_rect(
+            cursor_x,
+            top_y,
+            cursor_x + lang_w,
+            top_y + button_height,
+            empty_rect(),
+        );
     }
     layout
 }
@@ -6660,6 +6782,150 @@ fn draw_assets_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<
     let text_color = theme.colors.text;
     let muted = theme.colors.text_muted;
     let accent = theme.colors.accent;
+
+    // Manifest entry details (T-317b)
+    y = inspector_section(ui, text, ppp, &theme, s.assets_title, x, y, right)?;
+    let selected_asset = model.asset_browser.selected_entry().cloned();
+    if let Some(entry) = selected_asset {
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.assets_id, entry.id),
+            x,
+            y,
+            right,
+            11.0,
+            accent,
+        )?;
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.assets_kind, entry.kind.as_str()),
+            x,
+            y,
+            right,
+            10.5,
+            text_color,
+        )?;
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.assets_path, entry.path),
+            x,
+            y,
+            right,
+            10.5,
+            text_color,
+        )?;
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.assets_size, entry.size),
+            x,
+            y,
+            right,
+            10.5,
+            muted,
+        )?;
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.assets_hash, entry.content_hash),
+            x,
+            y,
+            right,
+            10.0,
+            muted,
+        )?;
+        let deps = if entry.dependencies.is_empty() {
+            "-".to_owned()
+        } else {
+            entry
+                .dependencies
+                .iter()
+                .map(|d| d.as_str().to_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.assets_deps, deps),
+            x,
+            y,
+            right,
+            10.0,
+            muted,
+        )?;
+        let imported = entry
+            .imported_from
+            .clone()
+            .unwrap_or_else(|| "-".to_owned());
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.assets_imported_from, imported),
+            x,
+            y,
+            right,
+            10.0,
+            muted,
+        )?;
+        y += 4.0;
+    } else {
+        y = inspector_line(ui, text, ppp, s.assets_none, x, y, right, 10.5, muted)?;
+    }
+    let manifest_path = crate::assets_ui::AssetBrowserState::manifest_path(&model.project_dir);
+    y = inspector_line(
+        ui,
+        text,
+        ppp,
+        &format!("{}: {}", s.assets_manifest_path, manifest_path.display()),
+        x,
+        y,
+        right,
+        10.0,
+        muted,
+    )?;
+    let counters = format!(
+        "{}: {} · {}: {}",
+        s.assets_entries,
+        model.asset_browser.manifest.entries.len(),
+        s.assets_bytes,
+        model.asset_browser.total_bytes()
+    );
+    y = inspector_line(ui, text, ppp, &counters, x, y, right, 10.0, muted)?;
+    let status = if model.asset_browser.status.is_empty() {
+        s.status_ready.to_string()
+    } else {
+        model.asset_browser.status.clone()
+    };
+    let status_color = if model.asset_browser.last_error.is_some() {
+        theme.colors.danger
+    } else {
+        muted
+    };
+    y = inspector_line(
+        ui,
+        text,
+        ppp,
+        &format!("{}: {}", s.assets_status, status),
+        x,
+        y,
+        right,
+        10.0,
+        status_color,
+    )?;
+    y += 6.0;
+
+    // Existing content-browser summary (kept)
     y = inspector_section(
         ui,
         text,
@@ -7281,7 +7547,8 @@ fn draw_scene_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(
             crate::model::WorkspaceContext::World
             | crate::model::WorkspaceContext::Graph
             | crate::model::WorkspaceContext::Assets
-            | crate::model::WorkspaceContext::Diagnostics => {
+            | crate::model::WorkspaceContext::Diagnostics
+            | crate::model::WorkspaceContext::Dcc => {
                 y = inspector_section(ui, text, ppp, &theme, s.inspector_scene_data, x, y, right)?;
                 let mut lines = vec![
                     format!(
@@ -8743,6 +9010,9 @@ fn draw_console_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
 }
 
 fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    if ctx.model.workspace == crate::model::Workspace::Assets {
+        return draw_asset_manifest_panel(ctx, content);
+    }
     let FrameCtx {
         ui,
         text,
@@ -8902,6 +9172,312 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         let thumb = make_rect(track.min.x, thumb_y, track.max.x, thumb_y + thumb_h, track);
         fill_rect(ui, ppp, thumb, theme.colors.accent)?;
     }
+    Ok(())
+}
+
+fn draw_asset_manifest_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+
+    let mut x = content.min.x + 8.0;
+    let y = content.min.y + 5.0;
+    let btn_h = 22.0;
+    let gap = 6.0;
+    let buttons: [(&str, &str); 5] = [
+        ("assets.refresh", s.assets_refresh),
+        ("assets.validate", s.assets_validate),
+        ("assets.save", s.assets_save),
+        ("assets.reimport", s.assets_reimport),
+        ("assets.import", s.assets_import),
+    ];
+    for (id, label) in buttons {
+        let w = (approx_text_width(label, 10.5) + 16.0).max(72.0);
+        let rect = make_rect(x, y, (x + w).min(content.max.x - 8.0), y + btn_h, content);
+        if rect.width() > 0.0
+            && ui_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                id,
+                rect,
+                label,
+                true,
+                theme.colors.text,
+            )?
+        {
+            match id {
+                "assets.refresh" => crate::assets_ui::refresh_assets(ctx.model),
+                "assets.validate" => crate::assets_ui::validate_assets(ctx.model),
+                "assets.save" => crate::assets_ui::save_assets_manifest(ctx.model),
+                "assets.reimport" => crate::assets_ui::reimport_assets(ctx.model),
+                "assets.import" => crate::assets_ui::import_asset_source(ctx.model),
+                _ => {}
+            }
+        }
+        x += w + gap;
+        if x > content.max.x - 120.0 {
+            // wrap not needed usually; keep simple
+        }
+    }
+
+    // Second row: source controls
+    let y2 = y + btn_h + 6.0;
+    let take_rect = make_rect(
+        content.min.x + 8.0,
+        y2,
+        content.min.x + 146.0,
+        y2 + btn_h,
+        content,
+    );
+    let clear_rect = make_rect(
+        content.min.x + 152.0,
+        y2,
+        content.min.x + 226.0,
+        y2 + btn_h,
+        content,
+    );
+    let over_rect = make_rect(
+        content.min.x + 232.0,
+        y2,
+        content.min.x + 340.0,
+        y2 + btn_h,
+        content,
+    );
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "assets.take_source",
+        take_rect,
+        s.assets_take_source,
+        true,
+        theme.colors.text,
+    )? {
+        crate::assets_ui::use_selected_content_as_import_source(ctx.model);
+    }
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "assets.clear_source",
+        clear_rect,
+        s.assets_clear_source,
+        true,
+        theme.colors.text,
+    )? {
+        crate::assets_ui::clear_import_source(ctx.model);
+    }
+    let over_label = if ctx.model.asset_browser.import_overwrite {
+        format!("{}: {}", s.assets_overwrite, s.yes)
+    } else {
+        format!("{}: {}", s.assets_overwrite, s.no)
+    };
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "assets.overwrite",
+        over_rect,
+        &over_label,
+        true,
+        theme.colors.text,
+    )? {
+        crate::assets_ui::toggle_import_overwrite(ctx.model);
+    }
+
+    let source_line = format!(
+        "{}: {}",
+        s.assets_source,
+        if ctx.model.asset_browser.import_source.is_empty() {
+            s.assets_no_source
+        } else {
+            ctx.model.asset_browser.import_source.as_str()
+        }
+    );
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        &fit_text_with_ellipsis(&source_line, (content.width() - 360.0).max(40.0), 10.0),
+        content.min.x + 348.0,
+        y2 + 4.0,
+        10.0,
+        theme.colors.text_muted,
+    )?;
+
+    // Status / counters
+    let y3 = y2 + btn_h + 6.0;
+    let total_bytes = ctx.model.asset_browser.total_bytes();
+    let counters = format!(
+        "{}: {} · {}: {} · {}: {}",
+        s.assets_entries,
+        ctx.model.asset_browser.manifest.entries.len(),
+        s.assets_bytes,
+        total_bytes,
+        s.assets_manifest_path,
+        crate::assets_ui::AssetBrowserState::manifest_path(&ctx.model.project_dir).display()
+    );
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        &fit_text_with_ellipsis(&counters, content.width() - 16.0, 10.0),
+        content.min.x + 8.0,
+        y3,
+        10.0,
+        theme.colors.text_muted,
+    )?;
+
+    let status_color = if ctx.model.asset_browser.last_error.is_some() {
+        theme.colors.danger
+    } else {
+        theme.colors.text_muted
+    };
+    let status_text = if ctx.model.asset_browser.status.is_empty() {
+        s.status_ready.to_string()
+    } else {
+        ctx.model.asset_browser.status.clone()
+    };
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        &fit_text_with_ellipsis(&status_text, content.width() - 16.0, 10.0),
+        content.min.x + 8.0,
+        y3 + 14.0,
+        10.0,
+        status_color,
+    )?;
+
+    if let Some(plan) = ctx.model.asset_browser.last_reimport {
+        let plan_line = format!(
+            "{}: {}={}, {}={}, {}={}, {}={}",
+            s.assets_reimport,
+            s.assets_plan_changed,
+            plan.changed,
+            s.assets_plan_missing,
+            plan.missing,
+            s.assets_plan_added,
+            plan.added,
+            s.assets_plan_uptodate,
+            plan.up_to_date
+        );
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &fit_text_with_ellipsis(&plan_line, content.width() - 16.0, 10.0),
+            content.min.x + 8.0,
+            y3 + 28.0,
+            10.0,
+            theme.colors.text_muted,
+        )?;
+    }
+
+    let list_top = y3 + 44.0;
+    let list = make_rect(
+        content.min.x + 6.0,
+        list_top,
+        content.max.x - 8.0,
+        content.max.y - 6.0,
+        content,
+    );
+    if list.height() <= 1.0 || list.width() <= 1.0 {
+        return Ok(());
+    }
+
+    let entries: Vec<threetone::asset_pipeline::AssetEntry> = ctx
+        .model
+        .asset_browser
+        .visible_entries()
+        .into_iter()
+        .cloned()
+        .collect();
+    let row_h = 20.0;
+    let visible = ((list.height() / row_h).floor() as usize).max(1);
+    let max_scroll = entries.len().saturating_sub(visible);
+    if ctx.model.asset_browser.scroll > max_scroll {
+        ctx.model.asset_browser.scroll = max_scroll;
+    }
+    *ctx.content_max_scroll = max_scroll;
+    let start = ctx.model.asset_browser.scroll.min(entries.len());
+    let end = (start + visible).min(entries.len());
+    let selected = ctx.model.asset_browser.selected.clone();
+
+    for (row, entry) in entries[start..end].iter().enumerate() {
+        let row_rect = make_rect(
+            list.min.x,
+            list.min.y + row as f32 * row_h,
+            list.max.x,
+            list.min.y + (row as f32 + 1.0) * row_h - 1.0,
+            list,
+        );
+        let key = format!("assets.row.{row}.{start}");
+        let clicked = ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &key,
+            row_rect,
+            "",
+            true,
+            theme.colors.text,
+        )?;
+        let is_selected = selected.as_ref().is_some_and(|id| id == &entry.id);
+        if is_selected {
+            fill_rect(ctx.ui, ppp, row_rect, theme.colors.accent.with_alpha(56))?;
+            outline_rect(ctx.ui, ppp, row_rect, 1.0, theme.colors.accent)?;
+        }
+        if clicked {
+            crate::assets_ui::select_asset(ctx.model, Some(entry.id.clone()));
+        }
+        let hash = crate::assets_ui::short_hash(&entry.content_hash);
+        let label = format!(
+            "[{}] {}  {}  {}  d{}",
+            entry.kind.as_str(),
+            entry.path,
+            crate::model::human_bytes(lang, entry.size),
+            hash,
+            entry.dependencies.len()
+        );
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &fit_text_with_ellipsis(&label, row_rect.width() - 12.0, 10.5),
+            row_rect.min.x + 6.0,
+            row_rect.min.y + 3.0,
+            10.5,
+            theme.colors.text,
+        )?;
+    }
+
+    if max_scroll > 0 {
+        let track = make_rect(
+            content.max.x - 6.0,
+            list.min.y,
+            content.max.x - 3.0,
+            list.max.y,
+            content,
+        );
+        fill_rect(ctx.ui, ppp, track, theme.colors.background)?;
+        let fraction = (visible as f32 / entries.len().max(1) as f32).clamp(0.05, 1.0);
+        let thumb_h = (track.height() * fraction).max(14.0).min(track.height());
+        let position = if max_scroll == 0 {
+            0.0
+        } else {
+            ctx.model.asset_browser.scroll as f32 / max_scroll as f32
+        };
+        let thumb_y = track.min.y + (track.height() - thumb_h) * position.clamp(0.0, 1.0);
+        let thumb = make_rect(track.min.x, thumb_y, track.max.x, thumb_y + thumb_h, track);
+        fill_rect(ctx.ui, ppp, thumb, theme.colors.accent)?;
+    }
+
+    // store visible rows for mouse wheel? content_max_scroll is used by app; good enough.
+    let _ = start;
+    let _ = end;
     Ok(())
 }
 
@@ -10096,7 +10672,7 @@ mod tests {
                 assert!(layout.search.width() > 0.0);
                 assert!(layout.commands.width() > 0.0);
                 assert!(layout.lang.width() > 0.0);
-                assert_eq!(layout.workspaces.len(), 6);
+                assert_eq!(layout.workspaces.len(), Workspace::ALL.len());
                 assert!(layout.workspaces.iter().all(|rect| rect.width() > 0.0));
                 let mut ordered = vec![
                     layout.brand,
@@ -11345,6 +11921,404 @@ mod tests {
     }
 }
 
+fn draw_dcc_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let lang = model.lang;
+    let strings = lang.s();
+    let left = content.min.x + 8.0;
+    let right = content.max.x - 8.0;
+    let mut cursor_y = content.min.y + 6.0;
+    let accent = theme.colors.accent;
+    let text_color = theme.colors.text;
+    let muted = theme.colors.text_muted;
+    let err_color = Color::new(255, 120, 120, 255);
+    let button_h = 20.0;
+
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_title,
+        left,
+        cursor_y,
+        12.0,
+        accent,
+    )?;
+    cursor_y += 18.0;
+
+    // Primitive selector
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_primitive,
+        left,
+        cursor_y + 2.0,
+        10.0,
+        muted,
+    )?;
+    let mut px = left + 72.0;
+    for kind in crate::dcc::DccPrimitiveKind::ALL {
+        let label = kind.label(lang);
+        let w = (approx_text_width(label, 10.0) + 14.0).max(44.0);
+        if px + w > right {
+            px = left + 72.0;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(px, cursor_y, px + w, cursor_y + button_h, content);
+        let active = model.dcc.primitive == kind;
+        let key = format!("dcc.prim.{}", kind.id());
+        if ui_tinted_button(
+            ui,
+            text,
+            ppp,
+            &key,
+            rect,
+            label,
+            active,
+            accent.with_alpha(60),
+            text_color,
+            10.0,
+        )?
+        .0
+        {
+            model.dcc.primitive = kind;
+        }
+        px += w + 4.0;
+    }
+    cursor_y += button_h + 6.0;
+
+    // Create/Add/Save/Open row
+    let mut bx = left;
+    let actions: [(&str, &str); 4] = [
+        ("dcc.create", strings.dcc_create),
+        ("dcc.add", strings.dcc_add),
+        ("dcc.save", strings.dcc_save),
+        ("dcc.open", strings.dcc_open),
+    ];
+    for (key, label) in actions {
+        let w = (approx_text_width(label, 10.0) + 16.0).max(56.0);
+        if bx + w > right {
+            bx = left;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(bx, cursor_y, bx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "dcc.create" => match model.dcc.create_primitive(true, lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                "dcc.add" => match model.dcc.create_primitive(false, lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                "dcc.save" => match model.dcc.save_to_project(&model.project_dir, lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                        model.dirty = true;
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                "dcc.open" => match model.dcc.load_from_project(&model.project_dir, lang) {
+                    Ok(_) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                _ => {}
+            }
+        }
+        bx += w + 4.0;
+    }
+    cursor_y += button_h + 6.0;
+
+    // Edit ops row
+    let mut bx = left;
+    let ops: [(&str, &str); 7] = [
+        ("dcc.extrude", strings.dcc_extrude),
+        ("dcc.inset", strings.dcc_inset),
+        ("dcc.bevel", strings.dcc_bevel),
+        ("dcc.loop", strings.dcc_loop_cut),
+        ("dcc.weld", strings.dcc_weld),
+        ("dcc.flip", strings.dcc_flip),
+        ("dcc.normals", strings.dcc_normals),
+    ];
+    for (key, label) in ops {
+        let w = (approx_text_width(label, 10.0) + 14.0).max(48.0);
+        if bx + w > right {
+            bx = left;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(bx, cursor_y, bx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            let result = match key {
+                "dcc.extrude" => model.dcc.extrude_selected(lang),
+                "dcc.inset" => model.dcc.inset_selected(lang),
+                "dcc.bevel" => model.dcc.bevel_selected(lang),
+                "dcc.loop" => model.dcc.loop_cut_selected(lang),
+                "dcc.weld" => model.dcc.weld_selected(lang),
+                "dcc.flip" => model.dcc.flip_selected(lang),
+                "dcc.normals" => model.dcc.recalculate_normals(lang),
+                _ => Ok(()),
+            };
+            match result {
+                Ok(()) => {
+                    model.status.clone_from(&model.dcc.last_status);
+                }
+                Err(err) => {
+                    model.log_error(err.clone());
+                    model.status = err;
+                }
+            }
+        }
+        bx += w + 4.0;
+    }
+    cursor_y += button_h + 6.0;
+
+    // Undo/Redo/Validate row
+    let mut bx = left;
+    let ops2: [(&str, &str); 3] = [
+        ("dcc.undo", strings.dcc_undo),
+        ("dcc.redo", strings.dcc_redo),
+        ("dcc.validate", strings.dcc_validate),
+    ];
+    for (key, label) in ops2 {
+        let w = (approx_text_width(label, 10.0) + 16.0).max(56.0);
+        if bx + w > right {
+            bx = left;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(bx, cursor_y, bx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            let result = match key {
+                "dcc.undo" => model.dcc.undo(lang),
+                "dcc.redo" => model.dcc.redo(lang),
+                "dcc.validate" => model.dcc.validate(lang),
+                _ => Ok(()),
+            };
+            match result {
+                Ok(()) => {
+                    model.log_info(model.dcc.last_status.clone());
+                    model.status.clone_from(&model.dcc.last_status);
+                }
+                Err(err) => {
+                    model.log_error(err.clone());
+                    model.status = err;
+                }
+            }
+        }
+        bx += w + 4.0;
+    }
+    cursor_y += button_h + 8.0;
+
+    // Stats
+    let stats_line = match model.dcc.stats() {
+        Some(stats) => {
+            let bounds = match (stats.bounds_min, stats.bounds_max) {
+                (Some(a), Some(b)) => format!(
+                    "[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}]",
+                    a[0], a[1], a[2], b[0], b[1], b[2]
+                ),
+                _ => "-".to_owned(),
+            };
+            let centroid = match stats.centroid {
+                Some(c) => format!("[{:.2},{:.2},{:.2}]", c[0], c[1], c[2]),
+                None => "-".to_owned(),
+            };
+            format!(
+                "{}: {}={} {}={} {}={} | {}: {} | {}: {}",
+                strings.dcc_stats,
+                strings.dcc_vertices,
+                stats.vertex_count,
+                strings.dcc_edges,
+                stats.edge_count,
+                strings.dcc_faces,
+                stats.face_count,
+                strings.dcc_bounds,
+                bounds,
+                strings.dcc_centroid,
+                centroid,
+            )
+        }
+        None => format!("{}: {}", strings.dcc_stats, strings.dcc_no_mesh),
+    };
+    draw_text(ui, text, ppp, &stats_line, left, cursor_y, 10.0, muted)?;
+    cursor_y += 16.0;
+
+    // Status / error
+    let status_color = if model.dcc.last_error.is_some() {
+        err_color
+    } else {
+        text_color
+    };
+    let status = if model.dcc.last_status.is_empty() {
+        strings.dcc_ready
+    } else {
+        model.dcc.last_status.as_str()
+    };
+    draw_text(ui, text, ppp, status, left, cursor_y, 10.0, status_color)?;
+    cursor_y += 18.0;
+
+    // Preview area
+    let preview_top = cursor_y;
+    let preview_bottom = content.max.y - 8.0;
+    let preview_left = left;
+    let preview_right = right;
+    if preview_bottom - preview_top > 40.0 && preview_right - preview_left > 40.0 {
+        let preview_rect = make_rect(
+            preview_left,
+            preview_top,
+            preview_right,
+            preview_bottom,
+            content,
+        );
+        fill_rect(ui, ppp, preview_rect, Color::new(18, 22, 28, 255))?;
+        // Border
+        draw_line_segment(
+            ui,
+            ppp,
+            Vec2::new(preview_rect.min.x, preview_rect.min.y),
+            Vec2::new(preview_rect.max.x, preview_rect.min.y),
+            1.0,
+            theme.colors.border,
+        )?;
+        draw_line_segment(
+            ui,
+            ppp,
+            Vec2::new(preview_rect.max.x, preview_rect.min.y),
+            Vec2::new(preview_rect.max.x, preview_rect.max.y),
+            1.0,
+            theme.colors.border,
+        )?;
+        draw_line_segment(
+            ui,
+            ppp,
+            Vec2::new(preview_rect.max.x, preview_rect.max.y),
+            Vec2::new(preview_rect.min.x, preview_rect.max.y),
+            1.0,
+            theme.colors.border,
+        )?;
+        draw_line_segment(
+            ui,
+            ppp,
+            Vec2::new(preview_rect.min.x, preview_rect.max.y),
+            Vec2::new(preview_rect.min.x, preview_rect.min.y),
+            1.0,
+            theme.colors.border,
+        )?;
+
+        // Simple preview controls (rotate/zoom) via buttons in corner
+        let small_h = 18.0;
+        let mut cx = preview_left + 6.0;
+        let cy = preview_top + 6.0;
+        let ctrl_buttons: [(&str, &str); 5] = [
+            ("dcc.rot_l", "<"),
+            ("dcc.rot_r", ">"),
+            ("dcc.rot_u", "^"),
+            ("dcc.rot_d", "v"),
+            ("dcc.zoom_in", "+"),
+        ];
+        for (key, label) in ctrl_buttons {
+            let w = 22.0;
+            let r = make_rect(cx, cy, cx + w, cy + small_h, preview_rect);
+            if ui_button(ui, text, ppp, key, r, label, true, text_color)? {
+                match key {
+                    "dcc.rot_l" => model.dcc.rotate_preview(-0.2, 0.0),
+                    "dcc.rot_r" => model.dcc.rotate_preview(0.2, 0.0),
+                    "dcc.rot_u" => model.dcc.rotate_preview(0.0, -0.15),
+                    "dcc.rot_d" => model.dcc.rotate_preview(0.0, 0.15),
+                    "dcc.zoom_in" => model.dcc.zoom_preview(1.1),
+                    _ => {}
+                }
+            }
+            cx += w + 2.0;
+        }
+        // zoom out
+        let r = make_rect(cx, cy, cx + 22.0, cy + small_h, preview_rect);
+        if ui_button(ui, text, ppp, "dcc.zoom_out", r, "-", true, text_color)? {
+            model.dcc.zoom_preview(1.0 / 1.1);
+        }
+
+        let preview = crate::dcc::build_mesh_preview(
+            &model.dcc.document,
+            model.dcc.preview_yaw,
+            model.dcc.preview_pitch,
+            model.dcc.preview_zoom,
+        );
+        let cxp = (preview_left + preview_right) * 0.5;
+        let cyp = (preview_top + preview_bottom) * 0.5 + 8.0;
+        let scale =
+            ((preview_right - preview_left).min(preview_bottom - preview_top) * 0.38).max(10.0);
+
+        // Wireframe preview (edges + points)
+
+        // Draw edges
+        let edge_color = Color::new(180, 210, 255, 220);
+        for (a, b) in &preview.edges {
+            if *a >= preview.points.len() || *b >= preview.points.len() {
+                continue;
+            }
+            let pa = preview.points[*a];
+            let pb = preview.points[*b];
+            let p0 = Vec2::new(cxp + pa.x * scale, cyp + pa.y * scale);
+            let p1 = Vec2::new(cxp + pb.x * scale, cyp + pb.y * scale);
+            draw_line_segment(ui, ppp, p0, p1, 1.0, edge_color)?;
+        }
+
+        // Draw vertex points
+        for p in &preview.points {
+            let shade = ((0.7 + p.depth * 0.25).clamp(0.2, 1.0) * 255.0) as u8;
+            let pt_color = Color::new(shade, (u16::from(shade) * 220 / 255) as u8, 120, 230);
+            let pxp = cxp + p.x * scale;
+            let pyp = cyp + p.y * scale;
+            let r = make_rect(pxp - 1.5, pyp - 1.5, pxp + 1.5, pyp + 1.5, preview_rect);
+            fill_rect(ui, ppp, r, pt_color)?;
+        }
+
+        // Label
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.dcc_preview,
+            preview_left + 6.0,
+            preview_bottom - 18.0,
+            10.0,
+            muted,
+        )?;
+    }
+
+    Ok(())
+}
 fn draw_story_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     let FrameCtx {
         ui,

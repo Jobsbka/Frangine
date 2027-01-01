@@ -109,7 +109,9 @@
 )]
 
 mod app;
+mod assets_ui;
 mod command_history;
+mod dcc;
 mod lang;
 mod location;
 mod location_scene;
@@ -124,14 +126,15 @@ mod viewport;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use threetone::collab::{SessionInvite, SessionToken};
 use threetone::input::{InputEvent, InputState};
 use threetone::native::with_context_renderer;
 use threetone::platform::{platform, Platform};
 
 use app::{default_project_dir, resolve_content_dir, EditorApp};
 use session::{
-    validate_host_addr, validate_host_port, validate_session_name, SessionArgs, SessionLaunch,
-    DEFAULT_SESSION_PORT,
+    validate_host_addr, validate_host_port, validate_session_name, SessionArgs, SessionError,
+    SessionLaunch, DEFAULT_SESSION_PORT,
 };
 
 const WINDOW_TITLE: &str = "3Tone Редактор — EDITOR-001";
@@ -152,18 +155,45 @@ fn parse_session_port(text: &str) -> Result<u16, String> {
     validate_host_port(port).map_err(|error| error.localized(lang::Lang::Ru))
 }
 
-fn parse_session_join(text: &str) -> Result<std::net::SocketAddr, String> {
+fn parse_session_token(text: &str) -> Result<SessionToken, String> {
     if text.is_empty() {
-        return Err("адрес --session-join пуст".to_string());
+        return Err("Аргумент --session-token пуст".to_string());
+    }
+    text.parse::<SessionToken>()
+        .map_err(|error| SessionError::from(error).localized(lang::Lang::Ru))
+}
+
+fn parse_session_join(
+    text: &str,
+    existing_token: Option<SessionToken>,
+) -> Result<(std::net::SocketAddr, Option<SessionToken>), String> {
+    if text.is_empty() {
+        return Err("Аргумент --session-join пуст".to_string());
+    }
+    if text.contains('#') {
+        let invite = SessionInvite::parse(text)
+            .map_err(|error| SessionError::from(error).localized(lang::Lang::Ru))?;
+        validate_host_addr(invite.addr).map_err(|error| error.localized(lang::Lang::Ru))?;
+        if let Some(existing) = existing_token {
+            if existing != invite.token {
+                return Err(
+                    "Конфликт токенов сессии: --session-join содержит invite-токен, но уже задан другой --session-token"
+                        .to_string(),
+                );
+            }
+        }
+        return Ok((invite.addr, Some(invite.token)));
     }
     let addr: std::net::SocketAddr = text
         .parse()
-        .map_err(|_| format!("некорректный адрес хоста сессии: {text}"))?;
-    validate_host_addr(addr).map_err(|error| error.localized(lang::Lang::Ru))
+        .map_err(|_| format!("Некорректный адрес хоста сессии: {text}"))?;
+    validate_host_addr(addr).map_err(|error| error.localized(lang::Lang::Ru))?;
+    Ok((addr, None))
 }
 
 /// Parse editor CLI arguments: `--project`, `--session-host [port]`,
-/// `--session-join <ip:port>`, `--session-name <name>`.
+/// `--session-join <ip:port|invite>`, `--session-name <name>`,
+/// `--session-token <32-hex>`.
 fn parse_editor_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<EditorArgs, String> {
@@ -175,30 +205,29 @@ fn parse_editor_args(
         let text = arg.to_string_lossy().into_owned();
         if text == "--project" {
             if parsed.project.is_some() {
-                return Err("аргумент --project указан более одного раза".to_string());
+                return Err("Аргумент --project указан больше одного раза".to_string());
             }
             let Some(value) = iter.next() else {
                 return Err(
-                    "аргумент --project требует путь к директории проекта или project.ogon"
-                        .to_string(),
+                    "Аргумент --project требует путь к директории или project.ogon".to_string(),
                 );
             };
             if value.is_empty() {
-                return Err("путь проекта в --project пуст".to_string());
+                return Err("Путь проекта в --project пуст".to_string());
             }
             parsed.project = Some(PathBuf::from(value));
         } else if let Some(value) = text.strip_prefix("--project=") {
             if parsed.project.is_some() {
-                return Err("аргумент --project указан более одного раза".to_string());
+                return Err("Аргумент --project указан больше одного раза".to_string());
             }
             if value.is_empty() {
-                return Err("путь проекта в --project пуст".to_string());
+                return Err("Путь проекта в --project пуст".to_string());
             }
             parsed.project = Some(PathBuf::from(value));
         } else if text == "--session-host" {
             if host_port.is_some() || join_addr.is_some() {
                 return Err(
-                    "аргументы --session-host и --session-join взаимоисключающие".to_string(),
+                    "Аргументы --session-host и --session-join взаимоисключающи".to_string()
                 );
             }
             let mut port = DEFAULT_SESSION_PORT;
@@ -209,7 +238,7 @@ fn parse_editor_args(
                         .next()
                         .map(|value| value.to_string_lossy().into_owned());
                     let Some(next_value) = next_value else {
-                        return Err("не удалось прочитать порт --session-host".to_string());
+                        return Err("Не удалось прочитать порт --session-host".to_string());
                     };
                     port = parse_session_port(&next_value)?;
                 }
@@ -218,37 +247,73 @@ fn parse_editor_args(
         } else if let Some(value) = text.strip_prefix("--session-host=") {
             if host_port.is_some() || join_addr.is_some() {
                 return Err(
-                    "аргументы --session-host и --session-join взаимоисключающие".to_string(),
+                    "Аргументы --session-host и --session-join взаимоисключающи".to_string()
                 );
             }
             if value.is_empty() {
-                return Err("порт --session-host пуст".to_string());
+                return Err("Порт --session-host пуст".to_string());
             }
             host_port = Some(parse_session_port(value)?);
         } else if text == "--session-join" {
             if host_port.is_some() || join_addr.is_some() {
                 return Err(
-                    "аргументы --session-host и --session-join взаимоисключающие".to_string(),
+                    "Аргументы --session-host и --session-join взаимоисключающи".to_string()
                 );
             }
             let Some(value) = iter.next() else {
-                return Err("аргумент --session-join требует адрес <ip:port>".to_string());
+                return Err("Аргумент --session-join требует адрес <ip:port>".to_string());
             };
             let value_text = value.to_string_lossy().into_owned();
-            join_addr = Some(parse_session_join(&value_text)?);
+            let (addr, token) = parse_session_join(&value_text, parsed.session.session_token)?;
+            join_addr = Some(addr);
+            if let Some(token) = token {
+                parsed.session.session_token = Some(token);
+            }
         } else if let Some(value) = text.strip_prefix("--session-join=") {
             if host_port.is_some() || join_addr.is_some() {
                 return Err(
-                    "аргументы --session-host и --session-join взаимоисключающие".to_string(),
+                    "Аргументы --session-host и --session-join взаимоисключающи".to_string()
                 );
             }
-            join_addr = Some(parse_session_join(value)?);
+            let (addr, token) = parse_session_join(value, parsed.session.session_token)?;
+            join_addr = Some(addr);
+            if let Some(token) = token {
+                parsed.session.session_token = Some(token);
+            }
+        } else if text == "--session-token" {
+            let Some(value) = iter.next() else {
+                return Err("Аргумент --session-token требует 32-символьный hex-токен".to_string());
+            };
+            let value_text = value.to_string_lossy().into_owned();
+            let token = parse_session_token(&value_text)?;
+            if let Some(existing) = parsed.session.session_token {
+                if existing != token {
+                    return Err(
+                        "Конфликт токенов сессии: --session-token не совпадает с invite"
+                            .to_string(),
+                    );
+                }
+            } else {
+                parsed.session.session_token = Some(token);
+            }
+        } else if let Some(value) = text.strip_prefix("--session-token=") {
+            let token = parse_session_token(value)?;
+            if let Some(existing) = parsed.session.session_token {
+                if existing != token {
+                    return Err(
+                        "Конфликт токенов сессии: --session-token не совпадает с invite"
+                            .to_string(),
+                    );
+                }
+            } else {
+                parsed.session.session_token = Some(token);
+            }
         } else if text == "--session-name" {
             if parsed.session.name.is_some() {
-                return Err("аргумент --session-name указан более одного раза".to_string());
+                return Err("Аргумент --session-name указан больше одного раза".to_string());
             }
             let Some(value) = iter.next() else {
-                return Err("аргумент --session-name требует имя участника".to_string());
+                return Err("Аргумент --session-name требует имя участника".to_string());
             };
             let value_text = value.to_string_lossy().into_owned();
             let name = validate_session_name(&value_text, lang::Lang::Ru)
@@ -256,17 +321,17 @@ fn parse_editor_args(
             parsed.session.name = Some(name);
         } else if let Some(value) = text.strip_prefix("--session-name=") {
             if parsed.session.name.is_some() {
-                return Err("аргумент --session-name указан более одного раза".to_string());
+                return Err("Аргумент --session-name указан больше одного раза".to_string());
             }
             let name = validate_session_name(value, lang::Lang::Ru)
                 .map_err(|error| error.localized(lang::Lang::Ru))?;
             parsed.session.name = Some(name);
         } else {
-            return Err(format!("неизвестный аргумент редактора: {text}"));
+            return Err(format!("Неизвестный аргумент редактора: {text}"));
         }
     }
     if host_port.is_some() && join_addr.is_some() {
-        return Err("аргументы --session-host и --session-join взаимоисключающие".to_string());
+        return Err("Аргументы --session-host и --session-join взаимоисключающи".to_string());
     }
     if let Some(port) = host_port {
         parsed.session.launch = Some(SessionLaunch::Host { port });
@@ -275,7 +340,6 @@ fn parse_editor_args(
     }
     Ok(parsed)
 }
-
 fn window_title_for_session(base: &str, session: &SessionArgs) -> String {
     match session.launch {
         Some(SessionLaunch::Host { port }) => {
@@ -482,6 +546,108 @@ mod tests {
         );
         let title = window_title_for_session(WINDOW_TITLE, &host_port.session);
         assert!(title.contains("3Tone") && title.contains("47900"));
+    }
+
+    #[test]
+    fn session_token_and_invite_arguments_parse_and_validate() {
+        use std::ffi::OsString;
+        let token = "0123456789abcdef0123456789abcdef"
+            .parse::<SessionToken>()
+            .unwrap();
+        let other = "ffffffffffffffffffffffffffffffff"
+            .parse::<SessionToken>()
+            .unwrap();
+
+        let host = parse_editor_args([
+            OsString::from("--session-host"),
+            OsString::from("47900"),
+            OsString::from("--session-token"),
+            OsString::from("0123456789abcdef0123456789abcdef"),
+        ])
+        .unwrap();
+        assert_eq!(
+            host.session.launch,
+            Some(SessionLaunch::Host { port: 47900 })
+        );
+        assert_eq!(host.session.session_token, Some(token));
+
+        let host_eq = parse_editor_args([
+            OsString::from("--session-host=47901"),
+            OsString::from("--session-token=0123456789abcdef0123456789abcdef"),
+        ])
+        .unwrap();
+        assert_eq!(
+            host_eq.session.launch,
+            Some(SessionLaunch::Host { port: 47901 })
+        );
+        assert_eq!(host_eq.session.session_token, Some(token));
+
+        let join = parse_editor_args([
+            OsString::from("--session-join"),
+            OsString::from("192.168.1.5:47800"),
+            OsString::from("--session-token"),
+            OsString::from("0123456789abcdef0123456789abcdef"),
+        ])
+        .unwrap();
+        assert_eq!(
+            join.session.launch,
+            Some(SessionLaunch::Join {
+                host: "192.168.1.5:47800".parse().unwrap()
+            })
+        );
+        assert_eq!(join.session.session_token, Some(token));
+
+        let invite = parse_editor_args([OsString::from(
+            "--session-join=192.168.1.5:47800#0123456789abcdef0123456789abcdef",
+        )])
+        .unwrap();
+        assert_eq!(
+            invite.session.launch,
+            Some(SessionLaunch::Join {
+                host: "192.168.1.5:47800".parse().unwrap()
+            })
+        );
+        assert_eq!(invite.session.session_token, Some(token));
+
+        let invite_then_same_token = parse_editor_args([
+            OsString::from("--session-join=192.168.1.5:47800#0123456789abcdef0123456789abcdef"),
+            OsString::from("--session-token=0123456789abcdef0123456789abcdef"),
+        ])
+        .unwrap();
+        assert_eq!(invite_then_same_token.session.session_token, Some(token));
+
+        let token_then_same_invite = parse_editor_args([
+            OsString::from("--session-token=0123456789abcdef0123456789abcdef"),
+            OsString::from("--session-join=192.168.1.5:47800#0123456789abcdef0123456789abcdef"),
+        ])
+        .unwrap();
+        assert_eq!(token_then_same_invite.session.session_token, Some(token));
+
+        let conflict = parse_editor_args([
+            OsString::from("--session-join=192.168.1.5:47800#0123456789abcdef0123456789abcdef"),
+            OsString::from("--session-token=ffffffffffffffffffffffffffffffff"),
+        ])
+        .unwrap_err();
+        assert!(conflict.contains("Конфликт токенов"));
+
+        let conflict2 = parse_editor_args([
+            OsString::from("--session-token=ffffffffffffffffffffffffffffffff"),
+            OsString::from("--session-join=192.168.1.5:47800#0123456789abcdef0123456789abcdef"),
+        ])
+        .unwrap_err();
+        assert!(conflict2.contains("Конфликт токенов"));
+        assert_ne!(token, other);
+
+        assert!(
+            parse_editor_args([OsString::from("--session-token"), OsString::from("not-hex"),])
+                .is_err()
+        );
+        assert!(parse_editor_args([OsString::from("--session-token=")]).is_err());
+        assert!(parse_editor_args([OsString::from("--session-token=abc")]).is_err());
+        assert!(
+            parse_editor_args([OsString::from("--session-join=192.168.1.5:47800#bad-token")])
+                .is_err()
+        );
     }
 
     #[test]

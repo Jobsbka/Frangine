@@ -27,7 +27,7 @@ use threetone::native_asset::NativeAsset;
 use threetone::native_scene::NativeScene;
 use threetone::ogon::OgonDocument;
 use threetone::ogon_graph;
-use threetone::pack::{PackKind, PackReader, PackWriter};
+use threetone::pack::{cook_project, PackKind, PackReader, PackWriter};
 use threetone::platform::{platform, Platform};
 use threetone::profile::FrameProfiler;
 use threetone::render::{DrawCommand, Renderer};
@@ -94,6 +94,7 @@ fn help_text() -> String {
   import-mesh <mesh.obj> <out.3msh>              импортировать OBJ в .3msh
   import-fbx <model.fbx> <out.native.json|.3pak> импортировать FBX в native-ассет (офлайн)
   pack <out.3pak> [name=path ...]                упаковать ассеты в .3pak
+  cook <project_dir> <out.3pak>                  собрать проект (project.ogon, assets/, scenes/, scripts/) в .3pak
   inspect-pack <pack.3pak>                       показать содержимое .3pak
   unpack <pack.3pak> <dir>                       распаковать .3pak в каталог
   bake <config.json> <output.3pak> [--report <report.json>]
@@ -178,6 +179,9 @@ fn run(args: &[String]) -> Result<CliExit, String> {
         }
         [command, output, entries @ ..] if command == "pack" => {
             run_pack(output, entries).map(|()| CliExit::Success)
+        }
+        [command, project_dir, output] if command == "cook" => {
+            run_cook(project_dir, output).map(|()| CliExit::Success)
         }
         [command, path] if command == "inspect-pack" => {
             run_inspect_pack(path).map(|()| CliExit::Success)
@@ -761,6 +765,25 @@ fn run_pack(output: &str, entries: &[String]) -> Result<(), String> {
     println!(
         "упаковано записей: {count}, {} байт -> {output}",
         bytes.len()
+    );
+    Ok(())
+}
+
+fn run_cook(project_dir: &str, output: &str) -> Result<(), String> {
+    let report = cook_project(Path::new(project_dir), Path::new(output))
+        .map_err(|error| format!("ошибка cook: {error}"))?;
+    println!(
+        "Cook готов: файлов — {}, записей — {}, {} байт (пак {} байт) -> {}",
+        report.files.len(),
+        report.entries,
+        report.bytes,
+        report.pack_bytes,
+        output
+    );
+    println!(
+        "манифест: {} (fnv1a64 {})",
+        report.manifest_name,
+        report.manifest_hash_hex()
     );
     Ok(())
 }
@@ -1581,6 +1604,7 @@ mod tests {
             "import-mesh",
             "import-fbx",
             "pack",
+            "cook",
             "inspect-pack",
             "unpack",
             "render-audio",
@@ -3226,5 +3250,231 @@ mod tests {
         assert!(missing_run
             .unwrap_err()
             .contains("не удалось прочитать OGON-модуль GA"));
+    }
+
+    struct CookTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl CookTempDir {
+        fn new(label: &str) -> Self {
+            let path = std::path::PathBuf::from(temp_path(label));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for CookTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn cook_project_manifest_text() -> String {
+        use std::collections::BTreeMap as Map;
+        use threetone::ogon::{
+            OgonDocument, OgonGraph, OgonMetadata, OgonNode, OgonValue, OGON_VERSION,
+        };
+        let mut custom = Map::new();
+        custom.insert("format".to_string(), "3tone.editor.project".to_string());
+        custom.insert("schema".to_string(), "3tone.editor.project.v1".to_string());
+        let metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_string()),
+            author: None,
+            description: None,
+            custom,
+        };
+        let mut node = OgonNode::new("Project", "project");
+        node.attributes
+            .insert("schema".to_string(), OgonValue::Int(1));
+        node.attributes
+            .insert("language".to_string(), OgonValue::String("ru".to_string()));
+        node.attributes
+            .insert("theme".to_string(), OgonValue::String("dark".to_string()));
+        node.attributes.insert(
+            "workspace".to_string(),
+            OgonValue::String("scene".to_string()),
+        );
+        node.attributes
+            .insert("bottom_collapsed".to_string(), OgonValue::Bool(false));
+        node.attributes
+            .insert("dock".to_string(), OgonValue::Object(Map::new()));
+        node.attributes
+            .insert("workspaces".to_string(), OgonValue::Object(Map::new()));
+        node.attributes
+            .insert("viewport".to_string(), OgonValue::Object(Map::new()));
+        let mut graph = OgonGraph::new();
+        graph.add_node(node).unwrap();
+        OgonDocument::from_graph(graph, metadata).to_ogon().unwrap()
+    }
+
+    fn write_cook_project(project: &Path) {
+        fs::write(project.join("project.ogon"), cook_project_manifest_text()).unwrap();
+        fs::create_dir_all(project.join("assets")).unwrap();
+        fs::write(project.join("assets").join("data.bin"), b"payload").unwrap();
+        fs::create_dir_all(project.join("scenes")).unwrap();
+        fs::write(
+            project.join("scenes").join("level.native.ogon"),
+            b"#!ogon version 1.0\n",
+        )
+        .unwrap();
+    }
+
+    fn cook_temp_files(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return found;
+        };
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".tmp-") || name.contains(".bak-") {
+                found.push(name);
+            }
+        }
+        found
+    }
+
+    #[cfg(unix)]
+    fn cli_create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn cli_create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn cli_create_file_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks unsupported",
+        ))
+    }
+
+    #[test]
+    fn cooks_project_through_cli_and_overwrites_atomically() {
+        let project = CookTempDir::new("cli-cook-project");
+        let out_dir = CookTempDir::new("cli-cook-out");
+        write_cook_project(project.path());
+        let output = out_dir.path().join("game.3pak");
+        let args = vec![
+            "cook".to_string(),
+            project.path().display().to_string(),
+            output.display().to_string(),
+        ];
+        assert_eq!(run(&args), Ok(CliExit::Success));
+        let reader = PackReader::load_from_file(&output).unwrap();
+        assert_eq!(reader.len(), 4);
+        assert_eq!(reader.read_blob("assets/data.bin").unwrap(), b"payload");
+        assert!(reader.contains("cook/manifest.ogon"));
+        assert_eq!(
+            reader.read_blob("project.ogon").unwrap(),
+            cook_project_manifest_text().as_bytes()
+        );
+        let first = fs::read(&output).unwrap();
+        assert!(cook_temp_files(out_dir.path()).is_empty());
+
+        fs::write(
+            project.path().join("assets").join("data.bin"),
+            b"payload-updated",
+        )
+        .unwrap();
+        assert_eq!(run(&args), Ok(CliExit::Success));
+        let second = fs::read(&output).unwrap();
+        assert_ne!(first, second);
+        let reader = PackReader::load_from_file(&output).unwrap();
+        assert_eq!(
+            reader.read_blob("assets/data.bin").unwrap(),
+            b"payload-updated"
+        );
+        assert_eq!(reader.len(), 4);
+        assert!(cook_temp_files(out_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn cook_cli_reports_usage_and_project_errors() {
+        for args in [
+            vec!["cook".to_string()],
+            vec!["cook".to_string(), temp_path("only-project")],
+            vec![
+                "cook".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+            ],
+        ] {
+            let result = run(&args);
+            assert_eq!(exit_code_for(&result), 2);
+            let error = result.unwrap_err();
+            assert!(contains_cyrillic(&error));
+        }
+
+        let missing = CookTempDir::new("cli-cook-missing");
+        let out_dir = CookTempDir::new("cli-cook-err-out");
+        let output = out_dir.path().join("err.3pak");
+        let result = run(&[
+            "cook".into(),
+            missing.path().display().to_string(),
+            output.display().to_string(),
+        ]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(error.contains("cook"));
+        assert!(error.contains("project.ogon"));
+        assert!(contains_cyrillic(&error));
+        assert!(!output.exists());
+        assert!(cook_temp_files(out_dir.path()).is_empty());
+
+        let json = CookTempDir::new("cli-cook-json");
+        fs::write(
+            json.path().join("project.ogon"),
+            br#"{"format":"3tone.editor.project"}"#,
+        )
+        .unwrap();
+        let result = run(&[
+            "cook".into(),
+            json.path().display().to_string(),
+            output.display().to_string(),
+        ]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(error.contains("JSON"));
+        assert!(error.contains("project.ogon"));
+        assert!(contains_cyrillic(&error));
+        assert!(!output.exists());
+        assert!(cook_temp_files(out_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn cook_cli_rejects_symlink_escaping_project() {
+        let project = CookTempDir::new("cli-cook-escape-project");
+        let outside = CookTempDir::new("cli-cook-escape-outside");
+        let out_dir = CookTempDir::new("cli-cook-escape-result");
+        write_cook_project(project.path());
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"secret").unwrap();
+        let link = project.path().join("assets").join("escape.txt");
+        if cli_create_file_symlink(&outside_file, &link).is_err() {
+            // Symlink creation may require privileges on Windows; skip gracefully.
+            return;
+        }
+        let output = out_dir.path().join("escape.3pak");
+        let result = run(&[
+            "cook".into(),
+            project.path().display().to_string(),
+            output.display().to_string(),
+        ]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(error.contains("небезопасный путь") || error.contains("симлинк"));
+        assert!(contains_cyrillic(&error));
+        assert!(!output.exists());
+        assert!(cook_temp_files(out_dir.path()).is_empty());
     }
 }
