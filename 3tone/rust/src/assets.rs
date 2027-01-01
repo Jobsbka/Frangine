@@ -25,7 +25,7 @@ const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const MAX_MESH_VERTICES: usize = MAX_ASSET_BYTES / 20;
 pub(crate) const MAX_MESH_INDICES: usize = MAX_ASSET_BYTES / 4;
 /// Maximum number of `3PAK` archives that may be mounted on one [`AssetManager`].
-pub const MAX_MOUNTED_PACKS: usize = 64;
+pub const MAX_MOUNTED_PACKS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 /// RGBA8 CPU texture asset.

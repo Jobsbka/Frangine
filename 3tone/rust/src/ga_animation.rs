@@ -56,7 +56,7 @@ use crate::ga::{GaError, Motor};
 use std::fmt;
 
 /// Maximum number of keyframes allowed in one [`MotorTrack`].
-pub const MAX_KEYFRAMES: usize = 4096;
+pub const MAX_KEYFRAMES: usize = 65_536;
 
 /// Easing curve applied to the normalized segment parameter `u` in `0.0..=1.0`.
 ///
@@ -1173,7 +1173,7 @@ mod tests {
                     count: 5000,
                     max: MAX_KEYFRAMES,
                 },
-                "motor track has 5000 keyframes; maximum is 4096",
+                "motor track has 5000 keyframes; maximum is 65536",
                 false,
             ),
             (

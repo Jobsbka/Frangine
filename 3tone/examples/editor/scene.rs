@@ -394,7 +394,7 @@ impl ViewportScene {
             ))
         })?;
         for index in 0..self.pending.len() {
-            let command = self.pending[index];
+            let command = self.pending[index].clone();
             if let Err(error) = self.commands.push(command) {
                 let _ = self.commands.end();
                 return Err(self.fail(lang::msg_with_error(
@@ -826,7 +826,7 @@ fn build_fallback_texture(lang: Lang) -> Result<TextureAsset, String> {
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         for x in 0..size {
-            let dark = ((x / cell_size) + (y / cell_size)) % 2 == 0;
+            let dark = (((x / cell_size) + (y / cell_size)) & 1) == 0;
             if dark {
                 rgba.extend_from_slice(&[48, 54, 68, 255]);
             } else {

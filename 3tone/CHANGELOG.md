@@ -2,6 +2,80 @@
 
 All notable changes to the Rust implementation of 3Tone are recorded here.
 
+## Unreleased — 31.12.2026–01.01.2027 (parallel wave; pending final gates)
+
+### Added
+
+- **OGON — Open Graph Object Notation** (`ogon.rs`): strict parser/model/
+  serializer with nodes, hyperedges, ports/roles, attributes, references,
+  base64, metadata, include safety, schema/template/stream support and
+  deterministic canonical output; legacy `#!agon` is explicitly rejected.
+- **Graph/Value OGON bridge** (`ogon_graph.rs`): Graph↔OGON with
+  validation and round-trip; CLI `inspect-ogon`, `convert-graph`;
+  `validate-graph`/`run-graph` accept `.ogon`.
+- **Editor workbench** (T-221/T-222): World/Nodes/Location/Rigging/Assets/
+  Diagnostics workspaces, Outliner/Viewport/Inspector/bottom dock, direct
+  viewport manipulation (PBR-independent level scene picking, Move/Rotate/
+  Scale gizmos, Local/Global, snapping, Inspector transforms, undo/redo),
+  live-accepted at 1280×800 and 1024×640 RU/EN.
+- **Project Manager** (T-282/T-283/T-286): project directories with
+  `project.ogon`, `scenes/location.native.ogon`, `assets/`, `scripts/`,
+  `saves/`; New/Open/Save As via in-editor directory browser; bounded
+  recent projects; `--project <dir-or-project.ogon>`; JSON import/export
+  retained only as explicit conversion.
+- **OGON scene and native asset bridges** (`native_scene.rs`,
+  `native_asset.rs`), CLI `convert-scene`, `.ogon` support in
+  `validate-scene`/`inspect-scene`; OGON Location save/load in the editor.
+- **GA-native backend** (`ga_backend/`): SSA IR for `Cl(p,q,r)` (≤6D),
+  `GeomMul`/`Sandwich`/`Exp` lowering, `3TBC` CPU bytecode/runtime and
+  deterministic batch/parallel fallback, backend registry/selection facade,
+  OGON IR bridge, RU/EN alias layer (`ga_backend_aliases.rs`), Clifford
+  oracles (`ga_clifford.rs`), CLI `inspect-ga`/`run-ga`. Real CUDA driver
+  (`platform_cuda.rs`, `cuModuleLoadData`, PTX kernel ABI) is in progress
+  (T-304a/b1); `--gpu` stays typed `DriverUnavailable` until wired.
+- **Co-op location engine foundation** (T-285..T-295): `collab.rs`
+  host-authoritative session (revisions, roles, presence, object leases,
+  live preview relay, chunked snapshots up to 4 MiB with NACK/retry over
+  UDP, host-local edit and document replacement); `location_ops.rs` typed
+  `LocationOp`/`LocationDocument` with transactional apply, inverse/undo
+  and large ResetScene; `platform_net::local_ipv4_addresses()` and real
+  UDP collab smoke test. Editor LAN integration (T-288) is in progress.
+- **Scenario/Story engine core** (T-294a): `scenario.rs`
+  (`ScenarioDocument` with localized text, chapters, scenes, objectives,
+  variables, dialogues, branching `next_scenes`, validation and
+  reachability queries); OGON serialization in progress (T-294b).
+- **Production hardening batch T-193..T-268**: validation/limits/NaN/Inf/
+  determinism/typed errors/tests across engine, editor and tool modules.
+
+### Changed
+
+- **Limits wave (T-296..T-300)**: rig joint limit `skeleton::MAX_JOINTS`
+  64→256 (GPU palette remains 64, documented boundary); environment kit
+  objects/lights/particles/terrain/texture/scale ranges; audio WAV 512 MiB/
+  384 kHz/16 ch, buses/mixer/stages; dialogue/DSL; mesh edit/morph/FBX/
+  native asset; animation tracks/keys/controller parameters; materials/
+  GL cache/lighting/acoustics/deform; editor graph/history/search/content
+  limits. Master audit: `docs/LIMITS_AUDIT.md`.
+- **Editor minimap removed** (owners' decision: decorative and unused).
+- Engine meshes/skinning/animation/network/UI modules hardened with typed
+  errors and boundary tests; `font.rs` synthetic Cyrillic format-12 tests,
+  raster/atlas limits; `mesh_edit.rs` UTF-8 repaired; `ga_clifford.rs`
+  null-vector PGA3D semantics corrected.
+- JSON is being demoted to explicit external interchange only; internal
+  formats target OGON-first (legacy JSON fallback removal tracked as T-302).
+
+### In progress / not yet released
+
+- T-288/T-289: LAN co-op session UI/lease/preview/presence/autosave in the
+  editor and two-machine LAN acceptance with a designer.
+- T-304a/b: real CUDA GPU path (`platform_cuda.rs`, valid PTX kernel ABI,
+  GPU runtime/parity, `run-ga --gpu` real execution) and AMDGPU/HSA path.
+- T-294b: ScenarioDocument OGON serialization; Story/Developer IDE
+  workspaces, animation/audio/material editor layers and full "GA Blender"
+  kit roadmap in `docs/CJM_PRODUCT_GAPS.md` and `docs/LOCATION_COOP_DESIGN.md`.
+- JSON compatibility cleanup (T-302), influences 4→8 path (T-296b), and
+  final full-gate run for this wave.
+
 ## 0.5.0
 
 ### Added

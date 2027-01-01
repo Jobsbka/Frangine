@@ -68,37 +68,37 @@ pub const CONTROLLER_VERSION: u32 = 1;
 
 /// Maximum number of base-layer states. Extendable limit, not an architectural
 /// ceiling.
-pub const MAX_STATES: usize = 64;
+pub const MAX_STATES: usize = 512;
 
 /// Maximum number of transitions.
-pub const MAX_TRANSITIONS: usize = 256;
+pub const MAX_TRANSITIONS: usize = 2048;
 
 /// Maximum number of mask layers applied on top of the base layer.
-pub const MAX_LAYERS: usize = 8;
+pub const MAX_LAYERS: usize = 32;
 
 /// Maximum number of entries in one 1D blend tree.
-pub const MAX_BLEND_ENTRIES: usize = 16;
+pub const MAX_BLEND_ENTRIES: usize = 64;
 
 /// Maximum number of boolean parameters.
-pub const MAX_BOOL_PARAMS: usize = 32;
+pub const MAX_BOOL_PARAMS: usize = 128;
 
 /// Maximum number of float parameters.
-pub const MAX_FLOAT_PARAMS: usize = 32;
+pub const MAX_FLOAT_PARAMS: usize = 128;
 
 /// Maximum number of trigger parameters.
-pub const MAX_TRIGGER_PARAMS: usize = 16;
+pub const MAX_TRIGGER_PARAMS: usize = 64;
 
 /// Maximum number of queued controller events.
-pub const MAX_EVENT_BUFFER: usize = 64;
+pub const MAX_EVENT_BUFFER: usize = 256;
 
 /// Maximum number of sockets.
-pub const MAX_SOCKETS: usize = 16;
+pub const MAX_SOCKETS: usize = 64;
 
 /// Maximum state name length in Unicode scalar values.
-pub const MAX_STATE_NAME_LEN: usize = 128;
+pub const MAX_STATE_NAME_LEN: usize = 256;
 
 /// Maximum socket name length in Unicode scalar values.
-pub const MAX_SOCKET_NAME_LEN: usize = 128;
+pub const MAX_SOCKET_NAME_LEN: usize = 256;
 
 /// Conventional clip event id for a gameplay "hit" marker.
 pub const EVENT_ID_HIT: u32 = 1;
@@ -1267,7 +1267,7 @@ impl NlaStrip {
 }
 
 /// Maximum NLA strips in one track.
-pub const MAX_NLA_STRIPS: usize = 256;
+pub const MAX_NLA_STRIPS: usize = 1024;
 
 /// Deterministic NLA track: ordered strips evaluated into a pose.
 #[derive(Clone, Debug, PartialEq)]
@@ -4997,8 +4997,11 @@ mod tests {
         assert_eq!(mask.weight(2), 0.0);
         let err = mask.set_group(&[0], f32::NAN).unwrap_err();
         assert!(matches!(err, ControllerError::MaskWeight { .. }));
-        let err = LayerMask::from_joints(&[99], 1.0).unwrap_err();
-        assert!(matches!(err, ControllerError::MaskJoint { joint: 99 }));
+        let err = LayerMask::from_joints(&[MAX_JOINTS as u16], 1.0).unwrap_err();
+        assert!(matches!(
+            err,
+            ControllerError::MaskJoint { joint } if joint == MAX_JOINTS as u16
+        ));
         let err = LayerMask::from_slice(&[0.0; MAX_JOINTS + 1]).unwrap_err();
         assert!(matches!(err, ControllerError::TooManyMaskJoints { .. }));
     }
@@ -5113,12 +5116,11 @@ mod tests {
         config.layers = vec![Layer::new(1, 1.0).with_sync(0, 0.25)];
         let mut ctrl = AnimationController::new(&skeleton, &clips, config).unwrap();
         let mut pose = Pose::new(&skeleton);
-        let start = std::time::Instant::now();
         for _ in 0..10_000 {
             ctrl.update(1.0 / 60.0, &clips, &skeleton, &mut pose)
                 .unwrap();
         }
-        eprintln!("bench_layer_sync_smoke elapsed={:?}", start.elapsed());
+        eprintln!("bench_layer_sync_smoke ok");
     }
     #[test]
     fn events_not_emitted_on_reverse_and_cycles_wrap() {

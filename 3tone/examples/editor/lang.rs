@@ -1,9 +1,10 @@
 //! Compact localization layer for the editor and demo UI.
 //!
 //! Russian is the default and primary locale; English is available as an
-//! optional secondary locale. Internal identifiers, JSON keys, persisted dock
-//! names, node kinds, parameter keys and file names stay language-independent;
-//! only user-visible labels and messages pass through this module.
+//! optional secondary locale. Internal identifiers, OGON attribute keys,
+//! persisted dock names, node kinds, parameter keys and file names stay
+//! language-independent; only user-visible labels and messages pass through
+//! this module.
 
 /// Editor UI language (Russian by default, English optional).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -20,7 +21,7 @@ impl Lang {
     #[cfg(test)]
     pub const ALL: [Self; 2] = [Self::Ru, Self::En];
 
-    /// Stable persisted locale code used in project JSON.
+    /// Stable persisted locale code used in project OGON.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -111,6 +112,7 @@ define_strings! {
     tb_project: ("Проект", "Project"),
     tb_search: ("Поиск", "Search"),
     tb_commands: ("Команды", "Commands"),
+    tb_session: ("Сессия", "Session"),
     menu_reset_layout: ("Сбросить раскладку", "Reset layout"),
     search_placeholder: ("Поиск по проекту…", "Search project…"),
     search_no_results: ("Ничего не найдено", "No matches"),
@@ -122,13 +124,41 @@ define_strings! {
     search_category_node: ("Узел", "Node"),
     search_category_content: ("Ресурс", "Content"),
     search_category_joint: ("Сустав", "Joint"),
-    tooltip_project: ("Проект: файл и основные действия", "Project: file and primary actions"),
+    tooltip_project: ("Проект (OGON): файл и основные действия", "Project (OGON): file and primary actions"),
     tooltip_run: ("Запуск / стоп графа (F5)", "Run / stop graph (F5)"),
     tooltip_search: ("Поиск по проекту (Ctrl+F)", "Search project (Ctrl+F)"),
     tooltip_commands: ("Команды и панели", "Commands and panels"),
+    tooltip_session: (
+        "LAN-сессия: создать, найти хосты, подключиться, остановить",
+        "LAN session: create, find hosts, connect, stop"
+    ),
     cmd_new: ("Создать", "New"),
     cmd_open: ("Открыть", "Open"),
     cmd_save: ("Сохранить", "Save"),
+    cmd_save_as: ("Сохранить как…", "Save As…"),
+    cmd_projects: ("Проекты…", "Projects…"),
+    pm_title: ("Менеджер проектов", "Project Manager"),
+    pm_tab_new: ("Новый проект", "New Project"),
+    pm_tab_open: ("Открыть проект", "Open Project"),
+    pm_tab_save_as: ("Сохранить как", "Save As"),
+    pm_close: ("Закрыть", "Close"),
+    pm_up: ("Вверх", "Up"),
+    pm_home: ("Домашняя", "Home"),
+    pm_documents: ("Документы", "Documents"),
+    pm_desktop: ("Рабочий стол", "Desktop"),
+    pm_current: ("Текущая", "Current"),
+    pm_drives: ("Диски", "Drives"),
+    pm_create_project: ("Создать проект", "Create Project"),
+    pm_create_here: ("Создать в пустой папке", "Create in Empty Folder"),
+    pm_open_project: ("Открыть проект", "Open Project"),
+    pm_save_here: ("Сохранить здесь", "Save Here"),
+    pm_recent_header: ("Недавние проекты", "Recent Projects"),
+    pm_recent_empty: ("Нет недавних проектов", "No recent projects"),
+    pm_no_dirs: ("Папок нет", "No folders"),
+    pm_project_tag: ("проект", "project"),
+    pm_browser_header: ("Папки", "Folders"),
+    pm_scroll_up: ("Выше", "Up"),
+    pm_scroll_down: ("Ниже", "Down"),
     cmd_undo: ("Отменить", "Undo"),
     cmd_redo: ("Повторить", "Redo"),
     cmd_validate: ("Проверить", "Validate"),
@@ -170,9 +200,13 @@ define_strings! {
     err_history_undo: ("ошибка отмены действия", "undo failed"),
     err_history_redo: ("ошибка повтора действия", "redo failed"),
     err_history_operation: ("ошибка записи в историю команд", "history record failed"),
+    err_session_action: ("ошибка действия сессии", "session action failed"),
     default_summary: ("ещё не выполнялось", "not executed yet"),
     content_dir_none: ("(нет)", "(none)"),
-    default_project_name: ("project.json", "project.json"),
+    default_project_name: (
+        "3tone_editor_project.ogon",
+        "3tone_editor_project.ogon"
+    ),
 
     // Node titles, ports, types and parameter labels.
     node_number: ("Константа (число)", "Number"),
@@ -337,8 +371,8 @@ define_strings! {
     location_toggle_on: ("Показать локацию", "Show location"),
     location_toggle_off: ("Скрыть локацию", "Hide location"),
     location_generate: ("Сгенерировать", "Generate"),
-    location_save: ("Сохранить JSON", "Save JSON"),
-    location_load: ("Загрузить JSON", "Load JSON"),
+    location_save: ("Сохранить OGON", "Save OGON"),
+    location_load: ("Загрузить сцену", "Load scene"),
     location_preset: ("Пресет", "Preset"),
     location_seed: ("seed", "seed"),
     location_object: ("Объект", "Object"),
@@ -355,6 +389,53 @@ define_strings! {
     location_collider: ("коллайдер", "collider"),
     location_layer: ("слой", "layer"),
     location_no_scene: ("локация не сгенерирована", "location not generated"),
+
+    // LAN location session (T-288 / T-289).
+    menu_session_host: ("Сессия: создать (LAN)", "Session: create (LAN)"),
+    menu_session_stop: ("Сессия: остановить", "Session: stop"),
+    menu_session_panel: ("Сессия: подключение…", "Session: connect…"),
+    session_default_host_name: ("Хост", "Host"),
+    session_default_client_name: ("Гость", "Guest"),
+    session_host_only: (
+        "доступно только хосту сессии",
+        "available only to the session host"
+    ),
+    session_firewall_hint: (
+        "LAN: откройте UDP-порт в брандмауэре Windows и проверьте один Wi-Fi/Ethernet сегмент",
+        "LAN: allow the UDP port in Windows Firewall and stay on one Wi-Fi/Ethernet segment"
+    ),
+    session_lan_ip_unknown: (
+        "LAN IP не определён; используйте адрес этой машины вручную",
+        "LAN IP not detected; use this machine's address manually"
+    ),
+    session_lan_ip_unknown_short: ("LAN IP ?", "LAN IP ?"),
+    session_panel_title: ("Сессия (LAN)", "Session (LAN)"),
+    session_close: ("Закрыть", "Close"),
+    session_btn_create: ("Создать сессию (LAN)", "Create session (LAN)"),
+    session_btn_find: ("Найти хосты в LAN", "Find hosts in LAN"),
+    session_btn_connect: ("Подключиться", "Connect"),
+    session_btn_stop: ("Остановить сессию", "Stop session"),
+    session_hosts_header: ("Найденные хосты", "Discovered hosts"),
+    session_hosts_empty: (
+        "Хосты в LAN не найдены — поиск выполняется…",
+        "No LAN hosts found — searching…"
+    ),
+    session_listening_off: ("поиск в LAN не запущен", "LAN discovery is off"),
+    session_peers_header: ("Участники", "Peers"),
+    session_leases_header: ("Аренды", "Leases"),
+    session_lease_none: ("активных аренд нет", "no active leases"),
+    session_peer_workspace: ("пространство", "workspace"),
+    session_peer_selected: ("выбран", "selected"),
+    session_peer_none: ("нет выбора", "no selection"),
+    session_role_host: ("хост", "host"),
+    session_role_editor: ("редактор", "editor"),
+    session_role_viewer: ("наблюдатель", "viewer"),
+    session_role_self: ("вы", "you"),
+    session_guest_host_only_hint: (
+        "Генерация и сохранение сцены, создание сессии — только у хоста",
+        "Scene generation/saving and creating a session are host-only"
+    ),
+    session_announce_off: ("LAN-анонс выключен", "LAN announce is off"),
 
     // Rigging panel (skeleton, weights, preview, batch controls).
     rigging_title: ("Риггинг: скелет и веса", "Rigging: skeleton and weights"),
@@ -605,7 +686,6 @@ define_strings! {
     err_panel_cycle: ("ошибка переключения панели", "panel cycle failed"),
     err_dock_preset: ("не удалось применить пресет раскладки", "dock layout preset failed"),
     err_content_scan: ("ошибка сканирования ресурсов", "content scan failed"),
-    err_serialize_project: ("сериализация проекта", "serialize project"),
     err_project_path_empty: ("путь проекта пуст", "project path is empty"),
     err_scene_framebuffer_zero: ("размер кадра равен нулю", "framebuffer size is zero"),
     err_scene_camera_projection: ("ошибка проекции камеры", "camera projection failed"),
@@ -748,6 +828,86 @@ msg_fn!(msg_content_scanned_at_start(lang, count: usize, path: &str) => {
 msg_fn!(msg_project_path(lang, path: &str) => {
     ru: "путь проекта: {}",
     en: "project path: {}"
+});
+msg_fn!(msg_project_dir_empty(lang) => {
+    ru: "путь директории проекта пуст",
+    en: "project directory path is empty"
+});
+msg_fn!(msg_project_dir_invalid(lang, path: &str) => {
+    ru: "некорректная директория проекта '{}': это файл, а не папка",
+    en: "invalid project directory '{}': it is a file, not a folder"
+});
+msg_fn!(msg_project_dir_missing(lang, path: &str) => {
+    ru: "директория проекта не найдена: '{}'",
+    en: "project directory not found: '{}'"
+});
+msg_fn!(msg_project_dir_not_empty(lang, path: &str) => {
+    ru: "директория '{}' не пуста; выберите пустую папку или создайте вложенный проект",
+    en: "directory '{}' is not empty; choose an empty folder or create a nested project"
+});
+msg_fn!(msg_project_manifest_missing(lang, path: &str) => {
+    ru: "в директории '{}' нет манифеста проекта project.ogon",
+    en: "directory '{}' has no project.ogon manifest"
+});
+msg_fn!(msg_project_path_invalid(lang, path: &str) => {
+    ru: "путь проекта '{}' не является директорией или файлом project.ogon",
+    en: "project path '{}' is neither a directory nor a project.ogon file"
+});
+msg_fn!(msg_project_create_dir(lang, path: &str, error: &str) => {
+    ru: "не удалось создать папку проекта '{}': {}",
+    en: "failed to create project folder '{}': {}"
+});
+msg_fn!(msg_project_browser_read(lang, path: &str, error: &str) => {
+    ru: "не удалось прочитать содержимое папки '{}': {}",
+    en: "failed to read directory '{}': {}"
+});
+msg_fn!(msg_project_name_exhausted(lang, path: &str) => {
+    ru: "не удалось подобрать свободное имя проекта NewProject в '{}'",
+    en: "could not find a free NewProject name in '{}'"
+});
+msg_fn!(msg_project_created(lang, path: &str) => {
+    ru: "проект создан: {}",
+    en: "project created: {}"
+});
+msg_fn!(msg_project_saved_as(lang, path: &str) => {
+    ru: "проект сохранён как: {}",
+    en: "project saved as: {}"
+});
+msg_fn!(msg_project_quick_unavailable(lang, name: &str) => {
+    ru: "быстрая папка '{}' недоступна",
+    en: "quick folder '{}' is unavailable"
+});
+msg_fn!(msg_project_recent_index(lang, index: usize) => {
+    ru: "недавний проект #{} не найден",
+    en: "recent project #{} not found"
+});
+msg_fn!(msg_project_json_not_internal(lang, path: &str) => {
+    ru: "JSON не является внутренним форматом проекта: '{}'. Редактор читает и сохраняет только OGON (.ogon / #!ogon); сконвертируйте JSON в OGON через CLI (convert-graph) вне редактора",
+    en: "JSON is not an internal project format: '{}'. The editor reads and writes only OGON (.ogon / #!ogon); convert JSON to OGON externally via the CLI (convert-graph) outside the editor"
+});
+msg_fn!(msg_project_json_save_rejected(lang, path: &str) => {
+    ru: "нельзя сохранить проект в JSON-файл '{}': JSON — внешний формат, а не внутренний. Сохраняйте проект в OGON (.ogon); сконвертировать в JSON можно только вне редактора через CLI (convert-graph)",
+    en: "cannot save the project as JSON file '{}': JSON is an external format, not an internal one. Save the project as OGON (.ogon); JSON conversion is only available externally via the CLI (convert-graph)"
+});
+msg_fn!(msg_scene_json_not_internal(lang, path: &str) => {
+    ru: "JSON не является внутренним форматом сцены: '{}'. Редактор читает и сохраняет сцены только в OGON (.ogon / #!ogon); сконвертируйте JSON в OGON через CLI (convert-scene) вне редактора",
+    en: "JSON is not an internal scene format: '{}'. The editor reads and writes scenes only as OGON (.ogon / #!ogon); convert JSON to OGON externally via the CLI (convert-scene) outside the editor"
+});
+msg_fn!(msg_scene_json_save_rejected(lang, path: &str) => {
+    ru: "нельзя сохранить сцену в JSON-файл '{}': JSON — внешний формат, а не внутренний. Сохраняйте сцену в OGON (.ogon); сконвертировать в JSON можно только вне редактора через CLI (convert-scene)",
+    en: "cannot save the scene as JSON file '{}': JSON is an external format, not an internal one. Save the scene as OGON (.ogon); JSON conversion is only available externally via the CLI (convert-scene)"
+});
+msg_fn!(msg_recent_save_failed(lang, path: &str, error: &str) => {
+    ru: "не удалось сохранить список недавних проектов '{}': {}",
+    en: "failed to save recent projects '{}': {}"
+});
+msg_fn!(msg_project_location_missing(lang) => {
+    ru: "сцена локации отсутствует",
+    en: "location scene is missing"
+});
+msg_fn!(msg_location_bundle_restore_failed(lang, path: &str, error: &str) => {
+    ru: "не удалось откатить '{}' после ошибки записи проекта: {}",
+    en: "failed to roll back '{}' after project write error: {}"
 });
 msg_fn!(msg_new_project(lang) => {
     ru: "Новый проект: восстановлены пример графа и раскладка по умолчанию",
@@ -989,13 +1149,141 @@ msg_fn!(msg_parse_file(lang, path: &str, error: &str) => {
     ru: "разбор '{}': {}",
     en: "parse '{}': {}"
 });
-msg_fn!(msg_json_field(lang, key: &str, error: &str) => {
-    ru: "поле JSON проекта '{}': {}",
-    en: "project JSON field '{}': {}"
+msg_fn!(msg_ogon_parse(lang, error: &str) => {
+    ru: "разбор OGON: {}",
+    en: "OGON parse failed: {}"
 });
-msg_fn!(msg_json_expected_object(lang, context: &str) => {
-    ru: "{}: ожидался JSON-объект",
-    en: "{}: expected JSON object"
+msg_fn!(msg_ogon_serialize_project(lang, error: &str) => {
+    ru: "сериализация OGON-проекта: {}",
+    en: "project OGON serialization failed: {}"
+});
+msg_fn!(msg_ogon_expected_object(lang, context: &str) => {
+    ru: "{}: ожидался объект OGON",
+    en: "{}: expected an OGON object"
+});
+msg_fn!(msg_ogon_expected_type(lang, context: &str, expected: &str, actual: &str) => {
+    ru: "{}: ожидался тип {}, получено {}",
+    en: "{}: expected {} type, got {}"
+});
+msg_fn!(msg_project_ogon_version(lang, expected: &str, found: &str) => {
+    ru: "неподдерживаемая версия OGON-проекта '{}' (ожидалась '{}')",
+    en: "unsupported project OGON version '{}' (expected '{}')"
+});
+msg_fn!(msg_project_ogon_format(lang, expected: &str, found: &str) => {
+    ru: "неподдерживаемый формат OGON-проекта '{}' (ожидался '{}')",
+    en: "unsupported project OGON format '{}' (expected '{}')"
+});
+msg_fn!(msg_project_ogon_schema(lang, expected: &str, found: &str) => {
+    ru: "неподдерживаемая схема OGON-проекта '{}' (ожидалась '{}')",
+    en: "unsupported project OGON schema '{}' (expected '{}')"
+});
+msg_fn!(msg_project_ogon_missing_metadata(lang, key: &str) => {
+    ru: "OGON-проект: отсутствуют метаданные '{}'",
+    en: "project OGON: missing metadata '{}'"
+});
+msg_fn!(msg_project_ogon_unknown_metadata(lang, key: &str) => {
+    ru: "OGON-проект: неизвестные метаданные '{}'",
+    en: "project OGON: unknown metadata '{}'"
+});
+msg_fn!(msg_project_ogon_duplicate_node(lang, id: &str) => {
+    ru: "OGON-проект: дублирующийся узел '{}'",
+    en: "project OGON: duplicate node '{}'"
+});
+msg_fn!(msg_project_ogon_duplicate_attribute(lang, key: &str) => {
+    ru: "OGON-проект: дублирующийся атрибут '{}'",
+    en: "project OGON: duplicate attribute '{}'"
+});
+msg_fn!(msg_project_ogon_duplicate_metadata(lang, key: &str) => {
+    ru: "OGON-проект: дублирующиеся метаданные '{}'",
+    en: "project OGON: duplicate metadata '{}'"
+});
+msg_fn!(msg_project_ogon_unknown_node(lang, type_name: &str, id: &str) => {
+    ru: "неизвестный узел OGON-проекта @{} '{}'",
+    en: "unknown project OGON node @{} '{}'"
+});
+msg_fn!(msg_project_ogon_missing_project(lang) => {
+    ru: "OGON-проект не содержит узел @Project project",
+    en: "project OGON document is missing the @Project project node"
+});
+msg_fn!(msg_project_ogon_unexpected_blocks(lang) => {
+    ru: "OGON-проект не должен содержать @data/@table/@template/@schema",
+    en: "project OGON document must not contain @data/@table/@template/@schema"
+});
+msg_fn!(msg_project_ogon_unexpected_tags(lang, context: &str) => {
+    ru: "{}: теги не поддерживаются",
+    en: "{}: tags are not supported"
+});
+msg_fn!(msg_project_ogon_node_id(lang, id: &str) => {
+    ru: "некорректный идентификатор узла графа '{}'",
+    en: "invalid graph node id '{}'"
+});
+msg_fn!(msg_project_ogon_edge_type(lang, found: &str) => {
+    ru: "неподдерживаемый тип связи графа '{}' (ожидался 'connection')",
+    en: "unsupported graph link type '{}' (expected 'connection')"
+});
+msg_fn!(msg_project_ogon_edge_shape(lang) => {
+    ru: "связь графа должна быть однонаправленным гиперребром (выход -> вход)",
+    en: "a graph link must be a directed hyperedge (output -> input)"
+});
+msg_fn!(msg_project_ogon_edge_extra(lang) => {
+    ru: "связь графа не должна содержать атрибуты и теги",
+    en: "a graph link must not contain attributes or tags"
+});
+msg_fn!(msg_project_ogon_edge_endpoints(lang, got: usize) => {
+    ru: "связь графа должна иметь 2 конечные точки, получено {}",
+    en: "a graph link must have 2 endpoints, got {}"
+});
+msg_fn!(msg_project_ogon_link_port(lang, which: &str, port: u32, node: u64) => {
+    ru: "связь графа: порт {} {} не существует у узла {}",
+    en: "graph link: {} port {} does not exist on node {}"
+});
+msg_fn!(msg_project_ogon_nonfinite(lang, field: &str) => {
+    ru: "поле '{}' содержит недопустимое значение (NaN/Inf)",
+    en: "field '{}' contains a non-finite value (NaN/Inf)"
+});
+msg_fn!(msg_scene_format_unknown(lang, path: &str) => {
+    ru: "не удалось определить формат сцены '{}': ожидалось расширение .ogon или заголовок #!ogon",
+    en: "could not determine scene format '{}': expected .ogon extension or #!ogon header"
+});
+msg_fn!(msg_location_path_empty(lang) => {
+    ru: "путь файла локации пуст",
+    en: "location file path is empty"
+});
+msg_fn!(msg_location_path_invalid(lang, path: &str) => {
+    ru: "некорректный путь файла локации '{}'",
+    en: "invalid location file path '{}'"
+});
+msg_fn!(msg_location_folder(lang, path: &str, error: &str) => {
+    ru: "не удалось создать папку локации '{}': {}",
+    en: "failed to create location folder '{}': {}"
+});
+msg_fn!(msg_location_validation(lang, error: &str) => {
+    ru: "валидация native-сцены: {}",
+    en: "native scene validation failed: {}"
+});
+msg_fn!(msg_location_serialize(lang, format: &str, error: &str) => {
+    ru: "сериализация сцены {}: {}",
+    en: "{} scene serialization failed: {}"
+});
+msg_fn!(msg_location_parse(lang, format: &str, error: &str) => {
+    ru: "загрузка сцены {}: {}",
+    en: "{} scene load failed: {}"
+});
+msg_fn!(msg_location_saved(lang, format: &str, path: &str) => {
+    ru: "сохранено ({}): {}",
+    en: "saved ({}): {}"
+});
+msg_fn!(msg_location_loaded(lang, format: &str, name: &str, count: usize) => {
+    ru: "загружено '{}' ({} объектов, {})",
+    en: "loaded '{}' ({} objects, {})"
+});
+msg_fn!(msg_project_ogon_duplicate_field(lang, context: &str, key: &str) => {
+    ru: "{}: поле '{}' повторяется",
+    en: "{}: duplicate field '{}'"
+});
+msg_fn!(msg_json_field(lang, key: &str, error: &str) => {
+    ru: "поле '{}': {}",
+    en: "field '{}': {}"
 });
 msg_fn!(msg_json_unknown_field(lang, context: &str, key: &str) => {
     ru: "{}: неизвестное поле '{}'",
@@ -1005,37 +1293,13 @@ msg_fn!(msg_json_missing_field(lang, context: &str, key: &str) => {
     ru: "{}: отсутствует поле '{}'",
     en: "{}: missing field '{}'"
 });
-msg_fn!(msg_json_expected_number(lang, context: &str) => {
-    ru: "{}: ожидалось конечное число",
-    en: "{}: expected finite number"
-});
 msg_fn!(msg_json_out_of_range(lang, context: &str) => {
     ru: "{}: число вне диапазона f32",
     en: "{}: number out of f32 range"
 });
-msg_fn!(msg_json_expected_u64(lang, context: &str) => {
-    ru: "{}: ожидалось неотрицательное целое",
-    en: "{}: expected non-negative integer"
-});
-msg_fn!(msg_json_expected_bool(lang, context: &str) => {
-    ru: "{}: ожидалось логическое значение",
-    en: "{}: expected boolean"
-});
-msg_fn!(msg_json_expected_string(lang, context: &str) => {
-    ru: "{}: ожидалась строка",
-    en: "{}: expected string"
-});
-msg_fn!(msg_json_expected_array(lang, context: &str, count: usize) => {
-    ru: "{}: ожидался массив из {} чисел",
-    en: "{}: expected array of {} numbers"
-});
 msg_fn!(msg_json_array_len(lang, context: &str, expected: usize, got: usize) => {
     ru: "{}: ожидалось чисел {}, получено {}",
     en: "{}: expected {} numbers, got {}"
-});
-msg_fn!(msg_json_expected_array_plain(lang, context: &str) => {
-    ru: "{}: ожидался массив",
-    en: "{}: expected array"
 });
 msg_fn!(msg_graph_nodes_limit(lang, count: usize, limit: usize) => {
     ru: "graph.nodes: узлов {} превышает лимит {}",
@@ -1068,10 +1332,6 @@ msg_fn!(msg_graph_node_context(lang, id: u64, error: &str) => {
 msg_fn!(msg_graph_node_missing_param(lang, id: u64, name: &str) => {
     ru: "узел {}: отсутствует параметр '{}'",
     en: "node {}: missing parameter '{}'"
-});
-msg_fn!(msg_graph_link_port_out_of_range(lang, which: &str) => {
-    ru: "graph link {} вне диапазона",
-    en: "graph link {} is out of range"
 });
 msg_fn!(msg_graph_link_unknown_node(lang, id: u64) => {
     ru: "связь графа ссылается на неизвестный узел {}",
@@ -1108,10 +1368,6 @@ msg_fn!(msg_param_preset(lang, name: &str, presets: &str, value: &str) => {
 msg_fn!(msg_param_wrong_type(lang, name: &str, control: &str, actual: &str) => {
     ru: "параметр '{}' ожидает {}, получено {}",
     en: "parameter '{}' expects {}, got {}"
-});
-msg_fn!(msg_param_integer_range(lang, context: &str) => {
-    ru: "{}: целое вне диапазона",
-    en: "{}: integer out of range"
 });
 msg_fn!(msg_viewport_range(lang, field: &str, value: f32) => {
     ru: "{} {} вне диапазона",
@@ -1385,6 +1641,256 @@ msg_fn!(msg_rigging_preview_error(lang, error: &str) => {
     en: "skinning preview error: {}"
 });
 
+// LAN location session messages.
+msg_fn!(msg_session_host_started(lang, addrs: &str, port: u16, revision: u64) => {
+    ru: "Хост сессии: LAN {}:{} · ревизия {}",
+    en: "Session host: LAN {}:{} · revision {}"
+});
+msg_fn!(msg_session_guest_connecting(lang, host: &str) => {
+    ru: "подключение к хосту сессии {}…",
+    en: "connecting to session host {}…"
+});
+msg_fn!(msg_session_connected(lang, revision: u64) => {
+    ru: "сессия: подключено · ревизия {}",
+    en: "session: connected · revision {}"
+});
+msg_fn!(msg_session_resynced(lang, revision: u64) => {
+    ru: "сессия: синхронизировано · ревизия {}",
+    en: "session: resynchronized · revision {}"
+});
+msg_fn!(msg_session_disconnected(lang, reason: &str) => {
+    ru: "сессия: соединение потеряно ({})",
+    en: "session: disconnected ({})"
+});
+msg_fn!(msg_session_stopped(lang) => {
+    ru: "сессия остановлена",
+    en: "session stopped"
+});
+msg_fn!(msg_session_reconnected(lang, revision: u64) => {
+    ru: "сессия: переподключено · ревизия {}",
+    en: "session: reconnected · revision {}"
+});
+msg_fn!(msg_session_leave_sent(lang) => {
+    ru: "сессия: отправлено Leave хосту",
+    en: "session: Leave sent to host"
+});
+msg_fn!(msg_session_host_notified(lang) => {
+    ru: "сессия: участники уведомлены (Leave)",
+    en: "session: peers notified (Leave)"
+});
+msg_fn!(msg_session_panel_scan(lang, port: u16) => {
+    ru: "поиск хостов в LAN запущен (UDP {})",
+    en: "LAN host discovery started (UDP {})"
+});
+msg_fn!(msg_session_panel_listener_failed(lang, detail: &str) => {
+    ru: "LAN discovery недоступен: {}",
+    en: "LAN discovery unavailable: {}"
+});
+msg_fn!(msg_session_panel_no_host(lang) => {
+    ru: "хост не выбран — выберите строку из списка",
+    en: "no host selected — pick a host from the list"
+});
+msg_fn!(msg_session_peer_detail(lang, name: &str, role: &str, workspace_label: &str, workspace: &str, selection_label: &str, selection: &str) => {
+    ru: "{} ({}) · {}: {} · {}: {}",
+    en: "{} ({}) · {}: {} · {}: {}"
+});
+msg_fn!(msg_session_listening(lang, port: u16) => {
+    ru: "поиск в LAN активен (UDP {})",
+    en: "LAN discovery active (UDP {})"
+});
+msg_fn!(msg_session_lease_busy(lang, object_id: &str, holder: &str) => {
+    ru: "занято: {} — {}",
+    en: "busy: {} — {}"
+});
+msg_fn!(msg_session_announce_failed(lang, detail: &str) => {
+    ru: "LAN-анонс недоступен: {}",
+    en: "LAN announcement unavailable: {}"
+});
+msg_fn!(msg_session_host_open(lang, addrs: &str, port: u16) => {
+    ru: "Сессия открыта · LAN: {}:{} · ожидание гостя",
+    en: "Session open · LAN: {}:{} · waiting for guest"
+});
+msg_fn!(msg_session_announce(lang, port: u16) => {
+    ru: "LAN-анонс: UDP {}",
+    en: "LAN announce: UDP {}"
+});
+msg_fn!(msg_session_guest_host_label(lang, host: &str) => {
+    ru: "хост: {}",
+    en: "host: {}"
+});
+msg_fn!(msg_session_host_only(lang) => {
+    ru: "доступно только хосту сессии",
+    en: "available only to the session host"
+});
+msg_fn!(msg_session_object_busy(lang, object_id: &str, holder: &str) => {
+    ru: "объект '{}' занят: {}",
+    en: "object '{}' is busy: {}"
+});
+msg_fn!(msg_session_lease_expired(lang, object_id: &str) => {
+    ru: "аренда объекта '{}' истекла — изменение отменено",
+    en: "lease for object '{}' expired — edit rolled back"
+});
+msg_fn!(msg_session_remote_commit(lang, author: &str, revision: u64) => {
+    ru: "изменение от {} · ревизия {}",
+    en: "edit by {} · revision {}"
+});
+msg_fn!(msg_session_document_replaced(lang, revision: u64) => {
+    ru: "сцена заменена хостом · ревизия {}",
+    en: "scene replaced by host · revision {}"
+});
+msg_fn!(msg_session_rejected(lang, detail: &str) => {
+    ru: "сессия отклонила изменение: {}",
+    en: "session rejected the edit: {}"
+});
+msg_fn!(msg_session_reject_stale(lang) => {
+    ru: "устаревшая ревизия; сцена синхронизирована",
+    en: "stale revision; scene resynchronized"
+});
+msg_fn!(msg_session_reject_permission(lang) => {
+    ru: "недостаточно прав для изменения",
+    en: "insufficient permissions for this edit"
+});
+msg_fn!(msg_session_snapshot_rejected(lang, detail: &str) => {
+    ru: "ошибка приёма снапшота сцены: {}",
+    en: "scene snapshot transfer failed: {}"
+});
+msg_fn!(msg_session_peer_joined(lang, name: &str) => {
+    ru: "участник подключился: {}",
+    en: "peer joined: {}"
+});
+msg_fn!(msg_session_peer_left(lang, name: &str, reason: &str) => {
+    ru: "участник отключился: {} ({})",
+    en: "peer left: {} ({})"
+});
+msg_fn!(msg_session_autosaved(lang, path: &str, revision: u64) => {
+    ru: "автосохранение сцены (ревизия {}): {}",
+    en: "scene autosaved (revision {}): {}"
+});
+msg_fn!(msg_session_autosave_failed(lang, error: &str) => {
+    ru: "ошибка автосохранения сцены: {}",
+    en: "scene autosave failed: {}"
+});
+msg_fn!(msg_session_saved_by_host(lang, version: u64) => {
+    ru: "сцену сохраняет хост (ревизия {})",
+    en: "the host saves the scene (revision {})"
+});
+msg_fn!(msg_session_guest_save_host(lang) => {
+    ru: "сохранение выполняет хост; используйте «Сохранить как» для своей копии",
+    en: "the host performs saving; use Save As for your own copy"
+});
+msg_fn!(msg_session_saved_manual(lang, path: &str, revision: u64) => {
+    ru: "сцена сохранена хостом (ревизия {}): {}",
+    en: "scene saved by host (revision {}): {}"
+});
+msg_fn!(msg_session_undo_done(lang, kind: &str) => {
+    ru: "отменено своё действие: {}",
+    en: "undone own action: {}"
+});
+msg_fn!(msg_session_redo_done(lang, kind: &str) => {
+    ru: "повторено своё действие: {}",
+    en: "redone own action: {}"
+});
+msg_fn!(msg_session_op_transform(lang) => {
+    ru: "трансформация объекта",
+    en: "object transform"
+});
+msg_fn!(msg_session_op_config(lang) => {
+    ru: "параметры объекта",
+    en: "object parameters"
+});
+msg_fn!(msg_session_op_other(lang) => {
+    ru: "операция локации",
+    en: "location operation"
+});
+msg_fn!(msg_session_pending_lease(lang) => {
+    ru: "ожидание подтверждения аренды",
+    en: "waiting for lease confirmation"
+});
+msg_fn!(msg_session_status_host(lang, peers: usize, revision: u64, addrs: &str, port: u16) => {
+    ru: "сессия: хост · участников {} · рев {} · {}:{}",
+    en: "session: host · peers {} · rev {} · {}:{}"
+});
+msg_fn!(msg_session_status_guest(lang, peers: usize, revision: u64, rtt: &str, host: &str) => {
+    ru: "сессия: гость · участников {} · рев {} · rtt {} · {}",
+    en: "session: guest · peers {} · rev {} · rtt {} · {}"
+});
+msg_fn!(msg_session_status_guest_offline(lang, peers: usize, revision: u64, host: &str) => {
+    ru: "сессия: гость (нет связи) · участников {} · рев {} · {}",
+    en: "session: guest (offline) · peers {} · rev {} · {}"
+});
+msg_fn!(msg_session_err_name_empty(lang) => {
+    ru: "имя участника пустое",
+    en: "participant name is empty"
+});
+msg_fn!(msg_session_err_name_too_long(lang, len: usize, max: usize) => {
+    ru: "имя участника {} байт превышает лимит {}",
+    en: "participant name is {} bytes, limit {}"
+});
+msg_fn!(msg_session_err_name_control(lang) => {
+    ru: "имя участника содержит управляющий символ",
+    en: "participant name contains a control character"
+});
+msg_fn!(msg_session_err_invalid_port(lang, port: u16) => {
+    ru: "некорректный порт сессии: {}",
+    en: "invalid session port: {}"
+});
+msg_fn!(msg_session_err_invalid_address(lang, detail: &str) => {
+    ru: "некорректный адрес хоста сессии: {}",
+    en: "invalid session host address: {}"
+});
+msg_fn!(msg_session_err_bind(lang, detail: &str) => {
+    ru: "не удалось открыть UDP-сокет сессии: {}",
+    en: "failed to bind the session UDP socket: {}"
+});
+msg_fn!(msg_session_err_already(lang) => {
+    ru: "сессия уже запущена",
+    en: "session is already running"
+});
+msg_fn!(msg_session_err_not_in_session(lang) => {
+    ru: "сессия не запущена",
+    en: "no session is running"
+});
+msg_fn!(msg_session_err_host_only(lang) => {
+    ru: "операция доступна только хосту сессии",
+    en: "operation is allowed only for the session host"
+});
+msg_fn!(msg_session_err_no_scene(lang) => {
+    ru: "сцена локации отсутствует",
+    en: "location scene is missing"
+});
+msg_fn!(msg_session_err_scene(lang, detail: &str) => {
+    ru: "некорректная сцена сессии: {}",
+    en: "invalid session scene: {}"
+});
+msg_fn!(msg_session_err_collab(lang, detail: &str) => {
+    ru: "ошибка сессии: {}",
+    en: "session error: {}"
+});
+msg_fn!(msg_session_err_op(lang, detail: &str) => {
+    ru: "операция локации отклонена: {}",
+    en: "location operation rejected: {}"
+});
+msg_fn!(msg_session_err_permission(lang) => {
+    ru: "недостаточно прав для действия в сессии",
+    en: "insufficient permissions for this session action"
+});
+msg_fn!(msg_session_err_not_connected(lang) => {
+    ru: "нет подключения к сессии",
+    en: "session is not connected"
+});
+msg_fn!(msg_session_err_lease_denied(lang, object_id: &str, holder: &str) => {
+    ru: "объект '{}' занят участником {}",
+    en: "object '{}' is leased by {}"
+});
+msg_fn!(msg_session_err_preview_too_large(lang, size: usize, limit: usize) => {
+    ru: "preview {} байт превышает лимит {}",
+    en: "preview {} bytes exceeds limit {}"
+});
+msg_fn!(msg_session_err_invalid_operation(lang, detail: &str) => {
+    ru: "недопустимая операция сессии: {}",
+    en: "invalid session operation: {}"
+});
+
 // Scene diagnostics.
 msg_fn!(msg_scene_recovered(lang) => {
     ru: "3D-вьюпорт восстановлен",
@@ -1431,7 +1937,7 @@ pub fn type_label(lang: Lang, data_type: &str) -> &str {
     }
 }
 
-/// Display label for an inspector parameter key (JSON keys stay English).
+/// Display label for an inspector parameter key (persisted keys stay English).
 #[must_use]
 pub fn param_label(lang: Lang, name: &str) -> &str {
     let s = lang.s();

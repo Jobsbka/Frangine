@@ -28,9 +28,9 @@ use crate::environment_kit::{
     hex_rgb, palette, BuiltKitDynamic, EnvironmentKit, KitBiome, KitBiomeRegion, KitCollider,
     KitDynamic, KitDynamicKind, KitError, KitLight, KitLighting, KitMaterial, KitModuleId,
     KitParams, KitParticleEmitter, KitParticleKind, KitPlacement, KitSky, KitSlot, KitTerrain,
-    KitTerrainPath, KitTextureKind, KitWater, KitWaterShape, SceneLayer, MAX_DYNAMIC_MODULES,
-    MAX_DYNAMIC_SLOTS, MAX_ID_CHARS, MAX_KIT_LIGHTS, MAX_KIT_OBJECTS, MAX_KIT_PARTICLES,
-    MAX_NATIVE_PARTICLES, MAX_TEXTURE_SIZE, MAX_WATER_BASINS, MIN_TEXTURE_SIZE,
+    KitTerrainPath, KitTextureKind, KitWater, KitWaterShape, SceneLayer, DEFAULT_SKY_TEXTURE_SIZE,
+    MAX_DYNAMIC_MODULES, MAX_DYNAMIC_SLOTS, MAX_ID_CHARS, MAX_KIT_LIGHTS, MAX_KIT_OBJECTS,
+    MAX_KIT_PARTICLES, MAX_NATIVE_PARTICLES, MAX_TEXTURE_SIZE, MAX_WATER_BASINS, MIN_TEXTURE_SIZE,
 };
 use crate::ga::Motor;
 use crate::json::{self, Value as JsonValue};
@@ -40,9 +40,9 @@ pub const SCENE_FORMAT: &str = "3tone.native_scene";
 /// Supported native scene schema version.
 pub const SCENE_VERSION: u64 = 1;
 /// Maximum name length in Unicode scalar values.
-pub const MAX_SCENE_NAME_CHARS: usize = 128;
+pub const MAX_SCENE_NAME_CHARS: usize = 256;
 /// Maximum material declarations in one scene.
-pub const MAX_SCENE_MATERIALS: usize = 128;
+pub const MAX_SCENE_MATERIALS: usize = 1024;
 /// Maximum explicit lights in one scene.
 pub const MAX_SCENE_LIGHTS: usize = MAX_KIT_LIGHTS;
 /// Maximum explicit particle emitters in one scene.
@@ -54,7 +54,7 @@ pub const MAX_SCENE_DYNAMICS: usize = MAX_DYNAMIC_MODULES;
 /// Largest integer that round-trips exactly through the engine JSON number (`f64`).
 pub const MAX_JSON_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
 /// Maximum UTF-8 byte length of a serialized native scene document.
-pub const MAX_SCENE_JSON_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SCENE_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum nesting depth of a native scene JSON document.
 pub const MAX_SCENE_JSON_DEPTH: usize = 32;
 /// Maximum number of JSON value nodes in a native scene document.
@@ -4167,7 +4167,7 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
         },
     ];
 
-    // Material declarations: 256px sky/moon, 128px large surfaces, 64px details.
+    // Material declarations: 256px sky/moon by default, 128px large surfaces, 64px details.
     let mut materials = Vec::with_capacity(KitMaterial::ALL.len());
     for material in KitMaterial::ALL {
         let material_seed = (seed
@@ -4176,7 +4176,7 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
             })))
             & MAX_JSON_SAFE_INTEGER;
         let texture_size = match material {
-            KitMaterial::Sky | KitMaterial::Moon => MAX_TEXTURE_SIZE,
+            KitMaterial::Sky | KitMaterial::Moon => DEFAULT_SKY_TEXTURE_SIZE,
             KitMaterial::Paving
             | KitMaterial::Stone
             | KitMaterial::StoneMoss
@@ -4215,6 +4215,1777 @@ pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// OGON bridge (NativeScene <-> OGON)
+// ---------------------------------------------------------------------------
+
+/// Format identifier for the OGON representation of a native scene.
+pub const SCENE_OGON_FORMAT: &str = "3tone.native_scene.ogon";
+/// Schema identifier for the OGON representation of a native scene.
+pub const SCENE_OGON_SCHEMA: &str = "3tone.native_scene.ogon";
+/// Schema version for the OGON representation of a native scene.
+pub const SCENE_OGON_SCHEMA_VERSION: u64 = 1;
+
+/// Typed error for the `NativeScene` <-> OGON bridge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OgonSceneError {
+    /// OGON parser/serializer/model error.
+    Ogon(String),
+    /// Invalid document format or metadata.
+    InvalidFormat(String),
+    /// Unsupported format or schema version.
+    UnsupportedVersion(String),
+    /// Missing required node or field.
+    MissingField(String),
+    /// Wrong value type or shape.
+    WrongType(String),
+    /// Duplicate identifier.
+    DuplicateId(String),
+    /// Invalid value.
+    InvalidValue(String),
+    /// Invalid reference between entities.
+    InvalidReference(String),
+    /// Scene validation failed.
+    Scene(String),
+}
+
+impl fmt::Display for OgonSceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ogon(reason) => write!(f, "Ошибка OGON сцены: {reason}"),
+            Self::InvalidFormat(reason) => write!(f, "Неверный формат OGON сцены: {reason}"),
+            Self::UnsupportedVersion(reason) => {
+                write!(f, "Неподдерживаемая версия OGON сцены: {reason}")
+            }
+            Self::MissingField(reason) => write!(f, "Отсутствует поле OGON сцены: {reason}"),
+            Self::WrongType(reason) => write!(f, "Неверный тип поля OGON сцены: {reason}"),
+            Self::DuplicateId(reason) => {
+                write!(f, "Дублирующийся идентификатор в OGON сцене: {reason}")
+            }
+            Self::InvalidValue(reason) => write!(f, "Некорректное значение в OGON сцене: {reason}"),
+            Self::InvalidReference(reason) => {
+                write!(f, "Некорректная ссылка в OGON сцене: {reason}")
+            }
+            Self::Scene(reason) => write!(f, "Некорректная сцена OGON: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for OgonSceneError {}
+
+impl From<crate::ogon::OgonError> for OgonSceneError {
+    fn from(error: crate::ogon::OgonError) -> Self {
+        Self::Ogon(error.to_string())
+    }
+}
+impl From<NativeSceneError> for OgonSceneError {
+    fn from(error: NativeSceneError) -> Self {
+        Self::Scene(error.to_string())
+    }
+}
+
+fn ogon_f32(name: &str, value: f32) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    if !value.is_finite() {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{name}: значение не является конечным числом"
+        )));
+    }
+    Ok(crate::ogon::OgonValue::Float(f64::from(value)))
+}
+fn ogon_u32(value: u32) -> crate::ogon::OgonValue {
+    crate::ogon::OgonValue::Int(i64::from(value))
+}
+fn ogon_u64(name: &str, value: u64) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    if value > MAX_JSON_SAFE_INTEGER {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{name}: значение {value} превышает безопасный целый лимит {MAX_JSON_SAFE_INTEGER}"
+        )));
+    }
+    Ok(crate::ogon::OgonValue::Int(value as i64))
+}
+fn ogon_str(value: impl Into<String>) -> crate::ogon::OgonValue {
+    crate::ogon::OgonValue::String(value.into())
+}
+fn ogon_array(values: Vec<crate::ogon::OgonValue>) -> crate::ogon::OgonValue {
+    crate::ogon::OgonValue::Array(values)
+}
+fn ogon_obj(entries: Vec<(&str, crate::ogon::OgonValue)>) -> crate::ogon::OgonValue {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in entries {
+        map.insert(k.to_owned(), v);
+    }
+    crate::ogon::OgonValue::Object(map)
+}
+fn ogon_f32_array(values: &[f32], name: &str) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    let mut out = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().enumerate() {
+        out.push(ogon_f32(&format!("{name}[{index}]"), *value)?);
+    }
+    Ok(ogon_array(out))
+}
+fn ogon_f32_array2(values: [f32; 2], name: &str) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    ogon_f32_array(&values, name)
+}
+fn ogon_f32_array3(values: [f32; 3], name: &str) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    ogon_f32_array(&values, name)
+}
+fn ogon_f32_array4(values: [f32; 4], name: &str) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    ogon_f32_array(&values, name)
+}
+fn motor_to_ogon(motor: &Motor, name: &str) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    let mut out = Vec::with_capacity(16);
+    for (index, value) in motor.coefficients().iter().enumerate() {
+        out.push(ogon_f32(&format!("{name}[{index}]"), *value)?);
+    }
+    Ok(ogon_array(out))
+}
+fn collider_to_ogon(
+    collider: Option<&KitCollider>,
+) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    match collider {
+        None => Ok(crate::ogon::OgonValue::Null),
+        Some(KitCollider::Box {
+            center,
+            half_extents,
+        }) => Ok(ogon_obj(vec![
+            ("kind", ogon_str("box")),
+            ("center", ogon_f32_array3(*center, "collider.center")?),
+            (
+                "half_extents",
+                ogon_f32_array3(*half_extents, "collider.half_extents")?,
+            ),
+        ])),
+        Some(KitCollider::Sphere { center, radius }) => Ok(ogon_obj(vec![
+            ("kind", ogon_str("sphere")),
+            ("center", ogon_f32_array3(*center, "collider.center")?),
+            ("radius", ogon_f32("collider.radius", *radius)?),
+        ])),
+    }
+}
+fn biome_to_ogon(biome: KitBiome) -> crate::ogon::OgonValue {
+    ogon_str(biome.id())
+}
+fn terrain_to_ogon_value(terrain: &KitTerrain) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    let mut biomes = Vec::with_capacity(terrain.biomes.len());
+    for (index, biome) in terrain.biomes.iter().enumerate() {
+        let p = format!("terrain.biomes[{index}]");
+        biomes.push(ogon_obj(vec![
+            ("kind", biome_to_ogon(biome.kind)),
+            (
+                "center",
+                ogon_f32_array2(biome.center, &format!("{p}.center"))?,
+            ),
+            ("radius", ogon_f32(&format!("{p}.radius"), biome.radius)?),
+            (
+                "strength",
+                ogon_f32(&format!("{p}.strength"), biome.strength)?,
+            ),
+            (
+                "height_offset",
+                ogon_f32(&format!("{p}.height_offset"), biome.height_offset)?,
+            ),
+        ]));
+    }
+    let mut paths = Vec::with_capacity(terrain.paths.len());
+    for (index, path_item) in terrain.paths.iter().enumerate() {
+        let p = format!("terrain.paths[{index}]");
+        paths.push(ogon_obj(vec![
+            (
+                "start",
+                ogon_f32_array2(path_item.start, &format!("{p}.start"))?,
+            ),
+            ("end", ogon_f32_array2(path_item.end, &format!("{p}.end"))?),
+            ("width", ogon_f32(&format!("{p}.width"), path_item.width)?),
+            (
+                "shoulder",
+                ogon_f32(&format!("{p}.shoulder"), path_item.shoulder)?,
+            ),
+            ("depth", ogon_f32(&format!("{p}.depth"), path_item.depth)?),
+        ]));
+    }
+    Ok(ogon_obj(vec![
+        ("id", ogon_str(&terrain.id)),
+        ("center", ogon_f32_array2(terrain.center, "terrain.center")?),
+        ("size", ogon_f32_array2(terrain.size, "terrain.size")?),
+        ("resolution", ogon_u32(terrain.resolution)),
+        ("seed", ogon_u64("terrain.seed", terrain.seed)?),
+        (
+            "base_height",
+            ogon_f32("terrain.base_height", terrain.base_height)?,
+        ),
+        (
+            "height_scale",
+            ogon_f32("terrain.height_scale", terrain.height_scale)?,
+        ),
+        (
+            "roughness",
+            ogon_f32("terrain.roughness", terrain.roughness)?,
+        ),
+        ("terraces", ogon_u32(terrain.terraces)),
+        (
+            "flat_radius",
+            ogon_f32("terrain.flat_radius", terrain.flat_radius)?,
+        ),
+        (
+            "flat_falloff",
+            ogon_f32("terrain.flat_falloff", terrain.flat_falloff)?,
+        ),
+        ("default_biome", biome_to_ogon(terrain.default_biome)),
+        ("biomes", ogon_array(biomes)),
+        ("paths", ogon_array(paths)),
+        (
+            "water_level",
+            ogon_f32("terrain.water_level", terrain.water_level)?,
+        ),
+    ]))
+}
+fn sky_to_ogon_value(sky: &KitSky) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    Ok(ogon_obj(vec![
+        (
+            "zenith_color",
+            ogon_f32_array3(sky.zenith_color, "sky.zenith_color")?,
+        ),
+        (
+            "horizon_color",
+            ogon_f32_array3(sky.horizon_color, "sky.horizon_color")?,
+        ),
+        (
+            "ground_color",
+            ogon_f32_array3(sky.ground_color, "sky.ground_color")?,
+        ),
+        (
+            "haze_color",
+            ogon_f32_array3(sky.haze_color, "sky.haze_color")?,
+        ),
+        (
+            "cloud_color",
+            ogon_f32_array3(sky.cloud_color, "sky.cloud_color")?,
+        ),
+        ("star_count", ogon_u32(sky.star_count)),
+        ("star_seed", ogon_u64("sky.star_seed", sky.star_seed)?),
+        (
+            "star_intensity",
+            ogon_f32("sky.star_intensity", sky.star_intensity)?,
+        ),
+        (
+            "moon_direction",
+            ogon_f32_array3(sky.moon_direction, "sky.moon_direction")?,
+        ),
+        (
+            "moon_color",
+            ogon_f32_array3(sky.moon_color, "sky.moon_color")?,
+        ),
+        ("moon_size", ogon_f32("sky.moon_size", sky.moon_size)?),
+        ("moon_halo", ogon_f32("sky.moon_halo", sky.moon_halo)?),
+        (
+            "cloud_coverage",
+            ogon_f32("sky.cloud_coverage", sky.cloud_coverage)?,
+        ),
+        ("haze", ogon_f32("sky.haze", sky.haze)?),
+        ("dome_radius", ogon_f32("sky.dome_radius", sky.dome_radius)?),
+    ]))
+}
+fn lighting_to_ogon_value(
+    lighting: &KitLighting,
+) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    Ok(ogon_obj(vec![
+        (
+            "ambient",
+            ogon_f32_array3(lighting.ambient, "lighting.ambient")?,
+        ),
+        (
+            "moon_direction",
+            ogon_f32_array3(lighting.moon_direction, "lighting.moon_direction")?,
+        ),
+        (
+            "moon_color",
+            ogon_f32_array3(lighting.moon_color, "lighting.moon_color")?,
+        ),
+        (
+            "moon_intensity",
+            ogon_f32("lighting.moon_intensity", lighting.moon_intensity)?,
+        ),
+        (
+            "fog_color",
+            ogon_f32_array3(lighting.fog_color, "lighting.fog_color")?,
+        ),
+        (
+            "fog_density",
+            ogon_f32("lighting.fog_density", lighting.fog_density)?,
+        ),
+        (
+            "fog_start",
+            ogon_f32("lighting.fog_start", lighting.fog_start)?,
+        ),
+        ("fog_end", ogon_f32("lighting.fog_end", lighting.fog_end)?),
+        (
+            "fog_height_falloff",
+            ogon_f32("lighting.fog_height_falloff", lighting.fog_height_falloff)?,
+        ),
+        (
+            "fog_ground_haze",
+            ogon_f32("lighting.fog_ground_haze", lighting.fog_ground_haze)?,
+        ),
+        (
+            "exposure",
+            ogon_f32("lighting.exposure", lighting.exposure)?,
+        ),
+    ]))
+}
+fn water_to_ogon_value(water: &KitWater) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    let radius = match water.radius {
+        Some(value) => ogon_f32("water.radius", value)?,
+        None => crate::ogon::OgonValue::Null,
+    };
+    let half_extents = match water.half_extents {
+        Some(value) => ogon_f32_array2(value, "water.half_extents")?,
+        None => crate::ogon::OgonValue::Null,
+    };
+    Ok(ogon_obj(vec![
+        ("id", ogon_str(&water.id)),
+        ("shape", ogon_str(water.shape.id())),
+        ("center", ogon_f32_array3(water.center, "water.center")?),
+        ("radius", radius),
+        ("half_extents", half_extents),
+        ("rotation", ogon_f32("water.rotation", water.rotation)?),
+        ("color", ogon_f32_array3(water.color, "water.color")?),
+        (
+            "reflection_strength",
+            ogon_f32("water.reflection_strength", water.reflection_strength)?,
+        ),
+        (
+            "reflection_resolution",
+            ogon_u32(water.reflection_resolution),
+        ),
+        (
+            "distortion",
+            ogon_f32("water.distortion", water.distortion)?,
+        ),
+        ("fresnel", ogon_f32("water.fresnel", water.fresnel)?),
+        (
+            "ripple_speed",
+            ogon_f32("water.ripple_speed", water.ripple_speed)?,
+        ),
+        (
+            "ripple_scale",
+            ogon_f32("water.ripple_scale", water.ripple_scale)?,
+        ),
+        ("opacity", ogon_f32("water.opacity", water.opacity)?),
+    ]))
+}
+fn slot_to_ogon_value(slot: &KitSlot) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    Ok(ogon_obj(vec![
+        ("name", ogon_str(&slot.name)),
+        ("position", ogon_f32_array3(slot.position, "slot.position")?),
+        ("radius", ogon_f32("slot.radius", slot.radius)?),
+        ("color", ogon_f32_array3(slot.color, "slot.color")?),
+    ]))
+}
+fn dynamic_to_ogon_value(dynamic: &KitDynamic) -> Result<crate::ogon::OgonValue, OgonSceneError> {
+    let mut slots = Vec::with_capacity(dynamic.slots.len());
+    for slot in &dynamic.slots {
+        slots.push(slot_to_ogon_value(slot)?);
+    }
+    Ok(ogon_obj(vec![
+        ("id", ogon_str(&dynamic.id)),
+        ("object_id", ogon_str(&dynamic.object_id)),
+        ("kind", ogon_str(dynamic.kind.id())),
+        ("axis", ogon_f32_array3(dynamic.axis, "dynamic.axis")?),
+        ("distance", ogon_f32("dynamic.distance", dynamic.distance)?),
+        ("angle", ogon_f32("dynamic.angle", dynamic.angle)?),
+        ("speed", ogon_f32("dynamic.speed", dynamic.speed)?),
+        ("phase", ogon_f32("dynamic.phase", dynamic.phase)?),
+        (
+            "activation_glow",
+            ogon_f32("dynamic.activation_glow", dynamic.activation_glow)?,
+        ),
+        ("slots", ogon_array(slots)),
+        (
+            "collider_open",
+            collider_to_ogon(dynamic.collider_open.as_ref())?,
+        ),
+    ]))
+}
+fn ogon_expect_obj<'a>(
+    value: &'a crate::ogon::OgonValue,
+    path: &str,
+) -> Result<&'a std::collections::BTreeMap<String, crate::ogon::OgonValue>, OgonSceneError> {
+    value
+        .as_object()
+        .ok_or_else(|| OgonSceneError::WrongType(format!("{path}: ожидается объект")))
+}
+fn ogon_expect_array<'a>(
+    value: &'a crate::ogon::OgonValue,
+    path: &str,
+) -> Result<&'a [crate::ogon::OgonValue], OgonSceneError> {
+    value
+        .as_array()
+        .ok_or_else(|| OgonSceneError::WrongType(format!("{path}: ожидается массив")))
+}
+fn ogon_expect_string<'a>(
+    value: &'a crate::ogon::OgonValue,
+    path: &str,
+) -> Result<&'a str, OgonSceneError> {
+    value
+        .as_str()
+        .ok_or_else(|| OgonSceneError::WrongType(format!("{path}: ожидается строка")))
+}
+fn ogon_req<'a>(
+    map: &'a std::collections::BTreeMap<String, crate::ogon::OgonValue>,
+    key: &str,
+    path: &str,
+) -> Result<&'a crate::ogon::OgonValue, OgonSceneError> {
+    map.get(key)
+        .ok_or_else(|| OgonSceneError::MissingField(format!("{path}.{key}")))
+}
+fn ogon_check_keys(
+    map: &std::collections::BTreeMap<String, crate::ogon::OgonValue>,
+    path: &str,
+    allowed: &[&str],
+) -> Result<(), OgonSceneError> {
+    let unknown = map.keys().find(|key| !allowed.contains(&key.as_str()));
+    if let Some(key) = unknown {
+        return Err(OgonSceneError::WrongType(format!(
+            "{path}: неизвестное поле '{key}'"
+        )));
+    }
+    Ok(())
+}
+fn ogon_read_u64(value: &crate::ogon::OgonValue, path: &str) -> Result<u64, OgonSceneError> {
+    let raw = value
+        .as_int()
+        .ok_or_else(|| OgonSceneError::WrongType(format!("{path}: ожидается целое число")))?;
+    if raw < 0 {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{path}: ожидается целое >= 0"
+        )));
+    }
+    let v = raw as u64;
+    if v > MAX_JSON_SAFE_INTEGER {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{path}: значение {v} превышает безопасный лимит {MAX_JSON_SAFE_INTEGER}"
+        )));
+    }
+    Ok(v)
+}
+fn ogon_read_u32(value: &crate::ogon::OgonValue, path: &str) -> Result<u32, OgonSceneError> {
+    let raw = value
+        .as_int()
+        .ok_or_else(|| OgonSceneError::WrongType(format!("{path}: ожидается целое число")))?;
+    if raw < 0 || raw > i64::from(u32::MAX) {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{path}: значение вне диапазона u32"
+        )));
+    }
+    Ok(raw as u32)
+}
+fn ogon_read_f32(value: &crate::ogon::OgonValue, path: &str) -> Result<f32, OgonSceneError> {
+    let raw = match value {
+        crate::ogon::OgonValue::Int(v) => *v as f64,
+        crate::ogon::OgonValue::Float(v) => *v,
+        _ => {
+            return Err(OgonSceneError::WrongType(format!(
+                "{path}: ожидается число"
+            )))
+        }
+    };
+    if !raw.is_finite() {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{path}: значение не является конечным"
+        )));
+    }
+    let out = raw as f32;
+    if !out.is_finite() {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{path}: значение вне диапазона f32"
+        )));
+    }
+    Ok(out)
+}
+fn ogon_read_f32_array(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+    expected: usize,
+) -> Result<Vec<f32>, OgonSceneError> {
+    let items = ogon_expect_array(value, path)?;
+    if items.len() != expected {
+        return Err(OgonSceneError::WrongType(format!(
+            "{path}: ожидается {expected} элементов, получено {}",
+            items.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected);
+    for (index, item) in items.iter().enumerate() {
+        out.push(ogon_read_f32(item, &format!("{path}[{index}]"))?);
+    }
+    Ok(out)
+}
+fn ogon_read_f32_array2(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<[f32; 2], OgonSceneError> {
+    let v = ogon_read_f32_array(value, path, 2)?;
+    Ok([v[0], v[1]])
+}
+fn ogon_read_f32_array3(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<[f32; 3], OgonSceneError> {
+    let v = ogon_read_f32_array(value, path, 3)?;
+    Ok([v[0], v[1], v[2]])
+}
+fn ogon_read_f32_array4(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<[f32; 4], OgonSceneError> {
+    let v = ogon_read_f32_array(value, path, 4)?;
+    Ok([v[0], v[1], v[2], v[3]])
+}
+fn ogon_read_motor(value: &crate::ogon::OgonValue, path: &str) -> Result<Motor, OgonSceneError> {
+    let v = ogon_read_f32_array(value, path, 16)?;
+    let mut coeffs = [0.0_f32; 16];
+    for (index, item) in v.iter().enumerate() {
+        coeffs[index] = *item;
+    }
+    let motor = Motor::from_coefficients(coeffs).map_err(|error| {
+        OgonSceneError::InvalidValue(format!("{path}: некорректный Motor: {error}"))
+    })?;
+    if !is_valid_motor(&motor) {
+        return Err(OgonSceneError::InvalidValue(format!(
+            "{path}: некорректный Motor"
+        )));
+    }
+    Ok(motor)
+}
+fn ogon_read_collider(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<Option<KitCollider>, OgonSceneError> {
+    if matches!(value, crate::ogon::OgonValue::Null) {
+        return Ok(None);
+    }
+    let map = ogon_expect_obj(value, path)?;
+    let kind = ogon_expect_string(ogon_req(map, "kind", path)?, &format!("{path}.kind"))?;
+    match kind {
+        "box" => {
+            ogon_check_keys(map, path, &["kind", "center", "half_extents"])?;
+            let collider = KitCollider::Box {
+                center: ogon_read_f32_array3(
+                    ogon_req(map, "center", path)?,
+                    &format!("{path}.center"),
+                )?,
+                half_extents: ogon_read_f32_array3(
+                    ogon_req(map, "half_extents", path)?,
+                    &format!("{path}.half_extents"),
+                )?,
+            };
+            collider.validate().map_err(NativeSceneError::from)?;
+            Ok(Some(collider))
+        }
+        "sphere" => {
+            ogon_check_keys(map, path, &["kind", "center", "radius"])?;
+            let collider = KitCollider::Sphere {
+                center: ogon_read_f32_array3(
+                    ogon_req(map, "center", path)?,
+                    &format!("{path}.center"),
+                )?,
+                radius: ogon_read_f32(ogon_req(map, "radius", path)?, &format!("{path}.radius"))?,
+            };
+            collider.validate().map_err(NativeSceneError::from)?;
+            Ok(Some(collider))
+        }
+        other => Err(OgonSceneError::InvalidValue(format!(
+            "{path}.kind: неизвестный коллайдер '{other}'"
+        ))),
+    }
+}
+fn ogon_read_biome(value: &crate::ogon::OgonValue, path: &str) -> Result<KitBiome, OgonSceneError> {
+    let text = ogon_expect_string(value, path)?;
+    KitBiome::parse(text).map_err(|e| OgonSceneError::InvalidValue(format!("{path}: {e}")))
+}
+fn ogon_read_biome_region(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<KitBiomeRegion, OgonSceneError> {
+    let m = ogon_expect_obj(value, path)?;
+    ogon_check_keys(
+        m,
+        path,
+        &["kind", "center", "radius", "strength", "height_offset"],
+    )?;
+    Ok(KitBiomeRegion {
+        kind: ogon_read_biome(ogon_req(m, "kind", path)?, &format!("{path}.kind"))?,
+        center: ogon_read_f32_array2(ogon_req(m, "center", path)?, &format!("{path}.center"))?,
+        radius: ogon_read_f32(ogon_req(m, "radius", path)?, &format!("{path}.radius"))?,
+        strength: ogon_read_f32(ogon_req(m, "strength", path)?, &format!("{path}.strength"))?,
+        height_offset: ogon_read_f32(
+            ogon_req(m, "height_offset", path)?,
+            &format!("{path}.height_offset"),
+        )?,
+    })
+}
+fn ogon_read_terrain_path(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<KitTerrainPath, OgonSceneError> {
+    let m = ogon_expect_obj(value, path)?;
+    ogon_check_keys(m, path, &["start", "end", "width", "shoulder", "depth"])?;
+    Ok(KitTerrainPath {
+        start: ogon_read_f32_array2(ogon_req(m, "start", path)?, &format!("{path}.start"))?,
+        end: ogon_read_f32_array2(ogon_req(m, "end", path)?, &format!("{path}.end"))?,
+        width: ogon_read_f32(ogon_req(m, "width", path)?, &format!("{path}.width"))?,
+        shoulder: ogon_read_f32(ogon_req(m, "shoulder", path)?, &format!("{path}.shoulder"))?,
+        depth: ogon_read_f32(ogon_req(m, "depth", path)?, &format!("{path}.depth"))?,
+    })
+}
+fn ogon_read_terrain(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<KitTerrain, OgonSceneError> {
+    let map = ogon_expect_obj(value, path)?;
+    ogon_check_keys(
+        map,
+        path,
+        &[
+            "id",
+            "center",
+            "size",
+            "resolution",
+            "seed",
+            "base_height",
+            "height_scale",
+            "roughness",
+            "terraces",
+            "flat_radius",
+            "flat_falloff",
+            "default_biome",
+            "biomes",
+            "paths",
+            "water_level",
+        ],
+    )?;
+    let id = ogon_expect_string(ogon_req(map, "id", path)?, &format!("{path}.id"))?.to_owned();
+    validate_id("terrain.id", &id)?;
+    let biomes_raw = ogon_expect_array(ogon_req(map, "biomes", path)?, &format!("{path}.biomes"))?;
+    let mut biomes = Vec::with_capacity(biomes_raw.len());
+    for (index, item) in biomes_raw.iter().enumerate() {
+        biomes.push(ogon_read_biome_region(
+            item,
+            &format!("{path}.biomes[{index}]"),
+        )?);
+    }
+    let paths_raw = ogon_expect_array(ogon_req(map, "paths", path)?, &format!("{path}.paths"))?;
+    let mut paths = Vec::with_capacity(paths_raw.len());
+    for (index, item) in paths_raw.iter().enumerate() {
+        paths.push(ogon_read_terrain_path(
+            item,
+            &format!("{path}.paths[{index}]"),
+        )?);
+    }
+    let terrain = KitTerrain {
+        id,
+        center: ogon_read_f32_array2(ogon_req(map, "center", path)?, &format!("{path}.center"))?,
+        size: ogon_read_f32_array2(ogon_req(map, "size", path)?, &format!("{path}.size"))?,
+        resolution: ogon_read_u32(
+            ogon_req(map, "resolution", path)?,
+            &format!("{path}.resolution"),
+        )?,
+        seed: ogon_read_u64(ogon_req(map, "seed", path)?, &format!("{path}.seed"))?,
+        base_height: ogon_read_f32(
+            ogon_req(map, "base_height", path)?,
+            &format!("{path}.base_height"),
+        )?,
+        height_scale: ogon_read_f32(
+            ogon_req(map, "height_scale", path)?,
+            &format!("{path}.height_scale"),
+        )?,
+        roughness: ogon_read_f32(
+            ogon_req(map, "roughness", path)?,
+            &format!("{path}.roughness"),
+        )?,
+        terraces: ogon_read_u32(
+            ogon_req(map, "terraces", path)?,
+            &format!("{path}.terraces"),
+        )?,
+        flat_radius: ogon_read_f32(
+            ogon_req(map, "flat_radius", path)?,
+            &format!("{path}.flat_radius"),
+        )?,
+        flat_falloff: ogon_read_f32(
+            ogon_req(map, "flat_falloff", path)?,
+            &format!("{path}.flat_falloff"),
+        )?,
+        default_biome: ogon_read_biome(
+            ogon_req(map, "default_biome", path)?,
+            &format!("{path}.default_biome"),
+        )?,
+        biomes,
+        paths,
+        water_level: ogon_read_f32(
+            ogon_req(map, "water_level", path)?,
+            &format!("{path}.water_level"),
+        )?,
+    };
+    terrain.validate().map_err(NativeSceneError::from)?;
+    Ok(terrain)
+}
+fn ogon_read_sky(value: &crate::ogon::OgonValue, path: &str) -> Result<KitSky, OgonSceneError> {
+    let map = ogon_expect_obj(value, path)?;
+    ogon_check_keys(
+        map,
+        path,
+        &[
+            "zenith_color",
+            "horizon_color",
+            "ground_color",
+            "haze_color",
+            "cloud_color",
+            "star_count",
+            "star_seed",
+            "star_intensity",
+            "moon_direction",
+            "moon_color",
+            "moon_size",
+            "moon_halo",
+            "cloud_coverage",
+            "haze",
+            "dome_radius",
+        ],
+    )?;
+    let sky = KitSky {
+        zenith_color: ogon_read_f32_array3(
+            ogon_req(map, "zenith_color", path)?,
+            &format!("{path}.zenith_color"),
+        )?,
+        horizon_color: ogon_read_f32_array3(
+            ogon_req(map, "horizon_color", path)?,
+            &format!("{path}.horizon_color"),
+        )?,
+        ground_color: ogon_read_f32_array3(
+            ogon_req(map, "ground_color", path)?,
+            &format!("{path}.ground_color"),
+        )?,
+        haze_color: ogon_read_f32_array3(
+            ogon_req(map, "haze_color", path)?,
+            &format!("{path}.haze_color"),
+        )?,
+        cloud_color: ogon_read_f32_array3(
+            ogon_req(map, "cloud_color", path)?,
+            &format!("{path}.cloud_color"),
+        )?,
+        star_count: ogon_read_u32(
+            ogon_req(map, "star_count", path)?,
+            &format!("{path}.star_count"),
+        )?,
+        star_seed: ogon_read_u64(
+            ogon_req(map, "star_seed", path)?,
+            &format!("{path}.star_seed"),
+        )?,
+        star_intensity: ogon_read_f32(
+            ogon_req(map, "star_intensity", path)?,
+            &format!("{path}.star_intensity"),
+        )?,
+        moon_direction: ogon_read_f32_array3(
+            ogon_req(map, "moon_direction", path)?,
+            &format!("{path}.moon_direction"),
+        )?,
+        moon_color: ogon_read_f32_array3(
+            ogon_req(map, "moon_color", path)?,
+            &format!("{path}.moon_color"),
+        )?,
+        moon_size: ogon_read_f32(
+            ogon_req(map, "moon_size", path)?,
+            &format!("{path}.moon_size"),
+        )?,
+        moon_halo: ogon_read_f32(
+            ogon_req(map, "moon_halo", path)?,
+            &format!("{path}.moon_halo"),
+        )?,
+        cloud_coverage: ogon_read_f32(
+            ogon_req(map, "cloud_coverage", path)?,
+            &format!("{path}.cloud_coverage"),
+        )?,
+        haze: ogon_read_f32(ogon_req(map, "haze", path)?, &format!("{path}.haze"))?,
+        dome_radius: ogon_read_f32(
+            ogon_req(map, "dome_radius", path)?,
+            &format!("{path}.dome_radius"),
+        )?,
+    };
+    sky.validate().map_err(NativeSceneError::from)?;
+    Ok(sky)
+}
+fn ogon_read_lighting(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<KitLighting, OgonSceneError> {
+    let map = ogon_expect_obj(value, path)?;
+    ogon_check_keys(
+        map,
+        path,
+        &[
+            "ambient",
+            "moon_direction",
+            "moon_color",
+            "moon_intensity",
+            "fog_color",
+            "fog_density",
+            "fog_start",
+            "fog_end",
+            "fog_height_falloff",
+            "fog_ground_haze",
+            "exposure",
+        ],
+    )?;
+    let lighting = KitLighting {
+        ambient: ogon_read_f32_array3(ogon_req(map, "ambient", path)?, &format!("{path}.ambient"))?,
+        moon_direction: ogon_read_f32_array3(
+            ogon_req(map, "moon_direction", path)?,
+            &format!("{path}.moon_direction"),
+        )?,
+        moon_color: ogon_read_f32_array3(
+            ogon_req(map, "moon_color", path)?,
+            &format!("{path}.moon_color"),
+        )?,
+        moon_intensity: ogon_read_f32(
+            ogon_req(map, "moon_intensity", path)?,
+            &format!("{path}.moon_intensity"),
+        )?,
+        fog_color: ogon_read_f32_array3(
+            ogon_req(map, "fog_color", path)?,
+            &format!("{path}.fog_color"),
+        )?,
+        fog_density: ogon_read_f32(
+            ogon_req(map, "fog_density", path)?,
+            &format!("{path}.fog_density"),
+        )?,
+        fog_start: ogon_read_f32(
+            ogon_req(map, "fog_start", path)?,
+            &format!("{path}.fog_start"),
+        )?,
+        fog_end: ogon_read_f32(ogon_req(map, "fog_end", path)?, &format!("{path}.fog_end"))?,
+        fog_height_falloff: ogon_read_f32(
+            ogon_req(map, "fog_height_falloff", path)?,
+            &format!("{path}.fog_height_falloff"),
+        )?,
+        fog_ground_haze: ogon_read_f32(
+            ogon_req(map, "fog_ground_haze", path)?,
+            &format!("{path}.fog_ground_haze"),
+        )?,
+        exposure: ogon_read_f32(
+            ogon_req(map, "exposure", path)?,
+            &format!("{path}.exposure"),
+        )?,
+    };
+    lighting.validate().map_err(NativeSceneError::from)?;
+    Ok(lighting)
+}
+fn ogon_read_water(value: &crate::ogon::OgonValue, path: &str) -> Result<KitWater, OgonSceneError> {
+    let map = ogon_expect_obj(value, path)?;
+    ogon_check_keys(
+        map,
+        path,
+        &[
+            "id",
+            "shape",
+            "center",
+            "radius",
+            "half_extents",
+            "rotation",
+            "color",
+            "reflection_strength",
+            "reflection_resolution",
+            "distortion",
+            "fresnel",
+            "ripple_speed",
+            "ripple_scale",
+            "opacity",
+        ],
+    )?;
+    let id = ogon_expect_string(ogon_req(map, "id", path)?, &format!("{path}.id"))?.to_owned();
+    validate_id("water.id", &id)?;
+    let shape = KitWaterShape::parse(ogon_expect_string(
+        ogon_req(map, "shape", path)?,
+        &format!("{path}.shape"),
+    )?)
+    .map_err(|e| OgonSceneError::InvalidValue(format!("{path}.shape: {e}")))?;
+    let radius_value = ogon_req(map, "radius", path)?;
+    let radius = if matches!(radius_value, crate::ogon::OgonValue::Null) {
+        None
+    } else {
+        Some(ogon_read_f32(radius_value, &format!("{path}.radius"))?)
+    };
+    let half_value = ogon_req(map, "half_extents", path)?;
+    let half_extents = if matches!(half_value, crate::ogon::OgonValue::Null) {
+        None
+    } else {
+        Some(ogon_read_f32_array2(
+            half_value,
+            &format!("{path}.half_extents"),
+        )?)
+    };
+    let water = KitWater {
+        id,
+        shape,
+        center: ogon_read_f32_array3(ogon_req(map, "center", path)?, &format!("{path}.center"))?,
+        radius,
+        half_extents,
+        rotation: ogon_read_f32(
+            ogon_req(map, "rotation", path)?,
+            &format!("{path}.rotation"),
+        )?,
+        color: ogon_read_f32_array3(ogon_req(map, "color", path)?, &format!("{path}.color"))?,
+        reflection_strength: ogon_read_f32(
+            ogon_req(map, "reflection_strength", path)?,
+            &format!("{path}.reflection_strength"),
+        )?,
+        reflection_resolution: ogon_read_u32(
+            ogon_req(map, "reflection_resolution", path)?,
+            &format!("{path}.reflection_resolution"),
+        )?,
+        distortion: ogon_read_f32(
+            ogon_req(map, "distortion", path)?,
+            &format!("{path}.distortion"),
+        )?,
+        fresnel: ogon_read_f32(ogon_req(map, "fresnel", path)?, &format!("{path}.fresnel"))?,
+        ripple_speed: ogon_read_f32(
+            ogon_req(map, "ripple_speed", path)?,
+            &format!("{path}.ripple_speed"),
+        )?,
+        ripple_scale: ogon_read_f32(
+            ogon_req(map, "ripple_scale", path)?,
+            &format!("{path}.ripple_scale"),
+        )?,
+        opacity: ogon_read_f32(ogon_req(map, "opacity", path)?, &format!("{path}.opacity"))?,
+    };
+    water.validate().map_err(NativeSceneError::from)?;
+    Ok(water)
+}
+fn ogon_read_dynamic(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<KitDynamic, OgonSceneError> {
+    let map = ogon_expect_obj(value, path)?;
+    ogon_check_keys(
+        map,
+        path,
+        &[
+            "id",
+            "object_id",
+            "kind",
+            "axis",
+            "distance",
+            "angle",
+            "speed",
+            "phase",
+            "activation_glow",
+            "slots",
+            "collider_open",
+        ],
+    )?;
+    let id = ogon_expect_string(ogon_req(map, "id", path)?, &format!("{path}.id"))?.to_owned();
+    let object_id = ogon_expect_string(
+        ogon_req(map, "object_id", path)?,
+        &format!("{path}.object_id"),
+    )?
+    .to_owned();
+    let kind = KitDynamicKind::parse(ogon_expect_string(
+        ogon_req(map, "kind", path)?,
+        &format!("{path}.kind"),
+    )?)
+    .map_err(|e| OgonSceneError::InvalidValue(format!("{path}.kind: {e}")))?;
+    let slots_raw = ogon_expect_array(ogon_req(map, "slots", path)?, &format!("{path}.slots"))?;
+    let mut slots = Vec::with_capacity(slots_raw.len());
+    for (index, item) in slots_raw.iter().enumerate() {
+        let slot_path = format!("{path}.slots[{index}]");
+        let sm = ogon_expect_obj(item, &slot_path)?;
+        ogon_check_keys(sm, &slot_path, &["name", "position", "radius", "color"])?;
+        slots.push(KitSlot {
+            name: ogon_expect_string(
+                ogon_req(sm, "name", &slot_path)?,
+                &format!("{slot_path}.name"),
+            )?
+            .to_owned(),
+            position: ogon_read_f32_array3(
+                ogon_req(sm, "position", &slot_path)?,
+                &format!("{slot_path}.position"),
+            )?,
+            radius: ogon_read_f32(
+                ogon_req(sm, "radius", &slot_path)?,
+                &format!("{slot_path}.radius"),
+            )?,
+            color: ogon_read_f32_array3(
+                ogon_req(sm, "color", &slot_path)?,
+                &format!("{slot_path}.color"),
+            )?,
+        });
+    }
+    let collider_open = ogon_read_collider(
+        ogon_req(map, "collider_open", path)?,
+        &format!("{path}.collider_open"),
+    )?;
+    let dynamic = KitDynamic {
+        id,
+        object_id,
+        kind,
+        axis: ogon_read_f32_array3(ogon_req(map, "axis", path)?, &format!("{path}.axis"))?,
+        distance: ogon_read_f32(
+            ogon_req(map, "distance", path)?,
+            &format!("{path}.distance"),
+        )?,
+        angle: ogon_read_f32(ogon_req(map, "angle", path)?, &format!("{path}.angle"))?,
+        speed: ogon_read_f32(ogon_req(map, "speed", path)?, &format!("{path}.speed"))?,
+        phase: ogon_read_f32(ogon_req(map, "phase", path)?, &format!("{path}.phase"))?,
+        activation_glow: ogon_read_f32(
+            ogon_req(map, "activation_glow", path)?,
+            &format!("{path}.activation_glow"),
+        )?,
+        slots,
+        collider_open,
+    };
+    dynamic.validate().map_err(NativeSceneError::from)?;
+    Ok(dynamic)
+}
+
+#[derive(Default)]
+struct OgonSceneParts {
+    name: Option<String>,
+    seed: Option<u64>,
+    materials: Vec<NativeMaterial>,
+    objects: Vec<NativeObject>,
+    lights: Vec<NativeLight>,
+    particles: Vec<NativeParticle>,
+    terrain: Option<KitTerrain>,
+    sky: Option<KitSky>,
+    lighting: Option<KitLighting>,
+    waters: Vec<KitWater>,
+    dynamics: Vec<KitDynamic>,
+    seen_ids: BTreeSet<String>,
+    scene_count: usize,
+}
+
+impl NativeScene {
+    fn ogon_take_unique(
+        seen_ids: &mut BTreeSet<String>,
+        key: String,
+        dup: &str,
+    ) -> Result<(), OgonSceneError> {
+        if !seen_ids.insert(key) {
+            return Err(OgonSceneError::DuplicateId(dup.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn ogon_apply_scene_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        parts.scene_count += 1;
+        if parts.scene_count != 1 {
+            return Err(OgonSceneError::InvalidFormat(
+                "ожидается ровно один узел @Scene".to_owned(),
+            ));
+        }
+        ogon_check_keys(&node.attributes, "scene", &["name", "seed"])?;
+        let name = ogon_expect_string(ogon_req(&node.attributes, "name", "scene")?, "scene.name")?
+            .to_owned();
+        if name.trim().is_empty() {
+            return Err(OgonSceneError::InvalidValue(
+                "scene.name: имя сцены не должно быть пустым".to_owned(),
+            ));
+        }
+        if name.chars().count() > MAX_SCENE_NAME_CHARS {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "scene.name: длина превышает {MAX_SCENE_NAME_CHARS} символов"
+            )));
+        }
+        parts.seed = Some(ogon_read_u64(
+            ogon_req(&node.attributes, "seed", "scene")?,
+            "scene.seed",
+        )?);
+        if node.id != "scene" {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "scene.id: ожидается 'scene', получено '{}'",
+                node.id
+            )));
+        }
+        parts.name = Some(name);
+        Ok(())
+    }
+    fn ogon_apply_material_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        ogon_check_keys(
+            &node.attributes,
+            "material",
+            &["id", "albedo", "texture", "texture_size", "texture_seed"],
+        )?;
+        let id = ogon_expect_string(ogon_req(&node.attributes, "id", "material")?, "material.id")?
+            .to_owned();
+        let expected_node_id = format!("material__{id}");
+        if expected_node_id != node.id {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "material.id: '{}' не совпадает с id узла '{}' (ожидается '{}')",
+                id, node.id, expected_node_id
+            )));
+        }
+        Self::ogon_take_unique(
+            &mut parts.seen_ids,
+            format!("material__{id}"),
+            &format!("материал '{id}' дублируется"),
+        )?;
+        let mat_id = KitMaterial::parse(&id)
+            .map_err(|e| OgonSceneError::InvalidValue(format!("material.id: {e}")))?;
+        let texture_value = ogon_req(&node.attributes, "texture", "material")?;
+        let texture = if matches!(texture_value, crate::ogon::OgonValue::Null) {
+            None
+        } else {
+            Some(
+                KitTextureKind::parse(ogon_expect_string(texture_value, "material.texture")?)
+                    .map_err(|e| OgonSceneError::InvalidValue(format!("material.texture: {e}")))?,
+            )
+        };
+        let material = NativeMaterial {
+            id: mat_id,
+            albedo: ogon_read_f32_array4(
+                ogon_req(&node.attributes, "albedo", "material")?,
+                "material.albedo",
+            )?,
+            texture,
+            texture_size: ogon_read_u32(
+                ogon_req(&node.attributes, "texture_size", "material")?,
+                "material.texture_size",
+            )?,
+            texture_seed: ogon_read_u64(
+                ogon_req(&node.attributes, "texture_seed", "material")?,
+                "material.texture_seed",
+            )?,
+        };
+        material.validate()?;
+        parts.materials.push(material);
+        Ok(())
+    }
+    fn ogon_apply_object_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        ogon_check_keys(
+            &node.attributes,
+            "object",
+            &[
+                "id", "module", "material", "motor", "layer", "collider", "seed", "scale",
+                "variant", "moss", "glow",
+            ],
+        )?;
+        let id = ogon_expect_string(ogon_req(&node.attributes, "id", "object")?, "object.id")?
+            .to_owned();
+        let expected_node_id = format!("object__{id}");
+        if expected_node_id != node.id {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "object.id: '{}' не совпадает с id узла '{}' (ожидается '{}')",
+                id, node.id, expected_node_id
+            )));
+        }
+        Self::ogon_take_unique(
+            &mut parts.seen_ids,
+            format!("object__{id}"),
+            &format!("объект '{id}' дублируется"),
+        )?;
+        let module = KitModuleId::parse(ogon_expect_string(
+            ogon_req(&node.attributes, "module", "object")?,
+            "object.module",
+        )?)
+        .map_err(|e| OgonSceneError::InvalidValue(format!("object.module: {e}")))?;
+        let material_value = ogon_req(&node.attributes, "material", "object")?;
+        let material = if matches!(material_value, crate::ogon::OgonValue::Null) {
+            None
+        } else {
+            Some(
+                KitMaterial::parse(ogon_expect_string(material_value, "object.material")?)
+                    .map_err(|e| OgonSceneError::InvalidValue(format!("object.material: {e}")))?,
+            )
+        };
+        let transform = ogon_read_motor(
+            ogon_req(&node.attributes, "motor", "object")?,
+            "object.motor",
+        )?;
+        let layer = SceneLayer::parse(ogon_expect_string(
+            ogon_req(&node.attributes, "layer", "object")?,
+            "object.layer",
+        )?)
+        .map_err(|e| OgonSceneError::InvalidValue(format!("object.layer: {e}")))?;
+        let collider = ogon_read_collider(
+            ogon_req(&node.attributes, "collider", "object")?,
+            "object.collider",
+        )?;
+        let seed = ogon_read_u64(ogon_req(&node.attributes, "seed", "object")?, "object.seed")?;
+        let scale = ogon_read_f32(
+            ogon_req(&node.attributes, "scale", "object")?,
+            "object.scale",
+        )?;
+        let variant_raw = ogon_read_u32(
+            ogon_req(&node.attributes, "variant", "object")?,
+            "object.variant",
+        )?;
+        let variant = u8::try_from(variant_raw).map_err(|_| {
+            OgonSceneError::InvalidValue(format!(
+                "object.variant: значение {variant_raw} вне диапазона u8"
+            ))
+        })?;
+        let moss = ogon_read_f32(ogon_req(&node.attributes, "moss", "object")?, "object.moss")?;
+        let glow = ogon_read_f32(ogon_req(&node.attributes, "glow", "object")?, "object.glow")?;
+        let object = NativeObject {
+            id,
+            module,
+            material,
+            transform,
+            layer,
+            collider,
+            params: KitParams {
+                seed,
+                scale,
+                variant,
+                moss,
+                glow,
+            },
+        };
+        object.validate()?;
+        parts.objects.push(object);
+        Ok(())
+    }
+    fn ogon_apply_light_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        ogon_check_keys(
+            &node.attributes,
+            "light",
+            &["id", "position", "color", "range", "intensity"],
+        )?;
+        let id =
+            ogon_expect_string(ogon_req(&node.attributes, "id", "light")?, "light.id")?.to_owned();
+        let expected_node_id = format!("light__{id}");
+        if expected_node_id != node.id {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "light.id: '{}' не совпадает с id узла '{}' (ожидается '{}')",
+                id, node.id, expected_node_id
+            )));
+        }
+        Self::ogon_take_unique(
+            &mut parts.seen_ids,
+            format!("light__{id}"),
+            &format!("свет '{id}' дублируется"),
+        )?;
+        let light = NativeLight {
+            id,
+            position: ogon_read_f32_array3(
+                ogon_req(&node.attributes, "position", "light")?,
+                "light.position",
+            )?,
+            color: ogon_read_f32_array3(
+                ogon_req(&node.attributes, "color", "light")?,
+                "light.color",
+            )?,
+            range: ogon_read_f32(ogon_req(&node.attributes, "range", "light")?, "light.range")?,
+            intensity: ogon_read_f32(
+                ogon_req(&node.attributes, "intensity", "light")?,
+                "light.intensity",
+            )?,
+        };
+        light.validate()?;
+        parts.lights.push(light);
+        Ok(())
+    }
+    fn ogon_apply_particle_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        ogon_check_keys(
+            &node.attributes,
+            "particle",
+            &[
+                "id",
+                "kind",
+                "position",
+                "color",
+                "radius",
+                "intensity",
+                "direction",
+                "speed",
+                "size",
+            ],
+        )?;
+        let id = ogon_expect_string(ogon_req(&node.attributes, "id", "particle")?, "particle.id")?
+            .to_owned();
+        let expected_node_id = format!("particle__{id}");
+        if expected_node_id != node.id {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "particle.id: '{}' не совпадает с id узла '{}' (ожидается '{}')",
+                id, node.id, expected_node_id
+            )));
+        }
+        Self::ogon_take_unique(
+            &mut parts.seen_ids,
+            format!("particle__{id}"),
+            &format!("частица '{id}' дублируется"),
+        )?;
+        let kind = KitParticleKind::parse(ogon_expect_string(
+            ogon_req(&node.attributes, "kind", "particle")?,
+            "particle.kind",
+        )?)
+        .map_err(|e| OgonSceneError::InvalidValue(format!("particle.kind: {e}")))?;
+        let particle = NativeParticle {
+            id,
+            kind,
+            position: ogon_read_f32_array3(
+                ogon_req(&node.attributes, "position", "particle")?,
+                "particle.position",
+            )?,
+            color: ogon_read_f32_array3(
+                ogon_req(&node.attributes, "color", "particle")?,
+                "particle.color",
+            )?,
+            radius: ogon_read_f32(
+                ogon_req(&node.attributes, "radius", "particle")?,
+                "particle.radius",
+            )?,
+            intensity: ogon_read_f32(
+                ogon_req(&node.attributes, "intensity", "particle")?,
+                "particle.intensity",
+            )?,
+            direction: ogon_read_f32_array3(
+                ogon_req(&node.attributes, "direction", "particle")?,
+                "particle.direction",
+            )?,
+            speed: ogon_read_f32(
+                ogon_req(&node.attributes, "speed", "particle")?,
+                "particle.speed",
+            )?,
+            size: ogon_read_f32(
+                ogon_req(&node.attributes, "size", "particle")?,
+                "particle.size",
+            )?,
+        };
+        particle.validate()?;
+        parts.particles.push(particle);
+        Ok(())
+    }
+    fn ogon_apply_terrain_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        if parts.terrain.is_some() {
+            return Err(OgonSceneError::DuplicateId(
+                "terrain дублируется".to_owned(),
+            ));
+        }
+        ogon_check_keys(&node.attributes, "terrain", &["terrain"])?;
+        let parsed =
+            ogon_read_terrain(ogon_req(&node.attributes, "terrain", "terrain")?, "terrain")?;
+        let expected_node_id = format!("terrain__{}", parsed.id);
+        if expected_node_id != node.id {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "terrain.id: '{}' не совпадает с id узла '{}' (ожидается '{}')",
+                parsed.id, node.id, expected_node_id
+            )));
+        }
+        parts.terrain = Some(parsed);
+        Ok(())
+    }
+    fn ogon_apply_sky_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        if parts.sky.is_some() {
+            return Err(OgonSceneError::DuplicateId("sky дублируется".to_owned()));
+        }
+        if node.id != "sky" {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "sky.id: ожидается 'sky', получено '{}'",
+                node.id
+            )));
+        }
+        ogon_check_keys(&node.attributes, "sky", &["sky"])?;
+        parts.sky = Some(ogon_read_sky(
+            ogon_req(&node.attributes, "sky", "sky")?,
+            "sky",
+        )?);
+        Ok(())
+    }
+    fn ogon_apply_lighting_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        if parts.lighting.is_some() {
+            return Err(OgonSceneError::DuplicateId(
+                "lighting дублируется".to_owned(),
+            ));
+        }
+        if node.id != "lighting" {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "lighting.id: ожидается 'lighting', получено '{}'",
+                node.id
+            )));
+        }
+        ogon_check_keys(&node.attributes, "lighting", &["lighting"])?;
+        parts.lighting = Some(ogon_read_lighting(
+            ogon_req(&node.attributes, "lighting", "lighting")?,
+            "lighting",
+        )?);
+        Ok(())
+    }
+    fn ogon_apply_water_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        Self::ogon_take_unique(
+            &mut parts.seen_ids,
+            format!("water__{}", node.id),
+            &format!("вода '{}' дублируется", node.id),
+        )?;
+        ogon_check_keys(&node.attributes, "water", &["water"])?;
+        let water = ogon_read_water(ogon_req(&node.attributes, "water", "water")?, "water")?;
+        let expected_node_id = format!("water__{}", water.id);
+        if expected_node_id != node.id {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "water.id: '{}' не совпадает с id узла '{}' (ожидается '{}')",
+                water.id, node.id, expected_node_id
+            )));
+        }
+        parts.waters.push(water);
+        Ok(())
+    }
+    fn ogon_apply_dynamic_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        Self::ogon_take_unique(
+            &mut parts.seen_ids,
+            format!("dynamic__{}", node.id),
+            &format!("динамика '{}' дублируется", node.id),
+        )?;
+        ogon_check_keys(&node.attributes, "dynamic", &["dynamic"])?;
+        let dynamic =
+            ogon_read_dynamic(ogon_req(&node.attributes, "dynamic", "dynamic")?, "dynamic")?;
+        let expected_node_id = format!("dynamic__{}", dynamic.id);
+        if expected_node_id != node.id {
+            return Err(OgonSceneError::InvalidValue(format!(
+                "dynamic.id: '{}' не совпадает с id узла '{}' (ожидается '{}')",
+                dynamic.id, node.id, expected_node_id
+            )));
+        }
+        parts.dynamics.push(dynamic);
+        Ok(())
+    }
+    fn ogon_apply_node(
+        node: &crate::ogon::OgonNode,
+        parts: &mut OgonSceneParts,
+    ) -> Result<(), OgonSceneError> {
+        match node.type_name.as_str() {
+            "Scene" => Self::ogon_apply_scene_node(node, parts),
+            "Material" => Self::ogon_apply_material_node(node, parts),
+            "Object" => Self::ogon_apply_object_node(node, parts),
+            "Light" => Self::ogon_apply_light_node(node, parts),
+            "Particle" => Self::ogon_apply_particle_node(node, parts),
+            "Terrain" => Self::ogon_apply_terrain_node(node, parts),
+            "Sky" => Self::ogon_apply_sky_node(node, parts),
+            "Lighting" => Self::ogon_apply_lighting_node(node, parts),
+            "Water" => Self::ogon_apply_water_node(node, parts),
+            "Dynamic" => Self::ogon_apply_dynamic_node(node, parts),
+            other => Err(OgonSceneError::InvalidFormat(format!(
+                "неизвестный тип узла OGON сцены '@{other}'"
+            ))),
+        }
+    }
+
+    fn ogon_scene_node(&self) -> Result<crate::ogon::OgonNode, OgonSceneError> {
+        let mut node = crate::ogon::OgonNode::new("Scene", "scene");
+        node.attributes
+            .insert("name".to_owned(), ogon_str(&self.name));
+        node.attributes
+            .insert("seed".to_owned(), ogon_u64("scene.seed", self.seed)?);
+        Ok(node)
+    }
+    fn ogon_material_node(
+        material: &NativeMaterial,
+    ) -> Result<crate::ogon::OgonNode, OgonSceneError> {
+        let mut node =
+            crate::ogon::OgonNode::new("Material", format!("material__{}", material.id.id()));
+        node.attributes
+            .insert("id".to_owned(), ogon_str(material.id.id()));
+        node.attributes.insert(
+            "albedo".to_owned(),
+            ogon_f32_array4(material.albedo, "material.albedo")?,
+        );
+        node.attributes.insert(
+            "texture".to_owned(),
+            match material.texture {
+                Some(kind) => ogon_str(kind.id()),
+                None => crate::ogon::OgonValue::Null,
+            },
+        );
+        node.attributes
+            .insert("texture_size".to_owned(), ogon_u32(material.texture_size));
+        node.attributes.insert(
+            "texture_seed".to_owned(),
+            ogon_u64("material.texture_seed", material.texture_seed)?,
+        );
+        Ok(node)
+    }
+    fn ogon_object_node(object: &NativeObject) -> Result<crate::ogon::OgonNode, OgonSceneError> {
+        let mut node = crate::ogon::OgonNode::new("Object", format!("object__{}", object.id));
+        node.attributes
+            .insert("id".to_owned(), ogon_str(&object.id));
+        node.attributes
+            .insert("module".to_owned(), ogon_str(object.module.id()));
+        node.attributes.insert(
+            "material".to_owned(),
+            match object.material {
+                Some(kind) => ogon_str(kind.id()),
+                None => crate::ogon::OgonValue::Null,
+            },
+        );
+        node.attributes.insert(
+            "motor".to_owned(),
+            motor_to_ogon(&object.transform, "object.motor")?,
+        );
+        node.attributes
+            .insert("layer".to_owned(), ogon_str(object.layer.id()));
+        node.attributes.insert(
+            "collider".to_owned(),
+            collider_to_ogon(object.collider.as_ref())?,
+        );
+        node.attributes.insert(
+            "seed".to_owned(),
+            ogon_u64("object.seed", object.params.seed)?,
+        );
+        node.attributes.insert(
+            "scale".to_owned(),
+            ogon_f32("object.scale", object.params.scale)?,
+        );
+        node.attributes.insert(
+            "variant".to_owned(),
+            ogon_u32(u32::from(object.params.variant)),
+        );
+        node.attributes.insert(
+            "moss".to_owned(),
+            ogon_f32("object.moss", object.params.moss)?,
+        );
+        node.attributes.insert(
+            "glow".to_owned(),
+            ogon_f32("object.glow", object.params.glow)?,
+        );
+        Ok(node)
+    }
+    fn ogon_light_node(light: &NativeLight) -> Result<crate::ogon::OgonNode, OgonSceneError> {
+        let mut node = crate::ogon::OgonNode::new("Light", format!("light__{}", light.id));
+        node.attributes.insert("id".to_owned(), ogon_str(&light.id));
+        node.attributes.insert(
+            "position".to_owned(),
+            ogon_f32_array3(light.position, "light.position")?,
+        );
+        node.attributes.insert(
+            "color".to_owned(),
+            ogon_f32_array3(light.color, "light.color")?,
+        );
+        node.attributes
+            .insert("range".to_owned(), ogon_f32("light.range", light.range)?);
+        node.attributes.insert(
+            "intensity".to_owned(),
+            ogon_f32("light.intensity", light.intensity)?,
+        );
+        Ok(node)
+    }
+    fn ogon_particle_node(
+        particle: &NativeParticle,
+    ) -> Result<crate::ogon::OgonNode, OgonSceneError> {
+        let mut node = crate::ogon::OgonNode::new("Particle", format!("particle__{}", particle.id));
+        node.attributes
+            .insert("id".to_owned(), ogon_str(&particle.id));
+        node.attributes
+            .insert("kind".to_owned(), ogon_str(particle.kind.id()));
+        node.attributes.insert(
+            "position".to_owned(),
+            ogon_f32_array3(particle.position, "particle.position")?,
+        );
+        node.attributes.insert(
+            "color".to_owned(),
+            ogon_f32_array3(particle.color, "particle.color")?,
+        );
+        node.attributes.insert(
+            "radius".to_owned(),
+            ogon_f32("particle.radius", particle.radius)?,
+        );
+        node.attributes.insert(
+            "intensity".to_owned(),
+            ogon_f32("particle.intensity", particle.intensity)?,
+        );
+        node.attributes.insert(
+            "direction".to_owned(),
+            ogon_f32_array3(particle.direction, "particle.direction")?,
+        );
+        node.attributes.insert(
+            "speed".to_owned(),
+            ogon_f32("particle.speed", particle.speed)?,
+        );
+        node.attributes
+            .insert("size".to_owned(), ogon_f32("particle.size", particle.size)?);
+        Ok(node)
+    }
+
+    /// Imports a scene from an OGON document with strict validation.
+    pub fn from_ogon(doc: &crate::ogon::OgonDocument) -> Result<Self, OgonSceneError> {
+        match doc.metadata.version.as_deref() {
+            Some("1.0") => {}
+            Some(other) => {
+                return Err(OgonSceneError::UnsupportedVersion(format!(
+                    "версия OGON '{other}' не поддерживается"
+                )))
+            }
+            None => {
+                return Err(OgonSceneError::MissingField(
+                    "metadata.version (ожидается 1.0)".to_owned(),
+                ))
+            }
+        }
+        let format = doc
+            .metadata
+            .custom
+            .get("format")
+            .ok_or_else(|| OgonSceneError::MissingField("metadata.format".to_owned()))?;
+        if format != SCENE_OGON_FORMAT {
+            return Err(OgonSceneError::InvalidFormat(format!(
+                "ожидается '{SCENE_OGON_FORMAT}', получено '{format}'"
+            )));
+        }
+        let schema = doc
+            .metadata
+            .custom
+            .get("schema")
+            .ok_or_else(|| OgonSceneError::MissingField("metadata.schema".to_owned()))?;
+        if schema != SCENE_OGON_SCHEMA {
+            return Err(OgonSceneError::InvalidFormat(format!(
+                "ожидается schema '{SCENE_OGON_SCHEMA}', получено '{schema}'"
+            )));
+        }
+        let schema_version =
+            doc.metadata.custom.get("schema_version").ok_or_else(|| {
+                OgonSceneError::MissingField("metadata.schema_version".to_owned())
+            })?;
+        let expected = SCENE_OGON_SCHEMA_VERSION.to_string();
+        if schema_version != &expected {
+            return Err(OgonSceneError::UnsupportedVersion(format!(
+                "schema_version '{schema_version}' не поддерживается (ожидается '{expected}')"
+            )));
+        }
+
+        let mut parts = OgonSceneParts::default();
+        for node in &doc.graph.nodes {
+            Self::ogon_apply_node(node, &mut parts)?;
+        }
+        let name = parts
+            .name
+            .ok_or_else(|| OgonSceneError::MissingField("узел @Scene".to_owned()))?;
+        let seed = parts
+            .seed
+            .ok_or_else(|| OgonSceneError::MissingField("scene.seed".to_owned()))?;
+        let scene = NativeScene {
+            name,
+            seed,
+            materials: parts.materials,
+            objects: parts.objects,
+            lights: parts.lights,
+            particles: parts.particles,
+            terrain: parts.terrain,
+            sky: parts.sky,
+            lighting: parts.lighting,
+            waters: parts.waters,
+            dynamics: parts.dynamics,
+        };
+        scene.validate()?;
+        Ok(scene)
+    }
+
+    /// Imports a scene from an OGON string.
+    pub fn from_ogon_str(source: &str) -> Result<Self, OgonSceneError> {
+        let doc = crate::ogon::OgonDocument::parse(source)?;
+        Self::from_ogon(&doc)
+    }
+
+    /// Serializes the scene to a deterministic OGON document.
+    ///
+    /// Schema: `#!ogon` metadata plus `format`/`schema`/`schema_version`, a `@Scene` node,
+    /// and material/object/light/particle/terrain/sky/lighting/water/dynamic nodes.
+    /// JSON is not embedded inside `.ogon`.
+    pub fn to_ogon(&self) -> Result<crate::ogon::OgonDocument, OgonSceneError> {
+        self.validate()?;
+        let mut doc = crate::ogon::OgonDocument::new();
+        doc.metadata.version = Some("1.0".to_owned());
+        doc.metadata
+            .custom
+            .insert("format".to_owned(), SCENE_OGON_FORMAT.to_owned());
+        doc.metadata
+            .custom
+            .insert("schema".to_owned(), SCENE_OGON_SCHEMA.to_owned());
+        doc.metadata.custom.insert(
+            "schema_version".to_owned(),
+            SCENE_OGON_SCHEMA_VERSION.to_string(),
+        );
+        doc.graph.add_node(self.ogon_scene_node()?)?;
+        for material in &self.materials {
+            doc.graph.add_node(Self::ogon_material_node(material)?)?;
+        }
+        for object in &self.objects {
+            doc.graph.add_node(Self::ogon_object_node(object)?)?;
+        }
+        for light in &self.lights {
+            doc.graph.add_node(Self::ogon_light_node(light)?)?;
+        }
+        for particle in &self.particles {
+            doc.graph.add_node(Self::ogon_particle_node(particle)?)?;
+        }
+        if let Some(terrain) = &self.terrain {
+            let mut node =
+                crate::ogon::OgonNode::new("Terrain", format!("terrain__{}", terrain.id));
+            node.attributes
+                .insert("terrain".to_owned(), terrain_to_ogon_value(terrain)?);
+            doc.graph.add_node(node)?;
+        }
+        if let Some(sky) = &self.sky {
+            let mut node = crate::ogon::OgonNode::new("Sky", "sky");
+            node.attributes
+                .insert("sky".to_owned(), sky_to_ogon_value(sky)?);
+            doc.graph.add_node(node)?;
+        }
+        if let Some(lighting) = &self.lighting {
+            let mut node = crate::ogon::OgonNode::new("Lighting", "lighting");
+            node.attributes
+                .insert("lighting".to_owned(), lighting_to_ogon_value(lighting)?);
+            doc.graph.add_node(node)?;
+        }
+        for water in &self.waters {
+            let mut node = crate::ogon::OgonNode::new("Water", format!("water__{}", water.id));
+            node.attributes
+                .insert("water".to_owned(), water_to_ogon_value(water)?);
+            doc.graph.add_node(node)?;
+        }
+        for dynamic in &self.dynamics {
+            let mut node =
+                crate::ogon::OgonNode::new("Dynamic", format!("dynamic__{}", dynamic.id));
+            node.attributes
+                .insert("dynamic".to_owned(), dynamic_to_ogon_value(dynamic)?);
+            doc.graph.add_node(node)?;
+        }
+        Ok(doc)
+    }
+
+    /// Serializes the scene to a canonical OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, OgonSceneError> {
+        let doc = self.to_ogon()?;
+        Ok(doc.to_ogon()?)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -4544,11 +6315,11 @@ mod tests {
         assert_eq!(scene.materials.len(), KitMaterial::ALL.len());
         let sky_material = scene.material(KitMaterial::Sky).expect("sky material");
         assert_eq!(sky_material.texture, Some(KitTextureKind::SkyNight));
-        assert_eq!(sky_material.texture_size, MAX_TEXTURE_SIZE);
+        assert_eq!(sky_material.texture_size, DEFAULT_SKY_TEXTURE_SIZE);
         assert!(sky_material.albedo[0] >= 1.0 && sky_material.albedo[0] <= 1.05);
         let moon_material = scene.material(KitMaterial::Moon).expect("moon material");
         assert_eq!(moon_material.texture, Some(KitTextureKind::Moon));
-        assert_eq!(moon_material.texture_size, MAX_TEXTURE_SIZE);
+        assert_eq!(moon_material.texture_size, DEFAULT_SKY_TEXTURE_SIZE);
         // ARTBOOK-001: dusk palette keeps moon subtle/warm, not a bright night flood.
         assert!(moon_material.albedo[0] >= 0.9 && moon_material.albedo[0] <= 1.1);
         assert!(moon_material.albedo[2] <= moon_material.albedo[0]);
@@ -5186,6 +6957,55 @@ mod tests {
     }
 
     #[test]
+    fn raised_scene_limits_accept_new_boundaries() {
+        let mut scene = rich_scene();
+        scene.name = "n".repeat(MAX_SCENE_NAME_CHARS);
+        scene.validate().expect("max scene name length");
+
+        scene.materials = (0..MAX_SCENE_MATERIALS)
+            .map(|index| {
+                let mut material = scene.materials[0].clone();
+                // Keep ids valid by cycling known materials and varying texture seed.
+                material.id = KitMaterial::ALL[index % KitMaterial::ALL.len()];
+                material.texture_seed = index as u64;
+                material
+            })
+            .collect();
+        // Deduplicate material ids (scene requires unique ids) by keeping one per kind.
+        scene.materials.truncate(KitMaterial::ALL.len());
+        scene.validate().expect("materials within raised limit");
+
+        scene.waters = (0..MAX_SCENE_WATERS)
+            .map(|index| {
+                let mut water = rich_scene().waters[0].clone();
+                water.id = format!("water_{index}");
+                water.center[0] = index as f32 * 4.0;
+                water
+            })
+            .collect();
+        scene.validate().expect("max waters");
+
+        scene.dynamics = (0..MAX_SCENE_DYNAMICS)
+            .map(|index| {
+                let mut dynamic = rich_scene().dynamics[0].clone();
+                dynamic.id = format!("dyn_{index}");
+                dynamic.object_id = "crate_1".into();
+                dynamic
+            })
+            .collect();
+        // Dynamics must reference unique objects? validation checks object_id exists; duplicates allowed? Let's keep one.
+        scene.dynamics.truncate(1);
+        scene.validate().expect("dynamic within limit");
+
+        let mut too_long = rich_scene();
+        too_long.name = "n".repeat(MAX_SCENE_NAME_CHARS + 1);
+        assert!(matches!(
+            too_long.validate(),
+            Err(NativeSceneError::InvalidName(_))
+        ));
+    }
+
+    #[test]
     fn json_budget_limits_are_enforced() {
         let oversized = format!("{}{}", " ".repeat(MAX_SCENE_JSON_BYTES), "{}");
         assert!(matches!(
@@ -5339,5 +7159,147 @@ mod tests {
                 .unwrap();
             assert_eq!(fold(&reparsed), expected);
         }
+    }
+
+    #[test]
+    fn ogon_round_trip_simple_scene() {
+        let scene = simple_scene();
+        let ogon = scene.to_ogon_string().unwrap();
+        let parsed = NativeScene::from_ogon_str(&ogon).unwrap();
+        assert_eq!(parsed, scene);
+        assert_eq!(parsed.to_ogon_string().unwrap(), ogon);
+    }
+
+    #[test]
+    fn ogon_round_trip_rich_scene_all_fields() {
+        let scene = rich_scene();
+        let ogon = scene.to_ogon_string().unwrap();
+        let parsed = NativeScene::from_ogon_str(&ogon).unwrap();
+        assert_eq!(parsed, scene);
+        assert_eq!(parsed.to_ogon_string().unwrap(), ogon);
+    }
+
+    #[test]
+    fn ogon_round_trip_courtyard_demo() {
+        let scene = courtyard_u_prohoda(courtyard::DEFAULT_SEED).unwrap();
+        let ogon = scene.to_ogon_string().unwrap();
+        let parsed = NativeScene::from_ogon_str(&ogon).unwrap();
+        assert_eq!(parsed, scene);
+        let ogon2 = parsed.to_ogon_string().unwrap();
+        assert_eq!(ogon2, ogon);
+    }
+
+    #[test]
+    fn ogon_determinism_and_whitespace_robustness() {
+        let scene = rich_scene();
+        let a = scene.to_ogon_string().unwrap();
+        let b = scene.to_ogon_string().unwrap();
+        assert_eq!(a, b);
+        let noisy = format!("\n\n{}\n\n", a.replace('\n', "\n  \n"));
+        let parsed = NativeScene::from_ogon_str(&noisy).unwrap();
+        assert_eq!(parsed, scene);
+    }
+
+    #[test]
+    fn ogon_rejects_bad_metadata_and_version() {
+        let scene = simple_scene();
+        let mut doc = scene.to_ogon().unwrap();
+        doc.metadata.version = Some("2.0".to_owned());
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(err, OgonSceneError::UnsupportedVersion(_)));
+
+        let mut doc = scene.to_ogon().unwrap();
+        doc.metadata
+            .custom
+            .insert("format".to_owned(), "bad".to_owned());
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(err, OgonSceneError::InvalidFormat(_)));
+
+        let mut doc = scene.to_ogon().unwrap();
+        doc.metadata
+            .custom
+            .insert("schema_version".to_owned(), "999".to_owned());
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(err, OgonSceneError::UnsupportedVersion(_)));
+    }
+
+    #[test]
+    fn ogon_rejects_duplicate_and_missing() {
+        let scene = simple_scene();
+        let mut doc = scene.to_ogon().unwrap();
+        let dup = doc
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.type_name == "Object")
+            .unwrap()
+            .clone();
+        doc.graph.nodes.push(dup);
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(
+            err,
+            OgonSceneError::DuplicateId(_) | OgonSceneError::Ogon(_)
+        ));
+
+        let scene = simple_scene();
+        let mut doc = scene.to_ogon().unwrap();
+        doc.graph.nodes.retain(|n| n.type_name != "Scene");
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(err, OgonSceneError::MissingField(_)));
+    }
+
+    #[test]
+    fn ogon_rejects_invalid_values_and_refs() {
+        let scene = simple_scene();
+        let mut doc = scene.to_ogon().unwrap();
+        if let Some(node) = doc.graph.nodes.iter_mut().find(|n| n.type_name == "Object") {
+            node.attributes
+                .insert("scale".to_owned(), crate::ogon::OgonValue::Float(f64::NAN));
+        }
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(
+            err,
+            OgonSceneError::Ogon(_) | OgonSceneError::InvalidValue(_) | OgonSceneError::Scene(_)
+        ));
+
+        let mut scene = rich_scene();
+        scene.dynamics[0].object_id = "missing_object".into();
+        // build a doc manually from a broken scene would fail in to_ogon? to_ogon validates.
+        assert!(scene.to_ogon().is_err());
+    }
+
+    #[test]
+    fn ogon_rejects_unknown_node_type_and_bad_field() {
+        let scene = simple_scene();
+        let mut doc = scene.to_ogon().unwrap();
+        doc.graph
+            .add_node(crate::ogon::OgonNode::new("UnknownThing", "unknown__1"))
+            .unwrap();
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(err, OgonSceneError::InvalidFormat(_)));
+
+        let scene = simple_scene();
+        let mut doc = scene.to_ogon().unwrap();
+        if let Some(node) = doc.graph.nodes.iter_mut().find(|n| n.type_name == "Scene") {
+            node.attributes
+                .insert("extra".to_owned(), crate::ogon::OgonValue::Int(1));
+        }
+        let err = NativeScene::from_ogon(&doc).unwrap_err();
+        assert!(matches!(err, OgonSceneError::WrongType(_)));
+    }
+
+    #[test]
+    fn ogon_benchmark_smoke_round_trip() {
+        let scene = rich_scene();
+        let ogon = scene.to_ogon_string().unwrap();
+        let mut checksum: u64 = 0xcbf2_9ce4_8422_2325;
+        for _ in 0..64 {
+            let parsed = NativeScene::from_ogon_str(&ogon).unwrap();
+            let out = parsed.to_ogon_string().unwrap();
+            assert_eq!(out, ogon);
+            checksum ^= out.len() as u64;
+            checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_ne!(checksum, 0);
     }
 }

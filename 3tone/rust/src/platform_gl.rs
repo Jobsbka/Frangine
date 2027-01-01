@@ -948,7 +948,7 @@ fn resolve_shader_locations(
 }
 
 /// Maximum number of compiled custom shader programs kept in the renderer cache.
-pub const MAX_CACHED_PROGRAMS: usize = 64;
+pub const MAX_CACHED_PROGRAMS: usize = 256;
 
 /// Counters describing the custom shader program cache.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3423,11 +3423,11 @@ impl Renderer for GlRenderer {
                         self.view = view;
                         self.projection = projection;
                     }
-                    DrawCommand::SetLighting(lighting) => {
+                    DrawCommand::SetLighting(ref lighting) => {
                         lighting
                             .validate()
                             .map_err(|error| format!("invalid lighting: {error}"))?;
-                        self.lighting = lighting;
+                        self.lighting = **lighting;
                     }
                     DrawCommand::SetViewport {
                         x,
@@ -5272,6 +5272,23 @@ mod tests {
             .expect("tie plan must succeed");
         let smaller = keys[0].min(keys[1]);
         assert_eq!(plan.evicted_keys, vec![smaller]);
+    }
+
+    #[test]
+    fn custom_shader_cache_supports_raised_default_capacity() {
+        let mut state = CustomShaderState::new(MAX_CACHED_PROGRAMS);
+        let total = 65_u32;
+        for index in 0..total {
+            let name = format!("p{index}");
+            let source = cache_test_source(&name, &format!("tag{index}"));
+            let key = cache_test_key(&source);
+            state
+                .load_named(&name, key, || Ok(cache_test_program(index + 1, &name)))
+                .unwrap_or_else(|err| panic!("load {name} at raised capacity: {err}"));
+        }
+        assert_eq!(state.entries.len(), usize::try_from(total).unwrap());
+        assert_eq!(state.stats().live, usize::try_from(total).unwrap());
+        assert_eq!(state.stats().evictions, 0);
     }
 
     #[test]

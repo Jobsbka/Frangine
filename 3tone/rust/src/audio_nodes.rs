@@ -6,10 +6,10 @@ use crate::dsp::{BiquadFilter, BiquadType, DspError};
 use std::fmt;
 use std::path::Path;
 
-const MAX_MIXER_SOURCES: usize = 256;
-const MAX_CLIP_FRAMES: usize = 48_000 * 60 * 30; // 30 minutes at 48 kHz
-const MAX_OSCILLATOR_AMPLITUDE: f32 = 16.0;
-const MAX_GAIN: f32 = 64.0;
+const MAX_MIXER_SOURCES: usize = 1024;
+const MAX_CLIP_FRAMES: usize = 48_000 * 60 * 120; // 2 hours at 48 kHz
+const MAX_OSCILLATOR_AMPLITUDE: f32 = 64.0;
+const MAX_GAIN: f32 = 256.0;
 
 fn sanitize_sample(value: f32) -> f32 {
     if value.is_finite() {
@@ -1380,7 +1380,7 @@ mod tests {
             Err(AudioNodeError::InvalidParameter)
         ));
         assert!(matches!(
-            SineOscillator::new(440.0, 100.0),
+            SineOscillator::new(440.0, MAX_OSCILLATOR_AMPLITUDE + 1.0),
             Err(AudioNodeError::InvalidParameter)
         ));
 
@@ -1398,7 +1398,7 @@ mod tests {
             Err(AudioNodeError::InvalidParameter)
         ));
         assert!(matches!(
-            osc.set_amplitude(100.0),
+            osc.set_amplitude(MAX_OSCILLATOR_AMPLITUDE + 1.0),
             Err(AudioNodeError::InvalidParameter)
         ));
 
@@ -1436,7 +1436,7 @@ mod tests {
             Err(AudioNodeError::InvalidParameter)
         ));
         assert!(matches!(
-            WhiteNoise::new(100.0, 1),
+            WhiteNoise::new(MAX_OSCILLATOR_AMPLITUDE + 1.0, 1),
             Err(AudioNodeError::InvalidParameter)
         ));
         let mut noise = WhiteNoise::new(0.0, 0).unwrap();
@@ -1459,7 +1459,7 @@ mod tests {
             Err(AudioNodeError::InvalidParameter)
         ));
         assert!(matches!(
-            Gain::new(100.0),
+            Gain::new(MAX_GAIN + 1.0),
             Err(AudioNodeError::InvalidParameter)
         ));
         let mut gain = Gain::new(1.0).unwrap();
@@ -1468,7 +1468,7 @@ mod tests {
             Err(AudioNodeError::InvalidParameter)
         ));
         assert!(matches!(
-            gain.set_gain(100.0),
+            gain.set_gain(MAX_GAIN + 1.0),
             Err(AudioNodeError::InvalidParameter)
         ));
 
@@ -1485,7 +1485,7 @@ mod tests {
             Err(AudioNodeError::InvalidParameter)
         ));
         assert!(matches!(
-            mix(&[&a], &[100.0], &mut out),
+            mix(&[&a], &[MAX_GAIN + 1.0], &mut out),
             Err(AudioNodeError::InvalidParameter)
         ));
         let mut wrong = AudioBuffer::new(spec(), 2).unwrap();
@@ -1565,7 +1565,7 @@ mod tests {
         let s = mono_spec(48_000, 4);
         let bad = AudioClipSource::new(AudioAsset::new(buffer_with_samples(s, &[0.0])));
         assert!(matches!(
-            mixer.add_source(bad, 100.0),
+            mixer.add_source(bad, MAX_GAIN + 1.0),
             Err(AudioNodeError::InvalidParameter)
         ));
 
@@ -1645,5 +1645,62 @@ mod tests {
         assert_ne!(accum, 0);
         assert!(block.samples().iter().all(|v| v.is_finite()));
         assert!(mix_block.samples().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn new_max_boundaries_for_gain_and_amplitude_are_enforced() {
+        assert_eq!(MAX_MIXER_SOURCES, 1024);
+        assert_eq!(MAX_CLIP_FRAMES, 48_000 * 60 * 120);
+        assert_eq!(MAX_OSCILLATOR_AMPLITUDE, 64.0);
+        assert_eq!(MAX_GAIN, 256.0);
+
+        let mut osc = SineOscillator::new(440.0, MAX_OSCILLATOR_AMPLITUDE).unwrap();
+        osc.set_amplitude(-MAX_OSCILLATOR_AMPLITUDE).unwrap();
+        assert!(matches!(
+            osc.set_amplitude(MAX_OSCILLATOR_AMPLITUDE + 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+
+        let _noise = WhiteNoise::new(MAX_OSCILLATOR_AMPLITUDE, 7).unwrap();
+        assert!(matches!(
+            WhiteNoise::new(MAX_OSCILLATOR_AMPLITUDE + 1.0, 1),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+
+        let mut gain = Gain::new(MAX_GAIN).unwrap();
+        gain.set_gain(-MAX_GAIN).unwrap();
+        assert!(matches!(
+            gain.set_gain(MAX_GAIN + 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+
+        let s = mono_spec(48_000, 4);
+        let mut mixer = MixerProcessor::new();
+        let src = AudioClipSource::new(AudioAsset::new(buffer_with_samples(
+            s,
+            &[0.1, 0.1, 0.1, 0.1],
+        )));
+        mixer.add_source(src, MAX_GAIN).unwrap();
+        assert!(matches!(
+            mixer.set_gain(0, MAX_GAIN + 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+    }
+
+    #[test]
+    fn clip_respects_new_max_frame_limit_without_large_allocations() {
+        // Do not allocate 2 hours of audio; validate the limit symbolically and functionally.
+        assert_eq!(MAX_CLIP_FRAMES, 48_000 * 60 * 120);
+        let s = mono_spec(48_000, 8);
+        let source = AudioAsset::new(buffer_with_samples(
+            s,
+            &[0.0, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4],
+        ));
+        let mut clip = AudioClipSource::new(source);
+        clip.prepare(s).unwrap();
+        let mut out = AudioBuffer::new(s, 8).unwrap();
+        clip.process(&mut out).unwrap();
+        assert!(out.samples().iter().all(|v| v.is_finite()));
+        assert!(out.samples().iter().any(|v| *v != 0.0));
     }
 }

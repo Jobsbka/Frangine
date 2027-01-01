@@ -61,13 +61,13 @@ use std::fmt;
 
 use crate::ga::{GaError, Motor};
 use crate::json;
-use crate::skeleton::{Pose, SkeletonAsset, SkeletonError};
+use crate::skeleton::{Pose, SkeletonAsset, SkeletonError, MAX_JOINTS};
 
 /// Maximum number of bones in an IK chain.
 ///
 /// Matches the skeleton joint budget; every chain needs `n + 1` skeleton
 /// joints in [`IkChain::apply_to_pose`].
-pub const MAX_IK_CHAIN_JOINTS: usize = 64;
+pub const MAX_IK_CHAIN_JOINTS: usize = MAX_JOINTS;
 
 /// Minimum number of bones in an IK chain.
 pub const MIN_IK_CHAIN_JOINTS: usize = 2;
@@ -2841,11 +2841,13 @@ mod tests {
         );
         assert_eq!(
             IkChain::new(
-                vec![IkChainJoint::from_length(1.0).expect("joint"); 65],
+                vec![IkChainJoint::from_length(1.0).expect("joint"); MAX_IK_CHAIN_JOINTS + 1],
                 solver
             )
             .unwrap_err(),
-            IkChainError::TooManyJoints { count: 65 }
+            IkChainError::TooManyJoints {
+                count: MAX_IK_CHAIN_JOINTS + 1
+            }
         );
         let mut zero = good();
         zero[1].offset = [0.0; 3];
@@ -3081,7 +3083,9 @@ mod tests {
         let simple = [
             IkChainError::NonFinite,
             IkChainError::TooFewJoints { count: 1 },
-            IkChainError::TooManyJoints { count: 65 },
+            IkChainError::TooManyJoints {
+                count: MAX_IK_CHAIN_JOINTS + 1,
+            },
             IkChainError::ZeroLengthBone { index: 2 },
             IkChainError::DegenerateDirection { index: 1 },
             IkChainError::DegenerateTarget,

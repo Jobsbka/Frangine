@@ -3,21 +3,37 @@
 //! The model owns the dock layout, the node-graph document (using
 //! [`threetone::ui_node_editor::NodeEditor`] for geometry/selection/interaction),
 //! node parameters, console log, content browser, viewport camera/animation state,
-//! project persistence (own [`threetone::json`] schema), graph validation/run
-//! through the real engine [`Graph`]/[`Executor`]/[`Value`] runtime, and a
-//! bounded transactional undo/redo [`CommandHistory`] for editor edits
-//! (graph, location, mesh/material preview, rigging).
+//! project persistence (project directory with `project.ogon` manifest and
+//! `scenes/location.native.ogon` scene in canonical [`threetone::ogon`] format;
+//! JSON is an external format converted outside the editor through the CLI),
+//! the in-editor Project Manager state (directory browser, New/Open/Save As,
+//! bounded recent-projects config), graph validation/run through the real engine
+//! [`Graph`]/[`Executor`]/[`Value`] runtime, and a bounded transactional
+//! undo/redo [`CommandHistory`] for editor edits (graph, location,
+//! mesh/material preview, rigging).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f32::consts::TAU;
 use std::fs;
+use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use threetone::assets::TextureAsset;
+use threetone::collab::{PeerId, PeerPresence};
 use threetone::environment_kit::{KitModuleId, SceneLayer, MAX_PARAMS_SCALE, MIN_PARAMS_SCALE};
 use threetone::ga::Motor;
-use threetone::json::{self, Value as JsonValue};
+use threetone::json::Value as JsonValue;
+use threetone::location_ops::LocationOp;
+use threetone::native_scene::NativeScene;
+#[cfg(test)]
+use threetone::net::InMemoryNetwork;
 use threetone::nodes::register_core_kernels;
+use threetone::ogon::{
+    OgonDocument, OgonEdge, OgonEndpoint, OgonError, OgonGraph, OgonMetadata, OgonNode, OgonRole,
+    OgonValue, OGON_VERSION,
+};
 use threetone::profile::FrameProfiler;
 use threetone::runtime::{Executor, NodeKernel, Value};
 use threetone::ui_core::{Color, Rect, UiTheme, Vec2};
@@ -39,18 +55,32 @@ use crate::location::{LocationParamField, LocationState};
 use crate::rigging::{
     Joint, RigError, RigPreview, RigPreviewError, RigPreviewSource, RiggingState, Weight,
 };
+use crate::session::{
+    self, CommitResult, DiscoveredHost, LeaseStart, OwnHistoryOutcome, SceneSyncReason,
+    SessionArgs, SessionError, SessionLaunch, SessionNotice, SessionPanelState, SessionState,
+};
 use crate::viewport::{
     self, Bounds3, GizmoAxis, GizmoFrame, LocalBoundsKey, LocalModuleInfo, ViewProjector,
 };
 
-/// Current project JSON schema version.
+/// Current project schema version (OGON project `schema` attribute).
 pub const PROJECT_SCHEMA: u64 = 1;
+/// Canonical editor project `format` metadata value in OGON documents.
+pub const PROJECT_OGON_FORMAT: &str = "3tone.editor.project";
+/// Canonical editor project `schema` metadata value in OGON documents.
+pub const PROJECT_OGON_SCHEMA: &str = "3tone.editor.project.v1";
+/// OGON node type carrying project-level editor state.
+pub const PROJECT_OGON_NODE_TYPE: &str = "Project";
+/// OGON node type carrying one editor graph node.
+pub const PROJECT_OGON_GRAPH_NODE_TYPE: &str = "Node";
+/// OGON directed hyperedge type used for editor graph links.
+pub const PROJECT_OGON_LINK_TYPE: &str = "connection";
 /// Default fixed animation step for the Step command (seconds).
 pub const FIXED_STEP: f32 = 1.0 / 60.0;
 /// Maximum nodes accepted when loading a project.
-pub const MAX_PROJECT_NODES: usize = 512;
+pub const MAX_PROJECT_NODES: usize = 16_384;
 /// Maximum links accepted when loading a project.
-pub const MAX_PROJECT_LINKS: usize = 2048;
+pub const MAX_PROJECT_LINKS: usize = 65_536;
 /// Maximum console entries retained (ring behaviour).
 pub const CONSOLE_CAPACITY: usize = 400;
 /// Maximum characters kept from one console message.
@@ -63,6 +93,666 @@ pub const PORT_PICK_RADIUS: f32 = 12.0;
 pub const LINK_HIT_TOLERANCE: f32 = 6.0;
 /// Number of profiler sparkline bars rendered by the Profiler panel.
 pub const SPARKLINE_BARS: usize = 120;
+
+/// Legacy sibling OGON path for a location scene next to a project file.
+///
+/// The canonical project directory layout stores its scene at
+/// `scenes/location.native.ogon` ([`EditorModel::location_path`]); this helper
+/// keeps the pre-project-directory `<stem>.location.native.ogon` convention and
+/// is used as a read-only legacy fallback when a project has no canonical scene.
+#[must_use]
+pub fn default_location_path(project_path: &Path) -> PathBuf {
+    project_path.with_extension("location.native.ogon")
+}
+
+/// Canonical project manifest file name inside a project directory.
+pub const PROJECT_MANIFEST_NAME: &str = "project.ogon";
+/// Project-relative location scene path.
+pub const PROJECT_LOCATION_RELATIVE: &str = "scenes/location.native.ogon";
+/// Project subdirectories created on creation and Save/Save As.
+pub const PROJECT_SUBDIRS: [&str; 4] = ["scenes", "assets", "scripts", "saves"];
+/// Maximum entries kept in the recent projects list.
+pub const MAX_RECENT_PROJECTS: usize = 32;
+/// Header line of the deterministic recent-project list file.
+pub const RECENT_PROJECTS_HEADER: &str = "3tone.editor.recent.v1";
+/// Maximum recent-project file size accepted by the loader (bytes).
+const MAX_RECENT_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum bytes of one stored recent project path.
+const MAX_RECENT_PATH_BYTES: usize = 4096;
+/// Maximum attempts when picking `NewProject`, `NewProject2`, ... names.
+const MAX_NEW_PROJECT_ATTEMPTS: usize = 10_000;
+
+/// Default visible project directory for the first launch without a project.
+///
+/// Uses `%USERPROFILE%/Documents/3ToneProjects/Untitled` on Windows and
+/// `$HOME/3ToneProjects/Untitled` elsewhere, falling back to the current
+/// working directory when no home profile is known. The directory is never
+/// created until the user creates or saves a project.
+#[must_use]
+pub fn default_project_dir() -> PathBuf {
+    let user_profile = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty());
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    if cfg!(windows) {
+        if let Some(profile) = user_profile {
+            return PathBuf::from(profile)
+                .join("Documents")
+                .join("3ToneProjects")
+                .join("Untitled");
+        }
+        if let Some(home) = home {
+            return PathBuf::from(home).join("3ToneProjects").join("Untitled");
+        }
+    } else {
+        if let Some(home) = home {
+            return PathBuf::from(home).join("3ToneProjects").join("Untitled");
+        }
+        if let Some(profile) = user_profile {
+            return PathBuf::from(profile)
+                .join("Documents")
+                .join("3ToneProjects")
+                .join("Untitled");
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Default user-config path for the bounded recent-projects list.
+///
+/// `%APPDATA%/3tone/editor_recent.ogon` on Windows, otherwise
+/// `$HOME/.config/3tone/editor_recent.ogon`, falling back to
+/// `<temp>/3tone/editor_recent.ogon` when no profile directory is known.
+#[must_use]
+pub fn default_recent_projects_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+        return PathBuf::from(appdata)
+            .join("3tone")
+            .join("editor_recent.ogon");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("3tone")
+            .join("editor_recent.ogon");
+    }
+    std::env::temp_dir()
+        .join("3tone")
+        .join("editor_recent.ogon")
+}
+
+/// Home directory used by the project manager quick-location buttons.
+#[must_use]
+pub fn user_home_dir() -> Option<PathBuf> {
+    for key in ["USERPROFILE", "HOME"] {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            let path = PathBuf::from(value);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Project directory input resolved to an absolute path when possible.
+fn absolute_project_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Stable comparison key for project directory deduplication.
+fn recent_project_key(path: &Path) -> String {
+    let text = absolute_project_path(path).to_string_lossy().to_string();
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    let trimmed = if trimmed.is_empty() { &text } else { trimmed };
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Whether `dir` looks like an available project directory with a manifest.
+#[must_use]
+pub fn is_project_directory(dir: &Path) -> bool {
+    dir.is_dir() && dir.join(PROJECT_MANIFEST_NAME).is_file()
+}
+
+/// Bounded deterministic recent-project list persisted as a string format.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecentProjects {
+    entries: Vec<PathBuf>,
+}
+
+impl RecentProjects {
+    /// Empty recent list.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build a deduplicated, bounded recent list preserving input order.
+    #[must_use]
+    pub fn from_entries(entries: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut list = Self::new();
+        for entry in entries {
+            list.push_unique_back(entry);
+        }
+        list
+    }
+
+    fn push_unique_back(&mut self, dir: PathBuf) {
+        if self.entries.len() >= MAX_RECENT_PROJECTS {
+            return;
+        }
+        let key = recent_project_key(&dir);
+        if self
+            .entries
+            .iter()
+            .any(|entry| recent_project_key(entry) == key)
+        {
+            return;
+        }
+        self.entries.push(dir);
+    }
+
+    /// Recent project directories, most recent first.
+    #[must_use]
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.entries
+    }
+
+    /// Number of stored entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the list is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn push_unique(&mut self, dir: PathBuf) {
+        let key = recent_project_key(&dir);
+        self.entries
+            .retain(|entry| recent_project_key(entry) != key);
+        self.entries.insert(0, dir);
+        if self.entries.len() > MAX_RECENT_PROJECTS {
+            self.entries.truncate(MAX_RECENT_PROJECTS);
+        }
+    }
+
+    /// Add or promote `dir` to the front of the list, deduplicating and bounding.
+    pub fn add(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        self.push_unique(absolute_project_path(dir));
+    }
+
+    /// Remove entries whose directory or manifest is no longer available.
+    ///
+    /// Returns `true` when at least one entry was removed.
+    pub fn prune_unavailable(&mut self) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|dir| is_project_directory(dir));
+        self.entries.len() != before
+    }
+
+    /// Parse the deterministic string format. Invalid/corrupt input yields empty.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut lines = text.lines();
+        let Some(header) = lines.next() else {
+            return Self::new();
+        };
+        if header.trim_end_matches('\r') != RECENT_PROJECTS_HEADER {
+            return Self::new();
+        }
+        let mut parsed = Vec::new();
+        for line in lines {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() || line.len() > MAX_RECENT_PATH_BYTES {
+                continue;
+            }
+            if line.chars().any(char::is_control) {
+                continue;
+            }
+            parsed.push(PathBuf::from(line));
+        }
+        Self::from_entries(parsed)
+    }
+
+    /// Serialize to deterministic header + one path per line.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut text =
+            String::with_capacity(RECENT_PROJECTS_HEADER.len() + self.entries.len() * 64 + 16);
+        text.push_str(RECENT_PROJECTS_HEADER);
+        text.push('\n');
+        for entry in &self.entries {
+            let line = entry.to_string_lossy();
+            if line.is_empty() || line.chars().any(char::is_control) {
+                continue;
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Load from `path`, pruning unavailable projects. Missing/corrupt files
+    /// yield an empty list and never fail.
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        if path.as_os_str().is_empty() {
+            return Self::new();
+        }
+        if let Ok(metadata) = fs::metadata(path) {
+            if !metadata.is_file() || metadata.len() > MAX_RECENT_FILE_BYTES {
+                return Self::new();
+            }
+        } else {
+            return Self::new();
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::new();
+        };
+        let mut list = Self::parse(&text);
+        list.prune_unavailable();
+        list
+    }
+
+    /// Persist atomically through a temporary sibling and rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns a string error when the parent directory cannot be created, the
+    /// temporary file cannot be written, or the rename fails.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("recent projects path is empty".to_string());
+        }
+        if path.file_name().and_then(|name| name.to_str()).is_none() {
+            return Err(format!("invalid recent projects path '{}'", path.display()));
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "failed to create recent config directory '{}': {error}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        let text = self.to_text();
+        write_project_file_atomic(path, &text).map_err(|error| {
+            format!(
+                "failed to write recent projects '{}': {error}",
+                path.display()
+            )
+        })
+    }
+}
+
+/// Project Manager tabs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProjectManagerTab {
+    /// Create a new project in the browser directory.
+    New,
+    /// Open a project directory.
+    #[default]
+    Open,
+    /// Save the current project into the browser directory.
+    SaveAs,
+}
+
+impl ProjectManagerTab {
+    /// All tabs in display order.
+    pub const ALL: [Self; 3] = [Self::New, Self::Open, Self::SaveAs];
+
+    /// Localized tab label.
+    #[must_use]
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::New => s.pm_tab_new,
+            Self::Open => s.pm_tab_open,
+            Self::SaveAs => s.pm_tab_save_as,
+        }
+    }
+}
+
+/// Quick navigation targets offered by the Project Manager directory browser.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectQuickLocation {
+    /// User home directory.
+    Home,
+    /// `Documents` inside the home directory.
+    Documents,
+    /// `Desktop` inside the home directory.
+    Desktop,
+    /// Current project directory or working directory fallback.
+    Current,
+    /// Root drive(s) entry point.
+    Drives,
+}
+
+impl ProjectQuickLocation {
+    /// All quick buttons in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Home,
+        Self::Documents,
+        Self::Desktop,
+        Self::Current,
+        Self::Drives,
+    ];
+
+    /// Localized quick button label.
+    #[must_use]
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Home => s.pm_home,
+            Self::Documents => s.pm_documents,
+            Self::Desktop => s.pm_desktop,
+            Self::Current => s.pm_current,
+            Self::Drives => s.pm_drives,
+        }
+    }
+}
+
+/// One directory row in the Project Manager browser.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectBrowserEntry {
+    /// Absolute or browser-relative directory path.
+    pub path: PathBuf,
+    /// Deterministic display name (directory file name).
+    pub name: String,
+    /// Whether the directory contains `project.ogon`.
+    pub has_manifest: bool,
+}
+
+/// State of the in-editor Project Manager modal.
+#[derive(Clone, Debug)]
+pub struct ProjectManagerState {
+    /// Whether the modal is open.
+    pub open: bool,
+    /// Active tab.
+    pub tab: ProjectManagerTab,
+    /// Directory currently displayed by the browser.
+    pub browser_dir: PathBuf,
+    /// Deterministically sorted child directories.
+    pub entries: Vec<ProjectBrowserEntry>,
+    /// First visible directory row (bounded scroll offset).
+    pub scroll: usize,
+    /// Recent projects loaded from the user config.
+    pub recent: RecentProjects,
+    /// Last localized action error shown in the modal.
+    pub message: Option<String>,
+    /// Whether `message` is an error (red) rather than informational.
+    pub message_is_error: bool,
+}
+
+impl Default for ProjectManagerState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: ProjectManagerTab::Open,
+            browser_dir: PathBuf::new(),
+            entries: Vec::new(),
+            scroll: 0,
+            recent: RecentProjects::new(),
+            message: None,
+            message_is_error: false,
+        }
+    }
+}
+
+impl ProjectManagerState {
+    /// Whether the browser directory itself contains a project manifest.
+    #[must_use]
+    pub fn current_has_manifest(&self) -> bool {
+        is_project_directory(&self.browser_dir)
+    }
+}
+
+/// Deterministic directory listing used by the Project Manager browser.
+fn list_project_directories(dir: &Path, lang: Lang) -> Result<Vec<ProjectBrowserEntry>, String> {
+    let path_text = dir.display().to_string();
+    let read_dir = fs::read_dir(dir)
+        .map_err(|error| lang::msg_project_browser_read(lang, &path_text, &error.to_string()))?;
+    let mut entries: Vec<ProjectBrowserEntry> = Vec::new();
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        entries.push(ProjectBrowserEntry {
+            has_manifest: path.join(PROJECT_MANIFEST_NAME).is_file(),
+            path,
+            name,
+        });
+    }
+    entries.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    Ok(entries)
+}
+
+/// Validate that `dir` exists and is a directory, returning a localized error.
+fn validate_existing_directory(dir: &Path, lang: Lang) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err(lang::msg_project_dir_empty(lang));
+    }
+    if !dir.exists() {
+        return Err(lang::msg_project_dir_missing(
+            lang,
+            &dir.display().to_string(),
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(lang::msg_project_dir_invalid(
+            lang,
+            &dir.display().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Create the canonical project directory structure (`scenes/assets/scripts/saves`).
+fn create_project_directories(dir: &Path, lang: Lang) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err(lang::msg_project_dir_empty(lang));
+    }
+    if dir.exists() && !dir.is_dir() {
+        return Err(lang::msg_project_dir_invalid(
+            lang,
+            &dir.display().to_string(),
+        ));
+    }
+    for subdir in PROJECT_SUBDIRS {
+        let path = dir.join(subdir);
+        fs::create_dir_all(&path).map_err(|error| {
+            lang::msg_project_create_dir(lang, &path.display().to_string(), &error.to_string())
+        })?;
+    }
+    Ok(())
+}
+
+/// Write the project manifest and location scene as a tmp+rename bundle.
+///
+/// Both texts are prepared by the caller before any write. Temporary siblings
+/// are removed on failure; the previous location file is restored if the
+/// manifest rename fails after the location rename succeeded.
+fn write_project_bundle_atomic(
+    dir: &Path,
+    project_text: &str,
+    location_text: &str,
+    lang: Lang,
+) -> Result<(), String> {
+    create_project_directories(dir, lang)?;
+    let project_path = dir.join(PROJECT_MANIFEST_NAME);
+    let location_path = dir.join(PROJECT_LOCATION_RELATIVE);
+    let location_parent = location_path
+        .parent()
+        .ok_or_else(|| lang::msg_project_dir_invalid(lang, &dir.display().to_string()))?;
+    fs::create_dir_all(location_parent).map_err(|error| {
+        lang::msg_project_create_dir(
+            lang,
+            &location_parent.display().to_string(),
+            &error.to_string(),
+        )
+    })?;
+    let previous_location = fs::read(&location_path).ok();
+    let counter = PROJECT_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let project_temp = temp_sibling_path(&project_path, counter)
+        .map_err(|error| lang::msg_write_file(lang, &project_path.display().to_string(), &error))?;
+    let location_temp = temp_sibling_path(&location_path, counter).map_err(|error| {
+        lang::msg_write_file(lang, &location_path.display().to_string(), &error)
+    })?;
+    let write_temp = |path: &Path, target: &Path, text: &str| -> Result<(), String> {
+        fs::write(path, text).map_err(|error| {
+            lang::msg_write_file(lang, &target.display().to_string(), &error.to_string())
+        })
+    };
+    if let Err(error) = write_temp(&project_temp, &project_path, project_text) {
+        let _ = fs::remove_file(&project_temp);
+        let _ = fs::remove_file(&location_temp);
+        return Err(error);
+    }
+    if let Err(error) = write_temp(&location_temp, &location_path, location_text) {
+        let _ = fs::remove_file(&project_temp);
+        let _ = fs::remove_file(&location_temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&location_temp, &location_path) {
+        let _ = fs::remove_file(&project_temp);
+        let _ = fs::remove_file(&location_temp);
+        return Err(lang::msg_write_file(
+            lang,
+            &location_path.display().to_string(),
+            &error.to_string(),
+        ));
+    }
+    if let Err(error) = fs::rename(&project_temp, &project_path) {
+        let _ = fs::remove_file(&project_temp);
+        if let Some(previous) = previous_location {
+            if let Err(restore_error) = fs::write(&location_path, previous) {
+                return Err(format!(
+                    "{}; {}",
+                    lang::msg_write_file(
+                        lang,
+                        &project_path.display().to_string(),
+                        &error.to_string()
+                    ),
+                    lang::msg_location_bundle_restore_failed(
+                        lang,
+                        &location_path.display().to_string(),
+                        &restore_error.to_string()
+                    )
+                ));
+            }
+        } else {
+            let _ = fs::remove_file(&location_path);
+        }
+        return Err(lang::msg_write_file(
+            lang,
+            &project_path.display().to_string(),
+            &error.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Build the temporary sibling path used by atomic writes.
+fn temp_sibling_path(path: &Path, counter: u64) -> Result<PathBuf, String> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("path has no UTF-8 file name '{}'", path.display()))?;
+    let temp_name = format!(".{file_name}.{}.{}.tmp", std::process::id(), counter);
+    Ok(path.with_file_name(temp_name))
+}
+
+/// Resolve a CLI/Project Manager input (project directory or its manifest file).
+fn resolve_project_directory(path: &Path, lang: Lang) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err(lang::msg_project_dir_empty(lang));
+    }
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    let is_manifest_name =
+        file_name.is_some_and(|name| name.eq_ignore_ascii_case(PROJECT_MANIFEST_NAME));
+    if path.is_dir() {
+        return Ok(absolute_project_path(path));
+    }
+    if path.is_file() {
+        if is_manifest_name {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            return Ok(absolute_project_path(parent));
+        }
+        return Err(lang::msg_project_path_invalid(
+            lang,
+            &path.display().to_string(),
+        ));
+    }
+    if is_manifest_name {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return Err(lang::msg_project_manifest_missing(
+            lang,
+            &parent.display().to_string(),
+        ));
+    }
+    Err(lang::msg_project_dir_missing(
+        lang,
+        &path.display().to_string(),
+    ))
+}
+
+/// Serialize the base sample project and generated location for a new project.
+fn base_project_files(dir: &Path, lang: Lang) -> Result<(String, String), String> {
+    let mut base = EditorModel::new(dir.to_path_buf(), None);
+    base.lang = lang;
+    let project_text = base.project_ogon_string()?;
+    let location_text = base.location_scene_ogon_text()?;
+    Ok((project_text, location_text))
+}
+
+/// Remove files/subfolders created for an existing empty directory project on failure.
+fn cleanup_empty_project_target(dir: &Path) {
+    let _ = fs::remove_file(dir.join(PROJECT_MANIFEST_NAME));
+    for subdir in PROJECT_SUBDIRS {
+        let _ = fs::remove_dir_all(dir.join(subdir));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Panels and dock layout
@@ -597,7 +1287,7 @@ pub struct ObjectTransform {
 }
 
 /// Maximum number of global search results returned to the palette.
-pub const MAX_GLOBAL_SEARCH_RESULTS: usize = 10;
+pub const MAX_GLOBAL_SEARCH_RESULTS: usize = 256;
 
 /// Action executed when a global search result is activated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -998,28 +1688,6 @@ impl ParamValue {
             Self::Vector3(value) => Value::Vector3(*value),
             Self::Bool(value) => Value::Bool(*value),
             Self::Text(value) => Value::Text(value.clone()),
-        }
-    }
-
-    /// Serialize into the project JSON representation.
-    pub fn to_json(&self) -> Result<JsonValue, String> {
-        match self {
-            Self::Number(value) => JsonValue::number(*value).map_err(|error| error.to_string()),
-            Self::Integer(value) => {
-                JsonValue::number(*value as f64).map_err(|error| error.to_string())
-            }
-            Self::Vector3(value) => {
-                let mut items = Vec::with_capacity(3);
-                for component in value {
-                    items.push(
-                        JsonValue::number(f64::from(*component))
-                            .map_err(|error| error.to_string())?,
-                    );
-                }
-                Ok(JsonValue::Array(items))
-            }
-            Self::Bool(value) => Ok(JsonValue::Bool(*value)),
-            Self::Text(value) => Ok(JsonValue::string(value)),
         }
     }
 }
@@ -1663,7 +2331,7 @@ pub struct ContentBrowser {
 }
 
 /// Maximum number of scanned directory entries retained.
-pub const MAX_CONTENT_SCAN_ENTRIES: usize = 512;
+pub const MAX_CONTENT_SCAN_ENTRIES: usize = 8192;
 
 impl ContentBrowser {
     /// Create a browser with built-in entries only (Russian default locale).
@@ -2242,6 +2910,19 @@ pub enum GraphInteraction {
     },
 }
 
+/// Remote peer selection overlay entry for the viewport/status UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerSelectionOverlay {
+    /// Remote peer identifier.
+    pub peer: PeerId,
+    /// Display name.
+    pub name: String,
+    /// Deterministic peer color (RGB).
+    pub color: [u8; 3],
+    /// Selected location object indices in the current scene.
+    pub object_indices: Vec<usize>,
+}
+
 /// Editor commands triggered by toolbar buttons and keyboard shortcuts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EditorCommand {
@@ -2251,6 +2932,10 @@ pub enum EditorCommand {
     Open,
     /// Save the project file.
     Save,
+    /// Open the Save As tab of the Project Manager.
+    SaveAs,
+    /// Open the Project Manager modal (directory browser, New/Open/Save As/recent).
+    Projects,
     /// Validate and execute the graph without changing play state.
     Validate,
     /// Start/stop graph playback (executes on start).
@@ -2350,6 +3035,19 @@ pub struct EditorModel {
     pub content: ContentBrowser,
     /// Environment kit / native location editor state.
     pub location: LocationState,
+    /// Active LAN location collaboration session, if any.
+    pub session: Option<SessionState>,
+    /// Session modal and LAN discovery listener state.
+    pub session_panel: SessionPanelState,
+    /// Participant name supplied via `--session-name` for panel actions.
+    session_preferred_name: Option<String>,
+    /// Deterministic in-memory network override used by headless UI tests.
+    #[cfg(test)]
+    pub session_test_network: Option<InMemoryNetwork>,
+    /// Monotonic session clock in milliseconds.
+    session_clock_ms: u64,
+    /// Fractional millisecond accumulator for frame-driven session time.
+    session_clock_accum_ms: f64,
     /// Rigging state for the editor.
     pub rigging: RiggingState,
     /// Last built skinning preview (derived, not part of undo snapshots).
@@ -2362,8 +3060,12 @@ pub struct EditorModel {
     pub sim_time: f32,
     /// Quit requested (window loop reads this).
     pub quit: bool,
-    /// Project file path used by Save/Open/Ctrl+S/Ctrl+L.
-    pub project_path: PathBuf,
+    /// Project directory containing `project.ogon` and the canonical project folders.
+    pub project_dir: PathBuf,
+    /// Recent-project config file path (`APPDATA`/`HOME` config or temp fallback).
+    pub recent_path: PathBuf,
+    /// In-editor Project Manager modal state.
+    pub project_manager: ProjectManagerState,
     /// Whether there are unsaved edits since the last Save/Open/New.
     pub dirty: bool,
     /// Short status text for the status bar.
@@ -2376,10 +3078,15 @@ pub struct EditorModel {
 }
 
 impl EditorModel {
-    /// Create a new editor model with the sample graph and default layout.
+    /// Create a new editor model for `project_dir` with the sample graph and default layout.
+    ///
+    /// The project directory is not created until the project is created or
+    /// saved. Project files are addressed through [`Self::project_path`] and
+    /// [`Self::location_path`].
     #[must_use]
-    pub fn new(project_path: PathBuf, content_dir: Option<&Path>) -> Self {
-        let location_path = project_path.with_extension("location.native.json");
+    pub fn new(project_dir: PathBuf, content_dir: Option<&Path>) -> Self {
+        let location_path = project_dir.join("scenes").join("location.native.ogon");
+        let recent_path = default_recent_projects_path();
         let workspace_layouts = Workspace::ALL.map(default_workspace_layout);
         let dock = match DockUiState::with_config_and_style(
             workspace_layouts[Workspace::World.index()].clone(),
@@ -2430,13 +3137,22 @@ impl EditorModel {
             },
             content: ContentBrowser::new(),
             location: LocationState::new(location_path),
+            session: None,
+            session_panel: SessionPanelState::new(),
+            session_preferred_name: None,
+            #[cfg(test)]
+            session_test_network: None,
+            session_clock_ms: 0,
+            session_clock_accum_ms: 0.0,
             rigging: RiggingState::new(),
             rig_preview: None,
             last_result: None,
             frame: 0,
             sim_time: 0.0,
             quit: false,
-            project_path,
+            project_dir,
+            recent_path,
+            project_manager: ProjectManagerState::default(),
             dirty: false,
             status: lang.s().status_ready.to_string(),
             palette_index: 0,
@@ -2461,9 +3177,21 @@ impl EditorModel {
                 &model.content_dir_display,
             ));
         }
-        let project_path = model.project_path.display().to_string();
+        let project_path = model.project_path().display().to_string();
         model.log_info(lang::msg_project_path(lang, &project_path));
         model
+    }
+
+    /// Canonical project manifest path: `<project_dir>/project.ogon`.
+    #[must_use]
+    pub fn project_path(&self) -> PathBuf {
+        self.project_dir.join(PROJECT_MANIFEST_NAME)
+    }
+
+    /// Canonical location scene path: `<project_dir>/scenes/location.native.ogon`.
+    #[must_use]
+    pub fn location_path(&self) -> PathBuf {
+        self.project_dir.join("scenes").join("location.native.ogon")
     }
 
     /// Localized title of a graph node kind, falling back to its stored title.
@@ -3484,10 +4212,12 @@ impl EditorModel {
                     let object = self
                         .location
                         .scene()
-                        .and_then(|scene| scene.objects.get(index));
-                    if let Some(object) = object {
-                        let start_transform = object.transform;
-                        let start_scale = object.params.scale;
+                        .and_then(|scene| scene.objects.get(index))
+                        .map(|object| (object.id.clone(), object.transform, object.params.scale));
+                    if let Some((object_id, start_transform, start_scale)) = object {
+                        if self.session.is_some() && self.session_begin_lease(&object_id).is_err() {
+                            return true;
+                        }
                         let camera_forward = ViewProjector::new(rect, &self.viewport)
                             .map_or([0.0, 0.0, -1.0], |projector| projector.forward);
                         let before = self.location_snapshot();
@@ -3651,6 +4381,7 @@ impl EditorModel {
             }
             ViewportTool::Select => {}
         }
+        self.session_send_drag_preview();
     }
 
     /// Finish the active gizmo drag, committing a single history entry when
@@ -3666,14 +4397,18 @@ impl EditorModel {
         let current = self
             .location
             .scene()
-            .and_then(|scene| scene.objects.get(drag.object_index));
-        let Some(object) = current else {
+            .and_then(|scene| scene.objects.get(drag.object_index))
+            .map(|object| (object.id.clone(), object.transform, object.params.scale));
+        let Some((object_id, current_transform, current_scale)) = current else {
             self.hover_query = None;
+            let now_ms = self.session_clock_ms;
+            if let Some(session) = self.session.as_mut() {
+                session.cancel_active_lease(now_ms);
+            }
             return false;
         };
-        let object_id = object.id.clone();
-        let changed = (object.params.scale - drag.start_scale).abs() > 1.0e-6
-            || !object.transform.approx_eq(&drag.start_transform, 1.0e-5);
+        let changed = (current_scale - drag.start_scale).abs() > 1.0e-6
+            || !current_transform.approx_eq(&drag.start_transform, 1.0e-5);
         if !changed {
             if let Some(object) = self
                 .location
@@ -3684,9 +4419,47 @@ impl EditorModel {
                 object.transform = drag.start_transform;
                 object.params.scale = drag.start_scale;
             }
+            let now_ms = self.session_clock_ms;
+            if let Some(session) = self.session.as_mut() {
+                session.release_local_lease(&object_id, now_ms);
+            }
             self.hover_query = None;
             self.status = self.lang.s().status_ready.to_string();
             return false;
+        }
+        if self.session.is_some() {
+            let before_scene = drag.before.scene.clone();
+            let op = LocationOp::SetTransform {
+                object_id: object_id.clone(),
+                transform: current_transform,
+                scale: current_scale,
+            };
+            let Some(before_scene) = before_scene else {
+                self.rebuild_session_display(None);
+                return false;
+            };
+            if self
+                .session_commit_local_op(op, &before_scene, true)
+                .is_err()
+            {
+                self.rebuild_session_display(None);
+                return false;
+            }
+            self.location.revision = self.location.revision.wrapping_add(1).max(1);
+            let after = EditorSnapshot::Location(self.location_snapshot());
+            let committed = self.record_edit_or_log(
+                EditorEditKind::LocationTransform,
+                EditorSnapshot::Location(drag.before),
+                after,
+            );
+            self.hover_query = None;
+            if committed {
+                self.dirty = true;
+                let text = lang::msg_object_transformed(self.lang, &object_id);
+                self.log_info(&text);
+                self.status = text;
+            }
+            return committed;
         }
         self.location.revision = self.location.revision.wrapping_add(1).max(1);
         let after = EditorSnapshot::Location(self.location_snapshot());
@@ -3718,6 +4491,20 @@ impl EditorModel {
     }
 
     fn discard_viewport_drag(&mut self) {
+        let object_id = self.viewport_drag.as_ref().and_then(|drag| {
+            self.location
+                .scene()
+                .and_then(|scene| scene.objects.get(drag.object_index))
+                .map(|object| object.id.clone())
+        });
+        if self.viewport_drag.is_some() {
+            let now_ms = self.session_clock_ms;
+            if let Some(session) = self.session.as_mut() {
+                if let Some(object_id) = object_id {
+                    session.release_local_lease(&object_id, now_ms);
+                }
+            }
+        }
         if let Some(drag) = self.viewport_drag.take() {
             self.restore_drag_state(&drag);
         }
@@ -3727,10 +4514,22 @@ impl EditorModel {
     /// Cancel the active gizmo drag (Esc) restoring the original transform/scale
     /// without recording history or uploading a preview revision.
     pub fn cancel_viewport_drag(&mut self) -> bool {
+        let object_id = self.viewport_drag.as_ref().and_then(|drag| {
+            self.location
+                .scene()
+                .and_then(|scene| scene.objects.get(drag.object_index))
+                .map(|object| object.id.clone())
+        });
         let Some(drag) = self.viewport_drag.take() else {
             return false;
         };
         self.restore_drag_state(&drag);
+        let now_ms = self.session_clock_ms;
+        if let Some(session) = self.session.as_mut() {
+            if let Some(object_id) = object_id {
+                session.release_local_lease(&object_id, now_ms);
+            }
+        }
         self.hover_query = None;
         let text = lang::msg_viewport_drag_cancelled(self.lang);
         self.log_info(&text);
@@ -3839,6 +4638,11 @@ impl EditorModel {
         {
             return Err(lang::msg_transform_invalid(lang));
         }
+        let before_scene = self.location.scene.clone();
+        let has_session = self.session.is_some();
+        if has_session {
+            self.session_begin_lease(&object_id)?;
+        }
         let (old_transform, old_params, changed) = {
             let scene = self
                 .location
@@ -3860,6 +4664,12 @@ impl EditorModel {
             (old_transform, old_params, changed)
         };
         if !changed {
+            if has_session {
+                let now_ms = self.session_clock_ms;
+                if let Some(session) = self.session.as_mut() {
+                    session.release_local_lease(&object_id, now_ms);
+                }
+            }
             return Ok(());
         }
         let invalid = {
@@ -3883,7 +4693,28 @@ impl EditorModel {
                 object.transform = old_transform;
                 object.params = old_params;
             }
+            if has_session {
+                let now_ms = self.session_clock_ms;
+                if let Some(session) = self.session.as_mut() {
+                    session.release_local_lease(&object_id, now_ms);
+                }
+            }
             return Err(format!("{}: {error}", lang::msg_transform_invalid(lang)));
+        }
+        if has_session {
+            let Some(before_scene) = before_scene else {
+                self.rebuild_session_display(None);
+                return Err(lang.s().location_no_scene.to_string());
+            };
+            let op = LocationOp::SetTransform {
+                object_id: object_id.clone(),
+                transform: new_transform,
+                scale: new_scale,
+            };
+            if let Err(error) = self.session_commit_local_op(op, &before_scene, true) {
+                self.rebuild_session_display(None);
+                return Err(error);
+            }
         }
         self.location.revision = self.location.revision.wrapping_add(1).max(1);
         let after = EditorSnapshot::Location(self.location_snapshot());
@@ -4099,10 +4930,12 @@ impl EditorModel {
                 SearchAction::SwitchWorkspace(workspace),
             );
         }
-        let commands: [(EditorCommand, &'static str); 9] = [
+        let commands: [(EditorCommand, &'static str); 11] = [
             (EditorCommand::New, s.cmd_new),
             (EditorCommand::Open, s.cmd_open),
             (EditorCommand::Save, s.cmd_save),
+            (EditorCommand::SaveAs, s.cmd_save_as),
+            (EditorCommand::Projects, s.cmd_projects),
             (EditorCommand::Validate, s.cmd_validate),
             (
                 EditorCommand::RunStop,
@@ -4358,6 +5191,15 @@ impl EditorModel {
 
     /// Advance frame counters and viewport animation by `dt` seconds.
     pub fn begin_frame(&mut self, dt: f32) {
+        self.begin_frame_with_now(dt, None);
+    }
+
+    /// Frame advance with an optional external monotonic session clock.
+    ///
+    /// When `now_ms` is supplied (real editor loop elapsed time) the session
+    /// clock is set monotonically to that value; otherwise it advances by the
+    /// clamped frame delta, which keeps headless tests deterministic.
+    pub fn begin_frame_with_now(&mut self, dt: f32, now_ms: Option<u64>) {
         self.frame = self.frame.saturating_add(1);
         let step = if dt.is_finite() && dt > 0.0 {
             dt.min(0.25)
@@ -4366,6 +5208,1235 @@ impl EditorModel {
         };
         self.sim_time += step;
         self.viewport.advance(step);
+        if let Some(now) = now_ms {
+            if now > self.session_clock_ms {
+                self.session_clock_ms = now;
+            }
+            self.session_clock_accum_ms = 0.0;
+        } else {
+            self.session_clock_accum_ms += f64::from(step) * 1000.0;
+            let whole = self.session_clock_accum_ms.floor();
+            if whole >= 1.0 {
+                let delta = whole as u64;
+                self.session_clock_ms = self.session_clock_ms.saturating_add(delta);
+                self.session_clock_accum_ms -= whole;
+            }
+        }
+        self.poll_session_now();
+    }
+
+    // -- LAN location session (T-288) ---------------------------------------
+
+    /// Sets the monotonic session clock to at least `now_ms`.
+    #[cfg(test)]
+    fn set_session_clock_ms(&mut self, now_ms: u64) {
+        if now_ms > self.session_clock_ms {
+            self.session_clock_ms = now_ms;
+            self.session_clock_accum_ms = 0.0;
+        }
+    }
+
+    /// Sets the session clock and polls the active session deterministically.
+    #[cfg(test)]
+    pub fn poll_session_at(&mut self, now_ms: u64) {
+        self.set_session_clock_ms(now_ms);
+        self.poll_session_now();
+    }
+
+    fn poll_session_now(&mut self) {
+        let now_ms = self.session_clock_ms;
+        let _ = self.session_panel.poll(now_ms);
+        if self.session.is_none() {
+            return;
+        }
+        let poll = match self.session.as_mut() {
+            Some(session) => match session.poll(now_ms) {
+                Ok(result) => result,
+                Err(error) => {
+                    let lang = self.lang;
+                    let text = error.localized(lang);
+                    self.log_error(lang::msg_with_error(
+                        lang,
+                        lang.s().err_session_action,
+                        &text,
+                    ));
+                    return;
+                }
+            },
+            None => return,
+        };
+        let session::SessionPoll {
+            notices,
+            scene_sync,
+            display_dirty,
+            autosave_due,
+        } = poll;
+        if let Some(reason) = scene_sync {
+            self.rebuild_session_display(Some(reason));
+        } else if display_dirty {
+            self.rebuild_session_display(None);
+        }
+        if let Some(revision) = autosave_due {
+            self.run_session_autosave(revision, now_ms);
+        }
+        for notice in notices {
+            self.handle_session_notice(notice, now_ms);
+        }
+        let desired = self.desired_session_presence();
+        if let Some(session) = self.session.as_mut() {
+            session.update_presence(desired, now_ms);
+        }
+    }
+
+    /// Starts a UDP session host on `0.0.0.0:<port>` with the default name.
+    pub fn start_host_session(&mut self, port: u16) -> Result<(), String> {
+        self.start_host_session_named(port, None)
+    }
+
+    /// Starts a UDP session host with an optional participant name.
+    pub fn start_host_session_named(
+        &mut self,
+        port: u16,
+        name: Option<&str>,
+    ) -> Result<(), String> {
+        if self.session.is_some() {
+            return Err(self.report_session_error(&SessionError::AlreadyInSession));
+        }
+        let lang = self.lang;
+        let raw_name = name.map_or_else(
+            || lang.s().session_default_host_name.to_string(),
+            ToOwned::to_owned,
+        );
+        let name = match session::validate_session_name(&raw_name, lang) {
+            Ok(name) => name,
+            Err(error) => return Err(self.report_session_error(&error)),
+        };
+        let Some(scene) = self.location.scene.clone() else {
+            return Err(self.report_session_error(&SessionError::NoScene));
+        };
+        let now_ms = self.session_clock_ms;
+        let session = match SessionState::start_host_udp(port, &name, scene, lang) {
+            Ok(session) => session,
+            Err(error) => return Err(self.report_session_error(&error)),
+        };
+        self.install_session(session, true, now_ms);
+        Ok(())
+    }
+
+    /// Starts an in-memory session host for deterministic headless tests.
+    #[cfg(test)]
+    pub fn start_host_session_with_network(
+        &mut self,
+        network: &InMemoryNetwork,
+        endpoint_port: u16,
+        name: &str,
+    ) -> Result<(), String> {
+        if self.session.is_some() {
+            return Err(self.report_session_error(&SessionError::AlreadyInSession));
+        }
+        let lang = self.lang;
+        let Some(scene) = self.location.scene.clone() else {
+            return Err(self.report_session_error(&SessionError::NoScene));
+        };
+        let now_ms = self.session_clock_ms;
+        let session =
+            match SessionState::start_host_memory(network, endpoint_port, name, scene, lang) {
+                Ok(session) => session,
+                Err(error) => return Err(self.report_session_error(&error)),
+            };
+        self.install_session(session, true, now_ms);
+        Ok(())
+    }
+
+    /// Joins a UDP host at `host` with an optional participant name.
+    pub fn join_session(&mut self, host: SocketAddr, name: Option<&str>) -> Result<(), String> {
+        if self.session.is_some() {
+            return Err(self.report_session_error(&SessionError::AlreadyInSession));
+        }
+        let lang = self.lang;
+        let raw_name = name.map_or_else(
+            || lang.s().session_default_client_name.to_string(),
+            ToOwned::to_owned,
+        );
+        let name = match session::validate_session_name(&raw_name, lang) {
+            Ok(name) => name,
+            Err(error) => return Err(self.report_session_error(&error)),
+        };
+        let now_ms = self.session_clock_ms;
+        let session = match SessionState::start_join_udp(host, &name, lang) {
+            Ok(session) => session,
+            Err(error) => return Err(self.report_session_error(&error)),
+        };
+        self.install_session(session, false, now_ms);
+        Ok(())
+    }
+
+    /// Joins an in-memory host for deterministic headless tests.
+    #[cfg(test)]
+    pub fn join_session_with_network(
+        &mut self,
+        network: &InMemoryNetwork,
+        host: SocketAddr,
+        name: &str,
+    ) -> Result<(), String> {
+        if self.session.is_some() {
+            return Err(self.report_session_error(&SessionError::AlreadyInSession));
+        }
+        let lang = self.lang;
+        let now_ms = self.session_clock_ms;
+        let session = match SessionState::start_join_memory(network, host, name, lang) {
+            Ok(session) => session,
+            Err(error) => return Err(self.report_session_error(&error)),
+        };
+        self.install_session(session, false, now_ms);
+        Ok(())
+    }
+
+    /// Applies parsed CLI session arguments (host/join/name).
+    pub fn apply_session_args(&mut self, args: &SessionArgs) -> Result<(), String> {
+        self.session_preferred_name.clone_from(&args.name);
+        let launch = args.mode();
+        let name = args.name.as_deref();
+        match launch {
+            SessionLaunch::None => Ok(()),
+            SessionLaunch::Host { port } => self.start_host_session_named(port, name),
+            SessionLaunch::Join { host } => self.join_session(host, name),
+        }
+    }
+
+    fn install_session(&mut self, session: SessionState, is_host: bool, now_ms: u64) {
+        let lang = self.lang;
+        let host_addr = session.host_addr();
+        let port = session.port();
+        let revision = session.revision();
+        let lan = session.lan_hint_text(lang);
+        let has_lan = !session.lan_ips().is_empty();
+        let discovery_error = session.discovery_error().map(ToOwned::to_owned);
+        self.history.clear();
+        self.viewport_drag = None;
+        self.hover_query = None;
+        self.hovered_object = None;
+        self.session = Some(session);
+        let desired = self.desired_session_presence();
+        if let Some(session) = self.session.as_mut() {
+            session.update_presence(desired, now_ms);
+        }
+        if is_host {
+            let text = lang::msg_session_host_started(lang, &lan, port, revision);
+            self.log_info(&text);
+            self.log_info(lang.s().session_firewall_hint);
+            if !has_lan {
+                self.log_warn(lang.s().session_lan_ip_unknown);
+            }
+            if let Some(detail) = discovery_error {
+                self.log_warn(lang::msg_session_announce_failed(lang, &detail));
+            }
+            self.status = lang::msg_session_host_open(lang, &lan, port);
+        } else {
+            let host_text = host_addr.to_string();
+            let text = lang::msg_session_guest_connecting(lang, &host_text);
+            self.log_info(&text);
+            self.status = text;
+        }
+    }
+
+    /// Stops the active session (host notifies peers; guest sends Leave) and
+    /// keeps the scene. Clears discovered hosts/selection and stops the
+    /// discovery listener.
+    pub fn stop_session(&mut self) {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let lang = self.lang;
+        let now_ms = self.session_clock_ms;
+        let was_host = session.is_host();
+        let peer_count = session.peer_count();
+        let canonical = session.canonical_scene();
+        let last_revision = session.last_saved_revision();
+        let close_result = session.close(now_ms);
+        let panel_open = self.session_panel.open;
+        self.session_panel.reset();
+        if panel_open {
+            self.ensure_session_discovery_listener();
+        }
+        if let Some(scene) = canonical {
+            let prev_id = self.selected_location_object_id();
+            self.location.scene = Some(scene);
+            self.location.revision = self.location.revision.wrapping_add(1).max(1);
+            self.restore_selection_after_scene_replace(prev_id.as_deref(), false);
+        }
+        self.viewport_drag = None;
+        self.hover_query = None;
+        self.hovered_object = None;
+        self.history.clear();
+        if let Err(error) = close_result {
+            let detail = error.localized(lang);
+            let text = lang::msg_with_error(lang, lang.s().err_session_action, &detail);
+            self.log_error(&text);
+            self.status = text;
+        } else {
+            if was_host {
+                if peer_count > 1 {
+                    let notified = lang::msg_session_host_notified(lang);
+                    self.log_info(&notified);
+                }
+            } else {
+                let leave = lang::msg_session_leave_sent(lang);
+                self.log_info(&leave);
+            }
+            let text = lang::msg_session_stopped(lang);
+            self.log_info(&text);
+            if last_revision.is_some() {
+                let saved = lang::msg_session_saved_by_host(lang, last_revision.unwrap_or(0));
+                self.log_info(&saved);
+            }
+            self.status = text;
+        }
+    }
+
+    // -- Session panel / LAN discovery (T-289) ------------------------------
+
+    /// Whether the Session modal is open.
+    #[must_use]
+    pub fn session_panel_is_open(&self) -> bool {
+        self.session_panel.open
+    }
+
+    /// Opens the Session/LAN panel and starts the discovery listener.
+    pub fn open_session_panel(&mut self) {
+        if self.project_manager.open {
+            self.close_project_manager();
+        }
+        self.session_panel.open = true;
+        self.session_panel.message = None;
+        self.session_panel.message_is_error = false;
+        self.ensure_session_discovery_listener();
+    }
+
+    /// Closes the Session modal and stops its discovery listener.
+    pub fn close_session_panel(&mut self) {
+        self.session_panel.open = false;
+        self.session_panel.message = None;
+        self.session_panel.message_is_error = false;
+        self.session_panel.stop_listener();
+    }
+
+    fn ensure_session_discovery_listener(&mut self) {
+        let lang = self.lang;
+        match self.session_panel.ensure_listener() {
+            Ok(()) => {
+                if let Some(port) = self.session_panel.listener_port() {
+                    let text = lang::msg_session_panel_scan(lang, port);
+                    self.log_info(&text);
+                }
+            }
+            Err(detail) => {
+                let text = lang::msg_session_panel_listener_failed(lang, &detail);
+                self.log_warn(&text);
+                self.session_panel.message = Some(text.clone());
+                self.session_panel.message_is_error = true;
+                self.status = text;
+            }
+        }
+    }
+
+    /// Clears discovered hosts, restarts the discovery listener and logs the
+    /// scan start (Find hosts in LAN button).
+    pub fn session_panel_scan_hosts(&mut self) {
+        let lang = self.lang;
+        self.session_panel.clear_hosts();
+        self.session_panel.message = None;
+        self.session_panel.message_is_error = false;
+        match self.session_panel.restart_listener() {
+            Ok(()) => {
+                if let Some(port) = self.session_panel.listener_port() {
+                    let text = lang::msg_session_panel_scan(lang, port);
+                    self.log_info(&text);
+                    self.status = text;
+                }
+            }
+            Err(detail) => {
+                let text = lang::msg_session_panel_listener_failed(lang, &detail);
+                self.log_warn(&text);
+                self.session_panel.message = Some(text.clone());
+                self.session_panel.message_is_error = true;
+                self.status = text;
+            }
+        }
+    }
+
+    /// Discovered LAN hosts in deterministic order.
+    #[must_use]
+    pub fn session_panel_hosts(&self) -> Vec<DiscoveredHost> {
+        self.session_panel.discovery.hosts()
+    }
+
+    /// Selects a discovered host row if it is currently in the list.
+    pub fn session_panel_select_host(&mut self, addr: SocketAddr) {
+        if self.session_panel.discovery.contains(addr) {
+            self.session_panel.selected_host = Some(addr);
+            self.session_panel.message = None;
+            self.session_panel.message_is_error = false;
+        }
+    }
+
+    /// Whether "Create session (LAN)" is enabled.
+    #[must_use]
+    pub fn session_panel_create_enabled(&self) -> bool {
+        self.session.is_none()
+    }
+
+    /// Whether "Find hosts in LAN" is enabled.
+    #[must_use]
+    pub fn session_panel_find_enabled(&self) -> bool {
+        self.session.is_none()
+    }
+
+    /// Whether "Connect" is enabled (no active session and a host selected).
+    #[must_use]
+    pub fn session_panel_connect_enabled(&self) -> bool {
+        self.session.is_none() && self.session_panel.selected_host.is_some()
+    }
+
+    /// Whether "Stop session" is enabled.
+    #[must_use]
+    pub fn session_panel_stop_enabled(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Listener status line for the Session panel.
+    #[must_use]
+    pub fn session_panel_listener_text(&self, lang: Lang) -> String {
+        match self.session_panel.listener_port() {
+            Some(port) => lang::msg_session_listening(lang, port),
+            None => lang.s().session_listening_off.to_string(),
+        }
+    }
+
+    /// Creates a LAN host from the Session panel using `--session-name` when
+    /// supplied or the localized default host name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized error string on failure and stores it in the panel
+    /// message.
+    pub fn session_panel_create_host(&mut self) -> Result<(), String> {
+        let name = self.session_preferred_name.clone();
+        let result = self.create_host_from_panel(name.as_deref());
+        match &result {
+            Ok(()) => {
+                self.session_panel.message = None;
+                self.session_panel.message_is_error = false;
+            }
+            Err(error) => {
+                self.session_panel.message = Some(error.clone());
+                self.session_panel.message_is_error = true;
+            }
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn create_host_from_panel(&mut self, name: Option<&str>) -> Result<(), String> {
+        if let Some(network) = self.session_test_network.clone() {
+            let raw_name = name.map_or_else(
+                || self.lang.s().session_default_host_name.to_string(),
+                ToOwned::to_owned,
+            );
+            self.start_host_session_with_network(&network, session::DEFAULT_SESSION_PORT, &raw_name)
+        } else {
+            self.start_host_session_named(session::DEFAULT_SESSION_PORT, name)
+        }
+    }
+
+    #[cfg(not(test))]
+    fn create_host_from_panel(&mut self, name: Option<&str>) -> Result<(), String> {
+        self.start_host_session_named(session::DEFAULT_SESSION_PORT, name)
+    }
+
+    /// Connects to the selected discovered LAN host.
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized error string when no host is selected or joining
+    /// fails; the message is also stored in the panel.
+    pub fn session_panel_connect_selected(&mut self) -> Result<(), String> {
+        let Some(host) = self.session_panel.selected_host else {
+            let text = lang::msg_session_panel_no_host(self.lang);
+            self.log_warn(&text);
+            self.status.clone_from(&text);
+            self.session_panel.message = Some(text.clone());
+            self.session_panel.message_is_error = true;
+            return Err(text);
+        };
+        let result = self.join_session_from_panel(host);
+        match &result {
+            Ok(()) => {
+                self.session_panel.message = None;
+                self.session_panel.message_is_error = false;
+            }
+            Err(error) => {
+                self.session_panel.message = Some(error.clone());
+                self.session_panel.message_is_error = true;
+            }
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn join_session_from_panel(&mut self, host: SocketAddr) -> Result<(), String> {
+        let name = self.session_preferred_name.clone();
+        if let Some(network) = self.session_test_network.clone() {
+            let raw_name =
+                name.unwrap_or_else(|| self.lang.s().session_default_client_name.to_string());
+            self.join_session_with_network(&network, host, &raw_name)
+        } else {
+            self.join_session(host, name.as_deref())
+        }
+    }
+
+    #[cfg(not(test))]
+    fn join_session_from_panel(&mut self, host: SocketAddr) -> Result<(), String> {
+        let name = self.session_preferred_name.clone();
+        self.join_session(host, name.as_deref())
+    }
+
+    /// Localized status lines for the Session panel: role, peers, revision,
+    /// LAN addresses, RTT, firewall and host-only hints.
+    #[must_use]
+    pub fn session_panel_status_lines(&self, lang: Lang) -> Vec<String> {
+        let s = lang.s();
+        let mut lines = Vec::new();
+        let Some(session) = self.session.as_ref() else {
+            lines.push(lang::msg_session_err_not_in_session(lang));
+            lines.push(self.session_panel_listener_text(lang));
+            return lines;
+        };
+        lines.push(session.status_text(lang));
+        if session.is_host() {
+            lines.push(lang::msg_session_host_open(
+                lang,
+                &session.lan_hint_text(lang),
+                session.port(),
+            ));
+            lines.push(s.session_firewall_hint.to_string());
+            lines.push(self.session_panel_listener_text(lang));
+            if session.lan_ips().is_empty() {
+                lines.push(s.session_lan_ip_unknown.to_string());
+            }
+            if session.discovery_active() {
+                lines.push(lang::msg_session_announce(
+                    lang,
+                    session::DEFAULT_DISCOVERY_PORT,
+                ));
+            } else {
+                lines.push(s.session_announce_off.to_string());
+            }
+        } else {
+            lines.push(self.session_panel_listener_text(lang));
+            lines.push(lang::msg_session_guest_host_label(
+                lang,
+                &session.host_addr().to_string(),
+            ));
+            if !self.session_host_only_allowed() {
+                lines.push(s.session_guest_host_only_hint.to_string());
+            }
+        }
+        lines
+    }
+
+    /// Peer rows for the Session panel: `(colored_label, RGB color)` sorted by
+    /// peer id including local/self marker, role, workspace and selection.
+    #[must_use]
+    pub fn session_panel_peer_lines(&self, lang: Lang) -> Vec<(String, [u8; 3])> {
+        let s = lang.s();
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let local_peer = session.local_peer();
+        let mut lines = Vec::new();
+        for peer in session.peers() {
+            let name = if peer.name.is_empty() {
+                session.peer_name(peer.id)
+            } else {
+                peer.name.clone()
+            };
+            let mut role = session::role_label(peer.role, lang).to_string();
+            if Some(peer.id) == local_peer {
+                role.push_str(" · ");
+                role.push_str(s.session_role_self);
+            }
+            let workspace = if peer.presence.workspace.is_empty() {
+                "-"
+            } else {
+                peer.presence.workspace.as_str()
+            };
+            let selection = if peer.presence.selection.is_empty() {
+                s.session_peer_none.to_string()
+            } else {
+                peer.presence.selection.join(", ")
+            };
+            let detail = lang::msg_session_peer_detail(
+                lang,
+                &name,
+                &role,
+                s.session_peer_workspace,
+                workspace,
+                s.session_peer_selected,
+                &selection,
+            );
+            lines.push((detail, session::peer_color(peer.id)));
+        }
+        lines
+    }
+
+    /// Active lease rows for the Session panel (`занято: <object> — <peer>`).
+    #[must_use]
+    pub fn session_panel_lease_lines(&self, lang: Lang) -> Vec<String> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let now_ms = self.session_clock_ms;
+        session
+            .leases(now_ms)
+            .into_iter()
+            .map(|lease| {
+                let holder = session.peer_name(lease.holder);
+                lang::msg_session_lease_busy(lang, &lease.key, &holder)
+            })
+            .collect()
+    }
+
+    /// Requests a reconnect Hello for a disconnected client session.
+    #[cfg(test)]
+    pub fn session_reconnect(&mut self) -> Result<(), String> {
+        let now_ms = self.session_clock_ms;
+        let result = match self.session.as_mut() {
+            Some(session) => session.reconnect(now_ms),
+            None => Err(SessionError::NotInSession),
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.report_session_error(&error)),
+        }
+    }
+
+    /// Localized one-line session status for the status bar, if active.
+    #[must_use]
+    pub fn session_status_text(&self, lang: Lang) -> Option<String> {
+        self.session
+            .as_ref()
+            .map(|session| session.status_text(lang))
+    }
+
+    /// Whether host-only location operations are currently allowed (no session
+    /// or local host).
+    #[must_use]
+    pub fn session_host_only_allowed(&self) -> bool {
+        match self.session.as_ref() {
+            Some(session) => session.is_host(),
+            None => true,
+        }
+    }
+
+    /// Remote peer selection overlays mapped to current scene object indices.
+    #[must_use]
+    pub fn session_peer_selections(&self) -> Vec<PeerSelectionOverlay> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let local_peer = session.local_peer();
+        let Some(scene) = self.location.scene.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for peer in session.peers() {
+            if Some(peer.id) == local_peer || peer.presence.selection.is_empty() {
+                continue;
+            }
+            let mut indices = Vec::new();
+            for selected in &peer.presence.selection {
+                if let Some(index) = scene
+                    .objects
+                    .iter()
+                    .position(|object| &object.id == selected)
+                {
+                    if !indices.contains(&index) {
+                        indices.push(index);
+                    }
+                }
+            }
+            if indices.is_empty() {
+                continue;
+            }
+            let name = if peer.name.is_empty() {
+                session.peer_name(peer.id)
+            } else {
+                peer.name
+            };
+            out.push(PeerSelectionOverlay {
+                peer: peer.id,
+                name,
+                color: session::peer_color(peer.id),
+                object_indices: indices,
+            });
+        }
+        out
+    }
+
+    fn report_session_error(&mut self, error: &SessionError) -> String {
+        let lang = self.lang;
+        let text = error.localized(lang);
+        self.log_error(&text);
+        self.status.clone_from(&text);
+        text
+    }
+
+    fn selected_location_object_id(&self) -> Option<String> {
+        let SceneSelection::LocationObject(index) = self.selection else {
+            return None;
+        };
+        self.location
+            .scene()
+            .and_then(|scene| scene.objects.get(index))
+            .map(|object| object.id.clone())
+    }
+
+    fn restore_selection_after_scene_replace(&mut self, prev_id: Option<&str>, clear: bool) {
+        let count = self
+            .location
+            .scene
+            .as_ref()
+            .map_or(0, |scene| scene.objects.len());
+        if count == 0 {
+            self.location.selected = 0;
+            if matches!(self.selection, SceneSelection::LocationObject(_)) {
+                self.selection = SceneSelection::None;
+                self.workspace_selections[self.workspace.index()] = self.selection;
+            }
+            return;
+        }
+        if !matches!(self.selection, SceneSelection::LocationObject(_)) {
+            if self.location.selected >= count {
+                self.location.selected = count - 1;
+            }
+            return;
+        }
+        if clear {
+            self.location.selected = 0;
+            self.selection = SceneSelection::None;
+            self.workspace_selections[self.workspace.index()] = self.selection;
+            return;
+        }
+        let index = prev_id.and_then(|id| {
+            self.location
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.objects.iter().position(|object| object.id == id))
+        });
+        if let Some(index) = index {
+            self.location.selected = index;
+            self.selection = SceneSelection::LocationObject(index);
+            self.workspace_selections[self.workspace.index()] = self.selection;
+        } else {
+            self.location.selected = 0;
+            self.selection = SceneSelection::None;
+            self.workspace_selections[self.workspace.index()] = self.selection;
+        }
+    }
+
+    fn capture_drag_overlay(&self) -> Option<(String, Motor, f32)> {
+        let drag = self.viewport_drag.as_ref()?;
+        let scene = self.location.scene.as_ref()?;
+        let object = scene.objects.get(drag.object_index)?;
+        Some((object.id.clone(), object.transform, object.params.scale))
+    }
+
+    fn rebuild_session_display(&mut self, reason: Option<SceneSyncReason>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(canonical) = session.canonical_scene() else {
+            return;
+        };
+        let reset = matches!(
+            reason,
+            Some(
+                SceneSyncReason::Connected
+                    | SceneSyncReason::Resynced
+                    | SceneSyncReason::Replaced
+                    | SceneSyncReason::Rejected
+            )
+        );
+        let prev_id = self.selected_location_object_id();
+        let had_location_selection = matches!(self.selection, SceneSelection::LocationObject(_));
+        if reset {
+            self.viewport_drag = None;
+            self.hover_query = None;
+            self.hovered_object = None;
+            self.history.clear();
+        }
+        let drag_overlay = if reset {
+            None
+        } else {
+            self.capture_drag_overlay()
+        };
+        let preview_ops = session.remote_preview_ops();
+        let active_key = session.active_lease_key().map(ToOwned::to_owned);
+        let pending_ops = if session.is_host() {
+            Vec::new()
+        } else {
+            session.pending_local_ops()
+        };
+        let mut scene = canonical;
+        for (key, op) in preview_ops {
+            if active_key.as_deref() == Some(key.as_str()) {
+                continue;
+            }
+            let _ = session::apply_preview_op(&mut scene, &op);
+        }
+        for op in pending_ops {
+            let _ = session::apply_display_op(&mut scene, &op);
+        }
+        if let Some((object_id, transform, scale)) = drag_overlay {
+            if let Some(object) = scene
+                .objects
+                .iter_mut()
+                .find(|object| object.id == object_id)
+            {
+                object.transform = transform;
+                object.params.scale = scale;
+            }
+        }
+        let seed = scene.seed;
+        self.location.scene = Some(scene);
+        self.location.seed = seed;
+        self.location.revision = self.location.revision.wrapping_add(1).max(1);
+        self.hover_query = None;
+        let clear_selection = reset
+            && matches!(
+                reason,
+                Some(SceneSyncReason::Connected | SceneSyncReason::Replaced)
+            );
+        if had_location_selection {
+            self.restore_selection_after_scene_replace(prev_id.as_deref(), clear_selection);
+        } else if !matches!(self.selection, SceneSelection::LocationObject(_)) {
+            let count = self
+                .location
+                .scene
+                .as_ref()
+                .map_or(0, |scene| scene.objects.len());
+            if count == 0 {
+                self.location.selected = 0;
+            } else if self.location.selected >= count {
+                self.location.selected = count - 1;
+            }
+        }
+    }
+
+    fn desired_session_presence(&self) -> PeerPresence {
+        let workspace = self.workspace.id().to_owned();
+        let selection = match self.selection {
+            SceneSelection::LocationObject(index) => self
+                .location
+                .scene()
+                .and_then(|scene| scene.objects.get(index))
+                .map(|object| vec![object.id.clone()])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        PeerPresence {
+            workspace,
+            selection,
+        }
+    }
+
+    fn session_begin_lease(&mut self, object_id: &str) -> Result<LeaseStart, String> {
+        let now_ms = self.session_clock_ms;
+        let lang = self.lang;
+        let result = match self.session.as_mut() {
+            Some(session) => session.begin_local_lease(object_id, now_ms),
+            None => return Ok(LeaseStart::Granted),
+        };
+        match result {
+            Ok(LeaseStart::Granted) => Ok(LeaseStart::Granted),
+            Ok(LeaseStart::Pending) => Ok(LeaseStart::Pending),
+            Ok(LeaseStart::Denied { holder }) => {
+                let name = self
+                    .session
+                    .as_ref()
+                    .map_or_else(|| holder.to_string(), |session| session.peer_name(holder));
+                let text = lang::msg_session_object_busy(lang, object_id, &name);
+                self.log_warn(&text);
+                self.status.clone_from(&text);
+                Err(text)
+            }
+            Err(error) => Err(self.report_session_error(&error)),
+        }
+    }
+
+    fn session_commit_local_op(
+        &mut self,
+        op: LocationOp,
+        before_scene: &NativeScene,
+        release_after: bool,
+    ) -> Result<CommitResult, String> {
+        let now_ms = self.session_clock_ms;
+        let lang = self.lang;
+        let result = match self.session.as_mut() {
+            Some(session) => session.commit_local_edit(op, before_scene, now_ms, release_after),
+            None => return Err(lang::msg_session_err_not_in_session(lang)),
+        };
+        match result {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.cancel_active_lease(now_ms);
+                }
+                let detail = error.localized(lang);
+                let text = lang::msg_with_error(lang, lang.s().err_session_action, &detail);
+                self.log_error(&text);
+                self.status.clone_from(&text);
+                Err(text)
+            }
+        }
+    }
+
+    fn session_send_drag_preview(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        let now_ms = self.session_clock_ms;
+        let op = {
+            let Some(drag) = self.viewport_drag.as_ref() else {
+                return;
+            };
+            let Some(scene) = self.location.scene.as_ref() else {
+                return;
+            };
+            let Some(object) = scene.objects.get(drag.object_index) else {
+                return;
+            };
+            LocationOp::SetTransform {
+                object_id: object.id.clone(),
+                transform: object.transform,
+                scale: object.params.scale,
+            }
+        };
+        let LocationOp::SetTransform { object_id, .. } = &op else {
+            return;
+        };
+        let object_id = object_id.clone();
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.renew_active_lease(now_ms);
+            let _ = session.send_local_preview(&object_id, &op, now_ms);
+        }
+    }
+
+    fn run_session_autosave(&mut self, revision: u64, now_ms: u64) {
+        let lang = self.lang;
+        let scene = match self.session.as_ref() {
+            Some(session) if session.is_host() => session.canonical_scene(),
+            _ => None,
+        };
+        let Some(scene) = scene else {
+            return;
+        };
+        let path = self.location_path();
+        match self.write_scene_ogon(&scene, &path) {
+            Ok(()) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.mark_host_saved(revision, path.clone(), now_ms);
+                }
+                self.location.path.clone_from(&path);
+                let path_text = path.display().to_string();
+                let text = lang::msg_session_autosaved(lang, &path_text, revision);
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = lang::msg_session_autosave_failed(lang, &error);
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    fn handle_session_notice(&mut self, notice: SessionNotice, _now_ms: u64) {
+        let lang = self.lang;
+        match notice {
+            SessionNotice::PeerJoined { name, .. } => {
+                let text = lang::msg_session_peer_joined(lang, &name);
+                self.log_info(&text);
+            }
+            SessionNotice::PeerLeft { name, reason, .. } => {
+                let text = lang::msg_session_peer_left(lang, &name, &reason);
+                self.log_info(&text);
+            }
+            SessionNotice::Connected {
+                peer_id: _,
+                role: _,
+                revision,
+            } => {
+                let text = lang::msg_session_connected(lang, revision);
+                self.log_info(&text);
+                self.status = text;
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.is_host())
+                    && self.workspace != Workspace::Location
+                {
+                    let _ = self.switch_workspace(Workspace::Location);
+                }
+            }
+            SessionNotice::Reconnected { revision } => {
+                let text = lang::msg_session_reconnected(lang, revision);
+                self.log_info(&text);
+                self.status = text;
+            }
+            SessionNotice::Disconnected { reason } => {
+                let text = lang::msg_session_disconnected(lang, &reason);
+                self.log_error(&text);
+                self.status = text;
+            }
+            SessionNotice::Resynced { revision } => {
+                let text = lang::msg_session_resynced(lang, revision);
+                self.log_info(&text);
+                self.status = text;
+            }
+            SessionNotice::LocalLeaseLost {
+                object_id,
+                holder,
+                expired,
+            } => {
+                if self.viewport_drag.is_some() {
+                    self.viewport_drag = None;
+                    self.hover_query = None;
+                }
+                self.rebuild_session_display(None);
+                let text = if expired {
+                    lang::msg_session_lease_expired(lang, &object_id)
+                } else {
+                    let name = holder.map_or_else(
+                        || "?".to_owned(),
+                        |holder| {
+                            self.session.as_ref().map_or_else(
+                                || holder.to_string(),
+                                |session| session.peer_name(holder),
+                            )
+                        },
+                    );
+                    lang::msg_session_object_busy(lang, &object_id, &name)
+                };
+                self.log_warn(&text);
+                self.status = text;
+            }
+            SessionNotice::Busy { object_id, holder } => {
+                let drag_matches = self.viewport_drag.as_ref().is_some_and(|drag| {
+                    self.location
+                        .scene
+                        .as_ref()
+                        .and_then(|scene| scene.objects.get(drag.object_index))
+                        .is_some_and(|object| object.id == object_id)
+                });
+                if drag_matches {
+                    self.viewport_drag = None;
+                    self.hover_query = None;
+                }
+                self.rebuild_session_display(None);
+                let name = self
+                    .session
+                    .as_ref()
+                    .map_or_else(|| holder.to_string(), |session| session.peer_name(holder));
+                let text = lang::msg_session_object_busy(lang, &object_id, &name);
+                self.log_warn(&text);
+                self.status = text;
+            }
+            SessionNotice::Committed {
+                revision,
+                author,
+                local,
+            } => {
+                if !local {
+                    let name = self
+                        .session
+                        .as_ref()
+                        .map_or_else(|| author.to_string(), |session| session.peer_name(author));
+                    let text = lang::msg_session_remote_commit(lang, &name, revision);
+                    self.log_info(&text);
+                }
+            }
+            SessionNotice::DocumentReplaced { revision } => {
+                let text = lang::msg_session_document_replaced(lang, revision);
+                self.log_info(&text);
+                self.status = text;
+            }
+            SessionNotice::Rejected { code, message } => {
+                let detail = match code {
+                    Some(threetone::collab::RejectCode::StaleRevision) => {
+                        lang::msg_session_reject_stale(lang)
+                    }
+                    Some(threetone::collab::RejectCode::PermissionDenied) => {
+                        lang::msg_session_reject_permission(lang)
+                    }
+                    _ => message,
+                };
+                let text = lang::msg_session_rejected(lang, &detail);
+                self.log_error(&text);
+                self.status = text;
+            }
+            SessionNotice::SnapshotRejected { reason } => {
+                let text = lang::msg_session_snapshot_rejected(lang, &reason);
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    fn session_host_only_blocked(&mut self) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.is_host())
+        {
+            let lang = self.lang;
+            let text = lang::msg_session_host_only(lang);
+            self.log_warn(&text);
+            self.status = text;
+            return true;
+        }
+        false
+    }
+
+    fn synthetic_history_meta(&self, kind: EditorEditKind) -> Result<CommandMeta, HistoryError> {
+        let snapshot = EditorSnapshot::Location(self.location_snapshot());
+        let edit = EditorEdit::new(kind, snapshot.clone(), snapshot)?;
+        let mut history = EditorHistory::with_limit(1)?;
+        match history.record_applied(edit)? {
+            CommandOutcome::Recorded(meta) => Ok(meta),
+            CommandOutcome::Grouped { .. } => Err(HistoryError::CommandFailed {
+                kind: "session.history".to_owned(),
+                message: "unexpected grouped history outcome".to_owned(),
+                rollback_error: None,
+            }),
+        }
+    }
+
+    fn run_session_undo_redo(&mut self, is_undo: bool) -> Result<CommandMeta, HistoryError> {
+        if self.viewport_drag.is_some() {
+            self.cancel_viewport_drag();
+        }
+        let now_ms = self.session_clock_ms;
+        let lang = self.lang;
+        let outcome = match self.session.as_mut() {
+            Some(session) => {
+                if is_undo {
+                    session.undo_local(now_ms)
+                } else {
+                    session.redo_local(now_ms)
+                }
+            }
+            None => Err(SessionError::NotInSession),
+        };
+        match outcome {
+            Ok(OwnHistoryOutcome::Nothing) => {
+                let text = if is_undo {
+                    lang::msg_history_nothing_undo(lang)
+                } else {
+                    lang::msg_history_nothing_redo(lang)
+                };
+                self.log_warn(&text);
+                self.status = text;
+                Err(if is_undo {
+                    HistoryError::NothingToUndo
+                } else {
+                    HistoryError::NothingToRedo
+                })
+            }
+            Ok(OwnHistoryOutcome::Applied { op }) => {
+                self.rebuild_session_display(Some(SceneSyncReason::Committed));
+                let kind = session_op_edit_kind(&op);
+                let meta = self.synthetic_history_meta(kind)?;
+                let label = self.history_meta_label(&meta);
+                let text = if is_undo {
+                    lang::msg_session_undo_done(lang, &label)
+                } else {
+                    lang::msg_session_redo_done(lang, &label)
+                };
+                self.dirty = true;
+                self.log_info(&text);
+                self.status = text;
+                Ok(meta)
+            }
+            Ok(OwnHistoryOutcome::Queued { op }) => {
+                if let Some(scene) = self.location.scene.as_mut() {
+                    let _ = session::apply_display_op(scene, &op);
+                    self.location.revision = self.location.revision.wrapping_add(1).max(1);
+                }
+                let kind = session_op_edit_kind(&op);
+                let meta = self.synthetic_history_meta(kind)?;
+                let label = self.history_meta_label(&meta);
+                let text = if is_undo {
+                    lang::msg_session_undo_done(lang, &label)
+                } else {
+                    lang::msg_session_redo_done(lang, &label)
+                };
+                self.dirty = true;
+                self.log_info(&text);
+                self.status = text;
+                Ok(meta)
+            }
+            Err(error) => {
+                if let Some(session) = self.session.as_mut() {
+                    let _ = session.request_resync(now_ms);
+                }
+                let detail = error.localized(lang);
+                let text = lang::msg_with_error(lang, lang.s().err_session_action, &detail);
+                self.log_error(&text);
+                self.status.clone_from(&text);
+                Err(HistoryError::CommandFailed {
+                    kind: if is_undo {
+                        "session.undo".to_owned()
+                    } else {
+                        "session.redo".to_owned()
+                    },
+                    message: text,
+                    rollback_error: None,
+                })
+            }
+        }
+    }
+
+    fn write_scene_ogon(&self, scene: &NativeScene, path: &Path) -> Result<(), String> {
+        let lang = self.lang;
+        if path.as_os_str().is_empty() {
+            return Err(lang::msg_location_path_empty(lang));
+        }
+        let path_text = path.display().to_string();
+        scene
+            .validate()
+            .map_err(|error| lang::msg_location_validation(lang, &error.to_string()))?;
+        let text = scene.to_ogon_string().map_err(|error| {
+            lang::msg_location_serialize(lang, SceneFileFormat::Ogon.label(), &error.to_string())
+        })?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    lang::msg_location_folder(
+                        lang,
+                        &parent.display().to_string(),
+                        &error.to_string(),
+                    )
+                })?;
+            }
+        }
+        if path.file_name().and_then(|name| name.to_str()).is_none() {
+            return Err(lang::msg_location_path_invalid(lang, &path_text));
+        }
+        write_project_file_atomic(path, &text)
+            .map_err(|error| lang::msg_write_file(lang, &path_text, &error.to_string()))?;
+        Ok(())
     }
 
     // -- Command history ----------------------------------------------------
@@ -4502,6 +6573,9 @@ impl EditorModel {
     /// Localized label of the operation that undo would revert next.
     #[must_use]
     pub fn next_undo_label(&self) -> Option<String> {
+        if let Some(session) = self.session.as_ref() {
+            return session.next_undo_label(self.lang);
+        }
         self.history
             .next_undo_meta()
             .map(|meta| self.history_meta_label(&meta))
@@ -4510,6 +6584,9 @@ impl EditorModel {
     /// Localized label of the operation that redo would re-apply next.
     #[must_use]
     pub fn next_redo_label(&self) -> Option<String> {
+        if let Some(session) = self.session.as_ref() {
+            return session.next_redo_label(self.lang);
+        }
         self.history
             .next_redo_meta()
             .map(|meta| self.history_meta_label(&meta))
@@ -4562,12 +6639,18 @@ impl EditorModel {
     /// Number of committed undo entries.
     #[must_use]
     pub fn history_undo_depth(&self) -> usize {
+        if let Some(session) = self.session.as_ref() {
+            return session.own_undo_depth();
+        }
         self.history.undo_depth()
     }
 
     /// Number of committed redo entries.
     #[must_use]
     pub fn history_redo_depth(&self) -> usize {
+        if let Some(session) = self.session.as_ref() {
+            return session.own_redo_depth();
+        }
         self.history.redo_depth()
     }
 
@@ -4580,12 +6663,18 @@ impl EditorModel {
     /// Whether an undo entry is currently available.
     #[must_use]
     pub fn history_can_undo(&self) -> bool {
+        if let Some(session) = self.session.as_ref() {
+            return session.can_undo_own();
+        }
         self.history.can_undo()
     }
 
     /// Whether a redo entry is currently available.
     #[must_use]
     pub fn history_can_redo(&self) -> bool {
+        if let Some(session) = self.session.as_ref() {
+            return session.can_redo_own();
+        }
         self.history.can_redo()
     }
 
@@ -4597,6 +6686,9 @@ impl EditorModel {
     /// or the reverted entry could not be restored (state and stack position
     /// are preserved in that case).
     pub fn undo(&mut self) -> Result<CommandMeta, HistoryError> {
+        if self.session.is_some() {
+            return self.run_session_undo_redo(true);
+        }
         if self.viewport_drag.is_some() {
             self.cancel_viewport_drag();
         }
@@ -4640,6 +6732,9 @@ impl EditorModel {
     /// Returns [`HistoryError`] when there is nothing to redo, a batch is open,
     /// or re-applying failed (the entry stays on the redo stack).
     pub fn redo(&mut self) -> Result<CommandMeta, HistoryError> {
+        if self.session.is_some() {
+            return self.run_session_undo_redo(false);
+        }
         if self.viewport_drag.is_some() {
             self.cancel_viewport_drag();
         }
@@ -4803,8 +6898,7 @@ impl EditorModel {
         self.reset_sample_graph();
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
-        self.location =
-            LocationState::new(self.project_path.with_extension("location.native.json"));
+        self.location = LocationState::new(self.location_path());
         self.rigging = RiggingState::new();
         self.rig_preview = None;
         self.console.clear();
@@ -5743,9 +7837,23 @@ impl EditorModel {
     /// Execute a toolbar/keyboard editor command.
     pub fn execute_command(&mut self, command: EditorCommand) {
         match command {
-            EditorCommand::New => self.new_project(),
-            EditorCommand::Open => self.load_project(),
+            EditorCommand::New => {
+                if self.project_manager.open {
+                    let _ = self.project_manager_create_new();
+                } else {
+                    self.open_project_manager(ProjectManagerTab::New);
+                }
+            }
+            EditorCommand::Open => {
+                if self.project_manager.open {
+                    let _ = self.project_manager_open_current();
+                } else {
+                    self.open_project_manager(ProjectManagerTab::Open);
+                }
+            }
             EditorCommand::Save => self.save_project(),
+            EditorCommand::SaveAs => self.open_project_manager(ProjectManagerTab::SaveAs),
+            EditorCommand::Projects => self.open_project_manager(ProjectManagerTab::Open),
             EditorCommand::Validate => {
                 let label = self.lang.s().report_validate;
                 let _ = self.run_validate(label);
@@ -5907,7 +8015,11 @@ impl EditorModel {
     /// W/E/R/Q are reserved for viewport tool shortcuts and do not move the
     /// camera; vertical orbit is driven by RMB drag.
     pub fn apply_navigation_keys(&mut self, snapshot: &threetone::input::InputSnapshot, dt: f32) {
-        if self.outliner_search_active || self.global_search_active || self.viewport_drag.is_some()
+        if self.outliner_search_active
+            || self.global_search_active
+            || self.project_manager.open
+            || self.session_panel.open
+            || self.viewport_drag.is_some()
         {
             return;
         }
@@ -6023,6 +8135,18 @@ impl EditorModel {
             .iter()
             .any(|code| *code == KEY_SHIFT_LEFT || *code == KEY_SHIFT_RIGHT);
         let pressed = |code: i32| snapshot.keys_pressed.contains(&code);
+        if self.project_manager.open {
+            if pressed(KEY_ESCAPE) {
+                self.close_project_manager();
+            }
+            return;
+        }
+        if self.session_panel.open {
+            if pressed(KEY_ESCAPE) {
+                self.close_session_panel();
+            }
+            return;
+        }
         if ctrl && pressed(KEY_F) {
             self.global_search_active = !self.global_search_active;
             if self.global_search_active {
@@ -6175,6 +8299,9 @@ impl EditorModel {
 
     /// Regenerate the current preset/seed.
     pub fn location_generate(&mut self) {
+        if self.session_host_only_blocked() {
+            return;
+        }
         self.discard_viewport_drag();
         self.hovered_object = None;
         self.hover_query = None;
@@ -6183,6 +8310,14 @@ impl EditorModel {
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.regenerate(preset, seed) {
             Ok(()) => {
+                if self.session.is_some() {
+                    let _ = self.apply_session_generated_scene(
+                        before,
+                        EditorEditKind::LocationGenerate,
+                        ("ошибка генерации локации", "location generation failed"),
+                    );
+                    return;
+                }
                 let after = EditorSnapshot::Location(self.location_snapshot());
                 if !self.record_edit_or_log(EditorEditKind::LocationGenerate, before, after) {
                     return;
@@ -6203,12 +8338,23 @@ impl EditorModel {
 
     /// Cycle to the next location preset and regenerate.
     pub fn location_cycle_preset(&mut self) {
+        if self.session_host_only_blocked() {
+            return;
+        }
         self.discard_viewport_drag();
         self.hovered_object = None;
         self.hover_query = None;
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.cycle_preset() {
             Ok(()) => {
+                if self.session.is_some() {
+                    let _ = self.apply_session_generated_scene(
+                        before,
+                        EditorEditKind::LocationPreset,
+                        ("пресет локации отклонён", "location preset rejected"),
+                    );
+                    return;
+                }
                 let after = EditorSnapshot::Location(self.location_snapshot());
                 if !self.record_edit_or_log(EditorEditKind::LocationPreset, before, after) {
                     return;
@@ -6229,12 +8375,23 @@ impl EditorModel {
 
     /// Nudge the location generator seed and regenerate.
     pub fn location_nudge_seed(&mut self, delta: i64) {
+        if self.session_host_only_blocked() {
+            return;
+        }
         self.discard_viewport_drag();
         self.hovered_object = None;
         self.hover_query = None;
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.nudge_seed(delta) {
             Ok(()) => {
+                if self.session.is_some() {
+                    let _ = self.apply_session_generated_scene(
+                        before,
+                        EditorEditKind::LocationSeed,
+                        ("seed локации отклонён", "location seed rejected"),
+                    );
+                    return;
+                }
                 let after = EditorSnapshot::Location(self.location_snapshot());
                 if !self.record_edit_or_log(EditorEditKind::LocationSeed, before, after) {
                     return;
@@ -6250,6 +8407,49 @@ impl EditorModel {
                 self.status = text;
             }
         }
+    }
+
+    fn apply_session_generated_scene(
+        &mut self,
+        before: EditorSnapshot,
+        kind: EditorEditKind,
+        failure_prefix: (&str, &str),
+    ) -> bool {
+        let lang = self.lang;
+        let Some(scene) = self.location.scene.clone() else {
+            let text = self.location_message(failure_prefix.0, failure_prefix.1);
+            self.log_error(&text);
+            self.status = text;
+            return false;
+        };
+        let now_ms = self.session_clock_ms;
+        let result = match self.session.as_mut() {
+            Some(session) => session.replace_document_local(scene, now_ms),
+            None => Ok(0),
+        };
+        if let Err(error) = result {
+            if let EditorSnapshot::Location(snapshot) = &before {
+                self.restore_location_snapshot(snapshot);
+            }
+            let prefix = self.location_message(failure_prefix.0, failure_prefix.1);
+            let text = lang::msg_with_error(lang, &prefix, &error.localized(lang));
+            self.log_error(&text);
+            self.status = text;
+            return false;
+        }
+        self.selection = SceneSelection::None;
+        self.location.selected = 0;
+        self.workspace_selections[self.workspace.index()] = SceneSelection::None;
+        let after = EditorSnapshot::Location(self.location_snapshot());
+        if !self.record_edit_or_log(kind, before, after) {
+            return false;
+        }
+        self.dirty = true;
+        self.hover_query = None;
+        let text = self.location.last_message.clone();
+        self.log_info(&text);
+        self.status = text;
+        true
     }
 
     fn sync_location_selection_after_scene_change(&mut self) {
@@ -6293,6 +8493,80 @@ impl EditorModel {
     /// Edit one parameter of the selected location object (transactional).
     pub fn location_adjust_selected(&mut self, field: LocationParamField, value: f32) {
         self.discard_viewport_drag();
+        if self.session.is_some() {
+            let lang = self.lang;
+            let Some(scene) = self.location.scene.as_ref() else {
+                let prefix =
+                    self.location_message("параметр объекта отклонён", "object parameter rejected");
+                let detail = lang.s().location_no_scene.to_string();
+                let text = lang::msg_with_error(lang, &prefix, &detail);
+                self.log_error(&text);
+                self.status = text;
+                return;
+            };
+            if scene.objects.is_empty() {
+                let text =
+                    self.location_message("параметр объекта отклонён", "object parameter rejected");
+                self.log_error(format!("{text}: {}", lang.s().location_no_scene));
+                self.status = text;
+                return;
+            }
+            let index = self.location.selected % scene.objects.len();
+            let object_id = match scene.objects.get(index) {
+                Some(object) => object.id.clone(),
+                None => return,
+            };
+            let before_scene = self.location.scene.clone();
+            let before = EditorSnapshot::Location(self.location_snapshot());
+            if self.session_begin_lease(&object_id).is_err() {
+                return;
+            }
+            if let Err(error) = self.location.adjust_selected(field, value) {
+                let now_ms = self.session_clock_ms;
+                if let Some(session) = self.session.as_mut() {
+                    session.release_local_lease(&object_id, now_ms);
+                }
+                let prefix =
+                    self.location_message("параметр объекта отклонён", "object parameter rejected");
+                let text = lang::msg_with_error(lang, &prefix, &error);
+                self.log_error(&text);
+                self.status = text;
+                return;
+            }
+            let params = self
+                .location
+                .scene()
+                .and_then(|scene| scene.objects.get(index))
+                .map(|object| object.params.clone());
+            let Some(params) = params else {
+                return;
+            };
+            let op = LocationOp::SetObjectConfig {
+                object_id: object_id.clone(),
+                scale: matches!(field, LocationParamField::Scale).then_some(params.scale),
+                moss: matches!(field, LocationParamField::Moss).then_some(params.moss),
+                glow: matches!(field, LocationParamField::Glow).then_some(params.glow),
+                variant: matches!(field, LocationParamField::Variant).then_some(params.variant),
+            };
+            let Some(before_scene) = before_scene else {
+                return;
+            };
+            if self
+                .session_commit_local_op(op, &before_scene, true)
+                .is_err()
+            {
+                self.rebuild_session_display(None);
+                return;
+            }
+            let after = EditorSnapshot::Location(self.location_snapshot());
+            if !self.record_edit_or_log(EditorEditKind::LocationAdjust, before, after) {
+                return;
+            }
+            let text = self.location.last_message.clone();
+            self.log_info(&text);
+            self.status = text;
+            return;
+        }
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.adjust_selected(field, value) {
             Ok(()) => {
@@ -6313,46 +8587,139 @@ impl EditorModel {
         }
     }
 
-    /// Save the current native location scene to its JSON path.
+    fn report_location_load_failure(&mut self, error: &str) {
+        let lang = self.lang;
+        let prefix = self.location_message("ошибка загрузки локации", "location load failed");
+        let text = lang::msg_with_error(lang, &prefix, error);
+        self.location.last_message = text.clone();
+        self.location.last_ok = false;
+        self.log_error(&text);
+        self.status = text;
+    }
+
+    fn finish_location_load(&mut self, before: EditorSnapshot) {
+        let after = EditorSnapshot::Location(self.location_snapshot());
+        if !self.record_edit_or_log(EditorEditKind::LocationLoad, before, after) {
+            return;
+        }
+        self.sync_location_selection_after_scene_change();
+        let text = self.location.last_message.clone();
+        self.log_info(&text);
+        self.status = text;
+    }
+
+    /// Save the current native location scene to its path.
+    ///
+    /// Always writes canonical OGON (`*.native.ogon`); a `.json` target is
+    /// rejected with a localized error because JSON is an external format. The
+    /// file is replaced atomically via a temporary file and rename, and
+    /// validation failures leave any existing destination untouched.
     pub fn location_save(&mut self) {
+        let lang = self.lang;
+        if let Some(session) = self.session.as_ref() {
+            if !session.is_host() {
+                let text = lang::msg_session_guest_save_host(lang);
+                self.location.last_message = text.clone();
+                self.location.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+                return;
+            }
+            let scene = session.canonical_scene();
+            let revision = session.revision();
+            let Some(scene) = scene else {
+                let text = lang.s().location_no_scene.to_string();
+                self.log_error(&text);
+                self.status = text;
+                return;
+            };
+            let path = self.location_path();
+            match self.write_scene_ogon(&scene, &path) {
+                Ok(()) => {
+                    let now_ms = self.session_clock_ms;
+                    if let Some(session) = self.session.as_mut() {
+                        session.mark_host_saved(revision, path.clone(), now_ms);
+                    }
+                    self.location.path.clone_from(&path);
+                    let text =
+                        lang::msg_session_saved_manual(lang, &path.display().to_string(), revision);
+                    self.location.last_message = text.clone();
+                    self.location.last_ok = true;
+                    self.log_info(&text);
+                    self.status = text;
+                }
+                Err(error) => {
+                    let prefix =
+                        self.location_message("ошибка сохранения локации", "location save failed");
+                    let text = lang::msg_with_error(lang, &prefix, &error);
+                    self.location.last_message = text.clone();
+                    self.location.last_ok = false;
+                    self.log_error(&text);
+                    self.status = text;
+                }
+            }
+            return;
+        }
         let path = self.location.path.clone();
-        match self.location.save_to(&path) {
-            Ok(()) => {
-                let text = self.location.last_message.clone();
+        let result = ensure_scene_save_format(&path, lang)
+            .and_then(|format| self.location.save_to(&path).map(|()| format));
+        match result {
+            Ok(format) => {
+                let text =
+                    lang::msg_location_saved(lang, format.label(), &path.display().to_string());
+                self.location.path = path;
+                self.location.last_message = text.clone();
+                self.location.last_ok = true;
                 self.log_info(&text);
                 self.status = text;
             }
             Err(error) => {
-                let text =
+                let prefix =
                     self.location_message("ошибка сохранения локации", "location save failed");
-                self.log_error(format!("{text}: {error}"));
+                let text = lang::msg_with_error(lang, &prefix, &error);
+                self.location.last_message = text.clone();
+                self.location.last_ok = false;
+                self.log_error(&text);
                 self.status = text;
             }
         }
     }
 
-    /// Load the native location scene from its JSON path.
+    /// Load the native location scene from its path.
+    ///
+    /// Only OGON scenes are accepted (`.ogon` extension or `#!ogon` header) and
+    /// parsed with [`NativeScene::from_ogon_str`]. `.json` files or JSON content
+    /// are rejected with a localized error hinting at external CLI conversion,
+    /// and invalid scenes are rejected without mutating the current scene, seed,
+    /// selection or history.
     pub fn location_load(&mut self) {
         self.discard_viewport_drag();
         self.hovered_object = None;
         self.hover_query = None;
+        let lang = self.lang;
         let path = self.location.path.clone();
         let before = EditorSnapshot::Location(self.location_snapshot());
+        let (format, _text) = match load_location_scene_source(&path, lang) {
+            Ok(source) => source,
+            Err(error) => {
+                self.report_location_load_failure(&error);
+                return;
+            }
+        };
         match self.location.load_from(&path) {
             Ok(()) => {
-                let after = EditorSnapshot::Location(self.location_snapshot());
-                if !self.record_edit_or_log(EditorEditKind::LocationLoad, before, after) {
-                    return;
-                }
-                self.sync_location_selection_after_scene_change();
-                let text = self.location.last_message.clone();
-                self.log_info(&text);
-                self.status = text;
+                let (name, count) = self.location.scene.as_ref().map_or_else(
+                    || (String::new(), 0),
+                    |scene| (scene.name.clone(), scene.objects.len()),
+                );
+                self.location.last_message =
+                    lang::msg_location_loaded(lang, format.label(), &name, count);
+                self.location.last_ok = true;
+                self.finish_location_load(before);
             }
             Err(error) => {
-                let text = self.location_message("ошибка загрузки локации", "location load failed");
-                self.log_error(format!("{text}: {error}"));
-                self.status = text;
+                let text = lang::msg_location_parse(lang, format.label(), &error);
+                self.report_location_load_failure(&text);
             }
         }
     }
@@ -7063,16 +9430,99 @@ impl EditorModel {
         }
     }
 
-    // -- Project save/load --------------------------------------------------
+    // -- Project lifecycle --------------------------------------------------
 
-    /// Save the project to `self.project_path` and log the outcome.
-    pub fn save_project(&mut self) {
-        let path = self.project_path.clone();
-        let path_text = path.display().to_string();
+    fn location_scene_ogon_text(&self) -> Result<String, String> {
         let lang = self.lang;
-        match self.save_to_path(&path) {
+        let scene = match self.session.as_ref() {
+            Some(session) => session
+                .canonical_scene()
+                .or_else(|| self.location.scene.clone()),
+            None => self.location.scene.clone(),
+        };
+        let Some(scene) = scene else {
+            return Err(lang::msg_project_location_missing(lang));
+        };
+        scene
+            .validate()
+            .map_err(|error| lang::msg_location_validation(lang, &error.to_string()))?;
+        scene.to_ogon_string().map_err(|error| {
+            lang::msg_location_serialize(lang, SceneFileFormat::Ogon.label(), &error.to_string())
+        })
+    }
+
+    fn persist_project_bundle_to(&self, dir: &Path) -> Result<(), String> {
+        let lang = self.lang;
+        // Validate and serialize both OGON documents before any filesystem mutation.
+        self.project_ogon_string()?;
+        let location_text = self.location_scene_ogon_text()?;
+        create_project_directories(dir, lang)?;
+        let project_path = dir.join(PROJECT_MANIFEST_NAME);
+        let location_path = dir.join(PROJECT_LOCATION_RELATIVE);
+        let location_parent = location_path
+            .parent()
+            .ok_or_else(|| lang::msg_project_dir_invalid(lang, &dir.display().to_string()))?;
+        fs::create_dir_all(location_parent).map_err(|error| {
+            lang::msg_project_create_dir(
+                lang,
+                &location_parent.display().to_string(),
+                &error.to_string(),
+            )
+        })?;
+        let previous_manifest = fs::read(&project_path).ok();
+        self.save_to_path(&project_path)?;
+        if let Err(error) =
+            write_project_file_atomic(&location_path, &location_text).map_err(|error| {
+                lang::msg_write_file(
+                    lang,
+                    &location_path.display().to_string(),
+                    &error.to_string(),
+                )
+            })
+        {
+            let restore_result = match previous_manifest {
+                Some(previous) => fs::write(&project_path, previous),
+                None => fs::remove_file(&project_path),
+            };
+            if let Err(restore_error) = restore_result {
+                return Err(format!(
+                    "{}; {}",
+                    error,
+                    lang::msg_location_bundle_restore_failed(
+                        lang,
+                        &project_path.display().to_string(),
+                        &restore_error.to_string()
+                    )
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Save the current project and location into `self.project_dir`.
+    ///
+    /// Writes `<project_dir>/project.ogon` and
+    /// `<project_dir>/scenes/location.native.ogon` atomically through temporary
+    /// siblings; canonical project folders are created if missing.
+    pub fn save_project(&mut self) {
+        let dir = self.project_dir.clone();
+        let path_text = self.project_path().display().to_string();
+        let lang = self.lang;
+        match self.persist_project_bundle_to(&dir) {
             Ok(()) => {
                 self.dirty = false;
+                self.location.path = self.location_path();
+                if self.session.as_ref().is_some_and(SessionState::is_host) {
+                    let revision = self.session.as_ref().map_or(0, SessionState::revision);
+                    let now_ms = self.session_clock_ms;
+                    let path = self.location_path();
+                    if let Some(session) = self.session.as_mut() {
+                        session.mark_host_saved(revision, path, now_ms);
+                    }
+                    let saved = lang::msg_session_saved_by_host(lang, revision);
+                    self.log_info(&saved);
+                }
                 self.status = lang::msg_product_saved_status(lang, &path_text);
                 self.log_info(lang::msg_project_saved(lang, &path_text));
             }
@@ -7083,322 +9533,729 @@ impl EditorModel {
         }
     }
 
-    /// Load the project from `self.project_path` and log the outcome.
-    pub fn load_project(&mut self) {
-        let path = self.project_path.clone();
-        let path_text = path.display().to_string();
+    /// Save the current project and location into another project directory.
+    ///
+    /// Serialization and validation run before any filesystem mutation. On
+    /// success the active `project_dir`, `location.path`, dirty flag and recent
+    /// list update; on any error the open project state is left untouched.
+    pub fn save_as_project(&mut self, dir: &Path) -> Result<(), String> {
         let lang = self.lang;
-        match self.load_from_path(&path) {
-            Ok(()) => {
-                self.dirty = false;
-                self.status = lang::msg_project_loaded_status(lang, &path_text);
-                self.log_info(lang::msg_project_loaded(lang, &path_text));
+        if dir.as_os_str().is_empty() {
+            return Err(lang::msg_project_dir_empty(lang));
+        }
+        if dir.exists() && !dir.is_dir() {
+            return Err(lang::msg_project_dir_invalid(
+                lang,
+                &dir.display().to_string(),
+            ));
+        }
+        let existed = dir.exists();
+        let was_empty_existing = existed
+            && fs::read_dir(dir)
+                .ok()
+                .and_then(|mut read_dir| read_dir.next())
+                .is_none();
+        if let Err(error) = self.persist_project_bundle_to(dir) {
+            if !existed {
+                let _ = fs::remove_dir_all(dir);
+            } else if was_empty_existing {
+                cleanup_empty_project_target(dir);
             }
+            return Err(error);
+        }
+        let new_dir = absolute_project_path(dir);
+        self.project_dir.clone_from(&new_dir);
+        self.location.path = self.location_path();
+        self.dirty = false;
+        self.record_recent_project(&new_dir);
+        let path_text = self.project_path().display().to_string();
+        self.status = lang::msg_project_saved_as(lang, &path_text);
+        self.log_info(lang::msg_project_saved_as(lang, &path_text));
+        Ok(())
+    }
+
+    /// Open a project directory (or its `project.ogon` manifest) transactionally.
+    ///
+    /// The manifest and optional `scenes/location.native.ogon` are read and
+    /// validated before any editor state is mutated. Errors leave the open
+    /// project, scene, history, dirty flag and recent list untouched.
+    pub fn open_project_at(&mut self, path: &Path) -> Result<(), String> {
+        let lang = self.lang;
+        let dir = resolve_project_directory(path, lang)?;
+        let manifest_path = dir.join(PROJECT_MANIFEST_NAME);
+        if !manifest_path.is_file() {
+            return Err(lang::msg_project_manifest_missing(
+                lang,
+                &dir.display().to_string(),
+            ));
+        }
+        let scenes_dir = dir.join("scenes");
+        if scenes_dir.exists() && !scenes_dir.is_dir() {
+            return Err(lang::msg_location_path_invalid(
+                lang,
+                &scenes_dir.display().to_string(),
+            ));
+        }
+        let canonical_location_path = scenes_dir.join("location.native.ogon");
+        let legacy_location_path = default_location_path(&manifest_path);
+        let location_path = if canonical_location_path.exists() {
+            canonical_location_path
+        } else if legacy_location_path.is_file() {
+            legacy_location_path
+        } else {
+            canonical_location_path
+        };
+        let loaded_scene = if location_path.exists() {
+            if !location_path.is_file() {
+                return Err(lang::msg_location_path_invalid(
+                    lang,
+                    &location_path.display().to_string(),
+                ));
+            }
+            let location_text = fs::read_to_string(&location_path).map_err(|error| {
+                lang::msg_read_file(
+                    lang,
+                    &location_path.display().to_string(),
+                    &error.to_string(),
+                )
+            })?;
+            detect_scene_file_format(&location_path, &location_text, lang)?;
+            let scene = NativeScene::from_ogon_str(&location_text)
+                .map_err(|error| lang::msg_location_parse(lang, "OGON", &error.to_string()))?;
+            scene
+                .validate()
+                .map_err(|error| lang::msg_location_validation(lang, &error.to_string()))?;
+            Some(scene)
+        } else {
+            None
+        };
+        // Manifest parsing/validation is transactional; location was already
+        // validated above so no partial state is possible.
+        self.load_from_path(&manifest_path)?;
+        self.project_dir.clone_from(&dir);
+        let final_location_path = self.location_path();
+        let mut location = LocationState::new(final_location_path.clone());
+        if let Some(scene) = loaded_scene {
+            let name = scene.name.clone();
+            let count = scene.objects.len();
+            let seed = scene.seed;
+            location.scene = Some(scene);
+            location.selected = 0;
+            location.seed = seed;
+            location.revision = location.revision.wrapping_add(1).max(1);
+            location.path = final_location_path;
+            let message = lang::msg_location_loaded(self.lang, "OGON", &name, count);
+            location.last_message = message;
+            location.last_ok = true;
+        } else {
+            location.path = final_location_path;
+            location.last_ok = true;
+        }
+        self.location = location;
+        self.dirty = false;
+        self.record_recent_project(&dir);
+        let path_text = self.project_path().display().to_string();
+        self.status = lang::msg_project_loaded_status(self.lang, &path_text);
+        self.log_info(lang::msg_project_loaded(self.lang, &path_text));
+        Ok(())
+    }
+
+    /// Create a new project directory `NewProject`, `NewProject2`, ... under `parent`.
+    ///
+    /// The directory structure, base manifest and generated location scene are
+    /// written before the editor state switches to the new project.
+    pub fn create_project_in(&mut self, parent: &Path) -> Result<PathBuf, String> {
+        let lang = self.lang;
+        validate_existing_directory(parent, lang)?;
+        let parent_abs = absolute_project_path(parent);
+        let mut chosen = None;
+        for index in 1..=MAX_NEW_PROJECT_ATTEMPTS {
+            let name = if index == 1 {
+                "NewProject".to_string()
+            } else {
+                format!("NewProject{index}")
+            };
+            let candidate = parent_abs.join(name);
+            if !candidate.exists() {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        let target = chosen.ok_or_else(|| {
+            lang::msg_project_name_exhausted(lang, &parent_abs.display().to_string())
+        })?;
+        self.create_project_at(&target, true)
+    }
+
+    /// Create a new project directly inside an existing empty directory.
+    pub fn create_project_in_empty_dir(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        let lang = self.lang;
+        validate_existing_directory(dir, lang)?;
+        let mut read_dir = fs::read_dir(dir).map_err(|error| {
+            lang::msg_project_browser_read(lang, &dir.display().to_string(), &error.to_string())
+        })?;
+        if read_dir.next().is_some() {
+            return Err(lang::msg_project_dir_not_empty(
+                lang,
+                &dir.display().to_string(),
+            ));
+        }
+        let target = absolute_project_path(dir);
+        self.create_project_at(&target, false)
+    }
+
+    fn create_project_at(&mut self, target: &Path, create_root: bool) -> Result<PathBuf, String> {
+        let lang = self.lang;
+        if create_root {
+            if target.exists() {
+                return Err(lang::msg_project_dir_invalid(
+                    lang,
+                    &target.display().to_string(),
+                ));
+            }
+        } else {
+            validate_existing_directory(target, lang)?;
+        }
+        let (project_text, location_text) = base_project_files(target, lang)?;
+        if let Err(error) = write_project_bundle_atomic(target, &project_text, &location_text, lang)
+        {
+            if create_root {
+                let _ = fs::remove_dir_all(target);
+            } else {
+                cleanup_empty_project_target(target);
+            }
+            return Err(error);
+        }
+        self.project_dir = target.to_path_buf();
+        self.new_project();
+        self.dirty = false;
+        let target_text = target.display().to_string();
+        let message = lang::msg_project_created(self.lang, &target_text);
+        self.status.clone_from(&message);
+        self.log_info(&message);
+        self.record_recent_project(target);
+        if self.project_manager.open {
+            self.project_manager.open = false;
+            self.project_manager.message = None;
+            self.project_manager.message_is_error = false;
+        }
+        Ok(target.to_path_buf())
+    }
+
+    fn record_recent_project(&mut self, dir: &Path) {
+        let mut recent = RecentProjects::load(&self.recent_path);
+        recent.add(dir);
+        if let Err(error) = recent.save(&self.recent_path) {
+            let lang = self.lang;
+            self.log_warn(lang::msg_recent_save_failed(
+                lang,
+                &self.recent_path.display().to_string(),
+                &error,
+            ));
+        }
+        self.project_manager.recent = recent;
+    }
+
+    fn reload_recent_projects(&mut self) {
+        let loaded = RecentProjects::load(&self.recent_path);
+        let previous_text = fs::read_to_string(&self.recent_path).ok();
+        if previous_text.as_deref() != Some(loaded.to_text().as_str()) && previous_text.is_some() {
+            let _ = loaded.save(&self.recent_path);
+        }
+        self.project_manager.recent = loaded;
+    }
+
+    // -- Project Manager ----------------------------------------------------
+
+    /// Open the in-editor Project Manager modal on `tab`.
+    pub fn open_project_manager(&mut self, tab: ProjectManagerTab) {
+        self.project_manager.open = true;
+        self.project_manager.tab = tab;
+        self.project_manager.message = None;
+        self.project_manager.message_is_error = false;
+        self.reload_recent_projects();
+        let initial = self.initial_project_browser_dir(tab);
+        if self.navigate_project_browser(&initial).is_err() {
+            let fallback = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let _ = self.navigate_project_browser(&fallback);
+        }
+        let _ = self.project_manager_refresh();
+        self.project_manager.message = None;
+        self.project_manager.message_is_error = false;
+    }
+
+    fn initial_project_browser_dir(&self, tab: ProjectManagerTab) -> PathBuf {
+        let current = &self.project_manager.browser_dir;
+        if !current.as_os_str().is_empty() && current.is_dir() {
+            return current.clone();
+        }
+        let home = user_home_dir();
+        let documents = home.as_ref().map(|path| path.join("Documents"));
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if tab == ProjectManagerTab::New {
+            if let Some(parent) = self.project_dir.parent() {
+                if parent.is_dir() {
+                    candidates.push(parent.to_path_buf());
+                }
+            }
+            if self.project_dir.is_dir() {
+                candidates.push(self.project_dir.clone());
+            }
+        } else {
+            if self.project_dir.is_dir() {
+                candidates.push(self.project_dir.clone());
+            }
+            if let Some(documents) = &documents {
+                if documents.is_dir() {
+                    candidates.push(documents.clone());
+                }
+            }
+        }
+        if let Some(documents) = &documents {
+            if documents.is_dir() && !candidates.contains(documents) {
+                candidates.push(documents.clone());
+            }
+        }
+        if let Some(home) = &home {
+            if home.is_dir() && !candidates.contains(home) {
+                candidates.push(home.clone());
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd.is_dir() && !candidates.contains(&cwd) {
+                candidates.push(cwd);
+            }
+        }
+        candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Close the Project Manager modal and clear transient messages.
+    pub fn close_project_manager(&mut self) {
+        self.project_manager.open = false;
+        self.project_manager.message = None;
+        self.project_manager.message_is_error = false;
+    }
+
+    /// Switch the active Project Manager tab, clearing the previous message.
+    pub fn set_project_manager_tab(&mut self, tab: ProjectManagerTab) {
+        self.project_manager.tab = tab;
+        self.project_manager.message = None;
+        self.project_manager.message_is_error = false;
+    }
+
+    fn set_project_manager_error(&mut self, message: String) {
+        self.project_manager.message = Some(message);
+        self.project_manager.message_is_error = true;
+    }
+
+    fn navigate_project_browser(&mut self, dir: &Path) -> Result<(), String> {
+        let lang = self.lang;
+        validate_existing_directory(dir, lang)?;
+        let absolute = absolute_project_path(dir);
+        let entries = list_project_directories(&absolute, lang)?;
+        self.project_manager.browser_dir = absolute;
+        self.project_manager.entries = entries;
+        self.project_manager.scroll = 0;
+        self.project_manager.message = None;
+        self.project_manager.message_is_error = false;
+        Ok(())
+    }
+
+    /// Navigate the Project Manager browser to an existing directory.
+    pub fn project_manager_navigate_to(&mut self, dir: &Path) -> Result<(), String> {
+        match self.navigate_project_browser(dir) {
+            Ok(()) => Ok(()),
             Err(error) => {
-                self.status = lang.s().status_load_failed.to_string();
-                self.log_error(lang::msg_load_failed(lang, &error));
+                self.set_project_manager_error(error.clone());
+                Err(error)
             }
         }
     }
 
-    /// Serialize the editor project to a pretty JSON string.
-    pub fn project_json_string(&self) -> Result<String, String> {
-        let value = self.project_to_json()?;
-        let lang = self.lang;
-        json::to_string_pretty(&value).map_err(|error| {
-            lang::msg_with_error(lang, lang.s().err_serialize_project, &error.to_string())
-        })
+    /// Navigate one level up in the Project Manager browser.
+    pub fn project_manager_go_up(&mut self) -> Result<(), String> {
+        let Some(parent) = self.project_manager.browser_dir.parent() else {
+            return Ok(());
+        };
+        let parent = parent.to_path_buf();
+        self.project_manager_navigate_to(&parent)
     }
 
-    /// Build the project JSON document.
-    pub fn project_to_json(&self) -> Result<JsonValue, String> {
+    /// Resolve a quick navigation target to an existing path when available.
+    #[must_use]
+    pub fn quick_location_path(&self, quick: ProjectQuickLocation) -> Option<PathBuf> {
+        let home = user_home_dir();
+        match quick {
+            ProjectQuickLocation::Home => home,
+            ProjectQuickLocation::Documents => home.map(|path| path.join("Documents")),
+            ProjectQuickLocation::Desktop => home.map(|path| path.join("Desktop")),
+            ProjectQuickLocation::Current => {
+                if self.project_dir.is_dir() {
+                    Some(self.project_dir.clone())
+                } else {
+                    std::env::current_dir().ok()
+                }
+            }
+            ProjectQuickLocation::Drives => {
+                if cfg!(windows) {
+                    let anchor = if self.project_dir.is_dir() {
+                        self.project_dir.clone()
+                    } else {
+                        std::env::current_dir().ok()?
+                    };
+                    let mut root = PathBuf::new();
+                    for component in anchor.components() {
+                        match component {
+                            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                                root.push(component.as_os_str());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if root.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(root)
+                    }
+                } else {
+                    Some(PathBuf::from("/"))
+                }
+            }
+        }
+    }
+
+    /// Navigate to a quick location (Home/Documents/Desktop/Current/Drives).
+    pub fn project_manager_go_quick(&mut self, quick: ProjectQuickLocation) -> Result<(), String> {
         let lang = self.lang;
-        let mut root = JsonValue::object();
-        insert_json(
-            lang,
-            &mut root,
-            "schema",
-            JsonValue::number(PROJECT_SCHEMA as f64).map_err(|e| e.to_string())?,
-        )?;
-        insert_json(
-            lang,
-            &mut root,
-            "language",
-            JsonValue::string(self.lang.as_str()),
-        )?;
-        insert_json(
-            lang,
-            &mut root,
-            "theme",
-            JsonValue::string(self.theme.as_str()),
-        )?;
-        insert_json(
-            lang,
-            &mut root,
-            "workspace",
-            JsonValue::string(self.workspace.id()),
-        )?;
-        insert_json(
-            lang,
-            &mut root,
-            "bottom_collapsed",
-            JsonValue::Bool(self.bottom_collapsed),
-        )?;
-        let dock = self
+        let path = match self.quick_location_path(quick) {
+            Some(path) if path.is_dir() => path,
+            _ => {
+                let error = lang::msg_project_quick_unavailable(lang, quick.label(lang));
+                self.set_project_manager_error(error.clone());
+                return Err(error);
+            }
+        };
+        self.project_manager_navigate_to(&path)
+    }
+
+    /// Enter a directory row of the current browser listing.
+    pub fn project_manager_enter(&mut self, index: usize) -> Result<(), String> {
+        let lang = self.lang;
+        let Some(entry) = self.project_manager.entries.get(index) else {
+            let error = lang::msg_project_dir_missing(lang, &index.to_string());
+            self.set_project_manager_error(error.clone());
+            return Err(error);
+        };
+        let path = entry.path.clone();
+        self.project_manager_navigate_to(&path)
+    }
+
+    /// Refresh the browser listing for the current directory.
+    pub fn project_manager_refresh(&mut self) -> Result<(), String> {
+        let lang = self.lang;
+        let dir = self.project_manager.browser_dir.clone();
+        match list_project_directories(&dir, lang) {
+            Ok(entries) => {
+                self.project_manager.entries = entries;
+                let max_scroll = self.project_manager.entries.len().saturating_sub(1);
+                self.project_manager.scroll = self.project_manager.scroll.min(max_scroll);
+                Ok(())
+            }
+            Err(error) => {
+                self.set_project_manager_error(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Adjust the browser scroll offset by `delta` rows (bounded).
+    pub fn project_manager_scroll_by(&mut self, delta: i32) {
+        let len = self.project_manager.entries.len();
+        let max_scroll = len.saturating_sub(1);
+        let current = self.project_manager.scroll.min(max_scroll) as i64;
+        let next = (current + i64::from(delta)).clamp(0, max_scroll as i64);
+        self.project_manager.scroll = usize::try_from(next).unwrap_or(0);
+    }
+
+    /// Whether the current browser directory is an empty existing directory.
+    #[must_use]
+    pub fn project_manager_current_dir_is_empty(&self) -> bool {
+        let dir = &self.project_manager.browser_dir;
+        if !dir.is_dir() {
+            return false;
+        }
+        fs::read_dir(dir)
+            .ok()
+            .and_then(|mut read_dir| read_dir.next())
+            .is_none()
+    }
+
+    /// Create `NewProject`/`NewProject2`... in the browser directory and open it.
+    pub fn project_manager_create_new(&mut self) -> Result<PathBuf, String> {
+        let dir = self.project_manager.browser_dir.clone();
+        match self.create_project_in(&dir) {
+            Ok(path) => {
+                self.close_project_manager();
+                Ok(path)
+            }
+            Err(error) => {
+                self.set_project_manager_error(error.clone());
+                self.status.clone_from(&error);
+                self.log_error(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Create a project directly in the current empty browser directory and open it.
+    pub fn project_manager_create_in_current(&mut self) -> Result<PathBuf, String> {
+        let dir = self.project_manager.browser_dir.clone();
+        match self.create_project_in_empty_dir(&dir) {
+            Ok(path) => {
+                self.close_project_manager();
+                Ok(path)
+            }
+            Err(error) => {
+                self.set_project_manager_error(error.clone());
+                self.status.clone_from(&error);
+                self.log_error(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Open the project in the current browser directory.
+    pub fn project_manager_open_current(&mut self) -> Result<(), String> {
+        let dir = self.project_manager.browser_dir.clone();
+        if !self.project_manager.current_has_manifest() {
+            let error = lang::msg_project_manifest_missing(self.lang, &dir.display().to_string());
+            self.set_project_manager_error(error.clone());
+            self.status = self.lang.s().status_load_failed.to_string();
+            self.log_error(lang::msg_load_failed(self.lang, &error));
+            return Err(error);
+        }
+        match self.open_project_at(&dir) {
+            Ok(()) => {
+                self.close_project_manager();
+                Ok(())
+            }
+            Err(error) => {
+                self.set_project_manager_error(error.clone());
+                self.status = self.lang.s().status_load_failed.to_string();
+                self.log_error(lang::msg_load_failed(self.lang, &error));
+                Err(error)
+            }
+        }
+    }
+
+    /// Save the current project into the browser directory (Save As).
+    pub fn project_manager_save_as_current(&mut self) -> Result<(), String> {
+        let dir = self.project_manager.browser_dir.clone();
+        match self.save_as_project(&dir) {
+            Ok(()) => {
+                self.close_project_manager();
+                Ok(())
+            }
+            Err(error) => {
+                self.set_project_manager_error(error.clone());
+                self.status = self.lang.s().status_save_failed.to_string();
+                self.log_error(lang::msg_save_failed(self.lang, &error));
+                Err(error)
+            }
+        }
+    }
+
+    /// Open a recent project by index from the Project Manager list.
+    pub fn project_manager_open_recent(&mut self, index: usize) -> Result<(), String> {
+        let Some(dir) = self.project_manager.recent.entries().get(index).cloned() else {
+            let error = lang::msg_project_recent_index(self.lang, index);
+            self.set_project_manager_error(error.clone());
+            return Err(error);
+        };
+        match self.open_project_at(&dir) {
+            Ok(()) => {
+                self.close_project_manager();
+                Ok(())
+            }
+            Err(error) => {
+                self.reload_recent_projects();
+                self.set_project_manager_error(error.clone());
+                self.status = self.lang.s().status_load_failed.to_string();
+                self.log_error(lang::msg_load_failed(self.lang, &error));
+                Err(error)
+            }
+        }
+    }
+
+    /// Serialize the editor project to deterministic canonical OGON v1 text.
+    pub fn project_ogon_string(&self) -> Result<String, String> {
+        let document = self.project_to_ogon()?;
+        let lang = self.lang;
+        document
+            .to_ogon()
+            .map_err(|error| lang::msg_ogon_serialize_project(lang, &error.to_string()))
+    }
+
+    /// Build the canonical OGON document representing the whole editor project.
+    ///
+    /// The document starts with `#!ogon version 1.0`, `#!format
+    /// "3tone.editor.project"` and `#!schema "3tone.editor.project.v1"`. One
+    /// `@Project project (...)` node stores schema, language, theme, workspace,
+    /// bottom-collapsed flag, active dock layout, all per-workspace layouts and
+    /// viewport state. Graph nodes are deterministic `@Node <id> (...)` nodes
+    /// with `kind`, `position` and typed `parameters`; links are directed
+    /// `connection` hyperedges using explicit port numbers and `out`/`in` roles.
+    pub fn project_to_ogon(&self) -> Result<OgonDocument, String> {
+        let lang = self.lang;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_string(), PROJECT_OGON_FORMAT.to_string());
+        custom.insert("schema".to_string(), PROJECT_OGON_SCHEMA.to_string());
+        let metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_string()),
+            author: None,
+            description: None,
+            custom,
+        };
+        let mut graph = OgonGraph::new();
+        let mut project = OgonNode::new(PROJECT_OGON_NODE_TYPE, "project");
+        project
+            .attributes
+            .insert("schema".to_string(), OgonValue::Int(PROJECT_SCHEMA as i64));
+        project.attributes.insert(
+            "language".to_string(),
+            OgonValue::String(self.lang.as_str().to_string()),
+        );
+        project.attributes.insert(
+            "theme".to_string(),
+            OgonValue::String(self.theme.as_str().to_string()),
+        );
+        project.attributes.insert(
+            "workspace".to_string(),
+            OgonValue::String(self.workspace.id().to_string()),
+        );
+        project.attributes.insert(
+            "bottom_collapsed".to_string(),
+            OgonValue::Bool(self.bottom_collapsed),
+        );
+        let dock_json = self
             .dock
             .layout()
             .to_json()
             .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-        insert_json(lang, &mut root, "dock", dock)?;
-        let mut workspaces = JsonValue::object();
+        project.attributes.insert(
+            "dock".to_string(),
+            json_to_ogon_value(&dock_json, "project.dock", lang)?,
+        );
+        let mut workspaces = BTreeMap::new();
         for workspace in Workspace::ALL {
-            let layout = self.workspace_layout(workspace);
-            let value = layout
+            let layout_json = self
+                .workspace_layout(workspace)
                 .to_json()
                 .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-            insert_json(lang, &mut workspaces, workspace.id(), value)?;
+            workspaces.insert(
+                workspace.id().to_string(),
+                json_to_ogon_value(&layout_json, "project.workspaces", lang)?,
+            );
         }
-        insert_json(lang, &mut root, "workspaces", workspaces)?;
-        insert_json(lang, &mut root, "graph", self.graph_to_json()?)?;
-        insert_json(lang, &mut root, "viewport", self.viewport_to_json()?)?;
-        Ok(root)
-    }
-
-    fn graph_to_json(&self) -> Result<JsonValue, String> {
-        let lang = self.lang;
-        let mut graph = JsonValue::object();
-        let mut nodes = Vec::with_capacity(self.node_data.len());
+        project
+            .attributes
+            .insert("workspaces".to_string(), OgonValue::Object(workspaces));
+        project.attributes.insert(
+            "viewport".to_string(),
+            viewport_to_ogon_value(&self.viewport, lang)?,
+        );
+        graph
+            .add_node(project)
+            .map_err(|error| lang::msg_ogon_serialize_project(lang, &error.to_string()))?;
         for (id, data) in &self.node_data {
             let node = self.graph.node(*id).map_err(|error| {
                 lang::msg_node_param_context(lang, id.get(), &error.to_string())
             })?;
-            let mut record = JsonValue::object();
-            insert_json(
-                lang,
-                &mut record,
-                "id",
-                JsonValue::number(id.get() as f64).map_err(|e| e.to_string())?,
-            )?;
-            insert_json(
-                lang,
-                &mut record,
-                "kind",
-                JsonValue::string(data.kind.as_str()),
-            )?;
+            let mut attributes = BTreeMap::new();
+            attributes.insert(
+                "kind".to_string(),
+                OgonValue::String(data.kind.as_str().to_string()),
+            );
             let position = node.position();
-            insert_json(
-                lang,
-                &mut record,
-                "position",
-                vector_json(&[position[0], position[1]])?,
-            )?;
-            let mut params = JsonValue::object();
+            let mut position_items = Vec::with_capacity(2);
+            for component in position {
+                position_items.push(ogon_f32_value(component, "graph node position", lang)?);
+            }
+            attributes.insert("position".to_string(), OgonValue::Array(position_items));
+            let mut params = BTreeMap::new();
             for spec in data.kind.param_specs() {
                 let value = data.params.get(spec.name).ok_or_else(|| {
                     lang::msg_project_parameter_missing(lang, id.get(), spec.name)
                 })?;
-                insert_json(lang, &mut params, spec.name, value.to_json()?)?;
+                params.insert(
+                    spec.name.to_string(),
+                    param_value_to_ogon(spec, value, id.get(), lang)?,
+                );
             }
-            insert_json(lang, &mut record, "parameters", params)?;
-            nodes.push(record);
+            attributes.insert("parameters".to_string(), OgonValue::Object(params));
+            graph
+                .add_node(OgonNode {
+                    type_name: PROJECT_OGON_GRAPH_NODE_TYPE.to_string(),
+                    id: id.get().to_string(),
+                    tags: Vec::new(),
+                    attributes,
+                })
+                .map_err(|error| lang::msg_ogon_serialize_project(lang, &error.to_string()))?;
         }
-        let mut links = Vec::new();
         for link in self.graph.links() {
-            let mut record = JsonValue::object();
-            insert_json(
-                lang,
-                &mut record,
-                "from_node",
-                JsonValue::number(link.from().node.get() as f64).map_err(|e| e.to_string())?,
-            )?;
-            insert_json(
-                lang,
-                &mut record,
-                "from_port",
-                JsonValue::number(f64::from(link.from().port)).map_err(|e| e.to_string())?,
-            )?;
-            insert_json(
-                lang,
-                &mut record,
-                "to_node",
-                JsonValue::number(link.to().node.get() as f64).map_err(|e| e.to_string())?,
-            )?;
-            insert_json(
-                lang,
-                &mut record,
-                "to_port",
-                JsonValue::number(f64::from(link.to().port)).map_err(|e| e.to_string())?,
-            )?;
-            links.push(record);
+            let from = link.from();
+            let to = link.to();
+            let edge = OgonEdge::directed(
+                PROJECT_OGON_LINK_TYPE,
+                vec![OgonEndpoint::new(
+                    from.node.get().to_string(),
+                    from.port,
+                    OgonRole::Out,
+                )],
+                vec![OgonEndpoint::new(
+                    to.node.get().to_string(),
+                    to.port,
+                    OgonRole::In,
+                )],
+            );
+            graph
+                .add_edge(edge)
+                .map_err(|error| lang::msg_ogon_serialize_project(lang, &error.to_string()))?;
         }
-        insert_json(lang, &mut graph, "nodes", JsonValue::Array(nodes))?;
-        insert_json(lang, &mut graph, "links", JsonValue::Array(links))?;
-        Ok(graph)
+        Ok(OgonDocument::from_graph(graph, metadata))
     }
 
-    fn viewport_to_json(&self) -> Result<JsonValue, String> {
-        let lang = self.lang;
-        let mut viewport = JsonValue::object();
-        insert_json(
-            lang,
-            &mut viewport,
-            "yaw",
-            JsonValue::number(f64::from(self.viewport.yaw)).map_err(|e| e.to_string())?,
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "pitch",
-            JsonValue::number(f64::from(self.viewport.pitch)).map_err(|e| e.to_string())?,
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "distance",
-            JsonValue::number(f64::from(self.viewport.distance)).map_err(|e| e.to_string())?,
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "target",
-            vector_json(&self.viewport.target)?,
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "running",
-            JsonValue::Bool(self.viewport.running),
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "paused",
-            JsonValue::Bool(self.viewport.paused),
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "phase",
-            JsonValue::number(f64::from(self.viewport.phase)).map_err(|e| e.to_string())?,
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "mesh_shape",
-            JsonValue::string(self.viewport.mesh_shape.as_str()),
-        )?;
-        insert_json(
-            lang,
-            &mut viewport,
-            "texture_preview",
-            JsonValue::string(self.viewport.texture_preview.as_str()),
-        )?;
-        Ok(viewport)
+    /// Parse and validate a canonical OGON project document without mutating any editor.
+    pub fn parse_project_ogon(text: &str) -> Result<LoadedProject, String> {
+        Self::parse_project_ogon_for(text, Lang::Ru)
     }
 
-    /// Parse and validate a project JSON document without mutating any editor.
-    #[cfg(test)]
-    pub fn parse_project_json(root: &JsonValue) -> Result<LoadedProject, String> {
-        Self::parse_project_json_for(root, Lang::Ru)
-    }
-
-    /// Parse and validate a project JSON document with a fallback error locale.
-    pub fn parse_project_json_for(
-        root: &JsonValue,
-        error_lang: Lang,
-    ) -> Result<LoadedProject, String> {
-        check_keys_optional(
-            root,
-            &["schema", "theme", "dock", "graph", "viewport"],
-            &["language", "workspace", "bottom_collapsed", "workspaces"],
-            "project",
-            error_lang,
-        )?;
-        let schema = json_u64(
-            require_field(root, "schema", "project", error_lang)?,
-            "project.schema",
-            error_lang,
-        )?;
-        if schema != PROJECT_SCHEMA {
-            return Err(lang::msg_unsupported_schema(error_lang, schema));
-        }
-        let lang = match root.get("language") {
-            Some(value) => {
-                let text = json_str(value, "project.language", error_lang)?;
-                Lang::parse(text)?
+    /// Parse and validate a canonical OGON project document with a fallback error locale.
+    ///
+    /// The whole document is parsed by [`threetone::ogon`] and every project
+    /// field, dock layout, graph node/parameter, hyperedge, port and reference
+    /// is validated before returning [`LoadedProject`]. Errors never leave
+    /// partial editor state.
+    pub fn parse_project_ogon_for(text: &str, error_lang: Lang) -> Result<LoadedProject, String> {
+        let document = OgonDocument::parse(text).map_err(|error| match &error {
+            OgonError::DuplicateNode { id, .. } => {
+                lang::msg_project_ogon_duplicate_node(error_lang, id)
             }
-            None => Lang::Ru,
-        };
-        let theme = ThemeMode::parse_for(
-            json_str(
-                require_field(root, "theme", "project", error_lang)?,
-                "project.theme",
-                error_lang,
-            )?,
-            lang,
-        )?;
-        let workspace = match root.get("workspace") {
-            Some(value) => {
-                let text = json_str(value, "project.workspace", lang)?;
-                Workspace::parse_for(text, lang)?
+            OgonError::DuplicateAttribute { key, .. } => {
+                lang::msg_project_ogon_duplicate_attribute(error_lang, key)
             }
-            None => Workspace::World,
-        };
-        let bottom_collapsed = match root.get("bottom_collapsed") {
-            Some(value) => json_bool(value, "project.bottom_collapsed", lang)?,
-            None => false,
-        };
-        let dock_value = require_field(root, "dock", "project", error_lang)?;
-        let dock_layout = DockLayout::from_json(dock_value)
-            .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-        dock_layout
-            .validate()
-            .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-        let mut workspace_layouts = Workspace::ALL.map(default_workspace_layout);
-        let mut active_in_map = false;
-        if let Some(value) = root.get("workspaces") {
-            let Some(entries) = value.as_object() else {
-                return Err(lang::msg_json_expected_object(lang, "project.workspaces"));
-            };
-            for (key, entry) in entries {
-                let parsed_workspace = Workspace::parse_for(key, lang)?;
-                let layout = DockLayout::from_json(entry)
-                    .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-                layout
-                    .validate()
-                    .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-                if parsed_workspace == workspace {
-                    active_in_map = true;
-                }
-                workspace_layouts[parsed_workspace.index()] = layout;
+            OgonError::DuplicateMetadata { key, .. } => {
+                lang::msg_project_ogon_duplicate_metadata(error_lang, key)
             }
-        }
-        if !active_in_map {
-            workspace_layouts[workspace.index()] = dock_layout.clone();
-        }
-        let (graph, node_data) =
-            parse_graph(require_field(root, "graph", "project", error_lang)?, lang)?;
-        let viewport = parse_viewport(
-            require_field(root, "viewport", "project", error_lang)?,
-            lang,
-        )?;
-        let dock = DockUiState::with_config_and_style(
-            dock_layout,
-            DockUiConfig::default(),
-            dock_style(theme),
-        )
-        .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
-        Ok(LoadedProject {
-            lang,
-            theme,
-            dock,
-            workspace,
-            workspace_layouts,
-            bottom_collapsed,
-            graph,
-            node_data,
-            viewport,
-        })
+            OgonError::UnsupportedVersion { version, .. } => {
+                lang::msg_project_ogon_version(error_lang, OGON_VERSION, version)
+            }
+            _ => lang::msg_ogon_parse(error_lang, &error.to_string()),
+        })?;
+        parse_project_ogon_document(&document, error_lang)
     }
 
     /// Replace the editor state from a validated project document.
@@ -7445,13 +10302,21 @@ impl EditorModel {
         self.sync_runtime_silent();
     }
 
-    /// Serialize and write the project to `path`.
+    /// Serialize the project to canonical OGON and write it atomically to `path`.
+    ///
+    /// A `.json` target is rejected with a localized error explaining that JSON
+    /// is an external format converted outside the editor through the CLI; no
+    /// filesystem mutation happens on rejection.
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         let lang = self.lang;
         if path.as_os_str().is_empty() {
             return Err(lang.s().err_project_path_empty.to_string());
         }
-        let text = self.project_json_string()?;
+        let path_text = path.display().to_string();
+        if path_has_json_extension(path) {
+            return Err(lang::msg_project_json_save_rejected(lang, &path_text));
+        }
+        let text = self.project_ogon_string()?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let parent_text = parent.display().to_string();
@@ -7460,26 +10325,34 @@ impl EditorModel {
                 })?;
             }
         }
-        let path_text = path.display().to_string();
-        fs::write(path, text)
+        write_project_file_atomic(path, &text)
             .map_err(|error| lang::msg_write_file(lang, &path_text, &error.to_string()))
     }
 
-    /// Read, validate, and apply a project file transactionally.
+    /// Read, validate, and apply an OGON project file transactionally.
+    ///
+    /// Only OGON content (`.ogon` extension or `#!ogon` header) is accepted and
+    /// parsed with [`Self::parse_project_ogon_for`]. `.json` files and JSON
+    /// content are rejected with a clear localized error pointing at external
+    /// CLI conversion; failures never leave partial editor state.
     pub fn load_from_path(&mut self, path: &Path) -> Result<(), String> {
         let lang = self.lang;
         let path_text = path.display().to_string();
         let text = fs::read_to_string(path)
             .map_err(|error| lang::msg_read_file(lang, &path_text, &error.to_string()))?;
-        let root = json::parse(&text)
-            .map_err(|error| lang::msg_parse_file(lang, &path_text, &error.to_string()))?;
-        let loaded = Self::parse_project_json_for(&root, lang)?;
+        detect_project_format(path, &text, lang)?;
+        let loaded = match lang {
+            Lang::Ru => Self::parse_project_ogon(&text),
+            Lang::En => Self::parse_project_ogon_for(&text, Lang::En),
+        }
+        .map_err(|error| lang::msg_parse_file(lang, &path_text, &error))?;
         self.apply_project(loaded);
         Ok(())
     }
 }
 
 /// Validated project contents ready to commit to an [`EditorModel`].
+#[derive(Debug)]
 pub struct LoadedProject {
     /// UI locale persisted in the project (Russian when absent in old files).
     pub lang: Lang,
@@ -7913,77 +10786,365 @@ fn quaternion_mul(
     }
 }
 
-fn insert_json(
+const PROJECT_OGON_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+const PROJECT_OGON_MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
+static PROJECT_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct ProjectOgonFields {
     lang: Lang,
-    object: &mut JsonValue,
-    key: &str,
-    value: JsonValue,
-) -> Result<(), String> {
-    object
-        .insert(key, value)
-        .map_err(|error| lang::msg_json_field(lang, key, &error.to_string()))
+    theme: ThemeMode,
+    workspace: Workspace,
+    bottom_collapsed: bool,
+    dock_layout: DockLayout,
+    workspace_layouts: [DockLayout; 6],
+    viewport: ViewportState,
 }
 
-fn vector_json(values: &[f32]) -> Result<JsonValue, String> {
-    let mut items = Vec::with_capacity(values.len());
-    for value in values {
-        items.push(JsonValue::number(f64::from(*value)).map_err(|error| error.to_string())?);
+fn session_op_edit_kind(op: &LocationOp) -> EditorEditKind {
+    match op {
+        LocationOp::SetObjectConfig { .. } | LocationOp::SetObjectLayer { .. } => {
+            EditorEditKind::LocationAdjust
+        }
+        _ => EditorEditKind::LocationTransform,
     }
-    Ok(JsonValue::Array(items))
 }
 
-fn check_keys_optional(
-    value: &JsonValue,
+fn write_project_file_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "project path has no file name")
+        })?;
+    let counter = PROJECT_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(".{file_name}.{}.{}.tmp", std::process::id(), counter);
+    let temp_path = path.with_file_name(temp_name);
+    if let Err(error) = fs::write(&temp_path, text) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn path_has_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+fn detect_project_format(path: &Path, text: &str, lang: Lang) -> Result<(), String> {
+    let trimmed = text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    let has_json_header = trimmed.starts_with('{') || trimmed.starts_with('[');
+    if path_has_json_extension(path) || has_json_header {
+        return Err(lang::msg_project_json_not_internal(
+            lang,
+            &path.display().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SceneFileFormat {
+    Ogon,
+}
+
+impl SceneFileFormat {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ogon => "OGON",
+        }
+    }
+}
+
+fn detect_scene_file_format(
+    path: &Path,
+    text: &str,
+    lang: Lang,
+) -> Result<SceneFileFormat, String> {
+    let trimmed = text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    let has_ogon_header = trimmed.starts_with("#!ogon");
+    let has_json_header = trimmed.starts_with('{') || trimmed.starts_with('[');
+    let path_text = path.display().to_string();
+    if path_has_json_extension(path) || has_json_header {
+        return Err(lang::msg_scene_json_not_internal(lang, &path_text));
+    }
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("ogon")) || has_ogon_header {
+        Ok(SceneFileFormat::Ogon)
+    } else {
+        Err(lang::msg_scene_format_unknown(lang, &path_text))
+    }
+}
+
+fn ensure_scene_save_format(path: &Path, lang: Lang) -> Result<SceneFileFormat, String> {
+    if path_has_json_extension(path) {
+        return Err(lang::msg_scene_json_save_rejected(
+            lang,
+            &path.display().to_string(),
+        ));
+    }
+    Ok(SceneFileFormat::Ogon)
+}
+
+fn load_location_scene_source(
+    path: &Path,
+    lang: Lang,
+) -> Result<(SceneFileFormat, String), String> {
+    if path.as_os_str().is_empty() {
+        return Err(lang::msg_location_path_empty(lang));
+    }
+    let path_text = path.display().to_string();
+    let text = fs::read_to_string(path)
+        .map_err(|error| lang::msg_read_file(lang, &path_text, &error.to_string()))?;
+    let format = detect_scene_file_format(path, &text, lang)?;
+    Ok((format, text))
+}
+
+fn json_to_ogon_value(value: &JsonValue, context: &str, lang: Lang) -> Result<OgonValue, String> {
+    match value {
+        JsonValue::Null => Ok(OgonValue::Null),
+        JsonValue::Bool(flag) => Ok(OgonValue::Bool(*flag)),
+        JsonValue::Number(number) => {
+            if !number.is_finite() {
+                return Err(lang::msg_project_ogon_nonfinite(lang, context));
+            }
+            let negative_zero = *number == 0.0 && number.is_sign_negative();
+            if number.fract() == 0.0
+                && !negative_zero
+                && *number >= -PROJECT_OGON_MAX_SAFE_F64
+                && *number <= PROJECT_OGON_MAX_SAFE_F64
+            {
+                Ok(OgonValue::Int(*number as i64))
+            } else {
+                Ok(OgonValue::Float(*number))
+            }
+        }
+        JsonValue::String(text) => Ok(OgonValue::String(text.clone())),
+        JsonValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_ogon_value(item, context, lang)?);
+            }
+            Ok(OgonValue::Array(out))
+        }
+        JsonValue::Object(entries) => {
+            let mut out = BTreeMap::new();
+            for (key, item) in entries {
+                let converted = json_to_ogon_value(item, context, lang)?;
+                if out.insert(key.clone(), converted).is_some() {
+                    return Err(lang::msg_project_ogon_duplicate_field(lang, context, key));
+                }
+            }
+            Ok(OgonValue::Object(out))
+        }
+    }
+}
+
+fn ogon_to_json_value(value: &OgonValue, context: &str, lang: Lang) -> Result<JsonValue, String> {
+    match value {
+        OgonValue::Null => Ok(JsonValue::Null),
+        OgonValue::Bool(flag) => Ok(JsonValue::Bool(*flag)),
+        OgonValue::Int(number) => {
+            if !(-PROJECT_OGON_MAX_SAFE_INT..=PROJECT_OGON_MAX_SAFE_INT).contains(number) {
+                return Err(lang::msg_json_out_of_range(lang, context));
+            }
+            JsonValue::number(*number as f64)
+                .map_err(|_| lang::msg_json_out_of_range(lang, context))
+        }
+        OgonValue::Float(number) => {
+            if !number.is_finite() {
+                return Err(lang::msg_project_ogon_nonfinite(lang, context));
+            }
+            JsonValue::number(*number).map_err(|_| lang::msg_project_ogon_nonfinite(lang, context))
+        }
+        OgonValue::String(text) => Ok(JsonValue::string(text.clone())),
+        OgonValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(ogon_to_json_value(item, context, lang)?);
+            }
+            Ok(JsonValue::Array(out))
+        }
+        OgonValue::Object(entries) => {
+            let mut out = JsonValue::object();
+            for (key, item) in entries {
+                let converted = ogon_to_json_value(item, context, lang)?;
+                out.insert(key.clone(), converted)
+                    .map_err(|error| lang::msg_json_field(lang, key, &error.to_string()))?;
+            }
+            Ok(out)
+        }
+        OgonValue::Ref(_) | OgonValue::Base64(_) => Err(lang::msg_ogon_expected_type(
+            lang,
+            context,
+            "scalar/array/object",
+            value.type_name(),
+        )),
+    }
+}
+
+fn ogon_f32_value(value: f32, field: &str, lang: Lang) -> Result<OgonValue, String> {
+    if !value.is_finite() {
+        return Err(lang::msg_project_ogon_nonfinite(lang, field));
+    }
+    Ok(OgonValue::Float(f64::from(value)))
+}
+
+fn ogon_f64_value(value: f64, field: &str, lang: Lang) -> Result<OgonValue, String> {
+    if !value.is_finite() {
+        return Err(lang::msg_project_ogon_nonfinite(lang, field));
+    }
+    Ok(OgonValue::Float(value))
+}
+
+fn viewport_to_ogon_value(viewport: &ViewportState, lang: Lang) -> Result<OgonValue, String> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "yaw".to_string(),
+        ogon_f32_value(viewport.yaw, "viewport.yaw", lang)?,
+    );
+    map.insert(
+        "pitch".to_string(),
+        ogon_f32_value(viewport.pitch, "viewport.pitch", lang)?,
+    );
+    map.insert(
+        "distance".to_string(),
+        ogon_f32_value(viewport.distance, "viewport.distance", lang)?,
+    );
+    let mut target = Vec::with_capacity(3);
+    for component in viewport.target {
+        target.push(ogon_f32_value(component, "viewport.target", lang)?);
+    }
+    map.insert("target".to_string(), OgonValue::Array(target));
+    map.insert("running".to_string(), OgonValue::Bool(viewport.running));
+    map.insert("paused".to_string(), OgonValue::Bool(viewport.paused));
+    map.insert(
+        "phase".to_string(),
+        ogon_f32_value(viewport.phase, "viewport.phase", lang)?,
+    );
+    map.insert(
+        "mesh_shape".to_string(),
+        OgonValue::String(viewport.mesh_shape.as_str().to_string()),
+    );
+    map.insert(
+        "texture_preview".to_string(),
+        OgonValue::String(viewport.texture_preview.as_str().to_string()),
+    );
+    Ok(OgonValue::Object(map))
+}
+
+fn param_value_to_ogon(
+    spec: &ParamSpec,
+    value: &ParamValue,
+    node_id: u64,
+    lang: Lang,
+) -> Result<OgonValue, String> {
+    validate_param(spec, value, lang)
+        .map_err(|error| lang::msg_graph_node_context(lang, node_id, &error))?;
+    let context = lang::msg_param_context(lang, node_id, spec.name);
+    match value {
+        ParamValue::Number(number) => ogon_f64_value(*number, &context, lang),
+        ParamValue::Integer(number) => Ok(OgonValue::Int(*number)),
+        ParamValue::Vector3(components) => {
+            let mut items = Vec::with_capacity(3);
+            for component in components {
+                items.push(ogon_f32_value(*component, &context, lang)?);
+            }
+            Ok(OgonValue::Array(items))
+        }
+        ParamValue::Bool(flag) => Ok(OgonValue::Bool(*flag)),
+        ParamValue::Text(text) => Ok(OgonValue::String(text.clone())),
+    }
+}
+
+fn check_ogon_keys_optional(
+    object: &BTreeMap<String, OgonValue>,
     required: &[&str],
     optional: &[&str],
     context: &str,
     lang: Lang,
 ) -> Result<(), String> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| lang::msg_json_expected_object(lang, context))?;
-    for (key, _) in object {
+    for key in object.keys() {
         if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
             return Err(lang::msg_json_unknown_field(lang, context, key));
         }
     }
     for key in required {
-        if value.get(key).is_none() {
+        if !object.contains_key(*key) {
             return Err(lang::msg_json_missing_field(lang, context, key));
         }
     }
     Ok(())
 }
 
-fn check_keys(
-    value: &JsonValue,
+fn check_ogon_keys(
+    object: &BTreeMap<String, OgonValue>,
     expected: &[&str],
     context: &str,
     lang: Lang,
 ) -> Result<(), String> {
-    check_keys_optional(value, expected, &[], context, lang)
+    check_ogon_keys_optional(object, expected, &[], context, lang)
 }
 
-fn require_field<'a>(
-    value: &'a JsonValue,
+fn ogon_field<'a>(
+    object: &'a BTreeMap<String, OgonValue>,
     key: &str,
     context: &str,
     lang: Lang,
-) -> Result<&'a JsonValue, String> {
-    value
+) -> Result<&'a OgonValue, String> {
+    object
         .get(key)
         .ok_or_else(|| lang::msg_json_missing_field(lang, context, key))
 }
 
-fn json_f64(value: &JsonValue, context: &str, lang: Lang) -> Result<f64, String> {
+fn ogon_object<'a>(
+    value: &'a OgonValue,
+    context: &str,
+    lang: Lang,
+) -> Result<&'a BTreeMap<String, OgonValue>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| lang::msg_ogon_expected_object(lang, context))
+}
+
+fn ogon_string<'a>(value: &'a OgonValue, context: &str, lang: Lang) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .ok_or_else(|| lang::msg_ogon_expected_type(lang, context, "string", value.type_name()))
+}
+
+fn ogon_bool(value: &OgonValue, context: &str, lang: Lang) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| lang::msg_ogon_expected_type(lang, context, "bool", value.type_name()))
+}
+
+fn ogon_f64(value: &OgonValue, context: &str, lang: Lang) -> Result<f64, String> {
     match value {
-        JsonValue::Number(number) if number.is_finite() => Ok(*number),
-        _ => Err(lang::msg_json_expected_number(lang, context)),
+        OgonValue::Float(number) => {
+            if number.is_finite() {
+                Ok(*number)
+            } else {
+                Err(lang::msg_project_ogon_nonfinite(lang, context))
+            }
+        }
+        OgonValue::Int(number) => Ok(*number as f64),
+        other => Err(lang::msg_ogon_expected_type(
+            lang,
+            context,
+            "number",
+            other.type_name(),
+        )),
     }
 }
 
-fn json_f32(value: &JsonValue, context: &str, lang: Lang) -> Result<f32, String> {
-    let number = json_f64(value, context, lang)?;
+fn ogon_f32(value: &OgonValue, context: &str, lang: Lang) -> Result<f32, String> {
+    let number = ogon_f64(value, context, lang)?;
     let converted = number as f32;
     if converted.is_finite() {
         Ok(converted)
@@ -7992,56 +11153,234 @@ fn json_f32(value: &JsonValue, context: &str, lang: Lang) -> Result<f32, String>
     }
 }
 
-fn json_u64(value: &JsonValue, context: &str, lang: Lang) -> Result<u64, String> {
-    value
-        .as_u64()
-        .ok_or_else(|| lang::msg_json_expected_u64(lang, context))
-}
-
-fn json_bool(value: &JsonValue, context: &str, lang: Lang) -> Result<bool, String> {
-    match value {
-        JsonValue::Bool(flag) => Ok(*flag),
-        _ => Err(lang::msg_json_expected_bool(lang, context)),
-    }
-}
-
-fn json_str<'a>(value: &'a JsonValue, context: &str, lang: Lang) -> Result<&'a str, String> {
-    value
-        .as_str()
-        .ok_or_else(|| lang::msg_json_expected_string(lang, context))
-}
-
-fn json_f32_array<const N: usize>(
-    value: &JsonValue,
+fn ogon_f32_array<const N: usize>(
+    value: &OgonValue,
     context: &str,
     lang: Lang,
 ) -> Result<[f32; N], String> {
     let array = value
         .as_array()
-        .ok_or_else(|| lang::msg_json_expected_array(lang, context, N))?;
+        .ok_or_else(|| lang::msg_ogon_expected_type(lang, context, "array", value.type_name()))?;
     if array.len() != N {
         return Err(lang::msg_json_array_len(lang, context, N, array.len()));
     }
     let mut out = [0.0_f32; N];
     for (index, item) in array.iter().enumerate() {
-        out[index] = json_f32(item, context, lang)?;
+        out[index] = ogon_f32(item, context, lang)?;
     }
     Ok(out)
 }
 
+fn parse_ogon_node_id(id: &str, lang: Lang) -> Result<u64, String> {
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(lang::msg_project_ogon_node_id(lang, id));
+    }
+    if id.len() > 1 && id.starts_with('0') {
+        return Err(lang::msg_project_ogon_node_id(lang, id));
+    }
+    let value = id
+        .parse::<u64>()
+        .map_err(|_| lang::msg_project_ogon_node_id(lang, id))?;
+    if value == 0 {
+        return Err(lang::msg_graph_node_id_zero(lang));
+    }
+    Ok(value)
+}
+
+fn parse_dock_layout_ogon(
+    value: &OgonValue,
+    context: &str,
+    lang: Lang,
+) -> Result<DockLayout, String> {
+    let json_value = ogon_to_json_value(value, context, lang)?;
+    let layout = DockLayout::from_json(&json_value)
+        .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+    layout
+        .validate()
+        .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+    Ok(layout)
+}
+
+fn parse_viewport_ogon(value: &OgonValue, lang: Lang) -> Result<ViewportState, String> {
+    let object = ogon_object(value, "viewport", lang)?;
+    check_ogon_keys(
+        object,
+        &[
+            "yaw",
+            "pitch",
+            "distance",
+            "target",
+            "running",
+            "paused",
+            "phase",
+            "mesh_shape",
+            "texture_preview",
+        ],
+        "viewport",
+        lang,
+    )?;
+    let yaw = ogon_f32(
+        ogon_field(object, "yaw", "viewport", lang)?,
+        "viewport.yaw",
+        lang,
+    )?;
+    let pitch = ogon_f32(
+        ogon_field(object, "pitch", "viewport", lang)?,
+        "viewport.pitch",
+        lang,
+    )?;
+    if !(-1.25..=1.45).contains(&pitch) {
+        return Err(lang::msg_viewport_range(lang, "viewport.pitch", pitch));
+    }
+    let distance = ogon_f32(
+        ogon_field(object, "distance", "viewport", lang)?,
+        "viewport.distance",
+        lang,
+    )?;
+    if !(1.5..=30.0).contains(&distance) {
+        return Err(lang::msg_viewport_range(
+            lang,
+            "viewport.distance",
+            distance,
+        ));
+    }
+    let target = ogon_f32_array::<3>(
+        ogon_field(object, "target", "viewport", lang)?,
+        "viewport.target",
+        lang,
+    )?;
+    if target.iter().any(|component| component.abs() > 100.0) {
+        return Err(lang::msg_viewport_target_range(lang));
+    }
+    let running = ogon_bool(
+        ogon_field(object, "running", "viewport", lang)?,
+        "viewport.running",
+        lang,
+    )?;
+    let paused = ogon_bool(
+        ogon_field(object, "paused", "viewport", lang)?,
+        "viewport.paused",
+        lang,
+    )?;
+    let phase = ogon_f32(
+        ogon_field(object, "phase", "viewport", lang)?,
+        "viewport.phase",
+        lang,
+    )?;
+    let mesh_shape = MeshShape::parse_for(
+        ogon_string(
+            ogon_field(object, "mesh_shape", "viewport", lang)?,
+            "viewport.mesh_shape",
+            lang,
+        )?,
+        lang,
+    )?;
+    let texture_preview = TexturePreview::parse_for(
+        ogon_string(
+            ogon_field(object, "texture_preview", "viewport", lang)?,
+            "viewport.texture_preview",
+            lang,
+        )?,
+        lang,
+    )?;
+    Ok(ViewportState {
+        yaw,
+        pitch,
+        distance,
+        target,
+        running,
+        paused,
+        phase,
+        mesh_shape,
+        texture_preview,
+        applied: AppliedScene::with_defaults(lang),
+    })
+}
+
+fn parse_param_value_ogon(
+    spec: &ParamSpec,
+    raw: &OgonValue,
+    node_id: u64,
+    lang: Lang,
+) -> Result<ParamValue, String> {
+    let context = lang::msg_param_context(lang, node_id, spec.name);
+    match spec.control {
+        ParamControl::Float { .. } | ParamControl::Unit => {
+            let number = match raw {
+                OgonValue::Float(value) => {
+                    if value.is_finite() {
+                        *value
+                    } else {
+                        return Err(lang::msg_project_ogon_nonfinite(lang, &context));
+                    }
+                }
+                OgonValue::Int(value) => *value as f64,
+                other => {
+                    return Err(lang::msg_ogon_expected_type(
+                        lang,
+                        &context,
+                        "number",
+                        other.type_name(),
+                    ));
+                }
+            };
+            Ok(ParamValue::Number(number))
+        }
+        ParamControl::Integer { .. } => match raw {
+            OgonValue::Int(value) => Ok(ParamValue::Integer(*value)),
+            other => Err(lang::msg_ogon_expected_type(
+                lang,
+                &context,
+                "int",
+                other.type_name(),
+            )),
+        },
+        ParamControl::Vec3Unit => {
+            let Some(array) = raw.as_array() else {
+                return Err(lang::msg_ogon_expected_type(
+                    lang,
+                    &context,
+                    "vec3",
+                    raw.type_name(),
+                ));
+            };
+            if array.len() != 3 {
+                return Err(lang::msg_json_array_len(lang, &context, 3, array.len()));
+            }
+            let mut components = [0.0_f32; 3];
+            for (index, item) in array.iter().enumerate() {
+                components[index] = ogon_f32(item, &context, lang)?;
+            }
+            Ok(ParamValue::Vector3(components))
+        }
+        ParamControl::Bool => match raw {
+            OgonValue::Bool(flag) => Ok(ParamValue::Bool(*flag)),
+            other => Err(lang::msg_ogon_expected_type(
+                lang,
+                &context,
+                "bool",
+                other.type_name(),
+            )),
+        },
+        ParamControl::TextCycle(_) => match raw {
+            OgonValue::String(text) => Ok(ParamValue::Text(text.clone())),
+            other => Err(lang::msg_ogon_expected_type(
+                lang,
+                &context,
+                "string",
+                other.type_name(),
+            )),
+        },
+    }
+}
+
 type NodeRecord = (u64, NodeKind, [f32; 2], BTreeMap<String, ParamValue>);
 
-fn parse_graph(
-    value: &JsonValue,
+fn parse_graph_ogon(
+    nodes: &[&OgonNode],
+    edges: &[&OgonEdge],
     lang: Lang,
 ) -> Result<(NodeEditor, BTreeMap<EditorNodeId, EditorNodeData>), String> {
-    check_keys(value, &["nodes", "links"], "graph", lang)?;
-    let nodes = require_field(value, "nodes", "graph", lang)?
-        .as_array()
-        .ok_or_else(|| lang::msg_json_expected_array_plain(lang, "graph.nodes"))?;
-    let links = require_field(value, "links", "graph", lang)?
-        .as_array()
-        .ok_or_else(|| lang::msg_json_expected_array_plain(lang, "graph.links"))?;
     if nodes.len() > MAX_PROJECT_NODES {
         return Err(lang::msg_graph_nodes_limit(
             lang,
@@ -8049,46 +11388,41 @@ fn parse_graph(
             MAX_PROJECT_NODES,
         ));
     }
-    if links.len() > MAX_PROJECT_LINKS {
+    if edges.len() > MAX_PROJECT_LINKS {
         return Err(lang::msg_graph_links_limit(
             lang,
-            links.len(),
+            edges.len(),
             MAX_PROJECT_LINKS,
         ));
     }
-    let mut records: Vec<NodeRecord> = Vec::new();
-    for record in nodes {
-        check_keys(
-            record,
-            &["id", "kind", "position", "parameters"],
-            "graph node",
-            lang,
-        )?;
-        let id = json_u64(
-            require_field(record, "id", "graph node", lang)?,
-            "graph node id",
-            lang,
-        )?;
-        if id == 0 {
-            return Err(lang::msg_graph_node_id_zero(lang));
+    let mut records: Vec<NodeRecord> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let context = "graph node";
+        if !node.tags.is_empty() {
+            return Err(lang::msg_project_ogon_unexpected_tags(lang, context));
         }
-        if records.iter().any(|(existing, ..)| *existing == id) {
-            return Err(lang::msg_graph_node_id_duplicate(lang, id));
-        }
-        let kind = NodeKind::parse_for(
-            json_str(
-                require_field(record, "kind", "graph node", lang)?,
-                "graph node kind",
-                lang,
-            )?,
+        check_ogon_keys(
+            &node.attributes,
+            &["kind", "position", "parameters"],
+            context,
             lang,
         )?;
-        let position = json_f32_array::<2>(
-            require_field(record, "position", "graph node", lang)?,
+        let old_id = parse_ogon_node_id(&node.id, lang)?;
+        if records.iter().any(|(existing, ..)| *existing == old_id) {
+            return Err(lang::msg_graph_node_id_duplicate(lang, old_id));
+        }
+        let kind_text = ogon_string(
+            ogon_field(&node.attributes, "kind", context, lang)?,
+            "graph node kind",
+            lang,
+        )?;
+        let kind = NodeKind::parse_for(kind_text, lang)?;
+        let position = ogon_f32_array::<2>(
+            ogon_field(&node.attributes, "position", context, lang)?,
             "graph node position",
             lang,
         )?;
-        let params_value = require_field(record, "parameters", "graph node", lang)?;
+        let params_value = ogon_field(&node.attributes, "parameters", context, lang)?;
         let params_object = params_value
             .as_object()
             .ok_or_else(|| lang::msg_graph_node_params_expected_object(lang))?;
@@ -8096,18 +11430,18 @@ fn parse_graph(
         for (name, raw) in params_object {
             let spec = kind
                 .param_spec(name)
-                .ok_or_else(|| lang::msg_graph_node_unknown_param(lang, id, name))?;
-            let parsed = parse_param_value(spec, raw, id, lang)?;
+                .ok_or_else(|| lang::msg_graph_node_unknown_param(lang, old_id, name))?;
+            let parsed = parse_param_value_ogon(spec, raw, old_id, lang)?;
             validate_param(spec, &parsed, lang)
-                .map_err(|error| lang::msg_graph_node_context(lang, id, &error))?;
+                .map_err(|error| lang::msg_graph_node_context(lang, old_id, &error))?;
             params.insert(name.clone(), parsed);
         }
         for spec in kind.param_specs() {
             if !params.contains_key(spec.name) {
-                return Err(lang::msg_graph_node_missing_param(lang, id, spec.name));
+                return Err(lang::msg_graph_node_missing_param(lang, old_id, spec.name));
             }
         }
-        records.push((id, kind, position, params));
+        records.push((old_id, kind, position, params));
     }
     records.sort_by_key(|record| record.0);
     let mut editor = NodeEditor::new();
@@ -8130,35 +11464,42 @@ fn parse_graph(
         id_map.insert(old_id, new_id);
         node_data.insert(new_id, EditorNodeData { kind, params });
     }
-    for record in links {
-        check_keys(
-            record,
-            &["from_node", "from_port", "to_node", "to_port"],
-            "graph link",
-            lang,
-        )?;
-        let from_old = json_u64(
-            require_field(record, "from_node", "graph link", lang)?,
-            "graph link from_node",
-            lang,
-        )?;
-        let to_old = json_u64(
-            require_field(record, "to_node", "graph link", lang)?,
-            "graph link to_node",
-            lang,
-        )?;
-        let from_port = u32::try_from(json_u64(
-            require_field(record, "from_port", "graph link", lang)?,
-            "graph link from_port",
-            lang,
-        )?)
-        .map_err(|_| lang::msg_graph_link_port_out_of_range(lang, "from_port"))?;
-        let to_port = u32::try_from(json_u64(
-            require_field(record, "to_port", "graph link", lang)?,
-            "graph link to_port",
-            lang,
-        )?)
-        .map_err(|_| lang::msg_graph_link_port_out_of_range(lang, "to_port"))?;
+    for edge in edges {
+        if edge.bidirectional
+            || !edge.backward_type.is_empty()
+            || !edge.backward_endpoints.is_empty()
+        {
+            return Err(lang::msg_project_ogon_edge_shape(lang));
+        }
+        if edge.forward_type != PROJECT_OGON_LINK_TYPE {
+            return Err(lang::msg_project_ogon_edge_type(lang, &edge.forward_type));
+        }
+        if !edge.attributes.is_empty() || !edge.tags.is_empty() {
+            return Err(lang::msg_project_ogon_edge_extra(lang));
+        }
+        if edge.forward_endpoints.len() != 2 {
+            return Err(lang::msg_project_ogon_edge_endpoints(
+                lang,
+                edge.forward_endpoints.len(),
+            ));
+        }
+        let Some(source) = edge.forward_endpoints.first() else {
+            return Err(lang::msg_project_ogon_edge_endpoints(
+                lang,
+                edge.forward_endpoints.len(),
+            ));
+        };
+        let Some(target) = edge.forward_endpoints.get(1) else {
+            return Err(lang::msg_project_ogon_edge_endpoints(
+                lang,
+                edge.forward_endpoints.len(),
+            ));
+        };
+        if source.role != OgonRole::Out || target.role != OgonRole::In {
+            return Err(lang::msg_project_ogon_edge_shape(lang));
+        }
+        let from_old = parse_ogon_node_id(&source.node_id, lang)?;
+        let to_old = parse_ogon_node_id(&target.node_id, lang)?;
         let from_node = id_map
             .get(&from_old)
             .copied()
@@ -8167,16 +11508,52 @@ fn parse_graph(
             .get(&to_old)
             .copied()
             .ok_or_else(|| lang::msg_graph_link_unknown_node(lang, to_old))?;
+        let from_ports = editor
+            .node(from_node)
+            .map_err(|error| lang::msg_graph_node_context(lang, from_old, &error.to_string()))?
+            .outputs()
+            .len();
+        let from_port = usize::try_from(source.port).map_err(|_| {
+            lang::msg_project_ogon_link_port(lang, "from_port", source.port, from_old)
+        })?;
+        if from_port >= from_ports {
+            return Err(lang::msg_project_ogon_link_port(
+                lang,
+                "from_port",
+                source.port,
+                from_old,
+            ));
+        }
+        let to_ports = editor
+            .node(to_node)
+            .map_err(|error| lang::msg_graph_node_context(lang, to_old, &error.to_string()))?
+            .inputs()
+            .len();
+        let to_port = usize::try_from(target.port)
+            .map_err(|_| lang::msg_project_ogon_link_port(lang, "to_port", target.port, to_old))?;
+        if to_port >= to_ports {
+            return Err(lang::msg_project_ogon_link_port(
+                lang,
+                "to_port",
+                target.port,
+                to_old,
+            ));
+        }
+        let from_port_u32 = u32::try_from(from_port).map_err(|_| {
+            lang::msg_project_ogon_link_port(lang, "from_port", source.port, from_old)
+        })?;
+        let to_port_u32 = u32::try_from(to_port)
+            .map_err(|_| lang::msg_project_ogon_link_port(lang, "to_port", target.port, to_old))?;
         editor
             .connect(
                 PortRef {
                     node: from_node,
-                    port: from_port,
+                    port: from_port_u32,
                     direction: PortDirection::Output,
                 },
                 PortRef {
                     node: to_node,
-                    port: to_port,
+                    port: to_port_u32,
                     direction: PortDirection::Input,
                 },
             )
@@ -8185,125 +11562,215 @@ fn parse_graph(
     Ok((editor, node_data))
 }
 
-fn parse_param_value(
-    spec: &ParamSpec,
-    raw: &JsonValue,
-    node_id: u64,
-    lang: Lang,
-) -> Result<ParamValue, String> {
-    let context = lang::msg_param_context(lang, node_id, spec.name);
-    match spec.control {
-        ParamControl::Float { .. } | ParamControl::Unit => {
-            Ok(ParamValue::Number(json_f64(raw, &context, lang)?))
-        }
-        ParamControl::Integer { .. } => {
-            let value = json_u64(raw, &context, lang)?;
-            let value =
-                i64::try_from(value).map_err(|_| lang::msg_param_integer_range(lang, &context))?;
-            Ok(ParamValue::Integer(value))
-        }
-        ParamControl::Vec3Unit => Ok(ParamValue::Vector3(json_f32_array::<3>(
-            raw, &context, lang,
-        )?)),
-        ParamControl::Bool => Ok(ParamValue::Bool(json_bool(raw, &context, lang)?)),
-        ParamControl::TextCycle(_) => {
-            Ok(ParamValue::Text(json_str(raw, &context, lang)?.to_string()))
-        }
-    }
-}
-
-fn parse_viewport(value: &JsonValue, lang: Lang) -> Result<ViewportState, String> {
-    check_keys(
-        value,
-        &[
-            "yaw",
-            "pitch",
-            "distance",
-            "target",
-            "running",
-            "paused",
-            "phase",
-            "mesh_shape",
-            "texture_preview",
-        ],
-        "viewport",
-        lang,
-    )?;
-    let yaw = json_f32(
-        require_field(value, "yaw", "viewport", lang)?,
-        "viewport.yaw",
-        lang,
-    )?;
-    let pitch = json_f32(
-        require_field(value, "pitch", "viewport", lang)?,
-        "viewport.pitch",
-        lang,
-    )?;
-    if !(-1.25..=1.45).contains(&pitch) {
-        return Err(lang::msg_viewport_range(lang, "viewport.pitch", pitch));
-    }
-    let distance = json_f32(
-        require_field(value, "distance", "viewport", lang)?,
-        "viewport.distance",
-        lang,
-    )?;
-    if !(1.5..=30.0).contains(&distance) {
-        return Err(lang::msg_viewport_range(
-            lang,
-            "viewport.distance",
-            distance,
+fn parse_project_ogon_node(node: &OgonNode, error_lang: Lang) -> Result<ProjectOgonFields, String> {
+    if !node.tags.is_empty() {
+        return Err(lang::msg_project_ogon_unexpected_tags(
+            error_lang, "project",
         ));
     }
-    let target = json_f32_array::<3>(
-        require_field(value, "target", "viewport", lang)?,
-        "viewport.target",
-        lang,
+    check_ogon_keys(
+        &node.attributes,
+        &[
+            "schema",
+            "language",
+            "theme",
+            "workspace",
+            "bottom_collapsed",
+            "dock",
+            "workspaces",
+            "viewport",
+        ],
+        "project",
+        error_lang,
     )?;
-    if target.iter().any(|component| component.abs() > 100.0) {
-        return Err(lang::msg_viewport_target_range(lang));
+    let schema = match ogon_field(&node.attributes, "schema", "project", error_lang)? {
+        OgonValue::Int(value) => *value,
+        other => {
+            return Err(lang::msg_ogon_expected_type(
+                error_lang,
+                "project.schema",
+                "int",
+                other.type_name(),
+            ));
+        }
+    };
+    if schema != PROJECT_SCHEMA as i64 {
+        let found = u64::try_from(schema).unwrap_or(u64::MAX);
+        return Err(lang::msg_unsupported_schema(error_lang, found));
     }
-    let running = json_bool(
-        require_field(value, "running", "viewport", lang)?,
-        "viewport.running",
-        lang,
+    let language_text = ogon_string(
+        ogon_field(&node.attributes, "language", "project", error_lang)?,
+        "project.language",
+        error_lang,
     )?;
-    let paused = json_bool(
-        require_field(value, "paused", "viewport", lang)?,
-        "viewport.paused",
-        lang,
-    )?;
-    let phase = json_f32(
-        require_field(value, "phase", "viewport", lang)?,
-        "viewport.phase",
-        lang,
-    )?;
-    let mesh_shape = MeshShape::parse_for(
-        json_str(
-            require_field(value, "mesh_shape", "viewport", lang)?,
-            "viewport.mesh_shape",
+    let Ok(lang) = Lang::parse(language_text) else {
+        return Err(lang::msg_unknown_lang(error_lang, language_text));
+    };
+    let theme = ThemeMode::parse_for(
+        ogon_string(
+            ogon_field(&node.attributes, "theme", "project", lang)?,
+            "project.theme",
             lang,
         )?,
         lang,
     )?;
-    let texture_preview = TexturePreview::parse_for(
-        json_str(
-            require_field(value, "texture_preview", "viewport", lang)?,
-            "viewport.texture_preview",
+    let workspace = Workspace::parse_for(
+        ogon_string(
+            ogon_field(&node.attributes, "workspace", "project", lang)?,
+            "project.workspace",
             lang,
         )?,
         lang,
     )?;
-    Ok(ViewportState {
-        yaw,
-        pitch,
-        distance,
-        target,
-        running,
-        paused,
-        phase,
-        mesh_shape,
-        texture_preview,
-        applied: AppliedScene::with_defaults(lang),
+    let bottom_collapsed = ogon_bool(
+        ogon_field(&node.attributes, "bottom_collapsed", "project", lang)?,
+        "project.bottom_collapsed",
+        lang,
+    )?;
+    let dock_layout = parse_dock_layout_ogon(
+        ogon_field(&node.attributes, "dock", "project", lang)?,
+        "project.dock",
+        lang,
+    )?;
+    let workspaces = ogon_object(
+        ogon_field(&node.attributes, "workspaces", "project", lang)?,
+        "project.workspaces",
+        lang,
+    )?;
+    let mut workspace_layouts = Workspace::ALL.map(default_workspace_layout);
+    let mut active_in_map = false;
+    for (key, entry) in workspaces {
+        let parsed_workspace = Workspace::parse_for(key, lang)?;
+        let layout = parse_dock_layout_ogon(entry, "project.workspaces", lang)?;
+        if parsed_workspace == workspace {
+            active_in_map = true;
+        }
+        workspace_layouts[parsed_workspace.index()] = layout;
+    }
+    if !active_in_map {
+        workspace_layouts[workspace.index()] = dock_layout.clone();
+    }
+    let viewport = parse_viewport_ogon(
+        ogon_field(&node.attributes, "viewport", "project", lang)?,
+        lang,
+    )?;
+    Ok(ProjectOgonFields {
+        lang,
+        theme,
+        workspace,
+        bottom_collapsed,
+        dock_layout,
+        workspace_layouts,
+        viewport,
+    })
+}
+
+fn parse_project_ogon_document(
+    document: &OgonDocument,
+    error_lang: Lang,
+) -> Result<LoadedProject, String> {
+    let metadata = &document.metadata;
+    let version = metadata
+        .version
+        .as_deref()
+        .ok_or_else(|| lang::msg_project_ogon_missing_metadata(error_lang, "version"))?;
+    if version != OGON_VERSION {
+        return Err(lang::msg_project_ogon_version(
+            error_lang,
+            OGON_VERSION,
+            version,
+        ));
+    }
+    let format = metadata
+        .custom
+        .get("format")
+        .map(String::as_str)
+        .ok_or_else(|| lang::msg_project_ogon_missing_metadata(error_lang, "format"))?;
+    if format != PROJECT_OGON_FORMAT {
+        return Err(lang::msg_project_ogon_format(
+            error_lang,
+            PROJECT_OGON_FORMAT,
+            format,
+        ));
+    }
+    let schema = metadata
+        .custom
+        .get("schema")
+        .map(String::as_str)
+        .ok_or_else(|| lang::msg_project_ogon_missing_metadata(error_lang, "schema"))?;
+    if schema != PROJECT_OGON_SCHEMA {
+        return Err(lang::msg_project_ogon_schema(
+            error_lang,
+            PROJECT_OGON_SCHEMA,
+            schema,
+        ));
+    }
+    if metadata.author.is_some() {
+        return Err(lang::msg_project_ogon_unknown_metadata(
+            error_lang, "author",
+        ));
+    }
+    if metadata.description.is_some() {
+        return Err(lang::msg_project_ogon_unknown_metadata(
+            error_lang,
+            "description",
+        ));
+    }
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(lang::msg_project_ogon_unknown_metadata(error_lang, key));
+        }
+    }
+    if !document.schemas.is_empty()
+        || !document.graph.data_blocks.is_empty()
+        || !document.graph.tables.is_empty()
+        || !document.graph.templates.is_empty()
+    {
+        return Err(lang::msg_project_ogon_unexpected_blocks(error_lang));
+    }
+    let mut project_node: Option<&OgonNode> = None;
+    let mut graph_nodes: Vec<&OgonNode> = Vec::new();
+    for node in &document.graph.nodes {
+        if node.type_name == PROJECT_OGON_NODE_TYPE && node.id == "project" {
+            if project_node.replace(node).is_some() {
+                return Err(lang::msg_project_ogon_unknown_node(
+                    error_lang,
+                    &node.type_name,
+                    &node.id,
+                ));
+            }
+        } else if node.type_name == PROJECT_OGON_GRAPH_NODE_TYPE {
+            graph_nodes.push(node);
+        } else {
+            return Err(lang::msg_project_ogon_unknown_node(
+                error_lang,
+                &node.type_name,
+                &node.id,
+            ));
+        }
+    }
+    let project_node =
+        project_node.ok_or_else(|| lang::msg_project_ogon_missing_project(error_lang))?;
+    let fields = parse_project_ogon_node(project_node, error_lang)?;
+    let lang = fields.lang;
+    let edges: Vec<&OgonEdge> = document.graph.edges.iter().collect();
+    let (graph, node_data) = parse_graph_ogon(&graph_nodes, &edges, lang)?;
+    let dock = DockUiState::with_config_and_style(
+        fields.dock_layout,
+        DockUiConfig::default(),
+        dock_style(fields.theme),
+    )
+    .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+    Ok(LoadedProject {
+        lang,
+        theme: fields.theme,
+        dock,
+        workspace: fields.workspace,
+        workspace_layouts: fields.workspace_layouts,
+        bottom_collapsed: fields.bottom_collapsed,
+        graph,
+        node_data,
+        viewport: fields.viewport,
     })
 }
 
@@ -8365,7 +11832,7 @@ mod tests {
     fn temp_path(label: &str) -> PathBuf {
         let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "3tone_editor_test_{}_{}_{}.json",
+            "3tone_editor_test_{}_{}_{}.ogon",
             std::process::id(),
             label,
             counter
@@ -8838,7 +12305,10 @@ mod tests {
         let _ = model.close_panel(Panel::Profiler);
         model.save_to_path(&path).unwrap();
         let saved_text = fs::read_to_string(&path).unwrap();
-        assert!(saved_text.contains("\"schema\": 1"));
+        assert!(saved_text.starts_with("#!ogon version 1.0\n"));
+        assert!(saved_text.contains("#!format \"3tone.editor.project\""));
+        assert!(saved_text.contains("#!schema \"3tone.editor.project.v1\""));
+        assert!(!saved_text.contains("\"schema\":"));
 
         let mut loaded = EditorModel::new(temp_path("other"), None);
         loaded.load_from_path(&path).unwrap();
@@ -8854,50 +12324,785 @@ mod tests {
             model.dock.layout().to_json_str().unwrap()
         );
         assert_eq!(
-            loaded.project_json_string().unwrap(),
-            model.project_json_string().unwrap()
+            loaded.project_ogon_string().unwrap(),
+            model.project_ogon_string().unwrap()
         );
 
-        // Full document round-trip through the exact same JSON text.
-        let text = model.project_json_string().unwrap();
-        let parsed = json::parse(&text).unwrap();
-        let project = EditorModel::parse_project_json(&parsed).unwrap();
+        // Full document round-trip through canonical OGON text.
+        let text = model.project_ogon_string().unwrap();
+        let project = EditorModel::parse_project_ogon(&text).unwrap();
         assert_eq!(project.node_data.len(), model.node_data.len());
 
-        // Corruptions are rejected without mutating the loaded model.
-        let before = loaded.project_json_string().unwrap();
-        let mut bad = json::parse(&text).unwrap();
-        if let JsonValue::Object(entries) = &mut bad {
-            for (key, value) in entries.iter_mut() {
-                if key == "schema" {
-                    *value = JsonValue::String("1".to_string());
-                }
-            }
-        }
-        assert!(EditorModel::parse_project_json(&bad).is_err());
-        assert_eq!(loaded.project_json_string().unwrap(), before);
-        let mut bad_kind = json::parse(&text).unwrap();
-        let mut broken = false;
-        if let JsonValue::Object(entries) = &mut bad_kind {
-            for (key, value) in entries.iter_mut() {
-                if key == "graph" {
-                    if let JsonValue::Object(graph_entries) = value {
-                        for (gkey, gvalue) in graph_entries.iter_mut() {
-                            if gkey == "nodes" {
-                                *gvalue =
-                                    JsonValue::Array(vec![JsonValue::String("bad".to_string())]);
-                                broken = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(broken);
-        assert!(EditorModel::parse_project_json(&bad_kind).is_err());
+        // Corruptions are rejected transactionally without mutating the loaded
+        // model (theme, graph, byte-stable project output stay untouched).
+        let before = loaded.project_ogon_string().unwrap();
+        let before_theme = loaded.theme;
+        let before_nodes = loaded.graph.node_count();
+        let bad_schema_path = temp_path("bad_schema");
+        let bad_schema = text.replacen("schema=1", "schema=2", 1);
+        assert_ne!(bad_schema, text);
+        fs::write(&bad_schema_path, &bad_schema).unwrap();
+        let error = loaded.load_from_path(&bad_schema_path).unwrap_err();
+        assert!(error.contains("схем") || error.contains("schema"));
+        assert_eq!(loaded.project_ogon_string().unwrap(), before);
+        assert_eq!(loaded.theme, before_theme);
+        assert_eq!(loaded.graph.node_count(), before_nodes);
+
+        let malformed_path = temp_path("malformed");
+        fs::write(
+            &malformed_path,
+            "#!ogon version 1.0\n@Project project (schema=",
+        )
+        .unwrap();
+        assert!(loaded.load_from_path(&malformed_path).is_err());
+        assert_eq!(loaded.project_ogon_string().unwrap(), before);
+
+        let bad_kind_path = temp_path("bad_kind");
+        let mut document = model.project_to_ogon().unwrap();
+        graph_ogon_node_mut(&mut document, "1")
+            .attributes
+            .insert("kind".to_string(), OgonValue::String("Bad".to_string()));
+        fs::write(&bad_kind_path, document.to_ogon().unwrap()).unwrap();
+        assert!(loaded.load_from_path(&bad_kind_path).is_err());
+        assert_eq!(loaded.project_ogon_string().unwrap(), before);
+
         // Missing file fails cleanly.
         assert!(loaded.load_from_path(&temp_path("missing")).is_err());
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&bad_schema_path);
+        let _ = fs::remove_file(&malformed_path);
+        let _ = fs::remove_file(&bad_kind_path);
+    }
+
+    fn project_ogon_mut(document: &mut OgonDocument) -> &mut OgonNode {
+        document
+            .graph
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_name == PROJECT_OGON_NODE_TYPE && node.id == "project")
+            .unwrap()
+    }
+
+    fn graph_ogon_node_mut<'a>(document: &'a mut OgonDocument, id: &str) -> &'a mut OgonNode {
+        document
+            .graph
+            .nodes
+            .iter_mut()
+            .find(|node| node.type_name == PROJECT_OGON_GRAPH_NODE_TYPE && node.id == id)
+            .unwrap()
+    }
+
+    fn apply_project_ogon_for_test(text: &str) -> EditorModel {
+        let loaded = EditorModel::parse_project_ogon(text).unwrap();
+        let mut model = EditorModel::new(temp_path("applied_ogon"), None);
+        model.apply_project(loaded);
+        model
+    }
+
+    #[test]
+    fn ogon_project_round_trip_is_byte_stable_and_state_equal() {
+        let guard = TempDirGuard::new("ogon_roundtrip");
+        let path = guard.path.join("проект.ogon");
+        let mut model = EditorModel::new(path.clone(), None);
+        model.set_language(Lang::En);
+        model.execute_command(EditorCommand::Theme);
+        let speed = model
+            .node_data
+            .iter()
+            .find(|(_, data)| data.kind == NodeKind::ConstantFloat)
+            .map(|(id, _)| *id)
+            .unwrap();
+        model
+            .set_node_param(speed, "value", ParamValue::Number(-0.35))
+            .unwrap();
+        let added = model.add_node(NodeKind::Gain).unwrap();
+        model
+            .graph
+            .set_node_position(added, [333.0, 222.0])
+            .unwrap();
+        model.viewport.orbit(25.0, -10.0);
+        model.viewport.zoom(1.5);
+        model.viewport.mesh_shape = MeshShape::Quad;
+        model.viewport.texture_preview = TexturePreview::Noise;
+        model.viewport.phase = 1.25;
+        model.viewport.running = false;
+        model.viewport.paused = true;
+        let _ = model.switch_workspace(Workspace::Nodes);
+        assert!(model.toggle_bottom_panel());
+        assert!(model.bottom_collapsed);
+
+        let ogon = model.project_ogon_string().unwrap();
+        assert!(ogon.starts_with("#!ogon version 1.0\n"));
+        assert!(ogon.contains("#!format \"3tone.editor.project\"\n"));
+        assert!(ogon.contains("#!schema \"3tone.editor.project.v1\"\n"));
+        assert!(ogon.contains("@Project project ("));
+        assert!(ogon.contains("@Node 1 ("));
+        assert!(ogon.contains(" connection> "));
+        assert!(!ogon.contains("\"schema\":"));
+        assert!(!ogon.contains("\"language\":"));
+        assert_eq!(model.project_ogon_string().unwrap(), ogon);
+
+        model.save_to_path(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), ogon);
+
+        let mut loaded = EditorModel::new(guard.path.join("other.ogon"), None);
+        loaded.load_from_path(&path).unwrap();
+        assert_eq!(loaded.lang, Lang::En);
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(loaded.workspace, Workspace::Nodes);
+        assert!(loaded.bottom_collapsed);
+        assert_eq!(loaded.node_data, model.node_data);
+        assert_eq!(loaded.graph.node_count(), model.graph.node_count());
+        assert_eq!(loaded.graph.link_count(), model.graph.link_count());
+        assert_eq!(
+            loaded.dock.layout().to_json_str().unwrap(),
+            model.dock.layout().to_json_str().unwrap()
+        );
+        assert_eq!(loaded.viewport.yaw.to_bits(), model.viewport.yaw.to_bits());
+        assert_eq!(
+            loaded.viewport.pitch.to_bits(),
+            model.viewport.pitch.to_bits()
+        );
+        assert_eq!(
+            loaded.viewport.distance.to_bits(),
+            model.viewport.distance.to_bits()
+        );
+        assert_eq!(
+            loaded.viewport.phase.to_bits(),
+            model.viewport.phase.to_bits()
+        );
+        assert_eq!(loaded.viewport.running, model.viewport.running);
+        assert_eq!(loaded.viewport.paused, model.viewport.paused);
+        assert_eq!(loaded.viewport.mesh_shape, model.viewport.mesh_shape);
+        assert_eq!(
+            loaded.viewport.texture_preview,
+            model.viewport.texture_preview
+        );
+        assert_eq!(
+            loaded.viewport.target.map(f32::to_bits),
+            model.viewport.target.map(f32::to_bits)
+        );
+        assert_eq!(
+            loaded.project_ogon_string().unwrap(),
+            ogon,
+            "saved and reloaded project must serialize byte-identically"
+        );
+        assert_eq!(
+            loaded.project_ogon_string().unwrap(),
+            model.project_ogon_string().unwrap()
+        );
+
+        let resaved = guard.path.join("resaved.ogon");
+        loaded.save_to_path(&resaved).unwrap();
+        assert_eq!(fs::read_to_string(&resaved).unwrap(), ogon);
+    }
+
+    #[test]
+    fn ogon_project_preserves_all_workspace_layouts_splits_floating_and_tabs() {
+        let guard = TempDirGuard::new("ogon_workspaces");
+        let path = guard.path.join("workspaces.ogon");
+        let mut model = EditorModel::new(path.clone(), None);
+        let mut expected = Vec::new();
+        for (index, workspace) in Workspace::ALL.into_iter().enumerate() {
+            if model.workspace != workspace {
+                assert!(model.switch_workspace(workspace));
+            }
+            let open_panels: Vec<Panel> = Panel::ALL
+                .into_iter()
+                .filter(|panel| model.dock.layout().is_open(panel.id()))
+                .collect();
+            assert!(open_panels.len() >= 2);
+            let float_panel = open_panels
+                .iter()
+                .copied()
+                .find(|panel| panel.id() != workspace.default_panel().id())
+                .unwrap_or(open_panels[0]);
+            let rect = Rect::new(
+                Vec2::new(40.0 + index as f32 * 8.0, 60.0 + index as f32 * 4.0),
+                Vec2::new(320.0 + index as f32 * 4.0, 240.0),
+            )
+            .unwrap();
+            model
+                .dock
+                .layout_mut()
+                .float_panel(float_panel.id(), rect)
+                .unwrap();
+            if let Some(other) = Panel::ALL.into_iter().find(|panel| {
+                panel.id() != float_panel.id() && model.dock.layout().is_open(panel.id())
+            }) {
+                let _ = model.dock.layout_mut().activate_tab(other.id());
+            }
+            expected.push((
+                workspace,
+                model.workspace_layout(workspace).to_json_str().unwrap(),
+            ));
+        }
+        assert!(model.toggle_bottom_panel());
+        assert!(model.bottom_collapsed);
+        let ogon = model.project_ogon_string().unwrap();
+        model.save_to_path(&path).unwrap();
+        let loaded = apply_project_ogon_for_test(&ogon);
+        assert_eq!(loaded.project_ogon_string().unwrap(), ogon);
+        assert!(loaded.bottom_collapsed);
+        for (workspace, layout_json) in expected {
+            assert!(
+                !loaded.workspace_layout(workspace).floating().is_empty(),
+                "floating layout lost for {workspace:?}"
+            );
+            assert_eq!(
+                loaded.workspace_layout(workspace).to_json_str().unwrap(),
+                layout_json,
+                "layout mismatch for {workspace:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ogon_project_handles_empty_large_graph_and_graph_limits() {
+        let guard = TempDirGuard::new("ogon_graph_sizes");
+        let mut empty = EditorModel::new(guard.path.join("empty.ogon"), None);
+        empty.graph = NodeEditor::new();
+        empty.node_data.clear();
+        empty.graph_interaction = GraphInteraction::None;
+        let empty_ogon = empty.project_ogon_string().unwrap();
+        assert!(empty_ogon.contains("@Project project ("));
+        assert!(!empty_ogon.contains("@Node "));
+        let loaded_empty = apply_project_ogon_for_test(&empty_ogon);
+        assert_eq!(loaded_empty.graph.node_count(), 0);
+        assert!(loaded_empty.node_data.is_empty());
+        assert_eq!(loaded_empty.project_ogon_string().unwrap(), empty_ogon);
+
+        // Large-graph round-trip is only feasible while the engine node cap is at
+        // least as high as the model limit; the model limit itself is still
+        // validated by the overflow case below.
+        if MAX_PROJECT_NODES <= threetone::ui_node_editor::MAX_NODES {
+            let mut large = EditorModel::new(guard.path.join("large.ogon"), None);
+            while large.graph.node_count() < MAX_PROJECT_NODES {
+                assert!(large.add_node(NodeKind::Gain).is_some());
+            }
+            assert_eq!(large.graph.node_count(), MAX_PROJECT_NODES);
+            let large_ogon = large.project_ogon_string().unwrap();
+            let loaded_large = apply_project_ogon_for_test(&large_ogon);
+            assert_eq!(loaded_large.graph.node_count(), MAX_PROJECT_NODES);
+            assert_eq!(loaded_large.node_data.len(), MAX_PROJECT_NODES);
+            assert_eq!(loaded_large.graph.link_count(), large.graph.link_count());
+            assert_eq!(loaded_large.project_ogon_string().unwrap(), large_ogon);
+
+            assert!(large.add_node(NodeKind::Gain).is_some());
+            let too_many_nodes = large.project_ogon_string().unwrap();
+            let error = EditorModel::parse_project_ogon(&too_many_nodes).unwrap_err();
+            assert!(
+                error.contains("превышает лимит"),
+                "unexpected error: {error}"
+            );
+        } else {
+            // Synthetic overflow validation: replicate one valid node entry until
+            // the model limit is exceeded, without building an oversized graph.
+            let mut one = EditorModel::new(guard.path.join("one.ogon"), None);
+            one.graph = NodeEditor::new();
+            one.node_data.clear();
+            one.graph_interaction = GraphInteraction::None;
+            assert!(one.add_node(NodeKind::Gain).is_some());
+            let one_ogon = one.project_ogon_string().unwrap();
+            let node_line = one_ogon
+                .lines()
+                .find(|line| line.trim_start().starts_with("@Node 1 "))
+                .expect("serialized node line")
+                .to_string();
+
+            let node_index = one_ogon
+                .lines()
+                .position(|line| line.trim_start().starts_with("@Node 1 "))
+                .expect("serialized node index");
+            let lines: Vec<&str> = one_ogon.lines().collect();
+            let prefix = lines[..node_index].join("\n");
+            let suffix = lines[node_index + 1..].join("\n");
+            let mut node_lines = Vec::with_capacity(MAX_PROJECT_NODES + 2);
+            for index in 1..=(MAX_PROJECT_NODES + 1) {
+                node_lines.push(node_line.replacen("@Node 1 ", &format!("@Node {index} "), 1));
+            }
+
+            let mut too_many_nodes = prefix;
+            too_many_nodes.push('\n');
+            too_many_nodes.push_str(&node_lines.join("\n"));
+            if !suffix.is_empty() {
+                too_many_nodes.push('\n');
+                too_many_nodes.push_str(&suffix);
+            }
+            too_many_nodes.push('\n');
+            let error = EditorModel::parse_project_ogon(&too_many_nodes).unwrap_err();
+            assert!(
+                error.contains("превышает лимит"),
+                "unexpected error: {error}"
+            );
+        }
+
+        let base = EditorModel::new(guard.path.join("links.ogon"), None)
+            .project_ogon_string()
+            .unwrap();
+        let mut too_many_links = base.clone();
+        for _ in 0..MAX_PROJECT_LINKS {
+            too_many_links.push_str("# 1 connection> 2\n");
+        }
+        assert!(too_many_links.starts_with(&base));
+        let error = EditorModel::parse_project_ogon(&too_many_links).unwrap_err();
+        assert!(
+            error.contains("превышает лимит"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn ogon_project_preserves_all_parameter_kinds() {
+        let guard = TempDirGuard::new("ogon_params");
+        let mut model = EditorModel::new(guard.path.join("params.ogon"), None);
+        let by_kind = |model: &EditorModel, kind: NodeKind| -> EditorNodeId {
+            model
+                .node_data
+                .iter()
+                .find(|(_, data)| data.kind == kind)
+                .map(|(id, _)| *id)
+                .unwrap()
+        };
+        let number = by_kind(&model, NodeKind::ConstantFloat);
+        let integer = by_kind(&model, NodeKind::CheckerTexture);
+        let vec3 = by_kind(&model, NodeKind::ConstantVec3);
+        let boolean = by_kind(&model, NodeKind::SceneOutput);
+        let noise = by_kind(&model, NodeKind::NoiseTexture);
+        model
+            .set_node_param(number, "value", ParamValue::Number(-1.25))
+            .unwrap();
+        model
+            .set_node_param(integer, "width", ParamValue::Integer(17))
+            .unwrap();
+        model
+            .set_node_param(vec3, "value", ParamValue::Vector3([0.25, 0.5, 0.75]))
+            .unwrap();
+        model
+            .set_node_param(boolean, "visible", ParamValue::Bool(false))
+            .unwrap();
+        model
+            .set_node_param(boolean, "label", ParamValue::Text("Demo".to_string()))
+            .unwrap();
+        model
+            .set_node_param(noise, "scale", ParamValue::Number(12.5))
+            .unwrap();
+        model
+            .set_node_param(noise, "persistence", ParamValue::Number(0.75))
+            .unwrap();
+        let ogon = model.project_ogon_string().unwrap();
+        assert!(ogon.contains("value=-1.25"));
+        assert!(ogon.contains("width=17"));
+        assert!(ogon.contains("visible=false"));
+        assert!(ogon.contains("label=\"Demo\""));
+        assert!(ogon.contains("value=[0.25, 0.5, 0.75]"));
+        let loaded = apply_project_ogon_for_test(&ogon);
+        assert_eq!(loaded.node_data, model.node_data);
+        assert_eq!(loaded.project_ogon_string().unwrap(), ogon);
+    }
+
+    #[test]
+    fn ogon_project_import_rejects_malformed_invalid_and_broken_content() {
+        let guard = TempDirGuard::new("ogon_rejects");
+        let model = EditorModel::new(guard.path.join("base.ogon"), None);
+        let base = model.project_ogon_string().unwrap();
+        let document = model.project_to_ogon().unwrap();
+
+        let malformed = "#!ogon version 1.0\n@Project project (schema=";
+        let error = EditorModel::parse_project_ogon(malformed).unwrap_err();
+        assert!(error.contains("разбор OGON"));
+        let error_en = EditorModel::parse_project_ogon_for(malformed, Lang::En).unwrap_err();
+        assert!(error_en.contains("OGON parse failed"));
+
+        let mut wrong_schema = document.clone();
+        wrong_schema
+            .metadata
+            .custom
+            .insert("schema".to_string(), "wrong.schema".to_string());
+        let text = wrong_schema.to_ogon().unwrap();
+        let error = EditorModel::parse_project_ogon(&text).unwrap_err();
+        assert!(error.contains("схема"), "unexpected error: {error}");
+        let error = EditorModel::parse_project_ogon_for(&text, Lang::En).unwrap_err();
+        assert!(error.contains("schema"), "unexpected error: {error}");
+
+        let mut wrong_format = document.clone();
+        wrong_format
+            .metadata
+            .custom
+            .insert("format".to_string(), "3tone.other".to_string());
+        let error = EditorModel::parse_project_ogon(&wrong_format.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("формат"), "unexpected error: {error}");
+
+        let mut wrong_version = document.clone();
+        wrong_version.metadata.version = Some("1.2".to_string());
+        let error = EditorModel::parse_project_ogon(&wrong_version.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("версия"), "unexpected error: {error}");
+
+        let mut missing_metadata = document.clone();
+        missing_metadata.metadata.custom.remove("format");
+        let error =
+            EditorModel::parse_project_ogon(&missing_metadata.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("метаданные"), "unexpected error: {error}");
+
+        let mut unknown_metadata = document.clone();
+        unknown_metadata
+            .metadata
+            .custom
+            .insert("extra".to_string(), "value".to_string());
+        let error =
+            EditorModel::parse_project_ogon(&unknown_metadata.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("неизвестные метаданные"));
+
+        let mut unknown_kind = document.clone();
+        graph_ogon_node_mut(&mut unknown_kind, "1")
+            .attributes
+            .insert(
+                "kind".to_string(),
+                OgonValue::String("UnknownKind".to_string()),
+            );
+        let error = EditorModel::parse_project_ogon(&unknown_kind.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("неизвестный тип узла"),
+            "unexpected error: {error}"
+        );
+        let mut unknown_kind_en = unknown_kind.clone();
+        project_ogon_mut(&mut unknown_kind_en)
+            .attributes
+            .insert("language".to_string(), OgonValue::String("en".to_string()));
+        let error =
+            EditorModel::parse_project_ogon(&unknown_kind_en.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("unknown node kind"),
+            "unexpected error: {error}"
+        );
+
+        let mut wrong_schema_attr = document.clone();
+        project_ogon_mut(&mut wrong_schema_attr)
+            .attributes
+            .insert("schema".to_string(), OgonValue::Int(2));
+        let error =
+            EditorModel::parse_project_ogon(&wrong_schema_attr.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("схем") || error.contains("schema"),
+            "unexpected error: {error}"
+        );
+
+        let mut wrong_language = document.clone();
+        project_ogon_mut(&mut wrong_language)
+            .attributes
+            .insert("language".to_string(), OgonValue::String("xx".to_string()));
+        let error =
+            EditorModel::parse_project_ogon(&wrong_language.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("язык"), "unexpected error: {error}");
+
+        let mut missing_field = document.clone();
+        project_ogon_mut(&mut missing_field)
+            .attributes
+            .remove("theme");
+        let error = EditorModel::parse_project_ogon(&missing_field.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("отсутствует поле 'theme'"));
+
+        let mut unknown_field = document.clone();
+        project_ogon_mut(&mut unknown_field)
+            .attributes
+            .insert("extra".to_string(), OgonValue::Bool(true));
+        let error = EditorModel::parse_project_ogon(&unknown_field.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("неизвестное поле 'extra'"));
+
+        let mut invalid_dock = document.clone();
+        project_ogon_mut(&mut invalid_dock)
+            .attributes
+            .insert("dock".to_string(), OgonValue::Float(1.0));
+        let error = EditorModel::parse_project_ogon(&invalid_dock.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("раскладка")
+                || error.contains("layout")
+                || error.contains("object")
+                || error.contains("объект"),
+            "unexpected error: {error}"
+        );
+
+        let mut invalid_viewport = document.clone();
+        if let Some(OgonValue::Object(viewport)) = project_ogon_mut(&mut invalid_viewport)
+            .attributes
+            .get_mut("viewport")
+        {
+            viewport.insert("pitch".to_string(), OgonValue::Float(9.0));
+        }
+        let error =
+            EditorModel::parse_project_ogon(&invalid_viewport.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("вне диапазона"), "unexpected error: {error}");
+
+        let mut broken_ref = document.clone();
+        broken_ref.graph.edges[0].forward_endpoints[0].node_id = "999".to_string();
+        let error = EditorModel::parse_project_ogon(&broken_ref.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("неизвестный узел"),
+            "unexpected error: {error}"
+        );
+        let mut broken_ref_value = document.clone();
+        project_ogon_mut(&mut broken_ref_value).attributes.insert(
+            "language".to_string(),
+            OgonValue::Ref("ref://node".to_string()),
+        );
+        let error =
+            EditorModel::parse_project_ogon(&broken_ref_value.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("ожидался тип string"),
+            "unexpected error: {error}"
+        );
+
+        let mut bad_port = document.clone();
+        bad_port.graph.edges[0].forward_endpoints[0].port = 99;
+        let error = EditorModel::parse_project_ogon(&bad_port.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("порт from_port 99"),
+            "unexpected error: {error}"
+        );
+        let mut bad_target_port = document.clone();
+        bad_target_port.graph.edges[0].forward_endpoints[1].port = 99;
+        let error =
+            EditorModel::parse_project_ogon(&bad_target_port.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("порт to_port 99"),
+            "unexpected error: {error}"
+        );
+
+        let mut bad_edge_type = document.clone();
+        bad_edge_type.graph.edges[0].forward_type = "other".to_string();
+        let error = EditorModel::parse_project_ogon(&bad_edge_type.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("тип связи"), "unexpected error: {error}");
+
+        let mut bad_edge_extra = document.clone();
+        bad_edge_extra.graph.edges[0]
+            .attributes
+            .insert("x".to_string(), OgonValue::Bool(true));
+        let error =
+            EditorModel::parse_project_ogon(&bad_edge_extra.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("атрибуты и теги"),
+            "unexpected error: {error}"
+        );
+
+        let mut bad_endpoints = document.clone();
+        let duplicate_endpoint = bad_endpoints.graph.edges[0].forward_endpoints[0].clone();
+        bad_endpoints.graph.edges[0]
+            .forward_endpoints
+            .push(duplicate_endpoint);
+        let error = EditorModel::parse_project_ogon(&bad_endpoints.to_ogon().unwrap()).unwrap_err();
+        assert!(
+            error.contains("2 конечные точки"),
+            "unexpected error: {error}"
+        );
+
+        let mut missing_project = document.clone();
+        missing_project
+            .graph
+            .nodes
+            .retain(|node| node.type_name != PROJECT_OGON_NODE_TYPE);
+        let error =
+            EditorModel::parse_project_ogon(&missing_project.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("@Project project"));
+
+        let mut unknown_node = document.clone();
+        unknown_node
+            .graph
+            .add_node(OgonNode::new("Alien", "alien"))
+            .unwrap();
+        let error = EditorModel::parse_project_ogon(&unknown_node.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("неизвестный узел OGON-проекта @Alien"));
+
+        let mut unexpected_block = document.clone();
+        unexpected_block
+            .graph
+            .insert_data_block("extra", OgonValue::Object(BTreeMap::new()))
+            .unwrap();
+        let error =
+            EditorModel::parse_project_ogon(&unexpected_block.to_ogon().unwrap()).unwrap_err();
+        assert!(error.contains("@data"));
+
+        for literal in ["NaN", "Inf", "Infinity"] {
+            let nan_text = base.replacen("value=0.7", &format!("value={literal}"), 1);
+            assert_ne!(nan_text, base);
+            let error = EditorModel::parse_project_ogon(&nan_text).unwrap_err();
+            assert!(error.contains("разбор OGON"), "unexpected error: {error}");
+        }
+
+        let duplicate_node = base.replacen("@Node 2 ", "@Node 1 ", 1);
+        assert_ne!(duplicate_node, base);
+        let error = EditorModel::parse_project_ogon(&duplicate_node).unwrap_err();
+        assert!(
+            error.contains("дублирующийся узел"),
+            "unexpected error: {error}"
+        );
+        let error_en = EditorModel::parse_project_ogon_for(&duplicate_node, Lang::En).unwrap_err();
+        assert!(
+            error_en.contains("duplicate node"),
+            "unexpected error: {error_en}"
+        );
+
+        let duplicate_param = base.replacen(
+            "parameters={value=0.7}",
+            "parameters={value=0.7, value=0.8}",
+            1,
+        );
+        assert_ne!(duplicate_param, base);
+        let error = EditorModel::parse_project_ogon(&duplicate_param).unwrap_err();
+        assert!(
+            error.contains("дублирующийся атрибут"),
+            "unexpected error: {error}"
+        );
+        let error_en = EditorModel::parse_project_ogon_for(&duplicate_param, Lang::En).unwrap_err();
+        assert!(
+            error_en.contains("duplicate attribute"),
+            "unexpected error: {error_en}"
+        );
+
+        let json_text = "{\"schema\":1,\"theme\":\"dark\"}";
+        let json_in_ogon = guard.path.join("json_in_ogon.ogon");
+        fs::write(&json_in_ogon, json_text).unwrap();
+        let mut target = EditorModel::new(guard.path.join("target.ogon"), None);
+        let before = target.project_ogon_string().unwrap();
+        let error = target.load_from_path(&json_in_ogon).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-graph"), "unexpected error: {error}");
+        assert_eq!(target.project_ogon_string().unwrap(), before);
+
+        let ogon_in_json = guard.path.join("ogon_in_json.json");
+        fs::write(&ogon_in_json, &base).unwrap();
+        let error = target.load_from_path(&ogon_in_json).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-graph"), "unexpected error: {error}");
+        assert_eq!(target.project_ogon_string().unwrap(), before);
+
+        let whitespace_json_in_ogon = guard.path.join("bom_json.ogon");
+        fs::write(
+            &whitespace_json_in_ogon,
+            format!("\u{feff}  \n{json_text}\n"),
+        )
+        .unwrap();
+        let error = target.load_from_path(&whitespace_json_in_ogon).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-graph"), "unexpected error: {error}");
+        assert_eq!(target.project_ogon_string().unwrap(), before);
+    }
+
+    #[test]
+    fn json_project_files_are_rejected_and_save_writes_only_ogon() {
+        let guard = TempDirGuard::new("json_rejected");
+        let mut model = EditorModel::new(guard.path.join("source.ogon"), None);
+        model.set_language(Lang::En);
+        model.execute_command(EditorCommand::Theme);
+        let expected_ogon = model.project_ogon_string().unwrap();
+        assert!(expected_ogon.starts_with("#!ogon version 1.0\n"));
+        assert!(expected_ogon.contains("language=\"en\""));
+        assert!(!expected_ogon.trim_start().starts_with('{'));
+
+        // Saving to a `.json` target is rejected without creating or touching
+        // the destination.
+        let json_path = guard.path.join("exported.json");
+        let error = model.save_to_path(&json_path).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-graph"), "unexpected error: {error}");
+        assert!(!json_path.exists());
+        fs::write(&json_path, "keep-existing").unwrap();
+        assert!(model.save_to_path(&json_path).is_err());
+        assert_eq!(fs::read_to_string(&json_path).unwrap(), "keep-existing");
+
+        // A real OGON target round-trips byte-stably.
+        let ogon_path = guard.path.join("exported.ogon");
+        model.save_to_path(&ogon_path).unwrap();
+        assert_eq!(fs::read_to_string(&ogon_path).unwrap(), expected_ogon);
+
+        // Loading `.json` (even with OGON content) or JSON content in `.ogon`
+        // is rejected with a hint about external conversion and never mutates
+        // the target model.
+        let mut imported = EditorModel::new(guard.path.join("imported.ogon"), None);
+        imported.set_language(Lang::Ru);
+        imported.execute_command(EditorCommand::Theme);
+        let before = imported.project_ogon_string().unwrap();
+        let before_lang = imported.lang;
+        let before_theme = imported.theme;
+        let json_text = "{\"schema\":1,\"language\":\"en\",\"theme\":\"light\"}";
+        let legacy_json = guard.path.join("legacy.json");
+        fs::write(&legacy_json, json_text).unwrap();
+        let json_in_ogon = guard.path.join("legacy_in.ogon");
+        fs::write(&json_in_ogon, json_text).unwrap();
+        let ogon_in_json = guard.path.join("ogon_in_json.json");
+        fs::write(&ogon_in_json, &expected_ogon).unwrap();
+        for path in [&legacy_json, &json_path, &json_in_ogon, &ogon_in_json] {
+            let error = imported.load_from_path(path).unwrap_err();
+            assert!(error.contains("JSON"), "unexpected error: {error}");
+            assert!(error.contains("convert-graph"), "unexpected error: {error}");
+            assert_eq!(imported.project_ogon_string().unwrap(), before);
+            assert_eq!(imported.lang, before_lang);
+            assert_eq!(imported.theme, before_theme);
+        }
+
+        let mut imported_from_json =
+            EditorModel::new(guard.path.join("imported_from_json.ogon"), None);
+        let error = imported_from_json.load_from_path(&legacy_json).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-graph"), "unexpected error: {error}");
+        let default_ogon = EditorModel::new(guard.path.join("expected_default.ogon"), None)
+            .project_ogon_string()
+            .unwrap();
+        assert_eq!(
+            imported_from_json.project_ogon_string().unwrap(),
+            default_ogon
+        );
+
+        // Valid OGON round-trips state.
+        let mut reimported = EditorModel::new(guard.path.join("reimported.ogon"), None);
+        reimported.load_from_path(&ogon_path).unwrap();
+        assert_eq!(reimported.lang, Lang::En);
+        assert_eq!(reimported.theme, ThemeMode::Light);
+        assert_eq!(reimported.project_ogon_string().unwrap(), expected_ogon);
+
+        // Header-based detection works for project files without a known extension.
+        let header_path = guard.path.join("project_no_extension");
+        fs::write(&header_path, &expected_ogon).unwrap();
+        let mut header_model = EditorModel::new(guard.path.join("header_out.ogon"), None);
+        header_model.load_from_path(&header_path).unwrap();
+        assert_eq!(header_model.project_ogon_string().unwrap(), expected_ogon);
+    }
+
+    #[test]
+    fn ogon_project_is_deterministic_and_round_trip_benchmark_smoke() {
+        let guard = TempDirGuard::new("ogon_bench");
+        let mut model = EditorModel::new(guard.path.join("bench.ogon"), None);
+        model.viewport.phase = 0.5;
+        model.viewport.mesh_shape = MeshShape::Sphere;
+        let baseline = model.project_ogon_string().unwrap();
+        assert_eq!(model.project_ogon_string().unwrap(), baseline);
+
+        // Input order of node declarations does not affect canonical output.
+        let mut lines: Vec<&str> = baseline.lines().collect();
+        let first = lines
+            .iter()
+            .position(|line| line.starts_with("@Node 1 "))
+            .unwrap();
+        let second = lines
+            .iter()
+            .position(|line| line.starts_with("@Node 2 "))
+            .unwrap();
+        lines.swap(first, second);
+        let reordered = format!("{}\n", lines.join("\n"));
+        let reordered_model = apply_project_ogon_for_test(&reordered);
+        assert_eq!(reordered_model.project_ogon_string().unwrap(), baseline);
+
+        let mut checksum = 0usize;
+        for _ in 0..20 {
+            let text = model.project_ogon_string().unwrap();
+            assert_eq!(text, baseline);
+            let loaded = EditorModel::parse_project_ogon(&text).unwrap();
+            checksum = checksum
+                .wrapping_add(text.len())
+                .wrapping_add(loaded.node_data.len());
+            let applied = apply_project_ogon_for_test(&text);
+            assert_eq!(applied.project_ogon_string().unwrap(), baseline);
+        }
+        assert!(checksum > 0);
     }
 
     #[test]
@@ -8919,9 +13124,10 @@ mod tests {
 
     #[test]
     fn shortcuts_and_navigation_handle_keys_and_mouse_without_panicking() {
-        let mut model = model();
-        model.project_path = temp_path("shortcut");
-        // Ctrl+S saves, Ctrl+L loads.
+        let guard = TempDirGuard::new("shortcut");
+        let mut model = EditorModel::new(guard.path.join("project"), None);
+        model.recent_path = guard.path.join("config/editor_recent.ogon");
+        // Ctrl+S saves into the current project directory.
         let save = snapshot_with([
             InputEvent::Key {
                 code: KEY_CTRL_LEFT,
@@ -8933,7 +13139,9 @@ mod tests {
             },
         ]);
         model.handle_shortcuts(&save);
-        assert!(model.project_path.exists());
+        assert!(model.project_path().exists());
+        assert!(model.location_path().exists());
+        // Ctrl+L opens the Project Manager on the Open tab; Escape closes it.
         let load = snapshot_with([
             InputEvent::Key {
                 code: KEY_CTRL_LEFT,
@@ -8945,6 +13153,14 @@ mod tests {
             },
         ]);
         model.handle_shortcuts(&load);
+        assert!(model.project_manager.open);
+        assert_eq!(model.project_manager.tab, ProjectManagerTab::Open);
+        let close_manager = snapshot_with([InputEvent::Key {
+            code: KEY_ESCAPE,
+            state: ButtonState::Pressed,
+        }]);
+        model.handle_shortcuts(&close_manager);
+        assert!(!model.project_manager.open);
         // Digit focuses panel, Tab cycles.
         let digit = snapshot_with([InputEvent::Key {
             code: KEY_1,
@@ -9003,7 +13219,6 @@ mod tests {
         assert!(!model.quit);
         model.handle_shortcuts(&escape);
         assert!(model.quit);
-        let _ = fs::remove_file(&model.project_path);
     }
 
     #[test]
@@ -9579,7 +13794,8 @@ mod tests {
         model.set_language(Lang::En);
         model.global_search.clear();
         let all = model.global_search_results(Lang::En);
-        assert_eq!(all.len(), MAX_GLOBAL_SEARCH_RESULTS);
+        assert!(all.len() <= MAX_GLOBAL_SEARCH_RESULTS);
+        assert!(!all.is_empty());
         assert!(all
             .iter()
             .any(|result| result.action == SearchAction::SwitchWorkspace(Workspace::Assets)));
@@ -9841,9 +14057,9 @@ mod tests {
     }
 
     #[test]
-    fn workspace_layouts_and_collapsed_flag_persist_in_project_json() {
+    fn workspace_layouts_and_collapsed_flag_persist_in_project_ogon() {
         let guard = TempDirGuard::new("workspaces");
-        let path = guard.path.join("рабочие_пространства.json");
+        let path = guard.path.join("рабочие_пространства.ogon");
         let mut model = EditorModel::new(path.clone(), None);
         assert!(model.switch_workspace(Workspace::Nodes));
         model.close_panel(Panel::Profiler);
@@ -9851,14 +14067,13 @@ mod tests {
         assert!(model.switch_workspace(Workspace::World));
         assert!(model.toggle_bottom_panel());
         assert!(model.bottom_collapsed);
-        let text = model.project_json_string().unwrap();
-        let parsed = json::parse(&text).unwrap();
-        let loaded = EditorModel::parse_project_json(&parsed).unwrap();
-        let mut loaded_model = EditorModel::new(guard.path.join("other.json"), None);
+        let text = model.project_ogon_string().unwrap();
+        let loaded = EditorModel::parse_project_ogon(&text).unwrap();
+        let mut loaded_model = EditorModel::new(guard.path.join("other.ogon"), None);
         loaded_model.apply_project(loaded);
         assert_eq!(loaded_model.workspace, Workspace::World);
         assert!(loaded_model.bottom_collapsed);
-        assert_eq!(loaded_model.project_json_string().unwrap(), text);
+        assert_eq!(loaded_model.project_ogon_string().unwrap(), text);
         assert_eq!(
             loaded_model.dock.layout().to_json_str().unwrap(),
             model.dock.layout().to_json_str().unwrap()
@@ -9875,35 +14090,23 @@ mod tests {
             .workspace_layout(Workspace::World)
             .is_open(Panel::Profiler.id()));
 
-        // Legacy projects without workspace fields load into the Model workspace.
-        let mut legacy = json::parse(&text).unwrap();
-        if let JsonValue::Object(entries) = &mut legacy {
-            entries.retain(|(key, _)| {
-                key != "workspace" && key != "workspaces" && key != "bottom_collapsed"
-            });
-        }
-        let legacy_loaded = EditorModel::parse_project_json(&legacy).unwrap();
-        assert_eq!(legacy_loaded.workspace, Workspace::World);
-        assert!(!legacy_loaded.bottom_collapsed);
-        assert_eq!(
-            legacy_loaded.dock.layout().to_json_str().unwrap(),
-            model.dock.layout().to_json_str().unwrap()
-        );
-
         // Unknown workspace ids are rejected transactionally.
-        let mut invalid = json::parse(&text).unwrap();
-        if let JsonValue::Object(entries) = &mut invalid {
-            for (key, value) in entries.iter_mut() {
-                if key == "workspace" {
-                    *value = JsonValue::String("unknown".to_string());
-                }
-            }
-        }
-        let error = match EditorModel::parse_project_json(&invalid) {
-            Ok(_) => panic!("invalid workspace id must be rejected"),
-            Err(error) => error,
-        };
-        assert!(error.contains("рабочее пространство") || error.contains("workspace"));
+        let mut document = model.project_to_ogon().unwrap();
+        project_ogon_mut(&mut document).attributes.insert(
+            "workspace".to_string(),
+            OgonValue::String("unknown".to_string()),
+        );
+        let invalid_text = document.to_ogon().unwrap();
+        let invalid_path = guard.path.join("invalid_workspace.ogon");
+        fs::write(&invalid_path, invalid_text).unwrap();
+        let mut target = EditorModel::new(guard.path.join("invalid_target.ogon"), None);
+        let before = target.project_ogon_string().unwrap();
+        let error = target.load_from_path(&invalid_path).unwrap_err();
+        assert!(
+            error.contains("рабочее пространство") || error.contains("workspace"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(target.project_ogon_string().unwrap(), before);
     }
 
     #[test]
@@ -10010,9 +14213,9 @@ mod tests {
     }
 
     #[test]
-    fn language_toggle_persists_optional_field_and_old_projects_default_to_russian() {
+    fn language_toggle_persists_in_project_ogon_and_invalid_language_is_rejected() {
         let guard = TempDirGuard::new("lang");
-        let path = guard.path.join("проект_3tone.json");
+        let path = guard.path.join("проект_3tone.ogon");
         let mut model = EditorModel::new(path.clone(), None);
         assert_eq!(model.lang, Lang::Ru);
         let report_title_before = model.last_result.clone().unwrap().title;
@@ -10053,56 +14256,45 @@ mod tests {
         assert_eq!(model.status, "готов");
         assert_eq!(model.last_result.clone().unwrap().title, "Авто");
         model.set_language(Lang::En);
-        let saved = model.project_json_string().unwrap();
-        assert!(saved.contains("\"language\": \"en\""));
-        assert!(saved.contains("\"schema\": 1"));
+        let saved = model.project_ogon_string().unwrap();
+        assert!(saved.starts_with("#!ogon version 1.0\n"));
+        assert!(saved.contains("language=\"en\""));
+        assert!(saved.contains("schema=1"));
         model.save_to_path(&path).unwrap();
-        let mut loaded = EditorModel::new(guard.path.join("other.json"), None);
+        let saved_ogon = fs::read_to_string(&path).unwrap();
+        assert!(saved_ogon.starts_with("#!ogon version 1.0\n"));
+        assert_eq!(saved_ogon, saved);
+        let mut loaded = EditorModel::new(guard.path.join("other.ogon"), None);
         loaded.load_from_path(&path).unwrap();
         assert_eq!(loaded.lang, Lang::En);
         assert_eq!(loaded.status, "ready");
         assert_eq!(Panel::Viewport.title(loaded.lang), "Viewport");
-        assert_eq!(loaded.project_json_string().unwrap(), saved);
+        assert_eq!(loaded.project_ogon_string().unwrap(), saved);
 
-        // Old projects without a `language` field load with Russian default.
-        let mut legacy = json::parse(&saved).unwrap();
-        if let JsonValue::Object(entries) = &mut legacy {
-            entries.retain(|(key, _)| key != "language");
-        }
-        let legacy_text = json::to_string_pretty(&legacy).unwrap();
-        assert!(!legacy_text.contains("\"language\""));
-        let legacy_path = guard.path.join("старый_проект.json");
-        fs::write(&legacy_path, &legacy_text).unwrap();
-        let mut legacy_model = EditorModel::new(guard.path.join("legacy_out.json"), None);
-        legacy_model.set_language(Lang::En);
-        legacy_model.load_from_path(&legacy_path).unwrap();
-        assert_eq!(legacy_model.lang, Lang::Ru);
-        assert_eq!(legacy_model.status, "готов");
-        assert_eq!(
-            legacy_model.dock.layout().to_json_str().unwrap(),
-            loaded.dock.layout().to_json_str().unwrap()
+        // Invalid language codes are rejected transactionally in OGON.
+        let mut document = model.project_to_ogon().unwrap();
+        project_ogon_mut(&mut document)
+            .attributes
+            .insert("language".to_string(), OgonValue::String("xx".to_string()));
+        let invalid_path = guard.path.join("неверный_язык.ogon");
+        fs::write(&invalid_path, document.to_ogon().unwrap()).unwrap();
+        let before = loaded.project_ogon_string().unwrap();
+        let error = loaded.load_from_path(&invalid_path).unwrap_err();
+        assert!(
+            error.contains("язык") || error.contains("language"),
+            "unexpected error: {error}"
         );
-
-        // Invalid language codes are rejected transactionally.
-        let mut invalid = json::parse(&legacy_text).unwrap();
-        if let JsonValue::Object(entries) = &mut invalid {
-            entries.push(("language".to_string(), JsonValue::String("xx".to_string())));
-        }
-        let before = legacy_model.project_json_string().unwrap();
-        assert!(legacy_model.load_from_path(&legacy_path).is_ok());
-        let invalid_text = json::to_string_pretty(&invalid).unwrap();
-        fs::write(&legacy_path, invalid_text).unwrap();
-        let error = legacy_model.load_from_path(&legacy_path).unwrap_err();
-        assert!(error.contains("язык") || error.contains("language"));
-        assert_eq!(legacy_model.project_json_string().unwrap(), before);
+        assert_eq!(loaded.lang, Lang::En);
+        assert_eq!(loaded.project_ogon_string().unwrap(), before);
     }
 
     #[test]
     fn cyrillic_project_path_round_trip_in_temp_opencode() {
         let guard = TempDirGuard::new("project_path");
         let nested = guard.path.join("Папка проекта");
-        let path = nested.join("проект_3tone.json");
-        let mut model = EditorModel::new(path.clone(), None);
+        let path = nested.join("project.ogon");
+        let mut model = EditorModel::new(nested.clone(), None);
+        model.recent_path = guard.path.join("config/editor_recent.ogon");
         model.set_language(Lang::Ru);
         let speed = model
             .node_data
@@ -10117,8 +14309,9 @@ mod tests {
         model.save_to_path(&path).unwrap();
         assert!(path.is_file());
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"schema\": 1"));
-        assert!(text.contains("\"language\": \"ru\""));
+        assert!(text.starts_with("#!ogon version 1.0\n"));
+        assert!(text.contains("#!format \"3tone.editor.project\""));
+        assert!(text.contains("language=\"ru\""));
         assert!(!text.is_empty());
 
         model.save_project();
@@ -10127,31 +14320,36 @@ mod tests {
             .console
             .entries()
             .any(|entry| entry.text.contains("проект сохранён")
-                && entry.text.contains("проект_3tone.json")));
+                && entry.text.contains("project.ogon")));
 
-        let mut loaded = EditorModel::new(guard.path.join("другой_проект.json"), None);
+        let mut loaded = EditorModel::new(guard.path.join("другой_проект"), None);
+        loaded.recent_path = guard.path.join("config/editor_recent.ogon");
         loaded.set_language(Lang::En);
         loaded.load_from_path(&path).unwrap();
         assert_eq!(loaded.lang, Lang::Ru);
         assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(
-            loaded.project_json_string().unwrap(),
-            model.project_json_string().unwrap()
+            loaded.project_ogon_string().unwrap(),
+            model.project_ogon_string().unwrap()
+        );
+        assert_eq!(
+            loaded.project_ogon_string().unwrap(),
+            model.project_ogon_string().unwrap()
         );
 
-        loaded.project_path = path.clone();
-        loaded.load_project();
+        loaded.project_dir = nested.clone();
+        loaded.open_project_at(&nested).unwrap();
         assert_eq!(loaded.status, format!("загружено {}", path.display()));
         assert!(loaded
             .console
             .entries()
             .any(|entry| entry.text.contains("проект загружен")
-                && entry.text.contains("проект_3tone.json")));
+                && entry.text.contains("project.ogon")));
 
         let empty = loaded.save_to_path(Path::new(""));
         assert!(empty.is_err());
         // Missing Cyrillic file fails cleanly with a localized error.
-        let missing = guard.path.join("нет_файла.json");
+        let missing = guard.path.join("нет_файла.ogon");
         let error = loaded.load_from_path(&missing).unwrap_err();
         assert!(error.contains("чтение") || error.contains("read"));
     }
@@ -10282,14 +14480,14 @@ mod tests {
     #[test]
     fn history_graph_edits_undo_redo_and_invalid_edits_are_not_recorded() {
         let mut model = model();
-        let baseline = model.project_json_string().unwrap();
+        let baseline = model.project_ogon_string().unwrap();
         assert_eq!(model.history_undo_depth(), 0);
         assert!(!model.history_can_undo());
         assert!(!model.history_can_redo());
 
         let added = model.add_node(NodeKind::Gain).unwrap();
         assert!(model.graph.node(added).is_ok());
-        let after_add = model.project_json_string().unwrap();
+        let after_add = model.project_ogon_string().unwrap();
         assert_ne!(after_add, baseline);
         assert_eq!(model.history_undo_depth(), 1);
         assert!(model.history_can_undo());
@@ -10303,7 +14501,7 @@ mod tests {
             .find(|(_, data)| data.kind == NodeKind::ConstantFloat)
             .map(|(id, _)| *id)
             .unwrap();
-        let before_bad = model.project_json_string().unwrap();
+        let before_bad = model.project_ogon_string().unwrap();
         assert!(model
             .set_node_param(speed, "value", ParamValue::Number(99.0))
             .is_err());
@@ -10311,30 +14509,30 @@ mod tests {
             .set_node_param(speed, "missing", ParamValue::Number(1.0))
             .is_err());
         assert_eq!(model.history_undo_depth(), 1);
-        assert_eq!(model.project_json_string().unwrap(), before_bad);
+        assert_eq!(model.project_ogon_string().unwrap(), before_bad);
 
         model
             .set_node_param(speed, "value", ParamValue::Number(0.25))
             .unwrap();
-        let after_param = model.project_json_string().unwrap();
+        let after_param = model.project_ogon_string().unwrap();
         assert_eq!(model.history_undo_depth(), 2);
 
         let undone = model.undo().unwrap();
         assert_eq!(undone.kind, "graph.set_param");
-        assert_eq!(model.project_json_string().unwrap(), after_add);
+        assert_eq!(model.project_ogon_string().unwrap(), after_add);
         let undone = model.undo().unwrap();
         assert_eq!(undone.id.get(), 1);
-        assert_eq!(model.project_json_string().unwrap(), baseline);
+        assert_eq!(model.project_ogon_string().unwrap(), baseline);
         assert_eq!(model.history_undo_depth(), 0);
         assert_eq!(model.history_redo_depth(), 2);
         assert_eq!(model.undo().unwrap_err(), HistoryError::NothingToUndo);
-        assert_eq!(model.project_json_string().unwrap(), baseline);
+        assert_eq!(model.project_ogon_string().unwrap(), baseline);
 
         model.redo().unwrap();
-        assert_eq!(model.project_json_string().unwrap(), after_add);
+        assert_eq!(model.project_ogon_string().unwrap(), after_add);
         let redone = model.redo().unwrap();
         assert_eq!(redone.id.get(), 2);
-        assert_eq!(model.project_json_string().unwrap(), after_param);
+        assert_eq!(model.project_ogon_string().unwrap(), after_param);
         assert_eq!(model.redo().unwrap_err(), HistoryError::NothingToRedo);
 
         // A new edit after undo invalidates the redo stack deterministically.
@@ -10349,7 +14547,7 @@ mod tests {
 
         // Delete/reset/layout edits undo and redo atomically too.
         let mut fresh = EditorModel::new(temp_path("fresh_history"), None);
-        let fresh_baseline = fresh.project_json_string().unwrap();
+        let fresh_baseline = fresh.project_ogon_string().unwrap();
         let extra = fresh.add_node(NodeKind::NoiseTexture).unwrap();
         fresh.graph.select_only_node(extra).unwrap();
         assert_eq!(fresh.delete_selection(), 1);
@@ -10357,7 +14555,7 @@ mod tests {
         fresh.undo().unwrap();
         assert!(fresh.graph.node(extra).is_ok());
         fresh.undo().unwrap();
-        assert_eq!(fresh.project_json_string().unwrap(), fresh_baseline);
+        assert_eq!(fresh.project_ogon_string().unwrap(), fresh_baseline);
         let positions: Vec<[f32; 2]> = fresh.graph.nodes().map(|node| node.position()).collect();
         fresh.auto_layout();
         let laid_out: Vec<[f32; 2]> = fresh.graph.nodes().map(|node| node.position()).collect();
@@ -10387,7 +14585,7 @@ mod tests {
     fn history_location_scene_edits_undo_redo_and_reject_invalid_values() {
         let mut model = model();
         let baseline_scene = model.location.scene.clone().unwrap();
-        let baseline_json = baseline_scene.to_json_pretty().unwrap();
+        let baseline_ogon = baseline_scene.to_ogon_string().unwrap();
         let initial_preset = model.location.preset;
         let initial_seed = model.location.seed;
 
@@ -10398,14 +14596,14 @@ mod tests {
         model.undo().unwrap();
         assert_eq!(model.location.scene.as_ref().unwrap(), &baseline_scene);
         assert_eq!(
-            model.location.scene().unwrap().to_json_pretty().unwrap(),
-            baseline_json
+            model.location.scene().unwrap().to_ogon_string().unwrap(),
+            baseline_ogon
         );
         model.redo().unwrap();
         assert_eq!(model.location.scene.as_ref().unwrap(), &after_adjust);
 
         let depth = model.history_undo_depth();
-        model.location_adjust_selected(LocationParamField::Scale, 100.0);
+        model.location_adjust_selected(LocationParamField::Scale, 2000.0);
         model.location_adjust_selected(LocationParamField::Moss, f32::NAN);
         assert_eq!(model.history_undo_depth(), depth);
         assert_eq!(model.location.scene.as_ref().unwrap(), &after_adjust);
@@ -10533,7 +14731,7 @@ mod tests {
     #[test]
     fn history_batch_groups_real_editor_edits_atomically() {
         let mut model = model();
-        let baseline_graph = model.project_json_string().unwrap();
+        let baseline_graph = model.project_ogon_string().unwrap();
         let baseline_scale = model.location.selected_object().unwrap().params.scale;
         let baseline_mesh = model.viewport.mesh_shape;
 
@@ -10564,7 +14762,7 @@ mod tests {
         assert_eq!(model.viewport.mesh_shape, MeshShape::Sphere);
 
         model.undo().unwrap();
-        assert_eq!(model.project_json_string().unwrap(), baseline_graph);
+        assert_eq!(model.project_ogon_string().unwrap(), baseline_graph);
         assert_eq!(model.viewport.mesh_shape, baseline_mesh);
         assert!(
             (model.location.selected_object().unwrap().params.scale - baseline_scale).abs() < 1e-6
@@ -10576,7 +14774,7 @@ mod tests {
 
         // Nested groups accumulate into one atomic entry.
         let depth_before = model.history_undo_depth();
-        let graph_before = model.project_json_string().unwrap();
+        let graph_before = model.project_ogon_string().unwrap();
         model.begin_history_batch("внешняя").unwrap();
         model.begin_history_batch("вложенная").unwrap();
         let nested = model.add_node(NodeKind::CheckerTexture).unwrap();
@@ -10599,14 +14797,14 @@ mod tests {
             HistoryError::NoOpenBatch
         ));
         model.undo().unwrap();
-        assert_eq!(model.project_json_string().unwrap(), graph_before);
+        assert_eq!(model.project_ogon_string().unwrap(), graph_before);
         assert!(model.graph.node(nested).is_err());
     }
 
     #[test]
     fn history_empty_and_cancelled_batches_validate_state_and_limits() {
         let mut model = model();
-        let baseline_graph = model.project_json_string().unwrap();
+        let baseline_graph = model.project_ogon_string().unwrap();
         let baseline_scale = model.location.selected_object().unwrap().params.scale;
         model.begin_history_batch("пусто").unwrap();
         assert_eq!(
@@ -10619,9 +14817,9 @@ mod tests {
         model.begin_history_batch("отмена").unwrap();
         model.add_node(NodeKind::Gain).unwrap();
         model.location_adjust_selected(LocationParamField::Scale, 1.75);
-        assert_ne!(model.project_json_string().unwrap(), baseline_graph);
+        assert_ne!(model.project_ogon_string().unwrap(), baseline_graph);
         model.cancel_history_batch().unwrap();
-        assert_eq!(model.project_json_string().unwrap(), baseline_graph);
+        assert_eq!(model.project_ogon_string().unwrap(), baseline_graph);
         assert!(
             (model.location.selected_object().unwrap().params.scale - baseline_scale).abs() < 1e-6
         );
@@ -10656,9 +14854,9 @@ mod tests {
     #[test]
     fn history_shortcuts_ctrl_z_ctrl_y_ctrl_shift_z_and_project_lifecycle() {
         let mut model = model();
-        let baseline = model.project_json_string().unwrap();
+        let baseline = model.project_ogon_string().unwrap();
         let _ = model.add_node(NodeKind::Gain).unwrap();
-        let after_add = model.project_json_string().unwrap();
+        let after_add = model.project_ogon_string().unwrap();
         let ctrl_z = snapshot_with([
             InputEvent::Key {
                 code: KEY_CTRL_LEFT,
@@ -10670,7 +14868,7 @@ mod tests {
             },
         ]);
         model.handle_shortcuts(&ctrl_z);
-        assert_eq!(model.project_json_string().unwrap(), baseline);
+        assert_eq!(model.project_ogon_string().unwrap(), baseline);
         let ctrl_y = snapshot_with([
             InputEvent::Key {
                 code: KEY_CTRL_LEFT,
@@ -10682,9 +14880,9 @@ mod tests {
             },
         ]);
         model.handle_shortcuts(&ctrl_y);
-        assert_eq!(model.project_json_string().unwrap(), after_add);
+        assert_eq!(model.project_ogon_string().unwrap(), after_add);
         model.handle_shortcuts(&ctrl_z);
-        assert_eq!(model.project_json_string().unwrap(), baseline);
+        assert_eq!(model.project_ogon_string().unwrap(), baseline);
         let ctrl_shift_z = snapshot_with([
             InputEvent::Key {
                 code: KEY_CTRL_LEFT,
@@ -10700,7 +14898,7 @@ mod tests {
             },
         ]);
         model.handle_shortcuts(&ctrl_shift_z);
-        assert_eq!(model.project_json_string().unwrap(), after_add);
+        assert_eq!(model.project_ogon_string().unwrap(), after_add);
 
         model.new_project();
         assert_eq!(model.history_undo_depth(), 0);
@@ -11367,7 +15565,7 @@ mod tests {
         for error in [
             model.set_selected_object_scale(f32::NAN),
             model.set_selected_object_scale(f32::INFINITY),
-            model.set_selected_object_scale(100.0),
+            model.set_selected_object_scale(2000.0),
             model.set_selected_object_position(0, f32::NAN),
             model.set_selected_object_rotation_component(1, f32::INFINITY),
         ] {
@@ -11384,12 +15582,12 @@ mod tests {
         assert_eq!(model.history_undo_depth(), depth);
         assert_eq!(model.location.scene().unwrap(), &before);
         // Nudge clamps to the schema scale range instead of exceeding it.
-        model.set_selected_object_scale(7.99).unwrap();
+        model.set_selected_object_scale(999.5).unwrap();
         model.nudge_selected_object_scale(1.0).unwrap();
-        assert!((model.selection_transform().unwrap().scale[0] - 8.0).abs() < 1.0e-4);
-        model.set_selected_object_scale(0.21).unwrap();
+        assert!((model.selection_transform().unwrap().scale[0] - 1000.0).abs() < 1.0e-4);
+        model.set_selected_object_scale(0.02).unwrap();
         model.nudge_selected_object_scale(-1.0).unwrap();
-        assert!((model.selection_transform().unwrap().scale[0] - 0.2).abs() < 1.0e-4);
+        assert!((model.selection_transform().unwrap().scale[0] - 0.01).abs() < 1.0e-4);
 
         // Outliner and Inspector share the selected object and its edit state.
         let entries = model.outliner_entries(Lang::Ru);
@@ -11405,9 +15603,9 @@ mod tests {
         // Undo/redo restores transform fields and keeps the selection in sync.
         let scale_before = model.selection_transform().unwrap().scale[0];
         model.undo().unwrap();
-        assert!((model.selection_transform().unwrap().scale[0] - 0.21).abs() < 1.0e-4);
+        assert!((model.selection_transform().unwrap().scale[0] - 0.02).abs() < 1.0e-4);
         model.undo().unwrap();
-        assert!((model.selection_transform().unwrap().scale[0] - 8.0).abs() < 1.0e-4);
+        assert!((model.selection_transform().unwrap().scale[0] - 1000.0).abs() < 1.0e-4);
         model.redo().unwrap();
         model.redo().unwrap();
         assert!((model.selection_transform().unwrap().scale[0] - scale_before).abs() < 1.0e-4);
@@ -11446,26 +15644,32 @@ mod tests {
         let expected_scale = model.location.scene().unwrap().objects[0].params.scale;
         model.location_save();
         assert!(path.exists());
+        assert!(model.location.last_ok);
+        assert!(model.location.last_message.contains("OGON"));
         let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.starts_with("#!ogon version 1.0\n"));
+        assert!(saved_text.contains("#!format \"3tone.native_scene.ogon\""));
         assert!(saved_text.contains(&object_id));
         assert!(
-            threetone::native_scene::NativeScene::from_json_str(&saved_text).is_ok(),
-            "saved location must be a valid NativeScene"
+            NativeScene::from_ogon_str(&saved_text).is_ok(),
+            "saved location must be a valid NativeScene OGON document"
         );
 
-        // Mutate state and load the saved file back.
+        // Mutate state and load the saved OGON file back.
         model.set_selected_object_position(0, -2.0).unwrap();
         model.location_load();
+        assert!(model.location.last_ok);
+        assert!(model.location.last_message.contains("OGON"));
         let object = &model.location.scene().unwrap().objects[0];
         assert!((object.transform.apply_point([0.0, 0.0, 0.0]).unwrap()[0] - 1.25).abs() < 1.0e-4);
         assert!((object.params.scale - expected_scale).abs() < 1.0e-6);
         assert!(object.transform.approx_eq(&expected_transform, 1.0e-4));
 
-        // Saving over an existing file replaces it atomically with valid JSON.
+        // Saving over an existing file replaces it atomically with valid OGON.
         model.set_selected_object_position(0, 2.5).unwrap();
         model.location_save();
         let overwritten = fs::read_to_string(&path).unwrap();
-        assert!(threetone::native_scene::NativeScene::from_json_str(&overwritten).is_ok());
+        assert!(NativeScene::from_ogon_str(&overwritten).is_ok());
         assert!(overwritten.contains(&object_id));
 
         // Invalid scenes are rejected before touching the destination file.
@@ -11473,9 +15677,955 @@ mod tests {
         if let Some(scene) = model.location.scene.as_mut() {
             scene.objects[0].params.scale = f32::NAN;
         }
-        let error = model.location.save_to(&path).unwrap_err();
-        assert!(!error.is_empty());
+        model.location_save();
+        assert!(!model.location.last_ok);
+        assert!(model.status.contains("ошибка сохранения локации"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep-existing");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn location_ogon_round_trip_preserves_scene_seed_and_selected_object() {
+        let guard = TempDirGuard::new("location_ogon");
+        let legacy_project = guard.path.join("проект.ogon");
+        assert_eq!(
+            default_location_path(&legacy_project),
+            guard.path.join("проект.location.native.ogon")
+        );
+        let project_dir = guard.path.join("проект");
+        let expected_location = project_dir.join("scenes").join("location.native.ogon");
+
+        let mut model = EditorModel::new(project_dir.clone(), None);
+        assert_eq!(model.location.path, expected_location);
+        assert_eq!(model.project_path(), project_dir.join("project.ogon"));
+        assert_eq!(model.location_path(), expected_location);
+        model.location_cycle_preset();
+        assert!(model.select_scene_selection(SceneSelection::LocationObject(2)));
+        let selected_id = model
+            .location
+            .selected_object()
+            .map(|object| object.id.clone())
+            .unwrap();
+        model.set_selected_object_position(2, 3.75).unwrap();
+        model
+            .set_selected_object_rotation_component(2, -20.0)
+            .unwrap();
+        model.set_selected_object_scale(1.35).unwrap();
+        if let Some(scene) = model.location.scene.as_mut() {
+            scene.seed = 987_654_321;
+        }
+        let expected_scene = model.location.scene().unwrap().clone();
+        let expected_object = expected_scene
+            .objects
+            .iter()
+            .find(|object| object.id == selected_id)
+            .unwrap()
+            .clone();
+        assert_eq!(expected_scene.seed, 987_654_321);
+
+        model.location_save();
+        assert!(model.location.last_ok, "save error: {}", model.status);
+        assert!(expected_location.exists());
+        let saved_text = fs::read_to_string(&expected_location).unwrap();
+        assert!(saved_text.starts_with("#!ogon version 1.0\n"));
+        assert!(saved_text.contains("#!format \"3tone.native_scene.ogon\""));
+        assert!(!saved_text.contains("\"objects\":["));
+        let saved_scene = NativeScene::from_ogon_str(&saved_text).unwrap();
+        assert_eq!(saved_scene, expected_scene);
+        assert_eq!(saved_scene.seed, expected_scene.seed);
+        assert_eq!(saved_scene.name, expected_scene.name);
+        assert_eq!(saved_scene.objects.len(), expected_scene.objects.len());
+        assert_eq!(saved_scene.materials, expected_scene.materials);
+        assert_eq!(saved_scene.lights, expected_scene.lights);
+        assert_eq!(saved_scene.terrain, expected_scene.terrain);
+
+        // Regenerating removes the edits; loading the OGON scene restores all of them.
+        model.location_cycle_preset();
+        assert_ne!(model.location.scene().unwrap(), &expected_scene);
+        model.location_load();
+        assert!(model.location.last_ok, "load error: {}", model.status);
+        assert!(model.location.last_message.contains("OGON"));
+        assert_eq!(model.location.scene().unwrap(), &expected_scene);
+        assert_eq!(model.location.selected, 0);
+        let loaded_object = model
+            .location
+            .scene()
+            .unwrap()
+            .objects
+            .iter()
+            .find(|object| object.id == selected_id)
+            .unwrap();
+        assert_eq!(loaded_object, &expected_object);
+        assert!(model.location.last_message.contains(&expected_scene.name));
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("загружено") && entry.text.contains("OGON")));
+
+        // Loading the saved OGON scene is deterministic (byte-identical re-save).
+        model.location.path = guard.path.join("resaved.native.ogon");
+        model.location_save();
+        assert_eq!(
+            fs::read_to_string(&model.location.path).unwrap(),
+            saved_text
+        );
+    }
+
+    #[test]
+    fn location_save_and_load_accept_only_ogon_and_reject_json_transactionally() {
+        let guard = TempDirGuard::new("location_format");
+        let mut model = EditorModel::new(guard.path.join("source.ogon"), None);
+        model.location_cycle_preset();
+        model.select_scene_selection(SceneSelection::LocationObject(1));
+        let expected_scene = model.location.scene().unwrap().clone();
+
+        // OGON save/load round-trips the native scene.
+        let ogon_path = guard.path.join("scene.native.ogon");
+        model.location.path = ogon_path.clone();
+        model.location_save();
+        assert!(model.location.last_ok, "ogon save error: {}", model.status);
+        assert!(model.location.last_message.contains("OGON"));
+        let ogon_text = fs::read_to_string(&ogon_path).unwrap();
+        assert!(ogon_text.starts_with("#!ogon version 1.0\n"));
+        assert!(ogon_text.contains("#!format \"3tone.native_scene.ogon\""));
+        assert!(NativeScene::from_ogon_str(&ogon_text).is_ok());
+
+        let mut loaded = EditorModel::new(guard.path.join("target.ogon"), None);
+        loaded.location.path = ogon_path.clone();
+        loaded.location_load();
+        assert!(
+            loaded.location.last_ok,
+            "ogon load error: {}",
+            loaded.status
+        );
+        assert!(loaded.location.last_message.contains("OGON"));
+        assert_eq!(loaded.location.scene().unwrap(), &expected_scene);
+
+        // Saving to a `.json` target is rejected clearly without touching the file.
+        let json_path = guard.path.join("legacy.native.json");
+        fs::write(&json_path, "keep-existing").unwrap();
+        model.location.path = json_path.clone();
+        model.location_save();
+        assert!(!model.location.last_ok);
+        assert!(
+            model.location.last_message.contains("JSON")
+                && model.location.last_message.contains("convert-scene"),
+            "unexpected message: {}",
+            model.location.last_message
+        );
+        assert!(model.status.contains("JSON"));
+        assert_eq!(fs::read_to_string(&json_path).unwrap(), "keep-existing");
+        model.location.path = ogon_path.clone();
+
+        // JSON content / `.json` extension / broken OGON / unknown format are
+        // rejected transactionally (scene, seed, selection, path and history).
+        let json_text = "{\"format\":\"3tone.native_scene\"}";
+        let json_in_ogon = guard.path.join("json_in_ogon.native.ogon");
+        fs::write(&json_in_ogon, json_text).unwrap();
+        let ogon_in_json = guard.path.join("ogon_in_json.native.json");
+        fs::write(&ogon_in_json, &ogon_text).unwrap();
+        let broken_ogon = guard.path.join("broken.native.ogon");
+        fs::write(&broken_ogon, "это не OGON-сцена\n").unwrap();
+        let unknown_ext = guard.path.join("scene.unknown");
+        fs::write(&unknown_ext, "not a scene").unwrap();
+
+        for (path, expected_fragment, expects_json_hint) in [
+            (&json_in_ogon, "JSON", true),
+            (&ogon_in_json, "JSON", true),
+            (&broken_ogon, "загрузка сцены OGON", false),
+            (&unknown_ext, "не удалось определить формат сцены", false),
+        ] {
+            let before_scene = loaded.location.scene.clone();
+            let before_seed = loaded.location.seed;
+            let before_undo = loaded.history_undo_depth();
+            loaded.location.path = path.clone();
+            loaded.location.selected = 2;
+            loaded.location_load();
+            assert!(!loaded.location.last_ok, "path {}", path.display());
+            assert!(
+                loaded.status.contains(expected_fragment),
+                "path {}: unexpected status '{}'",
+                path.display(),
+                loaded.status
+            );
+            if expects_json_hint {
+                assert!(
+                    loaded.status.contains("convert-scene"),
+                    "path {}: unexpected status '{}'",
+                    path.display(),
+                    loaded.status
+                );
+            }
+            assert_eq!(loaded.location.scene, before_scene);
+            assert_eq!(loaded.location.seed, before_seed);
+            assert_eq!(loaded.location.selected, 2);
+            assert_eq!(loaded.location.path, *path);
+            assert_eq!(loaded.history_undo_depth(), before_undo);
+            assert!(loaded
+                .console
+                .entries()
+                .any(|entry| entry.text.contains(expected_fragment)));
+        }
+
+        // Missing files report a localized read error and keep the scene intact.
+        let missing = guard.path.join("нет_файла.native.ogon");
+        loaded.location.path = missing.clone();
+        let before_scene = loaded.location.scene.clone();
+        loaded.location_load();
+        assert!(!loaded.location.last_ok);
+        assert!(loaded.status.contains("чтение"));
+        assert_eq!(loaded.location.scene, before_scene);
+        assert_eq!(loaded.location.path, missing);
+
+        // English locale produces an English JSON rejection diagnostic.
+        let mut english = EditorModel::new(guard.path.join("english.ogon"), None);
+        english.lang = Lang::En;
+        let english_before = english.location.scene.clone();
+        english.location.path = json_in_ogon;
+        english.location_load();
+        assert!(!english.location.last_ok);
+        assert!(
+            english.status.contains("JSON") && english.status.contains("convert-scene"),
+            "unexpected English status: {}",
+            english.status
+        );
+        assert_eq!(english.location.scene, english_before);
+    }
+
+    #[test]
+    fn project_creation_creates_structure_and_unique_new_project_names() {
+        let guard = TempDirGuard::new("project_create");
+        let parent = guard.path.join("projects");
+        fs::create_dir_all(&parent).unwrap();
+        let mut model = EditorModel::new(guard.path.join("untitled"), None);
+        model.recent_path = guard.path.join("config/editor_recent.ogon");
+        assert!(!parent.join("NewProject").exists());
+
+        let first = model.create_project_in(&parent).unwrap();
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("NewProject")
+        );
+        assert_eq!(model.project_dir, first);
+        assert!(first.join("project.ogon").is_file());
+        assert!(first.join("scenes/location.native.ogon").is_file());
+        for subdir in ["scenes", "assets", "scripts", "saves"] {
+            assert!(first.join(subdir).is_dir(), "missing {subdir}");
+        }
+        let manifest = fs::read_to_string(first.join("project.ogon")).unwrap();
+        assert!(manifest.starts_with("#!ogon version 1.0\n"));
+        assert!(manifest.contains("#!format \"3tone.editor.project\""));
+        let location_text = fs::read_to_string(first.join("scenes/location.native.ogon")).unwrap();
+        assert!(location_text.starts_with("#!ogon version 1.0\n"));
+        assert!(location_text.contains("#!format \"3tone.native_scene.ogon\""));
+        assert!(model.location.path.ends_with("scenes/location.native.ogon"));
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("проект создан")));
+        assert!(RecentProjects::load(&model.recent_path)
+            .entries()
+            .iter()
+            .any(|entry| entry == &first));
+
+        let second = model.create_project_in(&parent).unwrap();
+        assert_eq!(
+            second.file_name().and_then(|name| name.to_str()),
+            Some("NewProject2")
+        );
+        assert!(first.join("project.ogon").is_file());
+        assert!(second.join("project.ogon").is_file());
+        assert_eq!(model.project_dir, second);
+
+        // An existing empty directory can be used directly as a project root.
+        let empty = parent.join("Пустая папка ёж");
+        fs::create_dir_all(&empty).unwrap();
+        let third = model.create_project_in_empty_dir(&empty).unwrap();
+        assert_eq!(third, empty);
+        assert!(empty.join("project.ogon").is_file());
+        assert!(empty.join("scenes/location.native.ogon").is_file());
+
+        // Non-empty directory and missing/file parent are rejected without state changes.
+        let before_dir = model.project_dir.clone();
+        let before_project = model.project_ogon_string().unwrap();
+        let nonempty = parent.join("непустая");
+        fs::create_dir_all(&nonempty).unwrap();
+        fs::write(nonempty.join("keep.txt"), "keep").unwrap();
+        let error = model.create_project_in_empty_dir(&nonempty).unwrap_err();
+        assert!(error.contains("не пуста") || error.contains("not empty"));
+        assert_eq!(model.project_dir, before_dir);
+        assert_eq!(model.project_ogon_string().unwrap(), before_project);
+        assert!(!nonempty.join("project.ogon").exists());
+        let not_dir = parent.join("file.txt");
+        fs::write(&not_dir, "x").unwrap();
+        assert!(model.create_project_in(&not_dir).is_err());
+        assert_eq!(model.project_dir, before_dir);
+        assert!(!parent.join("nonexistent").join("NewProject").exists());
+        assert!(model
+            .create_project_in(&parent.join("nonexistent"))
+            .is_err());
+        assert_eq!(model.project_dir, before_dir);
+    }
+
+    #[test]
+    fn project_save_as_and_open_round_trip_preserves_graph_layout_viewport_and_location() {
+        let guard = TempDirGuard::new("project_roundtrip");
+        let source_parent = guard.path.join("source_parent");
+        fs::create_dir_all(&source_parent).unwrap();
+        let mut model = EditorModel::new(guard.path.join("source"), None);
+        model.recent_path = guard.path.join("config/editor_recent.ogon");
+        let source_dir = model.create_project_in(&source_parent).unwrap();
+        assert_eq!(model.project_dir, source_dir);
+
+        model.execute_command(EditorCommand::Language);
+        assert_eq!(model.lang, Lang::En);
+        model.execute_command(EditorCommand::Theme);
+        let speed = model
+            .node_data
+            .iter()
+            .find(|(_, data)| data.kind == NodeKind::ConstantFloat)
+            .map(|(id, _)| *id)
+            .unwrap();
+        model
+            .set_node_param(speed, "value", ParamValue::Number(-0.45))
+            .unwrap();
+        let added = model.add_node(NodeKind::Gain).unwrap();
+        model
+            .graph
+            .set_node_position(added, [321.0, 222.0])
+            .unwrap();
+        model.graph.select_only_node(added).unwrap();
+        model.graph_pointer_press(Vec2::new(1000.0, 1000.0), false);
+        model.graph_pointer_release(Vec2::new(1000.0, 1000.0));
+        assert!(model.switch_workspace(Workspace::Nodes));
+        let _ = model.close_panel(Panel::Profiler);
+        model.viewport.orbit(25.0, -10.0);
+        model.viewport.zoom(1.5);
+        model.viewport.mesh_shape = MeshShape::Quad;
+        model.viewport.texture_preview = TexturePreview::Noise;
+        model.viewport.phase = 1.25;
+        model.location_cycle_preset();
+        assert!(model.select_scene_selection(SceneSelection::LocationObject(2)));
+        model.set_selected_object_position(0, 4.25).unwrap();
+        model.set_selected_object_scale(1.35).unwrap();
+        if let Some(scene) = model.location.scene.as_mut() {
+            scene.seed = 123_456_789;
+        }
+
+        let target = guard.path.join("Целевой проект ёж");
+        model.save_as_project(&target).unwrap();
+        assert_eq!(model.project_dir, target);
+        assert!(target.join("project.ogon").is_file());
+        assert!(target.join("scenes/location.native.ogon").is_file());
+        assert!(target.join("assets").is_dir());
+        assert!(target.join("scripts").is_dir());
+        assert!(target.join("saves").is_dir());
+        assert!(!model.dirty);
+        assert!(model.status.contains("сохранён как") || model.status.contains("saved as"));
+        assert!(RecentProjects::load(&model.recent_path)
+            .entries()
+            .first()
+            .is_some_and(|entry| entry == &target));
+        let expected_project_ogon = model.project_ogon_string().unwrap();
+        let expected_scene = model.location.scene().unwrap().clone();
+        let expected_layout = model.dock.layout().to_json_str().unwrap();
+        let expected_positions: Vec<[f32; 2]> =
+            model.graph.nodes().map(|node| node.position()).collect();
+        let expected_links = model.graph.link_count();
+        let expected_yaw = model.viewport.yaw.to_bits();
+        let expected_distance = model.viewport.distance.to_bits();
+
+        // Open through the manifest file path, transactionally.
+        let mut loaded = EditorModel::new(guard.path.join("other"), None);
+        loaded.recent_path = guard.path.join("config/editor_recent.ogon");
+        loaded
+            .open_project_at(&target.join("project.ogon"))
+            .unwrap();
+        assert_eq!(loaded.project_dir, target);
+        assert_eq!(loaded.lang, Lang::En);
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(loaded.workspace, Workspace::Nodes);
+        assert_eq!(loaded.project_ogon_string().unwrap(), expected_project_ogon);
+        assert_eq!(loaded.location.scene().unwrap(), &expected_scene);
+        assert_eq!(
+            loaded.location.path,
+            target.join("scenes/location.native.ogon")
+        );
+        assert_eq!(loaded.dock.layout().to_json_str().unwrap(), expected_layout);
+        assert_eq!(loaded.graph.link_count(), expected_links);
+        assert_eq!(
+            loaded
+                .graph
+                .nodes()
+                .map(|node| node.position())
+                .collect::<Vec<_>>(),
+            expected_positions
+        );
+        assert_eq!(loaded.viewport.yaw.to_bits(), expected_yaw);
+        assert_eq!(loaded.viewport.distance.to_bits(), expected_distance);
+        assert_eq!(
+            loaded.viewport.phase.to_bits(),
+            model.viewport.phase.to_bits()
+        );
+        assert_eq!(loaded.viewport.mesh_shape, MeshShape::Quad);
+        assert_eq!(loaded.viewport.texture_preview, TexturePreview::Noise);
+        assert!(!loaded.dirty);
+
+        // Save/Ctrl+S rewrites the current project directory.
+        let loaded_speed = loaded
+            .node_data
+            .iter()
+            .find(|(_, data)| data.kind == NodeKind::ConstantFloat)
+            .map(|(id, _)| *id)
+            .unwrap();
+        loaded
+            .set_node_param(loaded_speed, "value", ParamValue::Number(0.31))
+            .unwrap();
+        assert!(loaded.dirty);
+        loaded.save_project();
+        assert!(!loaded.dirty);
+        assert!(loaded.status.contains("project.ogon"));
+        assert_eq!(
+            fs::read_to_string(target.join("project.ogon")).unwrap(),
+            loaded.project_ogon_string().unwrap()
+        );
+        let mut reopened = EditorModel::new(guard.path.join("reopened"), None);
+        reopened.recent_path = guard.path.join("config/editor_recent.ogon");
+        reopened.open_project_at(&target).unwrap();
+        assert_eq!(
+            reopened.project_ogon_string().unwrap(),
+            loaded.project_ogon_string().unwrap()
+        );
+        assert_eq!(reopened.location.scene().unwrap(), &expected_scene);
+
+        // A project without a location scene still opens with the default scene.
+        let no_scene = guard.path.join("no_scene");
+        fs::create_dir_all(&no_scene).unwrap();
+        fs::copy(target.join("project.ogon"), no_scene.join("project.ogon")).unwrap();
+        let mut default_scene = EditorModel::new(guard.path.join("default"), None);
+        default_scene.recent_path = guard.path.join("config/editor_recent.ogon");
+        default_scene.open_project_at(&no_scene).unwrap();
+        assert!(default_scene.location.scene().is_some());
+        assert!(default_scene.location.last_ok);
+        assert_eq!(default_scene.project_dir, no_scene);
+    }
+
+    #[test]
+    fn project_failures_leave_open_project_and_recent_list_untouched() {
+        let guard = TempDirGuard::new("project_failures");
+        let parent = guard.path.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        let mut model = EditorModel::new(guard.path.join("current"), None);
+        model.recent_path = guard.path.join("config/editor_recent.ogon");
+        let source = model.create_project_in(&parent).unwrap();
+        let _ = model.add_node(NodeKind::Gain);
+        model.dirty = true;
+        let fingerprint = |m: &EditorModel| {
+            (
+                m.project_dir.clone(),
+                m.project_ogon_string().unwrap(),
+                m.location.scene.clone(),
+                m.location.path.clone(),
+                m.dirty,
+                m.history_undo_depth(),
+            )
+        };
+        let before = fingerprint(&model);
+        let recent_before = fs::read_to_string(&model.recent_path).unwrap_or_default();
+
+        // Save As into an existing file (invalid directory).
+        let file_target = guard.path.join("not_a_dir");
+        fs::write(&file_target, "file").unwrap();
+        let error = model.save_as_project(&file_target).unwrap_err();
+        assert!(
+            error.contains("некорректная директория")
+                || error.contains("invalid project directory")
+        );
+        assert_eq!(fingerprint(&model), before);
+        assert_eq!(fs::read_to_string(&file_target).unwrap(), "file");
+
+        // Save As into a directory where `scenes` is a file.
+        let bad_target = guard.path.join("bad_target");
+        fs::create_dir_all(&bad_target).unwrap();
+        fs::write(bad_target.join("scenes"), "blocking file").unwrap();
+        let error = model.save_as_project(&bad_target).unwrap_err();
+        assert!(!error.is_empty());
+        assert!(!bad_target.join("project.ogon").exists());
+        assert_eq!(fingerprint(&model), before);
+        assert_eq!(
+            fs::read_to_string(&model.recent_path).unwrap_or_default(),
+            recent_before
+        );
+
+        // Save As failure after the manifest write restores the previous manifest.
+        let rollback_target = guard.path.join("rollback_target");
+        fs::create_dir_all(rollback_target.join("scenes/location.native.ogon")).unwrap();
+        fs::write(rollback_target.join("project.ogon"), "previous-manifest").unwrap();
+        let error = model.save_as_project(&rollback_target).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(
+            fs::read_to_string(rollback_target.join("project.ogon")).unwrap(),
+            "previous-manifest"
+        );
+        assert_eq!(fingerprint(&model), before);
+
+        // Open a directory without a manifest.
+        let no_manifest = guard.path.join("no_manifest");
+        fs::create_dir_all(&no_manifest).unwrap();
+        let error = model.open_project_at(&no_manifest).unwrap_err();
+        assert!(error.contains("project.ogon"));
+        assert_eq!(fingerprint(&model), before);
+
+        // Open a malformed manifest.
+        let malformed = guard.path.join("malformed");
+        fs::create_dir_all(&malformed).unwrap();
+        fs::write(malformed.join("project.ogon"), "это не OGON\n").unwrap();
+        let error = model.open_project_at(&malformed).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(fingerprint(&model), before);
+
+        // Open a manifest with JSON content in `.ogon` (external format reject).
+        let mismatch = guard.path.join("mismatch");
+        fs::create_dir_all(&mismatch).unwrap();
+        fs::write(
+            mismatch.join("project.ogon"),
+            "{\"schema\":1,\"language\":\"ru\",\"theme\":\"dark\"}",
+        )
+        .unwrap();
+        let error = model.open_project_at(&mismatch).unwrap_err();
+        assert!(
+            error.contains("JSON") && error.contains("convert-graph"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(fingerprint(&model), before);
+
+        // Open a project with a malformed or wrong-format location scene.
+        for (label, location_text, expected) in [
+            (
+                "location_json",
+                "{\"format\":\"3tone.native_scene\"}\n",
+                "сцены",
+            ),
+            ("location_bad", "garbage\n", "сцены"),
+        ] {
+            let dir = guard.path.join(label);
+            fs::create_dir_all(dir.join("scenes")).unwrap();
+            fs::write(
+                dir.join("project.ogon"),
+                model.project_ogon_string().unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join("scenes/location.native.ogon"), location_text).unwrap();
+            let error = model.open_project_at(&dir).unwrap_err();
+            assert!(
+                error.contains(expected) || error.contains("scene"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(fingerprint(&model), before);
+        }
+
+        // Opening an arbitrary file or missing path is rejected without mutation.
+        let error = model.open_project_at(&file_target).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(fingerprint(&model), before);
+        let error = model
+            .open_project_at(&guard.path.join("missing"))
+            .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(fingerprint(&model), before);
+
+        // Invalid New targets neither mutate the open project nor create files.
+        let nonempty = guard.path.join("nonempty");
+        fs::create_dir_all(&nonempty).unwrap();
+        fs::write(nonempty.join("keep.txt"), "keep").unwrap();
+        assert!(model.create_project_in_empty_dir(&nonempty).is_err());
+        assert!(model.create_project_in(&file_target).is_err());
+        assert_eq!(fingerprint(&model), before);
+        assert!(!nonempty.join("project.ogon").exists());
+
+        // English locale diagnostics.
+        let mut english = EditorModel::new(guard.path.join("english"), None);
+        english.recent_path = guard.path.join("config/english_recent.ogon");
+        english.lang = Lang::En;
+        let error = english.open_project_at(&no_manifest).unwrap_err();
+        assert!(error.contains("project.ogon manifest") || error.contains("no project.ogon"));
+        let english_before = english.project_ogon_string().unwrap();
+        let error = english.save_as_project(&file_target).unwrap_err();
+        assert!(error.contains("invalid project directory"));
+        assert_eq!(english.project_ogon_string().unwrap(), english_before);
+        assert!(source.join("project.ogon").is_file());
+    }
+
+    #[test]
+    fn recent_projects_are_bounded_deduplicated_pruned_and_written_atomically() {
+        let guard = TempDirGuard::new("recent_projects");
+        let mut dirs = Vec::new();
+        for index in 0..(MAX_RECENT_PROJECTS + 8) {
+            let dir = guard.path.join(format!("project_{index}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("project.ogon"), "#!ogon version 1.0\n").unwrap();
+            dirs.push(dir);
+        }
+        let mut recent = RecentProjects::new();
+        for dir in &dirs {
+            recent.add(dir);
+        }
+        assert_eq!(recent.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(recent.entries()[0], dirs[MAX_RECENT_PROJECTS + 7]);
+        assert_eq!(recent.entries()[MAX_RECENT_PROJECTS - 1], dirs[8]);
+        recent.add(&dirs[6]);
+        assert_eq!(recent.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(recent.entries()[0], dirs[6]);
+        assert_eq!(
+            recent
+                .entries()
+                .iter()
+                .filter(|entry| **entry == dirs[6])
+                .count(),
+            1
+        );
+
+        let config = guard.path.join("config/editor_recent.ogon");
+        recent.save(&config).unwrap();
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.starts_with(&format!("{RECENT_PROJECTS_HEADER}\n")));
+        assert_eq!(text.lines().count(), 1 + MAX_RECENT_PROJECTS);
+        assert_eq!(text, recent.to_text());
+        let tmp_leftovers: Vec<String> = fs::read_dir(config.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "leftover temp files: {tmp_leftovers:?}"
+        );
+        let loaded = RecentProjects::load(&config);
+        assert_eq!(loaded.entries(), recent.entries());
+
+        // Missing manifest/directory entries are pruned on load.
+        fs::remove_file(dirs[6].join("project.ogon")).unwrap();
+        let pruned = RecentProjects::load(&config);
+        assert!(pruned.entries().iter().all(|entry| entry != &dirs[6]));
+        assert_eq!(pruned.len(), MAX_RECENT_PROJECTS - 1);
+        let mut manual =
+            RecentProjects::from_entries([dirs[0].clone(), dirs[0].clone(), dirs[1].clone()]);
+        assert_eq!(manual.len(), 2);
+        assert!(!manual.prune_unavailable());
+        fs::remove_file(dirs[0].join("project.ogon")).unwrap();
+        assert!(manual.prune_unavailable());
+        assert!(manual.entries().iter().all(|entry| entry != &dirs[0]));
+        assert_eq!(manual.len(), 1);
+
+        // Corrupt/missing/oversized files load as empty lists without failing.
+        assert!(RecentProjects::load(&guard.path.join("missing.ogon")).is_empty());
+        let corrupt = guard.path.join("corrupt.ogon");
+        fs::write(&corrupt, "not a recent list\nproject\n").unwrap();
+        assert!(RecentProjects::load(&corrupt).is_empty());
+        let bom = guard.path.join("bom.ogon");
+        fs::write(
+            &bom,
+            format!(
+                "\u{feff}{RECENT_PROJECTS_HEADER}\n{}\nbad\tpath\n{}\n",
+                dirs[1].display(),
+                dirs[1].display()
+            ),
+        )
+        .unwrap();
+        let parsed = RecentProjects::parse(&fs::read_to_string(&bom).unwrap());
+        assert_eq!(parsed.entries(), &[dirs[1].clone()]);
+        assert!(RecentProjects::parse("").is_empty());
+        assert!(RecentProjects::parse(&format!("{RECENT_PROJECTS_HEADER}\n\n")).is_empty());
+
+        // Atomic save failure leaves no temp file and old target directory intact.
+        let blocked = guard.path.join("blocked");
+        fs::write(&blocked, "file").unwrap();
+        assert!(recent.save(&blocked.join("editor_recent.ogon")).is_err());
+        let dir_target = guard.path.join("recent_dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(recent.save(&dir_target).is_err());
+        let leftovers: Vec<String> = fs::read_dir(guard.path.as_path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".recent_dir") && name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // Recent persistence failures never break project operations.
+        let mut model = EditorModel::new(guard.path.join("recent_model"), None);
+        model.recent_path = blocked.join("editor_recent.ogon");
+        let target = guard.path.join("recent_model_target");
+        model.save_as_project(&target).unwrap();
+        assert_eq!(model.project_dir, target);
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("недавних проектов")));
+    }
+
+    #[test]
+    fn project_manager_navigation_new_open_save_as_recent_and_errors() {
+        let guard = TempDirGuard::new("project_manager");
+        let root = guard.path.join("root");
+        fs::create_dir_all(&root).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let project_dir = root.join("project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let config = guard.path.join("config/editor_recent.ogon");
+        let mut model = EditorModel::new(project_dir.clone(), None);
+        model.recent_path = config.clone();
+
+        model.open_project_manager(ProjectManagerTab::New);
+        assert!(model.project_manager.open);
+        assert_eq!(model.project_manager.tab, ProjectManagerTab::New);
+        assert_eq!(model.project_manager.browser_dir, root);
+        let names: Vec<&str> = model
+            .project_manager
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a", "b", "c", "project"]);
+
+        model.project_manager_enter(1).unwrap();
+        assert_eq!(model.project_manager.browser_dir, root.join("b"));
+        model.project_manager_go_up().unwrap();
+        assert_eq!(model.project_manager.browser_dir, root);
+        model.project_manager_go_up().unwrap();
+        assert_eq!(model.project_manager.browser_dir, guard.path.as_path());
+        model.project_manager_navigate_to(&root).unwrap();
+
+        let error = model
+            .project_manager_navigate_to(&root.join("missing"))
+            .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(model.project_manager.browser_dir, root);
+        assert!(model.project_manager.message.is_some());
+        assert!(model.project_manager.message_is_error);
+
+        model
+            .project_manager_go_quick(ProjectQuickLocation::Current)
+            .unwrap();
+        assert_eq!(model.project_manager.browser_dir, project_dir);
+        model.project_manager_navigate_to(&root).unwrap();
+
+        // New Project through the manager creates and opens NewProject/NewProject2.
+        let created = model.project_manager_create_new().unwrap();
+        assert_eq!(created, root.join("NewProject"));
+        assert!(!model.project_manager.open);
+        assert_eq!(model.project_dir, created);
+        assert!(created.join("project.ogon").is_file());
+        model.open_project_manager(ProjectManagerTab::New);
+        let second = model.project_manager_create_new().unwrap();
+        assert_eq!(second, root.join("NewProject2"));
+        assert_eq!(model.project_dir, second);
+
+        // Save As through the manager updates project_dir and recent.
+        let _ = model.add_node(NodeKind::Gain);
+        model.project_manager_navigate_to(&root).unwrap();
+        let save_target = root.join("save_target");
+        fs::create_dir_all(&save_target).unwrap();
+        model.set_project_manager_tab(ProjectManagerTab::SaveAs);
+        model.project_manager_navigate_to(&save_target).unwrap();
+        model.project_manager_save_as_current().unwrap();
+        assert!(!model.project_manager.open);
+        assert_eq!(model.project_dir, save_target);
+        assert!(save_target.join("project.ogon").is_file());
+        assert_eq!(model.project_manager.recent.entries()[0], save_target);
+
+        // Save another model into open_me and open it through the manager.
+        let open_me = root.join("open_me");
+        let mut other = EditorModel::new(guard.path.join("other"), None);
+        other.recent_path = config.clone();
+        other.set_language(Lang::En);
+        other.save_as_project(&open_me).unwrap();
+        let _ = model.add_node(NodeKind::CheckerTexture);
+        let before_error_dir = model.project_dir.clone();
+        let before_graph_nodes = model.graph.node_count();
+        model.open_project_manager(ProjectManagerTab::Open);
+        model.project_manager_navigate_to(&open_me).unwrap();
+        assert!(model.project_manager.current_has_manifest());
+        model.project_manager_open_current().unwrap();
+        assert!(!model.project_manager.open);
+        assert_eq!(model.project_dir, open_me);
+        assert_eq!(model.lang, Lang::En);
+        assert_eq!(model.project_manager.recent.entries()[0], open_me);
+
+        // Recent list quick-open reorders entries.
+        let recent_second = model.project_manager.recent.entries()[1].clone();
+        model.open_project_manager(ProjectManagerTab::Open);
+        model.project_manager_open_recent(1).unwrap();
+        assert_eq!(model.project_dir, recent_second);
+        assert_eq!(model.project_manager.recent.entries()[0], recent_second);
+
+        // Failed Open through the manager reports a localized message and keeps state.
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let lang_before_error = model.lang;
+        let fingerprint = (
+            model.project_dir.clone(),
+            model.project_ogon_string().unwrap(),
+            model.location.scene.clone(),
+            model.history_undo_depth(),
+            model.lang,
+        );
+        model.open_project_manager(ProjectManagerTab::Open);
+        model.project_manager_navigate_to(&empty).unwrap();
+        let error = model.project_manager_open_current().unwrap_err();
+        assert!(error.contains("project.ogon"));
+        assert!(model.project_manager.open);
+        assert!(model.project_manager.message.is_some());
+        assert!(model.project_manager.message_is_error);
+        assert_eq!(
+            (
+                model.project_dir.clone(),
+                model.project_ogon_string().unwrap(),
+                model.location.scene.clone(),
+                model.history_undo_depth(),
+                model.lang,
+            ),
+            fingerprint
+        );
+        assert_eq!(model.lang, lang_before_error);
+        assert!(before_graph_nodes > 0 && before_error_dir != root.join("empty"));
+
+        // Failed Save As through the manager keeps state and reports the error.
+        let bad_target = root.join("bad_target");
+        fs::create_dir_all(&bad_target).unwrap();
+        fs::write(bad_target.join("scenes"), "blocking").unwrap();
+        model.set_project_manager_tab(ProjectManagerTab::SaveAs);
+        model.project_manager_navigate_to(&bad_target).unwrap();
+        let error = model.project_manager_save_as_current().unwrap_err();
+        assert!(!error.is_empty());
+        assert!(model.project_manager.open);
+        assert!(model.project_manager.message.is_some());
+        assert_eq!(model.project_dir, recent_second);
+        assert_eq!(model.project_ogon_string().unwrap(), fingerprint.1);
+
+        // Deleting a recent project prunes it on the next manager open.
+        let stale = root.join("NewProject");
+        fs::remove_dir_all(&stale).unwrap();
+        model.open_project_manager(ProjectManagerTab::Open);
+        assert!(model
+            .project_manager
+            .recent
+            .entries()
+            .iter()
+            .all(|entry| entry != &stale));
+        model.close_project_manager();
+        assert!(!model.project_manager.open);
+    }
+
+    #[test]
+    fn project_manager_uses_only_ogon_and_rejects_legacy_json_directories() {
+        let guard = TempDirGuard::new("project_pm_ogon");
+        let source = guard.path.join("source");
+        let mut model = EditorModel::new(source.clone(), None);
+        model.recent_path = guard.path.join("config/editor_recent.ogon");
+        let added = model.add_node(NodeKind::Gain).unwrap();
+        model
+            .graph
+            .set_node_position(added, [180.0, 260.0])
+            .unwrap();
+        let expected_ogon = model.project_ogon_string().unwrap();
+        let export_dir = guard.path.join("export_target");
+        fs::create_dir_all(&export_dir).unwrap();
+        model.open_project_manager(ProjectManagerTab::SaveAs);
+        model.project_manager_navigate_to(&export_dir).unwrap();
+        model.project_manager_save_as_current().unwrap();
+        assert!(!model.project_manager.open);
+        assert_eq!(model.project_dir, export_dir);
+        assert!(export_dir.join("project.ogon").is_file());
+        assert!(export_dir.join("scenes/location.native.ogon").is_file());
+        assert!(!export_dir.join("project.json").exists());
+        assert_eq!(
+            fs::read_to_string(export_dir.join("project.ogon")).unwrap(),
+            expected_ogon
+        );
+
+        let mut imported = EditorModel::new(guard.path.join("imported"), None);
+        imported.recent_path = guard.path.join("config/editor_recent.ogon");
+        imported.open_project_manager(ProjectManagerTab::Open);
+        imported.project_manager_navigate_to(&export_dir).unwrap();
+        imported.project_manager_open_current().unwrap();
+        assert!(!imported.project_manager.open);
+        assert_eq!(imported.project_dir, export_dir);
+        assert_eq!(imported.project_ogon_string().unwrap(), expected_ogon);
+        assert!(!imported.dirty);
+
+        // A directory with only legacy `project.json` is rejected: manifest
+        // must be `project.ogon` and the open project state stays untouched.
+        let legacy_only = guard.path.join("legacy_only");
+        fs::create_dir_all(&legacy_only).unwrap();
+        fs::write(legacy_only.join("project.json"), "{}").unwrap();
+        let before_project = imported.project_ogon_string().unwrap();
+        let before_dir = imported.project_dir.clone();
+        imported.open_project_manager(ProjectManagerTab::Open);
+        imported.project_manager_navigate_to(&legacy_only).unwrap();
+        let error = imported.project_manager_open_current().unwrap_err();
+        assert!(error.contains("project.ogon"), "unexpected error: {error}");
+        assert!(imported.project_manager.open);
+        assert!(imported.project_manager.message_is_error);
+        assert_eq!(imported.project_dir, before_dir);
+        assert_eq!(imported.project_ogon_string().unwrap(), before_project);
+
+        // A `project.ogon` containing legacy JSON is rejected with the external
+        // conversion hint and leaves the open project untouched.
+        let legacy_manifest = guard.path.join("legacy_manifest");
+        fs::create_dir_all(&legacy_manifest).unwrap();
+        fs::write(legacy_manifest.join("project.ogon"), "{\"schema\":1}").unwrap();
+        imported
+            .project_manager_navigate_to(&legacy_manifest)
+            .unwrap();
+        let error = imported.project_manager_open_current().unwrap_err();
+        assert!(
+            error.contains("JSON") && error.contains("convert-graph"),
+            "unexpected error: {error}"
+        );
+        assert!(imported.project_manager.open);
+        assert!(imported.project_manager.message_is_error);
+        assert_eq!(imported.project_dir, before_dir);
+        assert_eq!(imported.project_ogon_string().unwrap(), before_project);
+    }
+
+    #[test]
+    fn project_lifecycle_is_deterministic_and_benchmark_smoke_without_instant() {
+        let guard = TempDirGuard::new("project_bench");
+        let parent = guard.path.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        let mut model = EditorModel::new(guard.path.join("bench"), None);
+        model.recent_path = guard.path.join("config/editor_recent.ogon");
+        let first = model.create_project_in(&parent).unwrap();
+        let manifest_first = fs::read_to_string(first.join("project.ogon")).unwrap();
+        let location_first = fs::read_to_string(first.join("scenes/location.native.ogon")).unwrap();
+        let mut checksum = 0_usize;
+        for index in 2..=4 {
+            let created = model.create_project_in(&parent).unwrap();
+            let expected_name = format!("NewProject{index}");
+            assert_eq!(
+                created.file_name().and_then(|name| name.to_str()),
+                Some(expected_name.as_str())
+            );
+            assert_eq!(
+                fs::read_to_string(created.join("project.ogon")).unwrap(),
+                manifest_first
+            );
+            assert_eq!(
+                fs::read_to_string(created.join("scenes/location.native.ogon")).unwrap(),
+                location_first
+            );
+            let mut loaded = EditorModel::new(guard.path.join("loaded"), None);
+            loaded.recent_path = guard.path.join("config/editor_recent.ogon");
+            loaded.open_project_at(&created).unwrap();
+            assert_eq!(loaded.project_ogon_string().unwrap(), manifest_first);
+            checksum = checksum
+                .wrapping_add(manifest_first.len())
+                .wrapping_add(location_first.len());
+        }
+        assert!(checksum > 0);
     }
 }

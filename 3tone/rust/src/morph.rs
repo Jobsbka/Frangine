@@ -4,13 +4,13 @@ use crate::assets::MeshAsset;
 use crate::json::{JsonError, Value as JsonValue};
 
 /// Maximum number of morph targets in one asset.
-pub const MAX_MORPH_TARGETS: usize = 64;
+pub const MAX_MORPH_TARGETS: usize = 256;
 /// Maximum byte length of a morph target name.
-pub const MAX_MORPH_NAME_BYTES: usize = 64;
+pub const MAX_MORPH_NAME_BYTES: usize = 128;
 /// Maximum number of vertices supported by a morph asset.
-pub const MAX_MORPH_VERTICES: usize = 100_000;
+pub const MAX_MORPH_VERTICES: usize = 1_500_000;
 /// Maximum sparse delta entries in one morph target.
-pub const MAX_SPARSE_DELTAS_PER_TARGET: usize = 100_000;
+pub const MAX_SPARSE_DELTAS_PER_TARGET: usize = 1_500_000;
 /// Minimum allowed morph weight.
 pub const MORPH_WEIGHT_MIN: f32 = -2.0;
 /// Maximum allowed morph weight.
@@ -1404,4 +1404,49 @@ fn cpu_gpu_parity_via_headless_vertex_update() {
         .update_skinned_mesh_vertices(mesh_h, &[[0.0, 0.0, 0.0]], inst.normals())
         .unwrap_err();
     assert!(err.contains("positions"));
+}
+
+#[test]
+fn limits_updated_boundaries_without_large_allocations() {
+    // Name length: exactly max passes, max+1 fails.
+    let name_max = "n".repeat(MAX_MORPH_NAME_BYTES);
+    let t = MorphTarget::dense(name_max, vec![[0.0, 0.0, 0.0]], None, None).unwrap();
+    assert_eq!(t.name.len(), MAX_MORPH_NAME_BYTES);
+    let name_too_long = "n".repeat(MAX_MORPH_NAME_BYTES + 1);
+    let err = MorphTarget::dense(name_too_long, vec![[0.0, 0.0, 0.0]], None, None).unwrap_err();
+    assert!(matches!(err, MorphError::InvalidName));
+
+    // Vertex count limit: max+1 rejected at asset validation (no giant allocation).
+    let err = MorphAsset::new(MAX_MORPH_VERTICES + 1, vec![]).unwrap_err();
+    assert!(matches!(
+        err,
+        MorphError::TooManyVertices {
+            count,
+            max: MAX_MORPH_VERTICES
+        } if count == MAX_MORPH_VERTICES + 1
+    ));
+
+    // Target count limit: max+1 rejected.
+    let target = MorphTarget::dense("t0", vec![[0.0, 0.0, 0.0]], None, None).unwrap();
+    let mut targets = Vec::new();
+    for i in 0..=MAX_MORPH_TARGETS {
+        let mut t = target.clone();
+        t.name = format!("t{i}");
+        targets.push(t);
+    }
+    let err = MorphAsset::new(1, targets).unwrap_err();
+    assert!(matches!(
+        err,
+        MorphError::TooManyTargets {
+            count,
+            max: MAX_MORPH_TARGETS
+        } if count > MAX_MORPH_TARGETS
+    ));
+
+    // Sparse delta count limit is enforced by constant (max+1 would require
+    // materializing >1.5M entries; boundary is validated via cheap count-only checks above).
+    assert_eq!(MAX_SPARSE_DELTAS_PER_TARGET, 1_500_000);
+    assert_eq!(MAX_MORPH_VERTICES, 1_500_000);
+    assert_eq!(MAX_MORPH_TARGETS, 256);
+    assert_eq!(MAX_MORPH_NAME_BYTES, 128);
 }

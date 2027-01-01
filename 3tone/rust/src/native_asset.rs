@@ -71,7 +71,7 @@ pub const MAX_NATIVE_INDICES: usize = 8_000_000;
 /// Maximum number of skeleton joints in one native skeleton.
 pub const MAX_NATIVE_JOINTS: usize = MAX_JOINTS;
 /// Maximum number of animations in one native asset.
-pub const MAX_NATIVE_ANIMATIONS: usize = 64;
+pub const MAX_NATIVE_ANIMATIONS: usize = 512;
 /// Maximum number of tracks in one native animation.
 pub const MAX_NATIVE_TRACKS: usize = MAX_TRACKS;
 /// Maximum number of keys in one native animation track.
@@ -79,19 +79,19 @@ pub const MAX_NATIVE_KEYS_PER_TRACK: usize = MAX_KEYS_PER_TRACK;
 /// Maximum number of event markers in one native animation.
 pub const MAX_NATIVE_EVENTS: usize = MAX_KEYS_PER_TRACK;
 /// Maximum number of materials in one native asset.
-pub const MAX_NATIVE_MATERIALS: usize = 256;
+pub const MAX_NATIVE_MATERIALS: usize = 1024;
 /// Maximum number of submesh ranges in one native mesh.
-pub const MAX_NATIVE_SUBMESHES: usize = 1_024;
+pub const MAX_NATIVE_SUBMESHES: usize = 4_096;
 /// Maximum number of metadata entries in one native asset.
-pub const MAX_NATIVE_METADATA_ENTRIES: usize = 256;
+pub const MAX_NATIVE_METADATA_ENTRIES: usize = 1_024;
 /// Maximum number of parameters on one native material.
-pub const MAX_NATIVE_MATERIAL_PARAMETERS: usize = 64;
+pub const MAX_NATIVE_MATERIAL_PARAMETERS: usize = 256;
 /// Maximum number of texture bindings on one native material.
-pub const MAX_NATIVE_MATERIAL_TEXTURES: usize = 32;
+pub const MAX_NATIVE_MATERIAL_TEXTURES: usize = 64;
 /// Maximum length of IDs, names, and identifiers in Unicode scalar values.
-pub const MAX_NATIVE_STRING_LEN: usize = 128;
+pub const MAX_NATIVE_STRING_LEN: usize = 256;
 /// Maximum length of metadata values in Unicode scalar values.
-pub const MAX_NATIVE_METADATA_VALUE_LEN: usize = 512;
+pub const MAX_NATIVE_METADATA_VALUE_LEN: usize = 2_048;
 /// Maximum number of JSON values accepted in one native asset document.
 pub const MAX_NATIVE_JSON_ELEMENTS: usize = 32_000_000;
 
@@ -1952,6 +1952,184 @@ impl NativeAsset {
         asset.validate()?;
         Ok(asset)
     }
+
+    // -----------------------------------------------------------------------
+    // OGON bridge (NativeAsset <-> OGON)
+    // -----------------------------------------------------------------------
+
+    /// Serializes this asset to a deterministic OGON document.
+    pub fn to_ogon(&self) -> Result<crate::ogon::OgonDocument, OgonAssetError> {
+        self.validate()
+            .map_err(|error| OgonAssetError::Asset(error.to_string()))?;
+        to_ogon_document(self)
+    }
+
+    /// Serializes this asset to a canonical OGON text.
+    pub fn to_ogon_string(&self) -> Result<String, OgonAssetError> {
+        let doc = self.to_ogon()?;
+        doc.to_ogon().map_err(OgonAssetError::from)
+    }
+
+    /// Parses a validated asset from an OGON document.
+    pub fn from_ogon(doc: &crate::ogon::OgonDocument) -> Result<Self, OgonAssetError> {
+        validate_asset_ogon_metadata(doc)?;
+        let parts = collect_asset_parts(doc)?;
+        build_native_asset_from_parts(parts)
+    }
+
+    /// Parses a validated asset from an OGON string.
+    pub fn from_ogon_str(source: &str) -> Result<Self, OgonAssetError> {
+        let doc = crate::ogon::OgonDocument::parse(source).map_err(OgonAssetError::from)?;
+        Self::from_ogon(&doc)
+    }
+}
+/// Format identifier for the OGON representation of a native asset.
+pub const ASSET_OGON_FORMAT: &str = "3tone.native_asset.ogon";
+/// Schema identifier for the OGON representation of a native asset.
+pub const ASSET_OGON_SCHEMA: &str = "3tone.native_asset.ogon";
+/// Schema version for the OGON representation of a native asset.
+pub const ASSET_OGON_SCHEMA_VERSION: u64 = 1;
+
+/// Typed error for the `NativeAsset` <-> OGON bridge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OgonAssetError {
+    /// OGON parser/serializer/model error.
+    Ogon(String),
+    /// Invalid document format or metadata.
+    InvalidFormat(String),
+    /// Unsupported format or schema version.
+    UnsupportedVersion(String),
+    /// Missing required node or field.
+    MissingField(String),
+    /// Wrong value type or shape.
+    WrongType(String),
+    /// Duplicate identifier.
+    DuplicateId(String),
+    /// Invalid value.
+    InvalidValue(String),
+    /// Invalid reference between entities.
+    InvalidReference(String),
+    /// Asset validation failed.
+    Asset(String),
+}
+
+impl fmt::Display for OgonAssetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ogon(reason) => write!(f, "ошибка OGON ассета: {reason}"),
+            Self::InvalidFormat(reason) => write!(f, "недопустимый формат OGON ассета: {reason}"),
+            Self::UnsupportedVersion(reason) => {
+                write!(f, "неподдерживаемая версия OGON ассета: {reason}")
+            }
+            Self::MissingField(reason) => write!(f, "отсутствует поле OGON ассета: {reason}"),
+            Self::WrongType(reason) => write!(f, "неверный тип OGON ассета: {reason}"),
+            Self::DuplicateId(reason) => {
+                write!(f, "повторяющийся идентификатор OGON ассета: {reason}")
+            }
+            Self::InvalidValue(reason) => write!(f, "недопустимое значение OGON ассета: {reason}"),
+            Self::InvalidReference(reason) => write!(f, "битая ссылка OGON ассета: {reason}"),
+            Self::Asset(reason) => write!(f, "ошибка валидации ассета OGON: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for OgonAssetError {}
+
+impl From<crate::ogon::OgonError> for OgonAssetError {
+    fn from(error: crate::ogon::OgonError) -> Self {
+        Self::Ogon(error.to_string())
+    }
+}
+
+impl From<NativeAssetError> for OgonAssetError {
+    fn from(error: NativeAssetError) -> Self {
+        Self::Asset(error.to_string())
+    }
+}
+
+fn json_to_ogon_value(value: &Json) -> crate::ogon::OgonValue {
+    match value {
+        Json::Null => crate::ogon::OgonValue::Null,
+        Json::Bool(flag) => crate::ogon::OgonValue::Bool(*flag),
+        Json::Number(number) => {
+            if number.is_finite()
+                && *number == (*number as i64) as f64
+                && *number >= i64::MIN as f64
+                && *number <= i64::MAX as f64
+            {
+                crate::ogon::OgonValue::Int(*number as i64)
+            } else {
+                crate::ogon::OgonValue::Float(*number)
+            }
+        }
+        Json::String(text) => crate::ogon::OgonValue::String(text.clone()),
+        Json::Array(items) => {
+            crate::ogon::OgonValue::Array(items.iter().map(json_to_ogon_value).collect())
+        }
+        Json::Object(entries) => {
+            let mut map = std::collections::BTreeMap::new();
+            for (key, item) in entries {
+                map.insert(key.clone(), json_to_ogon_value(item));
+            }
+            crate::ogon::OgonValue::Object(map)
+        }
+    }
+}
+
+fn ogon_value_to_json(value: &crate::ogon::OgonValue) -> Result<Json, OgonAssetError> {
+    match value {
+        crate::ogon::OgonValue::Null => Ok(Json::Null),
+        crate::ogon::OgonValue::Bool(flag) => Ok(Json::Bool(*flag)),
+        crate::ogon::OgonValue::Int(number) => Ok(Json::Number(*number as f64)),
+        crate::ogon::OgonValue::Float(number) => {
+            if !number.is_finite() {
+                return Err(OgonAssetError::InvalidValue(
+                    "нечисловое значение (NaN/Inf) в OGON".to_owned(),
+                ));
+            }
+            Ok(Json::Number(*number))
+        }
+        crate::ogon::OgonValue::String(text) => Ok(Json::String(text.clone())),
+        crate::ogon::OgonValue::Ref(_) | crate::ogon::OgonValue::Base64(_) => {
+            Err(OgonAssetError::WrongType(
+                "ссылка/ref или base64 не поддерживается в ассете OGON".to_owned(),
+            ))
+        }
+        crate::ogon::OgonValue::Array(items) => {
+            let mut result = Vec::with_capacity(items.len());
+            for item in items {
+                result.push(ogon_value_to_json(item)?);
+            }
+            Ok(Json::Array(result))
+        }
+        crate::ogon::OgonValue::Object(entries) => {
+            let mut result = Vec::with_capacity(entries.len());
+            for (key, item) in entries {
+                result.push((key.clone(), ogon_value_to_json(item)?));
+            }
+            Ok(Json::Object(result))
+        }
+    }
+}
+
+fn ogon_expect_string(
+    value: &crate::ogon::OgonValue,
+    path: &str,
+) -> Result<String, OgonAssetError> {
+    match value {
+        crate::ogon::OgonValue::String(text) => Ok(text.clone()),
+        _ => Err(OgonAssetError::WrongType(format!(
+            "{path}: ожидается строка"
+        ))),
+    }
+}
+
+fn ogon_value_as_i64(value: &crate::ogon::OgonValue) -> Option<i64> {
+    match value {
+        crate::ogon::OgonValue::Int(number) => Some(*number),
+        crate::ogon::OgonValue::Float(number) if number.is_finite() => Some(*number as i64),
+        _ => None,
+    }
 }
 
 /// Convert FBX animation stacks into native animations.
@@ -3042,6 +3220,94 @@ mod tests {
         mesh: MeshAsset,
         skeleton: SkeletonAsset,
         clip: AnimationClip,
+    }
+
+    #[test]
+    fn updated_limits_boundaries_symbolic() {
+        // String/id length: max passes, max+1 fails.
+        let max_name = "n".repeat(MAX_NATIVE_STRING_LEN);
+        let asset = NativeAsset::new("id-ok", max_name.as_str()).unwrap();
+        assert_eq!(asset.name.len(), MAX_NATIVE_STRING_LEN);
+        assert!(NativeAsset::new("x".repeat(MAX_NATIVE_STRING_LEN + 1), "name").is_err());
+
+        // Metadata value length: max passes, max+1 fails.
+        let mut meta_ok = NativeAsset::new("id", "name").unwrap();
+        let max_value = "v".repeat(MAX_NATIVE_METADATA_VALUE_LEN);
+        meta_ok.metadata.insert("k".to_owned(), max_value.clone());
+        meta_ok.validate().unwrap();
+        assert_eq!(
+            meta_ok.metadata.get("k").map(String::len),
+            Some(MAX_NATIVE_METADATA_VALUE_LEN)
+        );
+        let mut meta_bad = NativeAsset::new("id", "name").unwrap();
+        meta_bad.metadata.insert(
+            "k".to_owned(),
+            "v".repeat(MAX_NATIVE_METADATA_VALUE_LEN + 1),
+        );
+        let err = meta_bad.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            NativeAssetError::InvalidValue { ref path, .. } if path == "metadata.k"
+        ));
+
+        // Metadata entries limit: max+1 fails.
+        let mut meta_many = NativeAsset::new("id", "name").unwrap();
+        for i in 0..=MAX_NATIVE_METADATA_ENTRIES {
+            meta_many.metadata.insert(format!("k{i}"), "v".to_owned());
+        }
+        let err = meta_many.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            NativeAssetError::LimitExceeded {
+                what: "metadata entries",
+                ..
+            }
+        ));
+
+        // Material params/textures limits.
+        let mut mat = NativeMaterial {
+            id: "m".to_owned(),
+            name: "mat".to_owned(),
+            shader: None,
+            parameters: BTreeMap::new(),
+            textures: BTreeMap::new(),
+        };
+        for i in 0..MAX_NATIVE_MATERIAL_PARAMETERS {
+            mat.parameters.insert(format!("p{i}"), 1.0);
+        }
+        mat.validate().unwrap();
+        mat.parameters.insert("p_over".to_owned(), 1.0);
+        assert!(matches!(
+            mat.validate().unwrap_err(),
+            NativeAssetError::LimitExceeded {
+                what: "material parameters",
+                ..
+            }
+        ));
+        mat.parameters.remove("p_over");
+
+        for i in 0..MAX_NATIVE_MATERIAL_TEXTURES {
+            mat.textures.insert(format!("t{i}"), format!("tex{i}"));
+        }
+        mat.validate().unwrap();
+        mat.textures.insert("t_over".to_owned(), "tex".to_owned());
+        assert!(matches!(
+            mat.validate().unwrap_err(),
+            NativeAssetError::LimitExceeded {
+                what: "material textures",
+                ..
+            }
+        ));
+
+        // Constants raised as specified.
+        assert_eq!(MAX_NATIVE_ANIMATIONS, 512);
+        assert_eq!(MAX_NATIVE_MATERIALS, 1_024);
+        assert_eq!(MAX_NATIVE_SUBMESHES, 4_096);
+        assert_eq!(MAX_NATIVE_METADATA_ENTRIES, 1_024);
+        assert_eq!(MAX_NATIVE_MATERIAL_PARAMETERS, 256);
+        assert_eq!(MAX_NATIVE_MATERIAL_TEXTURES, 64);
+        assert_eq!(MAX_NATIVE_STRING_LEN, 256);
+        assert_eq!(MAX_NATIVE_METADATA_VALUE_LEN, 2_048);
     }
 
     fn identity_joint(name: &str) -> NativeJoint {
@@ -4457,4 +4723,531 @@ mod tests {
         );
         assert_eq!(asset.to_skeleton().expect("skeleton"), rig.skeleton);
     }
+}
+#[derive(Default)]
+struct AssetParts {
+    asset_found: bool,
+    id: Option<String>,
+    name: Option<String>,
+    units: Option<NativeUnits>,
+    axes: Option<NativeAxes>,
+    metadata: Option<BTreeMap<String, String>>,
+    materials: Vec<NativeMaterial>,
+    mesh: Option<NativeMesh>,
+    submeshes: Vec<(usize, NativeSubmesh)>,
+    skeleton_found: bool,
+    skeleton_id: Option<String>,
+    joints: Vec<(usize, NativeJoint)>,
+    skin: Option<NativeSkin>,
+    animations: Vec<(usize, NativeAnimation)>,
+}
+
+fn to_ogon_document(asset: &NativeAsset) -> Result<crate::ogon::OgonDocument, OgonAssetError> {
+    let mut doc = crate::ogon::OgonDocument::new();
+    doc.metadata.version = Some("1.0".to_owned());
+    doc.metadata
+        .custom
+        .insert("format".to_owned(), ASSET_OGON_FORMAT.to_owned());
+    doc.metadata
+        .custom
+        .insert("schema".to_owned(), ASSET_OGON_SCHEMA.to_owned());
+    doc.metadata.custom.insert(
+        "schema_version".to_owned(),
+        ASSET_OGON_SCHEMA_VERSION.to_string(),
+    );
+    add_native_asset_node(&mut doc, asset)?;
+    add_material_nodes(&mut doc, asset)?;
+    add_mesh_nodes(&mut doc, asset)?;
+    add_skeleton_nodes(&mut doc, asset)?;
+    add_skin_node(&mut doc, asset)?;
+    add_animation_nodes(&mut doc, asset)?;
+    Ok(doc)
+}
+
+fn add_native_asset_node(
+    doc: &mut crate::ogon::OgonDocument,
+    asset: &NativeAsset,
+) -> Result<(), OgonAssetError> {
+    let mut asset_node = crate::ogon::OgonNode::new("NativeAsset", "asset");
+    asset_node.attributes.insert(
+        "id".to_owned(),
+        crate::ogon::OgonValue::String(asset.id.clone()),
+    );
+    asset_node.attributes.insert(
+        "name".to_owned(),
+        crate::ogon::OgonValue::String(asset.name.clone()),
+    );
+    let mut units_map = BTreeMap::new();
+    units_map.insert(
+        "meters_per_unit".to_owned(),
+        crate::ogon::OgonValue::Float(asset.units.meters_per_unit),
+    );
+    asset_node.attributes.insert(
+        "units".to_owned(),
+        crate::ogon::OgonValue::Object(units_map),
+    );
+    let mut axes_map = BTreeMap::new();
+    axes_map.insert(
+        "up".to_owned(),
+        crate::ogon::OgonValue::String(asset.axes.up.as_str().to_owned()),
+    );
+    axes_map.insert(
+        "right".to_owned(),
+        crate::ogon::OgonValue::String(asset.axes.right.as_str().to_owned()),
+    );
+    axes_map.insert(
+        "forward".to_owned(),
+        crate::ogon::OgonValue::String(asset.axes.forward.as_str().to_owned()),
+    );
+    asset_node
+        .attributes
+        .insert("axes".to_owned(), crate::ogon::OgonValue::Object(axes_map));
+    let mut metadata_map = BTreeMap::new();
+    for (key, value) in &asset.metadata {
+        metadata_map.insert(key.clone(), crate::ogon::OgonValue::String(value.clone()));
+    }
+    asset_node.attributes.insert(
+        "metadata".to_owned(),
+        crate::ogon::OgonValue::Object(metadata_map),
+    );
+    doc.graph
+        .add_node(asset_node)
+        .map_err(OgonAssetError::from)?;
+    Ok(())
+}
+
+fn add_material_nodes(
+    doc: &mut crate::ogon::OgonDocument,
+    asset: &NativeAsset,
+) -> Result<(), OgonAssetError> {
+    for material in &asset.materials {
+        let material_json = material.to_json_value()?;
+        let mut node = crate::ogon::OgonNode::new("Material", format!("material__{}", material.id));
+        node.attributes
+            .insert("material".to_owned(), json_to_ogon_value(&material_json));
+        doc.graph.add_node(node).map_err(OgonAssetError::from)?;
+    }
+    Ok(())
+}
+
+fn add_mesh_nodes(
+    doc: &mut crate::ogon::OgonDocument,
+    asset: &NativeAsset,
+) -> Result<(), OgonAssetError> {
+    if let Some(mesh) = &asset.mesh {
+        let mut mesh_for_node = mesh.clone();
+        mesh_for_node.submeshes.clear();
+        let mesh_json = mesh_to_json(&mesh_for_node)?;
+        let mut node = crate::ogon::OgonNode::new("Mesh", "mesh".to_owned());
+        node.attributes
+            .insert("mesh".to_owned(), json_to_ogon_value(&mesh_json));
+        doc.graph.add_node(node).map_err(OgonAssetError::from)?;
+
+        for (index, submesh) in mesh.submeshes.iter().enumerate() {
+            let mut sub_json = Json::object();
+            insert(&mut sub_json, "material", Json::string(&submesh.material))?;
+            insert(
+                &mut sub_json,
+                "index_start",
+                number_u64(u64::from(submesh.index_start), "mesh.submeshes")?,
+            )?;
+            insert(
+                &mut sub_json,
+                "index_count",
+                number_u64(u64::from(submesh.index_count), "mesh.submeshes")?,
+            )?;
+            let mut node = crate::ogon::OgonNode::new("Submesh", format!("submesh__{index}"));
+            node.attributes.insert(
+                "index".to_owned(),
+                crate::ogon::OgonValue::Int(index as i64),
+            );
+            node.attributes
+                .insert("submesh".to_owned(), json_to_ogon_value(&sub_json));
+            doc.graph.add_node(node).map_err(OgonAssetError::from)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_skeleton_nodes(
+    doc: &mut crate::ogon::OgonDocument,
+    asset: &NativeAsset,
+) -> Result<(), OgonAssetError> {
+    if let Some(skeleton) = &asset.skeleton {
+        let mut node = crate::ogon::OgonNode::new("Skeleton", "skeleton".to_owned());
+        node.attributes.insert(
+            "id".to_owned(),
+            crate::ogon::OgonValue::String(skeleton.id.clone()),
+        );
+        doc.graph.add_node(node).map_err(OgonAssetError::from)?;
+
+        for (index, joint) in skeleton.joints.iter().enumerate() {
+            let joint_json = joint.to_json_value(&format!("skeleton.joints[{index}]"))?;
+            let mut node = crate::ogon::OgonNode::new("Joint", format!("joint__{index}"));
+            node.attributes.insert(
+                "skeleton".to_owned(),
+                crate::ogon::OgonValue::String(skeleton.id.clone()),
+            );
+            node.attributes.insert(
+                "index".to_owned(),
+                crate::ogon::OgonValue::Int(index as i64),
+            );
+            node.attributes
+                .insert("joint".to_owned(), json_to_ogon_value(&joint_json));
+            doc.graph.add_node(node).map_err(OgonAssetError::from)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_skin_node(
+    doc: &mut crate::ogon::OgonDocument,
+    asset: &NativeAsset,
+) -> Result<(), OgonAssetError> {
+    if let Some(skin) = &asset.skin {
+        let skin_json = skin.to_json_value()?;
+        let mut node = crate::ogon::OgonNode::new("Skin", "skin".to_owned());
+        node.attributes
+            .insert("skin".to_owned(), json_to_ogon_value(&skin_json));
+        doc.graph.add_node(node).map_err(OgonAssetError::from)?;
+    }
+    Ok(())
+}
+
+fn add_animation_nodes(
+    doc: &mut crate::ogon::OgonDocument,
+    asset: &NativeAsset,
+) -> Result<(), OgonAssetError> {
+    for (index, animation) in asset.animations.iter().enumerate() {
+        let animation_json = animation.to_json_value()?;
+        let mut node = crate::ogon::OgonNode::new("Animation", format!("animation__{index}"));
+        node.attributes.insert(
+            "index".to_owned(),
+            crate::ogon::OgonValue::Int(index as i64),
+        );
+        node.attributes
+            .insert("animation".to_owned(), json_to_ogon_value(&animation_json));
+        doc.graph.add_node(node).map_err(OgonAssetError::from)?;
+    }
+    Ok(())
+}
+
+fn validate_asset_ogon_metadata(doc: &crate::ogon::OgonDocument) -> Result<(), OgonAssetError> {
+    match doc.metadata.version.as_deref() {
+        Some("1.0") => {}
+        Some(other) => {
+            return Err(OgonAssetError::UnsupportedVersion(format!(
+                "версия OGON '{other}' не поддерживается (ожидается 1.0)"
+            )))
+        }
+        None => {
+            return Err(OgonAssetError::MissingField(
+                "metadata.version (ожидается 1.0)".to_owned(),
+            ))
+        }
+    }
+    let format = doc
+        .metadata
+        .custom
+        .get("format")
+        .ok_or_else(|| OgonAssetError::MissingField("metadata.format".to_owned()))?;
+    if format != ASSET_OGON_FORMAT {
+        return Err(OgonAssetError::InvalidFormat(format!(
+            "ожидается '{ASSET_OGON_FORMAT}', получено '{format}'"
+        )));
+    }
+    let schema = doc
+        .metadata
+        .custom
+        .get("schema")
+        .ok_or_else(|| OgonAssetError::MissingField("metadata.schema".to_owned()))?;
+    if schema != ASSET_OGON_SCHEMA {
+        return Err(OgonAssetError::InvalidFormat(format!(
+            "ожидается schema '{ASSET_OGON_SCHEMA}', получено '{schema}'"
+        )));
+    }
+    let schema_version = doc
+        .metadata
+        .custom
+        .get("schema_version")
+        .ok_or_else(|| OgonAssetError::MissingField("metadata.schema_version".to_owned()))?;
+    let expected = ASSET_OGON_SCHEMA_VERSION.to_string();
+    if schema_version != &expected {
+        return Err(OgonAssetError::UnsupportedVersion(format!(
+            "schema_version '{schema_version}' не поддерживается (ожидается '{expected}')"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_native_asset_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    if parts.asset_found {
+        return Err(OgonAssetError::DuplicateId(
+            "NativeAsset узел повторяется".to_owned(),
+        ));
+    }
+    parts.asset_found = true;
+    let id_value = node
+        .attributes
+        .get("id")
+        .ok_or_else(|| OgonAssetError::MissingField("asset.id".to_owned()))?;
+    parts.id = Some(ogon_expect_string(id_value, "asset.id")?);
+    let name_value = node
+        .attributes
+        .get("name")
+        .ok_or_else(|| OgonAssetError::MissingField("asset.name".to_owned()))?;
+    parts.name = Some(ogon_expect_string(name_value, "asset.name")?);
+    let units_value = node
+        .attributes
+        .get("units")
+        .ok_or_else(|| OgonAssetError::MissingField("asset.units".to_owned()))?;
+    let units_json = ogon_value_to_json(units_value)?;
+    parts.units = Some(units_from_json(&units_json, "units")?);
+    let axes_value = node
+        .attributes
+        .get("axes")
+        .ok_or_else(|| OgonAssetError::MissingField("asset.axes".to_owned()))?;
+    let axes_json = ogon_value_to_json(axes_value)?;
+    parts.axes = Some(axes_from_json(&axes_json, "axes")?);
+    let metadata_value = node
+        .attributes
+        .get("metadata")
+        .ok_or_else(|| OgonAssetError::MissingField("asset.metadata".to_owned()))?;
+    let metadata_json = ogon_value_to_json(metadata_value)?;
+    parts.metadata = Some(metadata_from_json(&metadata_json, "metadata")?);
+    Ok(())
+}
+
+fn collect_asset_parts(doc: &crate::ogon::OgonDocument) -> Result<AssetParts, OgonAssetError> {
+    let mut parts = AssetParts::default();
+    for node in &doc.graph.nodes {
+        match node.type_name.as_str() {
+            "NativeAsset" => parse_native_asset_node(node, &mut parts)?,
+            "Material" => handle_material_node(node, &mut parts)?,
+            "Mesh" => handle_mesh_node(node, &mut parts)?,
+            "Submesh" => handle_submesh_node(node, &mut parts)?,
+            "Skeleton" => handle_skeleton_node(node, &mut parts)?,
+            "Joint" => handle_joint_node(node, &mut parts)?,
+            "Skin" => handle_skin_node(node, &mut parts)?,
+            "Animation" => handle_animation_node(node, &mut parts)?,
+            other => {
+                return Err(OgonAssetError::InvalidFormat(format!(
+                    "неизвестный тип узла OGON '@{other}'"
+                )))
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn handle_material_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    let material_value = node
+        .attributes
+        .get("material")
+        .ok_or_else(|| OgonAssetError::MissingField("material.material".to_owned()))?;
+    let material_json = ogon_value_to_json(material_value)?;
+    let material = NativeMaterial::from_json_value(&material_json, "material")?;
+    parts.materials.push(material);
+    Ok(())
+}
+
+fn handle_mesh_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    if parts.mesh.is_some() {
+        return Err(OgonAssetError::DuplicateId(
+            "Mesh узел повторяется".to_owned(),
+        ));
+    }
+    let mesh_value = node
+        .attributes
+        .get("mesh")
+        .ok_or_else(|| OgonAssetError::MissingField("mesh.mesh".to_owned()))?;
+    let mesh_json = ogon_value_to_json(mesh_value)?;
+    parts.mesh = Some(mesh_from_json(&mesh_json, "mesh")?);
+    Ok(())
+}
+
+fn handle_submesh_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    let submesh_value = node
+        .attributes
+        .get("submesh")
+        .ok_or_else(|| OgonAssetError::MissingField("submesh.submesh".to_owned()))?;
+    let submesh_json = ogon_value_to_json(submesh_value)?;
+    let entries = expect_object(&submesh_json, "submesh")?;
+    check_fields(
+        entries,
+        "submesh",
+        &["material", "index_start", "index_count"],
+    )?;
+    let submesh = NativeSubmesh {
+        material: read_string(entries, "submesh", "material")?.to_owned(),
+        index_start: read_u32(
+            field(entries, "submesh", "index_start")?,
+            &join_path("submesh", "index_start"),
+        )?,
+        index_count: read_u32(
+            field(entries, "submesh", "index_count")?,
+            &join_path("submesh", "index_count"),
+        )?,
+    };
+    let index = node
+        .attributes
+        .get("index")
+        .and_then(ogon_value_as_i64)
+        .unwrap_or(parts.submeshes.len() as i64) as usize;
+    parts.submeshes.push((index, submesh));
+    Ok(())
+}
+
+fn handle_skeleton_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    if parts.skeleton_found {
+        return Err(OgonAssetError::DuplicateId(
+            "Skeleton узел повторяется".to_owned(),
+        ));
+    }
+    parts.skeleton_found = true;
+    let id_value = node
+        .attributes
+        .get("id")
+        .ok_or_else(|| OgonAssetError::MissingField("skeleton.id".to_owned()))?;
+    parts.skeleton_id = Some(ogon_expect_string(id_value, "skeleton.id")?);
+    Ok(())
+}
+
+fn handle_joint_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    let skeleton_value = node
+        .attributes
+        .get("skeleton")
+        .ok_or_else(|| OgonAssetError::MissingField("joint.skeleton".to_owned()))?;
+    let joint_skeleton_id = ogon_expect_string(skeleton_value, "joint.skeleton")?;
+    if parts.skeleton_id.is_none() {
+        parts.skeleton_id = Some(joint_skeleton_id);
+    }
+    let joint_value = node
+        .attributes
+        .get("joint")
+        .ok_or_else(|| OgonAssetError::MissingField("joint.joint".to_owned()))?;
+    let joint_json = ogon_value_to_json(joint_value)?;
+    let joint = NativeJoint::from_json_value(&joint_json, "joint")?;
+    let index = node
+        .attributes
+        .get("index")
+        .and_then(ogon_value_as_i64)
+        .unwrap_or(parts.joints.len() as i64) as usize;
+    parts.joints.push((index, joint));
+    Ok(())
+}
+
+fn handle_skin_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    if parts.skin.is_some() {
+        return Err(OgonAssetError::DuplicateId(
+            "Skin узел повторяется".to_owned(),
+        ));
+    }
+    let skin_value = node
+        .attributes
+        .get("skin")
+        .ok_or_else(|| OgonAssetError::MissingField("skin.skin".to_owned()))?;
+    let skin_json = ogon_value_to_json(skin_value)?;
+    parts.skin = Some(NativeSkin::from_json_value(&skin_json, "skin")?);
+    Ok(())
+}
+
+fn handle_animation_node(
+    node: &crate::ogon::OgonNode,
+    parts: &mut AssetParts,
+) -> Result<(), OgonAssetError> {
+    let animation_value = node
+        .attributes
+        .get("animation")
+        .ok_or_else(|| OgonAssetError::MissingField("animation.animation".to_owned()))?;
+    let animation_json = ogon_value_to_json(animation_value)?;
+    let animation = NativeAnimation::from_json_value(&animation_json, "animation")?;
+    let index = node
+        .attributes
+        .get("index")
+        .and_then(ogon_value_as_i64)
+        .unwrap_or(parts.animations.len() as i64) as usize;
+    parts.animations.push((index, animation));
+    Ok(())
+}
+
+fn build_native_asset_from_parts(parts: AssetParts) -> Result<NativeAsset, OgonAssetError> {
+    if !parts.asset_found {
+        return Err(OgonAssetError::MissingField("@NativeAsset".to_owned()));
+    }
+    let mut submeshes = parts.submeshes;
+    submeshes.sort_by_key(|(index, _)| *index);
+    let submesh_list: Vec<NativeSubmesh> = submeshes.into_iter().map(|(_, value)| value).collect();
+    let mut mesh = parts.mesh;
+    if let Some(existing_mesh) = &mut mesh {
+        existing_mesh.submeshes = submesh_list;
+    } else if !submesh_list.is_empty() {
+        return Err(OgonAssetError::InvalidReference(
+            "подмеши без @Mesh".to_owned(),
+        ));
+    }
+
+    let mut joints = parts.joints;
+    joints.sort_by_key(|(index, _)| *index);
+    let joint_list: Vec<NativeJoint> = joints.into_iter().map(|(_, value)| value).collect();
+    let skeleton = if parts.skeleton_found || !joint_list.is_empty() {
+        Some(NativeSkeleton {
+            id: parts.skeleton_id.unwrap_or_else(|| "skeleton".to_owned()),
+            joints: joint_list,
+        })
+    } else {
+        None
+    };
+
+    let mut animations = parts.animations;
+    animations.sort_by_key(|(index, _)| *index);
+    let animation_list: Vec<NativeAnimation> =
+        animations.into_iter().map(|(_, value)| value).collect();
+
+    let asset = NativeAsset {
+        version: NATIVE_ASSET_VERSION,
+        id: parts
+            .id
+            .ok_or_else(|| OgonAssetError::MissingField("asset.id".to_owned()))?,
+        name: parts
+            .name
+            .ok_or_else(|| OgonAssetError::MissingField("asset.name".to_owned()))?,
+        units: parts
+            .units
+            .ok_or_else(|| OgonAssetError::MissingField("asset.units".to_owned()))?,
+        axes: parts
+            .axes
+            .ok_or_else(|| OgonAssetError::MissingField("asset.axes".to_owned()))?,
+        metadata: parts.metadata.unwrap_or_default(),
+        materials: parts.materials,
+        mesh,
+        skeleton,
+        skin: parts.skin,
+        animations: animation_list,
+    };
+    asset
+        .validate()
+        .map_err(|error| OgonAssetError::Asset(error.to_string()))?;
+    Ok(asset)
 }

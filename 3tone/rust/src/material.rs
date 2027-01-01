@@ -77,16 +77,16 @@ use crate::shader::{ShaderReflection, ShaderUniformKind};
 pub const MATERIAL_SCHEMA: u64 = 1;
 
 /// Maximum UTF-8 byte length of material names, uniform identifiers, and texture slots.
-pub const MAX_NAME_LEN: usize = 128;
+pub const MAX_NAME_LEN: usize = 256;
 
 /// Maximum number of named parameters stored in one material.
-pub const MAX_PARAMETERS: usize = 64;
+pub const MAX_PARAMETERS: usize = 256;
 
 /// Maximum number of sampler-to-texture bindings stored in one material.
-pub const MAX_TEXTURES: usize = 16;
+pub const MAX_TEXTURES: usize = 64;
 
 /// Maximum accepted JSON payload size for [`MaterialDesc::from_json_str`].
-pub const MAX_JSON_BYTES: usize = 256 * 1024;
+pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 
 /// Typed errors produced by material construction, validation, and JSON persistence.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1870,6 +1870,68 @@ void main() {
         let restored = MaterialDesc::from_json_str(&material.to_json_str().unwrap()).unwrap();
         assert_eq!(restored.value("u_m3"), Some(&MaterialValue::Mat3(mat3)));
         assert_eq!(restored.value("u_m4"), Some(&MaterialValue::Mat4(mat4)));
+    }
+
+    #[test]
+    fn raised_limits_accept_reasonable_large_materials() {
+        let max_name = "n".repeat(MAX_NAME_LEN);
+        let mut material = MaterialDesc::new(max_name.clone()).unwrap();
+        assert_eq!(material.name().len(), MAX_NAME_LEN);
+
+        for index in 0..MAX_PARAMETERS {
+            let name = format!("u_p_{index:03}");
+            material
+                .set_value(&name, MaterialValue::int(index as i32))
+                .unwrap();
+        }
+        assert_eq!(material.parameters().len(), MAX_PARAMETERS);
+        assert_eq!(
+            material
+                .set_value("u_extra", MaterialValue::int(1))
+                .unwrap_err(),
+            MaterialError::TooManyParameters {
+                count: MAX_PARAMETERS + 1,
+                limit: MAX_PARAMETERS
+            }
+        );
+
+        for index in 0..MAX_TEXTURES {
+            let sampler = format!("u_t_{index:02}");
+            let slot = format!("tex_{index:02}");
+            material.set_texture(&sampler, &slot).unwrap();
+        }
+        assert_eq!(material.textures().len(), MAX_TEXTURES);
+        assert_eq!(
+            material.set_texture("u_t_extra", "tex_extra").unwrap_err(),
+            MaterialError::TooManyTextures {
+                count: MAX_TEXTURES + 1,
+                limit: MAX_TEXTURES
+            }
+        );
+
+        let json = material.to_json_str().unwrap();
+        let restored = MaterialDesc::from_json_str(&json).unwrap();
+        assert_eq!(restored.parameters().len(), MAX_PARAMETERS);
+        assert_eq!(restored.textures().len(), MAX_TEXTURES);
+        assert_eq!(restored.name(), max_name);
+
+        // Payloads above the old 256 KiB limit but within the new 1 MiB limit must be accepted.
+        let padded = format!(
+            "{}{}",
+            " ".repeat(256 * 1024 + 1),
+            r#"{"schema":1,"name":"padded","parameters":{},"textures":{}}"#
+        );
+        let padded_material = MaterialDesc::from_json_str(&padded).unwrap();
+        assert_eq!(padded_material.name(), "padded");
+
+        let oversized = " ".repeat(MAX_JSON_BYTES + 1);
+        let err = MaterialDesc::from_json_str(&oversized).unwrap_err();
+        assert_eq!(
+            err,
+            MaterialError::InvalidJson(format!(
+                "material JSON payload exceeds {MAX_JSON_BYTES} bytes"
+            ))
+        );
     }
 
     #[test]

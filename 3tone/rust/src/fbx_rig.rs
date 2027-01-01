@@ -66,7 +66,7 @@
 //!
 //! # Limits
 //!
-//! Skeletons are limited to [`MAX_JOINTS`] (64) joints by the current GPU LBS
+//! Skeletons are limited to [`MAX_JOINTS`] (256) joints by the current GPU LBS
 //! palette, total cluster influence entries to [`MAX_RIG_TOTAL_INFLUENCES`],
 //! and every allocation is guarded with `try_reserve` returning
 //! [`FbxRigError::AllocationFailed`]. Larger skeletons require a UBO/texture
@@ -2052,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_more_than_64_joints_with_typed_limit() {
+    fn rejects_more_than_max_joints_with_typed_limit() {
         let identity = Motor::identity();
         let joint_count = MAX_JOINTS + 1;
         let mut models = Vec::new();

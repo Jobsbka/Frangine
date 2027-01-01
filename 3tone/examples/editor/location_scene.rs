@@ -11,7 +11,7 @@ use std::f32::consts::TAU;
 use threetone::assets::TextureAsset;
 use threetone::environment_kit::{
     generate_texture, material_spec, BuiltKitDynamic, KitMaterial, KitParticleEmitter,
-    KitParticleKind, KitRng, KitSky, MAX_KIT_TOTAL_INDICES,
+    KitParticleKind, KitRng, KitSky, MAX_KIT_TOTAL_INDICES, MAX_NATIVE_PARTICLES,
 };
 use threetone::native_scene::{NativeScene, MAX_JSON_SAFE_INTEGER};
 use threetone::particles::ParticleInstance;
@@ -25,7 +25,7 @@ use threetone::resource::{ResourceArena, ResourceHandle};
 /// slots so the two handle sets never alias on the same renderer.
 const LOCATION_HANDLE_BASE_SLOT: usize = 64;
 /// Maximum particle instances generated from kit anchors.
-const MAX_LOCATION_PARTICLES: usize = 2048;
+pub const MAX_LOCATION_PARTICLES: usize = MAX_NATIVE_PARTICLES;
 /// Particles generated per emitter anchor.
 const PARTICLES_PER_EMITTER: usize = 8;
 /// Deterministic preview cycle speed for dynamic modules (open/close ping-pong).
@@ -126,7 +126,7 @@ impl LocationViewport {
                 direction_color: [0.0, 0.0, 0.0],
                 ..RenderLighting::default()
             };
-            commands.push(DrawCommand::SetLighting(sky_lighting));
+            commands.push(DrawCommand::SetLighting(Box::new(sky_lighting)));
             for batch in &self.batches[..self.sky_batches] {
                 commands.push(DrawCommand::DrawIndexed {
                     mesh: batch.mesh,
@@ -136,7 +136,7 @@ impl LocationViewport {
                 });
             }
         }
-        commands.push(DrawCommand::SetLighting(self.lighting));
+        commands.push(DrawCommand::SetLighting(Box::new(self.lighting)));
         let time = if frame.time.is_finite() {
             frame.time
         } else {

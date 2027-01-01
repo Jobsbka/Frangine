@@ -31,13 +31,13 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 /// Maximum number of vertices in a deformable mesh.
-pub const MAX_DEFORM_VERTICES: usize = 16_384;
+pub const MAX_DEFORM_VERTICES: usize = 65_536;
 /// Maximum number of triangles in a deformable mesh.
-pub const MAX_DEFORM_TRIANGLES: usize = 32_768;
+pub const MAX_DEFORM_TRIANGLES: usize = 131_072;
 /// Maximum number of derived edges in a deformable mesh.
-pub const MAX_DEFORM_EDGES: usize = 65_536;
+pub const MAX_DEFORM_EDGES: usize = 262_144;
 /// Maximum supported constraint solver iterations.
-pub const MAX_CONSTRAINT_ITERATIONS: u32 = 64;
+pub const MAX_CONSTRAINT_ITERATIONS: u32 = 256;
 /// Default constraint solver iteration count.
 pub const DEFAULT_CONSTRAINT_ITERATIONS: u32 = 4;
 /// Minimum distance epsilon used by plane cutting.
@@ -1284,6 +1284,27 @@ mod tests {
     // ------------------------------------------------------------------
     // T-171: deterministic benchmark smoke (fixed workload, no thresholds)
     // ------------------------------------------------------------------
+
+    #[test]
+    fn raised_limits_accept_reasonable_deform_config() {
+        let (pos, tris) = plane_grid(16, 16);
+        let mut a = DeformableMesh::new(pos.clone(), tris.clone()).expect("mesh a");
+        let mut b = DeformableMesh::new(pos, tris).expect("mesh b");
+        let params = DeformParams {
+            constraint_iterations: 128,
+            ..DeformParams::default()
+        };
+        assert!(params.validate().is_ok());
+        for _ in 0..10 {
+            a.step(1.0 / 120.0, &params).expect("step a");
+            b.step(1.0 / 120.0, &params).expect("step b");
+        }
+        assert_eq!(a.positions(), b.positions());
+        assert!(a
+            .positions()
+            .iter()
+            .all(|p| p.iter().all(|v| v.is_finite())));
+    }
 
     #[test]
     fn t171_benchmark_smoke_fixed_workload_is_deterministic() {

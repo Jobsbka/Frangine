@@ -5,22 +5,23 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-const MAX_WAV_BYTES: usize = 64 * 1024 * 1024; // 64 MiB max asset size
+const MAX_WAV_BYTES: usize = 512 * 1024 * 1024; // 512 MiB max asset size
 
 /// Maximum allowed sample rate (Hz). Values above this are rejected to prevent
 /// absurd resource allocation and potential overflow in downstream processing.
-pub const MAX_SAMPLE_RATE: u32 = 192_000;
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
 /// Minimum allowed sample rate (Hz). Below this, the specification is considered
 /// invalid (zero is already caught by `AudioSpec::validate`, but we explicit‑min 1).
 pub const MIN_SAMPLE_RATE: u32 = 1;
-/// Maximum allowed channel count. Stereo (2) is typical; more channels increase
-/// memory and DSP cost disproportionately.
-pub const MAX_CHANNELS: u16 = 8;
+/// Maximum allowed channel count. Higher channel counts increase memory and DSP
+/// cost disproportionately, so decoding rejects values above this limit.
+pub const MAX_CHANNELS: u16 = 16;
 /// Minimum allowed channel count.
 pub const MIN_CHANNELS: u16 = 1;
 /// Maximum allowed block size (samples per processing block). Larger blocks
 /// increase latency; the default 512 is the production‑grade choice.
-pub const MAX_BLOCK_SIZE: u16 = 4096;
+/// Kept in sync with `audio::MAX_BLOCK_SIZE`.
+pub const MAX_BLOCK_SIZE: u16 = 16_384;
 /// Minimum allowed block size (must be ≥ 1).
 pub const MIN_BLOCK_SIZE: u16 = 4;
 
@@ -502,5 +503,92 @@ mod tests {
             hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
         }
         assert_ne!(hash, 0);
+    }
+
+    fn minimal_float_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
+        let channels_usize = usize::from(channels);
+        let data_len = frames
+            .checked_mul(channels_usize)
+            .and_then(|n| n.checked_mul(4))
+            .expect("test wav size");
+        let mut bytes = Vec::with_capacity(44 + data_len);
+        let riff_len = u32::try_from(36 + data_len).expect("test riff len");
+        let data_len_u32 = u32::try_from(data_len).expect("test data len");
+        let byte_rate = sample_rate
+            .checked_mul(u32::from(channels))
+            .and_then(|n| n.checked_mul(4))
+            .expect("test byte rate");
+        let block_align = channels.checked_mul(4).expect("test block align");
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_len.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u16.to_le_bytes()); // IEEE float
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&32_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len_u32.to_le_bytes());
+        for _ in 0..(frames * channels_usize) {
+            bytes.extend_from_slice(&0.0_f32.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn limit_constants_match_production_targets() {
+        assert_eq!(MAX_WAV_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MAX_SAMPLE_RATE, 384_000);
+        assert_eq!(MAX_CHANNELS, 16);
+        assert_eq!(MAX_BLOCK_SIZE, 16_384);
+        assert_eq!(MIN_CHANNELS, 1);
+        assert_eq!(MIN_SAMPLE_RATE, 1);
+        assert_eq!(MIN_BLOCK_SIZE, 4);
+    }
+
+    #[test]
+    fn decode_wav_accepts_new_max_channel_and_sample_rate_boundaries() {
+        let max_channels = minimal_float_wav(MAX_CHANNELS, 48_000, 1);
+        let decoded = AudioAsset::decode_wav(&max_channels).unwrap();
+        assert_eq!(decoded.buffer().spec().channels, MAX_CHANNELS);
+        assert_eq!(decoded.buffer().frames(), 1);
+
+        let max_rate = minimal_float_wav(1, MAX_SAMPLE_RATE, 1);
+        let decoded = AudioAsset::decode_wav(&max_rate).unwrap();
+        assert_eq!(decoded.buffer().spec().sample_rate, MAX_SAMPLE_RATE);
+
+        let min_rate = minimal_float_wav(1, MIN_SAMPLE_RATE, 1);
+        let decoded = AudioAsset::decode_wav(&min_rate).unwrap();
+        assert_eq!(decoded.buffer().spec().sample_rate, MIN_SAMPLE_RATE);
+    }
+
+    #[test]
+    fn decode_wav_rejects_channel_and_sample_rate_over_max() {
+        let too_many_channels = minimal_float_wav(MAX_CHANNELS + 1, 48_000, 1);
+        let err = AudioAsset::decode_wav(&too_many_channels).unwrap_err();
+        assert!(matches!(err, AudioAssetError::InvalidFormat));
+
+        let too_high_rate = minimal_float_wav(1, MAX_SAMPLE_RATE + 1, 1);
+        let err = AudioAsset::decode_wav(&too_high_rate).unwrap_err();
+        assert!(matches!(err, AudioAssetError::InvalidFormat));
+
+        let zero_channels = minimal_float_wav(0, 48_000, 1);
+        let err = AudioAsset::decode_wav(&zero_channels).unwrap_err();
+        assert!(matches!(err, AudioAssetError::InvalidFormat));
+    }
+
+    #[test]
+    fn decode_wav_size_limit_guard_accepts_small_and_constant_is_large() {
+        // The 512 MiB limit must not be exercised by allocating a giant buffer in tests.
+        // We verify the guard boundary symbolically and ensure normal assets remain accepted.
+        let small = minimal_float_wav(2, 48_000, 4);
+        assert!(small.len() <= MAX_WAV_BYTES);
+        assert_eq!(MAX_WAV_BYTES, 512 * 1024 * 1024);
+        let decoded = AudioAsset::decode_wav(&small).unwrap();
+        assert_eq!(decoded.buffer().frames(), 4);
+        assert_eq!(decoded.buffer().spec().channels, 2);
     }
 }

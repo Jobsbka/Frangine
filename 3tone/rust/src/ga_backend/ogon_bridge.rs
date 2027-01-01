@@ -285,7 +285,16 @@ fn collect_types(module: &Module) -> (Vec<Signature>, Vec<GaType>) {
     for func in &module.functions {
         for inst in &func.insts {
             match inst {
-                Inst::GeomMul { ty, .. } | Inst::Sandwich { ty, .. } | Inst::Exp { ty, .. } => {
+                Inst::GeomMul { ty, .. }
+                | Inst::Sandwich { ty, .. }
+                | Inst::Exp { ty, .. }
+                | Inst::GaAdd { ty, .. }
+                | Inst::GaSub { ty, .. }
+                | Inst::GaScale { ty, .. }
+                | Inst::Reverse { ty, .. }
+                | Inst::GradeProject { ty, .. }
+                | Inst::Wedge { ty, .. }
+                | Inst::LeftContraction { ty, .. } => {
                     sig_keys.insert((ty.sig.p(), ty.sig.q(), ty.sig.r()));
                     type_keys.insert((ty.sig.p(), ty.sig.q(), ty.sig.r(), ty.mask.bits()));
                 }
@@ -485,13 +494,24 @@ fn push_inst_node_attrs(
         Inst::FAdd { lhs, rhs, .. }
         | Inst::FMul { lhs, rhs, .. }
         | Inst::FDiv { lhs, rhs, .. }
-        | Inst::GeomMul { lhs, rhs, .. } => node
+        | Inst::GeomMul { lhs, rhs, .. }
+        | Inst::GaAdd { lhs, rhs, .. }
+        | Inst::GaSub { lhs, rhs, .. }
+        | Inst::Wedge { lhs, rhs, .. }
+        | Inst::LeftContraction { lhs, rhs, .. } => node
             .with_attribute("lhs", OgonValue::Int(i64::from(lhs.0)))
             .with_attribute("rhs", OgonValue::Int(i64::from(rhs.0))),
         Inst::FSqrt { src, .. }
         | Inst::FSin { src, .. }
         | Inst::FCos { src, .. }
-        | Inst::Exp { src, .. } => node.with_attribute("src", OgonValue::Int(i64::from(src.0))),
+        | Inst::Exp { src, .. }
+        | Inst::Reverse { src, .. } => node.with_attribute("src", OgonValue::Int(i64::from(src.0))),
+        Inst::GradeProject { src, grade, .. } => node
+            .with_attribute("src", OgonValue::Int(i64::from(src.0)))
+            .with_attribute("grade", OgonValue::Int(i64::from(*grade))),
+        Inst::GaScale { src, scalar, .. } => node
+            .with_attribute("src", OgonValue::Int(i64::from(src.0)))
+            .with_attribute("scalar", OgonValue::Int(i64::from(scalar.0))),
         Inst::Load { slot, .. } => node.with_attribute("slot", OgonValue::Int(i64::from(*slot))),
         Inst::Store { src, slot } => node
             .with_attribute("src", OgonValue::Int(i64::from(src.0)))
@@ -560,7 +580,16 @@ fn push_type_edges(
     for (fi, func) in module.functions.iter().enumerate() {
         for (ii, inst) in func.insts.iter().enumerate() {
             match inst {
-                Inst::GeomMul { ty, .. } | Inst::Sandwich { ty, .. } | Inst::Exp { ty, .. } => {
+                Inst::GeomMul { ty, .. }
+                | Inst::Sandwich { ty, .. }
+                | Inst::Exp { ty, .. }
+                | Inst::GaAdd { ty, .. }
+                | Inst::GaSub { ty, .. }
+                | Inst::GaScale { ty, .. }
+                | Inst::Reverse { ty, .. }
+                | Inst::GradeProject { ty, .. }
+                | Inst::Wedge { ty, .. }
+                | Inst::LeftContraction { ty, .. } => {
                     let gi = ga_type_index(gatypes, ty)?;
                     let edge = OgonEdge::directed(
                         EDGE_HAS_TYPE,
@@ -1390,10 +1419,14 @@ fn check_sorted_indices(indices: &BTreeSet<usize>, what: &str) -> Result<(), Ogo
 fn parse_inst_operand_attrs(node: &OgonNode, op: &str) -> Result<(), OgonBridgeError> {
     let keys = match op {
         "Const" => &["function", "index", "op", "dst", "value"][..],
-        "FAdd" | "FMul" | "FDiv" | "GeomMul" => {
+        "FAdd" | "FMul" | "FDiv" | "GeomMul" | "GaAdd" | "GaSub" | "Wedge" | "LeftContraction" => {
             &["function", "index", "op", "dst", "lhs", "rhs"][..]
         }
-        "FSqrt" | "FSin" | "FCos" | "Exp" => &["function", "index", "op", "dst", "src"][..],
+        "FSqrt" | "FSin" | "FCos" | "Exp" | "Reverse" => {
+            &["function", "index", "op", "dst", "src"][..]
+        }
+        "GradeProject" => &["function", "index", "op", "dst", "src", "grade"][..],
+        "GaScale" => &["function", "index", "op", "dst", "src", "scalar"][..],
         "Load" => &["function", "index", "op", "dst", "slot"][..],
         "Store" => &["function", "index", "op", "src", "slot"][..],
         "Sandwich" => &["function", "index", "op", "dst", "m", "a"][..],
@@ -1418,6 +1451,13 @@ fn normalize_op_name(node: &OgonNode) -> Result<String, OgonBridgeError> {
             | "GeomMul"
             | "Sandwich"
             | "Exp"
+            | "GaAdd"
+            | "GaSub"
+            | "GaScale"
+            | "Reverse"
+            | "GradeProject"
+            | "Wedge"
+            | "LeftContraction"
     ) {
         return Ok(raw.to_string());
     }
@@ -1443,6 +1483,75 @@ fn parse_const_inst(node: &OgonNode, dst: Value) -> Result<Inst, OgonBridgeError
     Ok(Inst::Const { dst, value })
 }
 
+fn parse_ga_inst(
+    node: &OgonNode,
+    op: &str,
+    dst: Option<Value>,
+    ty: GaType,
+) -> Result<Inst, OgonBridgeError> {
+    let inst = match op {
+        "GeomMul" => Inst::GeomMul {
+            dst: required_dst(node, dst)?,
+            ty,
+            lhs: Value(read_u32_attr(node, "lhs")?),
+            rhs: Value(read_u32_attr(node, "rhs")?),
+        },
+        "Sandwich" => Inst::Sandwich {
+            dst: required_dst(node, dst)?,
+            ty,
+            m: Value(read_u32_attr(node, "m")?),
+            a: Value(read_u32_attr(node, "a")?),
+        },
+        "Exp" => Inst::Exp {
+            dst: required_dst(node, dst)?,
+            ty,
+            src: Value(read_u32_attr(node, "src")?),
+        },
+        "GaAdd" => Inst::GaAdd {
+            dst: required_dst(node, dst)?,
+            ty,
+            lhs: Value(read_u32_attr(node, "lhs")?),
+            rhs: Value(read_u32_attr(node, "rhs")?),
+        },
+        "GaSub" => Inst::GaSub {
+            dst: required_dst(node, dst)?,
+            ty,
+            lhs: Value(read_u32_attr(node, "lhs")?),
+            rhs: Value(read_u32_attr(node, "rhs")?),
+        },
+        "GaScale" => Inst::GaScale {
+            dst: required_dst(node, dst)?,
+            ty,
+            src: Value(read_u32_attr(node, "src")?),
+            scalar: Value(read_u32_attr(node, "scalar")?),
+        },
+        "Reverse" => Inst::Reverse {
+            dst: required_dst(node, dst)?,
+            ty,
+            src: Value(read_u32_attr(node, "src")?),
+        },
+        "GradeProject" => Inst::GradeProject {
+            dst: required_dst(node, dst)?,
+            ty,
+            src: Value(read_u32_attr(node, "src")?),
+            grade: read_u8_attr(node, "grade")?,
+        },
+        "Wedge" => Inst::Wedge {
+            dst: required_dst(node, dst)?,
+            ty,
+            lhs: Value(read_u32_attr(node, "lhs")?),
+            rhs: Value(read_u32_attr(node, "rhs")?),
+        },
+        "LeftContraction" => Inst::LeftContraction {
+            dst: required_dst(node, dst)?,
+            ty,
+            lhs: Value(read_u32_attr(node, "lhs")?),
+            rhs: Value(read_u32_attr(node, "rhs")?),
+        },
+        _ => return Err(attr_error(&node.id, "op", "неподдерживаемая инструкция")),
+    };
+    Ok(inst)
+}
 fn parse_inst_from_node(
     node: &OgonNode,
     gatypes: &BTreeMap<String, GaType>,
@@ -1497,27 +1606,10 @@ fn parse_inst_from_node(
                 slot: read_u32_attr(node, "slot")?,
             }
         }
-        "GeomMul" | "Sandwich" | "Exp" => {
+        "GeomMul" | "Sandwich" | "Exp" | "GaAdd" | "GaSub" | "GaScale" | "Reverse"
+        | "GradeProject" | "Wedge" | "LeftContraction" => {
             let ty = lookup_inst_gatype(node, gatypes, edges, used_gatypes)?;
-            match op.as_str() {
-                "GeomMul" => Inst::GeomMul {
-                    dst: required_dst(node, dst)?,
-                    ty,
-                    lhs: Value(read_u32_attr(node, "lhs")?),
-                    rhs: Value(read_u32_attr(node, "rhs")?),
-                },
-                "Sandwich" => Inst::Sandwich {
-                    dst: required_dst(node, dst)?,
-                    ty,
-                    m: Value(read_u32_attr(node, "m")?),
-                    a: Value(read_u32_attr(node, "a")?),
-                },
-                _ => Inst::Exp {
-                    dst: required_dst(node, dst)?,
-                    ty,
-                    src: Value(read_u32_attr(node, "src")?),
-                },
-            }
+            parse_ga_inst(node, op.as_str(), dst, ty)?
         }
         _ => {
             return Err(attr_error(&node.id, "op", "неподдерживаемая инструкция"));
@@ -2449,6 +2541,114 @@ mod tests {
         let err = OgonBridgeError::Ir(IrError::NonFinite { value: 1.0 });
         assert!(err.localized(BackendLocale::En).contains("IR error"));
         assert!(err.localized(BackendLocale::Ru).contains("ошибка IR"));
+    }
+
+    fn new_ops_module() -> Module {
+        let ty = GaType {
+            sig: Signature::new(3, 0, 1).unwrap(),
+            mask: BladeMask::full(4).unwrap(),
+        };
+        Module::new(vec![Function::new(
+            "mv_ops",
+            vec![Value(0), Value(1), Value(2)],
+            vec![
+                Inst::GaAdd {
+                    dst: Value(3),
+                    ty,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::GaSub {
+                    dst: Value(4),
+                    ty,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::GaScale {
+                    dst: Value(5),
+                    ty,
+                    src: Value(3),
+                    scalar: Value(2),
+                },
+                Inst::Reverse {
+                    dst: Value(6),
+                    ty,
+                    src: Value(5),
+                },
+                Inst::GradeProject {
+                    dst: Value(7),
+                    ty,
+                    src: Value(6),
+                    grade: 0,
+                },
+                Inst::Wedge {
+                    dst: Value(8),
+                    ty,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::LeftContraction {
+                    dst: Value(9),
+                    ty,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+            ],
+            Some(Value(7)),
+        )])
+    }
+
+    #[test]
+    fn new_ops_roundtrip_and_determinism() {
+        let module = new_ops_module();
+        let text1 = module_to_ogon(&module).unwrap();
+        let text2 = module_to_ogon(&module).unwrap();
+        assert_eq!(text1, text2, "OGON export must be deterministic");
+        let parsed = ogon_to_module(&text1).unwrap();
+        assert_eq!(parsed, module);
+        let text3 = module_to_ogon(&parsed).unwrap();
+        assert_eq!(text1, text3);
+    }
+
+    #[test]
+    fn new_ops_alias_and_error_paths() {
+        let module = new_ops_module();
+        let mut doc = module_to_document(&module).unwrap();
+        for node in &mut doc.graph.nodes {
+            if node.id == "fn_0_inst_0" {
+                node.attributes
+                    .insert("op".to_string(), OgonValue::String("ga-add".to_string()));
+            }
+            if node.id == "fn_0_inst_6" {
+                node.attributes
+                    .insert("op".to_string(), OgonValue::String("inner".to_string()));
+            }
+        }
+        let parsed = document_to_module(&doc).unwrap();
+        assert_eq!(parsed, module);
+
+        let mut bad = module_to_document(&module).unwrap();
+        for node in &mut bad.graph.nodes {
+            if node.id == "fn_0_inst_0" {
+                node.attributes
+                    .insert("op".to_string(), OgonValue::String("NopeOp".to_string()));
+            }
+        }
+        let err = document_to_module(&bad).unwrap_err();
+        assert!(matches!(err, OgonBridgeError::InvalidAttribute { .. }));
+
+        let mut bad_grade = module_to_document(&module).unwrap();
+        for node in &mut bad_grade.graph.nodes {
+            if node.id == "fn_0_inst_4" {
+                node.attributes
+                    .insert("grade".to_string(), OgonValue::Int(9));
+            }
+        }
+        let err = document_to_module(&bad_grade).unwrap_err();
+        assert!(matches!(
+            err,
+            OgonBridgeError::Ir(IrError::InvalidGrade { .. })
+        ));
     }
 
     #[test]

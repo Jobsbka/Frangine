@@ -99,6 +99,13 @@ pub enum IrError {
     InvalidFunction(String),
     /// A module is malformed.
     InvalidModule(String),
+    /// A grade is outside the valid range for the algebra.
+    InvalidGrade {
+        /// Requested grade.
+        grade: u8,
+        /// Maximum valid grade (algebra dimension).
+        max: u8,
+    },
     /// A blade-count shift overflowed.
     ShiftOverflow {
         /// Dimension whose shift overflowed.
@@ -130,6 +137,7 @@ impl IrError {
             Self::InvalidInstruction(_) => "InvalidInstruction",
             Self::InvalidFunction(_) => "InvalidFunction",
             Self::InvalidModule(_) => "InvalidModule",
+            Self::InvalidGrade { .. } => "InvalidGrade",
             Self::ShiftOverflow { .. } => "ShiftOverflow",
         }
     }
@@ -192,6 +200,9 @@ impl IrError {
             Self::InvalidInstruction(message) => format!("недопустимая инструкция: {message}"),
             Self::InvalidFunction(message) => format!("недопустимая функция: {message}"),
             Self::InvalidModule(message) => format!("недопустимый модуль: {message}"),
+            Self::InvalidGrade { grade, max } => {
+                format!("недопустимый грейд {grade}: допустимый диапазон 0..={max}")
+            }
             Self::ShiftOverflow { dimension } => {
                 format!("переполнение сдвига маски блейдов для размерности {dimension}")
             }
@@ -235,6 +246,9 @@ impl IrError {
             Self::InvalidInstruction(message) => format!("invalid instruction: {message}"),
             Self::InvalidFunction(message) => format!("invalid function: {message}"),
             Self::InvalidModule(message) => format!("invalid module: {message}"),
+            Self::InvalidGrade { grade, max } => {
+                format!("invalid grade {grade}: expected 0..={max}")
+            }
             Self::ShiftOverflow { dimension } => {
                 format!("blade mask shift overflow for dimension {dimension}")
             }
@@ -551,6 +565,81 @@ pub enum Inst {
         /// Source operand.
         src: Value,
     },
+    /// Per-blade multivector addition.
+    GaAdd {
+        /// Destination value.
+        dst: Value,
+        /// Result type.
+        ty: GaType,
+        /// Left operand.
+        lhs: Value,
+        /// Right operand.
+        rhs: Value,
+    },
+    /// Per-blade multivector subtraction.
+    GaSub {
+        /// Destination value.
+        dst: Value,
+        /// Result type.
+        ty: GaType,
+        /// Left operand.
+        lhs: Value,
+        /// Right operand.
+        rhs: Value,
+    },
+    /// Scale a multivector by a scalar SSA value.
+    GaScale {
+        /// Destination value.
+        dst: Value,
+        /// Result type.
+        ty: GaType,
+        /// Multivector operand.
+        src: Value,
+        /// Scalar factor operand.
+        scalar: Value,
+    },
+    /// Reverse of a multivector: sign is `(-1)^(grade*(grade-1)/2)` per blade.
+    Reverse {
+        /// Destination value.
+        dst: Value,
+        /// Result type.
+        ty: GaType,
+        /// Source operand.
+        src: Value,
+    },
+    /// Grade projection: keep blades of `grade`, zero others.
+    GradeProject {
+        /// Destination value.
+        dst: Value,
+        /// Result type.
+        ty: GaType,
+        /// Source operand.
+        src: Value,
+        /// Selected grade (must be <= signature dimension).
+        grade: u8,
+    },
+    /// Outer/wedge product of two multivectors.
+    Wedge {
+        /// Destination value.
+        dst: Value,
+        /// Result type.
+        ty: GaType,
+        /// Left operand.
+        lhs: Value,
+        /// Right operand.
+        rhs: Value,
+    },
+    /// Left contraction (inner product) of two multivectors.
+    LeftContraction {
+        /// Destination value.
+        dst: Value,
+        /// Result type.
+        ty: GaType,
+        /// Left operand.
+        lhs: Value,
+        /// Right operand.
+        rhs: Value,
+    },
 }
 
 impl Inst {
@@ -568,7 +657,14 @@ impl Inst {
             | Self::Load { dst, .. }
             | Self::GeomMul { dst, .. }
             | Self::Sandwich { dst, .. }
-            | Self::Exp { dst, .. } => Some(*dst),
+            | Self::Exp { dst, .. }
+            | Self::GaAdd { dst, .. }
+            | Self::GaSub { dst, .. }
+            | Self::GaScale { dst, .. }
+            | Self::Reverse { dst, .. }
+            | Self::GradeProject { dst, .. }
+            | Self::Wedge { dst, .. }
+            | Self::LeftContraction { dst, .. } => Some(*dst),
             Self::Store { .. } => None,
         }
     }
@@ -580,15 +676,22 @@ impl Inst {
             Self::Const { .. } | Self::Load { .. } => Vec::new(),
             Self::FAdd { lhs, rhs, .. }
             | Self::FMul { lhs, rhs, .. }
-            | Self::FDiv { lhs, rhs, .. } => {
+            | Self::FDiv { lhs, rhs, .. }
+            | Self::GaAdd { lhs, rhs, .. }
+            | Self::GaSub { lhs, rhs, .. }
+            | Self::Wedge { lhs, rhs, .. }
+            | Self::LeftContraction { lhs, rhs, .. }
+            | Self::GeomMul { lhs, rhs, .. } => {
                 vec![*lhs, *rhs]
             }
+            Self::GaScale { src, scalar, .. } => vec![*src, *scalar],
             Self::FSqrt { src, .. }
             | Self::FSin { src, .. }
             | Self::FCos { src, .. }
             | Self::Store { src, .. }
-            | Self::Exp { src, .. } => vec![*src],
-            Self::GeomMul { lhs, rhs, .. } => vec![*lhs, *rhs],
+            | Self::Exp { src, .. }
+            | Self::Reverse { src, .. }
+            | Self::GradeProject { src, .. } => vec![*src],
             Self::Sandwich { m, a, .. } => vec![*m, *a],
         }
     }
@@ -598,7 +701,16 @@ impl Inst {
     pub fn is_ga(&self) -> bool {
         matches!(
             self,
-            Self::GeomMul { .. } | Self::Sandwich { .. } | Self::Exp { .. }
+            Self::GeomMul { .. }
+                | Self::Sandwich { .. }
+                | Self::Exp { .. }
+                | Self::GaAdd { .. }
+                | Self::GaSub { .. }
+                | Self::GaScale { .. }
+                | Self::Reverse { .. }
+                | Self::GradeProject { .. }
+                | Self::Wedge { .. }
+                | Self::LeftContraction { .. }
         )
     }
 
@@ -618,6 +730,13 @@ impl Inst {
             Self::GeomMul { .. } => TermId::GeomMul,
             Self::Sandwich { .. } => TermId::Sandwich,
             Self::Exp { .. } => TermId::Exp,
+            Self::GaAdd { .. } => TermId::GaAdd,
+            Self::GaSub { .. } => TermId::GaSub,
+            Self::GaScale { .. } => TermId::GaScale,
+            Self::Reverse { .. } => TermId::Reverse,
+            Self::GradeProject { .. } => TermId::GradeProject,
+            Self::Wedge { .. } => TermId::Wedge,
+            Self::LeftContraction { .. } => TermId::LeftContraction,
         }
     }
 
@@ -723,8 +842,23 @@ impl Function {
                 Inst::Const { value, .. } if !value.is_finite() => {
                     return Err(IrError::NonFinite { value: *value });
                 }
-                Inst::GeomMul { ty, .. } | Inst::Sandwich { ty, .. } | Inst::Exp { ty, .. } => {
+                Inst::GeomMul { ty, .. }
+                | Inst::Sandwich { ty, .. }
+                | Inst::Exp { ty, .. }
+                | Inst::GaAdd { ty, .. }
+                | Inst::GaSub { ty, .. }
+                | Inst::GaScale { ty, .. }
+                | Inst::Reverse { ty, .. }
+                | Inst::Wedge { ty, .. }
+                | Inst::LeftContraction { ty, .. } => {
                     ty.validate()?;
+                }
+                Inst::GradeProject { ty, grade, .. } => {
+                    ty.validate()?;
+                    let max = ty.sig.dimension();
+                    if *grade > max {
+                        return Err(IrError::InvalidGrade { grade: *grade, max });
+                    }
                 }
                 _ => {}
             }
@@ -745,11 +879,77 @@ impl Function {
             }
         }
 
-        // Validate GA type consistency: operands referenced must have compatible signatures
-        // if both are GA values defined by GA instructions. We check signature equality
-        // between dst and any GA-typed operands when their types are known.
-        // (Operand types are inferred from defining instructions.)
+        self.validate_ga_type_consistency()?;
 
+        Ok(())
+    }
+
+    fn validate_ga_type_consistency(&self) -> Result<(), IrError> {
+        let mut ga_types: std::collections::BTreeMap<Value, GaType> =
+            std::collections::BTreeMap::new();
+        for inst in &self.insts {
+            match inst {
+                Inst::GeomMul { dst, ty, .. }
+                | Inst::Sandwich { dst, ty, .. }
+                | Inst::Exp { dst, ty, .. }
+                | Inst::GaAdd { dst, ty, .. }
+                | Inst::GaSub { dst, ty, .. }
+                | Inst::GaScale { dst, ty, .. }
+                | Inst::Reverse { dst, ty, .. }
+                | Inst::GradeProject { dst, ty, .. }
+                | Inst::Wedge { dst, ty, .. }
+                | Inst::LeftContraction { dst, ty, .. } => {
+                    ga_types.insert(*dst, *ty);
+                }
+                _ => {}
+            }
+        }
+        let check = |ty: &GaType,
+                     operand: &Value,
+                     ga_types: &std::collections::BTreeMap<Value, GaType>|
+         -> Result<(), IrError> {
+            if let Some(op_ty) = ga_types.get(operand) {
+                if op_ty.sig != ty.sig {
+                    return Err(IrError::SignatureMismatch {
+                        left: (ty.sig.p(), ty.sig.q(), ty.sig.r()),
+                        right: (op_ty.sig.p(), op_ty.sig.q(), op_ty.sig.r()),
+                    });
+                }
+                if op_ty.blade_count() != ty.blade_count() {
+                    return Err(IrError::TypeMismatch {
+                        message: format!(
+                            "GA operand blade count {} does not match result {}",
+                            op_ty.blade_count(),
+                            ty.blade_count()
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        };
+        for inst in &self.insts {
+            match inst {
+                Inst::GeomMul { ty, lhs, rhs, .. }
+                | Inst::GaAdd { ty, lhs, rhs, .. }
+                | Inst::GaSub { ty, lhs, rhs, .. }
+                | Inst::Wedge { ty, lhs, rhs, .. }
+                | Inst::LeftContraction { ty, lhs, rhs, .. } => {
+                    check(ty, lhs, &ga_types)?;
+                    check(ty, rhs, &ga_types)?;
+                }
+                Inst::Sandwich { ty, m, a, .. } => {
+                    check(ty, m, &ga_types)?;
+                    check(ty, a, &ga_types)?;
+                }
+                Inst::Exp { ty, src, .. }
+                | Inst::Reverse { ty, src, .. }
+                | Inst::GradeProject { ty, src, .. }
+                | Inst::GaScale { ty, src, .. } => {
+                    check(ty, src, &ga_types)?;
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 }

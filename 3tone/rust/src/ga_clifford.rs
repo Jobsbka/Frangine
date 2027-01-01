@@ -159,8 +159,10 @@ impl CliffordSignature {
         // when the other blade also has the null bit or through general convention.
         let null_mask = self.null_bit_mask();
         if self.r > 0 {
-            // If either blade has a null bit set, product is zero
-            if (a & null_mask) != 0 || (b & null_mask) != 0 {
+            // Product is zero only when the two blades share a null basis
+            // vector (its square is zero). Distinct null-involved products
+            // (e.g. e1 * e0) are non-zero bivectors.
+            if (a & b & null_mask) != 0 {
                 return None;
             }
         }
@@ -562,12 +564,11 @@ mod tests {
         // e1 * e3 = +e13 (mask 5 = 1^4)
         assert_eq!(table[1][4], Some((1, 5)), "e1 * e3 = e13, mask 5");
 
-        // e0 * anything involving e0 should be zero (null product)
-        // e0 has mask 8 in PGA3D (bit 3, the null vector)
-        // e1 * e0 = 0 (null product)
-        assert_eq!(table[1][8], None, "e1 * e0 should be zero (null vector)");
-        // e0 * e1 = 0 (null product)
-        assert_eq!(table[8][1], None, "e0 * e1 should be zero (null vector)");
+        // e0 is null, but distinct products involving e0 are non-zero bivectors.
+        // e1 * e0 = +e10 (mask 9)
+        assert_eq!(table[1][8], Some((1, 9)), "e1 * e0 = e10, mask 9");
+        // e0 * e1 = -e10 (mask 9)
+        assert_eq!(table[8][1], Some((-1, 9)), "e0 * e1 = -e10, mask 9");
 
         // e2 * e3 = +e23 (mask 6)
         assert_eq!(table[2][4], Some((1, 6)), "e2 * e3 = e23, mask 6");
@@ -690,5 +691,141 @@ mod tests {
 
         // e1 * e1 = +1
         assert_eq!(table[1][1], Some((1, 0)));
+    }
+
+    // === T-281b: null-vector semantics and associativity (corrected) ===
+
+    #[test]
+    fn test_null_vector_products_nonzero() {
+        // e1 * e0 and e0 * e1 must be nonzero bivectors (distinct null-involved products)
+        let table = build_basis_product_table(&PGA3D_SIG);
+        assert_eq!(
+            table[1][8],
+            Some((1, 9)),
+            "e1 * e0 should be nonzero bivector e10 (mask 1|8=9)"
+        );
+        assert_eq!(
+            table[8][1],
+            Some((-1, 9)),
+            "e0 * e1 should be nonzero bivector -e10 (mask 1|8=9)"
+        );
+        // e0 * e0 must be zero (shared null basis)
+        assert_eq!(
+            table[8][8], None,
+            "e0 * e0 should be zero (shared null basis)"
+        );
+        // e2 * e0: mask 2 ^ 8 = 10, no swaps => +1
+        assert_eq!(
+            table[2][8],
+            Some((1, 10)),
+            "e2 * e0 should be nonzero bivector e20 (mask 2|8=10)"
+        );
+        // e0 * e2: one permutation swap (bit3 before bit1) => -1, mask 10
+        assert_eq!(
+            table[8][2],
+            Some((-1, 10)),
+            "e0 * e2 should be nonzero bivector -e20 (mask 2|8=10)"
+        );
+    }
+
+    #[test]
+    fn test_associativity_with_null_blades() {
+        // Real associativity check on 3 blades including a null blade:
+        // (e1 * e2) * e0 == e1 * (e2 * e0)
+        let table = build_basis_product_table(&PGA3D_SIG);
+
+        let e1e2 = table[1][2].expect("e1*e2");
+        let e1e2_then_e0 = table[e1e2.1][8].expect("(e1*e2)*e0");
+        let left = (e1e2.0 * e1e2_then_e0.0, e1e2_then_e0.1);
+
+        let e2e0 = table[2][8].expect("e2*e0");
+        let e1_then_e2e0 = table[1][e2e0.1].expect("e1*(e2*e0)");
+        let right = (e1_then_e2e0.0 * e2e0.0, e1_then_e2e0.1);
+
+        assert_eq!(left, right, "(e1*e2)*e0 must equal e1*(e2*e0)");
+        assert_eq!(left, (1, 11), "(e1*e2)*e0 should be +e120 (mask 1|2|8=11)");
+
+        // (e0 * e1) * e2 == e0 * (e1 * e2)
+        let e0e1 = table[8][1].expect("e0*e1");
+        let e0e1_then_e2 = table[e0e1.1][2].expect("(e0*e1)*e2");
+        let left2 = (e0e1.0 * e0e1_then_e2.0, e0e1_then_e2.1);
+
+        let e1e2b = table[1][2].expect("e1*e2");
+        let e0_then_e1e2 = table[8][e1e2b.1].expect("e0*(e1*e2)");
+        let right2 = (e0_then_e1e2.0 * e1e2b.0, e0_then_e1e2.1);
+
+        assert_eq!(left2, right2, "(e0*e1)*e2 must equal e0*(e1*e2)");
+        assert_eq!(left2, (1, 11));
+    }
+
+    #[test]
+    fn test_shared_null_basis_zero_product() {
+        // Blades sharing a null basis vector should produce zero product.
+        let table = build_basis_product_table(&PGA3D_SIG);
+        // e0 * e0 = 0 (same null basis)
+        assert_eq!(table[8][8], None, "e0 * e0 should be zero");
+        // e01 (mask 9 has null bit 3 set) * e0 (mask 8) shares null bit => zero
+        assert_eq!(
+            table[9][8], None,
+            "e01 * e0 should be zero (shared null basis bit)"
+        );
+        // e0 * e01 should also be zero
+        assert_eq!(
+            table[8][9], None,
+            "e0 * e01 should be zero (shared null basis bit)"
+        );
+        // Distinct null-involved but no shared null bit: e1*e0 is nonzero
+        assert_ne!(
+            table[1][8], None,
+            "e1 * e0 should be nonzero (no shared null bit)"
+        );
+        assert_ne!(
+            table[8][1], None,
+            "e0 * e1 should be nonzero (no shared null bit)"
+        );
+    }
+
+    #[test]
+    fn test_anticommutation_involving_null() {
+        // Distinct basis vectors anticommute: e_i*e_j = -e_j*e_i for i!=j.
+        let table = build_basis_product_table(&PGA3D_SIG);
+        // e1 * e0 = -(e0 * e1)
+        let e1e0 = table[1][8].expect("e1*e0");
+        let e0e1 = table[8][1].expect("e0*e1");
+        assert_eq!(e1e0.1, e0e1.1, "same blade mask");
+        assert_eq!(e1e0.0, -e0e1.0, "opposite signs: e1*e0 = -(e0*e1)");
+
+        // e2 * e0 = -(e0 * e2)
+        let e2e0 = table[2][8].expect("e2*e0");
+        let e0e2 = table[8][2].expect("e0*e2");
+        assert_eq!(e2e0.1, e0e2.1, "same blade mask");
+        assert_eq!(e2e0.0, -e0e2.0, "opposite signs: e2*e0 = -(e0*e2)");
+        assert_eq!(e2e0, (1, 10));
+        assert_eq!(e0e2, (-1, 10));
+
+        // e3 * e0 = -(e0 * e3)
+        let e3e0 = table[4][8].expect("e3*e0");
+        let e0e3 = table[8][4].expect("e0*e3");
+        assert_eq!(e3e0.0, -e0e3.0, "opposite signs: e3*e0 = -(e0*e3)");
+    }
+
+    #[test]
+    fn test_regression_old_wrong_oracle() {
+        // Regression: old oracle incorrectly claimed e1*e0 = 0 and e2*e0 mask 9.
+        let table = build_basis_product_table(&PGA3D_SIG);
+        // e1*e0 is nonzero bivector +e10 (mask 1|8 = 9)
+        assert_eq!(table[1][8], Some((1, 9)), "e1*e0 must be +e10 (mask 9)");
+        assert_ne!(table[1][8], None, "e1*e0 must not be zero");
+        // e2*e0 is nonzero bivector +e20 (mask 2|8 = 10), NOT mask 9
+        assert_eq!(
+            table[2][8],
+            Some((1, 10)),
+            "e2*e0 must be +e20 (mask 10), not mask 9"
+        );
+        assert_ne!(
+            table[2][8],
+            Some((1, 9)),
+            "old wrong oracle: e2*e0 is not mask 9"
+        );
     }
 }

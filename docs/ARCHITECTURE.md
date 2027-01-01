@@ -1,6 +1,6 @@
 # 3Tone — архитектура движка
 
-Статус: рабочая версия владельца продукта (обновлено 30.12.2026).
+Статус: рабочая версия владельца продукта (обновлено 01.01.2027 21:30 GMT+3).
 Основано на изучении Rust-крейта `3tone/` и легаси-референсов в `gres/`
 (`ArxTech`, `Werkkzeug4`/`werkkzeug4CE`, `kkrieger-werkkzeug3`, `3tone` C++).
 
@@ -270,6 +270,10 @@ GPU Motor-прототип, CGA3D-геометрия/зоны, CGA-спайк д
 | ADR-014 | Анимация/риг на PGA3D-моторах: SkeletonAsset/Pose/Skinning/AnimationClip, DQS-blend, GPU LBS | Принято |
 | ADR-015 | Обобщённое GA-ядро с предвычисленными алгебрами PGA3D/CGA3D/Minkowski-STA (не жёстко PGA); блейд-проекции, CGA-ткани/порезы как R&D | Принято (30.12.2026) |
 | ADR-016 | GA Object/Operator/Field Architecture: canonical kernel (`ga_precomputed`), typed objects/context, typed unary/binary/multi operations + descriptors/compiled graph, field storage/interpolator split, domain operators (acoustics/lighting), GA UI adapters; legacy schema 1 сохранён | Принято (30.12.2026) |
+| ADR-017 | **OGON (Open Graph Object Notation) — first-class формат** графов/сцен/ассетов/проекта редактора/IR/сценария; JSON — только явный внешний импорт/экспорт; legacy `#!agon` запрещён | Принято (01.01.2027); очистка JSON-fallback — T-302 |
+| ADR-018 | **GA-native мультибекенд** (`ga_backend`) параллельно внешнему OpenGL-рендеру: собственный SSA IR `Cl(p,q,r)`, lowering, NVPTX/CUDA + AMDGPU/HSA нативные драйверы через `platform_*.rs`, CPU bytecode/parallel — только эталон/fallback; SPIR-V/Vulkan не используются (решение владельца 01.01.2027) | Принято; CUDA-драйвер T-304a/b в работе |
+| ADR-019 | **Редактор — workbench + Project Manager + OGON-проект**: workspace-контексты, прямой viewport-манипулятор, папка проекта (`project.ogon`, `scenes/`, `assets/`, `scripts/`, `saves/`), RU/EN; слои Story/Developer IDE/Animation/Audio/Materials — следующие | Принято (01.01.2027); база принята живым прогоном |
+| ADR-020 | **Кооперативное возведение локации**: host-authoritative сессия документа (`collab.rs`), lease/live-preview объектов, chunked snapshots, host autosave, presence; LAN-first (две машины), затем LAN/relay | Принято (01.01.2027); движковый слой готов, интеграция редактора T-288/T-289 в работе |
 
 ## 5. Тестирование и качество
 
@@ -296,3 +300,87 @@ GPU Motor-прототип, CGA3D-геометрия/зоны, CGA-спайк д
    адаптеры и CI-матрица.
 6. **Лицензия.** MIT в `3tone/LICENSE` противоречит цели проприетарного
    продукта; зафиксировать решение до публичного релиза.
+
+## 7. Обновление 01.01.2027: OGON-first, редактор, GA-backend, co-op, лимиты
+
+### 7.1 Форматы
+- **OGON — Open Graph Object Notation** (`ogon.rs`): узлы/гиперрёбра/порты/
+  роли/атрибуты/ссылки/base64/метаданные/include/schema/templates/stream;
+  строгий детерминированный парсер/сериализатор, лимиты, typed `OgonError`
+  (RU), legacy `#!agon` отклоняется.
+- Мосты OGON: `ogon_graph.rs` (`Graph/Value ↔ OGON` + CLI `inspect-ogon`,
+  `convert-graph`, `.ogon` в `validate-graph`/`run-graph`), `native_scene.rs`
+  (`NativeScene ↔ OGON`, `convert-scene`, `validate-scene`/`inspect-scene`
+  принимают `.ogon`), `native_asset.rs` (`NativeAsset ↔ OGON`),
+  `ga_backend/ogon_bridge.rs` (`Module ↔ OGON`), проект и локация редактора
+  (`project.ogon`, `scenes/location.native.ogon`), сценарий (`scenario.rs`,
+  OGON in progress T-294b).
+- **Политика**: внутренние пути — только OGON; JSON остаётся явным внешним
+  импортом/экспортом (CLI-конвертеры), без авто-fallback в редакторе/сессии
+  (очистка — T-302).
+
+### 7.2 GA-native мультибекенд
+- `ga_backend/`: SSA IR `Cl(p,q,r)` (≤6D/64 блейда), lowering
+  `GeomMul/Sandwich/Exp` + scalar, `ga_clifford` оракулы, RU/EN aliases,
+  OGON IR bridge, `runtime` (CPU guards), `backend/cpu_simd.rs` (`3TBC`
+  bytecode + batch/parallel fallback, `uses_simd=false`),
+  `backend/nvptx.rs` (PTX 8.0 `sm_80`; kernel ABI — T-304b1),
+  `registry.rs` (CPU/NVPTX, `Auto`/`Cpu`/`Nvptx`, typed
+  `DriverUnavailable`), CLI `inspect-ga`/`run-ga`.
+- **Утверждённая концепция**: собственный GA-native мультибекенд
+  параллельно внешнему OpenGL-рендеру; вендорские нативные нотации/код —
+  NVPTX/CUDA (`nvcuda.dll`, `cuModuleLoadData`) и AMDGPU/HSA (`/dev/kfd`/
+  HIP) — являются GA-native аналогом SPIR-V/Vulkan, без прослойки
+  Vulkan/SPIR-V. Реальные драйверы — только в `platform_*.rs`
+  (`platform_cuda.rs` в работе T-304a), CPU — эталон/fallback.
+- Статус и ограничения: `docs/GA_BACKEND_STATUS.md`.
+
+### 7.3 Редактор и CJM
+- `examples/editor`: workbench (World/Nodes/Location/Rigging/Assets/
+  Diagnostics), Outliner/Viewport/Inspector/bottom dock, прямой
+  viewport-манипулятор (picking, гизмо Move/Rotate/Scale, snap,
+  Local/Global, Inspector, undo/redo), Project Manager (`project.ogon`,
+  `scenes/`, `assets/`, `scripts/`, `saves/`, recent, `--project`),
+  Location OGON save/load, RU/EN, 1024×640/1280×800.
+- CJM-прорехи и целевые слои (Project Manager, Story/Scenario IDE,
+  Developer Code IDE, Animation/Audio/Materials/Assets, Play-in-editor,
+  «свой GA-блендер»): `docs/CJM_PRODUCT_GAPS.md`.
+
+### 7.4 Кооперативное возведение локации
+- `collab.rs` (v3): host-authoritative сессия документа — `Hello/Welcome`,
+  `Presence`, `Edit→Commit/Reject`, `Resync`, `Heartbeat`, роли
+  Host/Editor/Viewer, lease объектов (`LeaseRequest/Granted/Denied/
+  Release`), live `Preview` вне ревизий, chunked snapshot до 4 MiB
+  (`SnapshotBegin/Chunk/End/Nack`, TTL/повтор), host-local
+  `apply_local_edit`/`replace_document`, typed ошибки/события.
+- `location_ops.rs`: `LocationOp` (`SetTransform`, `SetObjectConfig`,
+  `CreateObject/DeleteObject`, `SetObjectLayer`, `SetSceneMeta`, host-only
+  `ResetScene`), строгий бинарь-кодек `3LOC` v1, транзакционное
+  применение/валидация, inverse/undo, `LocationDocument` как
+  `CollabDocument` (OGON snapshot).
+- `platform_net.rs`: `UdpSocket`/`NetTransport`, `local_ipv4_addresses()`,
+  реальный UDP smoke для collab. LAN-интеграция в редактор (host/join
+  `--session-*`, lease/preview/presence, автосейв) — T-288/T-289 в работе;
+  концепция — `docs/LOCATION_COOP_DESIGN.md`.
+
+### 7.5 Сценарий (Story)
+- `scenario.rs` (T-294a): `ScenarioDocument` — локализованные тексты,
+  главы/сцены/цели/переменные/диалоги (`DialogueGraph`), ветвление
+  `next_scenes`, валидация/запросы/достижимость. OGON-сериализация —
+  T-294b; Story IDE — отдельный слой.
+
+### 7.6 Лимиты
+- Аудит и принцип: `docs/LIMITS_AUDIT.md` — safety-пределы сохраняются;
+  искусственные dev/art-лимиты подняты (rig joints 64→256, environment/
+  terrain/texture, audio, dialogue/DSL, mesh/morph/FBX/assets, animation,
+  materials/lighting/acoustics, editor). Остаются: GPU palette 64
+  (документировано; influences 4/8 — T-296b), JSON cleanup T-302,
+  `ProjectLimits`-конфиг, финальные гейты.
+
+### 7.7 Тестирование/гейты
+- Последний полный зелёный срез: 01.01.2027 17:47 GMT+3 (2167 lib tests,
+  13 bins, examples 11/113/43/48, fmt/clippy/MSRV/doc/native smoke ok).
+- Волна 18:00–22:00 (OGON/Project Manager/лимиты/collab/Scenario/GA
+  registry/PTX/platform_cuda) имеет модульные отчёты, но **финальные
+  полные гейты ещё не запускались**; см. `docs/shifts/2026-01-01.md`,
+  `docs/RELEASE_READINESS.md`, `docs/PARALLEL_TRACKS.md`.

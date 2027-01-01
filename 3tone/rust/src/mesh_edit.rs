@@ -5,32 +5,32 @@ use crate::assets::{MeshAsset, Vertex3};
 use crate::ga::{GaError, Motor};
 
 /// Максимум вершин в редактируемой сетке.
-pub const MAX_EDIT_VERTICES: usize = 65_536;
+pub const MAX_EDIT_VERTICES: usize = 1_000_000;
 /// Максимум граней в редактируемой сетке.
-pub const MAX_EDIT_FACES: usize = 131_072;
+pub const MAX_EDIT_FACES: usize = 4_000_000;
 /// Максимум рёбер в редактируемой сетке.
-pub const MAX_EDIT_EDGES: usize = 262_144;
+pub const MAX_EDIT_EDGES: usize = 8_000_000;
 /// Максимум вершин в одной грани (полигон).
-pub const MAX_FACE_VERTICES: usize = 64;
+pub const MAX_FACE_VERTICES: usize = 256;
 /// Максимум команд в истории undo/redo.
-pub const MAX_UNDO_HISTORY: usize = 256;
+pub const MAX_UNDO_HISTORY: usize = 512;
 /// Максимум вершин, затрагиваемых одной командой трансформации.
 pub const MAX_COMMAND_VERTICES: usize = MAX_EDIT_VERTICES;
 /// Безопасный верхний предел ID (2^53 - 1), чтобы ID стабильно
 /// сериализовался в JSON-число без потери точности.
 pub const MAX_STABLE_ID: u32 = 0x001F_FFFF;
 /// Максимум слотов материала на одну редактируемую сетку.
-pub const MAX_MATERIAL_SLOTS: usize = 32;
+pub const MAX_MATERIAL_SLOTS: usize = 128;
 /// Максимум длины имени слота материала в байтах UTF-8.
-pub const MAX_MATERIAL_NAME_BYTES: usize = 64;
+pub const MAX_MATERIAL_NAME_BYTES: usize = 128;
 /// Максимум длины ссылки на материал/ассет в байтах UTF-8.
-pub const MAX_MATERIAL_REF_BYTES: usize = 256;
+pub const MAX_MATERIAL_REF_BYTES: usize = 512;
 /// Максимум рёбер в одной команде bevel.
 pub const MAX_BEVEL_EDGES: usize = MAX_EDIT_EDGES;
 /// Максимум вершин в одной команде snap.
 pub const MAX_SNAP_VERTICES: usize = MAX_EDIT_VERTICES;
 /// Максимум подкоманд в составной команде (`MeshEditCommand::Batch`).
-pub const MAX_BATCH_COMMANDS: usize = 64;
+pub const MAX_BATCH_COMMANDS: usize = 256;
 /// Относительный порог вырожденной (нулевой) площади полигона:
 /// `2*area <= DEGENERATE_AREA_RATIO * sum(edge_len^2)`.
 const DEGENERATE_AREA_RATIO: f64 = 1e-10;

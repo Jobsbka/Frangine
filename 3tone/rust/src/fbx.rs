@@ -74,7 +74,7 @@
 //!   and rotation and `[1, 1, 1]` scale.
 //! - Names: taken from the `Geometry` object name property, cut at the first
 //!   NUL byte (dropping suffixes such as `\x00\x01Geometry`), with control
-//!   characters removed, trimmed, and limited to 128 characters. Empty names
+//!   characters removed, trimmed, and limited to 256 characters. Empty names
 //!   fall back to `mesh_<index>` (zero-based mesh order).
 //! - Materials: [`parse_fbx_materials`] reads `Objects/Material` nodes (name
 //!   and optional `Properties70`/`Properties60` `DiffuseColor` of three numeric
@@ -94,7 +94,7 @@
 //!   payloads are never copied: [`FbxBlobRef`] stores the byte range in the
 //!   original input and [`blob_bytes`] slices it. Material, texture, video, and
 //!   property names are cut at the first NUL byte, decoded leniently as UTF-8,
-//!   stripped of control characters, trimmed, and limited to 128 Unicode
+//!   stripped of control characters, trimmed, and limited to 256 Unicode
 //!   scalar values; empty material/texture names fall back to `material_<i>` /
 //!   `texture_<i>` (zero-based object order), while missing or empty video
 //!   names yield `None`.
@@ -218,30 +218,30 @@
 //! is never mutated.
 //!
 //! Hard limits (violations return [`FbxError::LimitExceeded`] unless noted):
-//! file size [`MAX_FBX_FILE_BYTES`] (256 MiB), node nesting depth
-//! [`MAX_FBX_DEPTH`] (64), total nodes [`MAX_FBX_NODES`] (65 536), total
-//! properties [`MAX_FBX_PROPERTIES`] (1 000 000, at most 65 536 per node),
-//! node name length [`MAX_FBX_NODE_NAME_LEN`] (128 bytes), string property
-//! length [`MAX_FBX_BLOB_BYTES`] (1 MiB), decoded array bytes
-//! [`MAX_FBX_ARRAY_BYTES`] (128 MiB), mesh count [`MAX_FBX_MESHES`] (64),
-//! material/texture/video counts [`MAX_FBX_MATERIALS`] (256,
+//! file size [`MAX_FBX_FILE_BYTES`] (1 GiB), node nesting depth
+//! [`MAX_FBX_DEPTH`] (64), total nodes [`MAX_FBX_NODES`] (262 144), total
+//! properties [`MAX_FBX_PROPERTIES`] (4 000 000, at most 65 536 per node),
+//! node name length [`MAX_FBX_NODE_NAME_LEN`] (256 bytes), string property
+//! length [`MAX_FBX_BLOB_BYTES`] (16 MiB), decoded array bytes
+//! [`MAX_FBX_ARRAY_BYTES`] (512 MiB), mesh count [`MAX_FBX_MESHES`] (1 024),
+//! material/texture/video counts [`MAX_FBX_MATERIALS`] (1 024,
 //! [`FbxError::TooManyMaterials`]) and [`MAX_FBX_TEXTURES`] /
-//! [`MAX_FBX_VIDEOS`] (1024 each, [`FbxError::LimitExceeded`]), model count
-//! [`MAX_FBX_MODELS`] (4096, [`FbxError::TooManyModels`]), model/subtype name
-//! length [`MAX_FBX_MODEL_NAME_CHARS`] (128), skin count [`MAX_FBX_SKINS`] (64,
+//! [`MAX_FBX_VIDEOS`] (4 096 each, [`FbxError::LimitExceeded`]), model count
+//! [`MAX_FBX_MODELS`] (16 384, [`FbxError::TooManyModels`]), model/subtype name
+//! length [`MAX_FBX_MODEL_NAME_CHARS`] (256), skin count [`MAX_FBX_SKINS`] (256,
 //! [`FbxError::TooManySkins`]), clusters per skin
-//! [`MAX_FBX_CLUSTERS_PER_SKIN`] (256) and total cluster objects
-//! `MAX_FBX_SKINS * MAX_FBX_CLUSTERS_PER_SKIN` (16 384) both reported as
+//! [`MAX_FBX_CLUSTERS_PER_SKIN`] (1 024) and total cluster objects
+//! `MAX_FBX_SKINS * MAX_FBX_CLUSTERS_PER_SKIN` (262 144) both reported as
 //! [`FbxError::TooManyClusters`], `Indexes`/`Weights` pairs per cluster
-//! [`MAX_FBX_CLUSTER_WEIGHTS`] (1 000 000, [`FbxError::LimitExceeded`]), and
+//! [`MAX_FBX_CLUSTER_WEIGHTS`] (16 000 000, [`FbxError::LimitExceeded`]), and
 //! the asset vertex/index limits (`MAX_MESH_VERTICES`/`MAX_MESH_INDICES`),
-//! animation stacks [`MAX_FBX_ANIMATION_STACKS`] (64,
+//! animation stacks [`MAX_FBX_ANIMATION_STACKS`] (512,
 //! [`FbxError::TooManyAnimationStacks`]), layers per stack
-//! [`MAX_FBX_ANIMATION_LAYERS`] (16, [`FbxError::TooManyAnimationLayers`]),
-//! channels per layer [`MAX_FBX_ANIMATION_CHANNELS`] (1024,
+//! [`MAX_FBX_ANIMATION_LAYERS`] (64, [`FbxError::TooManyAnimationLayers`]),
+//! channels per layer [`MAX_FBX_ANIMATION_CHANNELS`] (8 192,
 //! [`FbxError::TooManyAnimationChannels`]), keys per curve
 //! [`MAX_FBX_ANIMATION_KEYS_PER_CURVE`] and total keys
-//! [`MAX_FBX_ANIMATION_KEYS_TOTAL`] (1 000 000 each,
+//! [`MAX_FBX_ANIMATION_KEYS_TOTAL`] (16 000 000 each,
 //! [`FbxError::TooManyAnimationKeys`]), and total animation objects
 //! `MAX_FBX_ANIMATION_OBJECTS` (65 536, [`FbxError::LimitExceeded`]).
 //! Raw `R` properties (embedded media such as `Video/Content`) are bounds-checked
@@ -320,48 +320,48 @@ pub const MAX_FBX_VERSION: u32 = 7700;
 /// First version using 64-bit node offsets.
 pub const FBX_64BIT_VERSION: u32 = 7500;
 
-/// Maximum accepted input file size in bytes (256 MiB).
-pub const MAX_FBX_FILE_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum accepted input file size in bytes (1 GiB).
+pub const MAX_FBX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum node nesting depth.
 pub const MAX_FBX_DEPTH: usize = 64;
 /// Maximum number of nodes in one file.
-pub const MAX_FBX_NODES: usize = 65_536;
+pub const MAX_FBX_NODES: usize = 262_144;
 /// Maximum number of properties across the whole file.
-pub const MAX_FBX_PROPERTIES: usize = 1_000_000;
+pub const MAX_FBX_PROPERTIES: usize = 4_000_000;
 /// Maximum number of properties on a single node.
 pub const MAX_FBX_PROPERTIES_PER_NODE: usize = 65_536;
 /// Maximum node name length in bytes.
-pub const MAX_FBX_NODE_NAME_LEN: usize = 128;
+pub const MAX_FBX_NODE_NAME_LEN: usize = 256;
 /// Maximum `S` string property payload length in bytes.
 ///
 /// Raw `R` payloads (for example embedded media `Content`) are bounds-checked
 /// and skipped without copying, so they are not subject to this limit.
-pub const MAX_FBX_BLOB_BYTES: usize = 1024 * 1024;
+pub const MAX_FBX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum decoded byte length of a single array property.
-pub const MAX_FBX_ARRAY_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_FBX_ARRAY_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of mesh geometries extracted from one file.
-pub const MAX_FBX_MESHES: usize = 64;
+pub const MAX_FBX_MESHES: usize = 1_024;
 /// Maximum sanitized mesh name length in Unicode scalar values.
-pub const MAX_FBX_MESH_NAME_CHARS: usize = 128;
+pub const MAX_FBX_MESH_NAME_CHARS: usize = 256;
 /// Maximum sanitized material, texture, video, and property name length in
 /// Unicode scalar values.
-pub const MAX_FBX_NAME_CHARS: usize = 128;
+pub const MAX_FBX_NAME_CHARS: usize = 256;
 /// Maximum number of `Material` objects extracted by [`parse_fbx_materials`].
-pub const MAX_FBX_MATERIALS: usize = 256;
+pub const MAX_FBX_MATERIALS: usize = 1_024;
 /// Maximum number of `Texture` objects inspected by [`parse_fbx_materials`].
-pub const MAX_FBX_TEXTURES: usize = 1024;
+pub const MAX_FBX_TEXTURES: usize = 4_096;
 /// Maximum number of `Video` objects inspected by [`parse_fbx_materials`].
-pub const MAX_FBX_VIDEOS: usize = 1024;
+pub const MAX_FBX_VIDEOS: usize = 4_096;
 /// Maximum number of `Model` objects extracted by [`parse_fbx_hierarchy`].
-pub const MAX_FBX_MODELS: usize = 4096;
+pub const MAX_FBX_MODELS: usize = 16_384;
 /// Maximum sanitized model name and subtype length in Unicode scalar values.
-pub const MAX_FBX_MODEL_NAME_CHARS: usize = 128;
+pub const MAX_FBX_MODEL_NAME_CHARS: usize = 256;
 /// Maximum number of `Skin` deformers extracted by [`parse_fbx_skinning`].
-pub const MAX_FBX_SKINS: usize = 64;
+pub const MAX_FBX_SKINS: usize = 256;
 /// Maximum number of `Cluster` deformers attached to one skin.
-pub const MAX_FBX_CLUSTERS_PER_SKIN: usize = 256;
+pub const MAX_FBX_CLUSTERS_PER_SKIN: usize = 1_024;
 /// Maximum number of `Indexes`/`Weights` pairs in one cluster.
-pub const MAX_FBX_CLUSTER_WEIGHTS: usize = 1_000_000;
+pub const MAX_FBX_CLUSTER_WEIGHTS: usize = 16_000_000;
 /// Maximum number of `Cluster` deformer objects scanned in one file.
 const MAX_FBX_CLUSTER_OBJECTS: usize = MAX_FBX_SKINS * MAX_FBX_CLUSTERS_PER_SKIN;
 /// FBX `KTime` ticks per second (`1 s = 46_186_158_000` ticks).
@@ -369,15 +369,15 @@ pub const FBX_KTIME_TICKS_PER_SECOND: i64 = 46_186_158_000;
 
 /// Maximum number of `AnimationStack` objects extracted by
 /// [`parse_fbx_animation`].
-pub const MAX_FBX_ANIMATION_STACKS: usize = 64;
+pub const MAX_FBX_ANIMATION_STACKS: usize = 512;
 /// Maximum number of `AnimationLayer` objects attached to one animation stack.
-pub const MAX_FBX_ANIMATION_LAYERS: usize = 16;
+pub const MAX_FBX_ANIMATION_LAYERS: usize = 64;
 /// Maximum number of `AnimationCurveNode` channels in one animation layer.
-pub const MAX_FBX_ANIMATION_CHANNELS: usize = 1024;
+pub const MAX_FBX_ANIMATION_CHANNELS: usize = 8_192;
 /// Maximum number of keys in one `AnimationCurve`.
-pub const MAX_FBX_ANIMATION_KEYS_PER_CURVE: usize = 1_000_000;
+pub const MAX_FBX_ANIMATION_KEYS_PER_CURVE: usize = 16_000_000;
 /// Maximum total number of keys across all extracted animation curves.
-pub const MAX_FBX_ANIMATION_KEYS_TOTAL: usize = 1_000_000;
+pub const MAX_FBX_ANIMATION_KEYS_TOTAL: usize = 16_000_000;
 /// Maximum number of distinct animation objects scanned in one file.
 const MAX_FBX_ANIMATION_OBJECTS: usize = 65_536;
 
@@ -4837,11 +4837,11 @@ pub fn parse_fbx_skinning(data: &[u8]) -> Result<Vec<FbxSkin>, FbxError> {
 // ---------------------------------------------------------------------------
 
 /// Maximum number of `BlendShape` deformer objects extracted from one file.
-pub const MAX_FBX_BLEND_SHAPES: usize = 64;
+pub const MAX_FBX_BLEND_SHAPES: usize = 256;
 /// Maximum number of `BlendShapeChannel` deformer objects extracted from one file.
-pub const MAX_FBX_BLEND_SHAPE_CHANNELS: usize = 256;
+pub const MAX_FBX_BLEND_SHAPE_CHANNELS: usize = 1_024;
 /// Maximum number of target `Geometry (Shape)` objects attached to one channel.
-pub const MAX_FBX_BLEND_SHAPE_TARGETS: usize = 256;
+pub const MAX_FBX_BLEND_SHAPE_TARGETS: usize = 1_024;
 
 /// One target shape (FBX `Geometry` with subtype `"Shape"`) of a blend shape
 /// channel: sparse or dense vertex/normal deltas keyed to control points of the
@@ -8435,7 +8435,7 @@ mod tests {
 
     #[test]
     fn geometry_names_are_sanitized_and_truncated() {
-        let long_name = vec![b'a'; 200];
+        let long_name = vec![b'a'; super::MAX_FBX_MESH_NAME_CHARS + 40];
         let names: Vec<Vec<u8>> = vec![
             b"Cube\x00\x01Geometry".to_vec(),
             b"Plain".to_vec(),
@@ -8468,7 +8468,7 @@ mod tests {
             "mesh_2".to_owned(),
             "BadName".to_owned(),
             "Spaced".to_owned(),
-            "a".repeat(128),
+            "a".repeat(super::MAX_FBX_MESH_NAME_CHARS),
             "Dup".to_owned(),
             "Dup".to_owned(),
         ];
@@ -9053,12 +9053,16 @@ mod tests {
             Err(FbxError::InvalidFormat)
         ));
 
+        // Name length is stored as u8 in both header formats, so the old 255>128
+        // overflow case is no longer representable when MAX_FBX_NODE_NAME_LEN is 256.
+        // A 255-byte name is within limit but the buffer is truncated.
         let mut huge_name = valid.clone();
         huge_name[root_start + 12] = 255;
         assert!(matches!(
             parse_fbx_meshes(&huge_name, MeshImportOptions::identity()),
-            Err(FbxError::LimitExceeded)
+            Err(FbxError::Truncated | FbxError::InvalidFormat)
         ));
+        assert_eq!(super::MAX_FBX_NODE_NAME_LEN, 256);
 
         let tiny = build_fbx(7400, &[tnode("A", vec![], vec![])]);
         let mut long_name = tiny.clone();
@@ -9654,7 +9658,7 @@ mod tests {
             vec![tnode("Properties70", vec![], vec![f32_diffuse])],
         );
         let material_empty = material_node(11, b"  \x07\x01 \x00\x01Material", None);
-        let long_name = vec![b'L'; 200];
+        let long_name = vec![b'L'; super::MAX_FBX_NAME_CHARS + 40];
         let material_long = material_node(12, &long_name, Some([0.5, 0.5, 0.5]));
         let material_invalid = material_node(13, b"\xff\xfe\x00\x01Material", None);
         let texture_property70 = texture_node(

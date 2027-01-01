@@ -35,9 +35,17 @@ pub mod audio_graph;
 pub mod audio_nodes;
 pub mod baking;
 pub mod cga;
+/// Deterministic CGA bubble/beer simulation and analytic CUDA beer renderer.
+pub mod cga_beer;
 pub mod cga_deform;
+/// GPU-accelerated CGA sphere/plane rendering on NVIDIA CUDA (PTX kernel, CGA coefficient buffers).
+pub mod cga_gpu;
+/// Конформная CGA-витрина: генерация упаковки сфер инверсиями + CUDA-рендер и метрики.
+pub mod cga_showcase;
 /// Character movement, grounding, and camera-relative controller state for action games.
 pub mod character_controller;
+/// Transport-agnostic host-authoritative collaboration session engine.
+pub mod collab;
 /// Deterministic 3D collision primitives, shape queries, and swept TOI tests.
 pub mod collision3d;
 pub mod compress;
@@ -71,6 +79,8 @@ pub mod input;
 pub mod iso_world;
 pub mod json;
 pub mod locale;
+/// Deterministic typed location operations, validation, and collaboration document bridge.
+pub mod location_ops;
 pub mod lod;
 pub mod material;
 pub mod math;
@@ -87,12 +97,16 @@ pub mod net;
 pub mod net_sim;
 pub mod nodes;
 pub mod ogon;
+/// Graph/Value bridge to canonical OGON v1 documents and CLI inspection helpers.
+pub mod ogon_graph;
 pub mod pack;
 pub mod particles;
 pub mod physics;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod platform_alsa;
+/// Safe CUDA Driver API wrapper for dynamic `nvcuda.dll` loading and PTX module execution.
+pub mod platform_cuda;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod platform_gl;
 pub mod platform_net;
@@ -109,6 +123,8 @@ pub mod profile;
 pub mod render;
 pub mod resource;
 pub mod runtime;
+/// Scenario document model (chapters/scenes/objectives/dialogues/variables) for writers.
+pub mod scenario;
 pub mod shader;
 /// Shader DSL parsing and deterministic GLSL code generation.
 pub mod shader_dsl;

@@ -448,6 +448,172 @@ mod backend {
         }
     }
 
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct SocketAddress {
+        lp_sockaddr: *mut SockAddrIn,
+        i_sockaddr_length: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct IpAdapterUnicastAddress {
+        alignment: u64,
+        next: *mut IpAdapterUnicastAddress,
+        address: SocketAddress,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct IpAdapterAddresses {
+        // `union { ULONGLONG Alignment; struct { ULONG Length; IF_INDEX IfIndex; }; }`
+        alignment: u64,
+        next: *mut IpAdapterAddresses,
+        adapter_name: *mut c_char,
+        first_unicast_address: *mut IpAdapterUnicastAddress,
+        first_anycast_address: *mut std::ffi::c_void,
+        first_multicast_address: *mut std::ffi::c_void,
+        first_dns_server_address: *mut std::ffi::c_void,
+        dns_suffix: *mut u16,
+        description: *mut u16,
+        friendly_name: *mut u16,
+        physical_address: [u8; 8],
+        physical_address_length: u32,
+        flags: u32,
+        mtu: u32,
+        if_type: u32,
+        oper_status: u32,
+        ipv6_if_index: u32,
+        zone_indices: [u32; 16],
+        first_prefix: *mut std::ffi::c_void,
+    }
+
+    const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+    const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+    const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x0008;
+    const GAA_FLAGS: u32 =
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+    fn is_apipa(address: Ipv4Addr) -> bool {
+        let octets = address.octets();
+        octets[0] == 169 && octets[1] == 254
+    }
+
+    /// Enumerate active (operational) adapter unicast IPv4 addresses.
+    ///
+    /// Returns a sorted, deduplicated list of non-loopback, non-unspecified,
+    /// non-link-local (APIPA) addresses. Never panics across FFI: any Winsock
+    /// or adapter-enumeration failure yields an empty vector.
+    pub fn local_ipv4_addresses() -> Result<Vec<Ipv4Addr>, NetError> {
+        ensure_winsock()?;
+
+        // First probe to obtain the required buffer size.
+        let mut size: u32 = 0;
+        let mut result = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                GAA_FLAGS,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if result != 0 && result != ERROR_BUFFER_OVERFLOW {
+            return Ok(Vec::new());
+        }
+        if size == 0 || size as usize > 16 * 1024 * 1024 {
+            return Ok(Vec::new());
+        }
+
+        let mut count = (size as usize + std::mem::size_of::<IpAdapterAddresses>() - 1)
+            / std::mem::size_of::<IpAdapterAddresses>();
+        if count == 0 {
+            count = 1;
+        }
+        // SAFETY: zeroed `repr(C)` adapter structures are valid initial values for
+        // the OS to overwrite.
+        let mut buffer: Vec<IpAdapterAddresses> = vec![unsafe { std::mem::zeroed() }; count];
+        let mut attempts = 0_u8;
+        loop {
+            attempts = attempts.saturating_add(1);
+            if attempts > 4 {
+                return Ok(Vec::new());
+            }
+            result = unsafe {
+                GetAdaptersAddresses(
+                    AF_INET as u32,
+                    GAA_FLAGS,
+                    std::ptr::null_mut(),
+                    buffer.as_mut_ptr(),
+                    &mut size,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+            if result == ERROR_BUFFER_OVERFLOW {
+                if size == 0 || size as usize > 16 * 1024 * 1024 {
+                    return Ok(Vec::new());
+                }
+                let new_count = (size as usize + std::mem::size_of::<IpAdapterAddresses>() - 1)
+                    / std::mem::size_of::<IpAdapterAddresses>();
+                let new_count = if new_count == 0 { 1 } else { new_count };
+                // SAFETY: zeroed adapter structures are valid initial values.
+                buffer.resize(new_count, unsafe { std::mem::zeroed() });
+                continue;
+            }
+            return Ok(Vec::new());
+        }
+
+        let mut found: std::collections::BTreeSet<Ipv4Addr> = std::collections::BTreeSet::new();
+        let mut adapter = buffer.as_ptr();
+        let mut adapter_count = 0_usize;
+        while !adapter.is_null() && adapter_count < 1024 {
+            // SAFETY: `adapter` points into the OS-allocated buffer for this call.
+            let current = unsafe { &*adapter };
+            if current.oper_status == 1 {
+                let mut unicast = current.first_unicast_address;
+                let mut unicast_count = 0_usize;
+                while !unicast.is_null() && unicast_count < 1024 {
+                    // SAFETY: `unicast` points into the same buffer.
+                    let entry = unsafe { &*unicast };
+                    if !entry.address.lp_sockaddr.is_null() {
+                        // SAFETY: sockaddr points into the same buffer and is at least
+                        // `SockAddrIn` sized for AF_INET entries.
+                        let sockaddr = unsafe { &*entry.address.lp_sockaddr };
+                        if i32::from(sockaddr.family) == AF_INET {
+                            let address = Ipv4Addr::from(sockaddr.addr);
+                            if !address.is_loopback()
+                                && !address.is_unspecified()
+                                && !is_apipa(address)
+                            {
+                                found.insert(address);
+                            }
+                        }
+                    }
+                    unicast = entry.next;
+                    unicast_count = unicast_count.saturating_add(1);
+                }
+            }
+            adapter = current.next;
+            adapter_count = adapter_count.saturating_add(1);
+        }
+
+        Ok(found.into_iter().collect())
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut std::ffi::c_void,
+            addresses: *mut IpAdapterAddresses,
+            size_pointer: *mut u32,
+        ) -> u32;
+    }
+
     impl NetTransport for UdpSocket {
         fn local_addr(&self) -> Result<SocketAddr, NetError> {
             UdpSocket::local_addr(self)
@@ -468,7 +634,7 @@ mod backend {
 
 #[cfg(not(target_os = "windows"))]
 mod backend {
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use super::SocketOptions;
     use crate::net::{NetError, NetTransport};
@@ -534,6 +700,13 @@ mod backend {
         pub fn close(self) -> Result<(), NetError> {
             Ok(())
         }
+
+        /// Safe fallback for non-Windows targets: adapter enumeration is not
+        /// implemented, so an empty list is returned. This keeps the portable
+        /// API available without platform-specific FFI.
+        pub fn local_ipv4_addresses() -> Result<Vec<Ipv4Addr>, NetError> {
+            Ok(Vec::new())
+        }
     }
 
     impl NetTransport for UdpSocket {
@@ -554,6 +727,7 @@ mod backend {
     }
 }
 
+pub use backend::local_ipv4_addresses;
 pub use backend::UdpSocket;
 
 /// Convenience re-export of the IPv4 broadcast address (used by LAN discovery).
@@ -697,12 +871,12 @@ mod tests {
                     saw_packet = true;
                     break;
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(2)),
                 Err(NetError::DatagramTruncated { capacity }) => {
                     assert_eq!(capacity, tiny.len());
                     saw_packet = true;
                     break;
                 }
+                Ok(None) => thread::sleep(Duration::from_millis(2)),
                 Err(error) => panic!("неожиданная ошибка приёма: {error}"),
             }
         }
@@ -890,7 +1064,8 @@ mod tests {
             }
             if let Some(snapshot) = rig.guest.latest_snapshot() {
                 snapshot_seen = true;
-                if let Some(player) = snapshot.players.iter().find(|p| p.slot == 1) {
+                let player = snapshot.players.iter().find(|p| p.slot == 1);
+                if let Some(player) = player {
                     if player.position[0] > last_guest_x + 0.01 {
                         moved = true;
                     }
@@ -929,5 +1104,265 @@ mod tests {
         assert!(saw_host_disconnect, "хост не получил Disconnect по UDP");
         assert_eq!(rig.host.status(), HostStatus::Listening);
         let _ = rig.host_addr;
+    }
+
+    #[test]
+    fn local_ipv4_addresses_sorted_unique_ipv4() {
+        let addresses = local_ipv4_addresses().unwrap_or_default();
+        let mut sorted = addresses.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(addresses, sorted);
+        for address in &addresses {
+            assert!(!address.is_loopback());
+            assert!(!address.is_unspecified());
+        }
+    }
+
+    #[test]
+    fn udp_bind_unspecified_and_localhost_ephemeral_works() {
+        if !udp_supported() {
+            skip("UDP не поддерживается на этой платформе");
+            return;
+        }
+        let a = match UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))) {
+            Ok(socket) => socket,
+            Err(error) => {
+                skip(&format!("не удалось привязать 0.0.0.0:0: {error}"));
+                return;
+            }
+        };
+        let b = match UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            Ok(socket) => socket,
+            Err(error) => {
+                skip(&format!("не удалось привязать 127.0.0.1:0: {error}"));
+                return;
+            }
+        };
+        let a_addr = match a.local_addr() {
+            Ok(addr) => addr,
+            Err(error) => {
+                skip(&format!("getsockname 0.0.0.0: {error}"));
+                return;
+            }
+        };
+        let b_addr = match b.local_addr() {
+            Ok(addr) => addr,
+            Err(error) => {
+                skip(&format!("getsockname 127.0.0.1: {error}"));
+                return;
+            }
+        };
+        assert_ne!(a_addr.port(), 0);
+        assert_ne!(b_addr.port(), 0);
+        assert!(matches!(
+            a_addr.ip(),
+            std::net::IpAddr::V4(v4) if v4.is_unspecified()
+        ));
+        assert!(matches!(
+            b_addr.ip(),
+            std::net::IpAddr::V4(v4) if v4.is_loopback()
+        ));
+
+        assert_eq!(a.send_to(b"ping", b_addr), Ok(4));
+        let mut buffer = [0_u8; 16];
+        let mut received = false;
+        for _ in 0..1000 {
+            match b.recv_from(&mut buffer) {
+                Ok(Some((len, source))) => {
+                    assert_eq!(&buffer[..len], b"ping");
+                    assert_eq!(source.port(), a_addr.port());
+                    received = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("platform_net: ошибка приёма: {error}");
+                    break;
+                }
+            }
+        }
+        assert!(received, "датаграмма 0.0.0.0 -> 127.0.0.1 не дошла");
+
+        let a_loopback = SocketAddr::from(([127, 0, 0, 1], a_addr.port()));
+        assert_eq!(b.send_to(b"pong", a_loopback), Ok(4));
+        let mut replied = false;
+        for _ in 0..1000 {
+            match a.recv_from(&mut buffer) {
+                Ok(Some((len, _source))) => {
+                    assert_eq!(&buffer[..len], b"pong");
+                    replied = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("platform_net: ошибка приёма ответа: {error}");
+                    break;
+                }
+            }
+        }
+        assert!(replied, "ответная датаграмма не дошла");
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct TestCollabDoc {
+        value: String,
+    }
+
+    impl TestCollabDoc {
+        fn new() -> Self {
+            Self {
+                value: String::new(),
+            }
+        }
+    }
+
+    impl crate::collab::CollabDocument for TestCollabDoc {
+        fn apply(&mut self, op: &[u8]) -> Result<(), String> {
+            let text = std::str::from_utf8(op).map_err(|_| "op не UTF-8".to_owned())?;
+            let rest = text
+                .strip_prefix("set:")
+                .ok_or_else(|| "ожидался префикс set:".to_owned())?;
+            if rest.is_empty() {
+                return Err("пустое значение".to_owned());
+            }
+            self.value = rest.to_owned();
+            Ok(())
+        }
+
+        fn snapshot(&self) -> Vec<u8> {
+            self.value.as_bytes().to_vec()
+        }
+
+        fn from_snapshot(bytes: &[u8]) -> Result<Self, String> {
+            let value = std::str::from_utf8(bytes)
+                .map_err(|_| "snapshot не UTF-8".to_owned())?
+                .to_owned();
+            Ok(Self { value })
+        }
+    }
+
+    fn poll_client_connected(
+        client: &mut crate::collab::CollabClient<UdpSocket, TestCollabDoc>,
+        now_ms: u64,
+        connected: &mut bool,
+    ) -> bool {
+        match client.poll(now_ms) {
+            Ok(events) => {
+                for event in events {
+                    if matches!(event, crate::collab::ClientEvent::Connected { .. }) {
+                        *connected = true;
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn real_udp_collab_join_welcome_edit_commit() {
+        if !udp_supported() {
+            skip("UDP не поддерживается на этой платформе");
+            return;
+        }
+        let _ = local_ipv4_addresses();
+
+        let host_socket = match UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            Ok(socket) => socket,
+            Err(error) => {
+                skip(&format!("не удалось привязать хост-сокет: {error}"));
+                return;
+            }
+        };
+        let host_port = match host_socket.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(error) => {
+                skip(&format!("getsockname хоста: {error}"));
+                return;
+            }
+        };
+        let guest_socket = match UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))) {
+            Ok(socket) => socket,
+            Err(error) => {
+                skip(&format!("не удалось привязать гостевой сокет: {error}"));
+                return;
+            }
+        };
+        let host_addr = SocketAddr::from(([127, 0, 0, 1], host_port));
+
+        let mut host = match crate::collab::CollabHost::new(
+            host_socket,
+            TestCollabDoc::new(),
+            crate::collab::CollabHostConfig::default(),
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                skip(&format!("не удалось создать хост-сессию: {error}"));
+                return;
+            }
+        };
+
+        let client_config = crate::collab::CollabClientConfig {
+            name: "client".to_owned(),
+            requested_role: crate::collab::PeerRole::Editor,
+            timeout_ms: 5000,
+            heartbeat_interval_ms: 1000,
+        };
+        let mut client: crate::collab::CollabClient<UdpSocket, TestCollabDoc> =
+            match crate::collab::CollabClient::connect(guest_socket, host_addr, client_config, 0) {
+                Ok(session) => session,
+                Err(error) => {
+                    skip(&format!("не удалось создать клиентскую сессию: {error}"));
+                    return;
+                }
+            };
+
+        let mut now_ms = 0_u64;
+        let mut connected = false;
+        let mut welcome_seen = false;
+        let mut edit_sent = false;
+        let mut converged = false;
+        for _ in 0..2000 {
+            now_ms = now_ms.saturating_add(1);
+            if host.poll(now_ms).is_err() {
+                break;
+            }
+            if !poll_client_connected(&mut client, now_ms, &mut connected) {
+                break;
+            }
+            let _ = host.poll(now_ms);
+
+            if connected && !welcome_seen && client.snapshot().is_some() {
+                welcome_seen = true;
+            }
+            if connected
+                && welcome_seen
+                && !edit_sent
+                && client.send_edit(b"set:42", now_ms).is_ok()
+            {
+                edit_sent = true;
+            }
+            if edit_sent {
+                let host_revision = host.revision();
+                let client_revision = client.revision();
+                if host_revision.get() >= 1
+                    && client_revision == host_revision
+                    && host.document().value == "42"
+                    && client
+                        .document()
+                        .is_some_and(|document| document.value == "42")
+                {
+                    converged = true;
+                    break;
+                }
+            }
+        }
+
+        assert!(connected, "клиент не подключился");
+        assert!(welcome_seen, "Welcome snapshot не получен");
+        assert!(edit_sent, "Edit не отправлен");
+        assert!(converged, "документ/ревизия не сошлись");
+        assert_eq!(host.revision(), client.revision());
     }
 }

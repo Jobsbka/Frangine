@@ -187,34 +187,34 @@ use crate::json::{self, JsonError, Value as JsonValue};
 pub const DIALOGUE_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum number of nodes in one dialogue graph.
-pub const MAX_DIALOGUE_NODES: usize = 1024;
+pub const MAX_DIALOGUE_NODES: usize = 16_384;
 
 /// Maximum number of choices per node.
-pub const MAX_DIALOGUE_CHOICES: usize = 16;
+pub const MAX_DIALOGUE_CHOICES: usize = 64;
 
 /// Maximum number of text pages (lines) per node.
-pub const MAX_DIALOGUE_LINES: usize = 32;
+pub const MAX_DIALOGUE_LINES: usize = 128;
 
 /// Maximum number of Unicode scalar values in one line, choice text, or title.
-pub const MAX_DIALOGUE_TEXT_CHARS: usize = 2048;
+pub const MAX_DIALOGUE_TEXT_CHARS: usize = 8192;
 
 /// Maximum nesting depth of a condition; the root condition has depth 1.
-pub const MAX_DIALOGUE_CONDITION_DEPTH: usize = 16;
+pub const MAX_DIALOGUE_CONDITION_DEPTH: usize = 64;
 
 /// Maximum number of effects in one `on_enter` list or one choice.
-pub const MAX_DIALOGUE_EFFECTS: usize = 32;
+pub const MAX_DIALOGUE_EFFECTS: usize = 128;
 
 /// Maximum number of distinct variables stored in one [`DialogueState`].
-pub const MAX_DIALOGUE_VARIABLES: usize = 1024;
+pub const MAX_DIALOGUE_VARIABLES: usize = 16_384;
 
 /// Maximum number of distinct flags stored in one [`DialogueState`].
-pub const MAX_DIALOGUE_FLAGS: usize = 1024;
+pub const MAX_DIALOGUE_FLAGS: usize = 16_384;
 
 /// Maximum number of distinct items stored in one [`DialogueState`].
-pub const MAX_DIALOGUE_ITEMS: usize = 1024;
+pub const MAX_DIALOGUE_ITEMS: usize = 16_384;
 
 /// Maximum number of Unicode scalar values in an id, name, speaker, portrait, or event.
-pub const MAX_DIALOGUE_NAME_CHARS: usize = 128;
+pub const MAX_DIALOGUE_NAME_CHARS: usize = 256;
 
 /// Largest integer that round-trips exactly through the shared `f64` JSON number layer.
 const MAX_SAFE_JSON_INTEGER: i64 = 9_007_199_254_740_991;
@@ -6196,6 +6196,72 @@ mod tests {
             Err(DialogueError::ConditionTooDeep { depth, limit })
                 if depth == MAX_DIALOGUE_CONDITION_DEPTH + 1 && limit == MAX_DIALOGUE_CONDITION_DEPTH
         ));
+    }
+
+    #[test]
+    fn expanded_limits_roundtrip_and_old_boundaries_are_accepted() {
+        // Values above the old limits must now be accepted and round-trip deterministically.
+        let long_text = "x".repeat(MAX_DIALOGUE_TEXT_CHARS);
+        let graph = DialogueGraph {
+            version: DIALOGUE_SCHEMA_VERSION,
+            start: Some("start".to_owned()),
+            title: Some("t".repeat(MAX_DIALOGUE_TEXT_CHARS)),
+            nodes: vec![
+                DialogueNode {
+                    id: "start".to_owned(),
+                    speaker: "S".repeat(MAX_DIALOGUE_NAME_CHARS),
+                    portrait: Some("P".repeat(MAX_DIALOGUE_NAME_CHARS)),
+                    lines: (0..MAX_DIALOGUE_LINES)
+                        .map(|i| {
+                            if i == 0 {
+                                long_text.clone()
+                            } else {
+                                format!("line {i}")
+                            }
+                        })
+                        .collect(),
+                    next: None,
+                    choices: (0..MAX_DIALOGUE_CHOICES)
+                        .map(|i| DialogueChoice {
+                            text: format!("choice {i} {}", "c".repeat(32)),
+                            next: None,
+                            condition: if i == 0 {
+                                Some(nested_not_condition(MAX_DIALOGUE_CONDITION_DEPTH))
+                            } else {
+                                None
+                            },
+                            effects: (0..MAX_DIALOGUE_EFFECTS)
+                                .map(|j| DialogueEffect::EmitEvent {
+                                    name: format!("evt_{i}_{j}"),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    on_enter: (0..MAX_DIALOGUE_EFFECTS)
+                        .map(|i| DialogueEffect::SetFlag {
+                            name: format!("f_{i}"),
+                            value: true,
+                        })
+                        .collect(),
+                },
+                DialogueNode {
+                    id: "end".to_owned(),
+                    speaker: "N".to_owned(),
+                    portrait: None,
+                    lines: vec!["bye".to_owned()],
+                    next: None,
+                    choices: Vec::new(),
+                    on_enter: Vec::new(),
+                },
+            ],
+        };
+        graph.validate().expect("expanded graph validates");
+
+        let json = graph.to_json().expect("serialize");
+        let reparsed = DialogueGraph::from_json(&json).expect("parse back");
+        assert_eq!(reparsed, graph);
+        let json2 = reparsed.to_json().expect("serialize again");
+        assert_eq!(json2, json);
     }
 
     #[test]

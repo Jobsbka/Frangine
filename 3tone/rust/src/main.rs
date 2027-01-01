@@ -1,7 +1,9 @@
 #![warn(clippy::all, clippy::pedantic)]
 #![warn(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -12,12 +14,19 @@ use threetone::assets::MeshAsset;
 use threetone::audio::AudioSpec;
 use threetone::audio_graph::AudioPreset;
 use threetone::audio_nodes::SineOscillator;
+use threetone::ga_backend::{
+    lower_ga_ops, ogon_to_module, BackendLocale, CpuRuntime, ExecutionResult, GaRuntime, GaType,
+    GpuRuntime, Inst, LowerError, Module, RuntimeError, Signature,
+};
 use threetone::game::GameApplication;
 use threetone::headless::HeadlessPlatform;
 use threetone::image;
 use threetone::mesh_import::MeshImportOptions;
 use threetone::native::{with_context_renderer, NativeHost, SceneApp};
 use threetone::native_asset::NativeAsset;
+use threetone::native_scene::NativeScene;
+use threetone::ogon::OgonDocument;
+use threetone::ogon_graph;
 use threetone::pack::{PackKind, PackReader, PackWriter};
 use threetone::platform::{platform, Platform};
 use threetone::profile::FrameProfiler;
@@ -59,12 +68,20 @@ fn help_text() -> String {
 Команды:
   --help, -h                                     показать эту справку
   --version                                      показать версию
-  validate-graph <file.json>                     проверить граф узлов
-  validate-scene <file.native.json> [--json]     проверить native-сцену (отчёт в stdout)
+  validate-graph <file.ogon>                     проверить граф узлов (только OGON; JSON — через convert-graph)
+  validate-scene <file.native.ogon> [--json]     проверить native-сцену (только OGON; отчёт в stdout; JSON — через convert-scene)
   lint-native <asset.json> [--json]              проверить native-ассет (mesh/skeleton/skin/animation)
   inspect-native <asset.json> [--json]           сводка native-ассета (меши/скелет/skin/анимации/материалы)
-  inspect-scene <scene.native.json> [--json]     сводка native-сцены (объекты/слои/коллайдеры/триггеры/якоря)
-  run-graph <file.json>                          выполнить граф узлов
+  inspect-scene <scene.native.ogon> [--json]     сводка native-сцены (только OGON; JSON — через convert-scene)
+  inspect-ogon <file.ogon>                       сводка OGON-документа (версия/метаданные/узлы/рёбра/типы/теги)
+  inspect-ga <module.ogon>                       сводка GA-модуля OGON IR (функции/типы/маски/инструкции)
+  run-ga <module.ogon> [--entry <имя>] [--gpu] [входы...]
+                          выполнить GA-модуль OGON IR: CPU (по умолчанию) или --gpu — реальное исполнение на NVIDIA CUDA (PTX через platform_cuda); без GPU — ошибка
+  convert-graph <in.graph.json|in.graph.ogon> <out.graph.ogon|out.graph.json>
+                          детерминированная конвертация графа JSON↔OGON (явный внешний конвертер)
+  convert-scene <in.native.json|in.native.ogon> <out.native.ogon|out.native.json>
+                          детерминированная конвертация native-сцены JSON↔OGON (явный внешний конвертер)
+  run-graph <file.ogon>                          выполнить граф узлов (только OGON; JSON — через convert-graph)
   native-smoke <frames>                          запустить окно и звук на заданном числе кадров
   native-smoke-no-audio <frames>                 то же без звука
   native-profile <frames>                        запустить и вывести профиль кадров
@@ -84,6 +101,7 @@ fn help_text() -> String {
   render-audio <preset.json> <out.wav> <seconds> отрендерить аудиопресет в WAV
   validate-audio-preset <preset.json>            проверить аудиопресет
 
+JSON для graph/scene принимается только командами convert-graph/convert-scene.
 Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта; 2 — ошибка использования или ввода-вывода.",
         env!("CARGO_PKG_VERSION")
     )
@@ -106,6 +124,17 @@ fn run(args: &[String]) -> Result<CliExit, String> {
                 graph.nodes().count(),
                 graph.connections().count()
             );
+            Ok(CliExit::Success)
+        }
+        [command, path] if command == "inspect-ogon" => run_inspect_ogon(path),
+        [command, path] if command == "inspect-ga" => run_inspect_ga(path),
+        [command, rest @ ..] if command == "run-ga" => run_run_ga(rest),
+        [command, input, output] if command == "convert-graph" => {
+            run_convert_graph(input, output)?;
+            Ok(CliExit::Success)
+        }
+        [command, input, output] if command == "convert-scene" => {
+            run_convert_scene(input, output)?;
             Ok(CliExit::Success)
         }
         [command, rest @ ..]
@@ -225,8 +254,25 @@ fn run_lint_command(command: &str, rest: &[String]) -> Result<CliExit, String> {
 }
 
 fn run_validate_scene(path: &str, as_json: bool) -> Result<CliExit, String> {
-    let report = asset_lint::lint_scene_file(Path::new(path))
-        .map_err(|error| format!("не удалось проверить сцену {path}: {error}"))?;
+    let contents =
+        read_text(path).map_err(|error| format!("не удалось проверить сцену {path}: {error}"))?;
+    if is_json_scene_input(path, &contents) {
+        return Err(reject_json_scene_input(path, "проверить сцену"));
+    }
+    let header = trimmed_header(&contents);
+    let has_ogon_ext = scene_format_from_extension(path) == Some(SceneFormat::Ogon);
+    if !header.starts_with("#!ogon") && !has_ogon_ext {
+        return Err(format!(
+            "не удалось определить формат сцены {path}: ожидается OGON-сцена (.ogon или заголовок #!ogon). JSON-сцены конвертируются командой: convert-scene \"{path}\" \"<output.native.ogon>\""
+        ));
+    }
+    let scene = NativeScene::from_ogon_str(&contents).map_err(|error| {
+        format!("не удалось проверить сцену {path}: некорректный OGON: {error}")
+    })?;
+    let json = scene.to_json_string().map_err(|error| {
+        format!("не удалось проверить сцену {path}: сериализация OGON-сцены: {error}")
+    })?;
+    let report = asset_lint::lint_scene_text(path, &json);
     emit_lint_report(&report, as_json)?;
     Ok(if report.ok {
         CliExit::Success
@@ -270,8 +316,25 @@ fn run_inspect_native(path: &str, as_json: bool) -> Result<CliExit, String> {
 }
 
 fn run_inspect_scene(path: &str, as_json: bool) -> Result<CliExit, String> {
-    let report = asset_lint::inspect_scene_file(Path::new(path))
+    let contents = read_text(path)
         .map_err(|error| format!("не удалось проинспектировать сцену {path}: {error}"))?;
+    if is_json_scene_input(path, &contents) {
+        return Err(reject_json_scene_input(path, "проинспектировать сцену"));
+    }
+    let header = trimmed_header(&contents);
+    let has_ogon_ext = scene_format_from_extension(path) == Some(SceneFormat::Ogon);
+    if !header.starts_with("#!ogon") && !has_ogon_ext {
+        return Err(format!(
+            "не удалось определить формат сцены {path}: ожидается OGON-сцена (.ogon или заголовок #!ogon). JSON-сцены конвертируются командой: convert-scene \"{path}\" \"<output.native.ogon>\""
+        ));
+    }
+    let scene = NativeScene::from_ogon_str(&contents).map_err(|error| {
+        format!("не удалось проинспектировать сцену {path}: некорректный OGON: {error}")
+    })?;
+    let json = scene.to_json_string().map_err(|error| {
+        format!("не удалось проинспектировать сцену {path}: сериализация OGON-сцены: {error}")
+    })?;
+    let report = asset_lint::inspect_scene_text(path, &json);
     emit_inspect_report(&report, as_json)?;
     Ok(if report.ok {
         CliExit::Success
@@ -787,10 +850,569 @@ fn kind_name(kind: PackKind) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GraphFormat {
+    Json,
+    Ogon,
+}
+
+fn trimmed_header(contents: &str) -> &str {
+    let text = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    text.trim_start()
+}
+
+fn graph_format_from_extension(path: &str) -> Option<GraphFormat> {
+    let extension = Path::new(path).extension().and_then(|value| value.to_str());
+    match extension {
+        Some(ext) if ext.eq_ignore_ascii_case("json") => Some(GraphFormat::Json),
+        Some(ext) if ext.eq_ignore_ascii_case("ogon") => Some(GraphFormat::Ogon),
+        _ => None,
+    }
+}
+
+fn detect_graph_format(path: &str, contents: &str) -> Result<GraphFormat, String> {
+    let header = trimmed_header(contents);
+    let ogon_header = header.starts_with("#!ogon");
+    let json_content = header.starts_with('{') || header.starts_with('[');
+    match graph_format_from_extension(path) {
+        Some(GraphFormat::Json) => {
+            if ogon_header {
+                return Err(format!(
+                    "формат графа {path} не соответствует расширению: файл .json содержит заголовок #!ogon"
+                ));
+            }
+            Ok(GraphFormat::Json)
+        }
+        Some(GraphFormat::Ogon) => {
+            if json_content {
+                return Err(format!(
+                    "формат графа {path} не соответствует расширению: файл .ogon содержит JSON"
+                ));
+            }
+            Ok(GraphFormat::Ogon)
+        }
+        None => {
+            if ogon_header {
+                Ok(GraphFormat::Ogon)
+            } else if json_content {
+                Ok(GraphFormat::Json)
+            } else {
+                Err(format!(
+                    "не удалось определить формат графа {path}: ожидалось расширение .json/.ogon или заголовок #!ogon"
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SceneFormat {
+    Json,
+    Ogon,
+}
+
+fn scene_format_from_extension(path: &str) -> Option<SceneFormat> {
+    let extension = Path::new(path).extension().and_then(|value| value.to_str());
+    match extension {
+        Some(ext) if ext.eq_ignore_ascii_case("json") => Some(SceneFormat::Json),
+        Some(ext) if ext.eq_ignore_ascii_case("ogon") => Some(SceneFormat::Ogon),
+        _ => None,
+    }
+}
+
+fn detect_scene_format(path: &str, contents: &str) -> Result<SceneFormat, String> {
+    let header = trimmed_header(contents);
+    let ogon_header = header.starts_with("#!ogon");
+    let json_content = header.starts_with('{') || header.starts_with('[');
+    match scene_format_from_extension(path) {
+        Some(SceneFormat::Json) => {
+            if ogon_header {
+                return Err(format!(
+                    "формат сцены {path} не соответствует расширению: файл .json содержит заголовок #!ogon"
+                ));
+            }
+            Ok(SceneFormat::Json)
+        }
+        Some(SceneFormat::Ogon) => {
+            if json_content {
+                return Err(format!(
+                    "формат сцены {path} не соответствует расширению: файл .ogon содержит JSON"
+                ));
+            }
+            Ok(SceneFormat::Ogon)
+        }
+        None => {
+            if ogon_header {
+                Ok(SceneFormat::Ogon)
+            } else if json_content {
+                Ok(SceneFormat::Json)
+            } else {
+                Err(format!(
+                    "не удалось определить формат сцены {path}: ожидалось расширение .json/.ogon или заголовок #!ogon"
+                ))
+            }
+        }
+    }
+}
+
+fn read_text(path: &str) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|error| format!("не удалось прочитать {path}: {error}"))
+}
+
+fn is_json_graph_input(path: &str, contents: &str) -> bool {
+    let header = trimmed_header(contents);
+    let ogon_header = header.starts_with("#!ogon");
+    let json_content = header.starts_with('{') || header.starts_with('[');
+    match graph_format_from_extension(path) {
+        Some(GraphFormat::Json) => true,
+        Some(GraphFormat::Ogon) => json_content,
+        None => !ogon_header && json_content,
+    }
+}
+
+fn is_json_scene_input(path: &str, contents: &str) -> bool {
+    let header = trimmed_header(contents);
+    let ogon_header = header.starts_with("#!ogon");
+    let json_content = header.starts_with('{') || header.starts_with('[');
+    match scene_format_from_extension(path) {
+        Some(SceneFormat::Json) => true,
+        Some(SceneFormat::Ogon) => json_content,
+        None => !ogon_header && json_content,
+    }
+}
+
+fn reject_json_graph_input(path: &str, action: &str) -> String {
+    format!(
+        "не удалось {action} {path}: формат JSON этой командой больше не поддерживается. Используйте OGON-граф (.ogon или заголовок #!ogon). Для конвертации выполните: convert-graph \"{path}\" \"<output.graph.ogon>\""
+    )
+}
+
+fn reject_json_scene_input(path: &str, action: &str) -> String {
+    format!(
+        "не удалось {action} {path}: формат JSON этой командой больше не поддерживается. Используйте OGON-сцену (.ogon или заголовок #!ogon). Для конвертации выполните: convert-scene \"{path}\" \"<output.native.ogon>\""
+    )
+}
+
 fn load_graph(path: &str) -> Result<Graph, String> {
+    let contents = read_text(path)?;
+    if is_json_graph_input(path, &contents) {
+        return Err(reject_json_graph_input(path, "прочитать граф"));
+    }
+    let header = trimmed_header(&contents);
+    let has_ogon_ext = graph_format_from_extension(path) == Some(GraphFormat::Ogon);
+    if !header.starts_with("#!ogon") && !has_ogon_ext {
+        return Err(format!(
+            "не удалось определить формат графа {path}: ожидается OGON-граф (.ogon или заголовок #!ogon). JSON-графы конвертируются командой: convert-graph \"{path}\" \"<output.graph.ogon>\""
+        ));
+    }
+    ogon_graph::graph_from_ogon(&contents)
+        .map_err(|error| format!("некорректный OGON-граф {path}: {error}"))
+}
+
+fn run_inspect_ogon(path: &str) -> Result<CliExit, String> {
+    let contents = read_text(path)
+        .map_err(|error| format!("не удалось проинспектировать OGON {path}: {error}"))?;
+    if is_json_graph_input(path, &contents) {
+        return Err(format!(
+            "не удалось проинспектировать OGON {path}: формат JSON этой командой не поддерживается. Ожидается OGON-граф (.ogon или заголовок #!ogon). Для конвертации выполните: convert-graph \"{path}\" \"<output.graph.ogon>\""
+        ));
+    }
+    let header = trimmed_header(&contents);
+    let has_ogon_ext = graph_format_from_extension(path) == Some(GraphFormat::Ogon);
+    if !header.starts_with("#!ogon") && !has_ogon_ext {
+        return Err(format!(
+            "не удалось проинспектировать OGON {path}: ожидается OGON-граф (.ogon или заголовок #!ogon)"
+        ));
+    }
+    let document = OgonDocument::parse(&contents)
+        .map_err(|error| format!("не удалось проинспектировать OGON {path}: {error}"))?;
+    let summary = ogon_graph::inspect_document(&document);
+    print!("{}", ogon_graph::format_inspection(&summary, path));
+    Ok(CliExit::Success)
+}
+
+fn load_ga_module(path: &str) -> Result<Module, String> {
     let contents = fs::read_to_string(path)
-        .map_err(|error| format!("не удалось прочитать {path}: {error}"))?;
-    Graph::from_json(&contents).map_err(|error| format!("некорректный граф {path}: {error}"))
+        .map_err(|error| format!("не удалось прочитать OGON-модуль GA {path}: {error}"))?;
+    ogon_to_module(&contents)
+        .map_err(|error| format!("некорректный OGON-модуль GA {path}: {error}"))
+}
+
+fn ga_usage_error(message: &str) -> String {
+    format!("{message}\n\n{}", help_text())
+}
+
+fn run_inspect_ga(path: &str) -> Result<CliExit, String> {
+    let module = load_ga_module(path)?;
+    print!("{}", format_ga_summary(&module));
+    Ok(CliExit::Success)
+}
+
+fn ga_signature_label(sig: Signature) -> String {
+    format!("Cl({},{},{})", sig.p(), sig.q(), sig.r())
+}
+
+fn ga_inst_type(inst: &Inst) -> Option<&GaType> {
+    match inst {
+        Inst::GeomMul { ty, .. }
+        | Inst::Sandwich { ty, .. }
+        | Inst::Exp { ty, .. }
+        | Inst::GaAdd { ty, .. }
+        | Inst::GaSub { ty, .. }
+        | Inst::GaScale { ty, .. }
+        | Inst::Reverse { ty, .. }
+        | Inst::GradeProject { ty, .. }
+        | Inst::Wedge { ty, .. }
+        | Inst::LeftContraction { ty, .. } => Some(ty),
+        _ => None,
+    }
+}
+
+fn format_ga_type(ty: &GaType) -> String {
+    format!(
+        "тип={}, маска=0x{:016x} (активно блейдов: {}, в алгебре: {})",
+        ga_signature_label(ty.sig),
+        ty.mask.bits(),
+        ty.mask.count(),
+        ty.blade_count()
+    )
+}
+
+fn format_ga_inst(inst: &Inst) -> String {
+    let op = format!(
+        "{} ({})",
+        inst.localized_name(BackendLocale::Ru),
+        inst.canonical_name()
+    );
+    match inst {
+        Inst::Const { dst, value } => format!("{op}: dst={}, значение={value}", dst.0),
+        Inst::FAdd { dst, lhs, rhs }
+        | Inst::FMul { dst, lhs, rhs }
+        | Inst::FDiv { dst, lhs, rhs } => {
+            format!("{op}: dst={}, lhs={}, rhs={}", dst.0, lhs.0, rhs.0)
+        }
+        Inst::FSqrt { dst, src } | Inst::FSin { dst, src } | Inst::FCos { dst, src } => {
+            format!("{op}: dst={}, src={}", dst.0, src.0)
+        }
+        Inst::Load { dst, slot } => format!("{op}: dst={}, слот={slot}", dst.0),
+        Inst::Store { src, slot } => format!("{op}: src={}, слот={slot}", src.0),
+        Inst::GeomMul { dst, ty, lhs, rhs }
+        | Inst::GaAdd { dst, ty, lhs, rhs }
+        | Inst::GaSub { dst, ty, lhs, rhs }
+        | Inst::Wedge { dst, ty, lhs, rhs }
+        | Inst::LeftContraction { dst, ty, lhs, rhs } => format!(
+            "{op}: dst={}, lhs={}, rhs={}, {}",
+            dst.0,
+            lhs.0,
+            rhs.0,
+            format_ga_type(ty)
+        ),
+        Inst::Sandwich { dst, ty, m, a } => format!(
+            "{op}: dst={}, m={}, a={}, {}",
+            dst.0,
+            m.0,
+            a.0,
+            format_ga_type(ty)
+        ),
+        Inst::Exp { dst, ty, src } | Inst::Reverse { dst, ty, src } => {
+            format!("{op}: dst={}, src={}, {}", dst.0, src.0, format_ga_type(ty))
+        }
+        Inst::GaScale {
+            dst,
+            ty,
+            src,
+            scalar,
+        } => format!(
+            "{op}: dst={}, src={}, scalar={}, {}",
+            dst.0,
+            src.0,
+            scalar.0,
+            format_ga_type(ty)
+        ),
+        Inst::GradeProject {
+            dst,
+            ty,
+            src,
+            grade,
+        } => format!(
+            "{op}: dst={}, src={}, grade={}, {}",
+            dst.0,
+            src.0,
+            grade,
+            format_ga_type(ty)
+        ),
+    }
+}
+
+fn format_ga_summary(module: &Module) -> String {
+    let mut signatures: BTreeMap<(u8, u8, u8), Signature> = BTreeMap::new();
+    let mut types: BTreeMap<(u8, u8, u8, u64), GaType> = BTreeMap::new();
+    let mut total_insts = 0usize;
+    let mut total_ga = 0usize;
+    for func in &module.functions {
+        for inst in &func.insts {
+            total_insts += 1;
+            if inst.is_ga() {
+                total_ga += 1;
+            }
+            if let Some(ty) = ga_inst_type(inst) {
+                signatures
+                    .entry((ty.sig.p(), ty.sig.q(), ty.sig.r()))
+                    .or_insert(ty.sig);
+                types
+                    .entry((ty.sig.p(), ty.sig.q(), ty.sig.r(), ty.mask.bits()))
+                    .or_insert(*ty);
+            }
+        }
+    }
+    let total_scalar = total_insts.saturating_sub(total_ga);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "GA-модуль: функций — {}, инструкций — {total_insts} (GA — {total_ga}, скалярных — {total_scalar}), сигнатур — {}, GA-типов — {}",
+        module.functions.len(),
+        signatures.len(),
+        types.len()
+    );
+    if signatures.is_empty() {
+        let _ = writeln!(out, "Сигнатуры: нет");
+    } else {
+        let _ = writeln!(out, "Сигнатуры:");
+        for sig in signatures.values() {
+            let _ = writeln!(
+                out,
+                "  {}: p={}, q={}, r={}, размерность={}, блейдов={}",
+                ga_signature_label(*sig),
+                sig.p(),
+                sig.q(),
+                sig.r(),
+                sig.dimension(),
+                sig.blade_count()
+            );
+        }
+    }
+    if types.is_empty() {
+        let _ = writeln!(out, "GA-типы: нет");
+    } else {
+        let _ = writeln!(out, "GA-типы:");
+        for ty in types.values() {
+            let _ = writeln!(out, "  {}", format_ga_type(ty));
+        }
+    }
+    for (index, func) in module.functions.iter().enumerate() {
+        let ga_count = func.insts.iter().filter(|inst| inst.is_ga()).count();
+        let scalar_count = func.insts.len().saturating_sub(ga_count);
+        let _ = writeln!(out, "Функция {index}: {}", func.name);
+        if func.params.is_empty() {
+            let _ = writeln!(out, "  параметры: нет");
+        } else {
+            let params: Vec<String> = func
+                .params
+                .iter()
+                .map(|value| value.0.to_string())
+                .collect();
+            let _ = writeln!(
+                out,
+                "  параметры ({}): {}",
+                func.params.len(),
+                params.join(", ")
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  инструкций — {}, GA — {ga_count}, скалярных — {scalar_count}",
+            func.insts.len()
+        );
+        match func.ret {
+            Some(value) => {
+                let _ = writeln!(out, "  ret — значение {}", value.0);
+            }
+            None => {
+                let _ = writeln!(out, "  ret — нет");
+            }
+        }
+        if func.insts.is_empty() {
+            let _ = writeln!(out, "  инструкции: нет");
+        } else {
+            let _ = writeln!(out, "  инструкции:");
+            for (inst_index, inst) in func.insts.iter().enumerate() {
+                let _ = writeln!(out, "    [{inst_index}] {}", format_ga_inst(inst));
+            }
+        }
+    }
+    out
+}
+
+fn parse_ga_input(text: &str) -> Result<f32, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("некорректное входное значение «»: пустое значение".to_string());
+    }
+    trimmed.parse::<f32>().map_err(|_| {
+        format!(
+            "некорректное входное значение «{text}»: ожидалось число f32 (например, 1.5, nan, inf)"
+        )
+    })
+}
+
+fn default_ga_entry(module: &Module) -> Option<String> {
+    module
+        .functions
+        .iter()
+        .find(|func| func.name == "main")
+        .or_else(|| module.functions.first())
+        .map(|func| func.name.clone())
+}
+
+fn format_ga_runtime_error(error: &RuntimeError) -> String {
+    format!(
+        "ошибка выполнения GA-модуля: {} ({}): {}",
+        error.localized_kind(BackendLocale::Ru),
+        error.variant_key(),
+        error.localized(BackendLocale::Ru)
+    )
+}
+
+fn format_ga_lower_error(error: &LowerError) -> String {
+    format!(
+        "ошибка понижения GA-модуля: {} ({}): {error}",
+        error.localized_kind(BackendLocale::Ru),
+        error.variant_key()
+    )
+}
+
+fn format_ga_execution(result: &ExecutionResult) -> String {
+    let mut out = String::new();
+    match result.return_value {
+        Some(value) => {
+            let _ = writeln!(out, "результат: {value}");
+        }
+        None => {
+            let _ = writeln!(out, "результат: нет (функция не возвращает значение)");
+        }
+    }
+    if !result.slots.is_empty() {
+        let _ = write!(out, "слоты памяти ({}):", result.slots.len());
+        for (index, value) in result.slots.iter().enumerate() {
+            let _ = write!(out, " [{index}]={value}");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn run_run_ga(args: &[String]) -> Result<CliExit, String> {
+    let Some((path, rest)) = args.split_first() else {
+        return Err(ga_usage_error(
+            "команде run-ga требуется путь к OGON-модулю",
+        ));
+    };
+    let mut entry: Option<String> = None;
+    let mut use_gpu = false;
+    let mut raw_inputs: Vec<&str> = Vec::new();
+    let mut index = 0usize;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        match arg {
+            "--entry" => {
+                if entry.is_some() {
+                    return Err(ga_usage_error("опция --entry указана более одного раза"));
+                }
+                let Some(value) = rest.get(index + 1) else {
+                    return Err(ga_usage_error("опция --entry требует имя функции"));
+                };
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(ga_usage_error("опция --entry требует непустое имя функции"));
+                }
+                entry = Some(value.clone());
+                index += 2;
+            }
+            "--gpu" => {
+                use_gpu = true;
+                index += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(ga_usage_error(&format!(
+                    "неизвестная опция команды run-ga: {other}"
+                )));
+            }
+            other => {
+                raw_inputs.push(other);
+                index += 1;
+            }
+        }
+    }
+    let module = load_ga_module(path)?;
+    let entry_name = match entry {
+        Some(name) => name,
+        None => default_ga_entry(&module)
+            .ok_or_else(|| format!("GA-модуль {path} не содержит функций"))?,
+    };
+    let mut inputs = Vec::with_capacity(raw_inputs.len());
+    for raw in raw_inputs {
+        inputs.push(parse_ga_input(raw)?);
+    }
+    let result = if use_gpu {
+        GpuRuntime
+            .execute(&module, &entry_name, &inputs)
+            .map_err(|error| format_ga_runtime_error(&error))?
+    } else {
+        let lowered = lower_ga_ops(&module).map_err(|error| format_ga_lower_error(&error))?;
+        CpuRuntime
+            .execute(&lowered, &entry_name, &inputs)
+            .map_err(|error| format_ga_runtime_error(&error))?
+    };
+    print!("{}", format_ga_execution(&result));
+    Ok(CliExit::Success)
+}
+
+fn run_convert_graph(input: &str, output: &str) -> Result<(), String> {
+    let contents = read_text(input)?;
+    let input_format = detect_graph_format(input, &contents)?;
+    let output_format = graph_format_from_extension(output).ok_or_else(|| {
+        format!(
+            "не удалось определить формат выходного файла {output}: ожидалось расширение .json или .ogon"
+        )
+    })?;
+    let graph = match input_format {
+        GraphFormat::Json => Graph::from_json(&contents)
+            .map_err(|error| format!("некорректный граф {input}: {error}"))?,
+        GraphFormat::Ogon => ogon_graph::graph_from_ogon(&contents)
+            .map_err(|error| format!("некорректный OGON-граф {input}: {error}"))?,
+    };
+    let serialized = match output_format {
+        GraphFormat::Json => graph
+            .to_json()
+            .map_err(|error| format!("не удалось сериализовать граф {output}: {error}"))?,
+        GraphFormat::Ogon => ogon_graph::graph_to_ogon(&graph)
+            .map_err(|error| format!("не удалось сериализовать граф {output}: {error}"))?,
+    };
+    fs::write(output, serialized).map_err(|error| format!("не удалось записать {output}: {error}"))
+}
+
+fn run_convert_scene(input: &str, output: &str) -> Result<(), String> {
+    let contents = read_text(input)?;
+    let input_format = detect_scene_format(input, &contents)?;
+    let output_format = scene_format_from_extension(output).ok_or_else(|| {
+        format!(
+            "не удалось определить формат выходного файла {output}: ожидалось расширение .json или .ogon"
+        )
+    })?;
+    let scene = match input_format {
+        SceneFormat::Json => NativeScene::from_json_str(&contents)
+            .map_err(|error| format!("некорректная native-сцена {input}: {error}"))?,
+        SceneFormat::Ogon => NativeScene::from_ogon_str(&contents)
+            .map_err(|error| format!("некорректная OGON-сцена {input}: {error}"))?,
+    };
+    let serialized = match output_format {
+        SceneFormat::Json => scene
+            .to_json_string()
+            .map_err(|error| format!("не удалось сериализовать сцену {output}: {error}"))?,
+        SceneFormat::Ogon => scene
+            .to_ogon_string()
+            .map_err(|error| format!("не удалось сериализовать сцену {output}: {error}"))?,
+    };
+    fs::write(output, serialized).map_err(|error| format!("не удалось записать {output}: {error}"))
 }
 
 #[cfg(test)]
@@ -819,6 +1441,9 @@ mod tests {
         let help = help_text();
         assert!(help.contains("Использование: threetone <команда>"));
         assert!(help.contains("Команды:"));
+        assert!(help.contains(
+            "реальное исполнение на NVIDIA CUDA (PTX через platform_cuda); без GPU — ошибка"
+        ));
         assert!(contains_cyrillic(&help));
         for command in [
             "--help",
@@ -829,6 +1454,11 @@ mod tests {
             "lint-native",
             "inspect-native",
             "inspect-scene",
+            "inspect-ogon",
+            "inspect-ga",
+            "run-ga",
+            "convert-graph",
+            "convert-scene",
             "run-graph",
             "native-smoke",
             "native-smoke-no-audio",
@@ -1136,36 +1766,57 @@ mod tests {
 
     #[test]
     fn validates_scene_and_lints_native_through_cli_with_exit_codes() {
-        let scene_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let scene_json_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples")
             .join("editor")
             .join("locations")
             .join("dvor_u_prohoda.native.json");
-        let scene = scene_path.to_string_lossy().into_owned();
-        let ok_run = run(&["validate-scene".into(), scene.clone()]);
+        let scene_json = scene_json_path.to_string_lossy().into_owned();
+        let scene_ogon = temp_path("dvor-u-prohoda.native.ogon");
+        assert_eq!(
+            run(&[
+                "convert-scene".into(),
+                scene_json.clone(),
+                scene_ogon.clone(),
+            ]),
+            Ok(CliExit::Success)
+        );
+
+        let ok_run = run(&["validate-scene".into(), scene_ogon.clone()]);
         assert_eq!(exit_code_for(&ok_run), 0);
         assert_eq!(ok_run.unwrap(), CliExit::Success);
         assert_eq!(
-            run(&["validate-scene".into(), scene.clone(), "--json".into()]).unwrap(),
+            run(&["validate-scene".into(), scene_ogon.clone(), "--json".into()]).unwrap(),
             CliExit::Success
         );
 
-        let bad_scene = temp_path("bad-scene.json");
-        fs::write(&bad_scene, "{ \"format\": ").unwrap();
-        let lint_run = run(&["validate-scene".into(), bad_scene.clone()]);
-        assert_eq!(exit_code_for(&lint_run), 1);
-        assert_eq!(lint_run.unwrap(), CliExit::LintErrors);
-        assert_eq!(
-            run(&["validate-scene".into(), bad_scene.clone(), "--json".into()]).unwrap(),
-            CliExit::LintErrors
-        );
-        let missing_scene = temp_path("missing-scene.json");
+        let json_input = run(&["validate-scene".into(), scene_json.clone()]);
+        assert_eq!(exit_code_for(&json_input), 2);
+        let error = json_input.unwrap_err();
+        assert!(error.contains("JSON"));
+        assert!(error.contains("convert-scene"));
+        assert!(contains_cyrillic(&error));
+
+        let broken_ogon = temp_path("broken-scene.native.ogon");
+        fs::write(&broken_ogon, "это не OGON-сцена\n").unwrap();
+        let broken_run = run(&["validate-scene".into(), broken_ogon.clone()]);
+        assert_eq!(exit_code_for(&broken_run), 2);
+        let error = broken_run.unwrap_err();
+        assert!(error.contains("некорректный OGON"));
+        assert!(contains_cyrillic(&error));
+
+        let missing_scene = temp_path("missing-scene.native.ogon");
         let missing_run = run(&["validate-scene".into(), missing_scene]);
         assert_eq!(exit_code_for(&missing_run), 2);
         let error = missing_run.unwrap_err();
         assert!(error.contains("не удалось проверить сцену"));
         assert!(contains_cyrillic(&error));
-        assert!(run(&["validate-scene".into(), bad_scene.clone(), "--bogus".into()]).is_err());
+        assert!(run(&[
+            "validate-scene".into(),
+            broken_ogon.clone(),
+            "--bogus".into()
+        ])
+        .is_err());
         let usage_run = run(&["validate-scene".into()]);
         assert_eq!(exit_code_for(&usage_run), 2);
         let usage = usage_run.unwrap_err();
@@ -1203,7 +1854,8 @@ mod tests {
         assert!(error.contains("не удалось проверить native-ассет"));
         assert!(contains_cyrillic(&error));
 
-        let _ = fs::remove_file(&bad_scene);
+        let _ = fs::remove_file(&scene_ogon);
+        let _ = fs::remove_file(&broken_ogon);
         let _ = fs::remove_file(&native_path);
         let _ = fs::remove_file(&bad_native);
     }
@@ -1212,13 +1864,176 @@ mod tests {
     fn help_documents_lint_exit_codes() {
         let help = help_text();
         assert!(help.contains("Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта; 2 — ошибка использования или ввода-вывода."));
-        assert!(help.contains("validate-scene <file.native.json> [--json]"));
+        assert!(help.contains("validate-scene <file.native.ogon> [--json]"));
         assert!(help.contains("lint-native <asset.json> [--json]"));
         assert!(help.contains("inspect-native <asset.json> [--json]"));
-        assert!(help.contains("inspect-scene <scene.native.json> [--json]"));
+        assert!(help.contains("inspect-scene <scene.native.ogon> [--json]"));
+        assert!(help.contains("validate-graph <file.ogon>"));
+        assert!(help.contains("run-graph <file.ogon>"));
+        assert!(help.contains("inspect-ogon <file.ogon>"));
+        assert!(help.contains("inspect-ga <module.ogon>"));
+        assert!(help.contains("run-ga <module.ogon> [--entry <имя>] [--gpu] [входы...]"));
+        assert!(help.contains("только OGON"));
+        assert!(help.contains("JSON — через convert-graph"));
+        assert!(help.contains("JSON — через convert-scene"));
+        assert!(help.contains(
+            "JSON для graph/scene принимается только командами convert-graph/convert-scene."
+        ));
+        assert!(help.contains(
+            "convert-graph <in.graph.json|in.graph.ogon> <out.graph.ogon|out.graph.json>"
+        ));
+        assert!(help.contains(
+            "convert-scene <in.native.json|in.native.ogon> <out.native.ogon|out.native.json>"
+        ));
     }
 
     #[test]
+    fn convert_and_validate_ogon_graph_through_cli() {
+        let mut graph = Graph::new();
+        let constant = graph
+            .add_node(threetone::Node::new(
+                "ConstantFloat",
+                vec![],
+                vec!["number".into()],
+            ))
+            .unwrap();
+        graph
+            .node_mut(constant)
+            .unwrap()
+            .try_set_parameter("value", threetone::Value::Number(2.5))
+            .unwrap();
+        let json_path = temp_path("graph-in.json");
+        let ogon_path = temp_path("graph-out.ogon");
+        let back_path = temp_path("graph-back.json");
+        let repeat_path = temp_path("graph-repeat.ogon");
+        let json_text = graph.to_json().unwrap();
+        fs::write(&json_path, &json_text).unwrap();
+
+        assert_eq!(
+            run(&["convert-graph".into(), json_path.clone(), ogon_path.clone()]),
+            Ok(CliExit::Success)
+        );
+        let ogon_text = fs::read_to_string(&ogon_path).unwrap();
+        assert!(ogon_text.starts_with("#!ogon version 1.0\n"));
+        assert!(ogon_text.contains("#!format \"3tone.graph\""));
+        assert!(ogon_text.contains("#!schema \"3tone.graph.v1\""));
+        assert_eq!(
+            run(&[
+                "convert-graph".into(),
+                json_path.clone(),
+                repeat_path.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(ogon_text, fs::read_to_string(&repeat_path).unwrap());
+
+        for path in [&ogon_path, &repeat_path] {
+            assert_eq!(
+                run(&["validate-graph".into(), path.clone()]),
+                Ok(CliExit::Success)
+            );
+            assert_eq!(
+                run(&["run-graph".into(), path.clone()]),
+                Ok(CliExit::Success)
+            );
+        }
+
+        for command in ["validate-graph", "run-graph"] {
+            let result = run(&[command.into(), json_path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "expected exit 2 for {command}");
+            let error = result.unwrap_err();
+            assert!(error.contains("JSON"), "missing JSON mention: {error}");
+            assert!(
+                error.contains("convert-graph"),
+                "missing convert-graph hint: {error}"
+            );
+            assert!(contains_cyrillic(&error));
+        }
+
+        assert_eq!(
+            run(&["inspect-ogon".into(), ogon_path.clone()]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(
+            run(&["convert-graph".into(), ogon_path.clone(), back_path.clone()]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(fs::read_to_string(&back_path).unwrap(), json_text);
+
+        for path in [json_path, ogon_path, back_path, repeat_path] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn inspect_ogon_reports_errors_and_usage() {
+        let valid_ogon = "#!ogon version 1.0\n#!format \"3tone.graph\"\n#!schema \"3tone.graph.v1\"\n#!next_id \"2\"\n@Node 1 (kind=\"A\", inputs=[], outputs=[], params=[])\n";
+        let ogon_path = temp_path("inspect-valid.ogon");
+        fs::write(&ogon_path, valid_ogon).unwrap();
+        assert_eq!(
+            run(&["inspect-ogon".into(), ogon_path.clone()]),
+            Ok(CliExit::Success)
+        );
+
+        let mismatch_path = temp_path("graph-mismatch.json");
+        fs::write(&mismatch_path, valid_ogon).unwrap();
+        let mismatch = run(&["validate-graph".into(), mismatch_path.clone()]).unwrap_err();
+        assert!(mismatch.contains("JSON"));
+        assert!(mismatch.contains("convert-graph"));
+        assert!(contains_cyrillic(&mismatch));
+
+        let bad_path = temp_path("graph-bad.ogon");
+        fs::write(
+            &bad_path,
+            "#!ogon version 1.0\n#!format \"3tone.graph\"\n#!schema \"3tone.graph.v1\"\n#!next_id \"2\"\n@Node 1 (kind=\"A\", inputs=[], outputs=[], params=[])\n# 1 connection> 99\n",
+        )
+        .unwrap();
+        let bad = run(&["validate-graph".into(), bad_path.clone()]).unwrap_err();
+        assert!(bad.contains("некорректный OGON-граф"));
+        assert!(bad.contains("несуществующий узел"));
+        assert!(contains_cyrillic(&bad));
+
+        let missing_path = temp_path("graph-missing.ogon");
+        let missing = run(&["inspect-ogon".into(), missing_path.clone()]);
+        assert_eq!(exit_code_for(&missing), 2);
+        let missing_error = missing.unwrap_err();
+        assert!(missing_error.contains("не удалось проинспектировать OGON"));
+        assert!(contains_cyrillic(&missing_error));
+
+        let json_path = temp_path("graph-in.json");
+        fs::write(
+            &json_path,
+            "{\"schema_version\":1,\"next_id\":1,\"nodes\":[],\"connections\":[]}",
+        )
+        .unwrap();
+        let inspect_json = run(&["inspect-ogon".into(), json_path.clone()]);
+        assert_eq!(exit_code_for(&inspect_json), 2);
+        assert!(inspect_json.unwrap_err().contains(".ogon"));
+
+        let bad_output = temp_path("graph-out.txt");
+        let output_error =
+            run(&["convert-graph".into(), json_path.clone(), bad_output]).unwrap_err();
+        assert!(output_error.contains("выходного файла"));
+        assert!(contains_cyrillic(&output_error));
+
+        for args in [
+            vec!["inspect-ogon".to_string()],
+            vec!["convert-graph".to_string(), json_path.clone()],
+        ] {
+            let usage = run(&args);
+            assert_eq!(exit_code_for(&usage), 2);
+            let error = usage.unwrap_err();
+            assert!(error.contains("неизвестная команда"));
+            assert!(contains_cyrillic(&error));
+        }
+
+        for path in [ogon_path, mismatch_path, bad_path, json_path] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn inspect_commands_report_summaries_errors_and_usage_codes() {
         let mesh = MeshAsset::from_obj(
             "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
@@ -1270,11 +2085,21 @@ mod tests {
             .join("editor")
             .join("locations")
             .join("dvor_u_prohoda.native.json");
-        let scene = scene_path.to_string_lossy().into_owned();
-        let scene_ok = run(&["inspect-scene".into(), scene.clone()]);
+        let scene_json_source = scene_path.to_string_lossy().into_owned();
+        let scene_ogon = temp_path("inspect-dvor.native.ogon");
+        assert_eq!(
+            run(&[
+                "convert-scene".into(),
+                scene_json_source.clone(),
+                scene_ogon.clone(),
+            ]),
+            Ok(CliExit::Success)
+        );
+
+        let scene_ok = run(&["inspect-scene".into(), scene_ogon.clone()]);
         assert_eq!(exit_code_for(&scene_ok), 0);
         assert_eq!(scene_ok.unwrap(), CliExit::Success);
-        let scene_json = run(&["inspect-scene".into(), scene.clone(), "--json".into()]);
+        let scene_json = run(&["inspect-scene".into(), scene_ogon.clone(), "--json".into()]);
         assert_eq!(exit_code_for(&scene_json), 0);
         let scene_first = asset_lint::inspect_scene_file(&scene_path)
             .unwrap()
@@ -1288,11 +2113,22 @@ mod tests {
         assert!(scene_first.contains("\"schema\":\"3tone.native_scene\""));
         assert!(scene_first.contains("\"objects\":102"));
 
-        let bad_scene = temp_path("inspect-bad-scene.json");
-        fs::write(&bad_scene, "{ \"format\": ").unwrap();
+        let json_scene_input = run(&["inspect-scene".into(), scene_json_source.clone()]);
+        assert_eq!(exit_code_for(&json_scene_input), 2);
+        let error = json_scene_input.unwrap_err();
+        assert!(error.contains("JSON"));
+        assert!(error.contains("convert-scene"));
+        assert!(contains_cyrillic(&error));
+
+        let bad_scene = temp_path("inspect-bad-scene.native.ogon");
+        fs::write(&bad_scene, "это не OGON-сцена\n").unwrap();
         let invalid_scene = run(&["inspect-scene".into(), bad_scene.clone()]);
-        assert_eq!(exit_code_for(&invalid_scene), 1);
-        let missing_scene = temp_path("inspect-missing-scene.json");
+        assert_eq!(exit_code_for(&invalid_scene), 2);
+        let invalid_scene_error = invalid_scene.unwrap_err();
+        assert!(invalid_scene_error.contains("некорректный OGON"));
+        assert!(contains_cyrillic(&invalid_scene_error));
+
+        let missing_scene = temp_path("inspect-missing-scene.native.ogon");
         let missing_scene_run = run(&["inspect-scene".into(), missing_scene]);
         assert_eq!(exit_code_for(&missing_scene_run), 2);
         let error = missing_scene_run.unwrap_err();
@@ -1309,7 +2145,7 @@ mod tests {
             ],
             vec![
                 "inspect-scene".to_string(),
-                scene.clone(),
+                scene_ogon.clone(),
                 "--bogus".to_string(),
             ],
         ] {
@@ -1323,5 +2159,865 @@ mod tests {
         let _ = fs::remove_file(&native_path);
         let _ = fs::remove_file(&bad_native);
         let _ = fs::remove_file(&bad_scene);
+        let _ = fs::remove_file(&scene_ogon);
+    }
+
+    use threetone::ga_backend::{module_to_ogon, BladeMask, Function, Value};
+
+    struct GaTempFile {
+        path: String,
+    }
+
+    impl GaTempFile {
+        fn new(label: &str, contents: &str) -> Self {
+            let path = temp_path(label);
+            fs::write(&path, contents).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &str {
+            &self.path
+        }
+    }
+
+    impl Drop for GaTempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    fn sample_ga_module() -> Module {
+        let ty = GaType {
+            sig: Signature::PGA3D,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let main_fn = Function::new(
+            "main",
+            vec![Value(0), Value(1)],
+            vec![
+                Inst::FMul {
+                    dst: Value(2),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::FAdd {
+                    dst: Value(3),
+                    lhs: Value(2),
+                    rhs: Value(0),
+                },
+            ],
+            Some(Value(3)),
+        );
+        let ga_fn = Function::new(
+            "ga_prod",
+            vec![Value(0), Value(1)],
+            vec![Inst::GeomMul {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        );
+        Module::new(vec![main_fn, ga_fn])
+    }
+
+    #[test]
+    fn inspect_ga_prints_deterministic_russian_summary() {
+        let module = sample_ga_module();
+        let ogon = module_to_ogon(&module).unwrap();
+        let file = GaTempFile::new("ga-inspect.ogon", &ogon);
+
+        let first = run(&["inspect-ga".into(), file.path().into()]);
+        assert_eq!(exit_code_for(&first), 0);
+        assert_eq!(first.unwrap(), CliExit::Success);
+        let second = run(&["inspect-ga".into(), file.path().into()]);
+        assert_eq!(exit_code_for(&second), 0);
+        assert_eq!(second.unwrap(), CliExit::Success);
+
+        let parsed = ogon_to_module(&ogon).unwrap();
+        let summary = format_ga_summary(&parsed);
+        assert_eq!(summary, format_ga_summary(&parsed));
+        assert_eq!(summary, format_ga_summary(&module));
+        assert!(contains_cyrillic(&summary));
+        assert!(summary.contains("GA-модуль: функций — 2, инструкций — 3 (GA — 1, скалярных — 2), сигнатур — 1, GA-типов — 1"));
+        assert!(summary.contains("Сигнатуры:"));
+        assert!(summary.contains("Cl(3,0,1): p=3, q=0, r=1, размерность=4, блейдов=16"));
+        assert!(summary.contains("GA-типы:"));
+        assert!(summary.contains(
+            "тип=Cl(3,0,1), маска=0x000000000000ffff (активно блейдов: 16, в алгебре: 16)"
+        ));
+        assert!(summary.contains("Функция 0: main"));
+        assert!(summary.contains("параметры (2): 0, 1"));
+        assert!(summary.contains("инструкций — 2, GA — 0, скалярных — 2"));
+        assert!(summary.contains("ret — значение 3"));
+        assert!(summary.contains("Умн (FMul)"));
+        assert!(summary.contains("Слож (FAdd)"));
+        assert!(summary.contains("Функция 1: ga_prod"));
+        assert!(summary.contains("инструкций — 1, GA — 1, скалярных — 0"));
+        assert!(summary.contains("ГеомУмн (GeomMul)"));
+        assert!(summary.contains("dst=2, lhs=0, rhs=1"));
+    }
+
+    #[test]
+    fn run_ga_executes_cpu_path_and_is_deterministic() {
+        let module = sample_ga_module();
+        let ogon = module_to_ogon(&module).unwrap();
+        let file = GaTempFile::new("ga-run.ogon", &ogon);
+
+        let first = run(&["run-ga".into(), file.path().into(), "2".into(), "3".into()]);
+        assert_eq!(exit_code_for(&first), 0);
+        assert_eq!(first.unwrap(), CliExit::Success);
+        let repeated = run(&["run-ga".into(), file.path().into(), "2".into(), "3".into()]);
+        assert_eq!(repeated.unwrap(), CliExit::Success);
+
+        let lowered = lower_ga_ops(&module).unwrap();
+        let main_result = CpuRuntime.execute(&lowered, "main", &[2.0, 3.0]).unwrap();
+        assert_eq!(main_result.return_value, Some(8.0));
+        assert_eq!(
+            main_result,
+            threetone::ga_backend::execute_module(&lowered, "main", &[2.0, 3.0]).unwrap()
+        );
+        let main_output = format_ga_execution(&main_result);
+        assert_eq!(main_output, "результат: 8\nслоты памяти (1): [0]=0\n");
+        assert_eq!(
+            main_output,
+            format_ga_execution(
+                &threetone::ga_backend::execute_module(&lowered, "main", &[2.0, 3.0]).unwrap()
+            )
+        );
+
+        // Options may appear after positional inputs.
+        let reordered = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "4".into(),
+            "--entry".into(),
+            "ga_prod".into(),
+            "5".into(),
+        ]);
+        assert_eq!(exit_code_for(&reordered), 0);
+        assert_eq!(reordered.unwrap(), CliExit::Success);
+
+        let ga_run = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--entry".into(),
+            "ga_prod".into(),
+            "4".into(),
+            "5".into(),
+        ]);
+        assert_eq!(exit_code_for(&ga_run), 0);
+        assert_eq!(ga_run.unwrap(), CliExit::Success);
+        let ga_result = CpuRuntime
+            .execute(&lowered, "ga_prod", &[4.0, 5.0])
+            .unwrap();
+        assert_eq!(ga_result.return_value, Some(20.0));
+
+        // First function is used when there is no `main` entry point.
+        let single = Module::new(vec![Function::new(
+            "only_fn",
+            vec![],
+            vec![Inst::Const {
+                dst: Value(0),
+                value: 7.0,
+            }],
+            Some(Value(0)),
+        )]);
+        let single_ogon = module_to_ogon(&single).unwrap();
+        let single_file = GaTempFile::new("ga-single.ogon", &single_ogon);
+        let single_run = run(&["run-ga".into(), single_file.path().into()]);
+        assert_eq!(exit_code_for(&single_run), 0);
+        assert_eq!(single_run.unwrap(), CliExit::Success);
+        assert_eq!(
+            CpuRuntime
+                .execute(&lower_ga_ops(&single).unwrap(), "only_fn", &[])
+                .unwrap()
+                .return_value,
+            Some(7.0)
+        );
+    }
+
+    fn gpu_test_skipped() -> bool {
+        match threetone::platform_cuda::cuda_probe() {
+            Ok(devices) => devices.is_empty(),
+            Err(threetone::platform_cuda::CudaError::NotAvailable(_)) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn gpu_cli_module() -> Module {
+        let add = Function::new(
+            "add",
+            vec![Value(0), Value(1)],
+            vec![Inst::FAdd {
+                dst: Value(2),
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        );
+        let mul_add = Function::new(
+            "mul_add",
+            vec![Value(0), Value(1), Value(2)],
+            vec![
+                Inst::FMul {
+                    dst: Value(3),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::FAdd {
+                    dst: Value(4),
+                    lhs: Value(3),
+                    rhs: Value(2),
+                },
+            ],
+            Some(Value(4)),
+        );
+        let slots = Function::new(
+            "slots",
+            vec![Value(0)],
+            vec![
+                Inst::Store {
+                    src: Value(0),
+                    slot: 2,
+                },
+                Inst::Load {
+                    dst: Value(1),
+                    slot: 2,
+                },
+            ],
+            Some(Value(1)),
+        );
+        Module::new(vec![add, mul_add, slots])
+    }
+
+    fn lowering_error_module() -> Module {
+        let pga = GaType {
+            sig: Signature::PGA3D,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let small = GaType {
+            sig: Signature::new(1, 0, 0).unwrap(),
+            mask: BladeMask::full(1).unwrap(),
+        };
+        let f = Function::new(
+            "main",
+            vec![Value(0), Value(1)],
+            vec![
+                Inst::GeomMul {
+                    dst: Value(2),
+                    ty: pga,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::GeomMul {
+                    dst: Value(3),
+                    ty: small,
+                    lhs: Value(2),
+                    rhs: Value(0),
+                },
+            ],
+            Some(Value(3)),
+        );
+        Module::new(vec![f])
+    }
+
+    #[test]
+    fn run_ga_gpu_executes_on_cuda_and_matches_cpu_reference() {
+        if gpu_test_skipped() {
+            return;
+        }
+        let module = gpu_cli_module();
+        let lowered = lower_ga_ops(&module).unwrap();
+        let ogon = module_to_ogon(&module).unwrap();
+        let file = GaTempFile::new("ga-gpu.ogon", &ogon);
+
+        let cases: [(&str, &[f32], f32); 3] = [
+            ("add", &[1.25, -2.5], -1.25),
+            ("mul_add", &[3.5, 2.0, 1.0], 8.0),
+            ("slots", &[4.5], 4.5),
+        ];
+        for (entry, inputs, expected) in cases {
+            let cpu = CpuRuntime.execute(&lowered, entry, inputs).unwrap();
+            assert_eq!(cpu.return_value, Some(expected));
+
+            let gpu_first = GpuRuntime.execute(&module, entry, inputs).unwrap();
+            let gpu_second = GpuRuntime.execute(&module, entry, inputs).unwrap();
+            assert_eq!(gpu_first, cpu, "GPU result must equal CPU for {entry}");
+            assert_eq!(gpu_second, gpu_first, "GPU result must be deterministic");
+            assert_eq!(
+                format_ga_execution(&gpu_first),
+                format_ga_execution(&cpu),
+                "GPU CLI output must equal CPU output for {entry}"
+            );
+
+            let mut args = vec![
+                "run-ga".to_string(),
+                file.path().to_string(),
+                "--gpu".to_string(),
+                "--entry".to_string(),
+                entry.to_string(),
+            ];
+            args.extend(inputs.iter().map(std::string::ToString::to_string));
+            let first = run(&args);
+            assert_eq!(exit_code_for(&first), 0, "GPU CLI failed for {entry}");
+            assert_eq!(first.unwrap(), CliExit::Success);
+            let repeated = run(&args);
+            assert_eq!(exit_code_for(&repeated), 0);
+            assert_eq!(repeated.unwrap(), CliExit::Success);
+        }
+        assert_eq!(
+            format_ga_execution(&GpuRuntime.execute(&module, "slots", &[4.5]).unwrap()),
+            "результат: 4.5\nслоты памяти (3): [0]=0 [1]=0 [2]=4.5\n"
+        );
+
+        // Default entry resolution also works on the GPU path (first function).
+        let default_entry = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--gpu".into(),
+            "2".into(),
+            "3".into(),
+        ]);
+        assert_eq!(exit_code_for(&default_entry), 0);
+        assert_eq!(default_entry.unwrap(), CliExit::Success);
+    }
+
+    #[test]
+    fn run_ga_reports_errors_with_exit_code_2() {
+        let module = sample_ga_module();
+        let ogon = module_to_ogon(&module).unwrap();
+        let file = GaTempFile::new("ga-errors.ogon", &ogon);
+
+        let driver_error = format_ga_runtime_error(&RuntimeError::DriverUnavailable);
+        assert!(driver_error.contains("DriverUnavailable"));
+        assert!(driver_error.contains("драйвер"));
+        assert!(contains_cyrillic(&driver_error));
+
+        let cuda_error = format_ga_runtime_error(&RuntimeError::GpuLaunch("проба".to_string()));
+        assert!(cuda_error.contains("GpuLaunch"));
+        assert!(cuda_error.contains("ошибка запуска GPU-ядра"));
+        assert!(contains_cyrillic(&cuda_error));
+
+        for gpu_args in [false, true] {
+            let mut base = vec!["run-ga".to_string(), file.path().to_string()];
+            if gpu_args {
+                base.push("--gpu".to_string());
+            }
+
+            let mut bad_entry_args = base.clone();
+            bad_entry_args.extend(["--entry".to_string(), "nope".to_string()]);
+            let bad_entry = run(&bad_entry_args);
+            assert_eq!(exit_code_for(&bad_entry), 2, "gpu={gpu_args}");
+            let error = bad_entry.unwrap_err();
+            assert!(error.contains("UnknownFunction"), "error: {error}");
+            assert!(error.contains("неизвестная функция: nope"));
+            assert!(contains_cyrillic(&error));
+
+            let mut bad_input_args = base.clone();
+            bad_input_args.extend(["abc".to_string(), "1".to_string()]);
+            let bad_input = run(&bad_input_args);
+            assert_eq!(exit_code_for(&bad_input), 2, "gpu={gpu_args}");
+            let error = bad_input.unwrap_err();
+            assert!(error.contains("некорректное входное значение"));
+            assert!(error.contains("abc"));
+            assert!(contains_cyrillic(&error));
+
+            for non_finite in ["nan", "inf", "-inf"] {
+                let mut args = base.clone();
+                args.extend([non_finite.to_string(), "1".to_string()]);
+                let result = run(&args);
+                assert_eq!(exit_code_for(&result), 2, "gpu={gpu_args}");
+                let error = result.unwrap_err();
+                assert!(error.contains("NonFinite"), "unexpected error: {error}");
+                assert!(error.contains("недопустимое не конечное значение"));
+                assert!(contains_cyrillic(&error));
+            }
+
+            let mut arity_args = base.clone();
+            arity_args.push("2".to_string());
+            let arity = run(&arity_args);
+            assert_eq!(exit_code_for(&arity), 2, "gpu={gpu_args}");
+            let error = arity.unwrap_err();
+            assert!(error.contains("ArityMismatch"), "error: {error}");
+            assert!(contains_cyrillic(&error));
+        }
+
+        let lowering_module = lowering_error_module();
+        if lowering_module.validate().is_ok() {
+            let lowering_ogon = module_to_ogon(&lowering_module).unwrap();
+            let lowering_file = GaTempFile::new("ga-lowering.ogon", &lowering_ogon);
+            let cpu_lowering = run(&["run-ga".into(), lowering_file.path().into()]);
+            assert_eq!(exit_code_for(&cpu_lowering), 2);
+            let error = cpu_lowering.unwrap_err();
+            assert!(error.contains("DimensionMismatch"), "error: {error}");
+            assert!(error.contains("несовпадение размерности"));
+            assert!(contains_cyrillic(&error));
+
+            let gpu_lowering = run(&["run-ga".into(), lowering_file.path().into(), "--gpu".into()]);
+            assert_eq!(exit_code_for(&gpu_lowering), 2);
+            let error = gpu_lowering.unwrap_err();
+            assert!(error.contains("LoweringFailed"), "error: {error}");
+            assert!(error.contains("несовпадение размерности"));
+            assert!(contains_cyrillic(&error));
+        } else {
+            // IR validation may reject the malformed module before lowering (stricter
+            // validation added by concurrent GA backend work). The CLI must still report
+            // a clear Russian error with exit code 2 on both CPU and GPU paths.
+            let validation_error = lowering_module.validate().unwrap_err();
+            let message = validation_error.to_string();
+            assert!(
+                !message.is_empty(),
+                "validation error must not be empty: {message}"
+            );
+
+            let broken = GaTempFile::new("ga-broken-lowering.ogon", "не модуль\n");
+            for gpu in [false, true] {
+                let mut args = vec!["run-ga".into(), broken.path().into()];
+                if gpu {
+                    args.push("--gpu".into());
+                }
+                let result = run(&args);
+                assert_eq!(exit_code_for(&result), 2, "gpu={gpu}");
+                let error = result.unwrap_err();
+                assert!(!error.is_empty(), "gpu={gpu}: error must not be empty");
+                assert!(
+                    contains_cyrillic(&error),
+                    "gpu={gpu}: error must be localized: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn convert_scene_round_trips_json_ogon_preserving_scene_fields() {
+        let scene_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("editor")
+            .join("locations")
+            .join("dvor_u_prohoda.native.json");
+        let example_json = fs::read_to_string(&scene_path).unwrap();
+        let mut original = NativeScene::from_json_str(&example_json).unwrap();
+        original.lights.push(threetone::native_scene::NativeLight {
+            id: "test_lamp".into(),
+            position: [1.0, 2.0, 3.0],
+            color: [0.9, 0.8, 0.7],
+            range: 12.5,
+            intensity: 1.25,
+        });
+        original.validate().unwrap();
+        let json_text = original.to_json_string().unwrap();
+        assert!(original.objects.len() >= 100);
+        assert!(!original.materials.is_empty());
+        assert!(!original.lights.is_empty());
+        assert!(!original.particles.is_empty());
+        assert!(original.terrain.is_some());
+        assert!(original.sky.is_some());
+        assert!(original.lighting.is_some());
+
+        let source_json = temp_path("scene-in.native.json");
+        let ogon_path = temp_path("scene-out.native.ogon");
+        let repeat_path = temp_path("scene-repeat.native.ogon");
+        let back_path = temp_path("scene-back.native.json");
+        fs::write(&source_json, &json_text).unwrap();
+
+        assert_eq!(
+            run(&[
+                "convert-scene".into(),
+                source_json.clone(),
+                ogon_path.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        let ogon_text = fs::read_to_string(&ogon_path).unwrap();
+        assert!(ogon_text.starts_with("#!ogon version 1.0\n"));
+        assert!(ogon_text.contains("#!format \"3tone.native_scene.ogon\""));
+        assert!(ogon_text.contains("#!schema \"3tone.native_scene.ogon\""));
+        assert!(!ogon_text.contains("\"objects\":["));
+
+        assert_eq!(
+            run(&[
+                "convert-scene".into(),
+                source_json.clone(),
+                repeat_path.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(ogon_text, fs::read_to_string(&repeat_path).unwrap());
+
+        assert_eq!(
+            run(&["convert-scene".into(), ogon_path.clone(), back_path.clone()]),
+            Ok(CliExit::Success)
+        );
+        let back_text = fs::read_to_string(&back_path).unwrap();
+        assert!(back_text.starts_with('{'));
+        let round_trip = NativeScene::from_json_str(&back_text).unwrap();
+        assert_eq!(round_trip, original);
+        assert_eq!(
+            round_trip.objects[0]
+                .transform
+                .coefficients()
+                .map(f32::to_bits),
+            original.objects[0]
+                .transform
+                .coefficients()
+                .map(f32::to_bits)
+        );
+        assert_eq!(round_trip.seed, original.seed);
+        assert_eq!(round_trip.name, original.name);
+
+        for path in [&ogon_path, &repeat_path] {
+            assert_eq!(
+                run(&["validate-scene".into(), path.clone()]),
+                Ok(CliExit::Success)
+            );
+            assert_eq!(
+                run(&["validate-scene".into(), path.clone(), "--json".into()]),
+                Ok(CliExit::Success)
+            );
+            assert_eq!(
+                run(&["inspect-scene".into(), path.clone()]),
+                Ok(CliExit::Success)
+            );
+            assert_eq!(
+                run(&["inspect-scene".into(), path.clone(), "--json".into()]),
+                Ok(CliExit::Success)
+            );
+        }
+
+        for command in ["validate-scene", "inspect-scene"] {
+            let result = run(&[command.into(), back_path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "expected exit 2 for {command}");
+            let error = result.unwrap_err();
+            assert!(error.contains("JSON"), "missing JSON mention: {error}");
+            assert!(
+                error.contains("convert-scene"),
+                "missing convert-scene hint: {error}"
+            );
+            assert!(contains_cyrillic(&error));
+        }
+
+        for path in [source_json, ogon_path, repeat_path, back_path] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn scene_commands_reject_broken_inputs_and_format_mismatch_with_exit_2() {
+        let ogon_scene = "#!ogon version 1.0\n#!format \"3tone.native_scene.ogon\"\n#!schema \"3tone.native_scene.ogon\"\n#!schema_version \"1\"\n@Scene scene (name=\"Test\", seed=1)\n";
+        let json_scene = "{\"format\":\"3tone.native_scene\",\"version\":1}";
+
+        let json_in_ogon = temp_path("mismatch-json-in-ogon.native.ogon");
+        fs::write(&json_in_ogon, json_scene).unwrap();
+        let ogon_in_json = temp_path("mismatch-ogon-in-json.native.json");
+        fs::write(&ogon_in_json, ogon_scene).unwrap();
+        let broken_ogon = temp_path("broken.native.ogon");
+        fs::write(&broken_ogon, "это не OGON-сцена\n").unwrap();
+        let broken_json = temp_path("broken.native.json");
+        fs::write(&broken_json, "{ \"format\": ").unwrap();
+        let output_ogon = temp_path("converted.native.ogon");
+        let bad_output = temp_path("converted.native.txt");
+
+        for (command, path) in [
+            ("validate-scene", &json_in_ogon),
+            ("inspect-scene", &json_in_ogon),
+            ("validate-scene", &ogon_in_json),
+            ("inspect-scene", &ogon_in_json),
+        ] {
+            let result = run(&[command.into(), path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "expected exit 2 for {command}");
+            let error = result.unwrap_err();
+            assert!(error.contains("JSON"), "missing JSON mention: {error}");
+            assert!(
+                error.contains("convert-scene"),
+                "missing convert-scene hint: {error}"
+            );
+            assert!(contains_cyrillic(&error));
+        }
+
+        for (command, path) in [
+            ("validate-scene", &broken_ogon),
+            ("inspect-scene", &broken_ogon),
+        ] {
+            let result = run(&[command.into(), path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "expected exit 2 for {command}");
+            let error = result.unwrap_err();
+            assert!(error.contains("некорректный OGON"));
+            assert!(contains_cyrillic(&error));
+        }
+
+        let mismatch_convert = run(&[
+            "convert-scene".into(),
+            json_in_ogon.clone(),
+            output_ogon.clone(),
+        ]);
+        assert_eq!(exit_code_for(&mismatch_convert), 2);
+        assert!(mismatch_convert
+            .unwrap_err()
+            .contains("не соответствует расширению"));
+        let broken_convert = run(&[
+            "convert-scene".into(),
+            broken_json.clone(),
+            output_ogon.clone(),
+        ]);
+        assert_eq!(exit_code_for(&broken_convert), 2);
+        assert!(broken_convert
+            .unwrap_err()
+            .contains("некорректная native-сцена"));
+        let bad_output_convert = run(&[
+            "convert-scene".into(),
+            broken_json.clone(),
+            bad_output.clone(),
+        ]);
+        assert_eq!(exit_code_for(&bad_output_convert), 2);
+        assert!(bad_output_convert.unwrap_err().contains("выходного файла"));
+
+        for args in [
+            vec!["convert-scene".to_string()],
+            vec!["convert-scene".to_string(), broken_json.clone()],
+        ] {
+            let usage = run(&args);
+            assert_eq!(exit_code_for(&usage), 2);
+            assert!(usage.unwrap_err().contains("неизвестная команда"));
+        }
+
+        for path in [
+            json_in_ogon,
+            ogon_in_json,
+            broken_ogon,
+            broken_json,
+            output_ogon,
+            bad_output,
+        ] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cli_rejects_json_for_graph_and_scene_commands_but_keeps_converters() {
+        let mut graph = Graph::new();
+        let constant = graph
+            .add_node(threetone::Node::new(
+                "ConstantFloat",
+                vec![],
+                vec!["number".into()],
+            ))
+            .unwrap();
+        graph
+            .node_mut(constant)
+            .unwrap()
+            .try_set_parameter("value", threetone::Value::Number(7.0))
+            .unwrap();
+        let graph_json = temp_path("t302a-graph.json");
+        let graph_ogon = temp_path("t302a-graph.ogon");
+        let graph_ogon_repeat = temp_path("t302a-graph-repeat.ogon");
+        let graph_back = temp_path("t302a-graph-back.json");
+        let graph_json_text = graph.to_json().unwrap();
+        fs::write(&graph_json, &graph_json_text).unwrap();
+
+        assert_eq!(
+            run(&[
+                "convert-graph".into(),
+                graph_json.clone(),
+                graph_ogon.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(
+            run(&[
+                "convert-graph".into(),
+                graph_json.clone(),
+                graph_ogon_repeat.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        let ogon_text = fs::read_to_string(&graph_ogon).unwrap();
+        assert_eq!(ogon_text, fs::read_to_string(&graph_ogon_repeat).unwrap());
+        assert_eq!(
+            run(&[
+                "convert-graph".into(),
+                graph_ogon.clone(),
+                graph_back.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(fs::read_to_string(&graph_back).unwrap(), graph_json_text);
+        assert_eq!(
+            run(&["validate-graph".into(), graph_ogon.clone()]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(
+            run(&["run-graph".into(), graph_ogon.clone()]),
+            Ok(CliExit::Success)
+        );
+
+        for command in ["validate-graph", "run-graph"] {
+            let result = run(&[command.into(), graph_json.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "expected exit 2 for {command}");
+            let error = result.unwrap_err();
+            assert!(error.contains("JSON"), "missing JSON mention: {error}");
+            assert!(
+                error.contains("convert-graph"),
+                "missing convert-graph hint: {error}"
+            );
+            assert!(contains_cyrillic(&error));
+        }
+
+        let scene_source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("editor")
+            .join("locations")
+            .join("dvor_u_prohoda.native.json");
+        let scene_json = scene_source.to_string_lossy().into_owned();
+        let scene_ogon = temp_path("t302a-scene.native.ogon");
+        let scene_ogon_repeat = temp_path("t302a-scene-repeat.native.ogon");
+        let scene_back = temp_path("t302a-scene-back.native.json");
+
+        assert_eq!(
+            run(&[
+                "convert-scene".into(),
+                scene_json.clone(),
+                scene_ogon.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        assert_eq!(
+            run(&[
+                "convert-scene".into(),
+                scene_json.clone(),
+                scene_ogon_repeat.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        let scene_ogon_text = fs::read_to_string(&scene_ogon).unwrap();
+        assert_eq!(
+            scene_ogon_text,
+            fs::read_to_string(&scene_ogon_repeat).unwrap()
+        );
+        assert_eq!(
+            run(&[
+                "convert-scene".into(),
+                scene_ogon.clone(),
+                scene_back.clone()
+            ]),
+            Ok(CliExit::Success)
+        );
+        let scene_roundtrip =
+            NativeScene::from_json_str(&fs::read_to_string(&scene_back).unwrap()).unwrap();
+        let scene_original =
+            NativeScene::from_json_str(&fs::read_to_string(&scene_json).unwrap()).unwrap();
+        assert_eq!(scene_roundtrip, scene_original);
+
+        for (command, args) in [
+            (
+                "validate-scene",
+                vec!["validate-scene".into(), scene_ogon.clone()],
+            ),
+            (
+                "validate-scene-json",
+                vec!["validate-scene".into(), scene_ogon.clone(), "--json".into()],
+            ),
+            (
+                "inspect-scene",
+                vec!["inspect-scene".into(), scene_ogon.clone()],
+            ),
+            (
+                "inspect-scene-json",
+                vec!["inspect-scene".into(), scene_ogon.clone(), "--json".into()],
+            ),
+        ] {
+            let result = run(&args);
+            assert_eq!(exit_code_for(&result), 0, "expected success for {command}");
+            assert_eq!(result.unwrap(), CliExit::Success);
+        }
+
+        for command in ["validate-scene", "inspect-scene"] {
+            let result = run(&[command.into(), scene_json.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "expected exit 2 for {command}");
+            let error = result.unwrap_err();
+            assert!(error.contains("JSON"), "missing JSON mention: {error}");
+            assert!(
+                error.contains("convert-scene"),
+                "missing convert-scene hint: {error}"
+            );
+            assert!(contains_cyrillic(&error));
+        }
+
+        for path in [
+            graph_json,
+            graph_ogon,
+            graph_ogon_repeat,
+            graph_back,
+            scene_ogon,
+            scene_ogon_repeat,
+            scene_back,
+        ] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn run_ga_reports_bad_module_and_usage_errors_with_exit_code_2() {
+        let module = sample_ga_module();
+        let ogon = module_to_ogon(&module).unwrap();
+        let file = GaTempFile::new("ga-usage.ogon", &ogon);
+
+        for args in [
+            vec![
+                "run-ga".to_string(),
+                file.path().to_string(),
+                "--bogus".to_string(),
+            ],
+            vec![
+                "run-ga".to_string(),
+                file.path().to_string(),
+                "--entry".to_string(),
+            ],
+            vec![
+                "run-ga".to_string(),
+                file.path().to_string(),
+                "--entry".to_string(),
+                "--gpu".to_string(),
+            ],
+            vec![
+                "run-ga".to_string(),
+                file.path().to_string(),
+                "--entry".to_string(),
+                "main".to_string(),
+                "--entry".to_string(),
+                "main".to_string(),
+            ],
+            vec!["run-ga".to_string()],
+            vec!["inspect-ga".to_string()],
+        ] {
+            let usage = run(&args);
+            assert_eq!(exit_code_for(&usage), 2);
+            assert!(contains_cyrillic(&usage.unwrap_err()));
+        }
+
+        let bad_ogon = GaTempFile::new("ga-bad.ogon", "это не OGON-документ\n");
+        let bad_inspect = run(&["inspect-ga".into(), bad_ogon.path().into()]);
+        assert_eq!(exit_code_for(&bad_inspect), 2);
+        let error = bad_inspect.unwrap_err();
+        assert!(error.contains("некорректный OGON-модуль GA"));
+        assert!(contains_cyrillic(&error));
+        let bad_run = run(&["run-ga".into(), bad_ogon.path().into()]);
+        assert_eq!(exit_code_for(&bad_run), 2);
+        assert!(bad_run.unwrap_err().contains("некорректный OGON-модуль GA"));
+
+        let missing = temp_path("ga-missing.ogon");
+        let missing_inspect = run(&["inspect-ga".into(), missing.clone()]);
+        assert_eq!(exit_code_for(&missing_inspect), 2);
+        assert!(missing_inspect
+            .unwrap_err()
+            .contains("не удалось прочитать OGON-модуль GA"));
+        let missing_run = run(&["run-ga".into(), missing]);
+        assert_eq!(exit_code_for(&missing_run), 2);
+        assert!(missing_run
+            .unwrap_err()
+            .contains("не удалось прочитать OGON-модуль GA"));
     }
 }

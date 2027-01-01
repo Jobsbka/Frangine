@@ -2,11 +2,62 @@
 
 3Tone is an independent, cross-platform engine (PC, consoles, mobile). The Rust crate is the future of the engine: all engine systems are hand-written with no third-party dependencies; only system render/audio/window APIs are integrated at the platform boundary, through hand-written adapters. The legacy C++ tree remains in the repository but is not the migration target and is not linked into the Rust build.
 
-A complete rewrite is a sequence of independently testable migrations, not a safe one-shot replacement. This slice moves the graph's foundational data model, persistence, and invariants to Rust. Persistence uses the engine's own strict RFC 8259 JSON reader/writer (`json.rs`), so the core builds with only the Rust standard library.
+A complete rewrite is a sequence of independently testable migrations, not a safe one-shot replacement. This slice moves the graph's foundational data model, persistence, and invariants to Rust. **OGON (Open Graph Object Notation) is the native format going forward** for graphs, scenes, native assets, editor projects, scenario documents and GA IR; the engine's own strict RFC 8259 JSON reader/writer (`json.rs`) remains only for explicit external import/export adapters and must not be treated as a second native format. The core builds with only the Rust standard library.
 
-## Current Rust slice
+## Current Rust slice (status 01.01.2027)
 
-The Rust CLI supports `threetone --version`, `threetone validate-graph <file.json>`, and `threetone run-graph <file.json>` for portable core graphs.
+The Rust CLI supports `threetone --version`, graph/scene/OGON/GA inspection and
+conversion commands (`validate-graph`, `run-graph`, `inspect-ogon`,
+`convert-graph`, `convert-scene`, `validate-scene`, `inspect-scene`,
+`inspect-ga`, `run-ga`), asset import/pack/bake/audio commands, and
+headless/native smoke/profile/render checks. JSON remains accepted only as
+explicit external interchange where converters expose it; internal
+editor/project/scene/asset/IR paths target OGON (legacy JSON fallback
+cleanup is tracked as T-302).
+
+Highlights of the 31.12.2026–01.01.2027 production wave (details in
+`docs/TASKS.md`, `docs/shifts/2026-01-01.md`, `CHANGELOG.md`):
+
+- **Production hardening batch T-193..T-268**: 70+ engine/editor/tool modules
+  audited for limits, NaN/Inf, overflow, determinism, typed errors and tests
+  (lib tests grew from 1790 to 2167 at the 17:47 gate snapshot).
+- **Editor (T-221/T-222, T-282/T-283/T-286)**: native workbench with
+  World/Nodes/Location/Rigging/Assets/Diagnostics workspaces, direct viewport
+  manipulation (picking, Move/Rotate/Scale gizmos, snapping, Inspector,
+  undo/redo), Project Manager with real project directories and OGON
+  project/location files, RU/EN, 1280×800 and 1024×640 live-accepted.
+- **OGON**: `ogon.rs` parser/serializer/model, `ogon_graph.rs` Graph↔OGON and
+  CLI, `ogon_bridge.rs` GA IR↔OGON, scene/native-asset/editor-project OGON
+  bridges; no legacy `#!agon` baggage.
+- **GA-native multi-backend**: `ga_backend/` SSA IR for `Cl(p,q,r)`,
+  lowering (`GeomMul`/`Sandwich`/`Exp`/scalar projection), Clifford oracles
+  (`ga_clifford.rs`), `3TBC` CPU bytecode/runtime + deterministic batch
+  fallback, backend registry/facade, OGON IR bridge, RU/EN alias layer, CLI
+  `inspect-ga`/`run-ga`. Real CUDA driver in `platform_cuda.rs` (PTX kernel
+  ABI + GPU/CPU parity) is in progress (T-304); AMDGPU/HSA is the next
+  vendor-native target; SPIR-V/Vulkan are intentionally not used.
+- **Co-op location editing (in progress, T-285..T-295/T-288/T-289)**:
+  `collab.rs` host-authoritative document session (revisions, presence,
+  roles, object leases, live preview, chunked 4 MiB snapshots over UDP,
+  host-local edit/replace), `location_ops.rs` typed `LocationOp` +
+  `LocationDocument`, LAN transport helpers in `platform_net.rs`. Editor
+  integration (T-288) and two-machine LAN acceptance (T-289) are in progress,
+  not yet claimed as released.
+- **Scenario/Story engine core (T-294a)**: `scenario.rs`
+  (`ScenarioDocument` chapters/scenes/objectives/variables/dialogues,
+  validation, reachability); OGON serialization is T-294b; Story IDE UI is
+  planned.
+- **Limits wave (T-296..T-300)**: rig joints 64→256 (GPU palette boundary
+  64 documented; 8-influence path pending), environment/terrain/texture,
+  audio, dialogue/DSL, mesh/morph/FBX/native asset, animation, render/light/
+  acoustics and editor limits raised with symbolic boundary tests; master
+  audit in `docs/LIMITS_AUDIT.md`.
+- **JSON cleanup (T-302, pending)**: remove JSON auto-fallback/legacy load
+  from editor and internal paths; keep only an explicit external converter
+  if the owner decides it is needed.
+
+The remaining old bullet list below records the earlier slices and is kept
+as historical detail.
 
 - Safe, deterministic graph storage with stable IDs.
 - Port bounds/type checking and one connection per input.
@@ -103,7 +154,31 @@ The Rust CLI supports `threetone --version`, `threetone validate-graph <file.jso
 5. **Game and UI** — entity/scene lifecycle, input routing, and examples.
 6. **Cutover and release** — retire the C++ tree only after feature parity, documented migration of user data, clean builds on supported platforms/consoles/mobile, CI, tests, and a reproducible release artifact. Platform adapters (system window/render/audio APIs) are added per target while the core stays dependency-free.
 
-## Release gates (not yet met)
+## Release gates (status 01.01.2027)
+
+**Last complete green snapshot (01.01.2027 17:47 GMT+3, commit 3259a84):**
+`cargo fmt --check` exit 0; `cargo clippy --all-targets -- -D warnings`
+exit 0; `cargo test --lib` **2167 passed, 0 failed, 4 ignored**;
+`cargo test --bins` 13 passed; `cargo test --examples` 11/113/43/48;
+`cargo +1.70.0-x86_64-pc-windows-gnu check --all-targets` exit 0;
+`RUSTDOCFLAGS='-D warnings' cargo doc --no-deps` exit 0;
+`native-render-check`, `headless-smoke-no-audio 5`,
+`native-smoke-no-audio 5` ok.
+
+The parallel wave after that snapshot (OGON bridges/CLI, editor Project
+Manager, limits, co-op `collab`/`location_ops`, GA registry/CPU batch, PTX
+kernel ABI, `platform_cuda`, Scenario core) has per-module test results in
+the shift journal but **has not yet had its final full-gate run**; external
+clippy/test debt from concurrent modules is still being cleaned. Do not
+mark the newer wave as released until the owner runs the full gates and
+commits the accepted set.
+
+Open release items: finish T-288/T-289 LAN co-op integration and two-machine
+acceptance; finish T-304a/b real CUDA path on the reference RTX 3060 and
+GPU↔CPU parity; clean clippy/test debt after the limits wave; T-302 JSON
+removal decision/execution; T-009 license/proprietary decision; final
+release build/smoke, documentation and clean-checkout CI. Historical gate
+notes from the first slice follow.
 
 - Rust toolchain installed and CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. These pass locally on Windows (88 lib + 3 CLI tests) and in WSL Ubuntu (87 lib + 3 CLI tests; one Windows-only key-mapping test), including `headless-smoke` through the real CLI binary. `cargo run -- native-smoke 3` presents the resource-backed scene through Win32/WGL with WASAPI audio on Windows, and through X11/GLX with ALSA (Xvfb + Mesa software GL + null ALSA device) on Linux. `cargo run -- native-render-check` verifies both the default back-buffer pixels and the offscreen framebuffer render-target pixels through `glReadPixels` on Windows (WGL) and Linux (GLX under Xvfb/Mesa) and reports identical centre/corner RGBA values for both paths; human visual inspection of the interactive window remains open.
 - Supported OS/compiler/backend matrix documented and built from clean checkouts.

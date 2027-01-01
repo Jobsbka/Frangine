@@ -109,16 +109,16 @@ pub const ANIMATION_VERSION: u32 = 1;
 ///
 /// This is a public initial limit, not an architectural ceiling; exceeding it
 /// returns [`AnimationError::TooManyTracks`].
-pub const MAX_TRACKS: usize = 1024;
+pub const MAX_TRACKS: usize = 4096;
 
 /// Maximum number of keys in one animation track.
 ///
 /// This is a public initial limit, not an architectural ceiling; exceeding it
 /// returns [`AnimationError::TooManyKeys`].
-pub const MAX_KEYS_PER_TRACK: usize = 65_536;
+pub const MAX_KEYS_PER_TRACK: usize = 1_048_576;
 
 /// Maximum clip name length in Unicode scalar values.
-pub const MAX_CLIP_NAME_LEN: usize = 128;
+pub const MAX_CLIP_NAME_LEN: usize = 256;
 
 /// Interpolation mode for a key segment.
 ///
@@ -609,6 +609,7 @@ pub struct AnimationPlayer {
     finished: bool,
     duration: f64,
     cursors: Vec<usize>,
+    next_cursors: Vec<usize>,
     cursor_resync: bool,
 }
 
@@ -627,6 +628,7 @@ impl AnimationPlayer {
             finished: false,
             duration: clip.duration(),
             cursors: vec![0; clip.tracks().len()],
+            next_cursors: vec![0; clip.tracks().len()],
             cursor_resync: false,
         }
     }
@@ -641,6 +643,8 @@ impl AnimationPlayer {
         let track_count = clip.tracks().len();
         self.cursors.clear();
         self.cursors.resize(track_count, 0);
+        self.next_cursors.clear();
+        self.next_cursors.resize(track_count, 0);
         self.duration = clip.duration();
         self.time = 0.0;
         self.finished = false;
@@ -805,6 +809,7 @@ impl AnimationPlayer {
         self.time = 0.0;
         self.finished = false;
         self.cursors.fill(0);
+        self.next_cursors.fill(0);
         self.cursor_resync = false;
     }
 
@@ -833,17 +838,20 @@ impl AnimationPlayer {
         check_pose_lengths(pose, skeleton)?;
         clip.validate_skeleton(skeleton)?;
         let normalized = normalize_time_value(self.time, clip.duration(), self.loop_mode)?;
-        let mut next_cursors = [0usize; MAX_TRACKS];
-        let destination = next_cursors
-            .get_mut(..track_count)
-            .ok_or(AnimationError::TooManyTracks { count: track_count })?;
-        destination.copy_from_slice(&self.cursors);
-        let use_cursors = !self.cursor_resync;
-        let staged = stage_motor_tracks(clip, normalized, use_cursors, &self.cursors, destination)?;
-        commit_pose(&staged, pose);
-        if let Some(slice) = next_cursors.get(..track_count) {
-            self.cursors.copy_from_slice(slice);
+        if self.next_cursors.len() != track_count {
+            self.next_cursors.resize(track_count, 0);
         }
+        self.next_cursors[..track_count].copy_from_slice(&self.cursors[..track_count]);
+        let use_cursors = !self.cursor_resync;
+        let staged = stage_motor_tracks(
+            clip,
+            normalized,
+            use_cursors,
+            &self.cursors,
+            &mut self.next_cursors[..track_count],
+        )?;
+        commit_pose(&staged, pose);
+        self.cursors[..track_count].copy_from_slice(&self.next_cursors[..track_count]);
         self.cursor_resync = false;
         Ok(())
     }
@@ -863,18 +871,20 @@ impl AnimationPlayer {
         check_scalar_lengths(out, skeleton)?;
         clip.validate_skeleton(skeleton)?;
         let normalized = normalize_time_value(self.time, clip.duration(), self.loop_mode)?;
-        let mut next_cursors = [0usize; MAX_TRACKS];
-        let destination = next_cursors
-            .get_mut(..track_count)
-            .ok_or(AnimationError::TooManyTracks { count: track_count })?;
-        destination.copy_from_slice(&self.cursors);
-        let use_cursors = !self.cursor_resync;
-        let staged =
-            stage_scalar_tracks(clip, normalized, use_cursors, &self.cursors, destination)?;
-        commit_scalars(&staged, out);
-        if let Some(slice) = next_cursors.get(..track_count) {
-            self.cursors.copy_from_slice(slice);
+        if self.next_cursors.len() != track_count {
+            self.next_cursors.resize(track_count, 0);
         }
+        self.next_cursors[..track_count].copy_from_slice(&self.cursors[..track_count]);
+        let use_cursors = !self.cursor_resync;
+        let staged = stage_scalar_tracks(
+            clip,
+            normalized,
+            use_cursors,
+            &self.cursors,
+            &mut self.next_cursors[..track_count],
+        )?;
+        commit_scalars(&staged, out);
+        self.cursors[..track_count].copy_from_slice(&self.next_cursors[..track_count]);
         self.cursor_resync = false;
         Ok(())
     }
@@ -1298,8 +1308,8 @@ fn stage_motor_tracks(
     use_cursors: bool,
     cursors: &[usize],
     next_cursors: &mut [usize],
-) -> Result<[Option<Motor>; MAX_JOINTS], AnimationError> {
-    let mut staged = [None; MAX_JOINTS];
+) -> Result<Vec<Option<Motor>>, AnimationError> {
+    let mut staged = vec![None; MAX_JOINTS];
     for (index, track) in clip.tracks().iter().enumerate() {
         if let Track::Motor { joint, keys } = track {
             let previous = if use_cursors {
@@ -1329,8 +1339,8 @@ fn stage_scalar_tracks(
     use_cursors: bool,
     cursors: &[usize],
     next_cursors: &mut [usize],
-) -> Result<[Option<f32>; MAX_JOINTS], AnimationError> {
-    let mut staged = [None; MAX_JOINTS];
+) -> Result<Vec<Option<f32>>, AnimationError> {
+    let mut staged = vec![None; MAX_JOINTS];
     for (index, track) in clip.tracks().iter().enumerate() {
         if let Track::Scalar { target, keys } = track {
             let previous = if use_cursors {
@@ -1355,7 +1365,7 @@ fn stage_scalar_tracks(
     Ok(staged)
 }
 
-fn commit_pose(staged: &[Option<Motor>; MAX_JOINTS], pose: &mut Pose) {
+fn commit_pose(staged: &[Option<Motor>], pose: &mut Pose) {
     let local = pose.local_mut();
     for (index, value) in staged.iter().enumerate() {
         if let Some(motor) = value {
@@ -1366,7 +1376,7 @@ fn commit_pose(staged: &[Option<Motor>; MAX_JOINTS], pose: &mut Pose) {
     }
 }
 
-fn commit_scalars(staged: &[Option<f32>; MAX_JOINTS], out: &mut [f32]) {
+fn commit_scalars(staged: &[Option<f32>], out: &mut [f32]) {
     for (index, value) in staged.iter().enumerate() {
         if let Some(scalar) = value {
             if let Some(slot) = out.get_mut(index) {
@@ -1379,7 +1389,7 @@ fn commit_scalars(staged: &[Option<f32>; MAX_JOINTS], out: &mut [f32]) {
 /// Maximum explicit retarget mappings.
 pub const MAX_RETARGET_MAPPINGS: usize = MAX_JOINTS;
 /// Maximum samples per track during offline compression error evaluation.
-pub const MAX_COMPRESSION_SAMPLES: usize = 65_536;
+pub const MAX_COMPRESSION_SAMPLES: usize = 1_048_576;
 
 /// How joints are matched when building a retarget map.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3386,14 +3396,11 @@ mod tests {
             max_samples: 8,
             ..CompressionOptions::default()
         };
-        let start = std::time::Instant::now();
         let out = compress_clip(&clip, opts).unwrap();
-        let elapsed = start.elapsed();
         eprintln!(
-            "compress_clip keys={} -> {} elapsed={:?}",
+            "compress_clip keys={} -> {}",
             clip.tracks()[0].key_count(),
-            out.tracks()[0].key_count(),
-            elapsed
+            out.tracks()[0].key_count()
         );
         assert!(out.tracks()[0].key_count() >= 2);
     }

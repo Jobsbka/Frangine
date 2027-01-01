@@ -34,23 +34,23 @@ use crate::nodes::register_core_kernels;
 use crate::{Executor, Graph, NodeId, Value};
 
 /// Maximum accepted source size in bytes.
-pub const MAX_DSL_SOURCE_BYTES: usize = 64 * 1024;
+pub const MAX_DSL_SOURCE_BYTES: usize = 1024 * 1024;
 /// Maximum number of tokens in one program.
-pub const MAX_DSL_TOKENS: usize = 8 * 1024;
+pub const MAX_DSL_TOKENS: usize = 65_536;
 /// Maximum number of statements in one program.
-pub const MAX_DSL_STATEMENTS: usize = 1024;
+pub const MAX_DSL_STATEMENTS: usize = 16_384;
 /// Maximum identifier length in Unicode scalar values.
-pub const MAX_DSL_IDENTIFIER_CHARS: usize = 64;
+pub const MAX_DSL_IDENTIFIER_CHARS: usize = 128;
 /// Maximum string literal length in bytes.
-pub const MAX_DSL_STRING_BYTES: usize = 4 * 1024;
+pub const MAX_DSL_STRING_BYTES: usize = 16 * 1024;
 /// Maximum nesting depth for parenthesised expressions and aggregate literals.
-pub const MAX_DSL_DEPTH: usize = 64;
+pub const MAX_DSL_DEPTH: usize = 128;
 /// Maximum number of node aliases (`create` statements) in one program.
 ///
 /// This is the script-level complexity budget; the engine graph itself allows
 /// up to [`crate::MAX_GRAPH_NODES`] nodes. The limit is an initial boundary and
 /// can be raised independently when larger scripts become a supported workflow.
-pub const MAX_DSL_ALIASES: usize = 256;
+pub const MAX_DSL_ALIASES: usize = 1024;
 
 /// Byte offset in the original source.
 pub type DslPosition = usize;
@@ -1881,7 +1881,7 @@ mod tests {
 
     #[test]
     fn token_limit_is_enforced_during_lexing() {
-        let tokens = 9_000usize;
+        let tokens = MAX_DSL_TOKENS + 1;
         let source = vec!["a"; tokens].join(" ");
         assert!(source.len() <= MAX_DSL_SOURCE_BYTES);
         let result = parse(&source);
@@ -2426,5 +2426,44 @@ mod tests {
             // Display must be deterministic.
             assert_eq!(message, error.to_string());
         }
+    }
+
+    #[test]
+    fn large_source_above_old_limit_parses_and_runs_deterministically() {
+        // Old limit was 64 KiB; the new limit is 1 MiB. Build a deterministic program
+        // larger than 64 KiB that still executes correctly.
+        let mut source = String::from(
+            "create a ConstantInt; create b ConstantInt; create c Add; set a.value = 2; set b.value = 3; connect a.0 -> c.0; connect b.0 -> c.1; run; output c.0;",
+        );
+        // Pad with spaces (ignored by lexer, counted by source-size limit) to exceed the old 64 KiB limit.
+        if source.len() <= 64 * 1024 {
+            source.push_str(&" ".repeat(64 * 1024 - source.len() + 1));
+        }
+        assert!(source.len() > 64 * 1024);
+        assert!(source.len() <= MAX_DSL_SOURCE_BYTES);
+
+        let result1 = run(&source).expect("large source must run");
+        let result2 = run(&source).expect("large source must run deterministically");
+        assert_eq!(result1.outputs, result2.outputs);
+        assert_eq!(result1.outputs.get("c.0"), Some(&Value::Integer(5)));
+        let json1 = result1.graph.to_json().expect("graph json");
+        let json2 = result2.graph.to_json().expect("graph json");
+        assert_eq!(json1, json2);
+    }
+
+    #[test]
+    fn dsl_parse_benchmark_smoke() {
+        let source = "create a ConstantInt; create b ConstantInt; create c Add; set a.value = 2; set b.value = 3; connect a.0 -> c.0; connect b.0 -> c.1; run; output c.0;";
+        let mut checksum: u64 = 0;
+        for _ in 0..128 {
+            let result = run(source).expect("smoke program must run");
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(result.outputs.len() as u64);
+            if let Some(Value::Integer(value)) = result.outputs.get("c.0") {
+                checksum = checksum.wrapping_mul(131).wrapping_add(*value as u64);
+            }
+        }
+        assert!(checksum > 0);
     }
 }

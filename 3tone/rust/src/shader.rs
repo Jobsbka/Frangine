@@ -15,11 +15,13 @@ pub const MAX_SHADER_SOURCE_BYTES: usize = 256 * 1024;
 /// GLSL versions accepted by [`ShaderProgram::validate`].
 pub const SUPPORTED_VERSIONS: [u32; 3] = [110, 120, 330];
 
-/// Initial bounded Joint limit of the GLSL 120 skinning matrix palette.
+/// GPU skinning palette size for the GLSL 120 matrix palette.
 ///
-/// Must equal [`crate::skeleton::MAX_JOINTS`]; a unit test verifies the equality. This is a
-/// bounded first-stage limit with typed rejection, not an architectural ceiling: larger
-/// skeletons require the UBO or texture palette extension (T-076).
+/// This is intentionally smaller than [`crate::skeleton::MAX_JOINTS`] (256): the CPU
+/// skeleton allows up to 256 joints, but the GL2 uniform palette stays at 64 joints
+/// for uniform-count safety. The renderer must reject meshes whose palette exceeds
+/// this limit with a typed error. Lifting this limit requires the UBO/texture palette
+/// extension (T-076); until then `SKINNED_MAX_JOINTS <= crate::skeleton::MAX_JOINTS`.
 pub const SKINNED_MAX_JOINTS: usize = 64;
 
 /// Errors produced by shader validation, reflection, and library registration.
@@ -469,9 +471,9 @@ void main() {
 /// attenuation. The fragment stage modulates RGB by
 /// `u_ambient + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color`
 /// plus the point-light contributions, and additionally declares the point light
-/// uniforms `u_point_pos[8]` (`vec4`, xyz + range), `u_point_color[8]` (`vec4`, rgb +
+/// uniforms `u_point_pos[16]` (`vec4`, xyz + range), `u_point_color[16]` (`vec4`, rgb +
 /// 1.0), and `u_point_light_count` (`int`). The loop is the fixed GLSL 120 form
-/// `for (int i = 0; i < 8; i++) { if (i < u_point_light_count) { ... } }`.
+/// `for (int i = 0; i < 16; i++) { if (i < u_point_light_count) { ... } }`.
 /// The names are `standard_lit_untextured` and `standard_lit_textured`.
 #[must_use]
 pub fn standard_material_shader_lit(use_texture: bool) -> ShaderProgram {
@@ -517,8 +519,8 @@ uniform int u_use_texture;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
-uniform vec4 u_point_pos[8];
-uniform vec4 u_point_color[8];
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
 uniform int u_point_light_count;
 void main() {
     vec4 color = u_albedo;
@@ -527,7 +529,7 @@ void main() {
     }
     vec3 lit = u_ambient
         + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 16; i++) {
         if (i < u_point_light_count) {
             vec3 to = u_point_pos[i].xyz - v_world_pos;
             float dist = length(to);
@@ -552,14 +554,14 @@ uniform vec4 u_albedo;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
-uniform vec4 u_point_pos[8];
-uniform vec4 u_point_color[8];
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
 uniform int u_point_light_count;
 void main() {
     vec4 color = u_albedo;
     vec3 lit = u_ambient
         + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 16; i++) {
         if (i < u_point_light_count) {
             vec3 to = u_point_pos[i].xyz - v_world_pos;
             float dist = length(to);
@@ -588,7 +590,7 @@ void main() {
 /// indices are clamped to the palette range so malformed vertex attributes cannot cause
 /// out-of-bounds uniform fetches. The shared vertex and fragment also pass the
 /// model-space position as the `v_world_pos` varying for point-light attenuation and
-/// declare the point light uniforms `u_point_pos[8]`, `u_point_color[8]`,
+/// declare the point light uniforms `u_point_pos[16]`, `u_point_color[16]`,
 /// and `u_point_light_count` (`int`). Fragment lighting and texture handling are
 /// identical to [`standard_material_shader_lit`]. The names are
 /// `standard_skinned_lit_untextured` and `standard_skinned_lit_textured`.
@@ -881,15 +883,15 @@ uniform vec4 u_albedo;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
-uniform vec4 u_point_pos[8];
-uniform vec4 u_point_color[8];
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
 uniform int u_point_light_count;
 out vec4 fragColor;
 void main() {
     vec4 color = u_albedo;
     vec3 lit = u_ambient
         + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 16; i++) {
         if (i < u_point_light_count) {
             vec3 to = u_point_pos[i].xyz - v_world_pos;
             float dist = length(to);
@@ -916,8 +918,8 @@ uniform int u_use_texture;
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
-uniform vec4 u_point_pos[8];
-uniform vec4 u_point_color[8];
+uniform vec4 u_point_pos[16];
+uniform vec4 u_point_color[16];
 uniform int u_point_light_count;
 out vec4 fragColor;
 void main() {
@@ -927,7 +929,7 @@ void main() {
     }
     vec3 lit = u_ambient
         + max(dot(normalize(v_normal), normalize(u_light_dir)), 0.0) * u_light_color;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 16; i++) {
         if (i < u_point_light_count) {
             vec3 to = u_point_pos[i].xyz - v_world_pos;
             float dist = length(to);
@@ -1627,14 +1629,16 @@ mod tests {
         assert!(untextured
             .fragment
             .contains("normalize(v_normal), normalize(u_light_dir)"));
-        assert!(untextured.fragment.contains("uniform vec4 u_point_pos[8];"));
         assert!(untextured
             .fragment
-            .contains("uniform vec4 u_point_color[8];"));
+            .contains("uniform vec4 u_point_pos[16];"));
+        assert!(untextured
+            .fragment
+            .contains("uniform vec4 u_point_color[16];"));
         assert!(untextured
             .fragment
             .contains("uniform int u_point_light_count;"));
-        assert!(untextured.fragment.contains("for (int i = 0; i < 8; i++)"));
+        assert!(untextured.fragment.contains("for (int i = 0; i < 16; i++)"));
         assert!(untextured.fragment.contains("if (i < u_point_light_count)"));
         assert!(untextured
             .fragment
@@ -1678,8 +1682,10 @@ mod tests {
         );
         assert!(textured.fragment.contains("texture2D(u_texture, v_uv)"));
         assert!(textured.fragment.contains("u_use_texture != 0"));
-        assert!(textured.fragment.contains("uniform vec4 u_point_pos[8];"));
-        assert!(textured.fragment.contains("uniform vec4 u_point_color[8];"));
+        assert!(textured.fragment.contains("uniform vec4 u_point_pos[16];"));
+        assert!(textured
+            .fragment
+            .contains("uniform vec4 u_point_color[16];"));
         assert!(textured
             .fragment
             .contains("uniform int u_point_light_count;"));
@@ -2056,8 +2062,12 @@ void main() {
 
     #[test]
     fn skinned_lit_shaders_validate_reflect_and_match_limits() {
+        // CPU skeleton (skeleton::MAX_JOINTS) now supports 256 joints, but the
+        // GL2 uniform palette stays at 64 for uniform-count safety (T-076).
+        // The renderer must reject meshes with more than 64 joints with a typed
+        // error until the GPU palette path is lifted.
+        const _: () = assert!(SKINNED_MAX_JOINTS <= crate::skeleton::MAX_JOINTS);
         assert_eq!(SKINNED_MAX_JOINTS, 64);
-        assert_eq!(SKINNED_MAX_JOINTS, crate::skeleton::MAX_JOINTS);
 
         let untextured = standard_material_shader_skinned_lit(false);
         assert_eq!(untextured.name, "standard_skinned_lit_untextured");
@@ -2169,8 +2179,8 @@ void main() {
             .fragment
             .contains("normalize(v_normal), normalize(u_light_dir)"));
         assert!(program.fragment.contains("color.rgb *= lit;"));
-        assert!(program.fragment.contains("uniform vec4 u_point_pos[8];"));
-        assert!(program.fragment.contains("for (int i = 0; i < 8; i++)"));
+        assert!(program.fragment.contains("uniform vec4 u_point_pos[16];"));
+        assert!(program.fragment.contains("for (int i = 0; i < 16; i++)"));
     }
 
     #[test]

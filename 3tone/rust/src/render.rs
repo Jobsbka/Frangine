@@ -1059,9 +1059,9 @@ impl RenderScene {
 
 /// Maximum number of point lights supported by [`RenderLighting`].
 ///
-/// This is the initial bounded limit for the GLSL 120 point-light uniform arrays;
-/// larger limits require the UBO or texture extension (T-064, not-MVP).
-pub const MAX_RENDER_POINT_LIGHTS: usize = 8;
+/// This is the bounded limit for the GLSL 120 point-light uniform arrays;
+/// increasing it requires updating the shader uniform arrays and renderer packing.
+pub const MAX_RENDER_POINT_LIGHTS: usize = 16;
 
 /// Default ambient term so unlit sides remain visible.
 pub const DEFAULT_AMBIENT: [f32; 3] = [0.15, 0.15, 0.15];
@@ -1453,8 +1453,12 @@ impl ReflectionSurfaceParams {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 /// A single renderer draw command; resource handles are validated by the command buffer.
+///
+/// Commands are cloneable but not `Copy` because [`DrawCommand::SetLighting`] stores its
+/// payload behind an indirection to keep the enum compact; cloning that variant
+/// allocates, while renderer backends only read the boxed lighting state.
 pub enum DrawCommand {
     /// Bind an offscreen render target, or the default target when `None`.
     SetRenderTarget(Option<ResourceHandle>),
@@ -1498,7 +1502,11 @@ pub enum DrawCommand {
     ///
     /// The state persists until the next `SetLighting` command; renderers keep the
     /// default lighting on creation and do not reset it on `begin_frame`.
-    SetLighting(RenderLighting),
+    ///
+    /// The payload is boxed to keep `DrawCommand` compact. Allocation happens only
+    /// when the command is constructed (`Box::new`); command validation, recording,
+    /// and renderer submission only read the lighting state without allocating.
+    SetLighting(Box<RenderLighting>),
     /// Draw a GPU-skinned mesh with a joint palette handle.
     ///
     /// `mesh` and `palette` must have been uploaded with the skinned resource methods;
@@ -2885,7 +2893,7 @@ mod tests {
             ..RenderLighting::default()
         };
         assert_eq!(
-            buffer.push(DrawCommand::SetLighting(zero_direction)),
+            buffer.push(DrawCommand::SetLighting(Box::new(zero_direction))),
             Err(CommandBufferError::InvalidLighting)
         );
         assert!(buffer.commands().is_empty());
@@ -2895,12 +2903,12 @@ mod tests {
             ..RenderLighting::default()
         };
         assert_eq!(
-            buffer.push(DrawCommand::SetLighting(invalid_count)),
+            buffer.push(DrawCommand::SetLighting(Box::new(invalid_count))),
             Err(CommandBufferError::InvalidLighting)
         );
         assert!(buffer.commands().is_empty());
 
-        let valid = DrawCommand::SetLighting(RenderLighting::default());
+        let valid = DrawCommand::SetLighting(Box::<RenderLighting>::default());
         assert!(buffer.push(valid).is_ok());
         assert_eq!(buffer.commands().len(), 1);
         assert!(matches!(buffer.commands()[0], DrawCommand::SetLighting(_)));

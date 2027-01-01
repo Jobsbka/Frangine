@@ -33,7 +33,7 @@ use crate::ga::{GaError, Motor};
 /// palette size and keeping [`Pose::update_world`] stack usage bounded; it is
 /// not an architectural ceiling (larger skeletons can be supported by raising
 /// this limit together with a UBO/texture palette backend).
-pub const MAX_JOINTS: usize = 64;
+pub const MAX_JOINTS: usize = 256;
 
 /// Maximum joint name length in Unicode scalar values.
 pub const MAX_JOINT_NAME_LEN: usize = 128;
@@ -1107,6 +1107,22 @@ mod tests {
             SkeletonAsset::new(too_many_joints),
             Err(SkeletonError::TooManyJoints)
         );
+    }
+
+    #[test]
+    fn accepts_exactly_max_joints_and_rejects_one_more() {
+        let maximum = SkeletonAsset::from_rest_pose(identity_chain(MAX_JOINTS)).unwrap();
+        assert_eq!(maximum.len(), MAX_JOINTS);
+        assert_eq!(
+            SkeletonAsset::from_rest_pose(identity_chain(MAX_JOINTS + 1)),
+            Err(SkeletonError::TooManyJoints)
+        );
+        // A >64 chain must pass now that the limit is 256.
+        let large = SkeletonAsset::from_rest_pose(identity_chain(128)).unwrap();
+        assert_eq!(large.len(), 128);
+        let mut pose = Pose::new(&large);
+        pose.update_world(&large).unwrap();
+        assert_eq!(pose.world().len(), 128);
     }
 
     #[test]

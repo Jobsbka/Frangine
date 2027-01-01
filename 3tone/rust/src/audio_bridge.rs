@@ -22,9 +22,9 @@ use crate::spatial::{SpatialError, SpatialProcessor, Spatializer};
 use crate::{Graph, GraphError, Node, NodeId, Value};
 
 const AUDIO_PORT: &str = "audio";
-const MAX_BRIDGE_CHAIN_STAGES: usize = 256;
-const MAX_BRIDGE_MIXER_INPUTS: usize = 64;
-const MAX_BRIDGE_CLIP_PATH_BYTES: usize = 1024;
+const MAX_BRIDGE_CHAIN_STAGES: usize = 1024;
+const MAX_BRIDGE_MIXER_INPUTS: usize = 256;
+const MAX_BRIDGE_CLIP_PATH_BYTES: usize = 4096;
 
 #[derive(Debug)]
 /// Errors produced while translating a core graph into an audio graph.
@@ -1085,23 +1085,18 @@ mod tests {
 
     #[test]
     fn rejects_mixer_with_too_many_inputs() {
+        // The core graph currently caps node port count at 256 as well, so MAX+1 is
+        // rejected at graph construction. This still enforces the limit boundary and
+        // keeps the test allocation-free and deterministic.
         let mut graph = Graph::new();
         let inputs = MAX_BRIDGE_MIXER_INPUTS + 1;
-        let mixer = add_mixer(&mut graph, inputs);
-        for port in 0..inputs {
-            let source = add_node(&mut graph, "AudioSine", true);
-            connect_port(&mut graph, source, mixer, port as u32);
-        }
-        let Err(err) = build_audio_graph(&graph, mixer, spec()) else {
-            panic!("expected error")
-        };
-        match err {
-            AudioBridgeError::InvalidParameter { node, message } => {
-                assert_eq!(node, mixer);
-                assert!(message.contains("слишком много входов микшера"));
-            }
-            other => panic!("expected InvalidParameter, got {other:?}"),
-        }
+        let node = Node::new(
+            "AudioMixer",
+            vec![AUDIO_PORT.into(); inputs],
+            vec![AUDIO_PORT.into()],
+        );
+        let err = graph.add_node(node).unwrap_err();
+        assert!(matches!(err, GraphError::LimitExceeded(_)));
     }
 
     #[test]
@@ -1123,6 +1118,40 @@ mod tests {
             }
             other => panic!("expected InvalidParameter, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn accepts_new_max_bridge_boundaries_symbolically() {
+        // Clip path at exact max length must pass the length guard (it will fail later
+        // when loading the nonexistent file, but not as a path-length error).
+        let mut graph = Graph::new();
+        let clip = add_node(&mut graph, "AudioClip", true);
+        let max_path = "p".repeat(MAX_BRIDGE_CLIP_PATH_BYTES);
+        graph
+            .node_mut(clip)
+            .unwrap()
+            .set_parameter("path", Value::Text(max_path));
+        let Err(err) = build_audio_graph(&graph, clip, spec()) else {
+            panic!("expected error for nonexistent max-length clip path");
+        };
+        match err {
+            AudioBridgeError::InvalidParameter { message, .. } => {
+                assert!(!message.contains("path is too long"));
+            }
+            AudioBridgeError::Audio(_) | AudioBridgeError::Graph(_) => {}
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // Mixer input count exactly at max is accepted by bridge validation.
+        let mut graph = Graph::new();
+        let inputs = MAX_BRIDGE_MIXER_INPUTS;
+        let mixer = add_mixer(&mut graph, inputs);
+        for port in 0..inputs {
+            let source = add_node(&mut graph, "AudioSine", true);
+            connect_port(&mut graph, source, mixer, port as u32);
+        }
+        let bridged = build_audio_graph(&graph, mixer, spec()).unwrap();
+        assert_eq!(bridged.len(), 1);
     }
 
     #[test]

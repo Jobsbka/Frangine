@@ -159,6 +159,20 @@ pub enum TermId {
     Sandwich,
     /// Exponential/map.
     Exp,
+    /// Multivector addition (per-blade).
+    GaAdd,
+    /// Multivector subtraction (per-blade).
+    GaSub,
+    /// Multivector scaling by a scalar value.
+    GaScale,
+    /// Multivector reverse (grade-dependent sign).
+    Reverse,
+    /// Grade projection to a selected grade.
+    GradeProject,
+    /// Outer/wedge product.
+    Wedge,
+    /// Left contraction (inner product variant).
+    LeftContraction,
     /// Floating-point add.
     FAdd,
     /// Floating-point multiply.
@@ -247,6 +261,13 @@ impl TermId {
             Self::GeomMul => "GeomMul",
             Self::Sandwich => "Sandwich",
             Self::Exp => "Exp",
+            Self::GaAdd => "GaAdd",
+            Self::GaSub => "GaSub",
+            Self::GaScale => "GaScale",
+            Self::Reverse => "Reverse",
+            Self::GradeProject => "GradeProject",
+            Self::Wedge => "Wedge",
+            Self::LeftContraction => "LeftContraction",
             Self::FAdd => "FAdd",
             Self::FMul => "FMul",
             Self::Load => "Load",
@@ -296,6 +317,13 @@ impl TermId {
             Self::GeomMul
             | Self::Sandwich
             | Self::Exp
+            | Self::GaAdd
+            | Self::GaSub
+            | Self::GaScale
+            | Self::Reverse
+            | Self::GradeProject
+            | Self::Wedge
+            | Self::LeftContraction
             | Self::FAdd
             | Self::FMul
             | Self::Load
@@ -550,6 +578,106 @@ const TERMS: &[AliasTerm] = &[
         aliases_en: &["exp", "exponential"],
         description_ru: "Экспонента GA-элемента (например бивектора/мотора).",
         description_en: "GA exponential (for supported bivector/motor cases).",
+    },
+    AliasTerm {
+        id: TermId::GaAdd,
+        label_ru: "ГАСлож",
+        label_en: "GaAdd",
+        aliases_ru: &["гаслож", "га-слож", "га_слож", "сложениега", "гаплюс"],
+        aliases_en: &["gaadd", "ga-add", "ga_add", "mvadd", "multivector-add"],
+        description_ru: "Поблейдовое сложение мультивекторов.",
+        description_en: "Per-blade multivector addition.",
+    },
+    AliasTerm {
+        id: TermId::GaSub,
+        label_ru: "ГАВычит",
+        label_en: "GaSub",
+        aliases_ru: &["гавычит", "га-вычит", "га_вычит", "вычитаниега", "гаминус"],
+        aliases_en: &["gasub", "ga-sub", "ga_sub", "mvsub", "multivector-sub"],
+        description_ru: "Поблейдовое вычитание мультивекторов.",
+        description_en: "Per-blade multivector subtraction.",
+    },
+    AliasTerm {
+        id: TermId::GaScale,
+        label_ru: "ГАМасшт",
+        label_en: "GaScale",
+        aliases_ru: &[
+            "гамасшт",
+            "га-масшт",
+            "га_масшт",
+            "масштабга",
+            "масштабированиега",
+        ],
+        aliases_en: &[
+            "gascale",
+            "ga-scale",
+            "ga_scale",
+            "mvscale",
+            "multivector-scale",
+        ],
+        description_ru: "Масштабирование мультивектора скалярным значением.",
+        description_en: "Scale a multivector by a scalar value.",
+    },
+    AliasTerm {
+        id: TermId::Reverse,
+        label_ru: "Реверс",
+        label_en: "Reverse",
+        aliases_ru: &["реверс", "обращение", "разворот"],
+        aliases_en: &["reverse", "rev"],
+        description_ru: "Реверс мультивектора (знак по grade*(grade-1)/2).",
+        description_en: "Multivector reverse (sign by grade*(grade-1)/2).",
+    },
+    AliasTerm {
+        id: TermId::GradeProject,
+        label_ru: "ГрейдПроекция",
+        label_en: "GradeProject",
+        aliases_ru: &[
+            "грейдпроекция",
+            "грейд-проекция",
+            "проекциягрейда",
+            "проекция-грейда",
+            "грейд",
+        ],
+        aliases_en: &[
+            "gradeproject",
+            "grade-project",
+            "grade_project",
+            "grade",
+            "projectgrade",
+        ],
+        description_ru: "Проекция мультивектора на выбранный грейд.",
+        description_en: "Project a multivector to a selected grade.",
+    },
+    AliasTerm {
+        id: TermId::Wedge,
+        label_ru: "Внешнее",
+        label_en: "Wedge",
+        aliases_ru: &["внешнее", "внешпроизв", "клин", "внешнееумножение"],
+        aliases_en: &["wedge", "outer", "outer-product", "exterior"],
+        description_ru: "Внешнее (клиновое) произведение мультивекторов.",
+        description_en: "Outer/wedge product of multivectors.",
+    },
+    AliasTerm {
+        id: TermId::LeftContraction,
+        label_ru: "ЛевСжатие",
+        label_en: "LeftContraction",
+        aliases_ru: &[
+            "левсжатие",
+            "левое-сжатие",
+            "сжатие",
+            "внутреннее",
+            "внутрпроизв",
+        ],
+        aliases_en: &[
+            "leftcontraction",
+            "left-contraction",
+            "left_contraction",
+            "lcontract",
+            "inner",
+            "inner-product",
+        ],
+        description_ru: "Левое сжатие/внутреннее произведение мультивекторов.",
+        description_en: "Left contraction / inner product of multivectors.",
     },
     AliasTerm {
         id: TermId::FAdd,
@@ -1104,6 +1232,13 @@ mod tests {
             TermId::GeomMul,
             TermId::Sandwich,
             TermId::Exp,
+            TermId::GaAdd,
+            TermId::GaSub,
+            TermId::GaScale,
+            TermId::Reverse,
+            TermId::GradeProject,
+            TermId::Wedge,
+            TermId::LeftContraction,
             TermId::FAdd,
             TermId::FMul,
             TermId::Load,

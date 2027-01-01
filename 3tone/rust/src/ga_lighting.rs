@@ -101,8 +101,8 @@
 //! - **Determinism and limits**: contributions are emitted in source list
 //!   order with deterministic `light_index`, occluder triangles are scanned
 //!   in mesh index order, and no time, threading, randomness, or I/O is used.
-//!   Limits are [`MAX_LIGHTS`] = 16 lights, [`MAX_OCCLUDER_TRIANGLES`] = 2048
-//!   occluder triangles, and [`MAX_OCCLUDER_SPHERES`] = 256 analytic sphere
+//!   Limits are [`MAX_LIGHTS`] = 64 lights, [`MAX_OCCLUDER_TRIANGLES`] = 16384
+//!   occluder triangles, and [`MAX_OCCLUDER_SPHERES`] = 2048 analytic sphere
 //!   occluders. This CPU proof-of-concept allocates the per-sample
 //!   contribution vector; it is not a real-time audio callback path.
 //! - **Errors**: non-finite inputs return [`LightError::NonFinite`];
@@ -122,17 +122,17 @@ use crate::cga::{self, CgaError, CgaSegment};
 use crate::ga::{GaError, Motor, Pga3d, EPSILON as GA_EPSILON};
 
 /// Maximum number of light sources in a [`LightingScene`].
-pub const MAX_LIGHTS: usize = 16;
+pub const MAX_LIGHTS: usize = 64;
 /// Maximum number of occluder triangles accepted by [`LightingScene::new`].
-pub const MAX_OCCLUDER_TRIANGLES: usize = 2048;
+pub const MAX_OCCLUDER_TRIANGLES: usize = 16384;
 /// Maximum number of analytic sphere occluders accepted by a [`LightingScene`].
-pub const MAX_OCCLUDER_SPHERES: usize = 256;
+pub const MAX_OCCLUDER_SPHERES: usize = 2048;
 /// Maximum accepted light intensity.
 pub const MAX_LIGHT_INTENSITY: f32 = 1_000_000.0;
 /// Minimum accepted [`SurfaceMaterial::shininess`].
 pub const MIN_SHININESS: f32 = 1.0;
 /// Maximum accepted [`SurfaceMaterial::shininess`].
-pub const MAX_SHININESS: f32 = 1024.0;
+pub const MAX_SHININESS: f32 = 4096.0;
 /// Default shadow-ray bias along the oriented normal, in world units.
 pub const DEFAULT_SHADOW_BIAS: f32 = 1e-4;
 /// Default maximum directional shadow-ray distance, in world units.
@@ -1519,7 +1519,7 @@ fn specular_term(
 }
 
 /// Maximum radiance samples stored in a [`LightProbe`].
-pub const MAX_PROBE_SAMPLES: usize = 512;
+pub const MAX_PROBE_SAMPLES: usize = 4096;
 /// Number of L2 spherical-harmonics coefficients per color channel.
 pub const PROBE_SH9_COEFF_COUNT: usize = 9;
 
@@ -2042,7 +2042,7 @@ mod tests {
         let default = SurfaceMaterial::default();
         assert!(default.validate().is_ok());
         assert!(SurfaceMaterial::new([0.0; 3], 0.0, 1.0, [0.0; 3]).is_ok());
-        assert!(SurfaceMaterial::new([1.0; 3], 1.0, 1024.0, [1.0; 3]).is_ok());
+        assert!(SurfaceMaterial::new([1.0; 3], 1.0, MAX_SHININESS, [1.0; 3]).is_ok());
         assert!(SurfaceMaterial::new([0.5; 3], 0.25, 32.0, [0.25; 3]).is_ok());
 
         assert_eq!(
@@ -2066,7 +2066,7 @@ mod tests {
             Err(LightError::InvalidMaterial)
         );
         assert_eq!(
-            SurfaceMaterial::new([0.5; 3], 0.5, 1024.1, [0.0; 3]),
+            SurfaceMaterial::new([0.5; 3], 0.5, MAX_SHININESS + 1.0, [0.0; 3]),
             Err(LightError::InvalidMaterial)
         );
         assert_eq!(
@@ -2233,12 +2233,16 @@ mod tests {
         let white = [1.0, 1.0, 1.0];
         let light = LightSource::point_at([0.0, 0.0, 2.0], white, 1.0).unwrap();
         assert!(LightingScene::new(&[], None, [0.0; 3], LightingOptions::default()).is_ok());
-        assert!(
-            LightingScene::new(&[light; 16], None, [1.0; 3], LightingOptions::default()).is_ok()
-        );
+        let at_limit = vec![light; MAX_LIGHTS];
+        assert!(LightingScene::new(&at_limit, None, [1.0; 3], LightingOptions::default()).is_ok());
+        let mut too_many = at_limit;
+        too_many.push(light);
         assert_eq!(
-            LightingScene::new(&[light; 17], None, [0.0; 3], LightingOptions::default()),
-            Err(LightError::TooManyLights { count: 17, max: 16 })
+            LightingScene::new(&too_many, None, [0.0; 3], LightingOptions::default()),
+            Err(LightError::TooManyLights {
+                count: MAX_LIGHTS + 1,
+                max: MAX_LIGHTS
+            })
         );
         assert_eq!(
             LightingScene::new(
@@ -2374,16 +2378,19 @@ mod tests {
             ),
             Err(LightError::NonFinite)
         );
-        let mut too_many_vertices = Vec::new();
-        let mut too_many_indices = Vec::new();
+        let mut too_many_indices = Vec::with_capacity((MAX_OCCLUDER_TRIANGLES + 1) * 3);
         for _ in 0..=MAX_OCCLUDER_TRIANGLES {
-            let base = too_many_vertices.len() as u32;
-            too_many_vertices.push(Vertex3::new([0.0, 0.0, 0.0], [0.0; 2]));
-            too_many_vertices.push(Vertex3::new([1.0, 0.0, 0.0], [0.0; 2]));
-            too_many_vertices.push(Vertex3::new([0.0, 1.0, 0.0], [0.0; 2]));
-            too_many_indices.extend_from_slice(&[base, base + 1, base + 2]);
+            too_many_indices.extend_from_slice(&[0, 1, 2]);
         }
-        let too_many = MeshAsset::new(too_many_vertices, too_many_indices).unwrap();
+        let too_many = MeshAsset::new(
+            vec![
+                Vertex3::new([0.0, 0.0, 0.0], [0.0; 2]),
+                Vertex3::new([1.0, 0.0, 0.0], [0.0; 2]),
+                Vertex3::new([0.0, 1.0, 0.0], [0.0; 2]),
+            ],
+            too_many_indices,
+        )
+        .unwrap();
         assert_eq!(
             LightingScene::new(
                 &[light],
@@ -2396,6 +2403,46 @@ mod tests {
                 max: MAX_OCCLUDER_TRIANGLES
             })
         );
+    }
+
+    #[test]
+    fn raised_limits_accept_reasonable_scene_and_material() {
+        let white = [1.0, 1.0, 1.0];
+        let light = LightSource::point_at([0.0, 0.0, 2.0], white, 1.0).unwrap();
+        let lights = vec![light; 32];
+        let mesh = floor_mesh();
+        let lighting = LightingScene::new(
+            &lights,
+            Some(&mesh),
+            [0.01, 0.01, 0.01],
+            LightingOptions::default(),
+        )
+        .unwrap();
+        let material = SurfaceMaterial {
+            albedo: [0.8, 0.2, 0.1],
+            specular: 0.3,
+            shininess: 2048.0,
+            emissive: [0.0, 0.0, 0.0],
+        };
+        material.validate().unwrap();
+        let a = lighting
+            .shade_point(&mesh, 0, &material, Some(origin_point()), view_z())
+            .unwrap();
+        let b = lighting
+            .shade_point(&mesh, 0, &material, Some(origin_point()), view_z())
+            .unwrap();
+        assert_eq!(a, b);
+        assert!((0.0..=1.0).contains(&a.n_dot_l));
+
+        let mut probe = LightProbe::default();
+        for index in 0..600_u16 {
+            let x = (f32::from(index) / 600.0) * 2.0 - 1.0;
+            let dir = [x, 0.0, (1.0 - x * x).max(0.0).sqrt()];
+            probe
+                .push(RadianceSample::new(dir, [0.1, 0.2, 0.3]).unwrap())
+                .unwrap();
+        }
+        assert_eq!(probe.len(), 600);
     }
 
     #[test]
@@ -3078,8 +3125,14 @@ mod tests {
             LightError::InvalidView,
             LightError::InvalidBarycentric,
             LightError::InvalidTriangleIndex { index: 1, count: 0 },
-            LightError::TooManyLights { count: 17, max: 16 },
-            LightError::TooManyTriangles { count: 9, max: 8 },
+            LightError::TooManyLights {
+                count: MAX_LIGHTS + 1,
+                max: MAX_LIGHTS,
+            },
+            LightError::TooManyTriangles {
+                count: MAX_OCCLUDER_TRIANGLES + 1,
+                max: MAX_OCCLUDER_TRIANGLES,
+            },
             LightError::AllocationFailed,
             LightError::Ga(GaError::DegenerateNorm),
         ];

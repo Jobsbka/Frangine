@@ -6,13 +6,13 @@ use std::fmt;
 use crate::{Node, Value};
 
 /// Maximum allowed length for node and port names to prevent excessive memory/parsing overhead.
-pub const MAX_NAME_LEN: usize = 256;
+pub const MAX_NAME_LEN: usize = 512;
 /// Maximum allowed number of inputs or outputs per node definition.
-pub const MAX_PORTS_PER_SIDE: usize = 128;
+pub const MAX_PORTS_PER_SIDE: usize = 256;
 /// Maximum allowed number of parameters per node definition.
-pub const MAX_PARAMETERS: usize = 128;
+pub const MAX_PARAMETERS: usize = 256;
 /// Maximum allowed total definitions in a factory registry.
-pub const MAX_FACTORY_DEFINITIONS: usize = 4096;
+pub const MAX_FACTORY_DEFINITIONS: usize = 16_384;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Port name, type, and optionality in a node definition.

@@ -84,7 +84,7 @@ pub struct LocationState {
     pub preset: LocationPreset,
     /// Deterministic generator seed.
     pub seed: u64,
-    /// Path used by Save/Load JSON.
+    /// Path used by OGON Save/Load.
     pub path: PathBuf,
     /// Monotonic revision incremented whenever the scene changes (preview upload key).
     pub revision: u64,
@@ -250,7 +250,10 @@ impl LocationState {
         Ok(())
     }
 
-    /// Serialize the current scene to pretty deterministic JSON and write it to `path`.
+    /// Serialize the current scene to canonical OGON and write it to `path`.
+    ///
+    /// A `.json` target is rejected because JSON is an external format;
+    /// validation and serialization run before any temporary file is created.
     pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
         let Some(scene) = self.scene.as_ref() else {
             return Err("локация не сгенерирована".into());
@@ -258,12 +261,15 @@ impl LocationState {
         if path.as_os_str().is_empty() {
             return Err("путь файла локации пуст".into());
         }
+        if has_json_extension(path) {
+            return Err(json_save_rejected(path));
+        }
         scene
             .validate()
             .map_err(|error| format!("валидация native-сцены: {error}"))?;
         let text = scene
-            .to_json_pretty()
-            .map_err(|error| format!("сериализация native-сцены: {error}"))?;
+            .to_ogon_string()
+            .map_err(|error| format!("сериализация OGON-сцены: {error}"))?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|error| {
@@ -295,12 +301,22 @@ impl LocationState {
         Ok(())
     }
 
-    /// Read, validate and apply a native scene JSON file transactionally.
+    /// Read, validate and apply an OGON native scene file transactionally.
+    ///
+    /// `.json` files and JSON content are rejected with a clear Russian error
+    /// hinting at external CLI conversion (`convert-scene`); the previous scene,
+    /// selection, path and revision are preserved on any failure.
     pub fn load_from(&mut self, path: &Path) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("путь файла локации пуст".into());
+        }
         let text = fs::read_to_string(path)
             .map_err(|error| format!("не удалось прочитать '{}': {error}", path.display()))?;
-        let scene = NativeScene::from_json_str(&text)
-            .map_err(|error| format!("загрузка native-сцены: {error}"))?;
+        if has_json_extension(path) || starts_with_json_header(&text) {
+            return Err(json_not_internal(path));
+        }
+        let scene = NativeScene::from_ogon_str(&text)
+            .map_err(|error| format!("загрузка OGON-сцены: {error}"))?;
         let name = scene.name.clone();
         let count = scene.objects.len();
         self.scene = Some(scene);
@@ -311,6 +327,31 @@ impl LocationState {
         self.last_ok = true;
         Ok(())
     }
+}
+
+fn has_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+fn starts_with_json_header(text: &str) -> bool {
+    let trimmed = text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    trimmed.starts_with('{') || trimmed.starts_with('[')
+}
+
+fn json_not_internal(path: &Path) -> String {
+    format!(
+        "JSON не является внутренним форматом локации: '{}'. Локация хранится только в OGON (.ogon / #!ogon); сконвертируйте JSON в OGON через CLI (convert-scene) вне редактора",
+        path.display()
+    )
+}
+
+fn json_save_rejected(path: &Path) -> String {
+    format!(
+        "нельзя сохранить локацию в JSON-файл '{}': JSON — внешний формат, а не внутренний. Сохраняйте локацию в OGON (.ogon); сконвертировать в JSON можно только вне редактора через CLI (convert-scene)",
+        path.display()
+    )
 }
 
 fn build_scene(preset: LocationPreset, seed: u64) -> Result<NativeScene, String> {
@@ -347,10 +388,11 @@ fn build_scene(preset: LocationPreset, seed: u64) -> Result<NativeScene, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use threetone::environment_kit::{MAX_PARAMS_GLOW, MAX_PARAMS_SCALE, MIN_PARAMS_SCALE};
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join("opencode").join(format!(
-            "3tone_editor_location_{}_{}.json",
+            "3tone_editor_location_{}_{}.ogon",
             std::process::id(),
             name
         ))
@@ -403,7 +445,8 @@ mod tests {
         state.save_to(&path).unwrap();
         let original = state.scene.clone().unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("3tone.native_scene"));
+        assert!(text.starts_with("#!ogon version 1.0\n"));
+        assert!(text.contains("#!format \"3tone.native_scene.ogon\""));
         assert!(text.contains("Двор у Прохода"));
 
         let mut loaded = LocationState::new(temp_path("loaded"));
@@ -413,18 +456,55 @@ mod tests {
         // Corrupt file rejected without mutating the previous scene.
         let bad_path = temp_path("bad");
         fs::write(&bad_path, "{broken").unwrap();
-        let before = loaded.scene.clone();
+        let before_scene = loaded.scene.clone();
+        let before_path = loaded.path.clone();
+        let before_revision = loaded.revision;
         assert!(loaded.load_from(&bad_path).is_err());
-        assert_eq!(loaded.scene, before);
+        assert_eq!(loaded.scene, before_scene);
+        assert_eq!(loaded.path, before_path);
+        assert_eq!(loaded.revision, before_revision);
 
-        // Wrong version rejected.
-        fs::write(&bad_path, text.replace("\"version\": 1", "\"version\": 9")).unwrap();
+        // Wrong version rejected transactionally.
+        let wrong_version = text.replacen("#!ogon version 1.0", "#!ogon version 9.0", 1);
+        assert_ne!(wrong_version, text);
+        fs::write(&bad_path, wrong_version).unwrap();
         assert!(loaded.load_from(&bad_path).is_err());
-        assert_eq!(loaded.scene, before);
+        assert_eq!(loaded.scene, before_scene);
+        assert_eq!(loaded.path, before_path);
 
-        // Missing file rejected.
+        // JSON files and JSON content inside `.ogon` are rejected clearly.
+        let json_path = temp_path("json").with_extension("json");
+        fs::write(&json_path, "{\"format\":\"3tone.native_scene\"}").unwrap();
+        let error = loaded.load_from(&json_path).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-scene"), "unexpected error: {error}");
+        assert_eq!(loaded.scene, before_scene);
+        assert_eq!(loaded.path, before_path);
+        let json_in_ogon = temp_path("json_in_ogon");
+        fs::write(&json_in_ogon, "{\"format\":\"3tone.native_scene\"}").unwrap();
+        let error = loaded.load_from(&json_in_ogon).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-scene"), "unexpected error: {error}");
+        assert_eq!(loaded.scene, before_scene);
+
+        // Saving to a `.json` path is rejected and leaves the file untouched.
+        fs::write(&json_path, "keep-existing").unwrap();
+        let error = state.save_to(&json_path).unwrap_err();
+        assert!(error.contains("JSON"), "unexpected error: {error}");
+        assert!(error.contains("convert-scene"), "unexpected error: {error}");
+        assert_eq!(fs::read_to_string(&json_path).unwrap(), "keep-existing");
+        assert_eq!(state.path, path);
+
+        // Missing file rejected without mutating state.
+        let _ = fs::remove_file(&path);
+        let before_scene = state.scene.clone();
+        assert!(state.load_from(&path).is_err());
+        assert_eq!(state.scene, before_scene);
+
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&bad_path);
+        let _ = fs::remove_file(&json_path);
+        let _ = fs::remove_file(&json_in_ogon);
     }
 
     #[test]
@@ -461,7 +541,13 @@ mod tests {
         // Invalid scale rejected and previous value preserved.
         let before_revision = state.revision;
         assert!(state
-            .adjust_selected(LocationParamField::Scale, 100.0)
+            .adjust_selected(LocationParamField::Scale, MAX_PARAMS_SCALE + 1.0)
+            .is_err());
+        assert!(state
+            .adjust_selected(LocationParamField::Scale, MIN_PARAMS_SCALE - 1.0)
+            .is_err());
+        assert!(state
+            .adjust_selected(LocationParamField::Glow, MAX_PARAMS_GLOW + 1.0)
             .is_err());
         assert!((state.selected_object().unwrap().params.scale - 1.25).abs() < 1e-6);
         assert_eq!(state.revision, before_revision);

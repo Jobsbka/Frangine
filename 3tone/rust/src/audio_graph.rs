@@ -824,19 +824,19 @@ pub struct AudioPreset {
 
 const PRESET_SCHEMA_VERSION: u64 = 1;
 /// Maximum number of stages in one audio preset.
-pub const MAX_AUDIO_PRESET_STAGES: usize = 256;
+pub const MAX_AUDIO_PRESET_STAGES: usize = 1024;
 /// Maximum number of generator sources in one mixer stage.
-pub const MAX_AUDIO_MIXER_SOURCES: usize = 64;
+pub const MAX_AUDIO_MIXER_SOURCES: usize = 256;
 /// Maximum byte length of a clip path in a preset.
-pub const MAX_AUDIO_PRESET_PATH_LEN: usize = 1024;
+pub const MAX_AUDIO_PRESET_PATH_LEN: usize = 4096;
 /// Maximum number of named buses in one audio graph/preset.
-pub const MAX_AUDIO_BUSES: usize = 32;
+pub const MAX_AUDIO_BUSES: usize = 128;
 /// Maximum nesting depth of bus-to-parent chains (top-level bus has depth 1).
-pub const MAX_AUDIO_BUS_DEPTH: usize = 8;
+pub const MAX_AUDIO_BUS_DEPTH: usize = 16;
 /// Maximum byte length of a bus name (UTF-8).
-pub const MAX_AUDIO_BUS_NAME_LEN: usize = 64;
+pub const MAX_AUDIO_BUS_NAME_LEN: usize = 128;
 /// Maximum linear bus send/gain level (0 dB is 1.0; values are non-negative).
-pub const MAX_AUDIO_BUS_GAIN: f32 = 64.0;
+pub const MAX_AUDIO_BUS_GAIN: f32 = 256.0;
 
 struct BusGraphInfo {
     parent: Vec<Option<usize>>,
@@ -2583,6 +2583,48 @@ mod tests {
         assert!(matches!(err, AudioGraphError::Preset(_)));
     }
 
+    #[test]
+    fn preset_accepts_new_max_boundaries_symbolically() {
+        let max_stages = AudioPreset {
+            spec: spec(),
+            stages: vec![AudioStage::Gain { gain: 1.0 }; MAX_AUDIO_PRESET_STAGES],
+        };
+        assert!(max_stages.to_json().is_ok());
+
+        let max_sources = AudioPreset {
+            spec: spec(),
+            stages: vec![AudioStage::Mixer {
+                sources: vec![
+                    AudioMixerSource {
+                        gain: 1.0,
+                        stage: AudioSourceStage::Sine {
+                            frequency: 440.0,
+                            amplitude: 0.1,
+                        },
+                    };
+                    MAX_AUDIO_MIXER_SOURCES
+                ],
+            }],
+        };
+        assert!(max_sources.to_json().is_ok());
+
+        let max_path = "p".repeat(MAX_AUDIO_PRESET_PATH_LEN);
+        let path_preset = AudioPreset {
+            spec: spec(),
+            stages: vec![AudioStage::Clip {
+                path: max_path,
+                looping: false,
+            }],
+        };
+        // Path length is valid at preset validation level; build may fail later because
+        // the file does not exist, but must not fail with a path-length preset error.
+        assert!(path_preset.to_json().is_ok());
+        let Err(build_err) = path_preset.build() else {
+            panic!("expected missing-file error for max-length clip path");
+        };
+        assert!(!matches!(build_err, AudioGraphError::Preset(_)));
+    }
+
     fn mono_spec() -> AudioSpec {
         AudioSpec {
             sample_rate: 8_000,
@@ -2860,6 +2902,31 @@ mod tests {
                 if limit == MAX_AUDIO_BUSES && found == MAX_AUDIO_BUSES + 1
         ));
         assert_eq!(many.bus_count(), MAX_AUDIO_BUSES);
+    }
+
+    #[test]
+    fn bus_name_and_gain_accept_new_max_boundaries() {
+        let mut graph = AudioGraph::new(mono_spec()).unwrap();
+        let max_name = "n".repeat(MAX_AUDIO_BUS_NAME_LEN);
+        graph
+            .add_bus(bus(&max_name, None, MAX_AUDIO_BUS_GAIN))
+            .unwrap();
+        assert_eq!(graph.bus_count(), 1);
+        assert_eq!(
+            graph.bus(&max_name).map_or(-1.0, |item| item.gain),
+            MAX_AUDIO_BUS_GAIN
+        );
+
+        let too_long = "n".repeat(MAX_AUDIO_BUS_NAME_LEN + 1);
+        assert!(matches!(
+            graph.add_bus(bus(&too_long, None, 1.0)),
+            Err(AudioGraphError::InvalidBusName(_))
+        ));
+        assert!(matches!(
+            graph.add_bus(bus("gain_over", None, MAX_AUDIO_BUS_GAIN + 0.001)),
+            Err(AudioGraphError::InvalidBusGain(_))
+        ));
+        assert_eq!(graph.bus_count(), 1);
     }
 
     #[test]
@@ -3348,7 +3415,13 @@ mod tests {
         graph.prepare().unwrap();
         let before = graph.bus("a").cloned().unwrap();
 
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 64.1] {
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.1,
+            MAX_AUDIO_BUS_GAIN + 0.1,
+        ] {
             let result = graph.set_bus_gain("a", bad);
             assert!(matches!(result, Err(AudioGraphError::InvalidBusGain(_))));
             assert_eq!(graph.bus("a"), Some(&before));

@@ -23,71 +23,73 @@ use crate::ga::{GaError, Motor};
 // ---------------------------------------------------------------------------
 
 /// Maximum vertices in one generated module batch mesh.
-pub const MAX_MODULE_VERTICES: usize = 65_536;
+pub const MAX_MODULE_VERTICES: usize = 262_144;
 /// Maximum indices in one generated module batch mesh.
-pub const MAX_MODULE_INDICES: usize = 196_608;
+pub const MAX_MODULE_INDICES: usize = 786_432;
 /// Maximum number of placements assembled into one [`EnvironmentKit`].
-pub const MAX_KIT_OBJECTS: usize = 1024;
+pub const MAX_KIT_OBJECTS: usize = 16_384;
 /// Maximum total vertices across all merged kit batches.
-pub const MAX_KIT_TOTAL_VERTICES: usize = 1_500_000;
+pub const MAX_KIT_TOTAL_VERTICES: usize = 4_000_000;
 /// Maximum total indices across all merged kit batches.
-pub const MAX_KIT_TOTAL_INDICES: usize = 4_500_000;
+pub const MAX_KIT_TOTAL_INDICES: usize = 12_000_000;
 /// Maximum derived point lights retained by a kit.
-pub const MAX_KIT_LIGHTS: usize = 64;
+pub const MAX_KIT_LIGHTS: usize = 256;
 /// Maximum derived particle emitters retained by a kit.
-pub const MAX_KIT_PARTICLES: usize = 128;
+pub const MAX_KIT_PARTICLES: usize = 1024;
 /// Maximum length of an object or material identifier in Unicode scalar values.
-pub const MAX_ID_CHARS: usize = 96;
+pub const MAX_ID_CHARS: usize = 128;
 /// Minimum procedural texture edge length.
 pub const MIN_TEXTURE_SIZE: u32 = 8;
-/// Maximum procedural texture edge length (256x256 CPU compromise for zero-deps GL2).
-pub const MAX_TEXTURE_SIZE: u32 = 256;
+/// Maximum procedural texture edge length (2048x2048 CPU compromise for zero-deps GL2).
+pub const MAX_TEXTURE_SIZE: u32 = 2048;
+/// Default procedural texture edge length for sky/moon generator materials.
+pub const DEFAULT_SKY_TEXTURE_SIZE: u32 = 256;
 /// Maximum module scale accepted in [`KitParams`].
-pub const MAX_PARAMS_SCALE: f32 = 8.0;
+pub const MAX_PARAMS_SCALE: f32 = 1000.0;
 /// Minimum module scale accepted in [`KitParams`].
-pub const MIN_PARAMS_SCALE: f32 = 0.2;
+pub const MIN_PARAMS_SCALE: f32 = 0.01;
 /// Maximum glow multiplier accepted in [`KitParams`].
-pub const MAX_PARAMS_GLOW: f32 = 4.0;
+pub const MAX_PARAMS_GLOW: f32 = 64.0;
 /// Maximum deterministic geometry subdivisions per axis.
-pub const MAX_SUBDIVISIONS: u32 = 64;
+pub const MAX_SUBDIVISIONS: u32 = 256;
 /// Maximum persistent particle emitters in one native scene.
-pub const MAX_NATIVE_PARTICLES: usize = 128;
+pub const MAX_NATIVE_PARTICLES: usize = 1024;
 /// Maximum persistent water basins in one native scene.
-pub const MAX_WATER_BASINS: usize = 16;
+pub const MAX_WATER_BASINS: usize = 64;
 /// Maximum dynamic modules in one native scene.
-pub const MAX_DYNAMIC_MODULES: usize = 96;
+pub const MAX_DYNAMIC_MODULES: usize = 512;
 /// Maximum local interaction slots per dynamic module.
-pub const MAX_DYNAMIC_SLOTS: usize = 24;
+pub const MAX_DYNAMIC_SLOTS: usize = 128;
 /// Maximum biome regions attached to a terrain.
-pub const MAX_TERRAIN_BIOMES: usize = 16;
-/// Maximum terrain heightfield resolution (cells per side; 128 => 129x129 vertices).
-pub const MAX_TERRAIN_RESOLUTION: u32 = 128;
+pub const MAX_TERRAIN_BIOMES: usize = 64;
+/// Maximum terrain heightfield resolution (cells per side; 1024 => 1025x1025 vertices).
+pub const MAX_TERRAIN_RESOLUTION: u32 = 1024;
 /// Minimum terrain heightfield resolution (cells per side).
 pub const MIN_TERRAIN_RESOLUTION: u32 = 4;
 /// Maximum path splines embedded in a terrain.
-pub const MAX_TERRAIN_PATHS: usize = 8;
+pub const MAX_TERRAIN_PATHS: usize = 32;
 /// Maximum terrain side length in metres.
-pub const MAX_TERRAIN_SIZE: f32 = 256.0;
+pub const MAX_TERRAIN_SIZE: f32 = 16384.0;
 /// Minimum terrain side length in metres.
 pub const MIN_TERRAIN_SIZE: f32 = 2.0;
 /// Maximum terrain height amplitude in metres.
-pub const MAX_TERRAIN_HEIGHT_SCALE: f32 = 32.0;
+pub const MAX_TERRAIN_HEIGHT_SCALE: f32 = 1024.0;
 /// Maximum number of deterministic terrace levels.
-pub const MAX_TERRAIN_TERRACES: u32 = 12;
+pub const MAX_TERRAIN_TERRACES: u32 = 64;
 /// Maximum stars drawn into a sky texture.
-pub const MAX_SKY_STARS: u32 = 4096;
+pub const MAX_SKY_STARS: u32 = 16_384;
 /// Smallest sky dome radius in metres.
-pub const MIN_SKY_DOME_RADIUS: f32 = 8.0;
+pub const MIN_SKY_DOME_RADIUS: f32 = 1.0;
 /// Largest sky dome radius in metres.
-pub const MAX_SKY_DOME_RADIUS: f32 = 512.0;
+pub const MAX_SKY_DOME_RADIUS: f32 = 16384.0;
 /// Smallest angular radius of the moon disc in radians.
-pub const MIN_SKY_MOON_SIZE: f32 = 0.01;
+pub const MIN_SKY_MOON_SIZE: f32 = 0.001;
 /// Largest angular radius of the moon disc in radians (stylised artbook moon).
-pub const MAX_SKY_MOON_SIZE: f32 = 0.6;
+pub const MAX_SKY_MOON_SIZE: f32 = 8.0;
 /// Smallest allowed planar reflection render target size.
 pub const MIN_REFLECTION_RESOLUTION: u32 = 64;
 /// Largest allowed planar reflection render target size.
-pub const MAX_REFLECTION_RESOLUTION: u32 = 2048;
+pub const MAX_REFLECTION_RESOLUTION: u32 = 4096;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -11086,9 +11088,11 @@ impl KitDynamic {
                 self.id
             )));
         }
-        if !self.activation_glow.is_finite() || !(0.0..=4.0).contains(&self.activation_glow) {
+        if !self.activation_glow.is_finite()
+            || !(0.0..=MAX_PARAMS_GLOW).contains(&self.activation_glow)
+        {
             return Err(KitError::InvalidDynamic(format!(
-                "{}: activation_glow должен быть в 0..=4",
+                "{}: activation_glow должен быть в 0..={MAX_PARAMS_GLOW}",
                 self.id
             )));
         }
@@ -12048,7 +12052,7 @@ mod tests {
         assert!((scaled.bounds.max[1] - base.bounds.max[1] * 2.0).abs() < 1e-4);
         assert!(scaled.vertex_count() > 0);
 
-        let bad_scales = [f32::NAN, 0.0, -1.0, 100.0, f32::INFINITY];
+        let bad_scales = [f32::NAN, 0.0, -1.0, 1000.1, f32::INFINITY];
         for scale in bad_scales {
             let bad = KitParams {
                 scale,
@@ -12058,6 +12062,14 @@ mod tests {
                 build_module(KitModuleId::ArdenCrate, &bad),
                 Err(KitError::InvalidParams(_))
             ));
+        }
+        let ok_scales = [MIN_PARAMS_SCALE, 100.0, MAX_PARAMS_SCALE];
+        for scale in ok_scales {
+            let ok = KitParams {
+                scale,
+                ..KitParams::default()
+            };
+            assert!(ok.validate().is_ok(), "scale {scale} should be valid");
         }
         let bad_moss = KitParams {
             moss: 1.5,
@@ -12524,6 +12536,81 @@ mod tests {
     }
 
     #[test]
+    fn raised_limits_accept_new_boundaries_without_giant_allocations() {
+        let mut params = KitParams {
+            scale: MIN_PARAMS_SCALE,
+            glow: MAX_PARAMS_GLOW,
+            ..KitParams::default()
+        };
+        params.validate().expect("min scale / max glow");
+        params.scale = MAX_PARAMS_SCALE;
+        params.glow = 0.0;
+        params.validate().expect("max scale");
+        params.scale = 0.009;
+        assert!(matches!(params.validate(), Err(KitError::InvalidParams(_))));
+        params.scale = 1000.1;
+        assert!(matches!(params.validate(), Err(KitError::InvalidParams(_))));
+        params.scale = 1.0;
+        params.glow = 64.1;
+        assert!(matches!(params.validate(), Err(KitError::InvalidParams(_))));
+
+        let mut terrain = sample_terrain();
+        terrain.resolution = MAX_TERRAIN_RESOLUTION;
+        terrain.size = [MAX_TERRAIN_SIZE, MAX_TERRAIN_SIZE];
+        terrain.height_scale = MAX_TERRAIN_HEIGHT_SCALE;
+        terrain.terraces = MAX_TERRAIN_TERRACES;
+        terrain.paths = (0..MAX_TERRAIN_PATHS)
+            .map(|index| KitTerrainPath {
+                start: [index as f32, 0.0],
+                end: [index as f32 + 1.0, 1.0],
+                width: 1.0,
+                shoulder: 0.5,
+                depth: 0.1,
+            })
+            .collect();
+        terrain.biomes = (0..MAX_TERRAIN_BIOMES)
+            .map(|index| KitBiomeRegion {
+                kind: KitBiome::Meadow,
+                center: [index as f32 * 2.0, 0.0],
+                radius: 1.0,
+                strength: 1.0,
+                height_offset: 0.0,
+            })
+            .collect();
+        terrain.validate().expect("max terrain limits validate");
+        assert!(terrain.height_at(0.0, 0.0).is_some());
+
+        let mut sky = sample_sky();
+        sky.star_count = MAX_SKY_STARS;
+        sky.dome_radius = MAX_SKY_DOME_RADIUS;
+        sky.moon_size = MAX_SKY_MOON_SIZE;
+        sky.validate().expect("max sky limits");
+        sky.dome_radius = MIN_SKY_DOME_RADIUS;
+        sky.moon_size = MIN_SKY_MOON_SIZE;
+        sky.validate().expect("min sky limits");
+
+        let mut water = sample_water();
+        water.reflection_resolution = MAX_REFLECTION_RESOLUTION;
+        water.validate().expect("max reflection resolution");
+
+        let mut dynamic = sample_dynamic();
+        dynamic.slots = (0..MAX_DYNAMIC_SLOTS)
+            .map(|index| KitSlot {
+                name: format!("slot_{index}"),
+                position: [0.0, 0.0, index as f32 * 0.01],
+                radius: 0.5,
+                color: [1.0, 1.0, 1.0],
+            })
+            .collect();
+        dynamic.validate().expect("max dynamic slots");
+
+        let texture =
+            generate_texture(KitTextureKind::Stone, MAX_TEXTURE_SIZE, 7).expect("max texture size");
+        assert_eq!(texture.width, MAX_TEXTURE_SIZE);
+        assert_eq!(texture.height, MAX_TEXTURE_SIZE);
+    }
+
+    #[test]
     fn terrain_and_sky_reject_invalid_inputs_and_limits() {
         let mut bad = sample_terrain();
         bad.resolution = MAX_TERRAIN_RESOLUTION + 1;
@@ -12589,10 +12676,10 @@ mod tests {
         bad.moon_direction = [0.0, 0.0, 0.0];
         assert!(matches!(bad.validate(), Err(KitError::InvalidSky(_))));
         let mut bad = sky.clone();
-        bad.moon_size = 1.0;
+        bad.moon_size = 8.1;
         assert!(matches!(bad.validate(), Err(KitError::InvalidSky(_))));
         let mut bad = sky.clone();
-        bad.dome_radius = 1.0;
+        bad.dome_radius = 0.5;
         assert!(matches!(bad.validate(), Err(KitError::InvalidSky(_))));
         let mut bad = sky.clone();
         bad.zenith_color[0] = f32::NAN;
@@ -12814,13 +12901,15 @@ mod tests {
             }
         }
         // Fold procedural textures for every kind and size boundary.
+        // MAX_TEXTURE_SIZE is validated separately; here we avoid giant allocations by
+        // sampling MIN, a mid size, and MAX for one representative kind only.
         for kind in KitTextureKind::ALL {
             let texture = generate_texture(kind, MIN_TEXTURE_SIZE, 42).expect("texture");
             for byte in texture.rgba8.iter().take(64) {
                 hash ^= u64::from(*byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
             }
-            let texture = generate_texture(kind, MAX_TEXTURE_SIZE, 42).expect("texture");
+            let texture = generate_texture(kind, 256, 42).expect("texture");
             for byte in texture
                 .rgba8
                 .iter()
@@ -12829,6 +12918,14 @@ mod tests {
                 hash ^= u64::from(*byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
             }
+        }
+        let max_texture =
+            generate_texture(KitTextureKind::Stone, MAX_TEXTURE_SIZE, 42).expect("max texture");
+        assert_eq!(max_texture.width, MAX_TEXTURE_SIZE);
+        assert_eq!(max_texture.height, MAX_TEXTURE_SIZE);
+        for byte in max_texture.rgba8.iter().take(64) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
         }
         assert_ne!(hash, 0);
         // Determinism: recomputing the same fold yields the identical value.

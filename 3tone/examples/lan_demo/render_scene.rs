@@ -1005,9 +1005,9 @@ impl SceneResources {
                 direction_color: [0.0, 0.0, 0.0],
                 ..RenderLighting::default()
             };
-            push_command(commands, DrawCommand::SetLighting(sky_lighting))?;
+            push_command(commands, DrawCommand::SetLighting(Box::new(sky_lighting)))?;
             self.draw_sky(commands, true)?;
-            push_command(commands, DrawCommand::SetLighting(*lighting))?;
+            push_command(commands, DrawCommand::SetLighting(Box::new(*lighting)))?;
             self.draw_static(commands, true)?;
             self.draw_world(
                 commands,
@@ -1053,9 +1053,9 @@ impl SceneResources {
             direction_color: [0.0, 0.0, 0.0],
             ..RenderLighting::default()
         };
-        push_command(commands, DrawCommand::SetLighting(sky_lighting))?;
+        push_command(commands, DrawCommand::SetLighting(Box::new(sky_lighting)))?;
         self.draw_sky(commands, false)?;
-        push_command(commands, DrawCommand::SetLighting(*lighting))?;
+        push_command(commands, DrawCommand::SetLighting(Box::new(*lighting)))?;
         self.draw_static(commands, false)?;
         self.draw_world(
             commands,

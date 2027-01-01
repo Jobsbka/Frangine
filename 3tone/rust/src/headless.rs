@@ -319,12 +319,12 @@ impl Renderer for HeadlessRenderer {
                     self.validate_draw_particles(*buffer, *material, model, *count)?;
                 }
                 DrawCommand::SetLighting(lighting) => {
-                    self.lighting = *lighting;
+                    self.lighting = **lighting;
                 }
                 _ => {}
             }
         }
-        self.commands.extend(commands.iter().copied());
+        self.commands.extend(commands.iter().cloned());
         Ok(())
     }
     fn end_frame(&mut self) -> Result<(), String> {
@@ -1692,7 +1692,7 @@ mod tests {
         };
         lighting.with_point_light(light).unwrap();
         renderer
-            .submit(&[DrawCommand::SetLighting(lighting)])
+            .submit(&[DrawCommand::SetLighting(Box::new(lighting))])
             .unwrap();
         assert_eq!(*renderer.lighting(), lighting);
         assert_eq!(renderer.commands().len(), 1);
@@ -1712,7 +1712,7 @@ mod tests {
             ..RenderLighting::default()
         };
         assert!(renderer
-            .submit(&[DrawCommand::SetLighting(invalid)])
+            .submit(&[DrawCommand::SetLighting(Box::new(invalid))])
             .is_err());
         assert_eq!(*renderer.lighting(), RenderLighting::default());
         assert!(renderer.commands().is_empty());
@@ -1733,8 +1733,8 @@ mod tests {
         };
         second.with_point_light(light).unwrap();
         let commands = vec![
-            DrawCommand::SetLighting(first),
-            DrawCommand::SetLighting(second),
+            DrawCommand::SetLighting(Box::new(first)),
+            DrawCommand::SetLighting(Box::new(second)),
             DrawCommand::Clear {
                 color: [0.0, 0.0, 0.0, 1.0],
                 depth: 1.0,

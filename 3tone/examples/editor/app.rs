@@ -3,7 +3,9 @@
 //!
 //! This module is pure UI composition over [`EditorModel`]: it feeds normalized
 //! input into the immediate-mode widgets and dock state, draws every panel into a
-//! single [`UiDrawList`], and records the 3D viewport pass through [`ViewportScene`].
+//! single [`UiDrawList`], records the 3D viewport pass through [`ViewportScene`],
+//! and renders the in-editor Project Manager modal (directory browser, recent
+//! projects, New/Open/Save As actions).
 
 use std::path::{Path, PathBuf};
 
@@ -25,8 +27,8 @@ use crate::location_scene::{scene_entity_summary, LocationPreviewFrame};
 use crate::model::{
     fill_sparkline, human_bytes, leaf_content_rect, panel_at_point, panel_from_id, ui_theme,
     ContentKind, EditorCommand, EditorModel, GraphInteraction, OutlinerEntryKind, Panel,
-    ParamControl, ParamValue, SceneSelection, ThemeMode, TransformSpace, ViewportTool, Workspace,
-    CONSOLE_CAPACITY, DOCK_TAB_BAR_HEIGHT, SPARKLINE_BARS,
+    ParamControl, ParamValue, ProjectManagerTab, ProjectQuickLocation, SceneSelection, ThemeMode,
+    TransformSpace, ViewportTool, Workspace, CONSOLE_CAPACITY, DOCK_TAB_BAR_HEIGHT, SPARKLINE_BARS,
 };
 use crate::rigging::{RigPreviewSource, Weight, MAX_INFLUENCES};
 use crate::scene::{SceneFrame, ViewportScene};
@@ -176,12 +178,15 @@ pub struct EditorApp {
 
 impl EditorApp {
     /// Create the editor application at the given logical window size.
+    ///
+    /// `project_dir` is the project directory; project files are addressed as
+    /// `<project_dir>/project.ogon` and `<project_dir>/scenes/location.native.ogon`.
     pub fn new(
-        project_path: PathBuf,
+        project_dir: PathBuf,
         content_dir: Option<PathBuf>,
         window_size: [u32; 2],
     ) -> Result<Self, String> {
-        let mut model = EditorModel::new(project_path, content_dir.as_deref());
+        let mut model = EditorModel::new(project_dir, content_dir.as_deref());
         let lang_code = model.lang;
         let (text, font_message) = TextPainter::load_best(lang_code);
         if text.has_font() {
@@ -287,16 +292,33 @@ impl EditorApp {
     }
 
     /// Process one frame of input and rebuild the UI draw list.
+    #[cfg(test)]
     pub fn update(&mut self, dt: f32, snapshot: &InputSnapshot, window_size: [u32; 2]) {
+        self.update_with_now(dt, snapshot, window_size, None);
+    }
+
+    /// Process one frame with an optional external monotonic session clock.
+    pub fn update_with_now(
+        &mut self,
+        dt: f32,
+        snapshot: &InputSnapshot,
+        window_size: [u32; 2],
+        now_ms: Option<u64>,
+    ) {
         if let Err(error) = self.update_geometry(window_size) {
             self.model.log_error(error);
             return;
         }
-        self.model.begin_frame(dt);
+        self.model.begin_frame_with_now(dt, now_ms);
         self.model.apply_navigation_keys(snapshot, dt);
         self.model.handle_shortcuts(snapshot);
         if self.model.quit {
             return;
+        }
+        let modal_open = self.model.project_manager.open || self.model.session_panel_is_open();
+        if modal_open {
+            self.top_menu = TopMenuMode::Closed;
+            self.model.global_search_active = false;
         }
         if self.model.global_search_active {
             self.top_menu = TopMenuMode::Search;
@@ -309,10 +331,13 @@ impl EditorApp {
         }
         let pointer = self.pointer_frame(snapshot);
         self.frame_cursor = pointer.cursor;
-        let suppress_ui_pointer = self
-            .current_menu_rect()
-            .is_some_and(|rect| rect.contains(pointer.cursor));
-        self.dispatch_pointer(&pointer);
+        let suppress_ui_pointer = !modal_open
+            && self
+                .current_menu_rect()
+                .is_some_and(|rect| rect.contains(pointer.cursor));
+        if !modal_open {
+            self.dispatch_pointer(&pointer);
+        }
         self.update_panel_geometry();
         let lang = self.model.lang;
         let ui_input = match build_ui_input_masked(
@@ -867,6 +892,13 @@ impl EditorApp {
             TopMenuAction::Command(command) => self.model.execute_command(command),
             TopMenuAction::TogglePanel(panel) => self.model.toggle_panel(panel),
             TopMenuAction::ResetLayout => self.model.reset_layouts(),
+            TopMenuAction::SessionHost => {
+                let _ = self
+                    .model
+                    .start_host_session(crate::session::DEFAULT_SESSION_PORT);
+            }
+            TopMenuAction::SessionStop => self.model.stop_session(),
+            TopMenuAction::SessionPanel => self.model.open_session_panel(),
         }
     }
 
@@ -1688,6 +1720,12 @@ fn draw_wrapped(
 }
 
 fn build_frame(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
+    if ctx.model.project_manager.open {
+        return draw_project_manager_modal(ctx);
+    }
+    if ctx.model.session_panel_is_open() {
+        return draw_session_modal(ctx);
+    }
     // 1. Dock chrome (leaf tab bars, tabs, close buttons, splitters, floating frames).
     let lang = ctx.model.lang;
     let dock_list = ctx
@@ -1741,6 +1779,1092 @@ fn build_frame(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
     }
     draw_tooltip(ctx)?;
     Ok(())
+}
+
+const PM_ROW_HEIGHT: f32 = 21.0;
+const PM_MAX_VISIBLE_ROWS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq)]
+struct ProjectManagerLayout {
+    rect: Rect,
+    close: Rect,
+    tabs: [Rect; 3],
+    up: Rect,
+    path: Rect,
+    quick: Vec<(ProjectQuickLocation, Rect)>,
+    browser_header: Option<Rect>,
+    list: Rect,
+    rows: Vec<(usize, Rect)>,
+    scroll_up: Option<Rect>,
+    scroll_down: Option<Rect>,
+    action_primary: Option<Rect>,
+    action_secondary: Option<Rect>,
+    recent_header: Option<Rect>,
+    recent_rows: Vec<(usize, Rect)>,
+    recent_empty: Option<Rect>,
+    message: Option<Rect>,
+}
+
+fn empty_project_manager_layout() -> ProjectManagerLayout {
+    ProjectManagerLayout {
+        rect: empty_rect(),
+        close: empty_rect(),
+        tabs: [empty_rect(); 3],
+        up: empty_rect(),
+        path: empty_rect(),
+        quick: Vec::new(),
+        browser_header: None,
+        list: empty_rect(),
+        rows: Vec::new(),
+        scroll_up: None,
+        scroll_down: None,
+        action_primary: None,
+        action_secondary: None,
+        recent_header: None,
+        recent_rows: Vec::new(),
+        recent_empty: None,
+        message: None,
+    }
+}
+
+fn layout_project_manager(window: Vec2, model: &EditorModel) -> ProjectManagerLayout {
+    let mut layout = empty_project_manager_layout();
+    if !window.x.is_finite() || !window.y.is_finite() || window.x < 240.0 || window.y < 200.0 {
+        return layout;
+    }
+    let margin = if window.x >= 640.0 { 20.0 } else { 6.0 };
+    let width = (window.x * 0.84)
+        .clamp(260.0, 760.0)
+        .min((window.x - margin * 2.0).max(0.0));
+    let height = (window.y * 0.86)
+        .clamp(220.0, 620.0)
+        .min((window.y - margin * 2.0).max(0.0));
+    if width < 200.0 || height < 160.0 {
+        return layout;
+    }
+    let x = ((window.x - width) * 0.5).max(0.0);
+    let y = ((window.y - height) * 0.5).max(0.0);
+    let rect = make_rect(x, y, x + width, y + height, empty_rect());
+    let pad = 10.0;
+    let left = rect.min.x + pad;
+    let right = rect.max.x - pad;
+    let top = rect.min.y + pad;
+    let bottom = rect.max.y - pad;
+    let inner_w = (right - left).max(0.0);
+    if inner_w < 120.0 || bottom - top < 100.0 {
+        return layout;
+    }
+    layout.rect = rect;
+    layout.close = make_rect(
+        (right - 62.0).max(left + 80.0),
+        top,
+        right,
+        top + 22.0,
+        rect,
+    );
+    let tabs_y = top + 26.0;
+    let tab_gap = 4.0;
+    let tab_w = ((inner_w - tab_gap * 2.0) / 3.0).max(0.0);
+    for (index, slot) in layout.tabs.iter_mut().enumerate() {
+        let tab_left = left + index as f32 * (tab_w + tab_gap);
+        *slot = make_rect(tab_left, tabs_y, tab_left + tab_w, tabs_y + 24.0, rect);
+    }
+    let nav_y = tabs_y + 28.0;
+    let up_w = 74.0_f32.min(inner_w * 0.25);
+    layout.up = make_rect(left, nav_y, left + up_w, nav_y + 22.0, rect);
+    layout.path = make_rect(layout.up.max.x + 6.0, nav_y, right, nav_y + 22.0, rect);
+    let quick_y = nav_y + 26.0;
+    let mut cursor_x = left;
+    for quick in ProjectQuickLocation::ALL {
+        let label = quick.label(model.lang);
+        let width = compact_label_width(label, 10.0, 10.0, 34.0);
+        if cursor_x + width > right + 0.01 {
+            break;
+        }
+        let quick_rect = make_rect(cursor_x, quick_y, cursor_x + width, quick_y + 22.0, rect);
+        layout.quick.push((quick, quick_rect));
+        cursor_x += width + 4.0;
+    }
+    if layout.quick.is_empty() {
+        layout.quick.push((
+            ProjectQuickLocation::Home,
+            make_rect(left, quick_y, left + 60.0, quick_y + 22.0, rect),
+        ));
+    }
+    let header_y = quick_y + 26.0;
+    layout.browser_header = Some(make_rect(left, header_y, right, header_y + 16.0, rect));
+    let list_top = header_y + 18.0;
+
+    // Allocate bottom-up: message, action row, recent list.
+    let mut remaining_bottom = bottom;
+    if model.project_manager.message.is_some() {
+        layout.message = Some(make_rect(
+            left,
+            remaining_bottom - 16.0,
+            right,
+            remaining_bottom,
+            rect,
+        ));
+        remaining_bottom -= 20.0;
+    }
+    let action_h = 24.0;
+    let action_y = remaining_bottom - action_h;
+    if action_y > list_top + 24.0 {
+        match model.project_manager.tab {
+            ProjectManagerTab::New => {
+                let primary_w = 160.0_f32.min(inner_w * 0.48);
+                layout.action_primary = Some(make_rect(
+                    left,
+                    action_y,
+                    left + primary_w,
+                    action_y + action_h,
+                    rect,
+                ));
+                let secondary_left = left + primary_w + 6.0;
+                if secondary_left + 120.0 <= right {
+                    layout.action_secondary = Some(make_rect(
+                        secondary_left,
+                        action_y,
+                        (secondary_left + 220.0).min(right),
+                        action_y + action_h,
+                        rect,
+                    ));
+                }
+            }
+            ProjectManagerTab::Open | ProjectManagerTab::SaveAs => {
+                let primary_w = 180.0_f32.min(inner_w * 0.52);
+                layout.action_primary = Some(make_rect(
+                    left,
+                    action_y,
+                    left + primary_w,
+                    action_y + action_h,
+                    rect,
+                ));
+            }
+        }
+        remaining_bottom = action_y - 8.0;
+    }
+    let recent_len = model.project_manager.recent.len();
+    let recent_visible = if model.project_manager.recent.is_empty() {
+        0
+    } else {
+        recent_len.min(3)
+    };
+    let recent_block = 16.0
+        + if recent_visible == 0 {
+            18.0
+        } else {
+            recent_visible as f32 * 20.0
+        };
+    let recent_top = remaining_bottom - recent_block;
+    if recent_top > list_top + 20.0 {
+        layout.recent_header = Some(make_rect(left, recent_top, right, recent_top + 16.0, rect));
+        if recent_visible == 0 {
+            layout.recent_empty = Some(make_rect(
+                left,
+                recent_top + 16.0,
+                right,
+                recent_top + 34.0,
+                rect,
+            ));
+        } else {
+            for index in 0..recent_visible {
+                let row_top = recent_top + 16.0 + index as f32 * 20.0;
+                layout
+                    .recent_rows
+                    .push((index, make_rect(left, row_top, right, row_top + 18.0, rect)));
+            }
+        }
+        remaining_bottom = recent_top - 6.0;
+    }
+    let list_bottom = remaining_bottom.max(list_top);
+    if list_bottom - list_top < 20.0 {
+        return layout;
+    }
+    layout.list = make_rect(left, list_top, right, list_bottom, rect);
+    let entries_len = model.project_manager.entries.len();
+    let capacity = (((list_bottom - list_top - 2.0) / PM_ROW_HEIGHT)
+        .floor()
+        .max(0.0) as usize)
+        .min(PM_MAX_VISIBLE_ROWS);
+    if capacity == 0 {
+        return layout;
+    }
+    let needs_scroll = entries_len > capacity;
+    let row_right = if needs_scroll { right - 26.0 } else { right };
+    let max_scroll = entries_len.saturating_sub(capacity);
+    let start = model.project_manager.scroll.min(max_scroll);
+    for offset in 0..capacity.min(entries_len.saturating_sub(start)) {
+        let index = start + offset;
+        let row_top = list_top + offset as f32 * PM_ROW_HEIGHT;
+        layout.rows.push((
+            index,
+            make_rect(
+                left,
+                row_top,
+                row_right,
+                row_top + PM_ROW_HEIGHT - 2.0,
+                rect,
+            ),
+        ));
+    }
+    if needs_scroll {
+        let scroll_x = right - 22.0;
+        let half = ((list_bottom - list_top) * 0.5).max(22.0);
+        layout.scroll_up = Some(make_rect(
+            scroll_x,
+            list_top,
+            right,
+            (list_top + half).min(list_bottom),
+            rect,
+        ));
+        layout.scroll_down = Some(make_rect(
+            scroll_x,
+            (list_top + half).min(list_bottom),
+            right,
+            list_bottom,
+            rect,
+        ));
+    }
+    layout
+}
+
+fn draw_project_manager_modal(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let window_size = ctx.window_size;
+    let full = make_rect(0.0, 0.0, window_size.x, window_size.y, empty_rect());
+    fill_rect(ctx.ui, ppp, full, theme.colors.background.with_alpha(215))?;
+    let layout = layout_project_manager(window_size, ctx.model);
+    if layout.rect.width() <= 0.0 || layout.rect.height() <= 0.0 {
+        return Ok(());
+    }
+    fill_rect(ctx.ui, ppp, layout.rect, theme.colors.surface_alt)?;
+    outline_rect(
+        ctx.ui,
+        ppp,
+        layout.rect,
+        1.0,
+        theme.colors.accent.with_alpha(200),
+    )?;
+    let clip = ClipRect::from_logical(layout.rect, ppp).map_err(|error| error.to_string())?;
+    ctx.ui
+        .draw_list_mut()
+        .push_clip(clip)
+        .map_err(|error| error.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let inner_left = layout.rect.min.x + 10.0;
+        let top = layout.rect.min.y + 10.0;
+        let title = fit_text_wide(s.pm_title, layout.close.min.x - inner_left - 8.0, 14.0);
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &title,
+            inner_left,
+            top + 3.0,
+            14.0,
+            theme.colors.text,
+        )?;
+        let (close_clicked, _) = ui_button_feedback(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "pm.close",
+            layout.close,
+            s.pm_close,
+            true,
+            theme.colors.text,
+            10.0,
+        )?;
+        if close_clicked {
+            ctx.model.close_project_manager();
+        }
+        let mut active_tab = ctx.model.project_manager.tab;
+        for (index, tab) in ProjectManagerTab::ALL.into_iter().enumerate() {
+            let rect = layout.tabs[index];
+            if rect.width() <= 0.0 {
+                continue;
+            }
+            let (clicked, _) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &format!("pm.tab.{index}"),
+                rect,
+                tab.label(lang),
+                active_tab == tab,
+                theme.colors.accent.with_alpha(70),
+                if active_tab == tab {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_muted
+                },
+                10.5,
+            )?;
+            if clicked {
+                active_tab = tab;
+                ctx.model.set_project_manager_tab(tab);
+            }
+        }
+        let (up_clicked, _) = ui_button_feedback(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "pm.up",
+            layout.up,
+            s.pm_up,
+            true,
+            theme.colors.text,
+            10.0,
+        )?;
+        if up_clicked {
+            let _ = ctx.model.project_manager_go_up();
+        }
+        let dir_text = ctx.model.project_manager.browser_dir.display().to_string();
+        let dir_fitted = fit_text_wide(&dir_text, layout.path.width() - 4.0, 10.0);
+        if !dir_fitted.is_empty() {
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &dir_fitted,
+                layout.path.min.x + 2.0,
+                layout.path.min.y + 5.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        for (index, (quick, rect)) in layout.quick.iter().enumerate() {
+            let available = ctx
+                .model
+                .quick_location_path(*quick)
+                .is_some_and(|path| path.is_dir());
+            let (clicked, _) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &format!("pm.quick.{index}"),
+                *rect,
+                quick.label(lang),
+                available,
+                if available {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_disabled
+                },
+                10.0,
+            )?;
+            if clicked {
+                let _ = ctx.model.project_manager_go_quick(*quick);
+            }
+        }
+        if let Some(header) = layout.browser_header {
+            let label = format!(
+                "{} ({}):",
+                s.pm_browser_header,
+                ctx.model.project_manager.entries.len()
+            );
+            let fitted = fit_text_wide(&label, header.width(), 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                header.min.x + 2.0,
+                header.min.y + 1.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        let entries = ctx.model.project_manager.entries.clone();
+        if entries.is_empty() && layout.rows.is_empty() {
+            let fitted = fit_text_wide(s.pm_no_dirs, layout.list.width() - 4.0, 10.5);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                layout.list.min.x + 4.0,
+                layout.list.min.y + 4.0,
+                10.5,
+                theme.colors.text_muted,
+            )?;
+        }
+        for (index, row) in &layout.rows {
+            let Some(entry) = entries.get(*index) else {
+                continue;
+            };
+            let label = if entry.has_manifest {
+                format!("{} [{}]", entry.name, s.pm_project_tag)
+            } else {
+                entry.name.clone()
+            };
+            let (clicked, _) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &format!("pm.dir.{index}"),
+                *row,
+                &label,
+                true,
+                if entry.has_manifest {
+                    theme.colors.accent
+                } else {
+                    theme.colors.text
+                },
+                10.5,
+            )?;
+            if clicked {
+                let _ = ctx.model.project_manager_enter(*index);
+            }
+        }
+        if let Some(up) = layout.scroll_up {
+            let (clicked, _) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "pm.scroll.up",
+                up,
+                s.pm_scroll_up,
+                true,
+                theme.colors.text_muted,
+                9.5,
+            )?;
+            if clicked {
+                ctx.model.project_manager_scroll_by(-1);
+            }
+        }
+        if let Some(down) = layout.scroll_down {
+            let (clicked, _) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "pm.scroll.down",
+                down,
+                s.pm_scroll_down,
+                true,
+                theme.colors.text_muted,
+                9.5,
+            )?;
+            if clicked {
+                ctx.model.project_manager_scroll_by(1);
+            }
+        }
+        if let Some(primary) = layout.action_primary {
+            let label = match active_tab {
+                ProjectManagerTab::New => s.pm_create_project,
+                ProjectManagerTab::Open => s.pm_open_project,
+                ProjectManagerTab::SaveAs => s.pm_save_here,
+            };
+            let (clicked, _) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "pm.action.primary",
+                primary,
+                label,
+                true,
+                theme.colors.accent.with_alpha(70),
+                theme.colors.text,
+                10.5,
+            )?;
+            if clicked {
+                match active_tab {
+                    ProjectManagerTab::New => {
+                        let _ = ctx.model.project_manager_create_new();
+                    }
+                    ProjectManagerTab::Open => {
+                        let _ = ctx.model.project_manager_open_current();
+                    }
+                    ProjectManagerTab::SaveAs => {
+                        let _ = ctx.model.project_manager_save_as_current();
+                    }
+                }
+            }
+        }
+        if let Some(secondary) = layout.action_secondary {
+            let label = s.pm_create_here;
+            let enabled = ctx.model.project_manager_current_dir_is_empty();
+            let (clicked, _) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "pm.action.secondary",
+                secondary,
+                label,
+                enabled,
+                if enabled {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_disabled
+                },
+                10.5,
+            )?;
+            if clicked {
+                let _ = ctx.model.project_manager_create_in_current();
+            }
+        }
+        if let Some(header) = layout.recent_header {
+            let fitted = fit_text_wide(s.pm_recent_header, header.width(), 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                header.min.x + 2.0,
+                header.min.y + 1.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        let recent = ctx.model.project_manager.recent.entries().to_vec();
+        if let Some(empty) = layout.recent_empty {
+            let fitted = fit_text_wide(s.pm_recent_empty, empty.width() - 4.0, 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                empty.min.x + 4.0,
+                empty.min.y + 2.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        for (index, row) in &layout.recent_rows {
+            let Some(path) = recent.get(*index) else {
+                continue;
+            };
+            let label = path.display().to_string();
+            let (clicked, _) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &format!("pm.recent.{index}"),
+                *row,
+                &label,
+                true,
+                theme.colors.text,
+                10.0,
+            )?;
+            if clicked {
+                let _ = ctx.model.project_manager_open_recent(*index);
+            }
+        }
+        if let Some(rect) = layout.message {
+            if let Some(message) = ctx.model.project_manager.message.clone() {
+                let fitted = fit_text_wide(&message, rect.width() - 4.0, 10.0);
+                if !fitted.is_empty() {
+                    draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        &fitted,
+                        rect.min.x + 2.0,
+                        rect.min.y + 2.0,
+                        10.0,
+                        if ctx.model.project_manager.message_is_error {
+                            theme.colors.danger
+                        } else {
+                            theme.colors.accent
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = ctx.ui.draw_list_mut().pop_clip();
+    result
+}
+
+const SM_ROW_HEIGHT: f32 = 21.0;
+const SM_MAX_VISIBLE_ROWS: usize = 8;
+const SM_STATUS_LINES: usize = 6;
+const SM_PEER_ROWS: usize = 4;
+const SM_LEASE_ROWS: usize = 2;
+
+#[derive(Clone, Debug, PartialEq)]
+struct SessionModalLayout {
+    rect: Rect,
+    close: Rect,
+    status: Rect,
+    actions: [Rect; 4],
+    hosts_header: Option<Rect>,
+    host_list: Rect,
+    host_rows: Vec<(usize, Rect)>,
+    peers_header: Option<Rect>,
+    peer_rows: Vec<Rect>,
+    leases_header: Option<Rect>,
+    lease_rows: Vec<Rect>,
+    message: Option<Rect>,
+}
+
+fn empty_session_modal_layout() -> SessionModalLayout {
+    SessionModalLayout {
+        rect: empty_rect(),
+        close: empty_rect(),
+        status: empty_rect(),
+        actions: [empty_rect(); 4],
+        hosts_header: None,
+        host_list: empty_rect(),
+        host_rows: Vec::new(),
+        peers_header: None,
+        peer_rows: Vec::new(),
+        leases_header: None,
+        lease_rows: Vec::new(),
+        message: None,
+    }
+}
+
+fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout {
+    let mut layout = empty_session_modal_layout();
+    if !window.x.is_finite() || !window.y.is_finite() || window.x < 360.0 || window.y < 320.0 {
+        return layout;
+    }
+    let margin = if window.x >= 640.0 { 20.0 } else { 6.0 };
+    let width = (window.x * 0.82)
+        .clamp(480.0, 760.0)
+        .min((window.x - margin * 2.0).max(0.0));
+    let height = (window.y * 0.84)
+        .clamp(420.0, 620.0)
+        .min((window.y - margin * 2.0).max(0.0));
+    if width < 320.0 || height < 300.0 {
+        return layout;
+    }
+    let x = ((window.x - width) * 0.5).max(0.0);
+    let y = ((window.y - height) * 0.5).max(0.0);
+    let rect = make_rect(x, y, x + width, y + height, empty_rect());
+    let pad = 10.0;
+    let left = rect.min.x + pad;
+    let right = rect.max.x - pad;
+    let top = rect.min.y + pad;
+    let bottom = rect.max.y - pad;
+    let inner_w = (right - left).max(0.0);
+    if inner_w < 280.0 || bottom - top < 380.0 {
+        return layout;
+    }
+    layout.rect = rect;
+    layout.close = make_rect(
+        (right - 62.0).max(left + 120.0),
+        top,
+        right,
+        top + 22.0,
+        rect,
+    );
+    let line_h = 14.0;
+    let status_top = top + 26.0;
+    let status_h = line_h * SM_STATUS_LINES as f32;
+    layout.status = make_rect(left, status_top, right, status_top + status_h, rect);
+    let actions_y = status_top + status_h + 4.0;
+    let gap = 4.0;
+    let action_w = ((inner_w - gap * 3.0) / 4.0).max(0.0);
+    for (index, slot) in layout.actions.iter_mut().enumerate() {
+        let action_left = left + index as f32 * (action_w + gap);
+        *slot = make_rect(
+            action_left,
+            actions_y,
+            action_left + action_w,
+            actions_y + 24.0,
+            rect,
+        );
+    }
+    let hosts_header_y = actions_y + 32.0;
+    layout.hosts_header = Some(make_rect(
+        left,
+        hosts_header_y,
+        right,
+        hosts_header_y + 16.0,
+        rect,
+    ));
+    let list_top = hosts_header_y + 18.0;
+
+    let mut bottom_cursor = bottom;
+    let message_h = 18.0;
+    if model.session_panel.message.is_some() {
+        layout.message = Some(make_rect(
+            left,
+            bottom_cursor - message_h,
+            right,
+            bottom_cursor,
+            rect,
+        ));
+    }
+    bottom_cursor -= message_h;
+    let lease_line_h = 14.0;
+    let lease_block = 16.0 + SM_LEASE_ROWS as f32 * lease_line_h;
+    let leases_top = (bottom_cursor - lease_block).max(list_top);
+    layout.leases_header = Some(make_rect(left, leases_top, right, leases_top + 16.0, rect));
+    for row in 0..SM_LEASE_ROWS {
+        let row_top = leases_top + 16.0 + row as f32 * lease_line_h;
+        layout
+            .lease_rows
+            .push(make_rect(left, row_top, right, row_top + line_h, rect));
+    }
+    bottom_cursor = leases_top - 4.0;
+    let peer_row_h = 15.0;
+    let peer_block = 16.0 + SM_PEER_ROWS as f32 * peer_row_h;
+    let peers_top = (bottom_cursor - peer_block).max(list_top);
+    layout.peers_header = Some(make_rect(left, peers_top, right, peers_top + 16.0, rect));
+    for row in 0..SM_PEER_ROWS {
+        let row_top = peers_top + 16.0 + row as f32 * peer_row_h;
+        layout.peer_rows.push(make_rect(
+            left,
+            row_top,
+            right,
+            row_top + peer_row_h - 1.0,
+            rect,
+        ));
+    }
+    bottom_cursor = peers_top - 4.0;
+    let list_bottom = bottom_cursor.max(list_top);
+    if list_bottom - list_top < 20.0 {
+        return layout;
+    }
+    layout.host_list = make_rect(left, list_top, right, list_bottom, rect);
+    let capacity = (((list_bottom - list_top - 2.0) / SM_ROW_HEIGHT)
+        .floor()
+        .max(0.0) as usize)
+        .min(SM_MAX_VISIBLE_ROWS);
+    if capacity == 0 {
+        return layout;
+    }
+    let hosts = model.session_panel_hosts();
+    for index in 0..capacity.min(hosts.len()) {
+        let row_top = list_top + index as f32 * SM_ROW_HEIGHT;
+        layout.host_rows.push((
+            index,
+            make_rect(left, row_top, right, row_top + SM_ROW_HEIGHT - 2.0, rect),
+        ));
+    }
+    layout
+}
+
+fn draw_session_modal(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let window_size = ctx.window_size;
+    let full = make_rect(0.0, 0.0, window_size.x, window_size.y, empty_rect());
+    fill_rect(ctx.ui, ppp, full, theme.colors.background.with_alpha(215))?;
+    let layout = layout_session_modal(window_size, ctx.model);
+    if layout.rect.width() <= 0.0 || layout.rect.height() <= 0.0 {
+        return Ok(());
+    }
+    fill_rect(ctx.ui, ppp, layout.rect, theme.colors.surface_alt)?;
+    outline_rect(
+        ctx.ui,
+        ppp,
+        layout.rect,
+        1.0,
+        theme.colors.accent.with_alpha(200),
+    )?;
+    let clip = ClipRect::from_logical(layout.rect, ppp).map_err(|error| error.to_string())?;
+    ctx.ui
+        .draw_list_mut()
+        .push_clip(clip)
+        .map_err(|error| error.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let inner_left = layout.rect.min.x + 10.0;
+        let top = layout.rect.min.y + 10.0;
+        let title = fit_text_wide(
+            s.session_panel_title,
+            layout.close.min.x - inner_left - 8.0,
+            14.0,
+        );
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &title,
+            inner_left,
+            top + 3.0,
+            14.0,
+            theme.colors.text,
+        )?;
+        let (close_clicked, _) = ui_button_feedback(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "session.close",
+            layout.close,
+            s.session_close,
+            true,
+            theme.colors.text,
+            10.0,
+        )?;
+        if close_clicked {
+            ctx.model.close_session_panel();
+            return Ok(());
+        }
+
+        let status_lines = ctx.model.session_panel_status_lines(lang);
+        for (index, line) in status_lines.iter().take(SM_STATUS_LINES).enumerate() {
+            let fitted = fit_text_wide(line, layout.status.width().max(0.0), 10.0);
+            if fitted.is_empty() {
+                continue;
+            }
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                layout.status.min.x,
+                layout.status.min.y + index as f32 * 14.0 + 1.0,
+                10.0,
+                if index == 0 {
+                    theme.colors.accent
+                } else {
+                    theme.colors.text_muted
+                },
+            )?;
+        }
+
+        let create_enabled = ctx.model.session_panel_create_enabled();
+        let find_enabled = ctx.model.session_panel_find_enabled();
+        let connect_enabled = ctx.model.session_panel_connect_enabled();
+        let stop_enabled = ctx.model.session_panel_stop_enabled();
+        let action_labels = [
+            s.session_btn_create,
+            s.session_btn_find,
+            s.session_btn_connect,
+            s.session_btn_stop,
+        ];
+        let action_enabled = [create_enabled, find_enabled, connect_enabled, stop_enabled];
+        for (index, rect) in layout.actions.iter().enumerate() {
+            let enabled = action_enabled[index];
+            let (clicked, _) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &format!("session.action.{index}"),
+                *rect,
+                action_labels[index],
+                enabled,
+                if enabled {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_disabled
+                },
+                10.0,
+            )?;
+            if !clicked {
+                continue;
+            }
+            match index {
+                0 => {
+                    let _ = ctx.model.session_panel_create_host();
+                }
+                1 => ctx.model.session_panel_scan_hosts(),
+                2 => {
+                    let _ = ctx.model.session_panel_connect_selected();
+                }
+                3 => ctx.model.stop_session(),
+                _ => {}
+            }
+        }
+
+        let hosts = ctx.model.session_panel_hosts();
+        if let Some(header) = layout.hosts_header {
+            let label = format!("{} ({}):", s.session_hosts_header, hosts.len());
+            let fitted = fit_text_wide(&label, header.width(), 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                header.min.x + 2.0,
+                header.min.y + 1.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        if hosts.is_empty() {
+            let fitted = fit_text_wide(
+                s.session_hosts_empty,
+                (layout.host_list.width() - 8.0).max(0.0),
+                10.0,
+            );
+            if !fitted.is_empty() {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &fitted,
+                    layout.host_list.min.x + 4.0,
+                    layout.host_list.min.y + 4.0,
+                    10.0,
+                    theme.colors.text_muted,
+                )?;
+            }
+        }
+        for (index, row) in &layout.host_rows {
+            let Some(host) = hosts.get(*index) else {
+                continue;
+            };
+            let selected = ctx.model.session_panel.selected_host == Some(host.addr);
+            let label = host.label();
+            let (clicked, _) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &format!("session.host.{index}"),
+                *row,
+                &label,
+                selected,
+                theme.colors.accent.with_alpha(70),
+                if selected {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_muted
+                },
+                10.5,
+            )?;
+            if clicked {
+                ctx.model.session_panel_select_host(host.addr);
+                if ctx.model.session_panel_connect_enabled() {
+                    let _ = ctx.model.session_panel_connect_selected();
+                }
+            }
+        }
+
+        let peers = ctx.model.session_panel_peer_lines(lang);
+        if let Some(header) = layout.peers_header {
+            let label = format!("{} ({}):", s.session_peers_header, peers.len());
+            let fitted = fit_text_wide(&label, header.width(), 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                header.min.x + 2.0,
+                header.min.y + 1.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        for (row, rect) in layout.peer_rows.iter().enumerate() {
+            let Some((label, color)) = peers.get(row) else {
+                continue;
+            };
+            let swatch = make_rect(
+                rect.min.x + 2.0,
+                rect.min.y + 3.0,
+                rect.min.x + 10.0,
+                rect.min.y + 11.0,
+                *rect,
+            );
+            fill_rect(
+                ctx.ui,
+                ppp,
+                swatch,
+                Color::new(color[0], color[1], color[2], 255),
+            )?;
+            let fitted = fit_text_wide(label, (rect.width() - 16.0).max(0.0), 10.0);
+            if fitted.is_empty() {
+                continue;
+            }
+            let text_rect = make_rect(rect.min.x + 14.0, rect.min.y, rect.max.x, rect.max.y, *rect);
+            let clip = ClipRect::from_logical(text_rect, ppp).map_err(|error| error.to_string())?;
+            ctx.ui
+                .draw_list_mut()
+                .push_clip(clip)
+                .map_err(|error| error.to_string())?;
+            let draw_result = draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                rect.min.x + 14.0,
+                rect.min.y + 1.0,
+                10.0,
+                theme.colors.text,
+            );
+            let _ = ctx.ui.draw_list_mut().pop_clip();
+            draw_result?;
+        }
+
+        let leases = ctx.model.session_panel_lease_lines(lang);
+        if let Some(header) = layout.leases_header {
+            let fitted = fit_text_wide(s.session_leases_header, header.width(), 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                header.min.x + 2.0,
+                header.min.y + 1.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        if leases.is_empty() {
+            if let Some(row) = layout.lease_rows.first() {
+                let fitted =
+                    fit_text_wide(s.session_lease_none, (row.width() - 8.0).max(0.0), 10.0);
+                if !fitted.is_empty() {
+                    draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        &fitted,
+                        row.min.x + 4.0,
+                        row.min.y + 1.0,
+                        10.0,
+                        theme.colors.text_muted,
+                    )?;
+                }
+            }
+        } else {
+            for (row, rect) in layout.lease_rows.iter().enumerate() {
+                let Some(line) = leases.get(row) else {
+                    continue;
+                };
+                let fitted = fit_text_wide(line, (rect.width() - 8.0).max(0.0), 10.0);
+                if !fitted.is_empty() {
+                    draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        &fitted,
+                        rect.min.x + 4.0,
+                        rect.min.y + 1.0,
+                        10.0,
+                        theme.colors.warning,
+                    )?;
+                }
+            }
+        }
+
+        if let Some(rect) = layout.message {
+            if let Some(message) = ctx.model.session_panel.message.clone() {
+                let fitted = fit_text_wide(&message, (rect.width() - 4.0).max(0.0), 10.0);
+                if !fitted.is_empty() {
+                    draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        &fitted,
+                        rect.min.x + 2.0,
+                        rect.min.y + 2.0,
+                        10.0,
+                        if ctx.model.session_panel.message_is_error {
+                            theme.colors.danger
+                        } else {
+                            theme.colors.accent
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = ctx.ui.draw_list_mut().pop_clip();
+    result
 }
 
 fn draw_panel(
@@ -1813,6 +2937,7 @@ struct TopBarLayout {
     run: Rect,
     search: Rect,
     commands: Rect,
+    session: Rect,
     workspaces: [Rect; 6],
     lang: Rect,
 }
@@ -1835,6 +2960,7 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
         run: empty_rect(),
         search: empty_rect(),
         commands: empty_rect(),
+        session: empty_rect(),
         workspaces: [empty_rect(); 6],
         lang: empty_rect(),
     };
@@ -1857,13 +2983,15 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
     let run_w = toolbar_label_width(s.cmd_run);
     let search_w = toolbar_label_width(s.tb_search);
     let commands_w = toolbar_label_width(s.tb_commands);
+    let session_w = toolbar_label_width(s.tb_session);
     let lang_label = if lang == Lang::Ru {
         s.lang_button_ru
     } else {
         s.lang_button_en
     };
     let lang_w = toolbar_label_width(lang_label);
-    let actions_total = save_w + undo_w + redo_w + run_w + search_w + commands_w + gap * 5.0;
+    let actions_total =
+        save_w + undo_w + redo_w + run_w + search_w + commands_w + session_w + gap * 6.0;
     let ws_widths: [f32; 6] = Workspace::ALL
         .map(|workspace| compact_label_width(workspace.label(lang), 10.5, 12.0, 32.0));
     let ws_total: f32 = ws_widths.iter().sum::<f32>() + gap * 5.0;
@@ -1888,7 +3016,9 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
         layout.search = make_rect(x, y, x + search_w, y + h, empty_rect());
         x += search_w + gap;
         layout.commands = make_rect(x, y, x + commands_w, y + h, empty_rect());
-        let actions_end = x + commands_w;
+        x += commands_w + gap;
+        layout.session = make_rect(x, y, x + session_w, y + h, empty_rect());
+        let actions_end = x + session_w;
         let lang_x = window_width - margin - lang_w;
         let region_start = actions_end + 8.0;
         let region_end = lang_x - gap;
@@ -1908,13 +3038,14 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
 
     // Narrow fallback: keep brand and place controls left-to-right while they fit.
     let mut x = brand.max.x + gap;
-    let slots: [(&mut Rect, f32); 6] = [
+    let slots: [(&mut Rect, f32); 7] = [
         (&mut layout.save, save_w),
         (&mut layout.undo, undo_w),
         (&mut layout.redo, redo_w),
         (&mut layout.run, run_w),
         (&mut layout.search, search_w),
         (&mut layout.commands, commands_w),
+        (&mut layout.session, session_w),
     ];
     for (slot, width) in slots {
         if x + width <= limit + 0.01 {
@@ -1931,7 +3062,7 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
 fn top_bar_project_label(model: &EditorModel, lang: Lang) -> String {
     let s = lang.s();
     let file_name = model
-        .project_path
+        .project_dir
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(s.default_project_name);
@@ -2013,7 +3144,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                     format!(
                         "{}: {}",
                         s.tooltip_project,
-                        ctx.model.project_path.display()
+                        ctx.model.project_path().display()
                     ),
                     layout.project,
                 ));
@@ -2179,6 +3310,32 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 *ctx.tooltip = Some((s.tooltip_commands.to_string(), layout.commands));
             }
         }
+        if layout.session.width() > 0.0 {
+            let session_active = ctx.model.session.is_some();
+            let (clicked, hovered) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.session",
+                layout.session,
+                s.tb_session,
+                session_active,
+                theme.colors.accent.with_alpha(70),
+                if session_active {
+                    theme.colors.text
+                } else {
+                    theme.colors.accent
+                },
+                10.5,
+            )?;
+            if clicked {
+                ctx.model.open_session_panel();
+                close_overlay(ctx);
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_session.to_string(), layout.session));
+            }
+        }
         for (index, workspace) in Workspace::ALL.into_iter().enumerate() {
             let rect = layout.workspaces[index];
             if rect.width() <= 0.0 {
@@ -2257,6 +3414,9 @@ enum TopMenuAction {
     Command(EditorCommand),
     TogglePanel(Panel),
     ResetLayout,
+    SessionHost,
+    SessionStop,
+    SessionPanel,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2300,7 +3460,7 @@ fn layout_menu_common(
     }
     let pad = 6.0;
     let panel_rows = if include_panels {
-        ((Panel::ALL.len() + 1) / 2) as f32
+        ((Panel::ALL.len() + 1) >> 1) as f32
     } else {
         0.0
     };
@@ -2395,7 +3555,7 @@ fn layout_menu_common(
 
 fn layout_project_menu(anchor: Rect, window_size: Vec2, lang: Lang) -> TopMenuLayout {
     let s = lang.s();
-    let commands: [(TopMenuAction, &'static str, &'static str); 5] = [
+    let commands: [(TopMenuAction, &'static str, &'static str); 10] = [
         (
             TopMenuAction::Command(EditorCommand::New),
             s.cmd_new,
@@ -2412,10 +3572,23 @@ fn layout_project_menu(anchor: Rect, window_size: Vec2, lang: Lang) -> TopMenuLa
             "Ctrl+S",
         ),
         (
+            TopMenuAction::Command(EditorCommand::Projects),
+            s.cmd_projects,
+            "",
+        ),
+        (
+            TopMenuAction::Command(EditorCommand::SaveAs),
+            s.cmd_save_as,
+            "",
+        ),
+        (
             TopMenuAction::Command(EditorCommand::Validate),
             s.cmd_validate,
             "F5",
         ),
+        (TopMenuAction::SessionHost, s.menu_session_host, ""),
+        (TopMenuAction::SessionStop, s.menu_session_stop, ""),
+        (TopMenuAction::SessionPanel, s.menu_session_panel, ""),
         (TopMenuAction::ResetLayout, s.menu_reset_layout, ""),
     ];
     layout_menu_common(anchor, window_size, lang, &commands, None, false)
@@ -3509,6 +4682,45 @@ fn draw_viewport_scene_overlay(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<
             }
         }
     }
+    let peer_selections = ctx.model.session_peer_selections();
+    for overlay in peer_selections {
+        let color = Color::new(overlay.color[0], overlay.color[1], overlay.color[2], 255);
+        let label = fit_text_wide(&overlay.name, (content.width() - 8.0).max(0.0), 9.5);
+        let label_width = text_width_est(&label, 9.5);
+        for index in overlay.object_indices {
+            if ctx.model.is_object_hidden(index) {
+                continue;
+            }
+            let visible = ctx
+                .model
+                .object_world_bounds_by_index(index)
+                .and_then(|bounds| bounds_screen_rect(&projector, &bounds))
+                .map(|rect| rect.intersection(content).unwrap_or(rect));
+            if let Some(visible) = visible {
+                draw_selection_brackets(ctx.ui, ppp, visible, color, 1.4)?;
+                if !label.is_empty() {
+                    let max_x = (content.max.x - label_width - 2.0).max(content.min.x + 2.0);
+                    let label_x = visible.min.x.clamp(content.min.x + 2.0, max_x);
+                    let label_y = (visible.min.y - 12.0)
+                        .max(content.min.y + 2.0)
+                        .min((content.max.y - 11.0).max(content.min.y + 2.0));
+                    let clip_rect = make_rect(
+                        content.min.x + 2.0,
+                        content.min.y + 2.0,
+                        content.max.x - 2.0,
+                        content.max.y - 2.0,
+                        content,
+                    );
+                    if let Ok(label_clip) = ClipRect::from_logical(clip_rect, ppp) {
+                        let _ = ctx.ui.draw_list_mut().push_clip(label_clip);
+                        let _ =
+                            draw_text(ctx.ui, ctx.text, ppp, &label, label_x, label_y, 9.5, color);
+                        let _ = ctx.ui.draw_list_mut().pop_clip();
+                    }
+                }
+            }
+        }
+    }
     if let Some((tool, active_axis, _)) = ctx.model.active_viewport_drag() {
         if let Some(frame) = ctx.model.selected_gizmo_frame(content) {
             draw_gizmo(ctx.ui, ctx.text, ppp, &frame, tool, Some(active_axis))?;
@@ -4137,6 +5349,7 @@ fn draw_outliner_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
     }
     let scrollbar_reserve = if max_scroll > 0 { 6.0 } else { 0.0 };
     let inner_right = list.max.x - scrollbar_reserve;
+    let peer_overlays = ctx.model.session_peer_selections();
     let mut y = list.min.y;
     for (row_index, entry) in entries.iter().enumerate().skip(scroll) {
         let height = outliner_entry_height(entry);
@@ -4213,6 +5426,14 @@ fn draw_outliner_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
             12.0
         } else {
             0.0
+        };
+        let row_peers: Vec<(&str, [u8; 3])> = match entry.kind {
+            OutlinerEntryKind::LocationObject(index) => peer_overlays
+                .iter()
+                .filter(|overlay| overlay.object_indices.contains(&index))
+                .map(|overlay| (overlay.name.as_str(), overlay.color))
+                .collect(),
+            _ => Vec::new(),
         };
         let vis_rect = if entry.can_toggle_visibility {
             Some(make_rect(
@@ -4313,8 +5534,73 @@ fn draw_outliner_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
             }
         }
         let text_left = row_rect.min.x + left_pad;
-        let text_right = (row_rect.max.x - vis_width - indicator_width - 2.0).max(text_left);
+        let peer_right = (row_rect.max.x - vis_width - indicator_width - 2.0).max(text_left);
+        let peer_reserve = if row_peers.is_empty() {
+            0.0
+        } else {
+            (row_rect.width() * 0.32).clamp(24.0, 72.0)
+        };
+        let peer_left = (peer_right - peer_reserve).max(text_left);
+        let text_right = if row_peers.is_empty() {
+            peer_right
+        } else {
+            (peer_left - 2.0).max(text_left)
+        };
         let text_width = (text_right - text_left).max(0.0);
+        if !row_peers.is_empty() {
+            for (peer_index, (_, peer_color_rgb)) in row_peers.iter().take(3).enumerate() {
+                let strip_x = row_rect.min.x + peer_index as f32 * 1.5;
+                let strip = make_rect(
+                    strip_x,
+                    row_rect.min.y + 1.0,
+                    strip_x + 1.5,
+                    row_rect.max.y - 1.0,
+                    row_rect,
+                );
+                fill_rect(
+                    ctx.ui,
+                    ppp,
+                    strip,
+                    Color::new(peer_color_rgb[0], peer_color_rgb[1], peer_color_rgb[2], 255),
+                )?;
+            }
+            if peer_right > peer_left + 4.0 && text_width > 4.0 {
+                let names = row_peers
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let fitted_peers = fit_text_wide(&names, peer_right - peer_left, 9.0);
+                if !fitted_peers.is_empty() {
+                    let peer_color_rgb = row_peers[0].1;
+                    let peer_clip = make_rect(
+                        peer_left,
+                        row_rect.min.y,
+                        peer_right,
+                        row_rect.max.y,
+                        row_rect,
+                    );
+                    let clip = ClipRect::from_logical(peer_clip, ppp)
+                        .map_err(|error| error.to_string())?;
+                    ctx.ui
+                        .draw_list_mut()
+                        .push_clip(clip)
+                        .map_err(|error| error.to_string())?;
+                    let draw_result = draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        &fitted_peers,
+                        peer_left,
+                        row_rect.min.y + 4.0,
+                        9.0,
+                        Color::new(peer_color_rgb[0], peer_color_rgb[1], peer_color_rgb[2], 255),
+                    );
+                    let _ = ctx.ui.draw_list_mut().pop_clip();
+                    draw_result?;
+                }
+            }
+        }
         let full_label = if entry.detail.is_empty() {
             entry.label.clone()
         } else {
@@ -5031,7 +6317,7 @@ fn draw_node_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<()
             format!(
                 "{}: {}",
                 s.inspector_project_file,
-                model.project_path.display()
+                model.project_path().display()
             ),
         ];
         for line in lines {
@@ -5460,7 +6746,7 @@ fn draw_assets_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<
         format!(
             "{}: {}",
             s.inspector_project_file,
-            model.project_path.display()
+            model.project_path().display()
         ),
         format!("{}: {}", s.inspector_content, model.content.items.len()),
         format!("{}: {}", s.content_scanned, model.content.scanned_count()),
@@ -5548,7 +6834,7 @@ fn draw_diagnostics_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Re
         format!(
             "{}: {}",
             s.inspector_project_file,
-            model.project_path.display()
+            model.project_path().display()
         ),
     ];
     for line in lines {
@@ -5811,7 +7097,7 @@ fn draw_scene_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(
             format!(
                 "{}: {}",
                 s.inspector_project_file,
-                model.project_path.display()
+                model.project_path().display()
             ),
             format!("{}: {}", s.inspector_workspace, model.workspace.label(lang)),
             format!("{}: {}", s.inspector_theme, model.theme.display_name(lang)),
@@ -6037,9 +7323,12 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
         model,
         theme,
         ppp,
+        cursor,
+        tooltip,
         ..
     } = ctx;
     let ppp = *ppp;
+    let cursor = *cursor;
     let lang = model.lang;
     let s = lang.s();
     let x = content.min.x + 8.0;
@@ -6048,6 +7337,12 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
     let accent = theme.colors.accent;
     let text_color = theme.colors.text;
     let muted = theme.colors.text_muted;
+    let host_only_enabled = model.session_host_only_allowed();
+    let host_only_color = if host_only_enabled {
+        text_color
+    } else {
+        theme.colors.text_disabled
+    };
     let button_h = 20.0;
 
     draw_text(ui, text, ppp, s.location_title, x, y, 12.0, accent)?;
@@ -6085,10 +7380,13 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
             "location.generate",
             rect,
             gen_label,
-            true,
-            text_color,
+            host_only_enabled,
+            host_only_color,
         )? {
             model.location_generate();
+        }
+        if !host_only_enabled && rect.contains(cursor) {
+            **tooltip = Some((s.session_host_only.to_string(), rect));
         }
     }
     let preset_x = gen_x + gen_w + 6.0;
@@ -6107,15 +7405,18 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
             "location.preset",
             rect,
             &preset_label,
-            true,
-            text_color,
+            host_only_enabled,
+            host_only_color,
         )? {
             model.location_cycle_preset();
+        }
+        if !host_only_enabled && rect.contains(cursor) {
+            **tooltip = Some((s.session_host_only.to_string(), rect));
         }
     }
     y += button_h + 4.0;
 
-    // Row 2: save/load JSON, seed controls, object selection.
+    // Row 2: save OGON / load OGON, seed controls, object selection.
     let save_w = (approx_text_width(s.location_save, 11.0) + 16.0).max(88.0);
     let save_rect = make_rect(x, y, x + save_w, y + button_h, content);
     if ui_button(
@@ -6160,10 +7461,13 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
             "location.seed.minus",
             minus_rect,
             "-",
-            true,
-            text_color,
+            host_only_enabled,
+            host_only_color,
         )? {
             model.location_nudge_seed(-1);
+        }
+        if !host_only_enabled && minus_rect.contains(cursor) {
+            **tooltip = Some((s.session_host_only.to_string(), minus_rect));
         }
         draw_text(
             ui,
@@ -6184,10 +7488,13 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
             "location.seed.plus",
             plus_rect,
             "+",
-            true,
-            text_color,
+            host_only_enabled,
+            host_only_color,
         )? {
             model.location_nudge_seed(1);
+        }
+        if !host_only_enabled && plus_rect.contains(cursor) {
+            **tooltip = Some((s.session_host_only.to_string(), plus_rect));
         }
     }
     y += button_h + 4.0;
@@ -7801,30 +9108,31 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             .last()
             .map(|notice| format!("{}: {}", s.status_last_error, notice.text));
         let file_name = model
-            .project_path
+            .project_dir
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(s.default_project_name);
         let dirty_mark = if model.dirty { " *" } else { "" };
         let right_label = format!("{} · {}{}", model.status, file_name, dirty_mark);
-        let left_labels = [
-            fps_label.as_str(),
-            selection.as_str(),
-            zoom_label.as_str(),
-            history_label.as_str(),
-        ];
+        let session_label = model.session_status_text(lang);
+        let mut left_labels: Vec<&str> = vec![fps_label.as_str(), selection.as_str()];
+        if let Some(label) = session_label.as_deref() {
+            left_labels.push(label);
+        }
+        left_labels.push(zoom_label.as_str());
+        left_labels.push(history_label.as_str());
         let layout = layout_status_bar(
             window_size.x,
             &right_label,
             &left_labels,
             notice_text.as_deref(),
         );
-        let left_colors = [
-            theme.colors.text_muted,
-            theme.colors.text,
-            theme.colors.text_muted,
-            history_color,
-        ];
+        let mut left_colors = vec![theme.colors.text_muted, theme.colors.text];
+        if session_label.is_some() {
+            left_colors.push(theme.colors.accent);
+        }
+        left_colors.push(theme.colors.text_muted);
+        left_colors.push(history_color);
         for (segment, color) in layout.left.iter().zip(left_colors) {
             if let Some(segment) = segment {
                 if !segment.text.is_empty() && segment.width > 1.0 {
@@ -7903,16 +9211,10 @@ pub fn resolve_content_dir() -> Option<PathBuf> {
     }
 }
 
-/// Default project path under the system temp folder.
+/// Default visible project directory for a first launch without a project.
 #[must_use]
-pub fn default_project_path() -> PathBuf {
-    let base = std::env::temp_dir();
-    let opencode = base.join("opencode");
-    if opencode.is_dir() {
-        opencode.join("3tone_editor_project.json")
-    } else {
-        base.join("3tone_editor_project.json")
-    }
+pub fn default_project_dir() -> PathBuf {
+    crate::model::default_project_dir()
 }
 
 #[cfg(test)]
@@ -7928,7 +9230,7 @@ mod tests {
 
     fn new_app() -> EditorApp {
         EditorApp::new(
-            std::env::temp_dir().join(format!("3tone_app_test_{}.json", std::process::id())),
+            std::env::temp_dir().join(format!("3tone_app_test_{}.ogon", std::process::id())),
             None,
             [1280, 800],
         )
@@ -8299,10 +9601,16 @@ mod tests {
 
     #[test]
     fn content_dir_resolution_and_project_path_are_absolute_or_existing() {
-        let path = default_project_path();
-        assert!(path.file_name().is_some());
-        if let Some(dir) = resolve_content_dir() {
-            assert!(dir.is_dir());
+        let dir = default_project_dir();
+        let path = dir.join(crate::model::PROJECT_MANIFEST_NAME);
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("project.ogon")
+        );
+        assert_eq!(path, dir.join("project.ogon"));
+        assert!(!dir.to_string_lossy().to_lowercase().contains("opencode"));
+        if let Some(content) = resolve_content_dir() {
+            assert!(content.is_dir());
         }
     }
 
@@ -8462,7 +9770,7 @@ mod tests {
             .iter()
             .rev()
             .find_map(|command| match command {
-                threetone::render::DrawCommand::SetLighting(lighting) => Some(*lighting),
+                threetone::render::DrawCommand::SetLighting(lighting) => Some(**lighting),
                 _ => None,
             });
         let lighting = lighting.expect("location lighting");
@@ -8484,16 +9792,20 @@ mod tests {
     }
 
     #[test]
-    fn location_save_load_commands_round_trip_json() {
+    fn location_save_load_commands_round_trip_ogon() {
         let mut app = new_app();
         let path = std::env::temp_dir().join(format!(
-            "3tone_editor_location_cmd_{}.native.json",
+            "3tone_editor_location_cmd_{}.native.ogon",
             std::process::id()
         ));
         app.model.location.path = path.clone();
         app.model.location_cycle_preset();
         app.model.location_save();
         assert!(path.exists());
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        assert!(saved_text.starts_with("#!ogon version 1.0\n"));
+        assert!(saved_text.contains("#!format \"3tone.native_scene.ogon\""));
+        assert!(threetone::native_scene::NativeScene::from_ogon_str(&saved_text).is_ok());
         let saved_name = app
             .model
             .location
@@ -8595,7 +9907,7 @@ mod tests {
             "масштаб графа 1.00 · тема Тёмная",
             "отмена 2/128 · повтор 0",
         ];
-        let right_long = "превью скиннинга собрано: синтетический скелет/меш (хеш 0123456789abcdef) · очень_длинное_имя_проекта_редактора.native.json *";
+        let right_long = "превью скиннинга собрано: синтетический скелет/меш (хеш 0123456789abcdef) · очень_длинное_имя_проекта_редактора.native.ogon *";
         let error_long =
             "последняя ошибка: очень длинное сообщение об ошибке native-ассета, не перекрывающее статус";
         let layout = layout_status_bar(window_width, right_long, &left, Some(error_long));
@@ -8618,11 +9930,11 @@ mod tests {
 
         let short = layout_status_bar(
             window_width,
-            "готов · project.json",
+            "готов · project.ogon",
             &left,
             Some("последняя ошибка: короткая"),
         );
-        assert_eq!(short.right.text, "готов · project.json");
+        assert_eq!(short.right.text, "готов · project.ogon");
         for segment in short.left.iter().flatten().chain(short.error.iter()) {
             assert!(segment.width > 0.0);
             assert!(segment.x + segment.width <= short.right.x - STATUS_RIGHT_GAP + 0.01);
@@ -8849,7 +10161,7 @@ mod tests {
     #[test]
     fn workbench_renders_responsively_at_1024x640_and_1280x800() {
         let path =
-            std::env::temp_dir().join(format!("3tone_app_responsive_{}.json", std::process::id()));
+            std::env::temp_dir().join(format!("3tone_app_responsive_{}.ogon", std::process::id()));
         let mut app = EditorApp::new(path, None, [1280, 800]).unwrap();
         for size in [[1024_u32, 640], [1280, 800]] {
             let width = size[0] as f32;
@@ -9101,8 +10413,8 @@ mod tests {
     #[test]
     fn ellipsis_truncates_long_project_and_viewport_chrome_stays_inside() {
         let mut app = new_app();
-        app.model.project_path = std::env::temp_dir()
-            .join("очень_длинное_название_проекта_редактора_3tone_workbench_redesign.json");
+        app.model.project_dir = std::env::temp_dir()
+            .join("очень_длинное_название_проекта_редактора_3tone_workbench_redesign");
         app.model.dirty = true;
         app.update(0.016, &InputSnapshot::default(), [1024, 640]);
         assert!(app.ui.draw_list().validate().is_ok());
@@ -9554,5 +10866,459 @@ mod tests {
             assert!(width >= 1024.0 && height >= 640.0);
             assert!(app.model.workspace == Workspace::World);
         }
+    }
+
+    #[test]
+    fn project_manager_modal_renders_navigates_and_creates_project_through_app() {
+        struct PmTempGuard {
+            path: PathBuf,
+        }
+        impl PmTempGuard {
+            fn new(label: &str) -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "3tone_app_pm_{}_{}",
+                    std::process::id(),
+                    label
+                ));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Self { path }
+            }
+        }
+        impl Drop for PmTempGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        let guard = PmTempGuard::new("modal");
+        let root = guard.path.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["alpha", "beta"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let config = guard.path.join("cfg/editor_recent.ogon");
+        let mut app = EditorApp::new(root.join("project"), None, [1280, 800]).unwrap();
+        app.model.recent_path = config.clone();
+        app.model.open_project_manager(ProjectManagerTab::New);
+        for lang in [Lang::Ru, Lang::En] {
+            app.model.lang = lang;
+            app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+            assert!(app.ui.draw_list().validate().is_ok());
+            let layout = layout_project_manager(app.window_size, &app.model);
+            assert!(layout.rect.width() > 0.0 && layout.rect.height() > 0.0);
+            assert!(layout.rect.contains_rect(layout.close));
+            assert!(layout
+                .tabs
+                .iter()
+                .all(|tab| layout.rect.contains_rect(*tab)));
+            assert!(!layout.quick.is_empty());
+            assert!(layout.rows.len() >= 2);
+        }
+        app.model.lang = Lang::Ru;
+        for tab in [
+            ProjectManagerTab::New,
+            ProjectManagerTab::Open,
+            ProjectManagerTab::SaveAs,
+        ] {
+            app.model.set_project_manager_tab(tab);
+            for size in [[1024_u32, 640], [1280, 800]] {
+                app.update(0.016, &InputSnapshot::default(), size);
+                assert!(app.ui.draw_list().validate().is_ok());
+                let layout = layout_project_manager(app.window_size, &app.model);
+                assert!(layout.action_primary.is_some(), "{tab:?} {size:?}");
+                if tab == ProjectManagerTab::New {
+                    assert!(layout.action_secondary.is_some(), "{tab:?} {size:?}");
+                } else {
+                    assert!(layout.action_secondary.is_none(), "{tab:?} {size:?}");
+                }
+            }
+        }
+        app.model.set_project_manager_tab(ProjectManagerTab::New);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let layout = layout_project_manager(app.window_size, &app.model);
+        let row_rect = layout.rows[0].1;
+        let mut input = InputState::new();
+        click_at(&mut app, &mut input, row_rect.center(), [1280, 800]);
+        assert_eq!(app.model.project_manager.browser_dir, root.join("alpha"));
+
+        app.model.project_manager_navigate_to(&root).unwrap();
+        app.model.set_project_manager_tab(ProjectManagerTab::New);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let layout = layout_project_manager(app.window_size, &app.model);
+        let primary = layout.action_primary.unwrap().center();
+        click_at(&mut app, &mut input, primary, [1280, 800]);
+        assert!(!app.model.project_manager.open);
+        assert_eq!(app.model.project_dir, root.join("NewProject"));
+        assert!(root.join("NewProject/project.ogon").is_file());
+        assert!(root
+            .join("NewProject/scenes/location.native.ogon")
+            .is_file());
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert!(crate::model::RecentProjects::load(&config)
+            .entries()
+            .iter()
+            .any(|entry| entry == &root.join("NewProject")));
+
+        // Close through the modal button.
+        app.model.open_project_manager(ProjectManagerTab::Open);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let layout = layout_project_manager(app.window_size, &app.model);
+        click_at(&mut app, &mut input, layout.close.center(), [1280, 800]);
+        assert!(!app.model.project_manager.open);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // Project menu contains the Projects… item.
+        let bar = layout_top_bar(1280.0, Lang::Ru);
+        let menu = layout_project_menu(bar.project, Vec2::new(1280.0, 800.0), Lang::Ru);
+        assert!(menu
+            .buttons
+            .iter()
+            .any(|button| button.action == TopMenuAction::Command(EditorCommand::Projects)));
+    }
+
+    #[test]
+    fn session_menu_status_bar_and_host_only_controls_render() {
+        use threetone::net::InMemoryNetwork;
+        let network = InMemoryNetwork::new();
+        let mut app = new_app();
+        let _ = app.model.switch_workspace(Workspace::Location);
+        app.model
+            .start_host_session_with_network(&network, 0, "host")
+            .unwrap();
+        let host_addr = app.model.session.as_ref().unwrap().host_addr();
+        let guest_dir = std::env::temp_dir()
+            .join("opencode")
+            .join(format!("3tone_app_guest_session_{}", std::process::id()));
+        let mut guest = EditorModel::new(guest_dir, None);
+        guest
+            .join_session_with_network(&network, host_addr, "guest")
+            .unwrap();
+        for _ in 0..12 {
+            app.model.poll_session_at(100);
+            guest.poll_session_at(100);
+        }
+        assert!(guest.select_scene_selection(SceneSelection::LocationObject(0)));
+        for _ in 0..8 {
+            app.model.poll_session_at(300);
+            guest.poll_session_at(300);
+        }
+        for _ in 0..8 {
+            app.model.poll_session_at(420);
+            guest.poll_session_at(420);
+        }
+        assert!(!guest.session_host_only_allowed());
+        assert!(guest
+            .session_status_text(Lang::En)
+            .unwrap()
+            .contains("guest"));
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert!(app
+            .model
+            .session_status_text(Lang::Ru)
+            .unwrap()
+            .contains("хост"));
+        let bar = layout_top_bar(1280.0, Lang::Ru);
+        let menu = layout_project_menu(bar.project, Vec2::new(1280.0, 800.0), Lang::Ru);
+        assert!(menu
+            .buttons
+            .iter()
+            .any(|button| button.action == TopMenuAction::SessionHost));
+        assert!(menu
+            .buttons
+            .iter()
+            .any(|button| button.action == TopMenuAction::SessionStop));
+        app.model.lang = Lang::En;
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
+        app.model.lang = Lang::Ru;
+        app.model.stop_session();
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert!(app.model.session.is_none());
+    }
+
+    #[test]
+    fn session_topbar_button_is_visible_and_modal_layout_safe_at_both_sizes() {
+        for size in [[1024_u32, 640_u32], [1280, 800]] {
+            for lang in [Lang::Ru, Lang::En] {
+                let bar = layout_top_bar(size[0] as f32, lang);
+                assert!(
+                    bar.session.width() > 0.0,
+                    "{lang:?} {size:?}: session topbar button must be visible"
+                );
+                assert!(bar.session.min.x >= 0.0 && bar.session.max.x <= size[0] as f32 + 0.01);
+                let mut app = new_app();
+                app.model.lang = lang;
+                app.model.open_session_panel();
+                let first = crate::session::DiscoveryBeacon::new(
+                    "Long-Host-Name-For-Ellipsis-Check-0123456789-abcdef",
+                    crate::session::DEFAULT_SESSION_PORT,
+                )
+                .unwrap();
+                let second = crate::session::DiscoveryBeacon::new(
+                    "Designer-PC",
+                    crate::session::DEFAULT_SESSION_PORT,
+                )
+                .unwrap();
+                app.model
+                    .session_panel
+                    .discovery
+                    .observe_datagram(
+                        "192.168.10.20:5555".parse().unwrap(),
+                        &first.encode().unwrap(),
+                        0,
+                    )
+                    .unwrap();
+                app.model
+                    .session_panel
+                    .discovery
+                    .observe_datagram(
+                        "192.168.10.21:5555".parse().unwrap(),
+                        &second.encode().unwrap(),
+                        0,
+                    )
+                    .unwrap();
+                app.model.session_panel.message = Some("проверка сообщения".to_owned());
+                app.update(0.016, &InputSnapshot::default(), size);
+                assert!(app.ui.draw_list().validate().is_ok());
+                let layout = layout_session_modal(app.window_size, &app.model);
+                assert!(layout.rect.width() > 0.0 && layout.rect.height() > 0.0);
+                let window_rect =
+                    Rect::new(Vec2::ZERO, Vec2::new(size[0] as f32, size[1] as f32)).unwrap();
+                assert!(window_rect.contains_rect(layout.rect));
+                assert!(layout.rect.contains_rect(layout.host_list));
+                let mut rects = vec![
+                    layout.close,
+                    layout.status,
+                    layout.hosts_header.unwrap(),
+                    layout.peers_header.unwrap(),
+                    layout.leases_header.unwrap(),
+                ];
+                rects.extend(layout.actions.iter().copied());
+                rects.extend(layout.host_rows.iter().map(|(_, rect)| *rect));
+                rects.extend(layout.peer_rows.iter().copied());
+                rects.extend(layout.lease_rows.iter().copied());
+                if let Some(message) = layout.message {
+                    rects.push(message);
+                }
+                for (_, row) in &layout.host_rows {
+                    assert!(layout.host_list.contains_rect(*row));
+                }
+                for rect in &rects {
+                    assert!(
+                        layout.rect.contains_rect(*rect),
+                        "{lang:?} {size:?}: {rect:?} outside modal {:?}",
+                        layout.rect
+                    );
+                    assert!(rect.width() > 0.0 && rect.height() > 0.0);
+                }
+                assert_rects_do_not_overlap(&rects, "session modal");
+                assert_eq!(layout.host_rows.len(), 2);
+                assert!(app.model.session_panel.selected_host.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn session_modal_opens_closes_and_does_not_intercept_input_after_close() {
+        let mut app = new_app();
+        let size = [1280_u32, 800];
+        let mut input = InputState::new();
+        let bar = layout_top_bar(size[0] as f32, Lang::Ru);
+        click_at(&mut app, &mut input, bar.session.center(), size);
+        assert!(app.model.session_panel_is_open());
+        app.update(0.016, &InputSnapshot::default(), size);
+        assert!(app.ui.draw_list().validate().is_ok());
+        let layout = layout_session_modal(app.window_size, &app.model);
+        click_at(&mut app, &mut input, layout.close.center(), size);
+        assert!(!app.model.session_panel_is_open());
+        assert!(!app.model.session_panel.is_listening());
+        app.update(0.016, &InputSnapshot::default(), size);
+        assert!(app.ui.draw_list().validate().is_ok());
+        let bar_en = layout_top_bar(size[0] as f32, Lang::Ru);
+        click_at(&mut app, &mut input, bar_en.lang.center(), size);
+        assert_eq!(app.model.lang, Lang::En);
+        app.update(0.016, &InputSnapshot::default(), size);
+        assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    #[test]
+    fn session_one_click_host_and_guest_flow_in_memory_through_ui() {
+        use crate::session::{DiscoveryBeacon, DEFAULT_SESSION_PORT};
+        use threetone::net::InMemoryNetwork;
+
+        let network = InMemoryNetwork::new();
+        let size = [1280_u32, 800];
+        let mut input = InputState::new();
+
+        let mut host_app = new_app();
+        install_app_synthetic_scene(&mut host_app);
+        host_app.model.session_test_network = Some(network.clone());
+        let bar = layout_top_bar(size[0] as f32, Lang::Ru);
+        click_at(&mut host_app, &mut input, bar.session.center(), size);
+        assert!(host_app.model.session_panel_is_open());
+        host_app.update(0.016, &InputSnapshot::default(), size);
+        let host_layout = layout_session_modal(host_app.window_size, &host_app.model);
+        assert!(host_app.model.session_panel_create_enabled());
+        click_at(
+            &mut host_app,
+            &mut input,
+            host_layout.actions[0].center(),
+            size,
+        );
+        assert!(host_app.model.session.is_some());
+        let host_session = host_app.model.session.as_ref().unwrap();
+        assert!(host_session.is_host());
+        assert_eq!(host_session.port(), DEFAULT_SESSION_PORT);
+        let host_addr = host_session.host_addr();
+        assert_eq!(host_addr.port(), DEFAULT_SESSION_PORT);
+        assert!(host_app.model.status.contains("Сессия открыта"));
+        assert!(host_app.model.status.contains("47800"));
+        let host_lines = host_app.model.session_panel_status_lines(Lang::Ru);
+        assert!(host_lines.iter().any(|line| line.contains("Сессия открыта")
+            && line.contains("LAN:")
+            && line.contains("47800")
+            && line.contains("ожидание гостя")));
+        assert!(host_lines
+            .iter()
+            .any(|line| line.contains("брандмауэр") || line.contains("Firewall")));
+
+        let mut guest_app = new_app();
+        install_app_synthetic_scene(&mut guest_app);
+        guest_app.model.session_test_network = Some(network.clone());
+        let bar = layout_top_bar(size[0] as f32, Lang::Ru);
+        click_at(&mut guest_app, &mut input, bar.session.center(), size);
+        assert!(guest_app.model.session_panel_is_open());
+        let beacon = DiscoveryBeacon::new("Хост", host_addr.port()).unwrap();
+        guest_app
+            .model
+            .session_panel
+            .discovery
+            .observe_datagram(
+                "127.0.0.1:5555".parse().unwrap(),
+                &beacon.encode().unwrap(),
+                0,
+            )
+            .unwrap();
+        guest_app.update(0.016, &InputSnapshot::default(), size);
+        let guest_layout = layout_session_modal(guest_app.window_size, &guest_app.model);
+        assert_eq!(guest_layout.host_rows.len(), 1);
+        assert!(guest_app.model.session_panel.selected_host.is_none());
+        // One click on a discovered host row selects and connects immediately.
+        click_at(
+            &mut guest_app,
+            &mut input,
+            guest_layout.host_rows[0].1.center(),
+            size,
+        );
+        assert!(guest_app.model.session.is_some());
+        assert!(!guest_app.model.session.as_ref().unwrap().is_host());
+        for step in 0..12_u64 {
+            let now_ms = 100 + step;
+            host_app.model.poll_session_at(now_ms);
+            guest_app.model.poll_session_at(now_ms);
+        }
+        assert!(guest_app.model.session.as_ref().unwrap().is_connected());
+        assert!(!guest_app.model.session_panel_create_enabled());
+        assert!(!guest_app.model.session_panel_find_enabled());
+        assert!(!guest_app.model.session_panel_connect_enabled());
+        assert!(guest_app.model.session_panel_stop_enabled());
+        let guest_lines = guest_app.model.session_panel_status_lines(Lang::Ru);
+        assert!(guest_lines
+            .iter()
+            .any(|line| line.contains("только у хоста") || line.contains("только хосту")));
+        let peer_lines = guest_app.model.session_panel_peer_lines(Lang::Ru);
+        assert!(peer_lines.len() >= 2);
+        assert!(peer_lines
+            .iter()
+            .any(|(label, _)| label.contains("хост") && label.contains("пространство: world")));
+
+        for size_ok in [[1024_u32, 640_u32], [1280, 800]] {
+            guest_app.update(0.016, &InputSnapshot::default(), size_ok);
+            assert!(guest_app.ui.draw_list().validate().is_ok());
+            let layout = layout_session_modal(guest_app.window_size, &guest_app.model);
+            assert!(layout.actions[3].width() > 0.0);
+            assert!(layout.rect.contains_rect(layout.actions[3]));
+        }
+
+        // Peer presence renders colored viewport/Outliner markers and fit
+        // labels at both reference window sizes.
+        let _ = host_app.model.switch_workspace(Workspace::Location);
+        let _ = guest_app.model.switch_workspace(Workspace::Location);
+        assert!(host_app
+            .model
+            .select_scene_selection(SceneSelection::LocationObject(0)));
+        assert!(guest_app
+            .model
+            .select_scene_selection(SceneSelection::LocationObject(0)));
+        for step in 0..8_u64 {
+            let now_ms = 400 + step * 100;
+            host_app.model.poll_session_at(now_ms);
+            guest_app.model.poll_session_at(now_ms);
+        }
+        let overlays = guest_app.model.session_peer_selections();
+        assert!(overlays
+            .iter()
+            .any(|overlay| !overlay.name.is_empty() && overlay.object_indices.contains(&0)));
+        assert!(host_app
+            .model
+            .session_panel_peer_lines(Lang::Ru)
+            .iter()
+            .any(|(label, _)| label.contains("выбран: app_crate")));
+        guest_app.model.close_session_panel();
+        for size_ok in [[1024_u32, 640_u32], [1280, 800]] {
+            guest_app.model.lang = Lang::Ru;
+            guest_app.update(0.016, &InputSnapshot::default(), size_ok);
+            assert!(guest_app.ui.draw_list().validate().is_ok());
+        }
+        guest_app.model.lang = Lang::Ru;
+        guest_app.model.open_session_panel();
+
+        // Stop the guest from the Session modal (one button).
+        guest_app.update(0.016, &InputSnapshot::default(), size);
+        let guest_layout = layout_session_modal(guest_app.window_size, &guest_app.model);
+        click_at(
+            &mut guest_app,
+            &mut input,
+            guest_layout.actions[3].center(),
+            size,
+        );
+        assert!(guest_app.model.session.is_none());
+        assert!(guest_app.model.session_panel_hosts().is_empty());
+        assert!(guest_app.model.session_panel.selected_host.is_none());
+        assert!(guest_app
+            .model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("Leave")));
+
+        // Host processes Leave and drops the guest peer.
+        for step in 0..8_u64 {
+            host_app.model.poll_session_at(200 + step);
+        }
+        let host_session = host_app.model.session.as_ref().unwrap();
+        assert!(host_session
+            .peers()
+            .iter()
+            .all(|peer| peer.name != "Гость" && peer.name != "Guest"));
+        assert!(host_session.leases(210).is_empty());
+
+        // Stop the host from the same modal (one button) and clear UI state.
+        host_app.update(0.016, &InputSnapshot::default(), size);
+        let host_layout = layout_session_modal(host_app.window_size, &host_app.model);
+        click_at(
+            &mut host_app,
+            &mut input,
+            host_layout.actions[3].center(),
+            size,
+        );
+        assert!(host_app.model.session.is_none());
+        assert!(host_app.model.session_panel_hosts().is_empty());
+        assert!(host_app.model.session_panel.selected_host.is_none());
+        host_app.update(0.016, &InputSnapshot::default(), size);
+        assert!(host_app.ui.draw_list().validate().is_ok());
     }
 }

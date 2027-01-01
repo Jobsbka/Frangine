@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fmt;
 
 /// Maximum number of Taylor terms used by `Exp` lowering.
-pub const EXP_TERMS: usize = 10;
+pub const EXP_TERMS: usize = 12;
 
 /// Error produced by lowering.
 #[derive(Clone, Debug, PartialEq)]
@@ -166,44 +166,93 @@ fn lower_function(f: &Function) -> Result<Function, LowerError> {
 
     let mut new_insts: Vec<Inst> = Vec::new();
     for inst in &f.insts {
-        match inst {
-            Inst::Const { .. }
-            | Inst::FAdd { .. }
-            | Inst::FMul { .. }
-            | Inst::FDiv { .. }
-            | Inst::FSqrt { .. }
-            | Inst::FSin { .. }
-            | Inst::FCos { .. }
-            | Inst::Load { .. }
-            | Inst::Store { .. } => {
-                new_insts.push(inst.clone());
-            }
-            Inst::GeomMul { dst, ty, lhs, rhs } => {
-                lower_geom_mul(
-                    &mut mapping,
-                    &mut new_insts,
-                    &mut counter,
-                    *dst,
-                    ty,
-                    *lhs,
-                    *rhs,
-                )?;
-            }
-            Inst::Sandwich { dst, ty, m, a } => {
-                lower_sandwich(&mut mapping, &mut new_insts, &mut counter, *dst, ty, *m, *a)?;
-            }
-            Inst::Exp { dst, ty, src } => {
-                lower_exp(&mut mapping, &mut new_insts, &mut counter, *dst, ty, *src)?;
-            }
+        if inst.is_ga() {
+            lower_ga_inst(&mut mapping, &mut new_insts, &mut counter, inst)?;
+        } else {
+            new_insts.push(lower_scalar_inst(&mapping, inst)?);
         }
     }
 
-    let out_f = Function::new(f.name.clone(), f.params.clone(), new_insts, f.ret);
-    // ret may refer to GA value; cannot represent multi-blade. Keep as-is if scalar.
+    let new_ret = match f.ret {
+        Some(v) => Some(scalar_projection(&mapping, v)?),
+        None => None,
+    };
+    let out_f = Function::new(f.name.clone(), f.params.clone(), new_insts, new_ret);
     out_f.validate().map_err(LowerError::Ir)?;
     Ok(out_f)
 }
 
+fn lower_ga_inst(
+    mapping: &mut BTreeMap<Value, Vec<Value>>,
+    new_insts: &mut Vec<Inst>,
+    counter: &mut u32,
+    inst: &Inst,
+) -> Result<(), LowerError> {
+    match inst {
+        Inst::GeomMul { dst, ty, lhs, rhs } => {
+            lower_geom_mul(mapping, new_insts, counter, *dst, ty, *lhs, *rhs)?;
+        }
+        Inst::Sandwich { dst, ty, m, a } => {
+            lower_sandwich(mapping, new_insts, counter, *dst, ty, *m, *a)?;
+        }
+        Inst::Exp { dst, ty, src } => {
+            lower_exp(mapping, new_insts, counter, *dst, ty, *src)?;
+        }
+        Inst::GaAdd { dst, ty, lhs, rhs } => {
+            let mut ctx = LowerCtx {
+                mapping,
+                new_insts,
+                counter,
+            };
+            lower_ga_add_sub(&mut ctx, *dst, ty, *lhs, *rhs, false)?;
+        }
+        Inst::GaSub { dst, ty, lhs, rhs } => {
+            let mut ctx = LowerCtx {
+                mapping,
+                new_insts,
+                counter,
+            };
+            lower_ga_add_sub(&mut ctx, *dst, ty, *lhs, *rhs, true)?;
+        }
+        Inst::GaScale {
+            dst,
+            ty,
+            src,
+            scalar,
+        } => {
+            lower_ga_scale(mapping, new_insts, counter, *dst, ty, *src, *scalar)?;
+        }
+        Inst::Reverse { dst, ty, src } => {
+            lower_reverse(mapping, new_insts, counter, *dst, ty, *src)?;
+        }
+        Inst::GradeProject {
+            dst,
+            ty,
+            src,
+            grade,
+        } => {
+            lower_grade_project(mapping, new_insts, counter, *dst, ty, *src, *grade)?;
+        }
+        Inst::Wedge { dst, ty, lhs, rhs } => {
+            let mut ctx = LowerCtx {
+                mapping,
+                new_insts,
+                counter,
+            };
+            lower_wedge_or_contract(&mut ctx, *dst, ty, *lhs, *rhs, ProductKind::Wedge)?;
+        }
+        Inst::LeftContraction { dst, ty, lhs, rhs } => {
+            let mut ctx = LowerCtx {
+                mapping,
+                new_insts,
+                counter,
+            };
+            lower_wedge_or_contract(&mut ctx, *dst, ty, *lhs, *rhs, ProductKind::LeftContraction)?;
+        }
+        _ => return Err(LowerError::UnsupportedInst(format!("{inst:?}"))),
+    }
+    Ok(())
+}
 fn lower_geom_mul(
     mapping: &mut BTreeMap<Value, Vec<Value>>,
     new_insts: &mut Vec<Inst>,
@@ -295,6 +344,55 @@ fn lower_exp(
         .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
     let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
 
+    // Domain guard for large scalar argument: for |src0| >= ~89 the Taylor sum is
+    // meaningless and f32 exp overflows; force NonFinite via Inf*0 => NaN poison.
+    let c10 = next_value(counter)?;
+    new_insts.push(Inst::Const {
+        dst: Value(c10),
+        value: 10.0,
+    });
+    let g1 = next_value(counter)?;
+    new_insts.push(Inst::FMul {
+        dst: Value(g1),
+        lhs: src_scalars[0],
+        rhs: src_scalars[0],
+    });
+    let g1s = next_value(counter)?;
+    new_insts.push(Inst::FMul {
+        dst: Value(g1s),
+        lhs: Value(g1),
+        rhs: Value(c10),
+    });
+    let g2 = next_value(counter)?;
+    new_insts.push(Inst::FMul {
+        dst: Value(g2),
+        lhs: Value(g1s),
+        rhs: Value(g1s),
+    });
+    let g4 = next_value(counter)?;
+    new_insts.push(Inst::FMul {
+        dst: Value(g4),
+        lhs: Value(g2),
+        rhs: Value(g2),
+    });
+    let g8 = next_value(counter)?;
+    new_insts.push(Inst::FMul {
+        dst: Value(g8),
+        lhs: Value(g4),
+        rhs: Value(g4),
+    });
+    let c0 = next_value(counter)?;
+    new_insts.push(Inst::Const {
+        dst: Value(c0),
+        value: 0.0,
+    });
+    let poison = next_value(counter)?;
+    new_insts.push(Inst::FMul {
+        dst: Value(poison),
+        lhs: Value(g8),
+        rhs: Value(c0),
+    });
+
     // result accumulators start at identity
     let mut result_acc = init_identity(new_insts, counter, blades)?;
 
@@ -344,6 +442,15 @@ fn lower_exp(
         term = new_term;
     }
 
+    // Fold domain guard poison (NaN for too-large args, 0.0 otherwise) into scalar.
+    let guarded = next_value(counter)?;
+    new_insts.push(Inst::FAdd {
+        dst: Value(guarded),
+        lhs: result_acc[0],
+        rhs: Value(poison),
+    });
+    result_acc[0] = Value(guarded);
+
     // copy result_acc to dst_scalars
     copy_scalars(new_insts, counter, &result_acc, &dst_scalars)
 }
@@ -373,6 +480,276 @@ fn init_identity(
     Ok(result_acc)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProductKind {
+    Wedge,
+    LeftContraction,
+}
+
+struct LowerCtx<'a> {
+    mapping: &'a mut BTreeMap<Value, Vec<Value>>,
+    new_insts: &'a mut Vec<Inst>,
+    counter: &'a mut u32,
+}
+
+fn lower_ga_add_sub(
+    ctx: &mut LowerCtx<'_>,
+    dst: Value,
+    ty: &GaType,
+    lhs: Value,
+    rhs: Value,
+    is_sub: bool,
+) -> Result<(), LowerError> {
+    let blades = ty.blade_count();
+    let dst_scalars = ctx
+        .mapping
+        .get(&dst)
+        .cloned()
+        .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
+    let lhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, lhs, blades)?;
+    let rhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, rhs, blades)?;
+    for i in 0..blades {
+        if is_sub {
+            // dst = lhs + (-1 * rhs)
+            let c = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::Const {
+                dst: Value(c),
+                value: -1.0,
+            });
+            let neg = next_value(ctx.counter)?;
+            ctx.new_insts.push(Inst::FMul {
+                dst: Value(neg),
+                lhs: rhs_scalars[i],
+                rhs: Value(c),
+            });
+            ctx.new_insts.push(Inst::FAdd {
+                dst: dst_scalars[i],
+                lhs: lhs_scalars[i],
+                rhs: Value(neg),
+            });
+        } else {
+            ctx.new_insts.push(Inst::FAdd {
+                dst: dst_scalars[i],
+                lhs: lhs_scalars[i],
+                rhs: rhs_scalars[i],
+            });
+        }
+    }
+    Ok(())
+}
+
+fn lower_ga_scale(
+    mapping: &mut BTreeMap<Value, Vec<Value>>,
+    new_insts: &mut Vec<Inst>,
+    counter: &mut u32,
+    dst: Value,
+    ty: &GaType,
+    src: Value,
+    scalar: Value,
+) -> Result<(), LowerError> {
+    let blades = ty.blade_count();
+    let dst_scalars = mapping
+        .get(&dst)
+        .cloned()
+        .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
+    let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
+    let scalar_value = scalar_projection(mapping, scalar)?;
+    for i in 0..blades {
+        new_insts.push(Inst::FMul {
+            dst: dst_scalars[i],
+            lhs: src_scalars[i],
+            rhs: scalar_value,
+        });
+    }
+    Ok(())
+}
+
+fn lower_reverse(
+    mapping: &mut BTreeMap<Value, Vec<Value>>,
+    new_insts: &mut Vec<Inst>,
+    counter: &mut u32,
+    dst: Value,
+    ty: &GaType,
+    src: Value,
+) -> Result<(), LowerError> {
+    let blades = ty.blade_count();
+    let dst_scalars = mapping
+        .get(&dst)
+        .cloned()
+        .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
+    let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
+    for (idx, &sv) in src_scalars.iter().enumerate().take(blades) {
+        let grade = u32::from(Signature::grade_of_blade(idx));
+        let parity = (grade * (grade.saturating_sub(1)) / 2) & 1;
+        if parity == 0 {
+            let z = next_value(counter)?;
+            new_insts.push(Inst::Const {
+                dst: Value(z),
+                value: 0.0,
+            });
+            new_insts.push(Inst::FAdd {
+                dst: dst_scalars[idx],
+                lhs: sv,
+                rhs: Value(z),
+            });
+        } else {
+            let c = next_value(counter)?;
+            new_insts.push(Inst::Const {
+                dst: Value(c),
+                value: -1.0,
+            });
+            new_insts.push(Inst::FMul {
+                dst: dst_scalars[idx],
+                lhs: sv,
+                rhs: Value(c),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn lower_grade_project(
+    mapping: &mut BTreeMap<Value, Vec<Value>>,
+    new_insts: &mut Vec<Inst>,
+    counter: &mut u32,
+    dst: Value,
+    ty: &GaType,
+    src: Value,
+    grade: u8,
+) -> Result<(), LowerError> {
+    let dim = ty.sig.dimension();
+    if grade > dim {
+        return Err(LowerError::UnsupportedInst(format!(
+            "GradeProject grade {grade} exceeds dimension {dim}"
+        )));
+    }
+    let blades = ty.blade_count();
+    let dst_scalars = mapping
+        .get(&dst)
+        .cloned()
+        .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
+    let src_scalars = ensure_scalars(mapping, new_insts, counter, src, blades)?;
+    for (idx, &sv) in src_scalars.iter().enumerate().take(blades) {
+        let g = Signature::grade_of_blade(idx);
+        if g == grade {
+            let z = next_value(counter)?;
+            new_insts.push(Inst::Const {
+                dst: Value(z),
+                value: 0.0,
+            });
+            new_insts.push(Inst::FAdd {
+                dst: dst_scalars[idx],
+                lhs: sv,
+                rhs: Value(z),
+            });
+        } else {
+            new_insts.push(Inst::Const {
+                dst: dst_scalars[idx],
+                value: 0.0,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn lower_wedge_or_contract(
+    ctx: &mut LowerCtx<'_>,
+    dst: Value,
+    ty: &GaType,
+    lhs: Value,
+    rhs: Value,
+    kind: ProductKind,
+) -> Result<(), LowerError> {
+    let blades = ty.blade_count();
+    let dst_scalars = ctx
+        .mapping
+        .get(&dst)
+        .cloned()
+        .ok_or_else(|| LowerError::Internal("missing dst mapping".into()))?;
+    let lhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, lhs, blades)?;
+    let rhs_scalars = ensure_scalars(ctx.mapping, ctx.new_insts, ctx.counter, rhs, blades)?;
+    let n = blades;
+    for k in 0..n {
+        let mut current: Option<Value> = None;
+        let gk = Signature::grade_of_blade(k);
+        for i in 0..n {
+            let gi = Signature::grade_of_blade(i);
+            for j in 0..n {
+                let gj = Signature::grade_of_blade(j);
+                let include = match kind {
+                    ProductKind::Wedge => {
+                        let sum = u16::from(gi) + u16::from(gj);
+                        sum == u16::from(gk)
+                    }
+                    ProductKind::LeftContraction => gj >= gi && (gj - gi) == gk,
+                };
+                if !include {
+                    continue;
+                }
+                let (sign, kk) = ty.sig.blade_product(i, j)?;
+                if kk != k || sign == 0 {
+                    continue;
+                }
+                let t = next_value(ctx.counter)?;
+                ctx.new_insts.push(Inst::FMul {
+                    dst: Value(t),
+                    lhs: lhs_scalars[i],
+                    rhs: rhs_scalars[j],
+                });
+                let contrib = if sign > 0 {
+                    Value(t)
+                } else {
+                    let c = next_value(ctx.counter)?;
+                    ctx.new_insts.push(Inst::Const {
+                        dst: Value(c),
+                        value: -1.0,
+                    });
+                    let t2 = next_value(ctx.counter)?;
+                    ctx.new_insts.push(Inst::FMul {
+                        dst: Value(t2),
+                        lhs: Value(t),
+                        rhs: Value(c),
+                    });
+                    Value(t2)
+                };
+                current = Some(match current {
+                    None => contrib,
+                    Some(prev) => {
+                        let nv = next_value(ctx.counter)?;
+                        ctx.new_insts.push(Inst::FAdd {
+                            dst: Value(nv),
+                            lhs: prev,
+                            rhs: contrib,
+                        });
+                        Value(nv)
+                    }
+                });
+            }
+        }
+        match current {
+            None => {
+                ctx.new_insts.push(Inst::Const {
+                    dst: dst_scalars[k],
+                    value: 0.0,
+                });
+            }
+            Some(c) => {
+                let z = next_value(ctx.counter)?;
+                ctx.new_insts.push(Inst::Const {
+                    dst: Value(z),
+                    value: 0.0,
+                });
+                ctx.new_insts.push(Inst::FAdd {
+                    dst: dst_scalars[k],
+                    lhs: c,
+                    rhs: Value(z),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn copy_scalars(
     new_insts: &mut Vec<Inst>,
     counter: &mut u32,
@@ -396,9 +773,16 @@ fn copy_scalars(
 
 fn inst_blade_count(inst: &Inst) -> Result<usize, LowerError> {
     match inst {
-        Inst::GeomMul { ty, .. } | Inst::Sandwich { ty, .. } | Inst::Exp { ty, .. } => {
-            Ok(ty.blade_count())
-        }
+        Inst::GeomMul { ty, .. }
+        | Inst::Sandwich { ty, .. }
+        | Inst::Exp { ty, .. }
+        | Inst::GaAdd { ty, .. }
+        | Inst::GaSub { ty, .. }
+        | Inst::GaScale { ty, .. }
+        | Inst::Reverse { ty, .. }
+        | Inst::GradeProject { ty, .. }
+        | Inst::Wedge { ty, .. }
+        | Inst::LeftContraction { ty, .. } => Ok(ty.blade_count()),
         _ => Err(LowerError::UnsupportedInst("not a GA instruction".into())),
     }
 }
@@ -441,6 +825,80 @@ fn next_value(counter: &mut u32) -> Result<u32, LowerError> {
         max: MAX_VALUES,
     })?;
     Ok(id)
+}
+
+/// Rewrite a non-GA instruction, projecting any GA SSA values to their scalar
+/// component (blade 0) where they are consumed by scalar IR.
+fn lower_scalar_inst(
+    mapping: &BTreeMap<Value, Vec<Value>>,
+    inst: &Inst,
+) -> Result<Inst, LowerError> {
+    match inst {
+        Inst::Const { dst, value } => Ok(Inst::Const {
+            dst: *dst,
+            value: *value,
+        }),
+        Inst::FAdd { dst, lhs, rhs } => Ok(Inst::FAdd {
+            dst: *dst,
+            lhs: scalar_projection(mapping, *lhs)?,
+            rhs: scalar_projection(mapping, *rhs)?,
+        }),
+        Inst::FMul { dst, lhs, rhs } => Ok(Inst::FMul {
+            dst: *dst,
+            lhs: scalar_projection(mapping, *lhs)?,
+            rhs: scalar_projection(mapping, *rhs)?,
+        }),
+        Inst::FDiv { dst, lhs, rhs } => Ok(Inst::FDiv {
+            dst: *dst,
+            lhs: scalar_projection(mapping, *lhs)?,
+            rhs: scalar_projection(mapping, *rhs)?,
+        }),
+        Inst::FSqrt { dst, src } => Ok(Inst::FSqrt {
+            dst: *dst,
+            src: scalar_projection(mapping, *src)?,
+        }),
+        Inst::FSin { dst, src } => Ok(Inst::FSin {
+            dst: *dst,
+            src: scalar_projection(mapping, *src)?,
+        }),
+        Inst::FCos { dst, src } => Ok(Inst::FCos {
+            dst: *dst,
+            src: scalar_projection(mapping, *src)?,
+        }),
+        Inst::Load { dst, slot } => Ok(Inst::Load {
+            dst: *dst,
+            slot: *slot,
+        }),
+        Inst::Store { src, slot } => Ok(Inst::Store {
+            src: scalar_projection(mapping, *src)?,
+            slot: *slot,
+        }),
+        other => Err(LowerError::UnsupportedInst(format!("{other:?}"))),
+    }
+}
+
+/// Project a (possibly GA) SSA value to its scalar component (blade 0).
+///
+/// GA values are represented internally by a vector of scalar SSA values; when
+/// such a value is consumed by a scalar instruction or by `ret`, only the
+/// scalar (blade 0) component can be represented in scalar IR. Scalar values
+/// are returned unchanged. This is the documented projection contract for
+/// mixed GA/scalar functions.
+fn scalar_projection(
+    mapping: &BTreeMap<Value, Vec<Value>>,
+    value: Value,
+) -> Result<Value, LowerError> {
+    if let Some(scalars) = mapping.get(&value) {
+        if scalars.is_empty() {
+            return Err(LowerError::Internal(format!(
+                "empty blade mapping for value {}",
+                value.0
+            )));
+        }
+        Ok(scalars[0])
+    } else {
+        Ok(value)
+    }
 }
 
 fn ensure_scalars(
@@ -681,5 +1139,518 @@ mod tests {
         assert!(limit
             .localized(BackendLocale::En)
             .contains("SSA value count"));
+    }
+
+    // === T-281b: lowering GA->scalar/ret tests (corrected)
+
+    #[test]
+    fn ga_value_projects_to_blade_0_in_scalar_inst() {
+        // GA dst (v1) is used by scalar FAdd; lowering must replace it with blade-0 scalar.
+        let s = sig();
+        let ty = GaType {
+            sig: s,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let f = Function::new(
+            "project_test",
+            vec![Value(10), Value(11)],
+            vec![
+                Inst::GeomMul {
+                    dst: Value(1),
+                    ty,
+                    lhs: Value(10),
+                    rhs: Value(11),
+                },
+                Inst::Const {
+                    dst: Value(30),
+                    value: 5.0,
+                },
+                Inst::FAdd {
+                    dst: Value(20),
+                    lhs: Value(1), // GA value -> must become blade 0 scalar
+                    rhs: Value(30),
+                },
+            ],
+            Some(Value(20)),
+        );
+        let m = Module::new(vec![f]);
+        let lowered = lower_ga_ops(&m).unwrap();
+        let func = &lowered.functions[0];
+        // max id among params/values is 30, so GA dst scalars start at 31.
+        // First allocated scalar for dst Value(1) is blade 0 = Value(31).
+        let mut found = false;
+        for inst in &func.insts {
+            if let Inst::FAdd { dst, lhs, rhs } = inst {
+                if *dst == Value(20) {
+                    assert_eq!(
+                        *lhs,
+                        Value(31),
+                        "GA operand must be projected to blade-0 scalar"
+                    );
+                    assert_eq!(*rhs, Value(30), "scalar operand must remain unchanged");
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "lowered function must contain projected FAdd");
+        assert_eq!(func.ret, Some(Value(20)));
+    }
+
+    #[test]
+    fn mixed_ga_scalar_function_validates_and_executes() {
+        // Mixed GA+scalar: scalar multivector 2.0 * 3.0 = 6.0, then +4.0 => 10.0.
+        let s = sig();
+        let ty = GaType {
+            sig: s,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let f = Function::new(
+            "mixed",
+            vec![Value(10), Value(11)],
+            vec![
+                Inst::GeomMul {
+                    dst: Value(1),
+                    ty,
+                    lhs: Value(10),
+                    rhs: Value(11),
+                },
+                Inst::Const {
+                    dst: Value(2),
+                    value: 4.0,
+                },
+                Inst::FAdd {
+                    dst: Value(3),
+                    lhs: Value(1), // GA result projected to blade 0
+                    rhs: Value(2),
+                },
+            ],
+            Some(Value(3)),
+        );
+        let m = Module::new(vec![f.clone()]);
+        let before = m.clone();
+        let lowered = lower_ga_ops(&m).expect("lowering should succeed");
+        assert_eq!(m, before, "lowering must not mutate original module");
+        for func in &lowered.functions {
+            for inst in &func.insts {
+                assert!(!inst.is_ga(), "lowered inst should not be GA: {inst:?}");
+            }
+        }
+        let res = crate::ga_backend::runtime::execute_module(&lowered, "mixed", &[2.0, 3.0])
+            .expect("runtime execution should succeed");
+        assert_eq!(res.return_value, Some(10.0));
+    }
+
+    #[test]
+    fn ret_scalar_and_ga_projection() {
+        let s = sig();
+        let ty = GaType {
+            sig: s,
+            mask: BladeMask::full(4).unwrap(),
+        };
+
+        // Scalar return remains unchanged.
+        let f_scalar = Function::new(
+            "ret_scalar",
+            vec![],
+            vec![Inst::Const {
+                dst: Value(1),
+                value: 42.0,
+            }],
+            Some(Value(1)),
+        );
+        let lowered_scalar = lower_ga_ops(&Module::new(vec![f_scalar])).unwrap();
+        assert_eq!(lowered_scalar.functions[0].ret, Some(Value(1)));
+        let res_scalar =
+            crate::ga_backend::runtime::execute_module(&lowered_scalar, "ret_scalar", &[]).unwrap();
+        assert_eq!(res_scalar.return_value, Some(42.0));
+
+        // GA return is projected to blade 0.
+        // 5.0 (scalar multivector) * 7.0 => blade 0 = 35.0
+        let f_ga = Function::new(
+            "ret_ga",
+            vec![Value(10), Value(11)],
+            vec![Inst::GeomMul {
+                dst: Value(1),
+                ty,
+                lhs: Value(10),
+                rhs: Value(11),
+            }],
+            Some(Value(1)),
+        );
+        let m_ga = Module::new(vec![f_ga.clone()]);
+        let before = m_ga.clone();
+        let lowered_ga = lower_ga_ops(&m_ga).unwrap();
+        assert_eq!(m_ga, before, "lowering must not mutate original module");
+        // GA dst v1 was preallocated starting at max(11)+1 = 12, blade 0 => Value(12)
+        assert_eq!(
+            lowered_ga.functions[0].ret,
+            Some(Value(12)),
+            "GA ret must be projected to blade-0 scalar"
+        );
+        let res_ga =
+            crate::ga_backend::runtime::execute_module(&lowered_ga, "ret_ga", &[5.0, 7.0]).unwrap();
+        assert_eq!(res_ga.return_value, Some(35.0));
+    }
+
+    #[test]
+    fn lowering_error_no_partial_mutations() {
+        // When lowering fails, the original module should not be mutated.
+        let s = sig();
+        let ty = GaType {
+            sig: s,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let f = Function::new(
+            "should_not_mutate",
+            vec![],
+            vec![Inst::GeomMul {
+                dst: Value(1),
+                ty,
+                lhs: Value(2), // undefined - will cause error
+                rhs: Value(3),
+            }],
+            None,
+        );
+        let m = Module::new(vec![f]);
+        let original_insts = m.functions[0].insts.clone();
+        // Lowering should fail
+        let result = lower_ga_ops(&m);
+        assert!(result.is_err(), "lowering should fail for undefined lhs");
+        // Original module should be unchanged
+        assert_eq!(
+            m.functions[0].insts, original_insts,
+            "module should not be mutated on lowering error"
+        );
+    }
+
+    fn run_scalar(module: &Module, name: &str, inputs: &[f32]) -> f32 {
+        crate::ga_backend::runtime::execute_module(module, name, inputs)
+            .unwrap()
+            .return_value
+            .unwrap()
+    }
+
+    fn assert_close(actual: f32, expected: f32, ctx: &str) {
+        assert!(
+            (actual - expected).abs() <= 1e-6,
+            "{ctx}: expected {expected}, got {actual}"
+        );
+    }
+
+    fn scalar_oracle_case(p: u8, q: u8, r: u8) {
+        let sig = Signature::new(p, q, r).unwrap();
+        let ty = GaType {
+            sig,
+            mask: BladeMask::full(sig.dimension()).unwrap(),
+        };
+        let add = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::GaAdd {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let sub = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::GaSub {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let scale = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::GaScale {
+                dst: Value(2),
+                ty,
+                src: Value(0),
+                scalar: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let rev = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0)],
+            vec![Inst::Reverse {
+                dst: Value(1),
+                ty,
+                src: Value(0),
+            }],
+            Some(Value(1)),
+        )]);
+        let g0 = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0)],
+            vec![Inst::GradeProject {
+                dst: Value(1),
+                ty,
+                src: Value(0),
+                grade: 0,
+            }],
+            Some(Value(1)),
+        )]);
+        let g1 = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0)],
+            vec![Inst::GradeProject {
+                dst: Value(1),
+                ty,
+                src: Value(0),
+                grade: 1,
+            }],
+            Some(Value(1)),
+        )]);
+        let wedge = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::Wedge {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let inner = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::LeftContraction {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        assert_close(run_scalar(&add, "f", &[2.0, 3.5]), 5.5, "add");
+        assert_close(run_scalar(&sub, "f", &[2.0, 3.5]), -1.5, "sub");
+        assert_close(run_scalar(&scale, "f", &[2.0, 3.5]), 7.0, "scale");
+        assert_close(run_scalar(&rev, "f", &[7.25]), 7.25, "reverse");
+        assert_close(run_scalar(&g0, "f", &[9.0]), 9.0, "grade0");
+        assert_close(run_scalar(&g1, "f", &[9.0]), 0.0, "grade1");
+        assert_close(run_scalar(&wedge, "f", &[3.0, 4.0]), 12.0, "wedge");
+        assert_close(run_scalar(&inner, "f", &[3.0, 4.0]), 12.0, "inner");
+    }
+
+    #[test]
+    fn new_ops_scalar_oracles_pga3d_and_cga() {
+        scalar_oracle_case(3, 0, 1);
+        scalar_oracle_case(4, 1, 0);
+    }
+
+    fn parity_case(p: u8, q: u8, r: u8) {
+        let sig_ir = Signature::new(p, q, r).unwrap();
+        let sig_cl = crate::ga_clifford::CliffordSignature::new(p, q, r).unwrap();
+        let ty = GaType {
+            sig: sig_ir,
+            mask: BladeMask::full(sig_ir.dimension()).unwrap(),
+        };
+        let (a0, b0) = (1.5f32, -2.0f32);
+        let mut a = [0.0f32; 64];
+        let mut b = [0.0f32; 64];
+        a[0] = a0;
+        b[0] = b0;
+        let prod = crate::ga_clifford::geometric_product_sparse(&sig_cl, &a, &b).unwrap();
+        let rev_a = crate::ga_clifford::reverse_multivector(&sig_cl, &a);
+        let add = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::GaAdd {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let sub = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::GaSub {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let scale = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::GaScale {
+                dst: Value(2),
+                ty,
+                src: Value(0),
+                scalar: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let rev = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0)],
+            vec![Inst::Reverse {
+                dst: Value(1),
+                ty,
+                src: Value(0),
+            }],
+            Some(Value(1)),
+        )]);
+        let wedge = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::Wedge {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let inner = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0), Value(1)],
+            vec![Inst::LeftContraction {
+                dst: Value(2),
+                ty,
+                lhs: Value(0),
+                rhs: Value(1),
+            }],
+            Some(Value(2)),
+        )]);
+        let gp0 = Module::new(vec![Function::new(
+            "f",
+            vec![Value(0)],
+            vec![Inst::GradeProject {
+                dst: Value(1),
+                ty,
+                src: Value(0),
+                grade: 0,
+            }],
+            Some(Value(1)),
+        )]);
+        assert_close(run_scalar(&add, "f", &[a0, b0]), a0 + b0, "add");
+        assert_close(run_scalar(&sub, "f", &[a0, b0]), a0 - b0, "sub");
+        assert_close(run_scalar(&scale, "f", &[a0, 3.0]), a0 * 3.0, "scale");
+        assert_close(run_scalar(&rev, "f", &[a0]), rev_a[0], "reverse");
+        assert_close(run_scalar(&wedge, "f", &[a0, b0]), prod[0], "wedge");
+        assert_close(run_scalar(&inner, "f", &[a0, b0]), prod[0], "inner");
+        assert_close(run_scalar(&gp0, "f", &[a0]), a0, "grade0");
+    }
+
+    #[test]
+    fn new_ops_parity_with_ga_clifford_pga3d_cga_null_basis() {
+        parity_case(3, 0, 1);
+        parity_case(4, 1, 0);
+        parity_case(2, 0, 1);
+    }
+
+    #[test]
+    fn new_ops_invalid_grade_and_determinism() {
+        let s = Signature::new(3, 0, 1).unwrap();
+        let ty = GaType {
+            sig: s,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let bad = Function::new(
+            "bad",
+            vec![Value(0)],
+            vec![Inst::GradeProject {
+                dst: Value(1),
+                ty,
+                src: Value(0),
+                grade: 5,
+            }],
+            Some(Value(1)),
+        );
+        let err = bad.validate().unwrap_err();
+        assert!(matches!(err, IrError::InvalidGrade { grade: 5, max: 4 }));
+
+        let ok = Module::new(vec![Function::new(
+            "ok",
+            vec![Value(0), Value(1)],
+            vec![
+                Inst::GaAdd {
+                    dst: Value(2),
+                    ty,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::Reverse {
+                    dst: Value(3),
+                    ty,
+                    src: Value(2),
+                },
+                Inst::GradeProject {
+                    dst: Value(4),
+                    ty,
+                    src: Value(3),
+                    grade: 0,
+                },
+            ],
+            Some(Value(4)),
+        )]);
+        let a = crate::ga_backend::runtime::execute_module(&ok, "ok", &[1.0, 2.0]).unwrap();
+        let b = crate::ga_backend::runtime::execute_module(&ok, "ok", &[1.0, 2.0]).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn new_ops_lowering_limit_and_signature_mismatch() {
+        let s = Signature::new(3, 0, 1).unwrap();
+        let ty = GaType {
+            sig: s,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let s2 = Signature::new(2, 0, 0).unwrap();
+        let ty2 = GaType {
+            sig: s2,
+            mask: BladeMask::full(2).unwrap(),
+        };
+        let f = Function::new(
+            "mismatch",
+            vec![Value(0), Value(1)],
+            vec![
+                Inst::Reverse {
+                    dst: Value(2),
+                    ty: ty2,
+                    src: Value(0),
+                },
+                Inst::GaAdd {
+                    dst: Value(3),
+                    ty,
+                    lhs: Value(2),
+                    rhs: Value(1),
+                },
+            ],
+            Some(Value(3)),
+        );
+        let err = f.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            IrError::SignatureMismatch { .. } | IrError::TypeMismatch { .. }
+        ));
+
+        let huge = Function::new(
+            "huge",
+            vec![Value(u32::MAX - 2)],
+            vec![Inst::GaAdd {
+                dst: Value(0),
+                ty,
+                lhs: Value(u32::MAX - 2),
+                rhs: Value(u32::MAX - 2),
+            }],
+            Some(Value(0)),
+        );
+        let m = Module::new(vec![huge]);
+        let err = lower_ga_ops(&m).unwrap_err();
+        assert!(matches!(err, LowerError::LimitExceeded { .. }));
     }
 }

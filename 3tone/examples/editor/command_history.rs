@@ -52,13 +52,13 @@ use crate::model::{
 use crate::rigging::RiggingState;
 
 /// Default maximum number of retained undo entries (and therefore redo entries).
-pub const MAX_HISTORY_ENTRIES: usize = 128;
+pub const MAX_HISTORY_ENTRIES: usize = 512;
 /// Maximum nesting depth for [`CommandHistory::begin_batch`].
-pub const MAX_BATCH_DEPTH: usize = 32;
+pub const MAX_BATCH_DEPTH: usize = 64;
 /// Maximum number of operations inside one open batch group.
-pub const MAX_BATCH_OPERATIONS: usize = 1024;
+pub const MAX_BATCH_OPERATIONS: usize = 4096;
 /// Maximum accepted batch label length in Unicode scalar values.
-pub const MAX_LABEL_CHARS: usize = 128;
+pub const MAX_LABEL_CHARS: usize = 256;
 
 /// Monotonic deterministic identifier of a committed history entry.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

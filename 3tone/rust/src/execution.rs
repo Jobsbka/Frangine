@@ -103,11 +103,11 @@ pub const MIN_WORKERS: usize = 1;
 /// Largest accepted worker count.
 pub const MAX_WORKERS: usize = 64;
 /// Default maximum node count per graph.
-pub const DEFAULT_MAX_GRAPH_NODES: usize = 4096;
+pub const DEFAULT_MAX_GRAPH_NODES: usize = 16_384;
 /// Default maximum connection count per graph.
-pub const DEFAULT_MAX_GRAPH_CONNECTIONS: usize = 16_384;
+pub const DEFAULT_MAX_GRAPH_CONNECTIONS: usize = 65_536;
 /// Default maximum total output value count.
-pub const DEFAULT_MAX_OUTPUT_VALUES: usize = 65_536;
+pub const DEFAULT_MAX_OUTPUT_VALUES: usize = 262_144;
 /// Upper bound for [`ExecutionLimits::max_graph_nodes`].
 pub const MAX_GRAPH_NODES_LIMIT: usize = 1_048_576;
 /// Upper bound for [`ExecutionLimits::max_graph_connections`].
@@ -1426,9 +1426,9 @@ mod tests {
     #[test]
     fn validates_execution_limits() {
         let defaults = ExecutionLimits::default();
-        assert_eq!(defaults.max_graph_nodes, 4096);
-        assert_eq!(defaults.max_graph_connections, 16_384);
-        assert_eq!(defaults.max_output_values, 65_536);
+        assert_eq!(defaults.max_graph_nodes, 16_384);
+        assert_eq!(defaults.max_graph_connections, 65_536);
+        assert_eq!(defaults.max_output_values, 262_144);
         assert_eq!(defaults.validate(), Ok(()));
 
         let mode = StepMode::FixedStep {

@@ -1,4 +1,10 @@
 //! Safe CPU backend: compact deterministic bytecode (no unsafe).
+//!
+//! The backend itself emits `3TBC` bytecode; execution is performed by the
+//! safe scalar interpreter in `ga_backend::runtime`. The runtime also provides
+//! deterministic batch and scoped-thread parallel execution of the same
+//! bytecode (see [`MAX_BATCH_ITEMS`], [`MAX_BATCH_WORKERS`]); this backend
+//! performs no SIMD vectorization (`uses_simd` is honestly `false`).
 
 use crate::ga_backend::backend::BackendError;
 use crate::ga_backend::ir::{Inst, Module};
@@ -8,6 +14,11 @@ use crate::ga_backend::lower::{lower_ga_ops, LowerError};
 pub const MAGIC: [u8; 4] = *b"3TBC";
 /// Bytecode format version.
 pub const VERSION: u16 = 1;
+
+/// Maximum number of independent input sets in one CPU batch call.
+pub const MAX_BATCH_ITEMS: usize = crate::ga_backend::runtime::MAX_BATCH_ITEMS;
+/// Maximum number of worker threads for parallel CPU batch execution.
+pub const MAX_BATCH_WORKERS: usize = crate::ga_backend::runtime::MAX_BATCH_WORKERS;
 
 /// Safe CPU backend emitting compact bytecode.
 pub struct CpuSimdBackend;

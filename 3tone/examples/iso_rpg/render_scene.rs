@@ -2349,7 +2349,7 @@ fn record_scene_commands(
         },
     )?;
     push_command(commands, DrawCommand::SetCamera { view, projection })?;
-    push_command(commands, DrawCommand::SetLighting(*lighting))?;
+    push_command(commands, DrawCommand::SetLighting(Box::new(*lighting)))?;
     record_world(commands, &resources.content, &resources.handles, game, time)?;
     record_characters(
         commands,

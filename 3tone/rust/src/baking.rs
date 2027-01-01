@@ -288,13 +288,13 @@ fn validate_rewire(
 }
 
 /// Maximum number of entries accepted by [`BakeConfig`].
-pub const MAX_BAKE_ENTRIES: usize = 4096;
+pub const MAX_BAKE_ENTRIES: usize = 16_384;
 /// Maximum size of a single source file accepted by CLI bake.
 pub const MAX_BAKE_SOURCE_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum total logical payload size accepted by CLI bake.
 pub const MAX_BAKE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a bake entry name.
-pub const MAX_BAKE_NAME_BYTES: usize = 1024;
+pub const MAX_BAKE_NAME_BYTES: usize = 4096;
 /// Maximum size of a bake config file accepted by CLI bake. This bound comfortably
 /// fits a version-1 config with [`MAX_BAKE_ENTRIES`] entries, full-length names, and
 /// realistic source paths while preventing unbounded memory use while parsing.

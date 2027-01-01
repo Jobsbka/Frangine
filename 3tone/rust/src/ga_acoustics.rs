@@ -69,21 +69,21 @@ use crate::assets::MeshAsset;
 use crate::ga::{GaError, Pga3d};
 
 /// Maximum number of triangles accepted by [`AcousticSpace::from_mesh`].
-pub const MAX_TRIANGLES: usize = 1024;
+pub const MAX_TRIANGLES: usize = 16_384;
 /// Maximum number of mesh vertices accepted by [`AcousticSpace::from_mesh`].
-pub const MAX_VERTICES: usize = 4096;
+pub const MAX_VERTICES: usize = 65_536;
 /// Maximum supported reflection order.
-pub const MAX_REFLECTIONS: u32 = 4;
+pub const MAX_REFLECTIONS: u32 = 16;
 /// Maximum accepted [`AcousticOptions::max_paths`].
-pub const MAX_PATHS_LIMIT: usize = 128;
+pub const MAX_PATHS_LIMIT: usize = 1024;
 /// Maximum accepted [`AcousticOptions::max_candidates`].
-pub const MAX_CANDIDATE_SEQUENCES: usize = 65_536;
+pub const MAX_CANDIDATE_SEQUENCES: usize = 262_144;
 /// Default reflection order in [`AcousticOptions`].
 pub const DEFAULT_MAX_REFLECTIONS: u32 = 1;
 /// Default total path limit (including direct) in [`AcousticOptions`].
-pub const DEFAULT_MAX_PATHS: usize = 16;
+pub const DEFAULT_MAX_PATHS: usize = 32;
 /// Default candidate-sequence budget in [`AcousticOptions`].
-pub const DEFAULT_MAX_CANDIDATES: usize = 4096;
+pub const DEFAULT_MAX_CANDIDATES: usize = 8192;
 /// Minimum distance used by the geometric attenuation formula.
 pub const MIN_DISTANCE: f32 = 0.1;
 /// Default speed of sound in world units per second.
@@ -1120,7 +1120,7 @@ impl AcousticSpace {
         source: &Pga3d,
         listener: &Pga3d,
     ) -> Result<Option<Vec<Pga3d>>, AcousticError> {
-        // Bounded by MAX_REFLECTIONS (<=4): use stack storage to avoid per-candidate heap allocs.
+        // Bounded by MAX_REFLECTIONS (<=16): use stack storage to avoid per-candidate heap allocs.
         let mut images: [Pga3d; (MAX_REFLECTIONS as usize) + 1] =
             [Pga3d::zero(); (MAX_REFLECTIONS as usize) + 1];
         let mut image_count = 0usize;
@@ -2053,6 +2053,25 @@ mod tests {
             AcousticSpace::from_mesh(&overflow_vertex, material),
             Err(AcousticError::NumericOverflow)
         );
+    }
+
+    #[test]
+    fn raised_limits_accept_reasonable_acoustic_config() {
+        let mesh = mesh_from_triangles(&[
+            [[-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [0.0, 0.0, 10.0]],
+            [[-10.0, 4.0, -10.0], [10.0, 4.0, -10.0], [0.0, 4.0, 10.0]],
+        ]);
+        let space = AcousticSpace::from_mesh(&mesh, AcousticMaterial::default()).unwrap();
+        let opts = AcousticOptions {
+            max_reflections: 8,
+            max_paths: 64,
+            max_candidates: 16_384,
+            ..AcousticOptions::default()
+        };
+        let first = space.trace([0.0, 1.0, 0.0], [4.0, 1.0, 2.0], opts).unwrap();
+        let second = space.trace([0.0, 1.0, 0.0], [4.0, 1.0, 2.0], opts).unwrap();
+        assert_eq!(first, second);
+        assert!(!first.paths.is_empty());
     }
 
     #[test]
