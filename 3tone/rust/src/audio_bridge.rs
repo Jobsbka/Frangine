@@ -22,6 +22,9 @@ use crate::spatial::{SpatialError, SpatialProcessor, Spatializer};
 use crate::{Graph, GraphError, Node, NodeId, Value};
 
 const AUDIO_PORT: &str = "audio";
+const MAX_BRIDGE_CHAIN_STAGES: usize = 256;
+const MAX_BRIDGE_MIXER_INPUTS: usize = 64;
+const MAX_BRIDGE_CLIP_PATH_BYTES: usize = 1024;
 
 #[derive(Debug)]
 /// Errors produced while translating a core graph into an audio graph.
@@ -152,6 +155,14 @@ fn collect_chain(graph: &Graph, root: NodeId) -> Result<Vec<NodeId>, AudioBridge
         if !visited.insert(current) {
             return Err(AudioBridgeError::NonLinearGraph(current));
         }
+        if chain.len() >= MAX_BRIDGE_CHAIN_STAGES {
+            return Err(AudioBridgeError::InvalidParameter {
+                node: current,
+                message: format!(
+                    "слишком длинная аудиоцепочка: максимум {MAX_BRIDGE_CHAIN_STAGES} стадий"
+                ),
+            });
+        }
         let node = graph
             .node(current)
             .ok_or(GraphError::UnknownNode(current))?;
@@ -189,6 +200,14 @@ fn collect_chain(graph: &Graph, root: NodeId) -> Result<Vec<NodeId>, AudioBridge
 fn mixer_inputs(graph: &Graph, id: NodeId) -> Result<Vec<NodeId>, AudioBridgeError> {
     let node = graph.node(id).ok_or(GraphError::UnknownNode(id))?;
     let declared_inputs = node.input_types().len();
+    if declared_inputs > MAX_BRIDGE_MIXER_INPUTS {
+        return Err(AudioBridgeError::InvalidParameter {
+            node: id,
+            message: format!(
+                "слишком много входов микшера: {declared_inputs} при лимите {MAX_BRIDGE_MIXER_INPUTS}"
+            ),
+        });
+    }
     let mut incoming = Vec::new();
     for connection in graph.connections() {
         if connection.destination == id {
@@ -198,6 +217,15 @@ fn mixer_inputs(graph: &Graph, id: NodeId) -> Result<Vec<NodeId>, AudioBridgeErr
     incoming.sort_by_key(|(port, _)| *port);
     if incoming.is_empty() || incoming.len() != declared_inputs {
         return Err(AudioBridgeError::InvalidPorts(id));
+    }
+    if incoming.len() > MAX_BRIDGE_MIXER_INPUTS {
+        return Err(AudioBridgeError::InvalidParameter {
+            node: id,
+            message: format!(
+                "слишком много входов микшера: {} при лимите {MAX_BRIDGE_MIXER_INPUTS}",
+                incoming.len()
+            ),
+        });
     }
     let mut sources = Vec::with_capacity(incoming.len());
     for (index, (port, source)) in incoming.iter().enumerate() {
@@ -268,6 +296,15 @@ fn build_source(id: NodeId, node: &Node) -> Result<SourceProcessor, AudioBridgeE
             let path = text(node, id, "path")?;
             if path.is_empty() {
                 return Err(invalid(id, "path must not be empty"));
+            }
+            if path.len() > MAX_BRIDGE_CLIP_PATH_BYTES {
+                return Err(invalid(
+                    id,
+                    &format!(
+                        "path is too long ({} > {MAX_BRIDGE_CLIP_PATH_BYTES} bytes)",
+                        path.len()
+                    ),
+                ));
             }
             let mut clip = AudioClipSource::from_wav(path)?;
             clip.set_loop(boolean(node, id, "looping", false)?);
@@ -1009,5 +1046,179 @@ mod tests {
             build_audio_graph(&graph, mixer, spec()),
             Err(AudioBridgeError::Audio(_))
         ));
+    }
+
+    #[test]
+    fn rejects_too_long_audio_chain() {
+        let mut graph = Graph::new();
+        let source = add_node(&mut graph, "AudioSine", true);
+        let mut previous = source;
+        // Build a chain with MAX_BRIDGE_CHAIN_STAGES effect nodes after the source:
+        // total stages become MAX_BRIDGE_CHAIN_STAGES + 1 and must be rejected.
+        for _ in 0..MAX_BRIDGE_CHAIN_STAGES {
+            let gain = add_node(&mut graph, "AudioGain", false);
+            connect(&mut graph, previous, gain);
+            previous = gain;
+        }
+        let Err(err) = build_audio_graph(&graph, previous, spec()) else {
+            panic!("expected error")
+        };
+        match err {
+            AudioBridgeError::InvalidParameter { message, .. } => {
+                assert!(message.contains("слишком длинная аудиоцепочка"));
+            }
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+
+        // Boundary: exactly MAX_BRIDGE_CHAIN_STAGES total stages (1 source + 255 gains) is allowed.
+        let mut graph = Graph::new();
+        let source = add_node(&mut graph, "AudioSine", true);
+        let mut previous = source;
+        for _ in 0..(MAX_BRIDGE_CHAIN_STAGES - 1) {
+            let gain = add_node(&mut graph, "AudioGain", false);
+            connect(&mut graph, previous, gain);
+            previous = gain;
+        }
+        let bridged = build_audio_graph(&graph, previous, spec()).unwrap();
+        assert_eq!(bridged.len(), MAX_BRIDGE_CHAIN_STAGES);
+    }
+
+    #[test]
+    fn rejects_mixer_with_too_many_inputs() {
+        let mut graph = Graph::new();
+        let inputs = MAX_BRIDGE_MIXER_INPUTS + 1;
+        let mixer = add_mixer(&mut graph, inputs);
+        for port in 0..inputs {
+            let source = add_node(&mut graph, "AudioSine", true);
+            connect_port(&mut graph, source, mixer, port as u32);
+        }
+        let Err(err) = build_audio_graph(&graph, mixer, spec()) else {
+            panic!("expected error")
+        };
+        match err {
+            AudioBridgeError::InvalidParameter { node, message } => {
+                assert_eq!(node, mixer);
+                assert!(message.contains("слишком много входов микшера"));
+            }
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_clip_path_too_long() {
+        let mut graph = Graph::new();
+        let clip = add_node(&mut graph, "AudioClip", true);
+        let long_path = "a".repeat(MAX_BRIDGE_CLIP_PATH_BYTES + 1);
+        graph
+            .node_mut(clip)
+            .unwrap()
+            .set_parameter("path", Value::Text(long_path));
+        let Err(err) = build_audio_graph(&graph, clip, spec()) else {
+            panic!("expected error")
+        };
+        match err {
+            AudioBridgeError::InvalidParameter { node, message } => {
+                assert_eq!(node, clip);
+                assert!(message.contains("path is too long"));
+            }
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_numeric_and_orientation_parameters() {
+        let mut graph = Graph::new();
+        let sine = add_node(&mut graph, "AudioSine", true);
+        graph
+            .node_mut(sine)
+            .unwrap()
+            .set_parameter("frequency", Value::Number(f64::NAN));
+        assert!(matches!(
+            build_audio_graph(&graph, sine, spec()),
+            Err(AudioBridgeError::InvalidParameter { .. })
+        ));
+
+        let mut graph = Graph::new();
+        let noise = add_node(&mut graph, "AudioWhiteNoise", true);
+        graph
+            .node_mut(noise)
+            .unwrap()
+            .set_parameter("seed", Value::Integer(-1));
+        assert!(matches!(
+            build_audio_graph(&graph, noise, spec()),
+            Err(AudioBridgeError::InvalidParameter { .. })
+        ));
+
+        let mut graph = Graph::new();
+        let sine = add_node(&mut graph, "AudioSine", true);
+        let biquad = add_node(&mut graph, "AudioBiquad", false);
+        {
+            let node = graph.node_mut(biquad).unwrap();
+            node.set_parameter("filter", Value::Text("low_pass".into()));
+            node.set_parameter("q", Value::Number(0.0));
+        }
+        connect(&mut graph, sine, biquad);
+        assert!(matches!(
+            build_audio_graph(&graph, biquad, spec()),
+            Err(AudioBridgeError::InvalidParameter { .. })
+        ));
+
+        let mut graph = Graph::new();
+        let sine = add_node(&mut graph, "AudioSine", true);
+        let spatial = add_node(&mut graph, "AudioSpatial", false);
+        graph
+            .node_mut(spatial)
+            .unwrap()
+            .set_parameter("sourcePosition", Value::Vector3([f32::NAN, 0.0, 0.0]));
+        connect(&mut graph, sine, spatial);
+        assert!(matches!(
+            build_audio_graph(&graph, spatial, spec()),
+            Err(AudioBridgeError::InvalidParameter { .. })
+        ));
+    }
+
+    #[test]
+    fn benchmark_smoke_audio_bridge_build_and_render_is_deterministic() {
+        fn run_once() -> (u64, usize) {
+            let mut graph = Graph::new();
+            let sine = add_node(&mut graph, "AudioSine", true);
+            let gain = add_node(&mut graph, "AudioGain", false);
+            let panner = add_node(&mut graph, "AudioPanner", false);
+            {
+                let node = graph.node_mut(sine).unwrap();
+                node.set_parameter("frequency", Value::Number(220.0));
+                node.set_parameter("amplitude", Value::Number(0.25));
+            }
+            graph
+                .node_mut(gain)
+                .unwrap()
+                .set_parameter("gain", Value::Number(0.5));
+            graph
+                .node_mut(panner)
+                .unwrap()
+                .set_parameter("pan", Value::Number(0.25));
+            connect(&mut graph, sine, gain);
+            connect(&mut graph, gain, panner);
+
+            let mut bridged = build_audio_graph(&graph, panner, spec()).unwrap();
+            let asset = bridged.render_to_asset(0.01).unwrap();
+            let mut checksum: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut non_zero = 0usize;
+            for (index, sample) in asset.buffer().samples().iter().enumerate() {
+                assert!(sample.is_finite());
+                if *sample != 0.0 {
+                    non_zero += 1;
+                }
+                let bits = u64::from(sample.to_bits());
+                checksum ^= bits ^ (index as u64).wrapping_mul(131);
+                checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            (checksum, non_zero)
+        }
+
+        let first = run_once();
+        let second = run_once();
+        assert!(first.1 > 0);
+        assert_eq!(first, second);
     }
 }

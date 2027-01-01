@@ -763,7 +763,10 @@ pub fn import_obj_strict(
             return Err(ObjImportError::LimitExceeded("число строк"));
         }
         let line_no = line_index + 1;
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = match raw_line.split('#').next() {
+            Some(l) => l.trim(),
+            None => "",
+        };
         if line.is_empty() {
             continue;
         }
@@ -1563,5 +1566,33 @@ f 1/1/1 2/2/1 3/3/1
         assert!(display.contains("ошибка импорта меша ассета"));
         assert!(display.contains("масштаб единиц импорта меша"));
         assert!(std::error::Error::source(&asset_error).is_some());
+    }
+
+    #[test]
+    fn mesh_import_benchmark_smoke_deterministic_fold() {
+        let obj = OPTIONS_OBJ;
+        let mut hash_accumulator = 0x1234_5678_9ABC_DEF0_u64;
+        for i in 0..100 {
+            let asset = MeshAsset::from_obj_with_options(
+                obj,
+                MeshImportOptions {
+                    source: CoordinateSystem::RightHandedZUp,
+                    unit_scale: 1.0 + (i as f32) * 1e-4,
+                    flip_v: true,
+                },
+            )
+            .unwrap();
+            for v in &asset.vertices {
+                hash_accumulator ^= u64::from(v.position[0].to_bits());
+                hash_accumulator ^= u64::from(v.position[1].to_bits());
+                hash_accumulator ^= u64::from(v.position[2].to_bits());
+                hash_accumulator ^= u64::from(v.uv[0].to_bits());
+                hash_accumulator ^= u64::from(v.uv[1].to_bits());
+            }
+            for &idx in &asset.indices {
+                hash_accumulator ^= u64::from(idx);
+            }
+        }
+        assert_ne!(hash_accumulator, 0x1234_5678_9ABC_DEF0_u64);
     }
 }

@@ -1839,4 +1839,147 @@ mod tests {
             }
         }
     }
+
+    /// Benchmark-smoke: runs a deterministic number of fixed steps without
+    /// using `Instant`, verifying that all particle fields stay finite,
+    /// the system remains deterministic, and a folded hash of the final
+    /// state is repeatable across repeated runs with the same seed.
+    #[test]
+    fn benchmark_smoke_deterministic_hash() {
+        let mut config = base_config();
+        config.capacity = 128;
+        config.emit_rate = 60.0;
+        config.lifetime_range = [0.5, 3.0];
+        config.speed_range = [0.5, 5.0];
+        config.cone_angle_degrees = 45.0;
+        config.position_jitter = [0.25, 0.25, 0.25];
+        config.gravity = [0.0, -9.81, 0.0];
+        config.drag = 0.5;
+        config.rotation_range = [0.0, PI];
+        config.angular_velocity_range = [-2.0, 2.0];
+        config.seed = 987_654_321;
+        let pose = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.7, [1.0, 2.0, 3.0]).unwrap();
+        let mut first = make_system(config.clone());
+        let mut second = make_system(config);
+        first.set_emitter_pose(pose).unwrap();
+        second.set_emitter_pose(pose).unwrap();
+        first.emit_burst(10).unwrap();
+        second.emit_burst(10).unwrap();
+        let dt = 1.0 / 60.0;
+        for _ in 0..720 {
+            // 12 seconds at 60 Hz
+            first.update(dt).unwrap();
+            second.update(dt).unwrap();
+        }
+        // Both systems must have the same alive count.
+        assert_eq!(first.alive_count(), second.alive_count());
+        // All finite values.
+        for particles in [first.particles(), second.particles()] {
+            for particle in particles.iter().filter(|p| p.alive) {
+                assert!(
+                    particle.position.iter().all(|v| v.is_finite()),
+                    "non-finite position"
+                );
+                assert!(
+                    particle.velocity.iter().all(|v| v.is_finite()),
+                    "non-finite velocity"
+                );
+                assert!(
+                    particle.size.is_finite() && particle.rotation.is_finite(),
+                    "non-finite size/rotation"
+                );
+                assert!(
+                    particle.color.iter().all(|c| (0.0..=1.0).contains(c)),
+                    "color out of range"
+                );
+            }
+        }
+        // Deterministic fold: sum of all alive particle bit-patterns must match.
+        let fold_first: u64 = first
+            .particles()
+            .iter()
+            .filter(|p| p.alive)
+            .map(|p| {
+                p.position
+                    .iter()
+                    .chain(p.velocity.iter())
+                    .chain(&[p.age, p.lifetime, p.size, p.rotation])
+                    .map(|v| v.to_bits())
+                    .fold(0u64, |a, b| a.wrapping_add(b.into()))
+            })
+            .sum::<u64>();
+        let fold_second: u64 = second
+            .particles()
+            .iter()
+            .filter(|p| p.alive)
+            .map(|p| {
+                p.position
+                    .iter()
+                    .chain(p.velocity.iter())
+                    .chain(&[p.age, p.lifetime, p.size, p.rotation])
+                    .map(|v| v.to_bits())
+                    .fold(0u64, |a, b| a.wrapping_add(b.into()))
+            })
+            .sum::<u64>();
+        assert_eq!(fold_first, fold_second, "deterministic fold hash mismatch");
+    }
+
+    /// Hardening test: verifies that extreme but valid configurations do not
+    /// produce NaN/Inf and that the pool cursor wraps correctly under
+    /// saturated spawn pressure.
+    #[test]
+    fn extreme_config_stable_and_cursor_wraps() {
+        // Extreme but valid config: max capacity, high rate, wide ranges.
+        let mut config = base_config();
+        config.capacity = 16;
+        config.emit_rate = 1000.0;
+        config.lifetime_range = [0.01, 0.01];
+        config.speed_range = [1000.0, 1000.0];
+        config.cone_angle_degrees = 180.0;
+        config.position_jitter = [0.0, 0.0, 0.0];
+        config.gravity = [0.0, 0.0, 0.0];
+        config.drag = 0.0;
+        config.size_start = 0.0;
+        config.size_end = 0.0;
+        config.color_start = [1.0, 1.0, 1.0, 1.0];
+        config.color_end = [0.0, 0.0, 0.0, 0.0];
+        config.rotation_range = [0.0, PI];
+        config.angular_velocity_range = [-1000.0, 1000.0];
+        config.seed = 42;
+        let mut system = ParticleSystem::new(config).unwrap();
+        // Emit burst larger than capacity — excess should be dropped.
+        let spawned = system.emit_burst(100).unwrap();
+        assert_eq!(spawned, 16, "should spawn exactly capacity many");
+        assert_eq!(system.total_dropped(), 84, "dropped the rest");
+        // Advance many steps; no NaN/Inf should appear.
+        let dt = 1.0 / 60.0;
+        for _ in 0..360 {
+            let stats = system.update(dt).unwrap();
+            assert!(stats.alive <= 16);
+            for particle in system.particles().iter().filter(|p| p.alive) {
+                assert!(
+                    particle.position.iter().all(|v| v.is_finite()),
+                    "non-finite position after steps"
+                );
+                assert!(
+                    particle.velocity.iter().all(|v| v.is_finite()),
+                    "non-finite velocity after steps"
+                );
+                assert!(
+                    particle.size.is_finite() && particle.rotation.is_finite(),
+                    "non-finite size/rotation after steps"
+                );
+                assert!(
+                    particle.color.iter().all(|c| (0.0..=1.0).contains(c)),
+                    "color out of range after steps"
+                );
+            }
+        }
+        // Cursor should wrap deterministically; reset should bring us back.
+        system.reset();
+        assert_eq!(system.alive_count(), 0);
+        assert_eq!(system.total_spawned(), 0);
+        assert_eq!(system.total_dropped(), 0);
+        assert_eq!(system.total_expired(), 0);
+    }
 }

@@ -1729,10 +1729,9 @@ impl NodeEditor {
     ///
     /// The list contains, in draw order: canvas grid lines, link curves colored by
     /// source port type, node bodies with title bars and typed port markers, the
-    /// marquee rectangle, the active link-drag preview, and a bottom-right minimap
-    /// when the viewport is large enough. Text labels are not rasterized; callers
-    /// draw titles and port names over this list using [`NodeEditor::node_screen_rect`]
-    /// and [`NodeEditor::port_screen_position`].
+    /// marquee rectangle, and the active link-drag preview. Text labels are not
+    /// rasterized; callers draw titles and port names over this list using
+    /// [`NodeEditor::node_screen_rect`] and [`NodeEditor::port_screen_position`].
     ///
     /// # Errors
     /// Returns [`EditorError::NonFinite`] or [`EditorError::InvalidSize`] for an
@@ -1852,7 +1851,7 @@ impl NodeEditor {
     fn draw_overlays(
         &self,
         list: &mut UiDrawList,
-        viewport: Rect,
+        _viewport: Rect,
         offset: Vec2,
         ppp: f32,
     ) -> Result<(), EditorError> {
@@ -1882,32 +1881,6 @@ impl NodeEditor {
                     ppp,
                     port_type_color(data_type),
                 )?;
-            }
-        }
-
-        let minimap_width = (viewport.width() * 0.22).clamp(90.0, 160.0);
-        let minimap_height = minimap_width * 0.62;
-        if viewport.width() >= 220.0 && viewport.height() >= 160.0 {
-            let margin = 10.0;
-            let mapping = Rect::new(
-                Vec2::new(
-                    viewport.max.x - margin - minimap_width,
-                    viewport.max.y - margin - minimap_height,
-                ),
-                Vec2::new(viewport.max.x - margin, viewport.max.y - margin),
-            )
-            .map_err(map_ui_error)?;
-            push_rect(list, mapping, ppp, Color::new(14, 18, 24, 214))?;
-            push_outline(list, mapping, 1.0, ppp, Color::new(72, 82, 98, 255))?;
-            if let Ok(nodes) = self.minimap(mapping) {
-                for projected in nodes {
-                    let color = if self.selected_nodes.contains(&projected.node) {
-                        Color::new(110, 176, 255, 255)
-                    } else {
-                        Color::new(132, 148, 170, 255)
-                    };
-                    push_rect(list, projected.rect, ppp, color)?;
-                }
             }
         }
         Ok(())
@@ -3696,7 +3669,7 @@ mod draw_list_tests {
     }
 
     #[test]
-    fn build_draw_list_renders_marquee_link_drag_and_minimap_without_panicking() {
+    fn build_draw_list_renders_marquee_and_link_drag_without_panicking() {
         let mut editor = sample_editor();
         let viewport = Rect::new(Vec2::new(10.0, 20.0), Vec2::new(650.0, 440.0)).unwrap();
         let baseline = editor.build_draw_list(viewport, 1.0).unwrap();

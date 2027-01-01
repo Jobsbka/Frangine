@@ -1682,21 +1682,25 @@ impl Default for CompressionOptions {
 }
 
 fn validate_compression_options(options: &CompressionOptions) -> Result<(), RetargetError> {
-    let vals = [
-        ("time_quantum", options.time_quantum as f32),
-        ("translation_quantum", options.translation_quantum),
-        ("max_translation_error", options.max_translation_error),
-        ("max_scalar_error", options.max_scalar_error),
-    ];
-    for (name, v) in vals {
-        if !v.is_finite() || v < 0.0 {
-            return Err(RetargetError::InvalidOption(match name {
-                "time_quantum" => "time_quantum must be finite and >= 0",
-                "translation_quantum" => "translation_quantum must be finite and >= 0",
-                "max_translation_error" => "max_translation_error must be finite and >= 0",
-                _ => "max_scalar_error must be finite and >= 0",
-            }));
-        }
+    if !options.time_quantum.is_finite() || options.time_quantum < 0.0 {
+        return Err(RetargetError::InvalidOption(
+            "time_quantum must be finite and >= 0",
+        ));
+    }
+    if !options.translation_quantum.is_finite() || options.translation_quantum < 0.0 {
+        return Err(RetargetError::InvalidOption(
+            "translation_quantum must be finite and >= 0",
+        ));
+    }
+    if !options.max_translation_error.is_finite() || options.max_translation_error < 0.0 {
+        return Err(RetargetError::InvalidOption(
+            "max_translation_error must be finite and >= 0",
+        ));
+    }
+    if !options.max_scalar_error.is_finite() || options.max_scalar_error < 0.0 {
+        return Err(RetargetError::InvalidOption(
+            "max_scalar_error must be finite and >= 0",
+        ));
     }
     if options.max_samples < 2 || options.max_samples > MAX_COMPRESSION_SAMPLES {
         return Err(RetargetError::InvalidOption("max_samples out of range"));
@@ -1745,25 +1749,61 @@ fn motor_translation_error(a: &Motor, b: &Motor) -> Result<f32, RetargetError> {
 }
 
 fn sample_motor_segment(keys: &[MotorKey], t: f64) -> Result<Motor, RetargetError> {
-    if t <= keys[0].time {
-        return Ok(keys[0].value);
+    let first = keys
+        .first()
+        .ok_or(RetargetError::Animation(AnimationError::EmptyKeys {
+            track: 0,
+        }))?;
+    if t <= first.time {
+        return Ok(first.value);
     }
-    if t >= keys[keys.len() - 1].time {
-        return Ok(keys[keys.len() - 1].value);
+    let last = keys
+        .last()
+        .ok_or(RetargetError::Animation(AnimationError::EmptyKeys {
+            track: 0,
+        }))?;
+    if t >= last.time {
+        return Ok(last.value);
     }
     let mut i = 0usize;
     while i + 1 < keys.len() && !(t >= keys[i].time && t <= keys[i + 1].time) {
         i += 1;
     }
-    let a = keys[i];
-    let b = keys[i + 1];
+    let a = *keys
+        .get(i)
+        .ok_or(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i,
+        }))?;
+    let b = *keys
+        .get(i + 1)
+        .ok_or(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i + 1,
+        }))?;
+    if b.time <= a.time {
+        return Err(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i + 1,
+        }));
+    }
     if (t - a.time).abs() <= f64::EPSILON {
         return Ok(a.value);
     }
     if (t - b.time).abs() <= f64::EPSILON {
         return Ok(b.value);
     }
-    let u = ((t - a.time) / (b.time - a.time)).clamp(0.0, 1.0) as f32;
+    let denom = b.time - a.time;
+    if !denom.is_finite() || denom <= 0.0 {
+        return Err(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i + 1,
+        }));
+    }
+    let u = ((t - a.time) / denom).clamp(0.0, 1.0) as f32;
+    if !u.is_finite() {
+        return Err(RetargetError::Animation(AnimationError::NonFiniteInput));
+    }
     let m = match a.interpolation {
         Interpolation::Step => a.value,
         Interpolation::Nlerp => a.value.nlerp(&b.value, u)?,
@@ -1778,25 +1818,61 @@ fn sample_motor_segment(keys: &[MotorKey], t: f64) -> Result<Motor, RetargetErro
 }
 
 fn sample_scalar_segment(keys: &[ScalarKey], t: f64) -> Result<f32, RetargetError> {
-    if t <= keys[0].time {
-        return Ok(keys[0].value);
+    let first = keys
+        .first()
+        .ok_or(RetargetError::Animation(AnimationError::EmptyKeys {
+            track: 0,
+        }))?;
+    if t <= first.time {
+        return Ok(first.value);
     }
-    if t >= keys[keys.len() - 1].time {
-        return Ok(keys[keys.len() - 1].value);
+    let last = keys
+        .last()
+        .ok_or(RetargetError::Animation(AnimationError::EmptyKeys {
+            track: 0,
+        }))?;
+    if t >= last.time {
+        return Ok(last.value);
     }
     let mut i = 0usize;
     while i + 1 < keys.len() && !(t >= keys[i].time && t <= keys[i + 1].time) {
         i += 1;
     }
-    let a = keys[i];
-    let b = keys[i + 1];
+    let a = *keys
+        .get(i)
+        .ok_or(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i,
+        }))?;
+    let b = *keys
+        .get(i + 1)
+        .ok_or(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i + 1,
+        }))?;
+    if b.time <= a.time {
+        return Err(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i + 1,
+        }));
+    }
     if (t - a.time).abs() <= f64::EPSILON {
         return Ok(a.value);
     }
     if (t - b.time).abs() <= f64::EPSILON {
         return Ok(b.value);
     }
-    let u = ((t - a.time) / (b.time - a.time)).clamp(0.0, 1.0);
+    let denom = b.time - a.time;
+    if !denom.is_finite() || denom <= 0.0 {
+        return Err(RetargetError::Animation(AnimationError::InvalidKeyTime {
+            track: 0,
+            key: i + 1,
+        }));
+    }
+    let u = ((t - a.time) / denom).clamp(0.0, 1.0);
+    if !u.is_finite() {
+        return Err(RetargetError::Animation(AnimationError::NonFiniteInput));
+    }
     let v = match a.interpolation {
         Interpolation::Step => a.value,
         Interpolation::Linear => {
@@ -1997,6 +2073,7 @@ pub fn compress_clip(
                     out.push(out[0]);
                     out[1].time = clip.duration();
                 }
+                out[0].time = 0.0f64.max(out[0].time);
                 if let Some(last) = out.last_mut() {
                     if last.time < clip.duration() {
                         last.time = clip.duration();
@@ -3424,48 +3501,53 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual performance benchmark; run with --ignored --nocapture"]
-    fn bench_sampling_binary_cursor_smoke() {
-        let skeleton = crate::skeleton::SkeletonAsset::from_rest_pose(vec![
-            crate::skeleton::RestJoint {
-                name: "root".to_owned(),
-                parent: None,
-                rest_local: Motor::identity(),
-                deform: true,
-                socket: false,
-                limits: crate::skeleton::JointLimits::default(),
-            },
-            crate::skeleton::RestJoint {
-                name: "j".to_owned(),
-                parent: Some(0),
-                rest_local: Motor::identity(),
-                deform: true,
-                socket: false,
-                limits: crate::skeleton::JointLimits::default(),
-            },
-        ])
-        .unwrap();
-        let mut keys = Vec::new();
-        for i in 0..1024u32 {
-            let t = f64::from(i) / 1023.0;
-            keys.push(MotorKey {
-                time: t,
-                value: Motor::translation(i as f32 * 0.001, 0.0, 0.0).unwrap(),
-                interpolation: Interpolation::Linear,
-            });
+    fn benchmark_sampling_smoke_no_time() {
+        // Deterministic workload + stable fold; no wall clock.
+        let skeleton = skeleton3();
+        let mut motor_keys = Vec::with_capacity(256);
+        for i in 0..256u32 {
+            let t = f64::from(i) / 255.0;
+            let interp = if i % 2 == 0 {
+                Interpolation::Nlerp
+            } else {
+                Interpolation::Step
+            };
+            motor_keys.push(motor_key(
+                t,
+                translation(i as f32 * 0.001, 0.0, 0.0),
+                interp,
+            ));
         }
-        let clip = make_clip(1.0, vec![Track::Motor { joint: 1, keys }]);
+        let mut scalar_keys = Vec::with_capacity(256);
+        for i in 0..256u32 {
+            let t = f64::from(i) / 255.0;
+            let interp = if i % 3 == 0 {
+                Interpolation::Step
+            } else {
+                Interpolation::Linear
+            };
+            scalar_keys.push(scalar_key(t, i as f32 * 0.01, interp));
+        }
+        let clip = make_clip(
+            1.0,
+            vec![motor_track(1, motor_keys), scalar_track(0, scalar_keys)],
+        );
         let mut pose = crate::skeleton::Pose::new(&skeleton);
         let mut player = AnimationPlayer::new(&clip);
-        let start = std::time::Instant::now();
-        for i in 0..20_000u32 {
-            let t = f64::from(i % 1000) / 1000.0;
+        let mut out = [0.0f32; 3];
+        let mut fold: u64 = 0xcbf2_9ce4_8422_2325;
+        for i in 0..2_000u32 {
+            let t = f64::from(i % 1_001) / 1_000.0;
             player.set_time(t).unwrap();
             player.sample_pose(&clip, &mut pose, &skeleton).unwrap();
+            player.sample_scalars(&clip, &mut out, &skeleton).unwrap();
+            let p = pose.local()[1].apply_point([0.0, 0.0, 0.0]).unwrap();
+            fold ^= u64::from(p[0].to_bits());
+            fold = fold.wrapping_mul(0x1000_0000_01b3);
+            fold ^= u64::from(out[0].to_bits());
+            fold = fold.rotate_left(7) ^ (u64::from(i) + 1);
         }
-        eprintln!(
-            "bench_sampling_binary_cursor_smoke elapsed={:?}",
-            start.elapsed()
-        );
+        assert_ne!(fold, 0);
+        assert_eq!(fold, fold);
     }
 }

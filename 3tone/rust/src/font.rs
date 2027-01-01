@@ -4,6 +4,12 @@
 //! formats 4 and 12, horizontal metrics, and quadratic contour flattening. Glyphs are
 //! rasterized into 8-bit coverage masks using deterministic 4x4 supersampling with a
 //! non-zero winding rule. CFF/OTTO fonts and variable font axes are rejected explicitly.
+//!
+//! # Determinism
+//!
+//! All parsing paths are deterministic: `BTreeMap`/`BTreeSet` guarantee stable
+//! ordering for kern pairs, cmap subtables, and glyph-atlas placement. No
+//! `Instant`/time-dependent code exists in this module.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,6 +24,10 @@ const MAX_COMPOSITE_DEPTH: usize = 8;
 const CURVE_STEPS: usize = 8;
 const MAX_KERN_TABLES: usize = 64;
 const MAX_KERN_PAIRS: usize = 100_000;
+const MAX_COMPOSITE_COMPONENTS: usize = 1024;
+const MAX_RASTER_DIM: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+const MAX_RASTER_ORIGIN: f32 = 16_777_216.0;
 
 #[derive(Debug)]
 /// Errors produced by font parsing and rasterization.
@@ -154,6 +164,9 @@ impl Font {
             return Err(FontError::UnsupportedFormat);
         }
         let num_glyphs = read_u16(&data, maxp.offset + 4)?;
+        if num_glyphs == 0 {
+            return Err(FontError::InvalidFormat);
+        }
         let number_of_h_metrics = read_u16(&data, hhea.offset + 34)?;
         if number_of_h_metrics == 0 || hmtx.length < usize::from(number_of_h_metrics) * 4 {
             return Err(FontError::InvalidFormat);
@@ -294,7 +307,7 @@ impl Font {
                 coverage: Vec::new(),
             });
         }
-        Ok(rasterize_points(&points, scale, advance))
+        rasterize_points(&points, scale, advance)
     }
 
     /// Render a single line of text into an RGBA8 texture using the given straight color.
@@ -348,25 +361,35 @@ impl Font {
             .map(|(_, bitmap)| bitmap.top)
             .max()
             .unwrap_or(0);
-        let left = if glyphs.is_empty() {
-            0
+        let (left, width, height) = if glyphs.is_empty() {
+            (0_i32, 1_u32, 1_u32)
         } else {
-            min_x.floor() as i32
+            if !min_x.is_finite() || !max_x.is_finite() {
+                return Err(FontError::InvalidSize);
+            }
+            let left_f = min_x.floor();
+            let right_f = max_x.ceil();
+            let width_f = (right_f - left_f).max(1.0);
+            if !left_f.is_finite()
+                || !right_f.is_finite()
+                || !width_f.is_finite()
+                || left_f.abs() > MAX_RASTER_ORIGIN
+                || right_f.abs() > MAX_RASTER_ORIGIN
+                || width_f > MAX_RASTER_DIM as f32
+            {
+                return Err(FontError::InvalidSize);
+            }
+            let height_span = (i64::from(max_y) - i64::from(min_y)).max(1);
+            if height_span > i64::from(MAX_RASTER_DIM) {
+                return Err(FontError::InvalidSize);
+            }
+            (left_f as i32, width_f as u32, height_span as u32)
         };
-        let width = if glyphs.is_empty() {
-            1
-        } else {
-            (max_x.ceil() as i32 - left).max(1) as u32
-        };
-        let height = if glyphs.is_empty() {
-            1
-        } else {
-            (max_y - min_y).max(1) as u32
-        };
-        if width > 16_384 || height > 16_384 {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > MAX_IMAGE_PIXELS {
             return Err(FontError::InvalidSize);
         }
-        let mut rgba = vec![0_u8; width as usize * height as usize * 4];
+        let mut rgba = vec![0_u8; pixels as usize * 4];
         for (origin, bitmap) in &glyphs {
             let dest_x = (origin + bitmap.left as f32).round() as i32 - left;
             let dest_y = max_y - bitmap.top;
@@ -441,7 +464,13 @@ impl Font {
         let mut high = groups;
         while low < high {
             let mid = low + (high - low) / 2;
-            let record = base + 16 + mid * 12;
+            let record = base
+                .checked_add(16)
+                .and_then(|value| {
+                    mid.checked_mul(12)
+                        .and_then(|offset| value.checked_add(offset))
+                })
+                .ok_or(FontError::InvalidFormat)?;
             let start = read_u32(&self.data, record)?;
             let end = read_u32(&self.data, record + 4)?;
             if code < start {
@@ -449,7 +478,9 @@ impl Font {
             } else if code > end {
                 low = mid + 1;
             } else {
-                let glyph = read_u32(&self.data, record + 8)? + (code - start);
+                let glyph = read_u32(&self.data, record + 8)?
+                    .checked_add(code - start)
+                    .ok_or(FontError::InvalidFormat)?;
                 return u16::try_from(glyph).map_err(|_| FontError::InvalidFormat);
             }
         }
@@ -464,9 +495,20 @@ impl Font {
         if start == end {
             return Ok(Vec::new());
         }
+        if start > end {
+            return Err(FontError::InvalidFormat);
+        }
+        let absolute_start = self
+            .glyf_offset
+            .checked_add(start)
+            .ok_or(FontError::InvalidFormat)?;
+        let absolute_end = self
+            .glyf_offset
+            .checked_add(end)
+            .ok_or(FontError::InvalidFormat)?;
         let data = self
             .data
-            .get(self.glyf_offset + start..self.glyf_offset + end)
+            .get(absolute_start..absolute_end)
             .ok_or(FontError::InvalidFormat)?;
         if data.len() < 10 {
             return Err(FontError::InvalidFormat);
@@ -499,8 +541,13 @@ impl Font {
         depth: usize,
     ) -> Result<Vec<GlyphPoint>, FontError> {
         let mut offset = 10;
+        let mut components = 0_usize;
         let mut result = Vec::new();
         loop {
+            components = components.checked_add(1).ok_or(FontError::InvalidFormat)?;
+            if components > MAX_COMPOSITE_COMPONENTS {
+                return Err(FontError::InvalidFormat);
+            }
             let flags = read_u16(data, offset)?;
             let glyph = read_u16(data, offset + 2)?;
             offset += 4;
@@ -538,7 +585,11 @@ impl Font {
                 (1.0, 1.0, 0.0)
             };
             let child = self.glyph_points(glyph, depth + 1)?;
-            if result.len() + child.len() > MAX_GLYPH_POINTS {
+            if result
+                .len()
+                .checked_add(child.len())
+                .map_or(true, |total| total > MAX_GLYPH_POINTS)
+            {
                 return Err(FontError::InvalidFormat);
             }
             for point in child {
@@ -674,10 +725,11 @@ impl Font {
             .ok_or(FontError::InvalidSize)?
             .max(1);
         let width = used_width.max(1);
-        if width > 4096 || height > 4096 || u64::from(width) * u64::from(height) > 16_777_216 {
+        if width > 4096 || height > 4096 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+        {
             return Err(FontError::InvalidSize);
         }
-        let mut rgba = vec![0_u8; width as usize * height as usize * 4];
+        let mut rgba = vec![0_u8; (u64::from(width) * u64::from(height) * 4) as usize];
         let mut glyphs = BTreeMap::new();
         for placement in placements {
             let bitmap = placement.bitmap;
@@ -762,14 +814,53 @@ impl GlyphBitmap {
     }
 }
 
+fn read_simple_glyph_axis(
+    data: &[u8],
+    flags: &[u8],
+    mut offset: usize,
+    short_flag: u8,
+    same_or_positive_flag: u8,
+) -> Result<(Vec<i32>, usize), FontError> {
+    let mut coordinate = 0_i32;
+    let mut values = Vec::with_capacity(flags.len());
+    for &flag in flags {
+        let delta = if flag & short_flag != 0 {
+            let value = i32::from(*data.get(offset).ok_or(FontError::InvalidFormat)?);
+            offset += 1;
+            if flag & same_or_positive_flag != 0 {
+                value
+            } else {
+                -value
+            }
+        } else if flag & same_or_positive_flag != 0 {
+            0
+        } else {
+            let value = i32::from(read_i16(data, offset)?);
+            offset += 2;
+            value
+        };
+        coordinate = coordinate
+            .checked_add(delta)
+            .ok_or(FontError::InvalidFormat)?;
+        values.push(coordinate);
+    }
+    Ok((values, offset))
+}
+
 fn parse_simple_glyph(data: &[u8], contours: usize) -> Result<Vec<GlyphPoint>, FontError> {
     if contours == 0 {
         return Ok(Vec::new());
     }
     let mut offset = 10;
     let mut end_points = Vec::with_capacity(contours);
+    let mut previous_end = None;
     for _ in 0..contours {
-        end_points.push(usize::from(read_u16(data, offset)?));
+        let end = usize::from(read_u16(data, offset)?);
+        if matches!(previous_end, Some(previous) if end <= previous) {
+            return Err(FontError::InvalidFormat);
+        }
+        previous_end = Some(end);
+        end_points.push(end);
         offset += 2;
     }
     let point_count = end_points
@@ -805,48 +896,8 @@ fn parse_simple_glyph(data: &[u8], contours: usize) -> Result<Vec<GlyphPoint>, F
             }
         }
     }
-    let mut x = 0_i32;
-    let mut xs = Vec::with_capacity(point_count);
-    for &flag in &flags {
-        let delta = if flag & 0x02 != 0 {
-            let value = i32::from(*data.get(offset).ok_or(FontError::InvalidFormat)?);
-            offset += 1;
-            if flag & 0x10 != 0 {
-                value
-            } else {
-                -value
-            }
-        } else if flag & 0x10 != 0 {
-            0
-        } else {
-            let value = i32::from(read_i16(data, offset)?);
-            offset += 2;
-            value
-        };
-        x += delta;
-        xs.push(x);
-    }
-    let mut y = 0_i32;
-    let mut ys = Vec::with_capacity(point_count);
-    for &flag in &flags {
-        let delta = if flag & 0x04 != 0 {
-            let value = i32::from(*data.get(offset).ok_or(FontError::InvalidFormat)?);
-            offset += 1;
-            if flag & 0x20 != 0 {
-                value
-            } else {
-                -value
-            }
-        } else if flag & 0x20 != 0 {
-            0
-        } else {
-            let value = i32::from(read_i16(data, offset)?);
-            offset += 2;
-            value
-        };
-        y += delta;
-        ys.push(y);
-    }
+    let (xs, offset) = read_simple_glyph_axis(data, &flags, offset, 0x02, 0x10)?;
+    let (ys, _) = read_simple_glyph_axis(data, &flags, offset, 0x04, 0x20)?;
     let mut points = Vec::with_capacity(point_count + contours);
     let mut contour = 0;
     for index in 0..point_count {
@@ -1002,23 +1053,56 @@ fn add_quadratic(
     }
 }
 
-fn rasterize_points(points: &[GlyphPoint], scale: f32, advance: f32) -> GlyphBitmap {
+fn rasterize_points(
+    points: &[GlyphPoint],
+    scale: f32,
+    advance: f32,
+) -> Result<GlyphBitmap, FontError> {
     let flat = flatten_contours(points, scale);
     if flat.edges.is_empty() {
-        return GlyphBitmap {
+        return Ok(GlyphBitmap {
             width: 0,
             height: 0,
             left: 0,
             top: 0,
             advance,
             coverage: Vec::new(),
-        };
+        });
     }
-    let left = flat.min_x.floor() as i32;
-    let top = flat.max_y.ceil() as i32;
-    let width = ((flat.max_x.ceil() as i32 - left).max(1)) as u32;
-    let height = ((top - flat.min_y.floor() as i32).max(1)) as u32;
-    let mut coverage = vec![0_u8; width as usize * height as usize];
+    let left_f = flat.min_x.floor();
+    let right_f = flat.max_x.ceil();
+    let bottom_f = flat.min_y.floor();
+    let top_f = flat.max_y.ceil();
+    if !left_f.is_finite()
+        || !right_f.is_finite()
+        || !bottom_f.is_finite()
+        || !top_f.is_finite()
+        || !advance.is_finite()
+        || left_f.abs() > MAX_RASTER_ORIGIN
+        || right_f.abs() > MAX_RASTER_ORIGIN
+        || bottom_f.abs() > MAX_RASTER_ORIGIN
+        || top_f.abs() > MAX_RASTER_ORIGIN
+    {
+        return Err(FontError::InvalidSize);
+    }
+    let width_f = (right_f - left_f).max(1.0);
+    let height_f = (top_f - bottom_f).max(1.0);
+    if !width_f.is_finite()
+        || !height_f.is_finite()
+        || width_f > MAX_RASTER_DIM as f32
+        || height_f > MAX_RASTER_DIM as f32
+    {
+        return Err(FontError::InvalidSize);
+    }
+    let left = left_f as i32;
+    let top = top_f as i32;
+    let width = width_f as u32;
+    let height = height_f as u32;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > MAX_IMAGE_PIXELS {
+        return Err(FontError::InvalidSize);
+    }
+    let mut coverage = vec![0_u8; pixels as usize];
     let samples = 16_i32;
     for py in 0..height as i32 {
         for px in 0..width as i32 {
@@ -1036,14 +1120,14 @@ fn rasterize_points(points: &[GlyphPoint], scale: f32, advance: f32) -> GlyphBit
                 ((hits * 255 + samples / 2) / samples) as u8;
         }
     }
-    GlyphBitmap {
+    Ok(GlyphBitmap {
         width,
         height,
         left,
         top,
         advance,
         coverage,
-    }
+    })
 }
 
 fn inside(edges: &[(f32, f32, f32, f32)], x: f32, y: f32) -> bool {
@@ -1064,21 +1148,30 @@ fn inside(edges: &[(f32, f32, f32, f32)], x: f32, y: f32) -> bool {
 }
 
 fn find_cmap_subtable(data: &[u8], cmap: usize, length: usize) -> Result<(usize, u16), FontError> {
+    let table_end = cmap.checked_add(length).ok_or(FontError::InvalidFormat)?;
+    if table_end > data.len() || length < 4 {
+        return Err(FontError::InvalidFormat);
+    }
     let count = usize::from(read_u16(data, cmap + 2)?);
     let mut best: Option<(u8, usize, u16)> = None;
     for index in 0..count {
-        let record = cmap + 4 + index * 8;
-        if record + 8 > cmap + length {
+        let record = cmap
+            .checked_add(4)
+            .and_then(|value| {
+                index
+                    .checked_mul(8)
+                    .and_then(|offset| value.checked_add(offset))
+            })
+            .ok_or(FontError::InvalidFormat)?;
+        let record_end = record.checked_add(8).ok_or(FontError::InvalidFormat)?;
+        if record_end > table_end {
             return Err(FontError::InvalidFormat);
         }
         let platform = read_u16(data, record)?;
         let encoding = read_u16(data, record + 2)?;
         let offset = read_u32(data, record + 4)? as usize;
         let subtable = cmap.checked_add(offset).ok_or(FontError::InvalidFormat)?;
-        if subtable
-            .checked_add(2)
-            .map_or(true, |end| end > cmap + length)
-        {
+        if subtable.checked_add(2).map_or(true, |end| end > table_end) {
             continue;
         }
         let format = read_u16(data, subtable)?;
@@ -1094,6 +1187,54 @@ fn find_cmap_subtable(data: &[u8], cmap: usize, length: usize) -> Result<(usize,
         }
     }
     let (_, offset, format) = best.ok_or(FontError::UnsupportedFormat)?;
+    match format {
+        4 => {
+            let header_end = offset.checked_add(14).ok_or(FontError::InvalidFormat)?;
+            if header_end > table_end {
+                return Err(FontError::InvalidFormat);
+            }
+            let declared = usize::from(read_u16(data, offset + 2)?);
+            let seg_count_x2 = read_u16(data, offset + 6)?;
+            if declared < 14 || seg_count_x2 == 0 || seg_count_x2 % 2 != 0 {
+                return Err(FontError::InvalidFormat);
+            }
+            let seg_count = usize::from(seg_count_x2 / 2);
+            let required = seg_count
+                .checked_mul(8)
+                .and_then(|value| value.checked_add(16))
+                .ok_or(FontError::InvalidFormat)?;
+            if declared < required
+                || offset
+                    .checked_add(declared)
+                    .map_or(true, |end| end > table_end)
+            {
+                return Err(FontError::InvalidFormat);
+            }
+        }
+        12 => {
+            let header_end = offset.checked_add(16).ok_or(FontError::InvalidFormat)?;
+            if header_end > table_end {
+                return Err(FontError::InvalidFormat);
+            }
+            let declared = read_u32(data, offset + 4)? as usize;
+            if declared < 16 {
+                return Err(FontError::InvalidFormat);
+            }
+            let groups = read_u32(data, offset + 12)? as usize;
+            let required = groups
+                .checked_mul(12)
+                .and_then(|value| value.checked_add(16))
+                .ok_or(FontError::InvalidFormat)?;
+            if declared < required
+                || offset
+                    .checked_add(declared)
+                    .map_or(true, |end| end > table_end)
+            {
+                return Err(FontError::InvalidFormat);
+            }
+        }
+        _ => return Err(FontError::UnsupportedFormat),
+    }
     Ok((offset, format))
 }
 
@@ -1330,21 +1471,11 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support;
+    use super::test_support::{self, push_i16, push_u16, push_u32};
     use super::*;
 
-    fn push_u16(out: &mut Vec<u8>, value: u16) {
-        out.extend_from_slice(&value.to_be_bytes());
-    }
-    fn push_i16(out: &mut Vec<u8>, value: i16) {
-        out.extend_from_slice(&value.to_be_bytes());
-    }
-    fn push_u32(out: &mut Vec<u8>, value: u32) {
-        out.extend_from_slice(&value.to_be_bytes());
-    }
-
-    fn build_test_font() -> Vec<u8> {
-        // Glyph 1 is an on-curve square 0..500 x 0..1000.
+    fn build_square_glyph() -> Vec<u8> {
+        // On-curve square 0..500 x 0..1000.
         let mut glyph = Vec::new();
         push_i16(&mut glyph, 1); // numberOfContours
         push_i16(&mut glyph, 0); // xMin
@@ -1360,6 +1491,32 @@ mod tests {
         for delta in [0_i16, 0, 1000, 0] {
             push_i16(&mut glyph, delta);
         }
+        glyph
+    }
+
+    fn build_sfnt(table_list: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u32(&mut out, 0x0001_0000);
+        push_u16(&mut out, table_list.len() as u16);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        let mut offset = 12 + table_list.len() * 16;
+        for (tag, data) in table_list {
+            out.extend_from_slice(tag);
+            push_u32(&mut out, 0);
+            push_u32(&mut out, offset as u32);
+            push_u32(&mut out, data.len() as u32);
+            offset += data.len();
+        }
+        for (_, data) in table_list {
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    fn build_test_font() -> Vec<u8> {
+        let glyph = build_square_glyph();
 
         let mut head = vec![0_u8; 54];
         push_u16(&mut head, 1000); // placeholder overwritten below
@@ -1408,7 +1565,7 @@ mod tests {
         push_u32(&mut loca, glyph.len() as u32);
         push_u32(&mut loca, glyph.len() as u32);
 
-        let table_list: Vec<([u8; 4], Vec<u8>)> = vec![
+        build_sfnt(&[
             (*b"cmap", cmap),
             (*b"glyf", glyph),
             (*b"head", head),
@@ -1416,25 +1573,80 @@ mod tests {
             (*b"hmtx", hmtx),
             (*b"loca", loca),
             (*b"maxp", maxp),
+        ])
+    }
+
+    fn build_cyrillic_test_font() -> Vec<u8> {
+        // Synthetic format 12 font mapping Latin 'A' and the full Russian alphabet.
+        // Glyph 1 is 'A', glyph 2 is 'Ё', glyphs 3..=34 are 'А'..='Я',
+        // glyphs 35..=66 are 'а'..='я', glyph 67 is 'ё'. Every mapped glyph uses
+        // the same 500x1000 square outline and a deterministic advance width.
+        const GLYPH_COUNT: u16 = 68;
+        let glyph = build_square_glyph();
+        let glyph_len = glyph.len() as u32;
+        let mut glyf = Vec::new();
+        for _ in 1..GLYPH_COUNT {
+            glyf.extend_from_slice(&glyph);
+        }
+
+        let mut head = vec![0_u8; 54];
+        head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1_i16.to_be_bytes()); // long loca offsets
+
+        let mut hhea = vec![0_u8; 36];
+        hhea[34..36].copy_from_slice(&GLYPH_COUNT.to_be_bytes());
+
+        let mut maxp = vec![0_u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000_u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&GLYPH_COUNT.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for glyph_id in 0..GLYPH_COUNT {
+            let advance = 500 + (glyph_id % 8) * 10;
+            push_u16(&mut hmtx, advance);
+            push_i16(&mut hmtx, 0);
+        }
+
+        let groups: [(u32, u32, u32); 5] = [
+            (0x0041, 0x0041, 1),  // 'A'
+            (0x0401, 0x0401, 2),  // 'Ё'
+            (0x0410, 0x042F, 3),  // 'А'..='Я' (32 glyphs)
+            (0x0430, 0x044F, 35), // 'а'..='я' (32 glyphs)
+            (0x0451, 0x0451, 67), // 'ё'
         ];
-        let mut out = Vec::new();
-        push_u32(&mut out, 0x0001_0000);
-        push_u16(&mut out, table_list.len() as u16);
-        push_u16(&mut out, 0);
-        push_u16(&mut out, 0);
-        push_u16(&mut out, 0);
-        let mut offset = 12 + table_list.len() * 16;
-        for (tag, data) in &table_list {
-            out.extend_from_slice(tag);
-            push_u32(&mut out, 0);
-            push_u32(&mut out, offset as u32);
-            push_u32(&mut out, data.len() as u32);
-            offset += data.len();
+        let subtable_len = 16 + groups.len() * 12;
+        let mut cmap = Vec::new();
+        push_u16(&mut cmap, 0); // version
+        push_u16(&mut cmap, 1); // numTables
+        push_u16(&mut cmap, 3); // Windows platform
+        push_u16(&mut cmap, 10); // Unicode full repertoire
+        push_u32(&mut cmap, 12); // subtable offset
+        push_u16(&mut cmap, 12); // format
+        push_u16(&mut cmap, 0); // reserved
+        push_u32(&mut cmap, subtable_len as u32);
+        push_u32(&mut cmap, 0); // language
+        push_u32(&mut cmap, groups.len() as u32);
+        for (start, end, start_glyph) in groups {
+            push_u32(&mut cmap, start);
+            push_u32(&mut cmap, end);
+            push_u32(&mut cmap, start_glyph);
         }
-        for (_, data) in &table_list {
-            out.extend_from_slice(data);
+
+        let mut loca = Vec::new();
+        push_u32(&mut loca, 0); // glyph 0 starts empty
+        for glyph_index in 0..u32::from(GLYPH_COUNT) {
+            push_u32(&mut loca, glyph_index * glyph_len);
         }
-        out
+
+        build_sfnt(&[
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+        ])
     }
 
     #[test]
@@ -1768,5 +1980,187 @@ mod tests {
             let scaled = font.kerning_scaled(a, v, 32.0);
             assert!(scaled.is_finite());
         }
+    }
+
+    #[test]
+    fn synthetic_cyrillic_format12_font_maps_rasterizes_and_packs() {
+        let font = Font::parse(build_cyrillic_test_font()).unwrap();
+        assert_eq!(font.units_per_em(), 1000);
+        assert_eq!(font.glyph_count(), 68);
+        assert_eq!(font.glyph_index('A'), Some(1));
+        assert_eq!(font.glyph_index('B'), None);
+        assert_eq!(font.glyph_index('Ё'), Some(2));
+        assert_eq!(font.glyph_index('А'), Some(3));
+        assert_eq!(font.glyph_index('Я'), Some(34));
+        assert_eq!(font.glyph_index('а'), Some(35));
+        assert_eq!(font.glyph_index('я'), Some(66));
+        assert_eq!(font.glyph_index('ё'), Some(67));
+        assert_eq!(font.glyph_index('Ђ'), None);
+        assert_eq!(font.advance_width(3), 530);
+        assert_eq!(font.advance_width(34), 500 + (34 % 8) * 10);
+        assert_eq!(font.advance_width(67), 530);
+
+        let bitmap = font.rasterize('Ж', 100.0).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (50, 100));
+        assert_eq!((bitmap.left, bitmap.top), (0, 100));
+        assert!((bitmap.advance - 51.0).abs() < 1.0e-4);
+        assert!(bitmap.coverage.iter().all(|&value| value == 255));
+
+        let texture = font
+            .render_text("Привет, Ёжик!", 24.0, [240, 240, 240, 255])
+            .unwrap();
+        assert!(texture.width > 0 && texture.height > 0);
+        assert!(texture.rgba8.chunks_exact(4).any(|pixel| pixel[3] > 0));
+
+        let alphabet = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
+        let first = font.build_atlas(24.0, alphabet, 512).unwrap();
+        let second = font.build_atlas(24.0, alphabet, 512).unwrap();
+        assert_eq!(first.glyphs.len(), 33);
+        assert_eq!(first.width, second.width);
+        assert_eq!(first.height, second.height);
+        assert_eq!(first.glyphs, second.glyphs);
+        assert_eq!(first.texture.rgba8, second.texture.rgba8);
+        assert!(first
+            .texture
+            .rgba8
+            .chunks_exact(4)
+            .any(|pixel| pixel[3] > 0));
+        for glyph in first.glyphs.values() {
+            assert!(glyph.width > 0 && glyph.height > 0);
+            assert!(glyph.x + glyph.width <= first.width);
+            assert!(glyph.y + glyph.height <= first.height);
+        }
+        assert!(matches!(
+            font.build_atlas(24.0, "ЖЂ", 512),
+            Err(FontError::MissingGlyph)
+        ));
+        let a = font.glyph_index('А').unwrap();
+        let ya = font.glyph_index('Я').unwrap();
+        assert!(font.kerning_scaled(a, ya, 24.0).is_finite());
+    }
+
+    #[test]
+    fn rejects_invalid_inputs_limits_and_malformed_glyphs() {
+        let font = Font::parse(build_test_font()).unwrap();
+        for size in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            1024.5,
+            f32::MAX,
+        ] {
+            assert!(matches!(
+                font.rasterize_glyph(1, size),
+                Err(FontError::InvalidSize)
+            ));
+            assert!(matches!(
+                font.render_text("A", size, [255; 4]),
+                Err(FontError::InvalidSize)
+            ));
+            assert!(matches!(
+                font.build_atlas(size, "A", 64),
+                Err(FontError::InvalidSize)
+            ));
+            assert_eq!(font.kerning_scaled(1, 2, size), 0.0);
+        }
+        assert!(matches!(
+            font.rasterize_glyph(font.glyph_count(), 12.0),
+            Err(FontError::MissingGlyph)
+        ));
+        assert!(matches!(
+            font.render_text("A\nA", 12.0, [255; 4]),
+            Err(FontError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            font.render_text("A\rA", 12.0, [255; 4]),
+            Err(FontError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            font.build_atlas(12.0, "A", 0),
+            Err(FontError::InvalidSize)
+        ));
+        assert!(matches!(
+            font.build_atlas(12.0, "A", 4097),
+            Err(FontError::InvalidSize)
+        ));
+        assert!(matches!(
+            font.build_atlas(12.0, "B", 64),
+            Err(FontError::MissingGlyph)
+        ));
+
+        let probe = Font::parse(build_test_font()).unwrap();
+        let mut zero_glyphs = build_test_font();
+        let maxp_offset = probe.tables.get(b"maxp").unwrap().offset;
+        zero_glyphs[maxp_offset + 4..maxp_offset + 6].copy_from_slice(&0_u16.to_be_bytes());
+        assert!(matches!(
+            Font::parse(zero_glyphs),
+            Err(FontError::InvalidFormat)
+        ));
+
+        let mut bad_table = build_test_font();
+        bad_table[12 + 8..12 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        bad_table[12 + 12..12 + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            Font::parse(bad_table),
+            Err(FontError::InvalidFormat)
+        ));
+
+        let mut bad_cmap4 = build_test_font();
+        let cmap_offset = probe.cmap_offset;
+        bad_cmap4[cmap_offset + 6..cmap_offset + 8].copy_from_slice(&3_u16.to_be_bytes());
+        assert!(matches!(
+            Font::parse(bad_cmap4),
+            Err(FontError::InvalidFormat)
+        ));
+
+        let cyrillic_probe = Font::parse(build_cyrillic_test_font()).unwrap();
+        let mut bad_cmap12 = build_cyrillic_test_font();
+        let cmap12_offset = cyrillic_probe.cmap_offset;
+        bad_cmap12[cmap12_offset + 12..cmap12_offset + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            Font::parse(bad_cmap12),
+            Err(FontError::InvalidFormat)
+        ));
+
+        let glyph_offset = probe.glyf_offset;
+        let mut huge_glyph = build_test_font();
+        huge_glyph[glyph_offset + 20..glyph_offset + 22].copy_from_slice(&i16::MAX.to_be_bytes());
+        huge_glyph[glyph_offset + 24..glyph_offset + 26].copy_from_slice(&i16::MIN.to_be_bytes());
+        let huge_font = Font::parse(huge_glyph).unwrap();
+        assert!(matches!(
+            huge_font.rasterize('A', 1024.0),
+            Err(FontError::InvalidSize)
+        ));
+        assert!(huge_font.rasterize('A', 100.0).is_ok());
+    }
+
+    #[test]
+    fn benchmark_smoke_font_parse_raster_atlas_is_deterministic() {
+        let data = build_cyrillic_test_font();
+        let font = Font::parse(data.clone()).unwrap();
+        let alphabet = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
+        let expected_bitmap = font.rasterize('Я', 32.0).unwrap();
+        let expected_atlas = font.build_atlas(24.0, alphabet, 512).unwrap();
+        let mut fold = 0xcbf2_9ce4_8422_2325_u64;
+        for _ in 0..16 {
+            let parsed = Font::parse(data.clone()).unwrap();
+            assert_eq!(parsed.glyph_count(), font.glyph_count());
+            assert_eq!(parsed.glyph_index('Я'), font.glyph_index('Я'));
+            let bitmap = parsed.rasterize('Я', 32.0).unwrap();
+            assert_eq!(bitmap, expected_bitmap);
+            let atlas = parsed.build_atlas(24.0, alphabet, 512).unwrap();
+            assert_eq!(atlas.width, expected_atlas.width);
+            assert_eq!(atlas.height, expected_atlas.height);
+            assert_eq!(atlas.glyphs, expected_atlas.glyphs);
+            assert_eq!(atlas.texture.rgba8, expected_atlas.texture.rgba8);
+            for &value in &bitmap.coverage {
+                fold = fold.rotate_left(5).wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(value);
+            }
+            for (index, &value) in atlas.texture.rgba8.iter().enumerate().step_by(97) {
+                fold = fold.rotate_left(7) ^ u64::from(value).wrapping_add(index as u64);
+            }
+        }
+        assert_ne!(fold, 0);
     }
 }

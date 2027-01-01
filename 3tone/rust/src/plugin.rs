@@ -589,6 +589,9 @@ impl PluginRegistry {
     }
 
     /// Validate and register a unique plugin manifest, creating declared extension points.
+    ///
+    /// The operation is transactional: extension points and plugin map are only mutated
+    /// after all validation and capacity checks succeed.
     pub fn register_plugin(&mut self, manifest: PluginManifest) -> Result<(), PluginError> {
         manifest.validate()?;
         if self.plugins.len() >= MAX_PLUGINS {
@@ -600,11 +603,40 @@ impl PluginRegistry {
         if self.plugins.contains_key(&manifest.name) {
             return Err(PluginError::DuplicatePlugin(manifest.name.clone()));
         }
-        // Ensure declared extension points exist (or auto-create? better explicit; but manifest declares them).
+        // Preflight extension-point auto-creation so registration cannot partially mutate state.
+        let mut missing_points: Vec<String> = Vec::new();
         for point in &manifest.extension_points {
-            if !self.extension_points.contains_key(point) {
-                self.register_extension_point(point.clone())?;
+            if self.extension_points.contains_key(point) {
+                continue;
             }
+            validate_name(point)?;
+            if missing_points.iter().any(|existing| existing == point) {
+                return Err(PluginError::DuplicateExtensionPoint(point.clone()));
+            }
+            missing_points.push(point.clone());
+        }
+        let new_total = self
+            .extension_points
+            .len()
+            .checked_add(missing_points.len())
+            .ok_or(PluginError::LimitExceeded {
+                what: "extension_points",
+                limit: MAX_EXTENSION_POINTS,
+            })?;
+        if new_total > MAX_EXTENSION_POINTS {
+            return Err(PluginError::LimitExceeded {
+                what: "extension_points",
+                limit: MAX_EXTENSION_POINTS,
+            });
+        }
+        for name in missing_points {
+            self.extension_points.insert(
+                name.clone(),
+                ExtensionPoint {
+                    name,
+                    handlers: Vec::new(),
+                },
+            );
         }
         self.plugins.insert(manifest.name.clone(), manifest);
         Ok(())
@@ -626,6 +658,8 @@ impl PluginRegistry {
     }
 
     /// Register or replace a plugin handler on an extension point.
+    ///
+    /// Replacing an existing handler for the same plugin does not consume handler capacity.
     pub fn register_handler(
         &mut self,
         extension_point: &str,
@@ -639,12 +673,6 @@ impl PluginRegistry {
             .extension_points
             .get_mut(extension_point)
             .ok_or_else(|| PluginError::UnknownExtensionPoint(extension_point.to_owned()))?;
-        if point.handlers.len() >= MAX_HANDLERS_PER_POINT {
-            return Err(PluginError::LimitExceeded {
-                what: "handlers_per_point",
-                limit: MAX_HANDLERS_PER_POINT,
-            });
-        }
         // Deterministic replacement by plugin name: keep one handler per plugin per point.
         if let Some(existing) = point
             .handlers
@@ -652,10 +680,16 @@ impl PluginRegistry {
             .find(|(name, _)| name == plugin_name)
         {
             existing.1 = handler;
-        } else {
-            point.handlers.push((plugin_name.to_owned(), handler));
-            point.handlers.sort_by(|a, b| a.0.cmp(&b.0));
+            return Ok(());
         }
+        if point.handlers.len() >= MAX_HANDLERS_PER_POINT {
+            return Err(PluginError::LimitExceeded {
+                what: "handlers_per_point",
+                limit: MAX_HANDLERS_PER_POINT,
+            });
+        }
+        point.handlers.push((plugin_name.to_owned(), handler));
+        point.handlers.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(())
     }
 
@@ -701,10 +735,8 @@ impl PluginRegistry {
                 Some(Mark::Temp) => {
                     let mut cycle = stack.clone();
                     cycle.push(name.to_owned());
-                    // trim to cycle start
                     if let Some(pos) = cycle.iter().position(|n| n == name) {
-                        let cycle = cycle[pos..].to_vec();
-                        return Err(PluginError::Cycle(cycle));
+                        return Err(PluginError::Cycle(cycle[pos..].to_vec()));
                     }
                     return Err(PluginError::Cycle(cycle));
                 }
@@ -744,7 +776,7 @@ impl PluginRegistry {
         }
 
         let mut marks: BTreeMap<String, Mark> = BTreeMap::new();
-        let mut out: Vec<String> = Vec::new();
+        let mut out: Vec<String> = Vec::with_capacity(self.plugins.len());
         let mut stack: Vec<String> = Vec::new();
         for name in self.plugins.keys() {
             visit(name, &self.plugins, &mut marks, &mut stack, &mut out)?;
@@ -934,7 +966,11 @@ mod tests {
                     .get("n")
                     .and_then(JsonValue::as_u64)
                     .ok_or_else(|| "missing n".to_owned())?;
-                Ok(JsonValue::Number(f64::from(n as u32 + 2)))
+                let value = u32::try_from(n)
+                    .ok()
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or_else(|| "n out of range".to_owned())?;
+                Ok(JsonValue::Number(f64::from(value)))
             }),
         )
         .unwrap_or_else(|_| panic!("handler"));
@@ -946,7 +982,11 @@ mod tests {
                     .get("n")
                     .and_then(JsonValue::as_u64)
                     .ok_or_else(|| "missing n".to_owned())?;
-                Ok(JsonValue::Number(f64::from(n as u32 + 1)))
+                let value = u32::try_from(n)
+                    .ok()
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| "n out of range".to_owned())?;
+                Ok(JsonValue::Number(f64::from(value)))
             }),
         )
         .unwrap_or_else(|_| panic!("handler"));
@@ -957,5 +997,159 @@ mod tests {
             .unwrap_or_else(|_| panic!("invoke"));
         assert_eq!(out[0].0, "plugin.a");
         assert_eq!(out[1].0, "plugin.b");
+        let a_n = out[0].1.as_u64().unwrap_or_else(|| panic!("a"));
+        let b_n = out[1].1.as_u64().unwrap_or_else(|| panic!("b"));
+        assert_eq!(a_n, 2);
+        assert_eq!(b_n, 3);
+    }
+
+    #[test]
+    fn manifest_json_rejects_unknown_fields_and_invalid_values() {
+        let bad = r#"{"schema":1,"name":"p","version":"1.0.0","description":"","dependencies":[],"extension_points":[],"extra":1}"#;
+        let err = PluginManifest::from_json_str(bad);
+        assert!(matches!(err, Err(PluginError::InvalidManifest(_))));
+
+        let bad_dep = r#"{"schema":1,"name":"p","version":"1.0.0","description":"","dependencies":[{"name":"d","version":"1.0.0","x":1}],"extension_points":[]}"#;
+        let err = PluginManifest::from_json_str(bad_dep);
+        assert!(matches!(err, Err(PluginError::InvalidManifest(_))));
+
+        let mut m = manifest("p", "1.0.0");
+        let err = m
+            .add_dependency(
+                Dependency::new("p", Version::new(1, 0, 0)).unwrap_or_else(|_| panic!("dep")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, PluginError::InvalidManifest(_)));
+
+        let err = manifest("p", "1.0.0")
+            .with_description("bad\u{0000}")
+            .unwrap_err();
+        assert!(matches!(err, PluginError::InvalidManifest(_)));
+    }
+
+    #[test]
+    fn register_plugin_is_transactional_for_extension_point_limits() {
+        let mut reg = PluginRegistry::new();
+        for i in 0..MAX_EXTENSION_POINTS {
+            let name = format!("ep_{i}");
+            reg.register_extension_point(name)
+                .unwrap_or_else(|_| panic!("ep"));
+        }
+        let mut plugin = manifest("plugin.limit", "1.0.0");
+        plugin
+            .add_extension_point("ep_new")
+            .unwrap_or_else(|_| panic!("add ep"));
+        let err = reg.register_plugin(plugin).unwrap_err();
+        assert!(matches!(
+            err,
+            PluginError::LimitExceeded {
+                what: "extension_points",
+                ..
+            }
+        ));
+        assert!(reg.manifest("plugin.limit").is_none());
+        assert!(!reg.extension_point_names().iter().any(|n| n == "ep_new"));
+    }
+
+    #[test]
+    fn handler_registration_validates_and_replaces_without_capacity_growth() {
+        let mut reg = PluginRegistry::new();
+        reg.register_extension_point("x")
+            .unwrap_or_else(|_| panic!("ep"));
+
+        let err = reg
+            .register_handler("x", "missing", Box::new(|_| Ok(JsonValue::Null)))
+            .unwrap_err();
+        assert!(matches!(err, PluginError::UnknownPlugin(_)));
+
+        for i in 0..MAX_HANDLERS_PER_POINT {
+            let name = format!("p{i}");
+            reg.register_plugin(manifest(&name, "1.0.0"))
+                .unwrap_or_else(|_| panic!("reg plugin"));
+            reg.register_handler("x", &name, Box::new(|_| Ok(JsonValue::Null)))
+                .unwrap_or_else(|_| panic!("handler"));
+        }
+        // Replacement should succeed even when the handler list is full.
+        reg.register_handler("x", "p0", Box::new(|_| Ok(JsonValue::Bool(true))))
+            .unwrap_or_else(|_| panic!("replace"));
+
+        let out = reg
+            .invoke_handlers("x", &JsonValue::Null)
+            .unwrap_or_else(|_| panic!("invoke"));
+        assert_eq!(out.len(), MAX_HANDLERS_PER_POINT);
+        assert_eq!(out[0].1, JsonValue::Bool(true));
+    }
+
+    #[test]
+    fn resolve_load_order_rejects_unknown_extension_and_cycle_message_is_trimmed() {
+        let reg = PluginRegistry::new();
+        let err = reg
+            .invoke_handlers("missing", &JsonValue::Null)
+            .unwrap_err();
+        assert!(matches!(err, PluginError::UnknownExtensionPoint(_)));
+
+        let mut reg2 = PluginRegistry::new();
+        let mut a = manifest("a", "1.0.0");
+        a.add_dependency(
+            Dependency::new("b", Version::new(1, 0, 0)).unwrap_or_else(|_| panic!("dep")),
+        )
+        .unwrap_or_else(|_| panic!("add"));
+        let mut b = manifest("b", "1.0.0");
+        b.add_dependency(
+            Dependency::new("c", Version::new(1, 0, 0)).unwrap_or_else(|_| panic!("dep")),
+        )
+        .unwrap_or_else(|_| panic!("add"));
+        let mut c = manifest("c", "1.0.0");
+        c.add_dependency(
+            Dependency::new("a", Version::new(1, 0, 0)).unwrap_or_else(|_| panic!("dep")),
+        )
+        .unwrap_or_else(|_| panic!("add"));
+        reg2.register_plugin(a).unwrap_or_else(|_| panic!("reg"));
+        reg2.register_plugin(b).unwrap_or_else(|_| panic!("reg"));
+        reg2.register_plugin(c).unwrap_or_else(|_| panic!("reg"));
+        let err = reg2.resolve_load_order().unwrap_err();
+        match err {
+            PluginError::Cycle(path) => {
+                assert!(path.len() >= 2);
+                assert_eq!(path.first(), path.last());
+            }
+            _ => panic!("expected cycle"),
+        }
+    }
+
+    #[test]
+    fn version_parse_boundaries_and_benchmark_smoke() {
+        assert_eq!(
+            Version::parse("0.0.0").unwrap_or_else(|_| panic!("v")),
+            Version::new(0, 0, 0)
+        );
+        assert_eq!(
+            Version::parse("65535.65535.65535").unwrap_or_else(|_| panic!("v")),
+            Version::new(u16::MAX, u16::MAX, u16::MAX)
+        );
+        assert!(Version::parse("65536.0.0").is_err());
+        assert!(Version::parse("1.02.3").is_err());
+        assert!(Version::parse("-1.0.0").is_err());
+
+        let mut reg = PluginRegistry::new();
+        reg.register_plugin(manifest("base", "1.0.0"))
+            .unwrap_or_else(|_| panic!("reg"));
+        for i in 0..32 {
+            let mut m = manifest(&format!("p{i:02}"), "1.0.0");
+            m.add_dependency(
+                Dependency::new("base", Version::new(1, 0, 0)).unwrap_or_else(|_| panic!("dep")),
+            )
+            .unwrap_or_else(|_| panic!("add"));
+            reg.register_plugin(m).unwrap_or_else(|_| panic!("reg"));
+        }
+        let mut checksum: u64 = 0;
+        for _ in 0..200 {
+            let order = reg
+                .resolve_load_order()
+                .unwrap_or_else(|_| panic!("resolve"));
+            checksum = checksum.wrapping_add(order.len() as u64);
+            checksum = checksum.wrapping_add(order[0].len() as u64);
+        }
+        assert_eq!(checksum, 200 * (33 + 4));
     }
 }

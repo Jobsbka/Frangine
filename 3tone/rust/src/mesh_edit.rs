@@ -385,16 +385,26 @@ impl fmt::Display for MeshEditError {
             Self::MissingMaterialSlot(index) => {
                 write!(f, "слот материала не найден: {index}")
             }
-            Self::InvalidFace(message) => write!(f, "недопустимая грань: {message}"),
-            Self::InvalidVertex(message) => write!(f, "недопустимая вершина: {message}"),
-            Self::InvalidMesh(message) => write!(f, "недопустимая сетка: {message}"),
+            Self::InvalidFace(message) => {
+                write!(f, "недопустимая грань: {message}")
+            }
+            Self::InvalidVertex(message) => {
+                write!(f, "недопустимая вершина: {message}")
+            }
+            Self::InvalidMesh(message) => {
+                write!(f, "недопустимая сетка: {message}")
+            }
             Self::UnsupportedTopology(message) => {
                 write!(f, "операция не поддерживается данной топологией: {message}")
             }
-            Self::NonFinite(message) => write!(f, "нечисловое значение: {message}"),
+            Self::NonFinite(message) => {
+                write!(f, "нечисловое значение: {message}")
+            }
             Self::Overflow(message) => write!(f, "переполнение: {message}"),
             Self::LimitExceeded(message) => write!(f, "превышен лимит: {message}"),
-            Self::IdExhausted(message) => write!(f, "исчерпан диапазон ID: {message}"),
+            Self::IdExhausted(message) => {
+                write!(f, "исчерпан диапазон ID: {message}")
+            }
             Self::EmptySelection => f.write_str("выделение пусто"),
             Self::EmptyHistory => f.write_str("история undo пуста"),
             Self::NothingToRedo => f.write_str("история redo пуста"),
@@ -754,8 +764,8 @@ impl SelectionItem {
 }
 /// Слот материала редактора.
 ///
-/// Слот — именованная позиция в палитре материалов сетки. `material_ref`
-/// может ссылаться на будущий native-материал/ассет (`None` — только имя
+/// Слот: именованная позиция в палитре материалов сетки. `material_ref`
+/// может ссылаться на будущий native-материал/ассет (`None`: только имя
 /// внутри редактора). Индекс слота в [`EditableMesh::material_slots`]
 /// стабилен, пока слот не удалён/переупорядочен; удаление выполняет
 /// детерминированный ремап индексов граней.
@@ -822,7 +832,7 @@ impl MaterialSlot {
 /// - ID вершин/рёбер/граней уникальны, монотонны и не переиспользуются.
 /// - Каждая грань ссылается только на существующие вершины, не содержит
 ///   повторов и имеет длину `3..=MAX_FACE_VERTICES`.
-/// - Рёбра — канонические неориентированные пары вершин (`a < b`),
+/// - Рёбра: канонические неориентированные пары вершин (`a < b`),
 ///   присутствуют ровно для рёбер, используемых хотя бы одной гранью.
 /// - `edge_lookup` и `edge_refcount` согласованы с `edges` и `faces`.
 /// - Все координаты/UV/нормали конечны.
@@ -1142,10 +1152,15 @@ impl EditableMesh {
 
     fn add_face_edges(&mut self, face: &MeshFace) -> Result<(), MeshEditError> {
         let keys = EditableMesh::face_edge_keys(face);
-        // First pass: count how many new edges are needed.
+        // First pass: validate limits and ID capacity without mutating state.
         let mut new_edges = 0usize;
         for key in &keys {
-            if !self.edge_lookup.contains_key(key) {
+            if let Some(edge_id) = self.edge_lookup.get(key).copied() {
+                let count = self.edge_refcount.get(&edge_id).copied().unwrap_or(0);
+                count
+                    .checked_add(1)
+                    .ok_or_else(|| MeshEditError::Overflow("refcount".to_owned()))?;
+            } else {
                 new_edges += 1;
             }
         }
@@ -1154,19 +1169,24 @@ impl EditableMesh {
                 .edges
                 .len()
                 .checked_add(new_edges)
-                .ok_or_else(|| MeshEditError::Overflow("число рёбер".to_owned()))?;
+                .ok_or_else(|| MeshEditError::Overflow("edge count".to_owned()))?;
             if total > MAX_EDIT_EDGES {
                 return Err(MeshEditError::LimitExceeded(format!(
-                    "число рёбер {total} > {MAX_EDIT_EDGES}"
+                    "edge limit {total} > {MAX_EDIT_EDGES}"
                 )));
             }
+            let max_needed = u64::from(self.next_edge_id) + (new_edges as u64) - 1;
+            if self.next_edge_id == 0 || max_needed > u64::from(MAX_STABLE_ID) {
+                return Err(MeshEditError::IdExhausted("edge".to_owned()));
+            }
         }
+        // Second pass: apply (all checks passed).
         for key in keys {
             if let Some(edge_id) = self.edge_lookup.get(&key).copied() {
                 let count = self.edge_refcount.entry(edge_id).or_insert(0);
                 *count = count
                     .checked_add(1)
-                    .ok_or_else(|| MeshEditError::Overflow("счётчик ссылок ребра".to_owned()))?;
+                    .ok_or_else(|| MeshEditError::Overflow("refcount".to_owned()))?;
             } else {
                 let edge_id = self.allocate_edge_id()?;
                 let edge = MeshEdge { a: key.a, b: key.b };
@@ -1262,29 +1282,29 @@ impl EditableMesh {
         face_id: FaceId,
         vertices: Vec<VertexId>,
     ) -> Result<(), MeshEditError> {
-        let old_face = self
+        let mut snapshot = self.clone();
+        let old_face = snapshot
             .faces
             .get(&face_id)
             .ok_or(MeshEditError::MissingFace(face_id))?
             .clone();
-        let new_vertices = vertices;
-        validate_face_vertices(&new_vertices)?;
-        self.ensure_face_references_valid(&new_vertices)?;
-        // Сначала снимаем старые рёбра (это может удалить осиротевшие рёбра).
-        self.remove_face_edges(&old_face)?;
+        validate_face_vertices(&vertices)?;
+        snapshot.ensure_face_references_valid(&vertices)?;
+        snapshot.remove_face_edges(&old_face)?;
         {
-            let face = self
+            let face = snapshot
                 .faces
                 .get_mut(&face_id)
                 .ok_or(MeshEditError::MissingFace(face_id))?;
-            face.vertices = new_vertices;
+            face.vertices = vertices;
         }
-        let new_face = self
+        let new_face = snapshot
             .faces
             .get(&face_id)
             .ok_or(MeshEditError::MissingFace(face_id))?
             .clone();
-        self.add_face_edges(&new_face)?;
+        snapshot.add_face_edges(&new_face)?;
+        *self = snapshot;
         Ok(())
     }
 
@@ -1673,7 +1693,7 @@ impl EditableMesh {
     ///
     /// Грани триангулируются веером от первой вершины. Порядок вершин/граней
     /// детерминирован (по возрастанию стабильных ID). Нормали экспортируются,
-    /// только если они заданы у всех вершин; если нормалей нет ни у одной —
+    /// только если они заданы у всех вершин; если нормалей нет ни у одной,
     /// экспорт без нормалей; смешанное состояние отклоняется.
     pub fn to_mesh_asset(&self) -> Result<MeshAsset, MeshEditError> {
         self.validate_invariants()?;
@@ -2781,19 +2801,19 @@ pub enum SnapTarget {
     Vertices {
         /// Candidate target vertices; empty means all mesh vertices except the snapped set.
         candidates: Vec<VertexId>,
-        /// Максимальное расстояние привязки; `None` — без ограничения.
+        /// Максимальное расстояние привязки; `None`: без ограничения.
         max_distance: Option<f32>,
     },
     /// Привязка к ближайшей явно заданной точке.
     Points {
         /// Explicit target points to snap to.
         points: Vec<[f32; 3]>,
-        /// Максимальное расстояние привязки; `None` — без ограничения.
+        /// Максимальное расстояние привязки; `None`: без ограничения.
         max_distance: Option<f32>,
     },
 }
 
-/// Ребро — граница материалов: два соседних лица используют разные слоты.
+/// Ребро: граница материалов: два соседних лица используют разные слоты.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaterialBoundaryEdge {
     /// Edge on the material boundary.
@@ -3377,7 +3397,7 @@ fn quad_opposite_key(vertices: &[VertexId], edge_key: EdgeKey) -> Result<EdgeKey
 }
 
 impl EditableMesh {
-    /// Карта «ключ ребра → ID граней, использующих ребро» в детерминированном
+    /// Карта «ключ ребра -> ID граней, использующих ребро» в детерминированном
     /// порядке (грани перебираются по возрастанию `FaceId`).
     fn edge_face_users_map(&self) -> BTreeMap<EdgeKey, Vec<FaceId>> {
         let mut map: BTreeMap<EdgeKey, Vec<FaceId>> = BTreeMap::new();
@@ -3621,8 +3641,8 @@ impl EditableMesh {
     }
 }
 
-/// Созданная bevel-точка на ребре: `near` — заоваленный конец, `far` — второй
-/// конец ребра, `id` — новая вершина.
+/// Созданная bevel-точка на ребре: `near` - заоваленный конец, `far` - второй
+/// конец ребра, `id` - новая вершина.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BevelCut {
     near: VertexId,
@@ -7781,4 +7801,105 @@ mod tests {
     }
 
     // __T118_INSERT__
+
+    #[test]
+    fn benchmark_smoke_mesh_edit_deterministic_checksum() {
+        // Deterministic smoke workload (no wall-clock time): build, edit, report, export.
+        fn checksum(mesh: &EditableMesh) -> u64 {
+            fn mix(acc: &mut u64, bytes: &[u8]) {
+                for &b in bytes {
+                    *acc ^= u64::from(b);
+                    *acc = acc.wrapping_mul(1_099_511_628_211u64);
+                }
+            }
+            let mut acc: u64 = 14_695_981_039_346_656_037u64; // FNV-1a offset
+            mix(&mut acc, &mesh.vertex_count().to_le_bytes());
+            mix(&mut acc, &mesh.face_count().to_le_bytes());
+            mix(&mut acc, &mesh.edge_count().to_le_bytes());
+            for (id, v) in mesh.vertices() {
+                mix(&mut acc, &id.0.to_le_bytes());
+                for c in v.position {
+                    mix(&mut acc, &c.to_bits().to_le_bytes());
+                }
+                for c in v.uv {
+                    mix(&mut acc, &c.to_bits().to_le_bytes());
+                }
+                let has_n = u8::from(v.normal.is_some());
+                mix(&mut acc, &[has_n]);
+                if let Some(n) = v.normal {
+                    for c in n {
+                        mix(&mut acc, &c.to_bits().to_le_bytes());
+                    }
+                }
+            }
+            for (id, f) in mesh.faces() {
+                mix(&mut acc, &id.0.to_le_bytes());
+                mix(&mut acc, &f.material_index.to_le_bytes());
+                mix(&mut acc, &(f.vertices().len() as u32).to_le_bytes());
+                for vid in f.vertices() {
+                    mix(&mut acc, &vid.0.to_le_bytes());
+                }
+            }
+            acc
+        }
+
+        let mut mesh = EditableMesh::new();
+        let a = mesh.add_vertex(vtx(0.0, 0.0, 0.0)).unwrap();
+        let b = mesh.add_vertex(vtx(2.0, 0.0, 0.0)).unwrap();
+        let c = mesh.add_vertex(vtx(2.0, 2.0, 0.0)).unwrap();
+        let d = mesh.add_vertex(vtx(0.0, 2.0, 0.0)).unwrap();
+        let f = mesh.add_face(vec![a, b, c, d]).unwrap();
+
+        let mut history = CommandHistory::new();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::ExtrudeFaces {
+                    face_ids: vec![f],
+                    distance: 1.0,
+                    direction: Some([0.0, 0.0, 1.0]),
+                },
+            )
+            .unwrap();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::RecalculateNormals {
+                    vertex_ids: Vec::new(),
+                    smoothing_angle_radians: std::f32::consts::FRAC_PI_4,
+                },
+            )
+            .unwrap();
+        let report = mesh.validate_topology();
+        assert!(report.non_manifold_edges.is_empty());
+        assert!(report.duplicate_faces.is_empty());
+        assert!(report.zero_area_faces.is_empty());
+
+        let snap_ids: Vec<VertexId> = mesh.vertices().map(|(id, _)| id).take(4).collect();
+        history
+            .apply(
+                &mut mesh,
+                MeshEditCommand::SnapVertices {
+                    ids: snap_ids,
+                    target: SnapTarget::Grid {
+                        spacing: [0.5, 0.5, 0.5],
+                        offset: [0.0, 0.0, 0.0],
+                    },
+                },
+            )
+            .unwrap();
+
+        let c1 = checksum(&mesh);
+        let export = mesh.to_mesh_asset().unwrap();
+        let roundtrip = EditableMesh::from_mesh_asset(&export).unwrap();
+        let c2 = checksum(&roundtrip);
+        let report2 = roundtrip.validate_topology();
+        assert!(report2.zero_area_faces.is_empty());
+        assert!(roundtrip.validate_invariants().is_ok());
+        let c1b = checksum(&mesh);
+        assert_eq!(c1, c1b);
+        assert!(export.vertices.len() >= 8);
+        assert!(export.indices.len() >= 24);
+        assert_ne!(c2, 0);
+    }
 }

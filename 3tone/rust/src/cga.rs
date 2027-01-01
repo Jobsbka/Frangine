@@ -1500,11 +1500,11 @@ pub fn ray_circle_intersection(ray: &CgaRay, circle: &CgaCircle) -> Result<RayCi
             candidate_count = 1;
         } else {
             let s = disc.sqrt();
-            // Roots of t^2 + 2b t + c: t = -b/2 +/- sqrt(disc)/2.
-            let center = -b * 0.5;
+            // Roots of t^2 + b*t + c = 0 where b = 2*dot(oc,d): t = -b/2 +/- sqrt(disc)/2.
+            let mid_t = -b * 0.5;
             let half_root = s * 0.5;
-            candidates[0] = Some(center - half_root);
-            candidates[1] = Some(center + half_root);
+            candidates[0] = Some(mid_t - half_root);
+            candidates[1] = Some(mid_t + half_root);
             candidate_count = 2;
         }
     } else {
@@ -1543,7 +1543,7 @@ pub fn ray_circle_intersection(ray: &CgaRay, circle: &CgaCircle) -> Result<RayCi
         }
         let radial = normalize3_general(
             sub3(point, center),
-            CgaError::DegenerateSphere("нулевой радиус окружности"),
+            CgaError::DegenerateCircle("нулевая радиальная нормаль окружности"),
         )?;
         let duplicate = if hit_count > 0 {
             hits[hit_count - 1]
@@ -1726,7 +1726,7 @@ pub fn transform_sphere(versor: &Cga3d, s: &Cga3d) -> Result<Cga3d, CgaError> {
     let alpha = inner_product(&out, &ni)?;
     if !alpha.is_finite() || alpha.abs() <= CGA_EPSILON {
         return Err(CgaError::DegenerateSphere(
-            "нулевой вес после трансформации",
+            "нулевой вес e_inf у преобразованной сферы",
         ));
     }
     scale(&out, -1.0 / alpha)
@@ -1824,7 +1824,7 @@ pub fn motor_from_cga_versor(versor: &Cga3d) -> Result<Motor, CgaError> {
     let sq = gp(versor, &rev)?;
     if !is_cga_scalar_multivector(&sq, 1e-3)? {
         return Err(CgaError::DegenerateVersor(
-            "версор не является скалярно-нормализованным (V*rev(V) не скаляр)",
+            "версор не является скалярно-нормализуемым (V*rev(V) не скаляр)",
         ));
     }
     let sq_scalar = coeff(&sq, 0)?;
@@ -1833,7 +1833,7 @@ pub fn motor_from_cga_versor(versor: &Cga3d) -> Result<Motor, CgaError> {
     }
     if (sq_scalar - 1.0).abs() > 1e-3 {
         return Err(CgaError::DegenerateVersor(
-            "версор не единичный (ожидался V*reverse(V) ~= 1)",
+            "версор не нормирован (ожидается V*reverse(V) ~= 1)",
         ));
     }
     let scale_factor = sq_scalar.sqrt();
@@ -1846,7 +1846,7 @@ pub fn motor_from_cga_versor(versor: &Cga3d) -> Result<Motor, CgaError> {
     let ni_err = ni_diff.norm()?;
     if !ni_err.is_finite() || ni_err > 1e-3 {
         return Err(CgaError::DegenerateVersor(
-            "версор не является чистой изометрией (n_inf не инвариантен)",
+            "версор не является чистой евклидовой изометрией (n_inf не сохраняется)",
         ));
     }
 
@@ -2639,6 +2639,9 @@ impl AudibilityZone {
     pub fn gain_at(&self, point: [f32; 3]) -> Result<f32, CgaError> {
         let point = ensure_finite3(point, "audibility.point")?;
         let distance = distance3_f64(point, self.center);
+        if !distance.is_finite() {
+            return Err(CgaError::NumericOverflow);
+        }
         let inner = f64::from(self.inner_radius);
         let outer = f64::from(self.outer_radius);
         let gain = if distance <= inner {
@@ -2646,7 +2649,13 @@ impl AudibilityZone {
         } else if distance >= outer {
             0.0
         } else {
-            let t = (distance - inner) / (outer - inner);
+            let denom = outer - inner;
+            if denom <= 0.0 || !denom.is_finite() {
+                return Err(CgaError::InvalidVolume(
+                    "audibility radii are invalid for gain interpolation",
+                ));
+            }
+            let t = ((distance - inner) / denom).clamp(0.0, 1.0);
             let weight = match self.rolloff {
                 AudioRolloff::Linear => 1.0 - t,
                 AudioRolloff::Smooth => 1.0 - t * t * (3.0 - 2.0 * t),
@@ -2654,6 +2663,9 @@ impl AudibilityZone {
             };
             f64::from(self.max_gain) * weight
         };
+        if !gain.is_finite() {
+            return Err(CgaError::NumericOverflow);
+        }
         let gain = gain.clamp(0.0, 1.0);
         f32_from_f64(gain)
     }
@@ -6069,5 +6081,146 @@ mod tests {
             assert!(result.nanos_per_iteration.is_finite());
         }
         assert_eq!(first.checksum, second.checksum);
+    }
+
+    /// Audibility-zone hardening checks extracted from the T-263 smoke test
+    /// to keep the test function under the line-count lint.
+    fn t263_assert_audibility_zone_validation() {
+        assert!(matches!(
+            AudibilityZone::new(
+                AudibilityZoneId(1),
+                [0.0, 0.0, 0.0],
+                2.0,
+                1.0,
+                1.0,
+                AudioRolloff::Linear
+            ),
+            Err(CgaError::InvalidVolume(_))
+        ));
+        let z = AudibilityZone::new(
+            AudibilityZoneId(1),
+            [0.0, 0.0, 0.0],
+            1.0,
+            2.0,
+            1.0,
+            AudioRolloff::Smooth,
+        )
+        .expect("zone");
+        assert!(z.gain_at([0.0, 0.0, 0.0]).expect("center") >= 0.999);
+        assert_eq!(z.gain_at([10.0, 0.0, 0.0]).expect("far"), 0.0);
+        assert!(matches!(
+            z.gain_at([f32::NAN, 0.0, 0.0]),
+            Err(CgaError::NonFinite("audibility.point"))
+        ));
+    }
+
+    /// Trigger/collider registry hardening checks extracted from the T-263
+    /// smoke test to keep the test function under the line-count lint.
+    fn t263_assert_registry_duplicate_and_unknown_ids() {
+        let mut tw = TriggerWorld::new();
+        tw.add_trigger(TriggerVolume::new(TriggerId(1), [0.0, 0.0, 0.0], 1.0).expect("tv"))
+            .expect("add");
+        assert!(matches!(
+            tw.add_trigger(TriggerVolume::new(TriggerId(1), [1.0, 0.0, 0.0], 1.0).expect("tv2")),
+            Err(CgaError::DuplicateId {
+                kind: "trigger",
+                ..
+            })
+        ));
+        assert!(matches!(
+            tw.remove_trigger(TriggerId(2)),
+            Err(CgaError::UnknownId {
+                kind: "trigger",
+                ..
+            })
+        ));
+
+        let mut cw = CgaColliderWorld::new();
+        cw.add(CgaCollider::new(CgaColliderId(1), [0.0, 0.0, 0.0], 1.0).expect("c"))
+            .expect("add");
+        assert!(matches!(
+            cw.add(CgaCollider::new(CgaColliderId(1), [1.0, 0.0, 0.0], 1.0).expect("c2")),
+            Err(CgaError::DuplicateId {
+                kind: "collider",
+                ..
+            })
+        ));
+        assert!(matches!(
+            cw.set_enabled(CgaColliderId(9), false),
+            Err(CgaError::UnknownId {
+                kind: "collider",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn t263_hardening_validation_and_benchmark_smoke() {
+        // Non-finite inputs are rejected.
+        assert!(matches!(
+            point(f32::NAN, 0.0, 0.0),
+            Err(CgaError::NonFinite("point"))
+        ));
+        assert!(matches!(
+            sphere([0.0, 0.0, 0.0], f32::INFINITY),
+            Err(CgaError::NonFinite("sphere.radius"))
+        ));
+        assert!(matches!(
+            plane([0.0, 0.0, 0.0], 1.0),
+            Err(CgaError::DegeneratePlane)
+        ));
+        assert!(matches!(
+            translator(1.0, f32::NAN, 0.0),
+            Err(CgaError::NonFinite("translator"))
+        ));
+        assert!(matches!(dilator(-1.0), Err(CgaError::InvalidFactor(-1.0))));
+        assert!(matches!(
+            rotator([0.0, 0.0, 0.0], 1.0),
+            Err(CgaError::DegenerateVersor(_))
+        ));
+
+        // Ray/segment validation.
+        assert!(matches!(
+            CgaRay::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            Err(CgaError::DegenerateRay(_))
+        ));
+        assert!(matches!(
+            CgaSegment::new([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]),
+            Err(CgaError::DegenerateSegment(_))
+        ));
+        let ray = CgaRay::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        let s = sphere([5.0, 0.0, 0.0], 1.0).expect("sphere");
+        let hit = ray_sphere_intersection(&ray, &s).expect("hit");
+        assert!(matches!(hit, RaySphereHit::Secant { .. }));
+
+        // Occlusion epsilon validation and boundary behavior.
+        let seg = CgaSegment::new([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]).expect("seg");
+        assert!(matches!(
+            segment_sphere_occlusion(&seg, &s, f32::NAN, 0.1),
+            Err(CgaError::NonFinite("occlusion.epsilon"))
+        ));
+        assert!(matches!(
+            segment_sphere_occlusion(&seg, &s, 0.6, 0.5),
+            Err(CgaError::InvalidEpsilon(_))
+        ));
+        let occ = segment_sphere_occlusion(&seg, &s, 0.01, 0.01).expect("occ");
+        assert!(occ.occluded);
+
+        // Audibility zone validation / finite gain.
+        t263_assert_audibility_zone_validation();
+
+        // Trigger/collider registries: duplicate and unknown IDs.
+        t263_assert_registry_duplicate_and_unknown_ids();
+
+        // Deterministic benchmark smoke (no time assertions).
+        let r1 = run_benchmarks(2).expect("bench1");
+        let r2 = run_benchmarks(2).expect("bench2");
+        assert_eq!(r1.iterations, 2);
+        assert_eq!(r1.results.len(), CGA_BENCH_TARGET_COUNT);
+        assert_eq!(r1.checksum, r2.checksum);
+        for r in &r1.results {
+            assert_eq!(r.iterations, 2);
+            assert_ne!(r.checksum, 0);
+        }
     }
 }

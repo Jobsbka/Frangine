@@ -64,6 +64,8 @@ pub enum SceneError {
     InvalidShape(&'static str),
     /// Query parameter is invalid (epsilon/radius/etc.).
     InvalidQuery(&'static str),
+    /// A built-in or configured capacity/complexity limit was exceeded.
+    LimitExceeded(&'static str),
     /// CGA/GA computation failed.
     Geometry(String),
 }
@@ -78,6 +80,9 @@ impl fmt::Display for SceneError {
             }
             Self::InvalidShape(ctx) => write!(f, "некорректная локальная форма сцены: {ctx}"),
             Self::InvalidQuery(ctx) => write!(f, "некорректный параметр запроса: {ctx}"),
+            Self::LimitExceeded(ctx) => {
+                write!(f, "превышен лимит сцены GA: {ctx}")
+            }
             Self::Geometry(msg) => write!(f, "ошибка геометрии CGA/GA: {msg}"),
         }
     }
@@ -113,19 +118,31 @@ fn ensure_finite3(v: [f32; 3]) -> Option<[f32; 3]> {
     }
 }
 
-fn norm3(v: [f32; 3]) -> f32 {
+fn norm3_f64(v: [f32; 3]) -> f64 {
     (f64::from(v[0]) * f64::from(v[0])
         + f64::from(v[1]) * f64::from(v[1])
         + f64::from(v[2]) * f64::from(v[2]))
-    .sqrt() as f32
+    .sqrt()
 }
 
 fn normalize3(v: [f32; 3], eps: f32) -> Option<[f32; 3]> {
-    let n = norm3(v);
-    if !n.is_finite() || n <= eps {
-        None
+    // Normalize in f64 and cast only the unit components (each in [-1, 1]),
+    // so finite but very large vectors whose f32 length overflows still
+    // normalize instead of being reported as degenerate.
+    let n = norm3_f64(v);
+    if !n.is_finite() || n <= f64::from(eps) {
+        return None;
+    }
+    let unit = [
+        f64::from(v[0]) / n,
+        f64::from(v[1]) / n,
+        f64::from(v[2]) / n,
+    ];
+    let out = [unit[0] as f32, unit[1] as f32, unit[2] as f32];
+    if out.iter().all(|component| component.is_finite()) {
+        Some(out)
     } else {
-        Some([v[0] / n, v[1] / n, v[2] / n])
+        None
     }
 }
 
@@ -161,9 +178,12 @@ fn validate_pose(pose: &Motor) -> Result<(), SceneError> {
             return Err(SceneError::InvalidPose);
         }
     }
-    // Ensure pose is usable as SE(3) source of truth.
-    pose.apply_point([0.0, 0.0, 0.0])
+    // Ensure pose is usable as SE(3) source of truth and maps the local origin
+    // to a finite world point (finite coefficients can still overflow f32).
+    let origin = pose
+        .apply_point([0.0, 0.0, 0.0])
         .map_err(|_| SceneError::InvalidPose)?;
+    ensure_finite3(origin).ok_or(SceneError::InvalidPose)?;
     Ok(())
 }
 
@@ -199,19 +219,94 @@ fn validate_epsilon(epsilon: f32) -> Result<(), SceneError> {
     Ok(())
 }
 
+/// Default maximum number of live objects in a [`Scene`].
+///
+/// The bound guards untrusted scene loading against unbounded memory growth.
+/// It is above the native scene node limit and can be overridden per scene via
+/// [`Scene::with_max_objects`].
+pub const MAX_SCENE_OBJECTS: usize = 262_144;
+
+/// Maximum number of uniform-grid cells a single object may cover.
+///
+/// An object whose bounds would span more cells is registered as a global
+/// candidate instead of being inserted into every cell. This only disables
+/// pruning for that object; queries stay exact because global objects are
+/// always re-tested.
+pub const MAX_INDEX_CELLS_PER_OBJECT: u128 = 65_536;
+
+/// Maximum number of grid cells enumerated by one AABB candidate query.
+///
+/// A larger box, or a non-finite/inverted one, falls back to the full
+/// deterministic candidate list instead of walking an enormous cell range.
+pub const MAX_INDEX_QUERY_CELLS: u128 = 65_536;
+
 /// Deterministic scene container. Insertion order is preserved.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Besides the object list the scene keeps a monotonic generation counter
+/// bumped on every successful mutation. The counter lets spatial indexes
+/// detect that they were built for an older scene state instead of silently
+/// resolving shifted object indices.
+#[derive(Clone, Debug)]
 pub struct Scene {
     objects: Vec<SceneObject>,
+    max_objects: usize,
+    generation: u64,
+}
+
+impl PartialEq for Scene {
+    /// Compares object lists only. Capacity and generation are bookkeeping
+    /// and do not change the visible scene contents.
+    fn eq(&self, other: &Self) -> bool {
+        self.objects == other.objects
+    }
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Scene {
     #[must_use]
-    /// Create an empty scene.
+    /// Create an empty scene with the default object limit
+    /// ([`MAX_SCENE_OBJECTS`]).
     pub fn new() -> Self {
         Self {
             objects: Vec::new(),
+            max_objects: MAX_SCENE_OBJECTS,
+            generation: 0,
         }
+    }
+
+    /// Create an empty scene with a custom live-object capacity.
+    ///
+    /// A limit of `0` rejects every insertion. The limit counts live objects,
+    /// so removed identifiers free capacity again.
+    #[must_use]
+    pub fn with_max_objects(max_objects: usize) -> Self {
+        Self {
+            objects: Vec::new(),
+            max_objects,
+            generation: 0,
+        }
+    }
+
+    /// Maximum number of live objects this scene accepts.
+    #[must_use]
+    pub fn max_objects(&self) -> usize {
+        self.max_objects
+    }
+
+    /// Monotonic mutation generation; every successful add/update/remove
+    /// bumps it (with wrapping arithmetic to stay panic-free at the boundary).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     #[must_use]
@@ -248,8 +343,14 @@ impl Scene {
         validate_pose(&object.pose)?;
         validate_shape(&object.shape)?;
         self.ensure_unique_id(object.id)?;
+        if self.objects.len() >= self.max_objects {
+            return Err(SceneError::LimitExceeded(
+                "достигнут лимит объектов сцены; удалите часть объектов или используйте Scene::with_max_objects",
+            ));
+        }
         // Mutate only after all checks pass.
         self.objects.push(object);
+        self.bump_generation();
         Ok(())
     }
 
@@ -299,6 +400,7 @@ impl Scene {
         };
         // Mutate only after validation.
         obj.pose = pose;
+        self.bump_generation();
         Ok(())
     }
 
@@ -307,7 +409,9 @@ impl Scene {
         let Some(index) = self.objects.iter().position(|o| o.id == id) else {
             return Err(SceneError::UnknownId(id));
         };
-        Ok(self.objects.remove(index))
+        let removed = self.objects.remove(index);
+        self.bump_generation();
+        Ok(removed)
     }
 
     /// Embeds an object into a CGA point (only for Point shape). Useful for tests/debug.
@@ -338,10 +442,21 @@ fn pga_plane_to_normal_d(plane: &Pga3d) -> Result<FrustumPlane, SceneError> {
     let n = normalize3(normal, CGA_EPSILON).ok_or(SceneError::InvalidShape(
         "нормаль плоскости фрустума вырождена",
     ))?;
-    let len = norm3(normal);
+    let len = norm3_f64(normal);
+    if !len.is_finite() || len <= 0.0 {
+        return Err(SceneError::InvalidShape(
+            "нормаль плоскости фрустума вырождена",
+        ));
+    }
+    let scaled_d = f64::from(d) / len;
+    if !scaled_d.is_finite() || scaled_d.abs() > f64::from(f32::MAX) {
+        return Err(SceneError::InvalidShape(
+            "смещение плоскости фрустума не представимо в f32",
+        ));
+    }
     Ok(FrustumPlane {
         normal: n,
-        d: d / len,
+        d: scaled_d as f32,
     })
 }
 
@@ -403,11 +518,14 @@ impl FrustumCorners {
     }
 
     fn push(&mut self, point: [f32; 3]) -> Result<(), SceneError> {
-        let tolerance_squared = FRUSTUM_VERTEX_TOLERANCE * FRUSTUM_VERTEX_TOLERANCE;
+        // Compare in f64: subtracting two close large f32 coordinates and
+        // squaring the result can otherwise overflow or cancel to inf.
+        let tolerance = f64::from(FRUSTUM_VERTEX_TOLERANCE);
+        let tolerance_squared = tolerance * tolerance;
         for existing in self.as_slice() {
-            let dx = existing[0] - point[0];
-            let dy = existing[1] - point[1];
-            let dz = existing[2] - point[2];
+            let dx = f64::from(existing[0]) - f64::from(point[0]);
+            let dy = f64::from(existing[1]) - f64::from(point[1]);
+            let dz = f64::from(existing[2]) - f64::from(point[2]);
             if dx * dx + dy * dy + dz * dz <= tolerance_squared {
                 return Ok(());
             }
@@ -686,14 +804,20 @@ impl CgaFrustum {
         ensure_finite(offset, "offset").ok_or(SceneError::InvalidQuery(
             "offset плоскости запроса не конечен",
         ))?;
-        let length = norm3(normal);
+        let length = norm3_f64(normal);
         let unit = normalize3(normal, CGA_EPSILON).ok_or(SceneError::InvalidQuery(
             "нормаль плоскости запроса вырождена",
         ))?;
         // `normal . x = offset` and `(normal / |normal|) . x = offset / |normal|`
         // describe the same plane: the offset must be rescaled with the normal,
-        // otherwise non-unit normals silently move the plane.
-        let scaled_offset = f64::from(offset) / f64::from(length);
+        // otherwise non-unit normals silently move the plane. The length is taken
+        // in f64 so an overflowing f32 length cannot turn the quotient into 0.
+        if !length.is_finite() || length <= 0.0 {
+            return Err(SceneError::InvalidQuery(
+                "нормаль плоскости запроса вырождена",
+            ));
+        }
+        let scaled_offset = f64::from(offset) / length;
         if !scaled_offset.is_finite() || scaled_offset.abs() > f64::from(f32::MAX) {
             return Err(SceneError::InvalidQuery(
                 "offset плоскости запроса не конечен",
@@ -961,10 +1085,19 @@ impl Aabb3 {
         if radius < 0.0 {
             return None;
         }
-        Some(Self {
-            min: [center[0] - radius, center[1] - radius, center[2] - radius],
-            max: [center[0] + radius, center[1] + radius, center[2] + radius],
-        })
+        let min = [center[0] - radius, center[1] - radius, center[2] - radius];
+        let max = [center[0] + radius, center[1] + radius, center[2] + radius];
+        // Center +/- radius can overflow f32 for extreme but finite inputs;
+        // such an extent is unbounded for indexing purposes.
+        if min
+            .iter()
+            .chain(max.iter())
+            .all(|component| component.is_finite())
+        {
+            Some(Self { min, max })
+        } else {
+            None
+        }
     }
 
     fn intersects_ray(&self, origin: [f32; 3], dir: [f32; 3]) -> bool {
@@ -1043,8 +1176,14 @@ struct IndexedObject {
 
 /// Deterministic spatial index over scene object bounds.
 ///
-/// Uses a uniform grid for finite AABBs and a separate list for infinite objects
-/// (planes). Results are always filtered by exact tests by query methods.
+/// Uses a uniform grid for finite AABBs and a separate list for unbounded
+/// objects (planes, overflowing extents and objects covering too many cells).
+/// Results are always filtered by exact tests by query methods.
+///
+/// The index stores the scene generation and object count it was built from;
+/// [`SceneIndex::is_fresh`] detects stale indexes after scene mutations, and
+/// the indexed query methods transparently fall back to an exact scan instead
+/// of trusting shifted object indices.
 #[derive(Clone, Debug)]
 pub struct SceneIndex {
     cell_size: f32,
@@ -1052,10 +1191,16 @@ pub struct SceneIndex {
     infinite: Vec<usize>,
     // Deterministic map: cell key -> sorted object indices.
     cells: std::collections::BTreeMap<(i32, i32, i32), Vec<usize>>,
+    scene_generation: u64,
+    object_count: usize,
 }
 
 impl SceneIndex {
     /// Build a deterministic index. `cell_size` must be finite and > 0.
+    ///
+    /// Objects with non-finite/overflowing extents or cell ranges wider than
+    /// [`MAX_INDEX_CELLS_PER_OBJECT`] are kept as global candidates instead of
+    /// expanding the grid without bound.
     pub fn build(scene: &Scene, cell_size: f32) -> Result<Self, SceneError> {
         validate_epsilon(cell_size)?;
         let mut finite = Vec::new();
@@ -1063,30 +1208,33 @@ impl SceneIndex {
         let mut cells: std::collections::BTreeMap<(i32, i32, i32), Vec<usize>> =
             std::collections::BTreeMap::new();
         for (index, obj) in scene.objects().iter().enumerate() {
-            let aabb = object_world_aabb(obj)?;
+            let aabb = object_world_aabb(obj);
             match aabb {
                 None => {
                     infinite.push(index);
                     finite.push(IndexedObject { index, aabb: None });
                 }
                 Some(aabb) => {
-                    let min_cell = cell_coord(aabb.min, cell_size);
-                    let max_cell = cell_coord(aabb.max, cell_size);
-                    let mut inserted = false;
-                    for x in min_cell[0]..=max_cell[0] {
-                        for y in min_cell[1]..=max_cell[1] {
-                            for z in min_cell[2]..=max_cell[2] {
-                                let entry = cells.entry((x, y, z)).or_default();
-                                if entry.last().copied() != Some(index) {
-                                    entry.push(index);
+                    match cell_range(aabb.min, aabb.max, cell_size) {
+                        Some((min_cell, max_cell, total))
+                            if total <= MAX_INDEX_CELLS_PER_OBJECT =>
+                        {
+                            for x in min_cell[0]..=max_cell[0] {
+                                for y in min_cell[1]..=max_cell[1] {
+                                    for z in min_cell[2]..=max_cell[2] {
+                                        let entry = cells.entry((x, y, z)).or_default();
+                                        if entry.last().copied() != Some(index) {
+                                            entry.push(index);
+                                        }
+                                    }
                                 }
-                                inserted = true;
                             }
                         }
-                    }
-                    // Degenerate huge range guard: if range is absurd, keep object as global candidate.
-                    if !inserted {
-                        infinite.push(index);
+                        // Non-finite/inverted/overflowing extent or an
+                        // absurdly wide cell range: keep as a global candidate.
+                        _ => {
+                            infinite.push(index);
+                        }
                     }
                     finite.push(IndexedObject {
                         index,
@@ -1106,15 +1254,55 @@ impl SceneIndex {
             finite,
             infinite,
             cells,
+            scene_generation: scene.generation(),
+            object_count: scene.len(),
         })
     }
 
+    /// Grid cell size this index was built with.
+    #[must_use]
+    pub fn cell_size(&self) -> f32 {
+        self.cell_size
+    }
+
+    /// Number of scene objects this index was built from.
+    #[must_use]
+    pub fn object_count(&self) -> usize {
+        self.object_count
+    }
+
+    /// Returns `true` when the index still matches `scene` (same generation
+    /// and object count). A stale index must not be used for direct candidate
+    /// resolution; the indexed query methods handle this by exact fallback.
+    #[must_use]
+    pub fn is_fresh(&self, scene: &Scene) -> bool {
+        self.scene_generation == scene.generation() && self.object_count == scene.len()
+    }
+
+    /// Deterministic sorted list of every indexed object index.
+    fn all_indices(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = self.finite.iter().map(|item| item.index).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     /// Conservative AABB query candidates (object indices). Deterministic sorted.
+    ///
+    /// Non-finite/inverted boxes and boxes covering more than
+    /// [`MAX_INDEX_QUERY_CELLS`] return every object index: the result stays
+    /// conservative and the call can never walk an unbounded cell range.
     pub fn query_aabb_candidates(&self, min: [f32; 3], max: [f32; 3], out: &mut Vec<usize>) {
         out.clear();
+        let Some((min_cell, max_cell, total)) = cell_range(min, max, self.cell_size) else {
+            out.extend(self.all_indices());
+            return;
+        };
+        if total > MAX_INDEX_QUERY_CELLS {
+            out.extend(self.all_indices());
+            return;
+        }
         out.extend_from_slice(&self.infinite);
-        let min_cell = cell_coord(min, self.cell_size);
-        let max_cell = cell_coord(max, self.cell_size);
         for x in min_cell[0]..=max_cell[0] {
             for y in min_cell[1]..=max_cell[1] {
                 for z in min_cell[2]..=max_cell[2] {
@@ -1129,8 +1317,14 @@ impl SceneIndex {
     }
 
     /// Conservative ray candidates (object indices). Deterministic sorted.
+    ///
+    /// Non-finite origin/direction yield every object index, since no slab
+    /// test can be trusted for such input.
     #[must_use]
     pub fn ray_candidates(&self, origin: [f32; 3], dir: [f32; 3]) -> Vec<usize> {
+        if ensure_finite3(origin).is_none() || ensure_finite3(dir).is_none() {
+            return self.all_indices();
+        }
         // Conservative: gather all finite objects whose AABB intersects ray + all infinite.
         let mut out = self.infinite.clone();
         for item in &self.finite {
@@ -1146,8 +1340,13 @@ impl SceneIndex {
     }
 
     /// Conservative segment candidates (object indices). Deterministic sorted.
+    ///
+    /// Non-finite endpoints yield every object index.
     #[must_use]
     pub fn segment_candidates(&self, a: [f32; 3], b: [f32; 3]) -> Vec<usize> {
+        if ensure_finite3(a).is_none() || ensure_finite3(b).is_none() {
+            return self.all_indices();
+        }
         let mut out = self.infinite.clone();
         for item in &self.finite {
             if let Some(aabb) = item.aabb {
@@ -1180,27 +1379,49 @@ fn cell_coord(p: [f32; 3], cell_size: f32) -> [i32; 3] {
     out
 }
 
-fn object_world_aabb(obj: &SceneObject) -> Result<Option<Aabb3>, SceneError> {
+/// Inclusive cell bounds and total cell count covered by a finite AABB.
+///
+/// Returns `None` for non-finite or inverted bounds. The total is `u128`
+/// because the product of three full `i32` spans can exceed `u64`.
+fn cell_range(min: [f32; 3], max: [f32; 3], cell_size: f32) -> Option<([i32; 3], [i32; 3], u128)> {
+    let min = ensure_finite3(min)?;
+    let max = ensure_finite3(max)?;
+    if min[0] > max[0] || min[1] > max[1] || min[2] > max[2] {
+        return None;
+    }
+    let min_cell = cell_coord(min, cell_size);
+    let max_cell = cell_coord(max, cell_size);
+    let mut total: u128 = 1;
+    for axis in 0..3 {
+        let span = i64::from(max_cell[axis]) - i64::from(min_cell[axis]) + 1;
+        if span <= 0 {
+            return None;
+        }
+        total = total.checked_mul(span as u128)?;
+    }
+    Some((min_cell, max_cell, total))
+}
+
+/// Computes the world-space finite extent of an object for index construction.
+///
+/// Returns `None` for shapes without a finite bounded extent: planes, extents
+/// that overflow `f32`, or a pose whose origin cannot be evaluated. Such
+/// objects are registered as global candidates, so exact queries remain
+/// correct (they re-run the typed geometry evaluation) while the index only
+/// loses pruning for that object.
+fn object_world_aabb(obj: &SceneObject) -> Option<Aabb3> {
     match obj.shape {
-        SceneShape::Point => {
-            let p = obj
-                .pose
-                .apply_point([0.0, 0.0, 0.0])
-                .map_err(SceneError::from)?;
-            Aabb3::from_point(p)
-                .ok_or(SceneError::InvalidQuery("���ਠ� �窪 ����"))
-                .map(Some)
-        }
-        SceneShape::Sphere { radius } => {
-            let c = obj
-                .pose
-                .apply_point([0.0, 0.0, 0.0])
-                .map_err(SceneError::from)?;
-            Aabb3::from_sphere(c, radius)
-                .ok_or(SceneError::InvalidQuery("���ਠ�� ��� ����"))
-                .map(Some)
-        }
-        SceneShape::Plane { .. } => Ok(None),
+        SceneShape::Point => obj
+            .pose
+            .apply_point([0.0, 0.0, 0.0])
+            .ok()
+            .and_then(Aabb3::from_point),
+        SceneShape::Sphere { radius } => obj
+            .pose
+            .apply_point([0.0, 0.0, 0.0])
+            .ok()
+            .and_then(|center| Aabb3::from_sphere(center, radius)),
+        SceneShape::Plane { .. } => None,
     }
 }
 
@@ -1227,6 +1448,11 @@ impl<'a> SceneQuery<'a> {
         ray: &CgaRay,
         index: &SceneIndex,
     ) -> Result<Vec<SceneHit>, SceneError> {
+        // A stale index may resolve shifted object indices; bypass pruning and
+        // return the exact scan result so the documented equivalence holds.
+        if !index.is_fresh(self.scene) {
+            return self.ray_intersect(ray);
+        }
         let mut hits = Vec::new();
         let candidates = index.ray_candidates(ray.origin(), ray.direction());
         for idx in candidates {
@@ -1255,6 +1481,9 @@ impl<'a> SceneQuery<'a> {
         ray: &CgaRay,
         index: &SceneIndex,
     ) -> Result<Option<SceneHit>, SceneError> {
+        if !index.is_fresh(self.scene) {
+            return self.nearest_hit(ray);
+        }
         let mut best: Option<SceneHit> = None;
         let candidates = index.ray_candidates(ray.origin(), ray.direction());
         for idx in candidates {
@@ -2363,5 +2592,529 @@ mod tests {
         }
         let _elapsed = started.elapsed();
         assert!(acc > 0);
+    }
+
+    // ---------- T-234 hardening: limits, index safety, boundaries ----------
+
+    #[test]
+    fn error_display_is_russian_and_nonempty() {
+        let cases = [
+            SceneError::DuplicateId(GeometryId(7)),
+            SceneError::UnknownId(GeometryId(8)),
+            SceneError::InvalidPose,
+            SceneError::InvalidShape("shape-context"),
+            SceneError::InvalidQuery("query-context"),
+            SceneError::LimitExceeded("limit-context"),
+            SceneError::Geometry("geometry-context".to_string()),
+        ];
+        for error in cases {
+            let text = error.to_string();
+            assert!(!text.is_empty(), "empty display for {error:?}");
+            let has_cyrillic = text
+                .chars()
+                .any(|c| ('а'..='я').contains(&c) || c == 'ё' || c == 'Ё');
+            assert!(has_cyrillic, "expected Russian message, got: {text}");
+        }
+        assert!(SceneError::LimitExceeded("x").to_string().contains("лимит"));
+    }
+
+    #[test]
+    fn scene_capacity_limit_is_atomic_and_frees_on_remove() {
+        let mut scene = Scene::with_max_objects(2);
+        assert_eq!(scene.max_objects(), 2);
+        scene
+            .add_point(GeometryId(1), Motor::identity())
+            .expect("first");
+        scene
+            .add_point(GeometryId(2), Motor::identity())
+            .expect("second");
+        let rejected = scene.add_point(GeometryId(3), Motor::identity());
+        assert!(matches!(rejected, Err(SceneError::LimitExceeded(_))));
+        // No partial mutation on the rejected insertion.
+        assert_eq!(scene.len(), 2);
+        assert!(scene.get(GeometryId(3)).is_none());
+        // Removing an object frees capacity again.
+        scene.remove(GeometryId(1)).expect("remove");
+        scene
+            .add_point(GeometryId(3), Motor::identity())
+            .expect("slot freed");
+        assert_eq!(scene.len(), 2);
+        // Default constructor carries the built-in limit.
+        assert_eq!(Scene::new().max_objects(), MAX_SCENE_OBJECTS);
+        assert_eq!(Scene::default().max_objects(), MAX_SCENE_OBJECTS);
+        // A zero limit rejects every insertion without panicking.
+        let mut empty_only = Scene::with_max_objects(0);
+        assert!(matches!(
+            empty_only.add_point(GeometryId(1), Motor::identity()),
+            Err(SceneError::LimitExceeded(_))
+        ));
+        assert!(empty_only.is_empty());
+    }
+
+    #[test]
+    fn generation_bumps_and_partial_eq_ignores_bookkeeping() {
+        let mut scene = Scene::new();
+        assert_eq!(scene.generation(), 0);
+        scene
+            .add_point(GeometryId(1), Motor::identity())
+            .expect("add");
+        assert_eq!(scene.generation(), 1);
+        scene
+            .update_pose(
+                GeometryId(1),
+                Motor::translation(1.0, 0.0, 0.0).expect("tr"),
+            )
+            .expect("update");
+        assert_eq!(scene.generation(), 2);
+        scene.remove(GeometryId(1)).expect("remove");
+        assert_eq!(scene.generation(), 3);
+
+        // Two scenes with identical object lists but different mutation
+        // history compare equal: bookkeeping fields are not part of contents.
+        let mut first = Scene::new();
+        first
+            .add_point(GeometryId(1), Motor::identity())
+            .expect("a1");
+        let mut second = Scene::new();
+        second
+            .add_point(GeometryId(1), Motor::identity())
+            .expect("b1");
+        second
+            .add_point(GeometryId(2), Motor::identity())
+            .expect("b2");
+        second.remove(GeometryId(2)).expect("b remove");
+        assert_eq!(first, second);
+        assert_ne!(first.generation(), second.generation());
+    }
+
+    #[test]
+    fn cell_range_validates_bounds_and_counts_cells() {
+        let range = cell_range([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 1.0).expect("unit box range");
+        assert_eq!(range.0, [-1, -1, -1]);
+        assert_eq!(range.1, [1, 1, 1]);
+        assert_eq!(range.2, 27);
+
+        assert!(cell_range([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 1.0).is_none());
+        assert!(cell_range([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0], 1.0).is_none());
+
+        // A huge finite box clamps to the i32 cell range but its total still
+        // fits u128 and clearly exceeds the query budget.
+        let huge = cell_range([-1.0e30, -1.0e30, -1.0e30], [1.0e30, 1.0e30, 1.0e30], 1.0)
+            .expect("huge range");
+        assert!(huge.2 > MAX_INDEX_QUERY_CELLS);
+
+        // A tiny cell size makes an ordinary object cover an absurd range.
+        let tiny =
+            cell_range([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 1.0e-20).expect("tiny cell range");
+        assert!(tiny.2 > MAX_INDEX_CELLS_PER_OBJECT);
+    }
+
+    #[test]
+    fn index_huge_extents_become_global_and_bad_queries_return_all() {
+        let mut scene = Scene::new();
+        // Index 0: enormous sphere whose cell range would explode the grid.
+        scene
+            .add_sphere(GeometryId(1), Motor::identity(), 1.0e20)
+            .expect("huge sphere");
+        // Index 1: ordinary far-away sphere used to verify pruning still works.
+        scene
+            .add_sphere(
+                GeometryId(2),
+                Motor::translation(100.0, 0.0, 0.0).expect("tr"),
+                0.5,
+            )
+            .expect("far sphere");
+
+        let index = SceneIndex::build(&scene, 1.0).expect("index");
+        assert_eq!(index.object_count(), 2);
+        assert!((index.cell_size() - 1.0).abs() <= f32::EPSILON);
+
+        // Small box around the origin: the huge sphere is a global candidate,
+        // the far sphere is pruned.
+        let mut candidates = Vec::new();
+        index.query_aabb_candidates([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], &mut candidates);
+        assert_eq!(candidates, vec![0]);
+
+        // Prefilled output is replaced, not appended to.
+        let mut prefilled = vec![999usize, 998];
+        index.query_aabb_candidates([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], &mut prefilled);
+        assert_eq!(prefilled, vec![0]);
+
+        // Over-budget query box -> conservative full list.
+        let mut huge_query = Vec::new();
+        index.query_aabb_candidates(
+            [-1.0e30, -1.0e30, -1.0e30],
+            [1.0e30, 1.0e30, 1.0e30],
+            &mut huge_query,
+        );
+        assert_eq!(huge_query, vec![0, 1]);
+
+        // Inverted and non-finite boxes also fall back to all objects.
+        let mut inverted = Vec::new();
+        index.query_aabb_candidates([1.0, 1.0, 1.0], [-1.0, -1.0, -1.0], &mut inverted);
+        assert_eq!(inverted, vec![0, 1]);
+        let mut nonfinite = Vec::new();
+        index.query_aabb_candidates([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0], &mut nonfinite);
+        assert_eq!(nonfinite, vec![0, 1]);
+
+        // Raw candidate entry points reject non-finite input conservatively.
+        assert_eq!(
+            index.ray_candidates([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            vec![0, 1]
+        );
+        assert_eq!(
+            index.segment_candidates([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0]),
+            vec![0, 1]
+        );
+
+        // An extremely small cell size must not make build iterate forever:
+        // the object is promoted to a global candidate.
+        let mut tiny_scene = Scene::new();
+        tiny_scene
+            .add_sphere(GeometryId(1), Motor::identity(), 1.0)
+            .expect("sphere");
+        let tiny_index = SceneIndex::build(&tiny_scene, 1.0e-20).expect("tiny index");
+        let mut tiny_candidates = Vec::new();
+        tiny_index.query_aabb_candidates([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5], &mut tiny_candidates);
+        assert_eq!(tiny_candidates, vec![0]);
+    }
+
+    #[test]
+    fn aabb_sphere_overflow_is_unbounded() {
+        // Center +/- radius overflows f32 for extreme but finite inputs.
+        assert!(Aabb3::from_sphere([3.0e38, 0.0, 0.0], 3.0e38).is_none());
+        // Ordinary extents remain representable.
+        let normal = Aabb3::from_sphere([10.0, 20.0, 30.0], 2.0).expect("aabb");
+        assert_eq!(normal.min, [8.0, 18.0, 28.0]);
+        assert_eq!(normal.max, [12.0, 22.0, 32.0]);
+        // Negative radii are rejected.
+        assert!(Aabb3::from_sphere([0.0, 0.0, 0.0], -0.1).is_none());
+    }
+
+    #[test]
+    fn stale_index_falls_back_to_exact_scan_after_mutation() {
+        let mut scene = Scene::new();
+        scene
+            .add_sphere(GeometryId(1), Motor::identity(), 1.0)
+            .expect("sphere 1");
+        scene
+            .add_sphere(
+                GeometryId(2),
+                Motor::translation(4.0, 0.0, 0.0).expect("tr"),
+                1.0,
+            )
+            .expect("sphere 2");
+        scene
+            .add_plane(GeometryId(3), Motor::identity(), [0.0, 1.0, 0.0], -3.0)
+            .expect("plane");
+
+        let index = SceneIndex::build(&scene, 1.0).expect("index");
+        let ray = CgaRay::new([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        assert!(index.is_fresh(&scene));
+        let query = SceneQuery::new(&scene);
+        assert_eq!(
+            query
+                .ray_intersect_indexed(&ray, &index)
+                .expect("indexed fresh"),
+            query.ray_intersect(&ray).expect("brute fresh")
+        );
+
+        // Removing the first object shifts stored indices; the old index is stale.
+        scene.remove(GeometryId(1)).expect("remove");
+        assert!(!index.is_fresh(&scene));
+
+        let query = SceneQuery::new(&scene);
+        let indexed = query
+            .ray_intersect_indexed(&ray, &index)
+            .expect("indexed stale");
+        let brute = query.ray_intersect(&ray).expect("brute stale");
+        assert_eq!(indexed, brute);
+        assert_eq!(
+            query
+                .nearest_hit_indexed(&ray, &index)
+                .expect("nearest indexed stale"),
+            query.nearest_hit(&ray).expect("nearest brute stale")
+        );
+
+        // A rebuilt index is fresh again and reports the new object count.
+        let rebuilt = SceneIndex::build(&scene, 1.0).expect("rebuild");
+        assert!(rebuilt.is_fresh(&scene));
+        assert_eq!(rebuilt.object_count(), scene.len());
+    }
+
+    #[test]
+    fn indexed_and_bruteforce_match_on_mixed_scene() {
+        let mut scene = Scene::new();
+        let spheres: [(u32, [f32; 3], f32); 6] = [
+            (1, [0.0, 0.0, 0.0], 1.0),
+            (2, [3.0, 0.0, 0.0], 0.7),
+            (3, [-2.0, 1.0, 0.0], 0.5),
+            (4, [0.0, 5.0, 2.0], 1.2),
+            (5, [2.0, -2.0, -1.0], 0.9),
+            (6, [-4.0, -3.0, 1.0], 0.6),
+        ];
+        for (id, center, radius) in spheres {
+            scene
+                .add_sphere(
+                    GeometryId(id),
+                    Motor::translation(center[0], center[1], center[2]).expect("tr"),
+                    radius,
+                )
+                .expect("add sphere");
+        }
+        scene
+            .add_plane(GeometryId(10), Motor::identity(), [0.0, 0.0, 1.0], -4.0)
+            .expect("plane");
+        scene
+            .add_point(GeometryId(11), Motor::identity())
+            .expect("point");
+
+        let index = SceneIndex::build(&scene, 1.5).expect("index");
+        let query = SceneQuery::new(&scene);
+        let rays = [
+            CgaRay::new([-10.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray x"),
+            CgaRay::new([-6.0, -4.0, -3.0], [0.6, 0.5, 0.6]).expect("ray diag"),
+            CgaRay::new([0.0, 0.0, -10.0], [0.0, 0.0, 1.0]).expect("ray z"),
+            CgaRay::new([20.0, 20.0, 20.0], [1.0, 0.0, 0.0]).expect("ray miss"),
+        ];
+        for ray in &rays {
+            let brute = query.ray_intersect(ray).expect("brute");
+            let indexed = query.ray_intersect_indexed(ray, &index).expect("indexed");
+            assert_eq!(brute, indexed, "ray {ray:?}");
+            assert_eq!(
+                query.nearest_hit(ray).expect("nearest brute"),
+                query
+                    .nearest_hit_indexed(ray, &index)
+                    .expect("nearest indexed"),
+                "nearest ray {ray:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frustum_corners_large_scale_are_finite_and_deterministic() {
+        let identity = Motor::identity();
+        let half = 1000.0f32;
+        // Inward normals with offsets describing the box [-half, half]^3.
+        let specs = [
+            (identity, [0.0, 0.0, 1.0], -half),
+            (identity, [0.0, 0.0, -1.0], -half),
+            (identity, [1.0, 0.0, 0.0], -half),
+            (identity, [-1.0, 0.0, 0.0], -half),
+            (identity, [0.0, 1.0, 0.0], -half),
+            (identity, [0.0, -1.0, 0.0], -half),
+        ];
+        let frustum = CgaFrustum::from_motor_planes(specs).expect("large frustum");
+        let corners = frustum.corners().expect("corners");
+        assert_eq!(corners.len(), MAX_FRUSTUM_CORNERS);
+        for point in corners.as_slice() {
+            for axis in 0..3 {
+                assert!(point[axis].is_finite());
+                assert!(
+                    (point[axis].abs() - half).abs() <= 1.0,
+                    "unexpected corner {point:?}"
+                );
+            }
+        }
+        assert_eq!(corners, frustum.corners().expect("repeat corners"));
+    }
+
+    #[test]
+    fn extreme_finite_normal_still_normalizes_and_classifies() {
+        // The f32 length of [3e38, 3e38, 0] overflows; f64 normalization must
+        // keep the direction instead of reporting the normal degenerate.
+        let unit =
+            normalize3([3.0e38, 3.0e38, 0.0], crate::cga::CGA_EPSILON).expect("extreme normal");
+        let inv_sqrt2 = core::f32::consts::FRAC_1_SQRT_2;
+        assert!((unit[0] - inv_sqrt2).abs() <= 1.0e-5);
+        assert!((unit[1] - inv_sqrt2).abs() <= 1.0e-5);
+        assert!(unit[2].abs() <= 1.0e-6);
+
+        let frustum = cga_box_frustum();
+        // [A, A, 0] . x = A is the plane x + y = 1, which cuts the unit box.
+        let crossing = frustum
+            .classify_plane([3.0e38, 3.0e38, 0.0], 3.0e38, 1.0e-5)
+            .expect("extreme plane classification");
+        assert_eq!(crossing, FrustumContainment::Intersecting);
+    }
+
+    #[test]
+    fn query_input_validation_returns_typed_errors() {
+        let frustum = cga_box_frustum();
+        let eps = 1.0e-5;
+        assert!(matches!(
+            frustum.classify_sphere([0.0, 0.0, 0.0], -1.0, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            frustum.classify_sphere([f32::NAN, 0.0, 0.0], 1.0, eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            frustum.classify_point([0.0, f32::INFINITY, 0.0], eps),
+            Err(SceneError::InvalidQuery(_))
+        ));
+
+        let mut scene = Scene::new();
+        scene
+            .add_sphere(GeometryId(1), Motor::identity(), 1.0)
+            .expect("add");
+        let query = SceneQuery::new(&scene);
+        assert!(query.sphere_overlap([0.0, 0.0, 0.0], -0.5).is_err());
+        assert!(query.sphere_overlap([f32::NAN, 0.0, 0.0], 1.0).is_err());
+        assert!(query.point_in_sphere([f32::INFINITY, 0.0, 0.0]).is_err());
+    }
+
+    fn smoke_mix(hash: u64, word: u64) -> u64 {
+        let mut value = hash ^ word;
+        value ^= value >> 30;
+        value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value ^= value >> 27;
+        value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^= value >> 31;
+        value
+    }
+
+    fn smoke_hash_hit(mut hash: u64, hit: &SceneHit) -> u64 {
+        hash = smoke_mix(hash, u64::from(hit.id.0));
+        hash = smoke_mix(hash, u64::from(hit.t.to_bits()));
+        for component in hit.point {
+            hash = smoke_mix(hash, u64::from(component.to_bits()));
+        }
+        for component in hit.normal {
+            hash = smoke_mix(hash, u64::from(component.to_bits()));
+        }
+        hash
+    }
+
+    /// Deterministic, time-free workload used by the benchmark smoke test.
+    /// Returns `(folded hash, interaction count)` and asserts indexed/brute
+    /// equivalence on every ray.
+    fn run_hash_workload(scene: &Scene, index: &SceneIndex) -> (u64, usize) {
+        let query = SceneQuery::new(scene);
+        let mut hash = 0x9e37_79b9_7f4a_7c15u64;
+        let mut interactions = 0usize;
+
+        for i in 0..96u32 {
+            let origin_x = -28.0 + (i % 12) as f32 * 5.0;
+            let origin_y = -11.0 + (i / 12) as f32 * 3.0;
+            let ray =
+                CgaRay::new([origin_x, origin_y, -20.0], [0.25, 0.15, 1.0]).expect("workload ray");
+
+            let brute = query.ray_intersect(&ray).expect("brute hits");
+            let indexed = query
+                .ray_intersect_indexed(&ray, index)
+                .expect("indexed hits");
+            assert_eq!(brute, indexed, "indexed/brute mismatch on ray {i}");
+
+            let nearest_brute = query.nearest_hit(&ray).expect("nearest brute");
+            let nearest_indexed = query
+                .nearest_hit_indexed(&ray, index)
+                .expect("nearest indexed");
+            assert_eq!(
+                nearest_brute, nearest_indexed,
+                "nearest mismatch on ray {i}"
+            );
+
+            for hit in &brute {
+                hash = smoke_hash_hit(hash, hit);
+            }
+            interactions += brute.len();
+
+            let mut candidates = Vec::new();
+            index.query_aabb_candidates(
+                [origin_x - 3.0, origin_y - 3.0, -3.0],
+                [origin_x + 3.0, origin_y + 3.0, 3.0],
+                &mut candidates,
+            );
+            for candidate in &candidates {
+                hash = smoke_mix(hash, *candidate as u64);
+            }
+            interactions += candidates.len();
+        }
+
+        for i in 0..24u32 {
+            let y = -10.0 + (i % 8) as f32 * 3.0;
+            let segment =
+                CgaSegment::new([-30.0, y, 0.0], [30.0, y + 1.5, 0.0]).expect("workload segment");
+            let hits = query.segment_intersect(&segment).expect("segment hits");
+            for hit in &hits {
+                hash = smoke_hash_hit(hash, hit);
+            }
+            interactions += hits.len();
+        }
+
+        (hash, interactions)
+    }
+
+    #[test]
+    fn benchmark_hash_smoke_indexed_equivalence_and_determinism() {
+        let mut scene = Scene::new();
+        let mut next_id = 1u32;
+        for gx in 0..16u32 {
+            for gy in 0..8u32 {
+                let x = gx as f32 * 3.0 - 24.0;
+                let y = gy as f32 * 3.0 - 10.5;
+                scene
+                    .add_sphere(
+                        GeometryId(next_id),
+                        Motor::translation(x, y, 0.0).expect("grid motor"),
+                        0.8,
+                    )
+                    .expect("grid sphere");
+                next_id += 1;
+            }
+        }
+        // Ceiling y = 12 (normal -Y, offset -12) and plane z = 3 (normal -Z).
+        scene
+            .add_plane(
+                GeometryId(next_id),
+                Motor::identity(),
+                [0.0, -1.0, 0.0],
+                -12.0,
+            )
+            .expect("ceiling");
+        next_id += 1;
+        scene
+            .add_plane(
+                GeometryId(next_id),
+                Motor::identity(),
+                [0.0, 0.0, -1.0],
+                -3.0,
+            )
+            .expect("z plane");
+        next_id += 1;
+        for p in 0..8u32 {
+            scene
+                .add_point(
+                    GeometryId(next_id),
+                    Motor::translation(p as f32 * 2.0 - 7.0, 0.0, 0.0).expect("point motor"),
+                )
+                .expect("grid point");
+            next_id += 1;
+        }
+
+        let index = SceneIndex::build(&scene, 3.0).expect("bench index");
+        assert!(index.is_fresh(&scene));
+
+        let (hash_one, count_one) = run_hash_workload(&scene, &index);
+        let (hash_two, count_two) = run_hash_workload(&scene, &index);
+        assert_eq!(hash_one, hash_two, "workload hash must be deterministic");
+        assert_eq!(count_one, count_two);
+        assert!(count_one > 0, "workload must produce interactions");
+
+        // After a far-away insertion the index is stale; the high-level
+        // queries fall back to exact scans, so the same workload is unchanged.
+        scene
+            .add_sphere(
+                GeometryId(next_id),
+                Motor::translation(50.0, 0.0, 0.0).expect("far motor"),
+                1.0,
+            )
+            .expect("far sphere");
+        assert!(!index.is_fresh(&scene));
+        let (hash_stale, count_stale) = run_hash_workload(&scene, &index);
+        assert_eq!(hash_stale, hash_one);
+        assert_eq!(count_stale, count_one);
     }
 }

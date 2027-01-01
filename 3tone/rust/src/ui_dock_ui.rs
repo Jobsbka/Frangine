@@ -1102,13 +1102,14 @@ fn close_rect_for_tab(tab: Rect, config: &DockUiConfig) -> Rect {
         return tab;
     }
     let margin = ((tab.width() - size) * 0.5).clamp(0.0, 2.0);
-    let min_x = tab.max.x - size - margin;
-    let min_y = tab.min.y + (tab.height() - size) * 0.5;
-    Rect::new(
-        Vec2::new(min_x, min_y),
-        Vec2::new(min_x + size, min_y + size),
-    )
-    .unwrap_or(tab)
+    let min_x = (tab.max.x - size - margin).clamp(tab.min.x, tab.max.x - size);
+    let min_y = (tab.min.y + (tab.height() - size) * 0.5).clamp(tab.min.y, tab.max.y - size);
+    let max_x = min_x + size;
+    let max_y = min_y + size;
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return tab;
+    }
+    Rect::new(Vec2::new(min_x, min_y), Vec2::new(max_x, max_y)).unwrap_or(tab)
 }
 
 fn leaf_tab_rects(placement: &DockPlacement, config: &DockUiConfig) -> Vec<DockTabRect> {
@@ -1119,8 +1120,8 @@ fn leaf_tab_rects(placement: &DockPlacement, config: &DockUiConfig) -> Vec<DockT
         return Vec::new();
     }
     let mut tabs = Vec::new();
+    let mut offset = 0.0_f32;
     for (index, panel) in placement.tabs.iter().enumerate() {
-        let offset = config.tab_width * index as f32;
         let left = leaf.min.x + offset;
         if !left.is_finite() || left >= leaf.max.x {
             break;
@@ -1141,6 +1142,10 @@ fn leaf_tab_rects(placement: &DockPlacement, config: &DockUiConfig) -> Vec<DockT
             leaf_rect: leaf,
             leaf_panel: placement.panel,
         });
+        offset += config.tab_width;
+        if !offset.is_finite() {
+            break;
+        }
     }
     tabs
 }
@@ -2194,5 +2199,240 @@ mod tests {
             texture_pixel(&first, 10, 100),
             texture_pixel(&first, 100, 130)
         );
+    }
+
+    #[test]
+    fn floating_drag_cancel_restores_rect_and_threshold_click_is_noop() {
+        let mut layout = two_leaf_layout();
+        layout.open_panel(p(3)).unwrap();
+        let original = rect(100.0, 100.0, 300.0, 260.0);
+        layout.float_panel(p(3), original).unwrap();
+        let mut state = DockUiState::new(layout);
+        let vp = viewport();
+
+        let down = state.pointer_down(vp, Vec2::new(110.0, 110.0)).unwrap();
+        assert_eq!(down, DockUiEvent::FloatingDragStarted { panel: p(3) });
+        let moved = state.pointer_move(vp, Vec2::new(140.0, 130.0)).unwrap();
+        match moved {
+            DockUiEvent::MovedFloating { panel, rect: got } => {
+                assert_eq!(panel, p(3));
+                assert_rect_close(got, rect(130.0, 120.0, 330.0, 280.0));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        state.cancel_drag().unwrap();
+        assert!(!state.is_dragging());
+        let floats = state.floating_rects();
+        assert_eq!(floats.len(), 1);
+        assert_rect_close(floats[0].rect, original);
+
+        // Small movement below threshold is treated as click/no-op on release.
+        let mut tab_state = two_leaf_state();
+        tab_state.pointer_down(vp, Vec2::new(20.0, 10.0)).unwrap();
+        let tiny = tab_state.pointer_move(vp, Vec2::new(22.0, 11.0)).unwrap();
+        assert_eq!(tiny, DockUiEvent::None);
+        let up = tab_state.pointer_up(vp, Vec2::new(22.0, 11.0)).unwrap();
+        assert_eq!(up, DockUiEvent::None);
+        assert!(!tab_state.is_dragging());
+        assert!(tab_state.layout().floating().is_empty());
+    }
+
+    #[test]
+    fn floating_body_focus_and_no_drop_target_over_other_floating() {
+        let mut layout = DockLayout::new();
+        layout.open_panel(p(1)).unwrap();
+        layout.open_panel(p(2)).unwrap();
+        layout
+            .float_panel(p(1), rect(20.0, 20.0, 220.0, 180.0))
+            .unwrap();
+        layout
+            .float_panel(p(2), rect(260.0, 20.0, 460.0, 180.0))
+            .unwrap();
+        let mut state = DockUiState::new(layout);
+        let vp = viewport();
+
+        // Body click focuses but does not start drag.
+        let focus = state.pointer_down(vp, Vec2::new(280.0, 100.0)).unwrap();
+        assert_eq!(focus, DockUiEvent::Focused { panel: p(2) });
+        assert!(!state.is_dragging());
+        assert_eq!(state.layout().active_panel(), Some(p(2)));
+
+        // Drag panel 2 over panel 1: no dock target should be offered.
+        let down = state.pointer_down(vp, Vec2::new(280.0, 30.0)).unwrap();
+        assert_eq!(down, DockUiEvent::FloatingDragStarted { panel: p(2) });
+        let moved = state.pointer_move(vp, Vec2::new(100.0, 100.0)).unwrap();
+        match moved {
+            DockUiEvent::MovedFloating { panel, .. } => assert_eq!(panel, p(2)),
+            other => panic!("unexpected event {other:?}"),
+        }
+        match state.drag_preview() {
+            Some(DockDragPreview::Floating { drop_target, .. }) => {
+                assert_eq!(drop_target, None);
+            }
+            other => panic!("unexpected preview {other:?}"),
+        }
+        let up = state.pointer_up(vp, Vec2::new(100.0, 100.0)).unwrap();
+        match up {
+            DockUiEvent::MovedFloating { panel, .. } => assert_eq!(panel, p(2)),
+            other => panic!("unexpected event {other:?}"),
+        }
+        assert_eq!(state.layout().floating().len(), 2);
+    }
+
+    #[test]
+    fn tab_drag_outside_viewport_creates_default_floating_rect() {
+        let mut state = two_leaf_state();
+        let vp = viewport();
+        state.pointer_down(vp, Vec2::new(20.0, 10.0)).unwrap();
+        state.pointer_move(vp, Vec2::new(900.0, 700.0)).unwrap();
+        match state.drag_preview() {
+            Some(DockDragPreview::Tab {
+                panel,
+                floating_preview,
+                drop_target,
+                ..
+            }) => {
+                assert_eq!(panel, p(1));
+                assert_eq!(drop_target, None);
+                assert_rect_close(
+                    floating_preview.unwrap_or_default(),
+                    rect(
+                        880.0,
+                        690.0,
+                        880.0 + DEFAULT_FLOATING_WIDTH,
+                        690.0 + DEFAULT_FLOATING_HEIGHT,
+                    ),
+                );
+            }
+            other => panic!("unexpected preview {other:?}"),
+        }
+        let event = state.pointer_up(vp, Vec2::new(900.0, 700.0)).unwrap();
+        match event {
+            DockUiEvent::Floated { panel, rect: got } => {
+                assert_eq!(panel, p(1));
+                assert_rect_close(
+                    got,
+                    rect(
+                        880.0,
+                        690.0,
+                        880.0 + DEFAULT_FLOATING_WIDTH,
+                        690.0 + DEFAULT_FLOATING_HEIGHT,
+                    ),
+                );
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        assert_eq!(state.layout().floating().len(), 1);
+    }
+
+    #[test]
+    fn clamp_keeps_oversized_floating_window_aligned_to_viewport_left_edge() {
+        let mut layout = DockLayout::new();
+        layout.open_panel(p(1)).unwrap();
+        let start = rect(-50.0, 10.0, 950.0, 210.0);
+        layout.float_panel(p(1), start).unwrap();
+        let mut state = DockUiState::new(layout);
+        let vp = rect(0.0, 0.0, 800.0, 600.0);
+        state.pointer_down(vp, Vec2::new(10.0, 20.0)).unwrap();
+        let moved = state.pointer_move(vp, Vec2::new(200.0, 20.0)).unwrap();
+        match moved {
+            DockUiEvent::MovedFloating { panel, rect: got } => {
+                assert_eq!(panel, p(1));
+                assert_rect_close(got, rect(0.0, 10.0, 1000.0, 210.0));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_up_without_drag_and_invalid_drag_state_inputs_are_safe() {
+        let mut state = two_leaf_state();
+        let vp = viewport();
+        assert_eq!(
+            state.pointer_up(vp, Vec2::new(f32::NAN, 0.0)),
+            Err(DockUiError::InvalidPoint)
+        );
+        assert_eq!(
+            state.pointer_up(vp, Vec2::new(10.0, 10.0)).unwrap(),
+            DockUiEvent::None
+        );
+
+        // Start a tab drag then force invalid viewport on move; drag state must remain.
+        state.pointer_down(vp, Vec2::new(20.0, 10.0)).unwrap();
+        let before = state.layout().to_json_str().unwrap();
+        let bad_vp = rect(0.0, 0.0, 2.0, 2.0);
+        assert!(matches!(
+            state.pointer_move(bad_vp, Vec2::new(100.0, 100.0)),
+            Err(DockUiError::Dock(LayoutError::InvalidGeometry))
+        ));
+        assert!(state.is_dragging());
+        assert_eq!(before, state.layout().to_json_str().unwrap());
+        state.cancel_drag().unwrap();
+        assert!(!state.is_dragging());
+    }
+
+    #[test]
+    fn deterministic_benchmark_smoke_build_draw_list_fold() {
+        let mut layout = DockLayout::new();
+        layout.open_panel(p(1)).unwrap();
+        layout
+            .split_leaf(p(1), SplitDir::Horizontal, 0.45, p(2))
+            .unwrap();
+        layout.open_panel(p(3)).unwrap();
+        layout
+            .split_leaf(p(2), SplitDir::Vertical, 0.35, p(4))
+            .unwrap();
+        layout.open_panel(p(5)).unwrap();
+        layout
+            .float_panel(p(5), rect(30.0, 40.0, 260.0, 220.0))
+            .unwrap();
+        let state = DockUiState::new(layout);
+        let vp = rect(0.0, 0.0, 1024.0, 768.0);
+
+        let checksum = |list: &UiDrawList| -> u64 {
+            let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+            for batch in &list.batches {
+                acc = acc.wrapping_mul(1_099_511_628_211);
+                acc ^= batch.vertices.len() as u64;
+                acc = acc.wrapping_mul(1_099_511_628_211);
+                acc ^= batch.indices.len() as u64;
+                if let Some(scissor) = batch.scissor {
+                    let r = scissor.rect();
+                    for value in [r.min.x, r.min.y, r.max.x, r.max.y] {
+                        acc ^= u64::from(value.to_bits());
+                        acc = acc.wrapping_mul(1_099_511_628_211);
+                    }
+                }
+                for vertex in &batch.vertices {
+                    acc ^= u64::from(vertex.pos.x.to_bits());
+                    acc = acc.wrapping_mul(1_099_511_628_211);
+                    acc ^= u64::from(vertex.pos.y.to_bits());
+                    acc = acc.wrapping_mul(1_099_511_628_211);
+                    acc ^= u64::from(vertex.color.r);
+                    acc ^= u64::from(vertex.color.g) << 8;
+                    acc ^= u64::from(vertex.color.b) << 16;
+                    acc ^= u64::from(vertex.color.a) << 24;
+                }
+            }
+            acc
+        };
+
+        let mut fold: u64 = 0;
+        let mut expected: Option<u64> = None;
+        for _ in 0..64 {
+            let list = state.build_draw_list(vp, 1.25).unwrap();
+            list.validate().unwrap();
+            let c = checksum(&list);
+            match expected {
+                Some(prev) => assert_eq!(prev, c),
+                None => expected = Some(c),
+            }
+            fold = fold.wrapping_add(c).rotate_left(5) ^ c;
+        }
+        assert_eq!(
+            expected,
+            Some(checksum(&state.build_draw_list(vp, 1.25).unwrap()))
+        );
+        assert_ne!(fold, 0);
     }
 }

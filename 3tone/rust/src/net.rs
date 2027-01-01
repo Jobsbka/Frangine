@@ -2943,9 +2943,11 @@ fn simulate_player(
         }
     }
     let dt = TICK_SECONDS as f32;
-    // Safety clamp: keep the legacy arena bound only for collider-free legacy sessions;
-    // when world colliders are provided they define real walls and the terrain/walkability
-    // bounds stop the player far outside the visible courtyard (no invisible square box).
+    // Safety clamp: keep the legacy arena bound (`ARENA_HALF_EXTENT - radius`) only for
+    // collider-free legacy sessions. When world colliders or terrain queries are provided,
+    // the arena boundary is extended (`ARENA_HALF_EXTENT + 24.0 - radius`) to accommodate
+    // multi-room locations and expanded courtyards (e.g. T-123/T-193 native scenes), relying
+    // on physical colliders and terrain walkability masks to prevent escaping the valid mesh.
     let base_limit = ARENA_HALF_EXTENT - radius;
     let limit = if colliders.is_empty() {
         base_limit
@@ -3765,6 +3767,47 @@ impl<T: NetTransport> HostSession<T> {
 
     /// Apply a mechanism mutation (lever/gate/portal/latch/rune) and emit an event.
     pub fn apply_mechanism(&mut self, mechanism: MechanismState) -> Result<WorldEvent, NetError> {
+        mechanism.validate(MSG_WORLD_SNAPSHOT)?;
+        if self
+            .world_state
+            .mechanisms
+            .iter()
+            .any(|item| item.id == mechanism.id)
+        {
+            return Err(NetError::InvalidMessage {
+                message_type: MSG_WORLD_SNAPSHOT,
+                reason: "дублирование id механизма запрещено при добавлении",
+            });
+        }
+        if self.world_state.mechanisms.len() >= MAX_MECHANISMS {
+            return Err(NetError::InvalidMessage {
+                message_type: MSG_WORLD_SNAPSHOT,
+                reason: "слишком много механизмов",
+            });
+        }
+        self.world_state.mechanisms.push(mechanism);
+        self.world_state.mechanisms.sort_by_key(|item| item.id);
+        for index in 1..self.world_state.mechanisms.len() {
+            if self.world_state.mechanisms[index - 1].id == self.world_state.mechanisms[index].id {
+                return Err(NetError::InvalidMessage {
+                    message_type: MSG_WORLD_SNAPSHOT,
+                    reason: "обнаружены дубликаты id механизмов",
+                });
+            }
+        }
+        self.world_state.revision = self.world_state.revision.saturating_add(1);
+        self.world_state.tick = self.tick;
+        let event = self.push_world_event(
+            WorldEventKind::MechanismChanged,
+            mechanism.id,
+            mechanism.value,
+            HOST_SLOT,
+        )?;
+        Ok(event)
+    }
+
+    /// Update or add a mechanism mutation (lever/gate/portal/latch/rune) and emit an event.
+    pub fn upsert_mechanism(&mut self, mechanism: MechanismState) -> Result<WorldEvent, NetError> {
         mechanism.validate(MSG_WORLD_SNAPSHOT)?;
         if let Some(existing) = self
             .world_state
@@ -7215,5 +7258,37 @@ mod tests {
         };
         // actor_slot > MAX_PLAYERS is invalid
         assert!(packet.encode().is_err());
+    }
+
+    #[test]
+    fn apply_mechanism_rejects_duplicate_id_with_typed_error() {
+        let net = InMemoryNetwork::new();
+        let mut host =
+            HostSession::new(net.endpoint(30).expect("host"), HostConfig::default()).expect("host");
+        let m1 = MechanismState {
+            id: 5,
+            kind: MechanismKind::Lever,
+            active: true,
+            value: 1,
+            target: 0,
+            cooldown_ticks: 0,
+        };
+        host.apply_mechanism(m1).expect("first apply ok");
+        let m2 = MechanismState {
+            id: 5,
+            kind: MechanismKind::Gate,
+            active: false,
+            value: 0,
+            target: 0,
+            cooldown_ticks: 0,
+        };
+        let err = host.apply_mechanism(m2);
+        assert!(err.is_err());
+        match err {
+            Err(NetError::InvalidMessage { reason, .. }) => {
+                assert!(reason.contains("дублирование"));
+            }
+            _ => panic!("ожидалась ошибка дублирования id механизма"),
+        }
     }
 }

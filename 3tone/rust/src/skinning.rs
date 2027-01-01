@@ -59,6 +59,23 @@ use crate::skeleton::{Pose, SkeletonAsset, SkeletonError, MAX_JOINTS};
 /// so the limit is fixed in the public API.
 pub const MAX_INFLUENCES: usize = 4;
 
+/// Maximum number of raw `(joint, weight)` influences accepted by
+/// [`SkinWeights::canonicalize`] and [`SkinWeights::from_influences`].
+///
+/// The canonical result keeps only the top [`MAX_INFLUENCES`] entries; this
+/// bound protects the merge pass from unbounded input slices. Larger lists
+/// return [`SkinningError::TooManyInfluences`].
+pub const MAX_RAW_INFLUENCES: usize = 1024;
+
+/// Maximum number of vertices accepted by a skinning call or
+/// [`SkinInstance::try_new`].
+///
+/// The limit matches the native asset vertex budget and bounds the six CPU
+/// buffers maintained by a skinning instance (positions, normals, tangents,
+/// and their scratch copies) to about 108 MiB. Constructors and per-call
+/// validation reject larger counts with [`SkinningError::TooManyVertices`].
+pub const MAX_VERTICES: usize = 1_500_000;
+
 /// Weights at or below this threshold are treated as zero during
 /// canonicalisation.
 const WEIGHT_EPSILON: f32 = EPSILON;
@@ -121,6 +138,25 @@ pub enum SkinningError {
         /// Number of vertices the output buffer can hold.
         available: usize,
     },
+    /// A raw influence list or packed DQS blend exceeded the influence limit.
+    TooManyInfluences {
+        /// Number of influences supplied.
+        count: usize,
+        /// Maximum number accepted by the operation.
+        limit: usize,
+    },
+    /// A skinning instance or input buffer exceeds [`MAX_VERTICES`].
+    TooManyVertices {
+        /// Number of vertices requested.
+        count: usize,
+        /// Maximum supported vertex count.
+        limit: usize,
+    },
+    /// A preallocated skinning buffer could not be allocated.
+    AllocationFailed {
+        /// Requested number of vertices or influences for the allocation.
+        count: usize,
+    },
     /// Underlying skeleton or pose operation failed.
     Skeleton(SkeletonError),
     /// Underlying geometric algebra operation failed.
@@ -153,6 +189,17 @@ impl fmt::Display for SkinningError {
                 f,
                 "skinning output buffer too small: need {required} vertices, have {available}"
             ),
+            Self::TooManyInfluences { count, limit } => write!(
+                f,
+                "skinning influence count {count} exceeds maximum of {limit}"
+            ),
+            Self::TooManyVertices { count, limit } => write!(
+                f,
+                "skinning vertex count {count} exceeds maximum of {limit}"
+            ),
+            Self::AllocationFailed { count } => {
+                write!(f, "skinning buffer allocation failed for {count} entries")
+            }
             Self::Skeleton(error) => write!(f, "skinning skeleton error: {error}"),
             Self::Ga(error) => write!(f, "skinning geometric algebra error: {error}"),
         }
@@ -204,6 +251,8 @@ impl SkinWeights {
     ///
     /// - every weight must be finite and non-negative, otherwise
     ///   [`SkinningError::InvalidWeight`] is returned;
+    /// - `influences.len()` must not exceed [`MAX_RAW_INFLUENCES`], otherwise
+    ///   [`SkinningError::TooManyInfluences`] is returned;
     /// - weights at or below [`crate::ga::EPSILON`] are discarded;
     /// - duplicate joint entries are merged by summing their weights;
     /// - the remaining influences are sorted by descending weight with ties
@@ -215,7 +264,8 @@ impl SkinWeights {
     /// - unused slots receive `weight = 0.0` and `joint = 0`.
     ///
     /// The result is independent of input order. Because this constructor has
-    /// no vertex context, errors report `vertex = 0`.
+    /// no vertex context, errors report `vertex = 0`. Allocation failure of
+    /// the bounded merge buffer returns [`SkinningError::AllocationFailed`].
     pub fn canonicalize(influences: &[(u16, f32)]) -> Result<Self, SkinningError> {
         Self::canonicalize_at(influences, 0)
     }
@@ -226,7 +276,18 @@ impl SkinWeights {
     }
 
     fn canonicalize_at(influences: &[(u16, f32)], vertex: usize) -> Result<Self, SkinningError> {
+        if influences.len() > MAX_RAW_INFLUENCES {
+            return Err(SkinningError::TooManyInfluences {
+                count: influences.len(),
+                limit: MAX_RAW_INFLUENCES,
+            });
+        }
         let mut merged: Vec<(u16, f32)> = Vec::new();
+        merged
+            .try_reserve(influences.len())
+            .map_err(|_| SkinningError::AllocationFailed {
+                count: influences.len(),
+            })?;
         for &(joint, weight) in influences {
             if !weight.is_finite() || weight < 0.0 {
                 return Err(SkinningError::InvalidWeight { vertex });
@@ -263,7 +324,8 @@ impl SkinWeights {
         }
         for weight in weights.iter_mut().take(count) {
             let normalized = f64::from(*weight) / total;
-            *weight = checked_f32(normalized)?;
+            *weight =
+                checked_f32(normalized).map_err(|_| SkinningError::InvalidWeight { vertex })?;
         }
         Ok(Self { joints, weights })
     }
@@ -375,30 +437,17 @@ impl PackedDualQuaternion {
     }
 }
 
-fn dq_dot(lhs: [f32; 4], rhs: [f32; 4]) -> f32 {
+fn dq_to_f64(v: [f32; 4]) -> [f64; 4] {
+    [
+        f64::from(v[0]),
+        f64::from(v[1]),
+        f64::from(v[2]),
+        f64::from(v[3]),
+    ]
+}
+
+fn dq_dot_f64(lhs: [f64; 4], rhs: [f64; 4]) -> f64 {
     lhs[0] * rhs[0] + lhs[1] * rhs[1] + lhs[2] * rhs[2] + lhs[3] * rhs[3]
-}
-
-fn dq_scale(v: [f32; 4], s: f32) -> [f32; 4] {
-    [v[0] * s, v[1] * s, v[2] * s, v[3] * s]
-}
-
-fn dq_add(lhs: [f32; 4], rhs: [f32; 4]) -> [f32; 4] {
-    [
-        lhs[0] + rhs[0],
-        lhs[1] + rhs[1],
-        lhs[2] + rhs[2],
-        lhs[3] + rhs[3],
-    ]
-}
-
-fn dq_sub(lhs: [f32; 4], rhs: [f32; 4]) -> [f32; 4] {
-    [
-        lhs[0] - rhs[0],
-        lhs[1] - rhs[1],
-        lhs[2] - rhs[2],
-        lhs[3] - rhs[3],
-    ]
 }
 
 fn checked_finite_f32(value: f32) -> Result<f32, SkinningError> {
@@ -468,11 +517,27 @@ pub fn pack_motor_dual_quaternion(motor: &Motor) -> Result<PackedDualQuaternion,
 pub type DualQuaternionPalette = (Vec<[f32; 4]>, Vec<[f32; 4]>);
 
 /// Pack every palette motor into dual-quaternion real and dual arrays in palette order.
+///
+/// Palettes longer than [`MAX_JOINTS`] are rejected with
+/// [`SkinningError::Skeleton`]`(SkeletonError::TooManyJoints)` before any
+/// conversion; otherwise the result is deterministic and the input order is
+/// preserved. Allocation failure returns [`SkinningError::AllocationFailed`].
 pub fn pack_motor_palette_dual_quaternions(
     palette: &[Motor],
 ) -> Result<DualQuaternionPalette, SkinningError> {
-    let mut real = Vec::with_capacity(palette.len());
-    let mut dual = Vec::with_capacity(palette.len());
+    if palette.len() > MAX_JOINTS {
+        return Err(SkinningError::Skeleton(SkeletonError::TooManyJoints));
+    }
+    let mut real = Vec::new();
+    let mut dual = Vec::new();
+    real.try_reserve_exact(palette.len())
+        .map_err(|_| SkinningError::AllocationFailed {
+            count: palette.len(),
+        })?;
+    dual.try_reserve_exact(palette.len())
+        .map_err(|_| SkinningError::AllocationFailed {
+            count: palette.len(),
+        })?;
     for motor in palette {
         let packed = pack_motor_dual_quaternion(motor)?;
         real.push(packed.real);
@@ -515,49 +580,157 @@ pub fn apply_packed_dq_direction(dq: PackedDualQuaternion, direction: [f32; 3]) 
 
 /// Blend packed dual quaternions with DQS sign alignment and Study projection.
 ///
-/// This mirrors the shader contract: align each influence to the pivot sign,
-/// weighted sum, normalize, then project dual onto the Study constraint.
-pub fn blend_packed_dual_quaternions(
+/// This mirrors the shader contract: align each influence to the pivot sign
+/// (the first influence with weight above [`crate::ga::EPSILON`]), weighted
+/// sum, normalize, then project dual onto the Study constraint.
+///
+/// Validation and limits:
+///
+/// - the influence slice must contain at most [`MAX_INFLUENCES`] entries,
+///   otherwise [`SkinningError::TooManyInfluences`] is returned;
+/// - every weight must be finite and non-negative, otherwise
+///   [`SkinningError::InvalidWeight`] is returned;
+/// - every quaternion component must be finite, otherwise
+///   [`SkinningError::Ga`]`(GaError::NonFinite)` is returned;
+/// - zero or tiny weights at or below [`crate::ga::EPSILON`] are ignored;
+/// - empty input or a total weight at or below [`crate::ga::EPSILON`]
+///   returns [`SkinningError::DegenerateWeights`];
+/// - a degenerate blended real part returns
+///   [`SkinningError::Ga`]`(GaError::DegenerateMotor)`, and an intermediate
+///   or translation overflow returns [`SkinningError::Ga`]`(GaError::NonFinite)`.
+///
+/// Accumulation, normalization, and Study projection use `f64` so large
+/// finite weights (for example `f32::MAX`) do not overflow intermediate sums.
+/// The result is deterministic, allocation-free, and satisfies the packed DQ
+/// invariants (`|real| == 1`, `real · dual == 0`).
+fn accumulate_dq_influences(
     influences: &[(PackedDualQuaternion, f32)],
-) -> Result<PackedDualQuaternion, SkinningError> {
-    let mut pivot = None;
-    let mut real_sum = [0.0f32; 4];
-    let mut dual_sum = [0.0f32; 4];
-    let mut total = 0.0f32;
+) -> Result<([f64; 4], [f64; 4]), SkinningError> {
+    let mut pivot: Option<[f64; 4]> = None;
+    let mut real_sum = [0.0f64; 4];
+    let mut dual_sum = [0.0f64; 4];
+    let mut total = 0.0f64;
     for (dq, weight) in influences {
         if !weight.is_finite() || *weight < 0.0 {
             return Err(SkinningError::InvalidWeight { vertex: 0 });
         }
+        for value in dq.real.into_iter().chain(dq.dual) {
+            checked_finite_f32(value)?;
+        }
         if *weight <= EPSILON {
             continue;
         }
-        let mut sample = *dq;
+        let mut real = dq_to_f64(dq.real);
+        let mut dual = dq_to_f64(dq.dual);
         if let Some(pivot_real) = pivot {
-            if dq_dot(sample.real, pivot_real) < 0.0 {
-                sample = sample.negated();
+            if dq_dot_f64(real, pivot_real) < 0.0 {
+                for value in &mut real {
+                    *value = -*value;
+                }
+                for value in &mut dual {
+                    *value = -*value;
+                }
             }
         } else {
-            pivot = Some(sample.real);
+            pivot = Some(real);
         }
-        real_sum = dq_add(real_sum, dq_scale(sample.real, *weight));
-        dual_sum = dq_add(dual_sum, dq_scale(sample.dual, *weight));
-        total += *weight;
+        let weight64 = f64::from(*weight);
+        for axis in 0..4 {
+            real_sum[axis] += real[axis] * weight64;
+            dual_sum[axis] += dual[axis] * weight64;
+        }
+        total += weight64;
     }
-    if !total.is_finite() || total <= EPSILON {
+    if !total.is_finite() || total <= f64::from(EPSILON) {
         return Err(SkinningError::DegenerateWeights { vertex: 0 });
     }
-    let inv_total = total.recip();
-    let real = dq_scale(real_sum, inv_total);
-    let dual = dq_scale(dual_sum, inv_total);
-    let len_sq = dq_dot(real, real);
-    if !len_sq.is_finite() || len_sq <= EPSILON * EPSILON {
+    let inv_total = 1.0 / total;
+    for axis in 0..4 {
+        real_sum[axis] *= inv_total;
+        dual_sum[axis] *= inv_total;
+    }
+    if real_sum
+        .iter()
+        .chain(dual_sum.iter())
+        .any(|value| !value.is_finite())
+    {
+        return Err(SkinningError::Ga(GaError::NonFinite));
+    }
+    Ok((real_sum, dual_sum))
+}
+
+fn normalize_project_dq(
+    mut real: [f64; 4],
+    mut dual: [f64; 4],
+) -> Result<([f64; 4], [f64; 4]), SkinningError> {
+    let len_sq = dq_dot_f64(real, real);
+    if !len_sq.is_finite() {
+        return Err(SkinningError::Ga(GaError::NonFinite));
+    }
+    if len_sq <= f64::from(EPSILON) * f64::from(EPSILON) {
         return Err(SkinningError::Ga(GaError::DegenerateMotor));
     }
     let inv_len = len_sq.sqrt().recip();
-    let real = dq_scale(real, inv_len);
-    let dual = dq_scale(dual, inv_len);
-    let dual = dq_sub(dual, dq_scale(real, dq_dot(real, dual)));
-    Ok(PackedDualQuaternion { real, dual })
+    for axis in 0..4 {
+        real[axis] *= inv_len;
+        dual[axis] *= inv_len;
+    }
+    let projection = dq_dot_f64(real, dual);
+    if !projection.is_finite() {
+        return Err(SkinningError::Ga(GaError::NonFinite));
+    }
+    for axis in 0..4 {
+        dual[axis] -= real[axis] * projection;
+    }
+    if real
+        .iter()
+        .chain(dual.iter())
+        .any(|value| !value.is_finite())
+    {
+        return Err(SkinningError::Ga(GaError::NonFinite));
+    }
+    Ok((real, dual))
+}
+
+pub fn blend_packed_dual_quaternions(
+    influences: &[(PackedDualQuaternion, f32)],
+) -> Result<PackedDualQuaternion, SkinningError> {
+    if influences.is_empty() {
+        return Err(SkinningError::DegenerateWeights { vertex: 0 });
+    }
+    if influences.len() > MAX_INFLUENCES {
+        return Err(SkinningError::TooManyInfluences {
+            count: influences.len(),
+            limit: MAX_INFLUENCES,
+        });
+    }
+    let (real, dual) = accumulate_dq_influences(influences)?;
+    let (real, dual) = normalize_project_dq(real, dual)?;
+    let (rx, ry, rz, rw) = (real[0], real[1], real[2], real[3]);
+    let (dx, dy, dz, dw) = (dual[0], dual[1], dual[2], dual[3]);
+    let translation = [
+        2.0 * (rw * dx - rx * dw + ry * dz - rz * dy),
+        2.0 * (rw * dy - ry * dw + rz * dx - rx * dz),
+        2.0 * (rw * dz - rz * dw + rx * dy - ry * dx),
+    ];
+    for component in translation {
+        if !component.is_finite()
+            || component.abs() > f64::from(f32::MAX)
+            || !(component as f32).is_finite()
+        {
+            return Err(SkinningError::Ga(GaError::NonFinite));
+        }
+    }
+    let mut packed_real = [0.0f32; 4];
+    let mut packed_dual = [0.0f32; 4];
+    for axis in 0..4 {
+        packed_real[axis] = checked_f32(real[axis])?;
+        packed_dual[axis] = checked_f32(dual[axis])?;
+    }
+    Ok(PackedDualQuaternion {
+        real: packed_real,
+        dual: packed_dual,
+    })
 }
 
 /// Result of skinning one vertex with [`skin_vertex`].
@@ -620,6 +793,12 @@ impl SkinInstance {
     /// The palette is initialised to identity motors, positions and scratch
     /// buffers to zero, and the output vertex count to `vertex_count`. This is
     /// the only allocating method of the type.
+    ///
+    /// This compatibility constructor allocates exactly `vertex_count`
+    /// vertices and cannot report allocation or limit failures. Callers that
+    /// accept untrusted counts should use [`SkinInstance::try_new`], which
+    /// enforces [`MAX_VERTICES`] and reports
+    /// [`SkinningError::TooManyVertices`] or [`SkinningError::AllocationFailed`].
     #[must_use]
     pub fn new(skeleton: &SkeletonAsset, vertex_count: usize) -> Self {
         let joint_count = skeleton.len();
@@ -635,6 +814,37 @@ impl SkinInstance {
             normals_len: 0,
             tangents_len: 0,
         }
+    }
+
+    /// Allocate a skinning instance with checked vertex limits and allocation.
+    ///
+    /// Behaves like [`SkinInstance::new`] but validates `skeleton` joint count
+    /// and `vertex_count <= MAX_VERTICES` before allocating, reserves every
+    /// buffer fallibly, and returns typed errors instead of aborting on
+    /// allocation failure. On failure no partial instance is produced.
+    pub fn try_new(skeleton: &SkeletonAsset, vertex_count: usize) -> Result<Self, SkinningError> {
+        validate_vertex_count(vertex_count)?;
+        let joint_count = skeleton.len();
+        if joint_count > MAX_JOINTS {
+            return Err(SkinningError::Skeleton(SkeletonError::TooManyJoints));
+        }
+        let mut palette = Vec::new();
+        palette
+            .try_reserve_exact(joint_count)
+            .map_err(|_| SkinningError::AllocationFailed { count: joint_count })?;
+        palette.resize(joint_count, Motor::identity());
+        Ok(Self {
+            palette,
+            positions: zero_vec3(vertex_count)?,
+            normals: zero_vec3(vertex_count)?,
+            tangents: zero_vec3(vertex_count)?,
+            work_positions: zero_vec3(vertex_count)?,
+            work_normals: zero_vec3(vertex_count)?,
+            work_tangents: zero_vec3(vertex_count)?,
+            active_vertices: vertex_count,
+            normals_len: 0,
+            tangents_len: 0,
+        })
     }
 
     /// Recompute the joint palette from a pose.
@@ -718,25 +928,26 @@ impl SkinInstance {
     /// This is the CPU reference composition path: caller applies morph deltas to
     /// base mesh positions/normals/tangents, then passes the morphed buffers here.
     /// The same validation/transactional/determinism rules as [`Self::skin`] apply.
-    pub fn skin_morphed(
-        &mut self,
+    fn validate_skin_morphed_inputs(
+        &self,
         positions: &[[f32; 3]],
         normals: Option<&[[f32; 3]]>,
         tangents: Option<&[[f32; 3]]>,
         weights: &[SkinWeights],
-        mode: SkinningMode,
-    ) -> Result<(), SkinningError> {
+    ) -> Result<usize, SkinningError> {
         let vertex_count = positions.len();
+        validate_vertex_count(vertex_count)?;
         if weights.len() != vertex_count {
             return Err(SkinningError::LengthMismatch {
                 weights: weights.len(),
                 vertices: vertex_count,
             });
         }
-        if vertex_count > self.positions.len() {
+        let capacity = self.positions.len();
+        if vertex_count > capacity {
             return Err(SkinningError::OutputTooSmall {
                 required: vertex_count,
-                available: self.positions.len(),
+                available: capacity,
             });
         }
         if let Some(n) = normals {
@@ -755,52 +966,80 @@ impl SkinInstance {
                 });
             }
         }
-        for p in positions {
-            if p.iter().any(|v| !v.is_finite()) {
-                return Err(SkinningError::Ga(crate::ga::GaError::NonFinite));
-            }
-        }
-        if let Some(n) = normals {
-            for nn in n {
-                if nn.iter().any(|v| !v.is_finite()) {
-                    return Err(SkinningError::Ga(crate::ga::GaError::NonFinite));
-                }
-            }
-        }
-        if let Some(t) = tangents {
-            for tt in t {
-                if tt.iter().any(|v| !v.is_finite()) {
-                    return Err(SkinningError::Ga(crate::ga::GaError::NonFinite));
-                }
-            }
+        if positions
+            .iter()
+            .chain(normals.into_iter().flatten())
+            .chain(tangents.into_iter().flatten())
+            .any(|vector| vector.iter().any(|value| !value.is_finite()))
+        {
+            return Err(SkinningError::Ga(GaError::NonFinite));
         }
         let joint_count = self.palette.len();
         for (index, entry) in weights.iter().enumerate() {
             entry.validate_at(joint_count, index)?;
         }
+        Ok(vertex_count)
+    }
 
+    pub fn skin_morphed(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: Option<&[[f32; 3]]>,
+        tangents: Option<&[[f32; 3]]>,
+        weights: &[SkinWeights],
+        mode: SkinningMode,
+    ) -> Result<(), SkinningError> {
+        let vertex_count =
+            self.validate_skin_morphed_inputs(positions, normals, tangents, weights)?;
         let has_normals = normals.is_some();
         let has_tangents = tangents.is_some();
+        let work_positions_len = self.work_positions.len();
+        let work_normals_len = self.work_normals.len();
+        let work_tangents_len = self.work_tangents.len();
         let palette: &[Motor] = &self.palette;
         let work_positions = &mut self.work_positions;
         let work_normals = &mut self.work_normals;
         let work_tangents = &mut self.work_tangents;
         for index in 0..vertex_count {
             let position = positions[index];
-            let normal = normals.and_then(|slice| slice.get(index).copied());
-            let tangent = tangents.and_then(|slice| slice.get(index).copied());
+            let normal = normals.map(|slice| slice[index]);
+            let tangent = tangents.map(|slice| slice[index]);
             let entry = weights[index];
             let result = evaluate_vertex(position, normal, tangent, &entry, palette, mode, index)?;
-            work_positions[index] = result.position;
-            if let Some(value) = result.normal {
-                work_normals[index] = value;
+            let position_slot =
+                work_positions
+                    .get_mut(index)
+                    .ok_or(SkinningError::OutputTooSmall {
+                        required: vertex_count,
+                        available: work_positions_len,
+                    })?;
+            *position_slot = result.position;
+            if has_normals {
+                let value = result
+                    .normal
+                    .ok_or(SkinningError::DegenerateNormal { vertex: index })?;
+                let slot = work_normals
+                    .get_mut(index)
+                    .ok_or(SkinningError::OutputTooSmall {
+                        required: vertex_count,
+                        available: work_normals_len,
+                    })?;
+                *slot = value;
             }
-            if let Some(value) = result.tangent {
-                work_tangents[index] = value;
+            if has_tangents {
+                let value = result
+                    .tangent
+                    .ok_or(SkinningError::DegenerateNormal { vertex: index })?;
+                let slot = work_tangents
+                    .get_mut(index)
+                    .ok_or(SkinningError::OutputTooSmall {
+                        required: vertex_count,
+                        available: work_tangents_len,
+                    })?;
+                *slot = value;
             }
         }
-        commit_skin_outputs(self, vertex_count, has_normals, has_tangents);
-        Ok(())
+        commit_skin_outputs(self, vertex_count, has_normals, has_tangents)
     }
 
     /// Skin mesh positions, normals, and caller-supplied tangents.
@@ -836,6 +1075,9 @@ impl SkinInstance {
         let mesh_normals = mesh.normals();
         let has_normals = mesh_normals.is_some();
         let has_tangents = tangents.is_some();
+        let work_positions_len = self.work_positions.len();
+        let work_normals_len = self.work_normals.len();
+        let work_tangents_len = self.work_tangents.len();
         let palette: &[Motor] = &self.palette;
         let work_positions = &mut self.work_positions;
         let work_normals = &mut self.work_normals;
@@ -844,9 +1086,29 @@ impl SkinInstance {
             let position = mesh
                 .vertices
                 .get(index)
-                .map_or([0.0; 3], |vertex| vertex.position);
-            let normal = mesh_normals.and_then(|slice| slice.get(index).copied());
-            let tangent = tangents.and_then(|slice| slice.get(index).copied());
+                .map(|vertex| vertex.position)
+                .ok_or(SkinningError::LengthMismatch {
+                    weights: mesh.vertices.len(),
+                    vertices: vertex_count,
+                })?;
+            let normal = match mesh_normals {
+                Some(slice) => Some(slice.get(index).copied().ok_or(
+                    SkinningError::LengthMismatch {
+                        weights: slice.len(),
+                        vertices: vertex_count,
+                    },
+                )?),
+                None => None,
+            };
+            let tangent = match tangents {
+                Some(slice) => Some(slice.get(index).copied().ok_or(
+                    SkinningError::LengthMismatch {
+                        weights: slice.len(),
+                        vertices: vertex_count,
+                    },
+                )?),
+                None => None,
+            };
             let entry = weights.get(index).ok_or(SkinningError::LengthMismatch {
                 weights: weights.len(),
                 vertices: vertex_count,
@@ -857,22 +1119,35 @@ impl SkinInstance {
                     .get_mut(index)
                     .ok_or(SkinningError::OutputTooSmall {
                         required: vertex_count,
-                        available: capacity,
+                        available: work_positions_len,
                     })?;
             *position_slot = result.position;
-            if let Some(value) = result.normal {
-                if let Some(slot) = work_normals.get_mut(index) {
-                    *slot = value;
-                }
+            if has_normals {
+                let value = result
+                    .normal
+                    .ok_or(SkinningError::DegenerateNormal { vertex: index })?;
+                let slot = work_normals
+                    .get_mut(index)
+                    .ok_or(SkinningError::OutputTooSmall {
+                        required: vertex_count,
+                        available: work_normals_len,
+                    })?;
+                *slot = value;
             }
-            if let Some(value) = result.tangent {
-                if let Some(slot) = work_tangents.get_mut(index) {
-                    *slot = value;
-                }
+            if has_tangents {
+                let value = result
+                    .tangent
+                    .ok_or(SkinningError::DegenerateNormal { vertex: index })?;
+                let slot = work_tangents
+                    .get_mut(index)
+                    .ok_or(SkinningError::OutputTooSmall {
+                        required: vertex_count,
+                        available: work_tangents_len,
+                    })?;
+                *slot = value;
             }
         }
-        commit_skin_outputs(self, vertex_count, has_normals, has_tangents);
-        Ok(())
+        commit_skin_outputs(self, vertex_count, has_normals, has_tangents)
     }
 
     /// Borrow the joint palette.
@@ -920,6 +1195,26 @@ impl SkinInstance {
     }
 }
 
+fn validate_vertex_count(vertices: usize) -> Result<(), SkinningError> {
+    if vertices > MAX_VERTICES {
+        Err(SkinningError::TooManyVertices {
+            count: vertices,
+            limit: MAX_VERTICES,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn zero_vec3(len: usize) -> Result<Vec<[f32; 3]>, SkinningError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| SkinningError::AllocationFailed { count: len })?;
+    buffer.resize(len, [0.0; 3]);
+    Ok(buffer)
+}
+
 fn validate_skin_inputs(
     mesh: &MeshAsset,
     weights: &[SkinWeights],
@@ -928,6 +1223,7 @@ fn validate_skin_inputs(
     capacity: usize,
 ) -> Result<(), SkinningError> {
     let vertex_count = mesh.vertices.len();
+    validate_vertex_count(vertex_count)?;
     if weights.len() != vertex_count {
         return Err(SkinningError::LengthMismatch {
             weights: weights.len(),
@@ -987,7 +1283,22 @@ fn commit_skin_outputs(
     vertex_count: usize,
     has_normals: bool,
     has_tangents: bool,
-) {
+) -> Result<(), SkinningError> {
+    let capacity = instance.positions.len();
+    let outputs_valid = vertex_count <= capacity
+        && instance.work_positions.len() >= vertex_count
+        && (!has_normals
+            || (instance.normals.len() >= vertex_count
+                && instance.work_normals.len() >= vertex_count))
+        && (!has_tangents
+            || (instance.tangents.len() >= vertex_count
+                && instance.work_tangents.len() >= vertex_count));
+    if !outputs_valid {
+        return Err(SkinningError::OutputTooSmall {
+            required: vertex_count,
+            available: capacity,
+        });
+    }
     let SkinInstance {
         positions,
         normals,
@@ -1000,32 +1311,39 @@ fn commit_skin_outputs(
         tangents_len,
         ..
     } = instance;
-    for (index, value) in work_positions.iter().take(vertex_count).enumerate() {
-        if let Some(slot) = positions.get_mut(index) {
-            *slot = *value;
-        }
+    for (slot, value) in positions
+        .iter_mut()
+        .zip(work_positions.iter())
+        .take(vertex_count)
+    {
+        *slot = *value;
     }
     if has_normals {
-        for (index, value) in work_normals.iter().take(vertex_count).enumerate() {
-            if let Some(slot) = normals.get_mut(index) {
-                *slot = *value;
-            }
+        for (slot, value) in normals
+            .iter_mut()
+            .zip(work_normals.iter())
+            .take(vertex_count)
+        {
+            *slot = *value;
         }
         *normals_len = vertex_count;
     } else {
         *normals_len = 0;
     }
     if has_tangents {
-        for (index, value) in work_tangents.iter().take(vertex_count).enumerate() {
-            if let Some(slot) = tangent_output.get_mut(index) {
-                *slot = *value;
-            }
+        for (slot, value) in tangent_output
+            .iter_mut()
+            .zip(work_tangents.iter())
+            .take(vertex_count)
+        {
+            *slot = *value;
         }
         *tangents_len = vertex_count;
     } else {
         *tangents_len = 0;
     }
     *active_vertices = vertex_count;
+    Ok(())
 }
 
 fn checked_f32(value: f64) -> Result<f32, GaError> {
@@ -2372,5 +2690,429 @@ mod tests {
             expected_n,
             1e-3,
         );
+    }
+
+    #[test]
+    fn canonicalize_enforces_raw_limit_and_large_weight_bounds() {
+        let too_many = vec![(0u16, 1.0f32); MAX_RAW_INFLUENCES + 1];
+        assert_eq!(
+            SkinWeights::canonicalize(&too_many),
+            Err(SkinningError::TooManyInfluences {
+                count: MAX_RAW_INFLUENCES + 1,
+                limit: MAX_RAW_INFLUENCES,
+            })
+        );
+        let at_limit = vec![(3u16, 1.0f32); MAX_RAW_INFLUENCES];
+        let merged = SkinWeights::canonicalize(&at_limit).unwrap();
+        assert_eq!(merged.joints, [3, 0, 0, 0]);
+        assert_close(merged.weights[0], 1.0, 1.0e-6);
+        assert_eq!(merged.weights[1], 0.0);
+
+        let mut mixed = Vec::with_capacity(MAX_RAW_INFLUENCES);
+        for index in 0..MAX_RAW_INFLUENCES {
+            mixed.push(((index % 300) as u16, 1.0f32));
+        }
+        let canonical = SkinWeights::canonicalize(&mixed).unwrap();
+        assert_eq!(canonical.joints, [0, 1, 2, 3]);
+        for weight in canonical.weights {
+            assert_close(weight, 0.25, 1.0e-6);
+        }
+
+        let huge = SkinWeights::canonicalize(&[(0, f32::MAX), (1, f32::MAX)]).unwrap();
+        assert_eq!(huge.joints, [0, 1, 0, 0]);
+        assert_close(huge.weights[0], 0.5, 1.0e-6);
+        assert_close(huge.weights[1], 0.5, 1.0e-6);
+        assert_close(huge.sum(), 1.0, 1.0e-6);
+    }
+
+    #[test]
+    fn try_new_enforces_vertex_limit_and_allocates_zero_capacity() {
+        let skeleton = two_joint_identity_skeleton();
+        let empty = SkinInstance::try_new(&skeleton, 0).unwrap();
+        assert_eq!(empty.capacity(), 0);
+        assert_eq!(empty.vertex_count(), 0);
+        assert_eq!(empty.joint_count(), 2);
+        assert!(empty.positions().is_empty());
+        assert!(empty.normals().is_empty());
+        assert!(empty.tangents().is_empty());
+
+        let instance = SkinInstance::try_new(&skeleton, 3).unwrap();
+        assert_eq!(instance.capacity(), 3);
+        assert_eq!(instance.vertex_count(), 3);
+        for position in instance.positions() {
+            assert_eq!(*position, [0.0, 0.0, 0.0]);
+        }
+        for motor in instance.palette() {
+            assert!(motor.approx_eq(&Motor::identity(), 0.0));
+        }
+        assert_eq!(validate_vertex_count(MAX_VERTICES), Ok(()));
+        let over = MAX_VERTICES + 1;
+        assert_eq!(
+            validate_vertex_count(over),
+            Err(SkinningError::TooManyVertices {
+                count: over,
+                limit: MAX_VERTICES,
+            })
+        );
+        assert_eq!(
+            SkinInstance::try_new(&skeleton, over),
+            Err(SkinningError::TooManyVertices {
+                count: over,
+                limit: MAX_VERTICES,
+            })
+        );
+    }
+
+    #[test]
+    fn packed_dq_blend_validates_limits_zero_weights_and_overflow() {
+        let identity = PackedDualQuaternion::identity();
+        let rotation_motor = rotation([0.0, 1.0, 0.0], 0.6);
+        let packed_rotation = pack_motor_dual_quaternion(&rotation_motor).unwrap();
+        assert_eq!(
+            blend_packed_dual_quaternions(&[]),
+            Err(SkinningError::DegenerateWeights { vertex: 0 })
+        );
+        assert_eq!(
+            blend_packed_dual_quaternions(&[(identity, 0.0)]),
+            Err(SkinningError::DegenerateWeights { vertex: 0 })
+        );
+        assert_eq!(
+            blend_packed_dual_quaternions(&[(identity, EPSILON)]),
+            Err(SkinningError::DegenerateWeights { vertex: 0 })
+        );
+        assert_eq!(
+            blend_packed_dual_quaternions(&[(identity, -0.1)]),
+            Err(SkinningError::InvalidWeight { vertex: 0 })
+        );
+        assert_eq!(
+            blend_packed_dual_quaternions(&[(identity, f32::INFINITY)]),
+            Err(SkinningError::InvalidWeight { vertex: 0 })
+        );
+        let nan_quaternion = PackedDualQuaternion {
+            real: [f32::NAN, 0.0, 0.0, 1.0],
+            dual: [0.0; 4],
+        };
+        for weight in [0.0f32, 1.0f32] {
+            assert_eq!(
+                blend_packed_dual_quaternions(&[(nan_quaternion, weight)]),
+                Err(SkinningError::Ga(GaError::NonFinite))
+            );
+        }
+        let too_many = [(identity, 1.0f32); MAX_INFLUENCES + 1];
+        assert_eq!(
+            blend_packed_dual_quaternions(&too_many),
+            Err(SkinningError::TooManyInfluences {
+                count: MAX_INFLUENCES + 1,
+                limit: MAX_INFLUENCES,
+            })
+        );
+        let four = [(identity, 0.25f32); MAX_INFLUENCES];
+        let blended_four = blend_packed_dual_quaternions(&four).unwrap();
+        let test_point = [1.0, 2.0, -0.5];
+        assert_point_close(
+            apply_packed_dq_point(blended_four, test_point),
+            test_point,
+            TOL,
+        );
+
+        let blended = blend_packed_dual_quaternions(&[
+            (identity, 0.0),
+            (packed_rotation, 1.0),
+            (identity, 0.0),
+        ])
+        .unwrap();
+        let expected = rotation_motor.apply_point(test_point).unwrap();
+        assert_point_close(apply_packed_dq_point(blended, test_point), expected, TOL);
+
+        let heavy =
+            blend_packed_dual_quaternions(&[(identity, f32::MAX), (packed_rotation, f32::MAX)])
+                .unwrap();
+        let normal =
+            blend_packed_dual_quaternions(&[(identity, 1.0), (packed_rotation, 1.0)]).unwrap();
+        assert_point_close(
+            apply_packed_dq_point(heavy, test_point),
+            apply_packed_dq_point(normal, test_point),
+            TOL,
+        );
+        let real_len = (f64::from(heavy.real[0]).powi(2)
+            + f64::from(heavy.real[1]).powi(2)
+            + f64::from(heavy.real[2]).powi(2)
+            + f64::from(heavy.real[3]).powi(2))
+        .sqrt();
+        assert!((real_len - 1.0).abs() <= 1.0e-5);
+        let study = f64::from(heavy.real[0]) * f64::from(heavy.dual[0])
+            + f64::from(heavy.real[1]) * f64::from(heavy.dual[1])
+            + f64::from(heavy.real[2]) * f64::from(heavy.dual[2])
+            + f64::from(heavy.real[3]) * f64::from(heavy.dual[3]);
+        assert!(study.abs() <= 1.0e-5);
+
+        let overflowing_translation = PackedDualQuaternion {
+            real: [0.0, 0.0, 0.0, 1.0],
+            dual: [3.0e38, 3.0e38, 0.0, 0.0],
+        };
+        assert_eq!(
+            blend_packed_dual_quaternions(&[(overflowing_translation, 1.0)]),
+            Err(SkinningError::Ga(GaError::NonFinite))
+        );
+        let degenerate = PackedDualQuaternion {
+            real: [0.0; 4],
+            dual: [0.0; 4],
+        };
+        assert_eq!(
+            blend_packed_dual_quaternions(&[(degenerate, 1.0)]),
+            Err(SkinningError::Ga(GaError::DegenerateMotor))
+        );
+    }
+
+    #[test]
+    fn packed_dq_palette_enforces_joint_limit_and_identity_layout() {
+        let identity_pack = pack_motor_dual_quaternion(&Motor::identity()).unwrap();
+        assert_eq!(identity_pack, PackedDualQuaternion::identity());
+        let negated = identity_pack.negated();
+        assert_eq!(negated.real, [0.0, 0.0, 0.0, -1.0]);
+        assert_eq!(negated.dual, [0.0; 4]);
+        let too_many = vec![Motor::identity(); crate::skeleton::MAX_JOINTS + 1];
+        assert_eq!(
+            pack_motor_palette_dual_quaternions(&too_many),
+            Err(SkinningError::Skeleton(SkeletonError::TooManyJoints))
+        );
+        let empty = pack_motor_palette_dual_quaternions(&[]).unwrap();
+        assert!(empty.0.is_empty());
+        assert!(empty.1.is_empty());
+    }
+
+    #[test]
+    fn zero_weight_slots_are_skipped_and_all_zero_weights_rejected() {
+        let palette = [translation(1.0, 0.0, 0.0), translation(0.0, 2.0, 0.0)];
+        let weights = SkinWeights {
+            joints: [0, 1, 0, 0],
+            weights: [0.0, 1.0, 0.0, 0.0],
+        };
+        assert_eq!(weights.validate(2), Ok(()));
+        for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {
+            let result = skin_vertex(
+                [0.25, -0.5, 1.0],
+                Some([0.0, 1.0, 0.0]),
+                Some([1.0, 0.0, 0.0]),
+                &weights,
+                &palette,
+                mode,
+            )
+            .unwrap();
+            assert_point_close(result.position, [0.25, 1.5, 1.0], TOL);
+            assert_point_close(result.normal.unwrap(), [0.0, 1.0, 0.0], TOL);
+            assert_point_close(result.tangent.unwrap(), [1.0, 0.0, 0.0], TOL);
+        }
+        let all_zero = SkinWeights {
+            joints: [0; 4],
+            weights: [0.0; 4],
+        };
+        for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {
+            assert_eq!(
+                skin_vertex([0.0; 3], None, None, &all_zero, &palette, mode),
+                Err(SkinningError::DegenerateWeights { vertex: 0 })
+            );
+        }
+        let negative_zero = SkinWeights {
+            joints: [0, 1, 0, 0],
+            weights: [-0.0, 1.0, 0.0, 0.0],
+        };
+        assert_eq!(negative_zero.validate(2), Ok(()));
+        let result = skin_vertex(
+            [0.25, -0.5, 1.0],
+            None,
+            None,
+            &negative_zero,
+            &palette,
+            SkinningMode::Lbs,
+        )
+        .unwrap();
+        assert_point_close(result.position, [0.25, 1.5, 1.0], TOL);
+    }
+
+    #[test]
+    fn skin_morphed_matches_skin_and_is_transactional() {
+        let skeleton = two_joint_identity_skeleton();
+        let worlds = [
+            transform([0.0, 1.0, 0.0], 0.5, [1.0, 0.0, 0.0]),
+            transform([0.0, 0.0, 1.0], -0.4, [0.0, 2.0, 0.5]),
+        ];
+        let pose = pose_with_worlds(&skeleton, &worlds);
+        let weights = [
+            SkinWeights::canonicalize(&[(0, 0.7), (1, 0.3)]).unwrap(),
+            SkinWeights::rigid(1),
+            SkinWeights::canonicalize(&[(0, 0.25), (1, 0.75)]).unwrap(),
+        ];
+        let positions = [[0.5, -0.25, 1.0], [-1.0, 0.75, 0.25], [0.25, 1.5, -0.5]];
+        let normals = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let tangents = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let mesh = mesh_with_normals(&positions, &normals);
+        let mut morphed = SkinInstance::try_new(&skeleton, 3).unwrap();
+        let mut expected = SkinInstance::try_new(&skeleton, 3).unwrap();
+        morphed.update_palette(&skeleton, &pose).unwrap();
+        expected.update_palette(&skeleton, &pose).unwrap();
+        for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {
+            morphed
+                .skin_morphed(&positions, Some(&normals), Some(&tangents), &weights, mode)
+                .unwrap();
+            expected
+                .skin_with_tangents(&mesh, &weights, &tangents, mode)
+                .unwrap();
+            assert_eq!(morphed.positions(), expected.positions());
+            assert_eq!(morphed.normals(), expected.normals());
+            assert_eq!(morphed.tangents(), expected.tangents());
+            assert_eq!(morphed.vertex_count(), 3);
+        }
+        let before_positions = morphed.positions().to_vec();
+        let before_normals = morphed.normals().to_vec();
+        let before_tangents = morphed.tangents().to_vec();
+        let bad_normals = [[0.0, 0.0, 1.0], [f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        assert_eq!(
+            morphed.skin_morphed(
+                &positions,
+                Some(&bad_normals),
+                Some(&tangents),
+                &weights,
+                SkinningMode::Lbs,
+            ),
+            Err(SkinningError::Ga(GaError::NonFinite))
+        );
+        assert_eq!(morphed.positions(), before_positions.as_slice());
+        assert_eq!(morphed.normals(), before_normals.as_slice());
+        assert_eq!(morphed.tangents(), before_tangents.as_slice());
+        assert_eq!(
+            morphed.skin_morphed(
+                &positions,
+                Some(&normals),
+                Some(&tangents),
+                &weights[..2],
+                SkinningMode::Lbs,
+            ),
+            Err(SkinningError::LengthMismatch {
+                weights: 2,
+                vertices: 3,
+            })
+        );
+        assert_eq!(morphed.positions(), before_positions.as_slice());
+
+        morphed
+            .skin_morphed(&positions, None, None, &weights, SkinningMode::Lbs)
+            .unwrap();
+        assert_eq!(morphed.positions().len(), 3);
+        assert!(morphed.normals().is_empty());
+        assert!(morphed.tangents().is_empty());
+    }
+
+    #[test]
+    fn weight_validation_tolerance_boundaries() {
+        let just_inside = SkinWeights {
+            joints: [0, 1, 0, 0],
+            weights: [1.000_05, 0.0, 0.0, 0.0],
+        };
+        assert_eq!(just_inside.validate(2), Ok(()));
+        let just_outside = SkinWeights {
+            joints: [0, 1, 0, 0],
+            weights: [1.000_2, 0.0, 0.0, 0.0],
+        };
+        assert_eq!(
+            just_outside.validate(2),
+            Err(SkinningError::InvalidWeight { vertex: 0 })
+        );
+        let canonical_ok = SkinWeights {
+            joints: [1, 0, 0, 0],
+            weights: [0.5, 0.5, 0.0, 0.0],
+        };
+        assert_eq!(canonical_ok.validate(2), Ok(()));
+        let tiny_positive = SkinWeights {
+            joints: [0, 0, 0, 0],
+            weights: [EPSILON, 0.0, 0.0, 0.0],
+        };
+        assert_eq!(
+            tiny_positive.validate(1),
+            Err(SkinningError::DegenerateWeights { vertex: 0 })
+        );
+        let out_of_range_zero_weight = SkinWeights {
+            joints: [0, u16::MAX, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        assert_eq!(out_of_range_zero_weight.validate(1), Ok(()));
+    }
+
+    #[test]
+    fn limit_error_variants_display_and_have_no_source() {
+        let errors = [
+            SkinningError::TooManyInfluences { count: 5, limit: 4 },
+            SkinningError::TooManyVertices { count: 8, limit: 4 },
+            SkinningError::AllocationFailed { count: 3 },
+        ];
+        for error in &errors {
+            let text = error.to_string();
+            assert!(!text.is_empty());
+            assert!(text.contains("skinning"));
+            assert!(error.source().is_none());
+            let cloned = (*error).clone();
+            assert_eq!(&cloned, error);
+        }
+    }
+
+    #[test]
+    fn benchmark_smoke_deterministic_fold_without_time() {
+        let run_once = || -> u64 {
+            let skeleton = sample_skeleton();
+            let vertex_count = 64usize;
+            let mut positions = Vec::with_capacity(vertex_count);
+            let mut normals = Vec::with_capacity(vertex_count);
+            for index in 0..vertex_count {
+                let angle = index as f32 * 0.1;
+                positions.push([
+                    angle.sin() * 1.5,
+                    (index as f32 * 0.05).cos() * 0.5,
+                    angle.cos() * 1.25,
+                ]);
+                normals.push([0.0, 1.0, 0.0]);
+            }
+            let mesh = mesh_with_normals(&positions, &normals);
+            let weights: Vec<SkinWeights> = (0..vertex_count)
+                .map(|index| {
+                    SkinWeights::canonicalize(&[
+                        ((index % 3) as u16, 0.5),
+                        (((index + 1) % 3) as u16, 0.5),
+                    ])
+                    .unwrap()
+                })
+                .collect();
+            let mut pose = Pose::new(&skeleton);
+            let mut instance = SkinInstance::try_new(&skeleton, vertex_count).unwrap();
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            for frame in 0..100u32 {
+                let time = frame as f32 * 0.02;
+                let root = transform(
+                    [0.0, 1.0, 0.0],
+                    time * 0.3,
+                    [time.sin() * 0.1, 0.0, time.cos() * 0.1],
+                );
+                let mid = transform([0.0, 0.0, 1.0], time * 0.5, [0.5, time.sin() * 0.2, 0.0]);
+                let end = transform([1.0, 0.0, 0.0], -time * 0.4, [0.0, 1.0, time.cos() * 0.2]);
+                pose.set_local(0, root).unwrap();
+                pose.set_local(1, mid).unwrap();
+                pose.set_local(2, end).unwrap();
+                pose.update_world(&skeleton).unwrap();
+                instance.update_palette(&skeleton, &pose).unwrap();
+                for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {
+                    instance.skin(&mesh, &weights, mode).unwrap();
+                    for vector in instance.positions().iter().chain(instance.normals().iter()) {
+                        for component in *vector {
+                            digest ^= u64::from(component.to_bits());
+                            digest = digest.wrapping_mul(0x0000_0100_0000_01B3);
+                        }
+                    }
+                }
+            }
+            digest
+        };
+        let first = run_once();
+        let second = run_once();
+        assert_eq!(first, second);
+        assert_ne!(first, 0);
     }
 }

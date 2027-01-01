@@ -11,8 +11,8 @@ use threetone::input::InputSnapshot;
 use threetone::profile::{FrameProfiler, ProfileSummary};
 use threetone::render::Renderer;
 use threetone::ui_core::{
-    ClipRect, Color, KeyCode, Modifiers, PointerButton, PointerId, Rect, UiEvent, UiInput,
-    UiShader, UiTheme, Vec2,
+    ClipRect, Color, KeyCode, Modifiers, PointerButton, PointerId, Rect, UiEvent, UiInput, UiQuad,
+    UiShader, UiTheme, UiVertex, Vec2,
 };
 use threetone::ui_dock::DockLayout;
 use threetone::ui_dock_ui::DockUiEvent;
@@ -24,16 +24,25 @@ use crate::location::LocationParamField;
 use crate::location_scene::{scene_entity_summary, LocationPreviewFrame};
 use crate::model::{
     fill_sparkline, human_bytes, leaf_content_rect, panel_at_point, panel_from_id, ui_theme,
-    ContentKind, EditorCommand, EditorModel, GraphInteraction, Panel, ParamControl, ParamValue,
-    ThemeMode, CONSOLE_CAPACITY, DOCK_TAB_BAR_HEIGHT, SPARKLINE_BARS,
+    ContentKind, EditorCommand, EditorModel, GraphInteraction, OutlinerEntryKind, Panel,
+    ParamControl, ParamValue, SceneSelection, ThemeMode, TransformSpace, ViewportTool, Workspace,
+    CONSOLE_CAPACITY, DOCK_TAB_BAR_HEIGHT, SPARKLINE_BARS,
 };
+use crate::rigging::{RigPreviewSource, Weight, MAX_INFLUENCES};
 use crate::scene::{SceneFrame, ViewportScene};
 use crate::text::TextPainter;
+use crate::viewport::{bounds_screen_rect, hit_test_gizmo, GizmoAxis, GizmoFrame, ViewProjector};
 
-/// Toolbar height in logical pixels.
-pub const TOOLBAR_HEIGHT: f32 = 34.0;
+/// Compact top bar height in logical pixels (kept <= 32 px).
+pub const TOOLBAR_HEIGHT: f32 = 30.0;
 /// Status bar height in logical pixels.
 pub const STATUS_HEIGHT: f32 = 22.0;
+const TOP_BAR_BUTTON_Y: f32 = 4.0;
+const TOP_BAR_BUTTON_HEIGHT: f32 = 22.0;
+const OUTLINER_ROW_HEIGHT: f32 = 20.0;
+const OUTLINER_GROUP_HEIGHT: f32 = 19.0;
+const MENU_ROW_HEIGHT: f32 = 22.0;
+const MENU_WIDTH: f32 = 224.0;
 
 // Platform-neutral Win32/GLFW-compatible mouse and key codes.
 const MOUSE_LEFT: i32 = 0;
@@ -47,7 +56,50 @@ const KEY_CTRL_RIGHT: i32 = 345;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ViewportDrag {
     Orbit,
-    Pan,
+    Pan { middle: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TopMenuMode {
+    Closed,
+    Project,
+    Commands,
+    Search,
+}
+
+/// Public hook for T-222 viewport direct manipulation.
+///
+/// The shell publishes the current viewport content rectangle, active tool,
+/// transform space, snapping and scene selection every frame. Picking, gizmo
+/// drawing and drag transforms can be layered on top without changing the
+/// workbench layout code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportOverlayHook {
+    /// Viewport content rectangle in logical pixels, if visible.
+    pub content_rect: Option<Rect>,
+    /// Active manipulation tool.
+    pub tool: ViewportTool,
+    /// Active transform space.
+    pub transform_space: TransformSpace,
+    /// Whether snapping is enabled.
+    pub snap_enabled: bool,
+    /// Snap step in world units.
+    pub snap_step: f32,
+    /// Current scene selection shared with Outliner/Inspector.
+    pub selection: SceneSelection,
+}
+
+impl Default for ViewportOverlayHook {
+    fn default() -> Self {
+        Self {
+            content_rect: None,
+            tool: ViewportTool::Select,
+            transform_space: TransformSpace::World,
+            snap_enabled: false,
+            snap_step: 0.25,
+            selection: SceneSelection::None,
+        }
+    }
 }
 
 struct PointerFrame {
@@ -61,6 +113,7 @@ struct PointerFrame {
     middle_released: bool,
     wheel: f32,
     shift: bool,
+    ctrl: bool,
 }
 
 struct FrameCtx<'a> {
@@ -75,10 +128,17 @@ struct FrameCtx<'a> {
     content_dir: Option<&'a Path>,
     dock_viewport: Rect,
     window_size: Vec2,
+    cursor: Vec2,
+    top_menu: &'a mut TopMenuMode,
+    tooltip: &'a mut Option<(String, Rect)>,
     console_max_scroll: &'a mut usize,
     content_max_scroll: &'a mut usize,
     inspector_max_scroll: &'a mut f32,
     inspector_scroll: &'a mut f32,
+    rigging_max_scroll: &'a mut f32,
+    rigging_scroll: &'a mut f32,
+    outliner_scroll: &'a mut usize,
+    outliner_max_scroll: &'a mut usize,
 }
 
 /// Stateful editor application driven by the native window loop.
@@ -97,13 +157,20 @@ pub struct EditorApp {
     dock_viewport: Rect,
     ppp: f32,
     prev_cursor: Vec2,
+    frame_cursor: Vec2,
     viewport_drag: Option<ViewportDrag>,
     node_canvas_rect: Option<Rect>,
     viewport_content_rect: Option<Rect>,
+    top_menu: TopMenuMode,
+    last_layout_size: [u32; 2],
     console_max_scroll: usize,
     content_max_scroll: usize,
     inspector_max_scroll: f32,
     inspector_scroll: f32,
+    rigging_max_scroll: f32,
+    rigging_scroll: f32,
+    outliner_scroll: usize,
+    outliner_max_scroll: usize,
     ui_submit_error: Option<String>,
 }
 
@@ -175,13 +242,20 @@ impl EditorApp {
             dock_viewport,
             ppp: 1.0,
             prev_cursor: Vec2::ZERO,
+            frame_cursor: Vec2::ZERO,
             viewport_drag: None,
             node_canvas_rect: None,
             viewport_content_rect: None,
+            top_menu: TopMenuMode::Closed,
+            last_layout_size: [0, 0],
             console_max_scroll: 0,
             content_max_scroll: 0,
             inspector_max_scroll: 0.0,
             inspector_scroll: 0.0,
+            rigging_max_scroll: 0.0,
+            rigging_scroll: 0.0,
+            outliner_scroll: 0,
+            outliner_max_scroll: 0,
             ui_submit_error: None,
         })
     }
@@ -205,6 +279,10 @@ impl EditorApp {
             )
         })?;
         self.ppp = 1.0;
+        if self.last_layout_size != [width, height] {
+            self.last_layout_size = [width, height];
+            self.model.fit_layouts_for_viewport(self.dock_viewport);
+        }
         Ok(())
     }
 
@@ -220,15 +298,30 @@ impl EditorApp {
         if self.model.quit {
             return;
         }
+        if self.model.global_search_active {
+            self.top_menu = TopMenuMode::Search;
+        } else if self.top_menu == TopMenuMode::Search {
+            self.top_menu = TopMenuMode::Closed;
+        }
         self.text.set_lang(self.model.lang);
         if let Some(scene) = self.scene.as_mut() {
             scene.set_lang(self.model.lang);
         }
         let pointer = self.pointer_frame(snapshot);
+        self.frame_cursor = pointer.cursor;
+        let suppress_ui_pointer = self
+            .current_menu_rect()
+            .is_some_and(|rect| rect.contains(pointer.cursor));
         self.dispatch_pointer(&pointer);
         self.update_panel_geometry();
         let lang = self.model.lang;
-        let ui_input = match build_ui_input(snapshot, dt, self.window_size, self.ppp) {
+        let ui_input = match build_ui_input_masked(
+            snapshot,
+            dt,
+            self.window_size,
+            self.ppp,
+            suppress_ui_pointer,
+        ) {
             Ok(input) => input,
             Err(error) => {
                 self.model
@@ -288,6 +381,10 @@ impl EditorApp {
                 .keys_down
                 .iter()
                 .any(|code| *code == KEY_SHIFT_LEFT || *code == KEY_SHIFT_RIGHT),
+            ctrl: snapshot
+                .keys_down
+                .iter()
+                .any(|code| *code == KEY_CTRL_LEFT || *code == KEY_CTRL_RIGHT),
         }
     }
 
@@ -300,12 +397,107 @@ impl EditorApp {
         self.node_canvas_rect = self.find_panel_content(Panel::NodeGraph);
     }
 
+    /// Read the T-222 viewport manipulation hook for the current frame.
+    #[must_use]
+    pub fn viewport_overlay_hook(&self) -> ViewportOverlayHook {
+        ViewportOverlayHook {
+            content_rect: self.viewport_content_rect,
+            tool: self.model.viewport_tool,
+            transform_space: self.model.transform_space,
+            snap_enabled: self.model.snap_enabled,
+            snap_step: self.model.snap_step,
+            selection: self.model.selection,
+        }
+    }
+
     fn dispatch_pointer(&mut self, frame: &PointerFrame) {
         let dock_viewport = self.dock_viewport;
         let cursor = frame.cursor;
+        let lang = self.model.lang;
         let mut dock_consumed = false;
 
-        if frame.primary_pressed && dock_viewport.contains(cursor) {
+        if self.top_menu != TopMenuMode::Closed {
+            let bar = layout_top_bar(self.window_size.x, self.model.lang);
+            match self.top_menu {
+                TopMenuMode::Project => {
+                    let menu = layout_project_menu(bar.project, self.window_size, self.model.lang);
+                    if menu.rect.contains(cursor) {
+                        dock_consumed = true;
+                        if frame.primary_pressed {
+                            if let Some(action) = menu
+                                .buttons
+                                .iter()
+                                .find(|button| button.rect.contains(cursor))
+                                .map(|button| button.action)
+                            {
+                                self.apply_top_menu_action(action);
+                                self.top_menu = TopMenuMode::Closed;
+                            }
+                        }
+                    } else if frame.primary_pressed && cursor.y >= TOOLBAR_HEIGHT {
+                        self.top_menu = TopMenuMode::Closed;
+                    }
+                }
+                TopMenuMode::Commands => {
+                    let menu =
+                        layout_commands_menu(bar.commands, self.window_size, self.model.lang);
+                    if menu.rect.contains(cursor) {
+                        dock_consumed = true;
+                        if frame.primary_pressed {
+                            if let Some(action) = menu
+                                .buttons
+                                .iter()
+                                .find(|button| button.rect.contains(cursor))
+                                .map(|button| button.action)
+                            {
+                                self.apply_top_menu_action(action);
+                                self.top_menu = TopMenuMode::Closed;
+                            }
+                        }
+                    } else if frame.primary_pressed && cursor.y >= TOOLBAR_HEIGHT {
+                        self.top_menu = TopMenuMode::Closed;
+                    }
+                }
+                TopMenuMode::Search => {
+                    let results = self.model.global_search_results(self.model.lang);
+                    let palette = layout_search_palette(
+                        bar.search,
+                        self.window_size,
+                        self.model.lang,
+                        &results,
+                    );
+                    if palette.rect.contains(cursor) {
+                        dock_consumed = true;
+                        if frame.primary_pressed {
+                            if let Some(action) = palette
+                                .results
+                                .iter()
+                                .find(|entry| entry.rect.contains(cursor))
+                                .map(|entry| entry.action)
+                            {
+                                self.model.activate_search_action(action);
+                                self.model.global_search_active = false;
+                                self.top_menu = TopMenuMode::Closed;
+                            }
+                        }
+                    } else if frame.primary_pressed && cursor.y >= TOOLBAR_HEIGHT {
+                        self.model.global_search_active = false;
+                        self.top_menu = TopMenuMode::Closed;
+                    }
+                }
+                TopMenuMode::Closed => {}
+            }
+        }
+        if self.model.outliner_search_active && frame.primary_pressed {
+            let keep_active = self
+                .find_panel_content(Panel::Outliner)
+                .is_some_and(|content| outliner_search_rect(content).contains(cursor));
+            if !keep_active {
+                self.model.outliner_search_active = false;
+            }
+        }
+
+        if frame.primary_pressed && dock_viewport.contains(cursor) && !dock_consumed {
             match self.model.dock.pointer_down(dock_viewport, cursor) {
                 Ok(event) => match &event {
                     DockUiEvent::Closed { panel } => {
@@ -375,7 +567,30 @@ impl EditorApp {
             if let Some(hit) = hovered {
                 match hit.panel {
                     Panel::Viewport => {
-                        self.viewport_drag = Some(ViewportDrag::Orbit);
+                        let s = lang.s();
+                        let toggle_label = if self.model.scene_preview_visible() {
+                            s.location_toggle_off
+                        } else {
+                            s.location_toggle_on
+                        };
+                        let bottom_hit = bottom_control_rect(
+                            self.model.dock.layout(),
+                            dock_viewport,
+                            self.model.bottom_collapsed,
+                        )
+                        .is_some_and(|(rect, _)| rect.contains(cursor));
+                        if !bottom_hit
+                            && !self.model.viewport_drag_active()
+                            && !viewport_chrome_blocks_camera(
+                                hit.content,
+                                cursor,
+                                lang,
+                                toggle_label,
+                                self.model.transform_space,
+                            )
+                        {
+                            self.model.viewport_pointer_press(hit.content, cursor);
+                        }
                     }
                     Panel::NodeGraph => {
                         let buttons = graph_button_rects(hit.content);
@@ -385,25 +600,54 @@ impl EditorApp {
                                 cursor.y - hit.content.min.y,
                             );
                             self.model.graph_pointer_press(local, frame.shift);
-                            if !self.model.graph.selected_nodes().is_empty()
-                                || !self.model.graph.selected_links().is_empty()
-                            {
-                                self.model.content.select(None);
-                            }
                         }
                     }
                     Panel::Inspector
                     | Panel::Console
                     | Panel::Content
                     | Panel::Profiler
-                    | Panel::Location => {}
+                    | Panel::Location
+                    | Panel::Rigging
+                    | Panel::Outliner
+                    | Panel::TimelineLog => {}
                 }
             }
         }
         if content_allowed && (frame.secondary_pressed || frame.middle_pressed) {
             if let Some(hit) = hovered {
                 match hit.panel {
-                    Panel::Viewport => self.viewport_drag = Some(ViewportDrag::Pan),
+                    Panel::Viewport => {
+                        let s = lang.s();
+                        let toggle_label = if self.model.scene_preview_visible() {
+                            s.location_toggle_off
+                        } else {
+                            s.location_toggle_on
+                        };
+                        let bottom_hit = bottom_control_rect(
+                            self.model.dock.layout(),
+                            dock_viewport,
+                            self.model.bottom_collapsed,
+                        )
+                        .is_some_and(|(rect, _)| rect.contains(cursor));
+                        if !bottom_hit
+                            && !self.model.viewport_drag_active()
+                            && !viewport_chrome_blocks_camera(
+                                hit.content,
+                                cursor,
+                                lang,
+                                toggle_label,
+                                self.model.transform_space,
+                            )
+                        {
+                            self.viewport_drag = if frame.middle_pressed {
+                                Some(ViewportDrag::Pan { middle: true })
+                            } else if frame.shift {
+                                Some(ViewportDrag::Pan { middle: false })
+                            } else {
+                                Some(ViewportDrag::Orbit)
+                            };
+                        }
+                    }
                     Panel::NodeGraph => {
                         let buttons = graph_button_rects(hit.content);
                         if !buttons.iter().any(|rect| rect.contains(cursor)) {
@@ -418,7 +662,10 @@ impl EditorApp {
                     | Panel::Console
                     | Panel::Content
                     | Panel::Profiler
-                    | Panel::Location => {}
+                    | Panel::Location
+                    | Panel::Rigging
+                    | Panel::Outliner
+                    | Panel::TimelineLog => {}
                 }
             }
         }
@@ -426,15 +673,26 @@ impl EditorApp {
         if let Some(drag) = self.viewport_drag {
             match drag {
                 ViewportDrag::Orbit => self.model.viewport.orbit(frame.delta.x, frame.delta.y),
-                ViewportDrag::Pan => self.model.viewport.pan(frame.delta.x, frame.delta.y),
+                ViewportDrag::Pan { .. } => {
+                    self.model.viewport.pan(frame.delta.x, frame.delta.y);
+                }
             }
-            if matches!(drag, ViewportDrag::Orbit) && frame.primary_released {
+            let release = match drag {
+                ViewportDrag::Pan { middle: true } => frame.middle_released,
+                ViewportDrag::Orbit | ViewportDrag::Pan { middle: false } => {
+                    frame.secondary_released
+                }
+            };
+            if release {
                 self.viewport_drag = None;
             }
-            if matches!(drag, ViewportDrag::Pan)
-                && (frame.secondary_released || frame.middle_released)
-            {
-                self.viewport_drag = None;
+        }
+
+        if self.model.viewport_drag_active() {
+            if frame.primary_released {
+                self.model.viewport_pointer_release(cursor, frame.ctrl);
+            } else {
+                self.model.viewport_pointer_move(cursor, frame.ctrl);
             }
         }
 
@@ -466,7 +724,46 @@ impl EditorApp {
             }
         }
 
-        if frame.wheel != 0.0 && !self.model.dock.is_dragging() {
+        let hover_rect = if content_allowed && !self.model.viewport_drag_active() {
+            hovered.and_then(|hit| {
+                if hit.panel != Panel::Viewport {
+                    return None;
+                }
+                let s = lang.s();
+                let toggle_label = if self.model.scene_preview_visible() {
+                    s.location_toggle_off
+                } else {
+                    s.location_toggle_on
+                };
+                let bottom_hit = bottom_control_rect(
+                    self.model.dock.layout(),
+                    dock_viewport,
+                    self.model.bottom_collapsed,
+                )
+                .is_some_and(|(rect, _)| rect.contains(cursor));
+                if !bottom_hit
+                    && !viewport_chrome_blocks_camera(
+                        hit.content,
+                        cursor,
+                        lang,
+                        toggle_label,
+                        self.model.transform_space,
+                    )
+                {
+                    Some(hit.content)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        self.model.update_viewport_hover(hover_rect, cursor);
+
+        if frame.wheel != 0.0
+            && !self.model.dock.is_dragging()
+            && !self.model.viewport_drag_active()
+        {
             if let Some(hit) = hovered {
                 let local = Vec2::new(cursor.x - hit.content.min.x, cursor.y - hit.content.min.y);
                 match hit.panel {
@@ -477,7 +774,7 @@ impl EditorApp {
                             self.model.graph_wheel(local, frame.wheel);
                         }
                     }
-                    Panel::Console => {
+                    Panel::Console | Panel::TimelineLog => {
                         let lines = (frame.wheel * 3.0).round() as i64;
                         self.model.console.scroll_by(lines, self.console_max_scroll);
                     }
@@ -498,6 +795,20 @@ impl EditorApp {
                     Panel::Inspector => {
                         self.inspector_scroll = (self.inspector_scroll - frame.wheel * 36.0)
                             .clamp(0.0, self.inspector_max_scroll);
+                    }
+                    Panel::Rigging => {
+                        self.rigging_scroll = (self.rigging_scroll - frame.wheel * 36.0)
+                            .clamp(0.0, self.rigging_max_scroll);
+                    }
+                    Panel::Outliner => {
+                        let lines = (frame.wheel * 3.0).round() as i32;
+                        let next = if lines >= 0 {
+                            self.outliner_scroll.saturating_sub(lines as usize)
+                        } else {
+                            self.outliner_scroll
+                                .saturating_add(lines.unsigned_abs() as usize)
+                        };
+                        self.outliner_scroll = next.min(self.outliner_max_scroll);
                     }
                     Panel::Profiler | Panel::Location => {}
                 }
@@ -542,10 +853,28 @@ impl EditorApp {
         }
     }
 
+    fn current_menu_rect(&self) -> Option<Rect> {
+        menu_rect_for_mode(
+            &self.model,
+            self.top_menu,
+            self.window_size,
+            self.model.lang,
+        )
+    }
+
+    fn apply_top_menu_action(&mut self, action: TopMenuAction) {
+        match action {
+            TopMenuAction::Command(command) => self.model.execute_command(command),
+            TopMenuAction::TogglePanel(panel) => self.model.toggle_panel(panel),
+            TopMenuAction::ResetLayout => self.model.reset_layouts(),
+        }
+    }
+
     fn build_frame(&mut self) -> Result<(), String> {
         let theme = ui_theme(self.model.theme);
         let scene_error = self.scene.as_ref().and_then(|scene| scene.error());
         let content_dir = self.content_dir.as_deref();
+        let mut tooltip: Option<(String, Rect)> = None;
         let mut ctx = FrameCtx {
             ui: &mut self.ui,
             text: &mut self.text,
@@ -558,10 +887,17 @@ impl EditorApp {
             content_dir,
             dock_viewport: self.dock_viewport,
             window_size: self.window_size,
+            cursor: self.frame_cursor,
+            top_menu: &mut self.top_menu,
+            tooltip: &mut tooltip,
             console_max_scroll: &mut self.console_max_scroll,
             content_max_scroll: &mut self.content_max_scroll,
             inspector_max_scroll: &mut self.inspector_max_scroll,
             inspector_scroll: &mut self.inspector_scroll,
+            rigging_max_scroll: &mut self.rigging_max_scroll,
+            rigging_scroll: &mut self.rigging_scroll,
+            outliner_scroll: &mut self.outliner_scroll,
+            outliner_max_scroll: &mut self.outliner_max_scroll,
         };
         build_frame(&mut ctx)
     }
@@ -572,14 +908,19 @@ impl EditorApp {
         if width == 0 || height == 0 {
             return;
         }
-        let location_active = self.model.location.active;
+        let location_active = self.model.scene_preview_visible();
         let background = if location_active {
             [0.032, 0.042, 0.068, 1.0]
         } else {
             scene_background(self.model.theme)
         };
-        let viewport_rect = self.viewport_content_rect;
+        let viewport_rect = self.viewport_overlay_hook().content_rect;
+        let rig_preview_mesh = self
+            .model
+            .rigging_preview()
+            .map(crate::rigging::RigPreview::mesh);
         let (log_message, scene_failed) = if let Some(scene) = self.scene.as_mut() {
+            let hidden = &self.model.outliner_hidden;
             let location = if location_active {
                 self.model
                     .location
@@ -589,6 +930,7 @@ impl EditorApp {
                         scene,
                         revision: self.model.location.revision,
                         time: self.model.sim_time,
+                        hidden,
                     })
             } else {
                 None
@@ -607,6 +949,7 @@ impl EditorApp {
                 brightness: self.model.viewport.applied.brightness,
                 texture: self.model.viewport.active_texture(),
                 location,
+                rig_preview: rig_preview_mesh,
             };
             let result = scene.render(renderer, &frame);
             let log = scene.take_log();
@@ -715,11 +1058,22 @@ fn graph_button_rects(content: Rect) -> [Rect; 3] {
     ]
 }
 
+#[cfg(test)]
 fn build_ui_input(
     snapshot: &InputSnapshot,
     dt: f32,
     window_size: Vec2,
     ppp: f32,
+) -> Result<UiInput, String> {
+    build_ui_input_masked(snapshot, dt, window_size, ppp, false)
+}
+
+fn build_ui_input_masked(
+    snapshot: &InputSnapshot,
+    dt: f32,
+    window_size: Vec2,
+    ppp: f32,
+    block_pointer_buttons: bool,
 ) -> Result<UiInput, String> {
     let viewport = Vec2::new(window_size.x.max(1.0), window_size.y.max(1.0));
     let mut input = UiInput::new(viewport, ppp).map_err(|error| error.to_string())?;
@@ -765,28 +1119,30 @@ fn build_ui_input(
             _ => None,
         }
     };
-    for &code in &snapshot.mouse_buttons_pressed {
-        if let Some(button) = button(code) {
-            input
-                .push_event(UiEvent::PointerDown {
-                    pointer: PointerId::MOUSE,
-                    position: cursor,
-                    button,
-                    modifiers,
-                })
-                .map_err(|error| error.to_string())?;
+    if !block_pointer_buttons {
+        for &code in &snapshot.mouse_buttons_pressed {
+            if let Some(button) = button(code) {
+                input
+                    .push_event(UiEvent::PointerDown {
+                        pointer: PointerId::MOUSE,
+                        position: cursor,
+                        button,
+                        modifiers,
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
         }
-    }
-    for &code in &snapshot.mouse_buttons_released {
-        if let Some(button) = button(code) {
-            input
-                .push_event(UiEvent::PointerUp {
-                    pointer: PointerId::MOUSE,
-                    position: cursor,
-                    button,
-                    modifiers,
-                })
-                .map_err(|error| error.to_string())?;
+        for &code in &snapshot.mouse_buttons_released {
+            if let Some(button) = button(code) {
+                input
+                    .push_event(UiEvent::PointerUp {
+                        pointer: PointerId::MOUSE,
+                        position: cursor,
+                        button,
+                        modifiers,
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
         }
     }
     if snapshot.scroll_delta.0 != 0.0 || snapshot.scroll_delta.1 != 0.0 {
@@ -901,6 +1257,226 @@ fn approx_text_width(text: &str, size: f32) -> f32 {
     text.chars().count() as f32 * size * 0.56
 }
 
+const ELLIPSIS: char = '…';
+const TEXT_WIDTH_CONSERVATIVE: f32 = 0.64;
+/// Slightly wider factor for fitting real TTF labels so the trailing `…` is
+/// never clipped by the text column.
+const TEXT_FIT_FACTOR: f32 = 0.68;
+const STATUS_TEXT_SIZE: f32 = 11.0;
+const STATUS_PADDING_X: f32 = 8.0;
+const STATUS_SEGMENT_GAP: f32 = 14.0;
+const STATUS_RIGHT_GAP: f32 = 10.0;
+const STATUS_RIGHT_MAX_FRACTION: f32 = 0.45;
+const RIGGING_BUTTON_GAP: f32 = 4.0;
+
+/// Truncate `text` to fit `max_width` using the deterministic width estimate,
+/// appending `…` when characters were removed.
+fn fit_text_with_ellipsis(text: &str, max_width: f32, size: f32) -> String {
+    if text.is_empty()
+        || !max_width.is_finite()
+        || max_width <= 0.0
+        || !size.is_finite()
+        || size <= 0.0
+    {
+        return String::new();
+    }
+    let char_width = size * 0.56;
+    let max_chars = (max_width / char_width).floor() as usize;
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return ELLIPSIS.to_string();
+    }
+    let mut fitted: String = text.chars().take(max_chars - 1).collect();
+    fitted.push(ELLIPSIS);
+    fitted
+}
+
+/// Conservative text width estimate matching the real Cyrillic TTF metrics
+/// closely enough that labels are ellipsized before they can clip or overlap.
+fn text_width_est(text: &str, size: f32) -> f32 {
+    if !size.is_finite() || size <= 0.0 {
+        return 0.0;
+    }
+    text.chars().count() as f32 * size * TEXT_WIDTH_CONSERVATIVE
+}
+
+/// Fit text using the conservative width estimate and append `…` when cut.
+///
+/// A small right margin is reserved so real TTF glyphs wider than the estimate
+/// never push the ellipsis outside the clipped label column.
+fn fit_text_wide(text: &str, max_width: f32, size: f32) -> String {
+    if text.is_empty()
+        || !max_width.is_finite()
+        || max_width <= 0.0
+        || !size.is_finite()
+        || size <= 0.0
+    {
+        return String::new();
+    }
+    let usable = (max_width - size * 0.30).max(0.0);
+    let max_chars = (usable / (size * TEXT_FIT_FACTOR)).floor() as usize;
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 0 {
+        return if max_width >= size * 0.5 {
+            ELLIPSIS.to_string()
+        } else {
+            String::new()
+        };
+    }
+    if max_chars == 1 {
+        return ELLIPSIS.to_string();
+    }
+    let mut fitted: String = text.chars().take(max_chars - 1).collect();
+    fitted.push(ELLIPSIS);
+    fitted
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StatusSegmentLayout {
+    text: String,
+    x: f32,
+    width: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StatusBarLayout {
+    left: Vec<Option<StatusSegmentLayout>>,
+    error: Option<StatusSegmentLayout>,
+    right: StatusSegmentLayout,
+}
+
+fn layout_status_bar(
+    window_width: f32,
+    right_label: &str,
+    left_labels: &[&str],
+    error_label: Option<&str>,
+) -> StatusBarLayout {
+    let empty_right = StatusSegmentLayout {
+        text: String::new(),
+        x: 0.0,
+        width: 0.0,
+    };
+    if !window_width.is_finite() || window_width <= 0.0 {
+        return StatusBarLayout {
+            left: vec![None; left_labels.len()],
+            error: None,
+            right: empty_right,
+        };
+    }
+    let margin = STATUS_PADDING_X.min(window_width * 0.25).max(0.0);
+    let max_right_width = (window_width * STATUS_RIGHT_MAX_FRACTION)
+        .min((window_width - margin * 2.0).max(0.0))
+        .max(0.0);
+    let right_text = fit_text_with_ellipsis(right_label, max_right_width, STATUS_TEXT_SIZE);
+    let right_width = approx_text_width(&right_text, STATUS_TEXT_SIZE);
+    let right_x = (window_width - margin - right_width).max(margin);
+    let right = StatusSegmentLayout {
+        text: right_text,
+        x: right_x,
+        width: right_width,
+    };
+    let left_limit = (right_x - STATUS_RIGHT_GAP).max(margin);
+    let mut left = vec![None; left_labels.len()];
+    let mut cursor_x = margin;
+    let mut blocked = false;
+    for (index, label) in left_labels.iter().enumerate() {
+        if blocked || cursor_x >= left_limit {
+            break;
+        }
+        let available = left_limit - cursor_x;
+        if available < STATUS_TEXT_SIZE * 0.56 {
+            break;
+        }
+        let fitted = fit_text_with_ellipsis(label, available, STATUS_TEXT_SIZE);
+        if fitted.is_empty() {
+            break;
+        }
+        let width = approx_text_width(&fitted, STATUS_TEXT_SIZE);
+        let truncated = fitted != **label;
+        left[index] = Some(StatusSegmentLayout {
+            text: fitted,
+            x: cursor_x,
+            width,
+        });
+        cursor_x += width + STATUS_SEGMENT_GAP;
+        if truncated {
+            blocked = true;
+        }
+    }
+    let mut error = None;
+    if let Some(label) = error_label {
+        if !blocked && cursor_x < left_limit {
+            let available = left_limit - cursor_x;
+            if available >= STATUS_TEXT_SIZE * 0.56 {
+                let fitted = fit_text_with_ellipsis(label, available, STATUS_TEXT_SIZE);
+                if !fitted.is_empty() {
+                    let width = approx_text_width(&fitted, STATUS_TEXT_SIZE);
+                    error = Some(StatusSegmentLayout {
+                        text: fitted,
+                        x: cursor_x,
+                        width,
+                    });
+                }
+            }
+        }
+    }
+    StatusBarLayout { left, error, right }
+}
+
+fn layout_button_flow(
+    labels: &[&str],
+    x: f32,
+    y: f32,
+    right: f32,
+    content: Rect,
+    text_size: f32,
+    padding: f32,
+    min_width: f32,
+    height: f32,
+) -> (Vec<Rect>, f32) {
+    let mut rects = Vec::with_capacity(labels.len());
+    let available_total = (right - x).max(0.0);
+    let mut cursor_x = x;
+    let mut cursor_y = y;
+    for label in labels {
+        let desired = (text_width_est(label, text_size) + padding).max(min_width);
+        let width = desired.min(available_total).max(0.0);
+        if width <= 0.0 {
+            rects.push(make_rect(x, cursor_y, x, cursor_y + height, content));
+            continue;
+        }
+        if cursor_x > x && cursor_x + width > right + 0.001 {
+            cursor_x = x;
+            cursor_y += height + RIGGING_BUTTON_GAP;
+        }
+        let left = cursor_x;
+        let right_edge = (left + width).min(right.max(left));
+        rects.push(make_rect(
+            left,
+            cursor_y,
+            right_edge,
+            cursor_y + height,
+            content,
+        ));
+        cursor_x = right_edge + RIGGING_BUTTON_GAP;
+    }
+    let next_y = if labels.is_empty() {
+        y
+    } else {
+        cursor_y + height + RIGGING_BUTTON_GAP
+    };
+    (rects, next_y)
+}
+
 fn make_rect(x0: f32, y0: f32, x1: f32, y1: f32, fallback: Rect) -> Rect {
     Rect::new(Vec2::new(x0, y0), Vec2::new(x1, y1)).unwrap_or(fallback)
 }
@@ -939,6 +1515,94 @@ fn draw_text(
     Ok(())
 }
 
+fn ui_button_feedback(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    key: &str,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    fg: Color,
+    size: f32,
+) -> Result<(bool, bool), String> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Ok((false, false));
+    }
+    let response = ui
+        .button(key, rect, enabled)
+        .map_err(|error| error.to_string())?;
+    if !label.is_empty() {
+        let fitted = fit_text_wide(label, (rect.width() - 4.0).max(0.0), size);
+        if !fitted.is_empty() {
+            let width = text_width_est(&fitted, size);
+            let x = rect.min.x + ((rect.width() - width) * 0.5).max(2.0);
+            let y = rect.min.y + (rect.height() - size * 1.25) * 0.5;
+            let clip = ClipRect::from_logical(rect, ppp).map_err(|error| error.to_string())?;
+            ui.draw_list_mut()
+                .push_clip(clip)
+                .map_err(|error| error.to_string())?;
+            let draw_result = draw_text(ui, text, ppp, &fitted, x, y, size, fg);
+            let _ = ui.draw_list_mut().pop_clip();
+            draw_result?;
+        }
+    }
+    Ok((response.clicked(), response.hovered()))
+}
+
+fn ui_button_sized(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    key: &str,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    fg: Color,
+    size: f32,
+) -> Result<bool, String> {
+    Ok(ui_button_feedback(ui, text, ppp, key, rect, label, enabled, fg, size)?.0)
+}
+
+fn ui_tinted_button(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    key: &str,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    active_fill: Color,
+    fg: Color,
+    size: f32,
+) -> Result<(bool, bool), String> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Ok((false, false));
+    }
+    let response = ui
+        .button(key, rect, true)
+        .map_err(|error| error.to_string())?;
+    if active {
+        fill_rect(ui, ppp, rect, active_fill)?;
+    }
+    if !label.is_empty() {
+        let fitted = fit_text_wide(label, (rect.width() - 4.0).max(0.0), size);
+        if !fitted.is_empty() {
+            let width = text_width_est(&fitted, size);
+            let x = rect.min.x + ((rect.width() - width) * 0.5).max(2.0);
+            let y = rect.min.y + (rect.height() - size * 1.25) * 0.5;
+            let clip = ClipRect::from_logical(rect, ppp).map_err(|error| error.to_string())?;
+            ui.draw_list_mut()
+                .push_clip(clip)
+                .map_err(|error| error.to_string())?;
+            let draw_result = draw_text(ui, text, ppp, &fitted, x, y, size, fg);
+            let _ = ui.draw_list_mut().pop_clip();
+            draw_result?;
+        }
+    }
+    Ok((response.clicked(), response.hovered()))
+}
+
 fn ui_button(
     ui: &mut Ui,
     text: &mut TextPainter,
@@ -949,16 +1613,7 @@ fn ui_button(
     enabled: bool,
     fg: Color,
 ) -> Result<bool, String> {
-    let response = ui
-        .button(key, rect, enabled)
-        .map_err(|error| error.to_string())?;
-    if !label.is_empty() {
-        let width = approx_text_width(label, 12.0);
-        let x = rect.min.x + ((rect.width() - width) * 0.5).max(2.0);
-        let y = rect.min.y + (rect.height() - 15.0) * 0.5;
-        draw_text(ui, text, ppp, label, x, y, 12.0, fg)?;
-    }
-    Ok(response.clicked())
+    ui_button_sized(ui, text, ppp, key, rect, label, enabled, fg, 11.0)
 }
 
 fn ui_slider(
@@ -1042,8 +1697,8 @@ fn build_frame(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         .map_err(|error| lang::msg_with_error(lang, lang.s().err_dock_draw, &error.to_string()))?;
     ctx.ui.draw_list_mut().batches.extend(dock_list.batches);
 
-    // 2. Toolbar.
-    draw_toolbar(ctx)?;
+    // 2. Compact top bar.
+    draw_top_bar(ctx)?;
 
     // 3. Panel content in z-order: docked leaves, then floating windows.
     let lang = ctx.model.lang;
@@ -1074,8 +1729,17 @@ fn build_frame(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
     // 4. Tab/title labels over the dock chrome.
     draw_dock_labels(ctx)?;
 
-    // 5. Status bar.
+    // 5. Bottom strip collapse/expand control.
+    draw_bottom_collapse_control(ctx)?;
+
+    // 6. Fixed status bar.
     draw_status_bar(ctx)?;
+
+    // 7. Active top dropdown/search palette and hover tooltip (topmost overlays).
+    if *ctx.top_menu != TopMenuMode::Closed {
+        draw_top_menu(ctx)?;
+    }
+    draw_tooltip(ctx)?;
     Ok(())
 }
 
@@ -1086,9 +1750,23 @@ fn draw_panel(
     leaf: Rect,
     floating: bool,
 ) -> Result<(), String> {
-    if content.is_empty() {
+    let dock_viewport = ctx.dock_viewport;
+    if !content.min.is_finite()
+        || !content.max.is_finite()
+        || !content.min.x.is_finite()
+        || !content.min.y.is_finite()
+        || content.width() <= 0.0
+        || content.height() <= 0.0
+    {
         return Ok(());
     }
+    let Some(content) = content.intersection(dock_viewport) else {
+        return Ok(());
+    };
+    if content.width() <= 0.5 || content.height() <= 0.5 {
+        return Ok(());
+    }
+    let leaf = leaf.intersection(dock_viewport).unwrap_or(leaf);
     let clip = ClipRect::from_logical(content, ctx.ppp).map_err(|error| error.to_string())?;
     ctx.ui
         .draw_list_mut()
@@ -1107,6 +1785,9 @@ fn draw_panel(
             Panel::Content => draw_content_panel(ctx, content),
             Panel::Profiler => draw_profiler_panel(ctx, content),
             Panel::Location => draw_location_panel(ctx, content),
+            Panel::Rigging => draw_rigging_panel(ctx, content),
+            Panel::Outliner => draw_outliner_panel(ctx, content),
+            Panel::TimelineLog => draw_timeline_log_panel(ctx, content),
         }?;
         if floating {
             let border = ctx.model.dock.style().floating_border;
@@ -1118,137 +1799,1199 @@ fn draw_panel(
     result
 }
 
-fn toolbar_button_width(label: &str) -> f32 {
-    (approx_text_width(label, 12.0) + 14.0).max(44.0)
+fn compact_label_width(label: &str, size: f32, pad: f32, min: f32) -> f32 {
+    (text_width_est(label, size) + pad).max(min)
 }
 
-fn draw_toolbar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
-    let FrameCtx {
-        ui,
-        text,
-        model,
-        theme,
-        ppp,
-        window_size,
-        ..
-    } = ctx;
-    let ppp = *ppp;
-    let lang = model.lang;
-    let s = lang.s();
-    let full = make_rect(
-        0.0,
-        0.0,
-        window_size.x,
-        TOOLBAR_HEIGHT,
-        Rect::new(Vec2::ZERO, Vec2::new(1.0, 1.0)).unwrap_or_default(),
-    );
-    fill_rect(ui, ppp, full, theme.colors.surface_alt)?;
-    let border = make_rect(
-        0.0,
-        TOOLBAR_HEIGHT - 1.0,
-        window_size.x,
-        TOOLBAR_HEIGHT,
-        full,
-    );
-    fill_rect(ui, ppp, border, theme.colors.border)?;
-    if let Err(error) = ui
-        .draw_list_mut()
-        .push_clip(ClipRect::from_logical(full, ppp).map_err(|e| e.to_string())?)
-    {
-        return Err(error.to_string());
+#[derive(Clone, Debug, PartialEq)]
+struct TopBarLayout {
+    brand: Rect,
+    project: Rect,
+    save: Rect,
+    undo: Rect,
+    redo: Rect,
+    run: Rect,
+    search: Rect,
+    commands: Rect,
+    workspaces: [Rect; 6],
+    lang: Rect,
+}
+
+fn empty_rect() -> Rect {
+    Rect::new(Vec2::ZERO, Vec2::ZERO).unwrap_or_default()
+}
+
+fn toolbar_label_width(label: &str) -> f32 {
+    compact_label_width(label, 10.5, 12.0, 32.0)
+}
+
+fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
+    let mut layout = TopBarLayout {
+        brand: empty_rect(),
+        project: empty_rect(),
+        save: empty_rect(),
+        undo: empty_rect(),
+        redo: empty_rect(),
+        run: empty_rect(),
+        search: empty_rect(),
+        commands: empty_rect(),
+        workspaces: [empty_rect(); 6],
+        lang: empty_rect(),
+    };
+    if !window_width.is_finite() || window_width <= 1.0 {
+        return layout;
     }
+    let s = lang.s();
+    let y = TOP_BAR_BUTTON_Y;
+    let h = TOP_BAR_BUTTON_HEIGHT;
+    let margin = 8.0_f32.min(window_width * 0.25);
+    let gap = 4.0;
+    let brand_w =
+        compact_label_width("3Tone", 13.0, 4.0, 38.0).min((window_width - margin).max(0.0));
+    let brand = make_rect(margin, y, margin + brand_w, y + h, empty_rect());
+    layout.brand = brand;
+
+    let save_w = toolbar_label_width(s.cmd_save);
+    let undo_w = toolbar_label_width(s.cmd_undo);
+    let redo_w = toolbar_label_width(s.cmd_redo);
+    let run_w = toolbar_label_width(s.cmd_run);
+    let search_w = toolbar_label_width(s.tb_search);
+    let commands_w = toolbar_label_width(s.tb_commands);
+    let lang_label = if lang == Lang::Ru {
+        s.lang_button_ru
+    } else {
+        s.lang_button_en
+    };
+    let lang_w = toolbar_label_width(lang_label);
+    let actions_total = save_w + undo_w + redo_w + run_w + search_w + commands_w + gap * 5.0;
+    let ws_widths: [f32; 6] = Workspace::ALL
+        .map(|workspace| compact_label_width(workspace.label(lang), 10.5, 12.0, 32.0));
+    let ws_total: f32 = ws_widths.iter().sum::<f32>() + gap * 5.0;
+    let fixed_without_project =
+        brand.max.x + gap + gap + actions_total + 8.0 + ws_total + gap + lang_w + margin;
+    let rich_required = fixed_without_project + 72.0;
+    let limit = window_width - margin;
+
+    if window_width >= rich_required {
+        let project_w = (window_width - fixed_without_project).clamp(72.0, 220.0);
+        let mut x = brand.max.x + gap;
+        layout.project = make_rect(x, y, x + project_w, y + h, empty_rect());
+        x += project_w + gap;
+        layout.save = make_rect(x, y, x + save_w, y + h, empty_rect());
+        x += save_w + gap;
+        layout.undo = make_rect(x, y, x + undo_w, y + h, empty_rect());
+        x += undo_w + gap;
+        layout.redo = make_rect(x, y, x + redo_w, y + h, empty_rect());
+        x += redo_w + gap;
+        layout.run = make_rect(x, y, x + run_w, y + h, empty_rect());
+        x += run_w + gap;
+        layout.search = make_rect(x, y, x + search_w, y + h, empty_rect());
+        x += search_w + gap;
+        layout.commands = make_rect(x, y, x + commands_w, y + h, empty_rect());
+        let actions_end = x + commands_w;
+        let lang_x = window_width - margin - lang_w;
+        let region_start = actions_end + 8.0;
+        let region_end = lang_x - gap;
+        let ws_region = (region_end - region_start).max(0.0);
+        if ws_region + 0.05 >= ws_total && lang_x >= actions_end + 8.0 {
+            let mut x = region_start + (ws_region - ws_total).max(0.0) * 0.5;
+            for (index, width) in ws_widths.iter().enumerate() {
+                layout.workspaces[index] = make_rect(x, y, x + *width, y + h, empty_rect());
+                x += *width + gap;
+            }
+            layout.lang = make_rect(lang_x, y, lang_x + lang_w, y + h, empty_rect());
+        } else {
+            layout.lang = make_rect(lang_x, y, lang_x + lang_w, y + h, empty_rect());
+        }
+        return layout;
+    }
+
+    // Narrow fallback: keep brand and place controls left-to-right while they fit.
+    let mut x = brand.max.x + gap;
+    let slots: [(&mut Rect, f32); 6] = [
+        (&mut layout.save, save_w),
+        (&mut layout.undo, undo_w),
+        (&mut layout.redo, redo_w),
+        (&mut layout.run, run_w),
+        (&mut layout.search, search_w),
+        (&mut layout.commands, commands_w),
+    ];
+    for (slot, width) in slots {
+        if x + width <= limit + 0.01 {
+            *slot = make_rect(x, y, x + width, y + h, empty_rect());
+            x += width + gap;
+        }
+    }
+    if x + lang_w <= limit + 0.01 {
+        layout.lang = make_rect(x, y, x + lang_w, y + h, empty_rect());
+    }
+    layout
+}
+
+fn top_bar_project_label(model: &EditorModel, lang: Lang) -> String {
+    let s = lang.s();
+    let file_name = model
+        .project_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(s.default_project_name);
+    let dirty_mark = if model.dirty { " *" } else { "" };
+    format!("{file_name}{dirty_mark}")
+}
+
+fn top_bar_project_button_label(model: &EditorModel, lang: Lang) -> String {
+    let s = lang.s();
+    format!("{}: {}", s.tb_project, top_bar_project_label(model, lang))
+}
+
+fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let window_size = ctx.window_size;
+    let lang = ctx.model.lang;
+    let layout = layout_top_bar(window_size.x, lang);
+    let bar = make_rect(0.0, 0.0, window_size.x, TOOLBAR_HEIGHT, empty_rect());
+    fill_rect(ctx.ui, ppp, bar, theme.colors.surface_alt)?;
+    fill_rect(
+        ctx.ui,
+        ppp,
+        make_rect(
+            0.0,
+            TOOLBAR_HEIGHT - 1.0,
+            window_size.x,
+            TOOLBAR_HEIGHT,
+            bar,
+        ),
+        theme.colors.border,
+    )?;
+    let clip = ClipRect::from_logical(bar, ppp).map_err(|error| error.to_string())?;
+    ctx.ui
+        .draw_list_mut()
+        .push_clip(clip)
+        .map_err(|error| error.to_string())?;
     let result = (|| -> Result<(), String> {
-        draw_text(
-            ui,
-            text,
-            ppp,
-            s.win_title,
-            10.0,
-            8.0,
-            14.0,
-            theme.colors.accent,
-        )?;
-        let mut x = 10.0 + approx_text_width(s.win_title, 14.0) + 16.0;
-        let button_y = 5.0;
-        let button_h = 24.0;
-        let run_label = if model.viewport.running {
-            s.cmd_stop
-        } else {
-            s.cmd_run
-        };
-        let pause_label = if model.viewport.paused {
-            s.cmd_resume
-        } else {
-            s.cmd_pause
-        };
-        let commands: [(EditorCommand, &str); 9] = [
-            (EditorCommand::New, s.cmd_new),
-            (EditorCommand::Open, s.cmd_open),
-            (EditorCommand::Save, s.cmd_save),
-            (EditorCommand::Validate, s.cmd_validate),
-            (EditorCommand::RunStop, run_label),
-            (EditorCommand::Pause, pause_label),
-            (EditorCommand::Step, s.cmd_step),
-            (EditorCommand::Theme, s.cmd_theme),
-            (EditorCommand::Quit, s.cmd_quit),
-        ];
-        for (command, label) in commands {
-            let width = toolbar_button_width(label);
-            if x + width > window_size.x - 4.0 {
-                break;
-            }
-            let rect = make_rect(x, button_y, x + width, button_y + button_h, full);
-            let key = format!("toolbar.cmd.{command:?}");
-            if ui_button(ui, text, ppp, &key, rect, label, true, theme.colors.text)? {
-                model.execute_command(command);
-            }
-            x += width + 4.0;
-        }
-        x += 8.0;
-        for panel in Panel::ALL {
-            let label = panel.toggle_label(lang);
-            let width = (approx_text_width(label, 11.0) + 16.0).max(38.0);
-            if x + width > window_size.x - 4.0 {
-                break;
-            }
-            let rect = make_rect(x, button_y, x + width, button_y + button_h, full);
-            let key = format!("toolbar.panel.{}", panel.persisted_name());
-            let is_open = model.dock.layout().is_open(panel.id());
-            let fg = if is_open {
-                theme.colors.accent
-            } else {
-                theme.colors.text_muted
-            };
-            if ui_button(ui, text, ppp, &key, rect, label, true, fg)? {
-                model.toggle_panel(panel);
-            }
-            x += width + 3.0;
-        }
-        let lang_label = if lang == Lang::Ru {
-            s.lang_button_ru
-        } else {
-            s.lang_button_en
-        };
-        let lang_width = toolbar_button_width(lang_label);
-        if x + lang_width <= window_size.x - 4.0 {
-            let rect = make_rect(x, button_y, x + lang_width, button_y + button_h, full);
-            if ui_button(
-                ui,
-                text,
+        let s = lang.s();
+        let text_y = TOP_BAR_BUTTON_Y + 4.0;
+        if layout.brand.width() > 0.0 {
+            draw_text(
+                ctx.ui,
+                ctx.text,
                 ppp,
-                "toolbar.lang",
+                "3Tone",
+                layout.brand.min.x,
+                text_y,
+                13.0,
+                theme.colors.accent,
+            )?;
+        }
+        if layout.project.width() > 0.0 {
+            let label = top_bar_project_button_label(ctx.model, lang);
+            let active = *ctx.top_menu == TopMenuMode::Project;
+            let (clicked, hovered) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.project",
+                layout.project,
+                &label,
+                active,
+                theme.colors.accent.with_alpha(50),
+                theme.colors.text,
+                10.5,
+            )?;
+            if clicked {
+                let next = if active {
+                    TopMenuMode::Closed
+                } else {
+                    TopMenuMode::Project
+                };
+                *ctx.top_menu = next;
+                ctx.model.global_search_active = false;
+            }
+            if hovered {
+                *ctx.tooltip = Some((
+                    format!(
+                        "{}: {}",
+                        s.tooltip_project,
+                        ctx.model.project_path.display()
+                    ),
+                    layout.project,
+                ));
+            }
+        }
+
+        let close_overlay = |ctx: &mut FrameCtx<'_>| {
+            *ctx.top_menu = TopMenuMode::Closed;
+            ctx.model.global_search_active = false;
+        };
+
+        if layout.save.width() > 0.0 {
+            let (clicked, hovered) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.save",
+                layout.save,
+                s.cmd_save,
+                true,
+                theme.colors.text,
+                10.5,
+            )?;
+            if clicked {
+                ctx.model.execute_command(EditorCommand::Save);
+                close_overlay(ctx);
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_save.to_string(), layout.save));
+            }
+        }
+        let can_undo = ctx.model.history_can_undo();
+        if layout.undo.width() > 0.0 {
+            let (clicked, hovered) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.undo",
+                layout.undo,
+                s.cmd_undo,
+                can_undo,
+                if can_undo {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_disabled
+                },
+                10.5,
+            )?;
+            if clicked {
+                let _ = ctx.model.undo();
+                close_overlay(ctx);
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_undo.to_string(), layout.undo));
+            }
+        }
+        let can_redo = ctx.model.history_can_redo();
+        if layout.redo.width() > 0.0 {
+            let (clicked, hovered) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.redo",
+                layout.redo,
+                s.cmd_redo,
+                can_redo,
+                if can_redo {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_disabled
+                },
+                10.5,
+            )?;
+            if clicked {
+                let _ = ctx.model.redo();
+                close_overlay(ctx);
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_redo.to_string(), layout.redo));
+            }
+        }
+        if layout.run.width() > 0.0 {
+            let run_label = if ctx.model.viewport.running {
+                s.cmd_stop
+            } else {
+                s.cmd_run
+            };
+            let (clicked, hovered) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.run",
+                layout.run,
+                run_label,
+                true,
+                if ctx.model.viewport.running {
+                    theme.colors.warning
+                } else {
+                    theme.colors.success
+                },
+                10.5,
+            )?;
+            if clicked {
+                ctx.model.execute_command(EditorCommand::RunStop);
+                close_overlay(ctx);
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_run.to_string(), layout.run));
+            }
+        }
+        if layout.search.width() > 0.0 {
+            let search_active = *ctx.top_menu == TopMenuMode::Search;
+            let (clicked, hovered) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.search",
+                layout.search,
+                s.tb_search,
+                search_active,
+                theme.colors.accent.with_alpha(60),
+                theme.colors.text,
+                10.5,
+            )?;
+            if clicked {
+                if search_active {
+                    *ctx.top_menu = TopMenuMode::Closed;
+                    ctx.model.global_search_active = false;
+                } else {
+                    *ctx.top_menu = TopMenuMode::Search;
+                    ctx.model.global_search.clear();
+                    ctx.model.global_search_active = true;
+                    ctx.model.outliner_search_active = false;
+                }
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_search.to_string(), layout.search));
+            }
+        }
+        if layout.commands.width() > 0.0 {
+            let commands_active = *ctx.top_menu == TopMenuMode::Commands;
+            let (clicked, hovered) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.commands",
+                layout.commands,
+                s.tb_commands,
+                commands_active,
+                theme.colors.accent.with_alpha(60),
+                theme.colors.text,
+                10.5,
+            )?;
+            if clicked {
+                *ctx.top_menu = if commands_active {
+                    TopMenuMode::Closed
+                } else {
+                    TopMenuMode::Commands
+                };
+                ctx.model.global_search_active = false;
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_commands.to_string(), layout.commands));
+            }
+        }
+        for (index, workspace) in Workspace::ALL.into_iter().enumerate() {
+            let rect = layout.workspaces[index];
+            if rect.width() <= 0.0 {
+                continue;
+            }
+            let active = ctx.model.workspace == workspace;
+            let key = format!("topbar.workspace.{}", workspace.id());
+            let (clicked, hovered) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &key,
                 rect,
+                workspace.label(lang),
+                active,
+                theme.colors.accent.with_alpha(70),
+                if active {
+                    theme.colors.text
+                } else {
+                    theme.colors.text_muted
+                },
+                10.5,
+            )?;
+            if active {
+                fill_rect(
+                    ctx.ui,
+                    ppp,
+                    make_rect(rect.min.x, rect.max.y - 2.0, rect.max.x, rect.max.y, rect),
+                    theme.colors.accent,
+                )?;
+            }
+            if clicked {
+                ctx.model.switch_workspace(workspace);
+                close_overlay(ctx);
+            }
+            if hovered {
+                *ctx.tooltip = Some((
+                    format!("{}: {}", workspace.label(lang), workspace.tooltip(lang)),
+                    rect,
+                ));
+            }
+        }
+        if layout.lang.width() > 0.0 {
+            let lang_label = if lang == Lang::Ru {
+                s.lang_button_ru
+            } else {
+                s.lang_button_en
+            };
+            let (clicked, hovered) = ui_button_feedback(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "topbar.lang",
+                layout.lang,
                 lang_label,
                 true,
                 theme.colors.text,
-            )? {
-                model.execute_command(EditorCommand::Language);
+                10.5,
+            )?;
+            if clicked {
+                ctx.model.execute_command(EditorCommand::Language);
+                close_overlay(ctx);
+            }
+            if hovered {
+                *ctx.tooltip = Some((s.tooltip_lang.to_string(), layout.lang));
             }
         }
         Ok(())
     })();
-    let _ = ui.draw_list_mut().pop_clip();
+    let _ = ctx.ui.draw_list_mut().pop_clip();
     result
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TopMenuAction {
+    Command(EditorCommand),
+    TogglePanel(Panel),
+    ResetLayout,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TopMenuButton {
+    action: TopMenuAction,
+    label: &'static str,
+    shortcut: &'static str,
+    rect: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TopMenuLayout {
+    rect: Rect,
+    header: Option<(String, Rect)>,
+    separator: Option<Rect>,
+    buttons: Vec<TopMenuButton>,
+}
+
+fn layout_menu_common(
+    anchor: Rect,
+    window_size: Vec2,
+    lang: Lang,
+    commands: &[(TopMenuAction, &'static str, &'static str)],
+    panels_header: Option<&str>,
+    include_panels: bool,
+) -> TopMenuLayout {
+    let empty = TopMenuLayout {
+        rect: empty_rect(),
+        header: None,
+        separator: None,
+        buttons: Vec::new(),
+    };
+    if window_size.x <= 16.0 || window_size.y <= TOOLBAR_HEIGHT + 8.0 {
+        return empty;
+    }
+    let s = lang.s();
+    let margin = 8.0;
+    let width = MENU_WIDTH.min((window_size.x - margin * 2.0).max(0.0));
+    if width < 60.0 {
+        return empty;
+    }
+    let pad = 6.0;
+    let panel_rows = if include_panels {
+        ((Panel::ALL.len() + 1) / 2) as f32
+    } else {
+        0.0
+    };
+    let extra = if include_panels { 7.0 + 16.0 } else { 0.0 };
+    let total_height =
+        pad * 2.0 + commands.len() as f32 * MENU_ROW_HEIGHT + extra + panel_rows * MENU_ROW_HEIGHT;
+    let min_y = (anchor.max.y + 2.0).max(TOOLBAR_HEIGHT + 1.0);
+    let available_height = (window_size.y - STATUS_HEIGHT - 4.0 - min_y).max(0.0);
+    let height = total_height.min(available_height);
+    if height < MENU_ROW_HEIGHT {
+        return empty;
+    }
+    let x = anchor
+        .max
+        .x
+        .min(window_size.x - margin)
+        .max(margin)
+        .min((window_size.x - margin - width).max(margin));
+    let y = min_y.min((window_size.y - STATUS_HEIGHT - 4.0 - height).max(TOOLBAR_HEIGHT + 2.0));
+    let rect = make_rect(x, y, x + width, y + height, empty_rect());
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return empty;
+    }
+    let inner_left = rect.min.x + pad;
+    let inner_right = rect.max.x - pad;
+    let inner_width = (inner_right - inner_left).max(0.0);
+    let mut cursor_y = rect.min.y + pad;
+    let mut buttons = Vec::with_capacity(commands.len() + Panel::ALL.len());
+    for &(action, label, shortcut) in commands {
+        let row = make_rect(
+            inner_left,
+            cursor_y,
+            inner_right,
+            cursor_y + MENU_ROW_HEIGHT - 2.0,
+            rect,
+        );
+        buttons.push(TopMenuButton {
+            action,
+            label,
+            shortcut,
+            rect: row,
+        });
+        cursor_y += MENU_ROW_HEIGHT;
+    }
+    let mut separator = None;
+    let mut header = None;
+    if include_panels {
+        let sep_rect = make_rect(
+            inner_left,
+            cursor_y + 3.0,
+            inner_right,
+            cursor_y + 4.0,
+            rect,
+        );
+        separator = Some(sep_rect);
+        cursor_y += 7.0;
+        let header_rect = make_rect(inner_left, cursor_y, inner_right, cursor_y + 16.0, rect);
+        header = Some((
+            panels_header.unwrap_or(s.menu_panels).to_string(),
+            header_rect,
+        ));
+        cursor_y += 16.0;
+        let gap = 4.0;
+        let col_width = ((inner_width - gap) * 0.5).max(0.0);
+        for (index, panel) in Panel::ALL.into_iter().enumerate() {
+            let col = index % 2;
+            let row = index / 2;
+            let left = inner_left + col as f32 * (col_width + gap);
+            let top = cursor_y + row as f32 * MENU_ROW_HEIGHT;
+            let button_rect = make_rect(
+                left,
+                top,
+                (left + col_width).min(inner_right),
+                top + MENU_ROW_HEIGHT - 2.0,
+                rect,
+            );
+            buttons.push(TopMenuButton {
+                action: TopMenuAction::TogglePanel(panel),
+                label: panel.toggle_label(lang),
+                shortcut: "",
+                rect: button_rect,
+            });
+        }
+    }
+    TopMenuLayout {
+        rect,
+        header,
+        separator,
+        buttons,
+    }
+}
+
+fn layout_project_menu(anchor: Rect, window_size: Vec2, lang: Lang) -> TopMenuLayout {
+    let s = lang.s();
+    let commands: [(TopMenuAction, &'static str, &'static str); 5] = [
+        (
+            TopMenuAction::Command(EditorCommand::New),
+            s.cmd_new,
+            "Ctrl+N",
+        ),
+        (
+            TopMenuAction::Command(EditorCommand::Open),
+            s.cmd_open,
+            "Ctrl+L",
+        ),
+        (
+            TopMenuAction::Command(EditorCommand::Save),
+            s.cmd_save,
+            "Ctrl+S",
+        ),
+        (
+            TopMenuAction::Command(EditorCommand::Validate),
+            s.cmd_validate,
+            "F5",
+        ),
+        (TopMenuAction::ResetLayout, s.menu_reset_layout, ""),
+    ];
+    layout_menu_common(anchor, window_size, lang, &commands, None, false)
+}
+
+fn layout_commands_menu(anchor: Rect, window_size: Vec2, lang: Lang) -> TopMenuLayout {
+    let s = lang.s();
+    let commands: [(TopMenuAction, &'static str, &'static str); 6] = [
+        (
+            TopMenuAction::Command(EditorCommand::RunStop),
+            s.cmd_run,
+            "",
+        ),
+        (
+            TopMenuAction::Command(EditorCommand::Pause),
+            s.cmd_pause,
+            "Space",
+        ),
+        (TopMenuAction::Command(EditorCommand::Step), s.cmd_step, ""),
+        (
+            TopMenuAction::Command(EditorCommand::Theme),
+            s.cmd_theme,
+            "7",
+        ),
+        (
+            TopMenuAction::Command(EditorCommand::Language),
+            s.inspector_language,
+            "",
+        ),
+        (TopMenuAction::Command(EditorCommand::Quit), s.cmd_quit, ""),
+    ];
+    layout_menu_common(
+        anchor,
+        window_size,
+        lang,
+        &commands,
+        Some(s.menu_panels),
+        true,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SearchPaletteEntryLayout {
+    rect: Rect,
+    action: crate::model::SearchAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SearchPaletteLayout {
+    rect: Rect,
+    input: Rect,
+    header: Option<(String, Rect)>,
+    results: Vec<SearchPaletteEntryLayout>,
+    empty: Option<Rect>,
+}
+
+fn layout_search_palette(
+    anchor: Rect,
+    window_size: Vec2,
+    lang: Lang,
+    results: &[crate::model::GlobalSearchResult],
+) -> SearchPaletteLayout {
+    let s = lang.s();
+    let empty = SearchPaletteLayout {
+        rect: empty_rect(),
+        input: empty_rect(),
+        header: None,
+        results: Vec::new(),
+        empty: None,
+    };
+    if window_size.x <= 16.0 || window_size.y <= TOOLBAR_HEIGHT + 8.0 {
+        return empty;
+    }
+    let margin = 8.0;
+    let width = 300.0_f32.min((window_size.x - margin * 2.0).max(0.0));
+    if width < 100.0 {
+        return empty;
+    }
+    let pad = 6.0;
+    let input_h = 26.0;
+    let header_h = 16.0;
+    let row_h = 22.0;
+    let min_y = (anchor.max.y + 2.0).max(TOOLBAR_HEIGHT + 1.0);
+    let available_height = (window_size.y - STATUS_HEIGHT - 4.0 - min_y).max(0.0);
+    let base_h = pad * 2.0 + input_h + 6.0 + header_h;
+    let wanted_rows = results.len().max(1) as f32;
+    let height = (base_h + wanted_rows * row_h).min(available_height);
+    let rows_fit = ((height - base_h) / row_h).floor().max(0.0) as usize;
+    if height < pad * 2.0 + input_h || rows_fit == 0 {
+        return empty;
+    }
+    let visible_rows = results.len().min(rows_fit);
+    let used_height = base_h
+        + if results.is_empty() {
+            row_h
+        } else {
+            visible_rows as f32 * row_h
+        };
+    let x = anchor
+        .min
+        .x
+        .min((window_size.x - margin - width).max(margin))
+        .max(margin);
+    let y = min_y.min(
+        (window_size.y - STATUS_HEIGHT - 4.0 - used_height.max(height.min(available_height)))
+            .max(TOOLBAR_HEIGHT + 2.0),
+    );
+    let rect = make_rect(
+        x,
+        y,
+        x + width,
+        y + used_height.min(available_height),
+        empty_rect(),
+    );
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return empty;
+    }
+    let inner_left = rect.min.x + pad;
+    let inner_right = rect.max.x - pad;
+    let input = make_rect(
+        inner_left,
+        rect.min.y + pad,
+        inner_right,
+        rect.min.y + pad + input_h,
+        rect,
+    );
+    let mut cursor_y = input.max.y + 6.0;
+    let header_rect = make_rect(inner_left, cursor_y, inner_right, cursor_y + header_h, rect);
+    let header = Some((
+        format!("{} ({})", s.search_header, results.len()),
+        header_rect,
+    ));
+    cursor_y += header_h;
+    let mut entries = Vec::new();
+    for result in results.iter().take(visible_rows) {
+        let row = make_rect(
+            inner_left,
+            cursor_y,
+            inner_right,
+            cursor_y + row_h - 2.0,
+            rect,
+        );
+        if row.max.y > rect.max.y + 0.01 {
+            break;
+        }
+        entries.push(SearchPaletteEntryLayout {
+            rect: row,
+            action: result.action,
+        });
+        cursor_y += row_h;
+    }
+    let empty_rect_out = if results.is_empty() {
+        Some(make_rect(
+            inner_left,
+            cursor_y,
+            inner_right,
+            (cursor_y + row_h - 2.0).min(rect.max.y),
+            rect,
+        ))
+    } else {
+        None
+    };
+    SearchPaletteLayout {
+        rect,
+        input,
+        header,
+        results: entries,
+        empty: empty_rect_out,
+    }
+}
+
+fn menu_rect_for_mode(
+    model: &EditorModel,
+    mode: TopMenuMode,
+    window_size: Vec2,
+    lang: Lang,
+) -> Option<Rect> {
+    if mode == TopMenuMode::Closed {
+        return None;
+    }
+    let bar = layout_top_bar(window_size.x, lang);
+    let rect = match mode {
+        TopMenuMode::Project => layout_project_menu(bar.project, window_size, lang).rect,
+        TopMenuMode::Commands => layout_commands_menu(bar.commands, window_size, lang).rect,
+        TopMenuMode::Search => {
+            let results = model.global_search_results(lang);
+            layout_search_palette(bar.search, window_size, lang, &results).rect
+        }
+        TopMenuMode::Closed => empty_rect(),
+    };
+    (rect.width() > 0.0 && rect.height() > 0.0).then_some(rect)
+}
+
+fn menu_command_label(
+    model: &EditorModel,
+    lang: Lang,
+    action: TopMenuAction,
+) -> Option<&'static str> {
+    let s = lang.s();
+    match action {
+        TopMenuAction::Command(EditorCommand::RunStop) => Some(if model.viewport.running {
+            s.cmd_stop
+        } else {
+            s.cmd_run
+        }),
+        TopMenuAction::Command(EditorCommand::Pause) => Some(if model.viewport.paused {
+            s.cmd_resume
+        } else {
+            s.cmd_pause
+        }),
+        _ => None,
+    }
+}
+
+fn draw_top_menu(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
+    let mode = *ctx.top_menu;
+    if mode == TopMenuMode::Closed {
+        return Ok(());
+    }
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let bar = layout_top_bar(ctx.window_size.x, lang);
+    match mode {
+        TopMenuMode::Project => {
+            let layout = layout_project_menu(bar.project, ctx.window_size, lang);
+            draw_menu_layout(ctx, &layout, &theme, ppp, lang)
+        }
+        TopMenuMode::Commands => {
+            let layout = layout_commands_menu(bar.commands, ctx.window_size, lang);
+            draw_menu_layout(ctx, &layout, &theme, ppp, lang)
+        }
+        TopMenuMode::Search => {
+            let results = ctx.model.global_search_results(lang);
+            let palette = layout_search_palette(bar.search, ctx.window_size, lang, &results);
+            draw_search_palette(ctx, &palette, &results, &theme, ppp, lang)
+        }
+        TopMenuMode::Closed => Ok(()),
+    }
+}
+
+fn draw_menu_layout(
+    ctx: &mut FrameCtx<'_>,
+    layout: &TopMenuLayout,
+    theme: &UiTheme,
+    ppp: f32,
+    lang: Lang,
+) -> Result<(), String> {
+    if layout.rect.width() <= 0.0 || layout.rect.height() <= 0.0 {
+        return Ok(());
+    }
+    let cursor = ctx.cursor;
+    fill_rect(ctx.ui, ppp, layout.rect, theme.colors.surface_alt)?;
+    outline_rect(ctx.ui, ppp, layout.rect, 1.0, theme.colors.border)?;
+    let clip = ClipRect::from_logical(layout.rect, ppp).map_err(|error| error.to_string())?;
+    ctx.ui
+        .draw_list_mut()
+        .push_clip(clip)
+        .map_err(|error| error.to_string())?;
+    let result = (|| -> Result<(), String> {
+        if let Some((title, rect)) = &layout.header {
+            if rect.max.y <= layout.rect.max.y + 0.01 {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    title,
+                    rect.min.x + 2.0,
+                    rect.min.y + 2.0,
+                    10.0,
+                    theme.colors.text_muted,
+                )?;
+            }
+        }
+        if let Some(rect) = layout.separator {
+            if rect.max.y <= layout.rect.max.y + 0.01 {
+                fill_rect(ctx.ui, ppp, rect, theme.colors.border)?;
+            }
+        }
+        for button in &layout.buttons {
+            if button.rect.max.y > layout.rect.max.y + 0.01 || button.rect.width() <= 0.0 {
+                continue;
+            }
+            let label = menu_command_label(ctx.model, lang, button.action).unwrap_or(button.label);
+            let active = match button.action {
+                TopMenuAction::TogglePanel(panel) => ctx.model.dock.layout().is_open(panel.id()),
+                _ => false,
+            };
+            let hovered = cursor.is_finite() && button.rect.contains(cursor);
+            if active {
+                fill_rect(ctx.ui, ppp, button.rect, theme.colors.accent.with_alpha(70))?;
+            } else if hovered {
+                fill_rect(ctx.ui, ppp, button.rect, theme.colors.accent.with_alpha(36))?;
+            }
+            let fitted = fit_text_wide(label, button.rect.width() - 10.0, 11.0);
+            if !fitted.is_empty() {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &fitted,
+                    button.rect.min.x + 5.0,
+                    button.rect.min.y + 4.0,
+                    11.0,
+                    if active || hovered {
+                        theme.colors.text
+                    } else {
+                        theme.colors.text_muted
+                    },
+                )?;
+            }
+            if !button.shortcut.is_empty() {
+                let shortcut_w = approx_text_width(button.shortcut, 9.0);
+                if button.rect.width() > shortcut_w + 16.0 {
+                    draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        button.shortcut,
+                        button.rect.max.x - shortcut_w - 4.0,
+                        button.rect.min.y + 4.0,
+                        9.0,
+                        theme.colors.text_disabled,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = ctx.ui.draw_list_mut().pop_clip();
+    result
+}
+
+fn draw_search_palette(
+    ctx: &mut FrameCtx<'_>,
+    palette: &SearchPaletteLayout,
+    results: &[crate::model::GlobalSearchResult],
+    theme: &UiTheme,
+    ppp: f32,
+    lang: Lang,
+) -> Result<(), String> {
+    if palette.rect.width() <= 0.0 || palette.rect.height() <= 0.0 {
+        return Ok(());
+    }
+    let s = lang.s();
+    let cursor = ctx.cursor;
+    fill_rect(ctx.ui, ppp, palette.rect, theme.colors.surface_alt)?;
+    outline_rect(ctx.ui, ppp, palette.rect, 1.0, theme.colors.border)?;
+    let clip = ClipRect::from_logical(palette.rect, ppp).map_err(|error| error.to_string())?;
+    ctx.ui
+        .draw_list_mut()
+        .push_clip(clip)
+        .map_err(|error| error.to_string())?;
+    let result = (|| -> Result<(), String> {
+        fill_rect(ctx.ui, ppp, palette.input, theme.colors.background)?;
+        outline_rect(ctx.ui, ppp, palette.input, 1.0, theme.colors.accent)?;
+        let query = ctx.model.global_search.clone();
+        let shown = if query.is_empty() {
+            s.search_placeholder.to_string()
+        } else {
+            format!("{query}|")
+        };
+        let fitted = fit_text_wide(&shown, palette.input.width() - 10.0, 11.0);
+        if !fitted.is_empty() {
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                palette.input.min.x + 5.0,
+                palette.input.min.y + 6.0,
+                11.0,
+                if query.is_empty() {
+                    theme.colors.text_disabled
+                } else {
+                    theme.colors.text
+                },
+            )?;
+        }
+        if let Some((title, rect)) = &palette.header {
+            if rect.max.y <= palette.rect.max.y + 0.01 {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    title,
+                    rect.min.x + 2.0,
+                    rect.min.y + 2.0,
+                    10.0,
+                    theme.colors.text_muted,
+                )?;
+            }
+        }
+        for (index, entry) in palette.results.iter().enumerate() {
+            let Some(item) = results.get(index) else {
+                continue;
+            };
+            let hovered = cursor.is_finite() && entry.rect.contains(cursor);
+            if hovered {
+                fill_rect(ctx.ui, ppp, entry.rect, theme.colors.accent.with_alpha(54))?;
+            }
+            let category_budget = 80.0_f32.min(entry.rect.width() * 0.40);
+            let category = fit_text_wide(item.category, category_budget, 9.5);
+            if !category.is_empty() {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &category,
+                    entry.rect.min.x + 5.0,
+                    entry.rect.min.y + 4.0,
+                    9.5,
+                    theme.colors.text_muted,
+                )?;
+            }
+            let label_x = entry.rect.min.x + category_budget + 10.0;
+            let label_budget = (entry.rect.max.x - label_x - 4.0).max(0.0);
+            let label = fit_text_wide(&item.label, label_budget, 10.5);
+            if !label.is_empty() {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &label,
+                    label_x,
+                    entry.rect.min.y + 4.0,
+                    10.5,
+                    theme.colors.text,
+                )?;
+            }
+        }
+        if let Some(rect) = palette.empty {
+            let label = fit_text_wide(s.search_no_results, rect.width() - 10.0, 10.5);
+            if !label.is_empty() {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &label,
+                    rect.min.x + 5.0,
+                    rect.min.y + 4.0,
+                    10.5,
+                    theme.colors.text_muted,
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    let _ = ctx.ui.draw_list_mut().pop_clip();
+    result
+}
+
+fn draw_tooltip(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
+    let Some((text, anchor)) = ctx.tooltip.take() else {
+        return Ok(());
+    };
+    if text.is_empty() || ctx.window_size.x <= 8.0 || ctx.window_size.y <= 8.0 {
+        return Ok(());
+    }
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let width = (approx_text_width(&text, 10.0) + 12.0).min((ctx.window_size.x - 8.0).max(0.0));
+    let height = 18.0;
+    if width <= 0.0 {
+        return Ok(());
+    }
+    let x = anchor
+        .min
+        .x
+        .clamp(4.0, (ctx.window_size.x - 4.0 - width).max(4.0));
+    let mut y = anchor.max.y + 4.0;
+    if y + height > ctx.window_size.y - 4.0 {
+        y = (anchor.min.y - height - 4.0).max(4.0);
+    }
+    let rect = make_rect(x, y, x + width, y + height, empty_rect());
+    fill_rect(ctx.ui, ppp, rect, theme.colors.background)?;
+    outline_rect(ctx.ui, ppp, rect, 1.0, theme.colors.accent.with_alpha(160))?;
+    let fitted = fit_text_with_ellipsis(&text, width - 10.0, 10.0);
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        &fitted,
+        rect.min.x + 5.0,
+        rect.min.y + 4.0,
+        10.0,
+        theme.colors.text,
+    )?;
+    Ok(())
+}
+
+fn bottom_strip_leaf_rect(layout: &DockLayout, viewport: Rect) -> Option<Rect> {
+    let placements = layout.layout(viewport).ok()?;
+    for placement in placements {
+        if let Some(panel) = panel_from_id(placement.panel) {
+            if Panel::BOTTOM_TABS.contains(&panel) {
+                return Some(placement.rect);
+            }
+        }
+    }
+    None
+}
+
+fn bottom_control_rect(
+    layout: &DockLayout,
+    viewport: Rect,
+    collapsed: bool,
+) -> Option<(Rect, bool)> {
+    if !viewport.width().is_finite() || viewport.width() < 80.0 || viewport.height() < 60.0 {
+        return None;
+    }
+    if collapsed {
+        let size = 22.0;
+        let margin = 6.0;
+        let rect = make_rect(
+            viewport.max.x - margin - size,
+            viewport.max.y - margin - size,
+            viewport.max.x - margin,
+            viewport.max.y - margin,
+            viewport,
+        );
+        Some((rect, true))
+    } else {
+        let leaf = bottom_strip_leaf_rect(layout, viewport)?;
+        if leaf.width() < 80.0 {
+            return None;
+        }
+        let size = 20.0;
+        let rect = make_rect(
+            leaf.max.x - 6.0 - size,
+            leaf.min.y + 4.0,
+            leaf.max.x - 6.0,
+            leaf.min.y + 4.0 + size,
+            leaf,
+        );
+        Some((rect, false))
+    }
+}
+
+fn draw_bottom_collapse_control(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
+    let Some((rect, collapsed)) = bottom_control_rect(
+        ctx.model.dock.layout(),
+        ctx.dock_viewport,
+        ctx.model.bottom_collapsed,
+    ) else {
+        return Ok(());
+    };
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let (clicked, hovered) = ui_button_feedback(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "bottom.toggle",
+        rect,
+        if collapsed { "+" } else { "-" },
+        true,
+        theme.colors.text,
+        12.0,
+    )?;
+    if clicked {
+        ctx.model.toggle_bottom_panel();
+    }
+    if hovered {
+        *ctx.tooltip = Some((
+            if collapsed {
+                s.bottom_expand_tip.to_string()
+            } else {
+                s.bottom_collapse_tip.to_string()
+            },
+            rect,
+        ));
+    }
+    Ok(())
 }
 
 fn draw_dock_labels(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
@@ -1280,16 +3023,20 @@ fn draw_dock_labels(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         } else {
             theme.colors.text_muted
         };
-        let _ = draw_text(
-            ui,
-            text,
-            ppp,
-            panel.title(lang),
-            tab.rect.min.x + 8.0,
-            tab.rect.min.y + 7.0,
-            12.0,
-            color,
-        );
+        let label_width = (tab.close_rect.min.x - tab.rect.min.x - 10.0).max(0.0);
+        let fitted = fit_text_with_ellipsis(panel.title(lang), label_width, 11.5);
+        if !fitted.is_empty() {
+            let _ = draw_text(
+                ui,
+                text,
+                ppp,
+                &fitted,
+                tab.rect.min.x + 8.0,
+                tab.rect.min.y + 7.0,
+                11.5,
+                color,
+            );
+        }
         let x_mark = tab.close_rect.center().x - approx_text_width("x", 11.0) * 0.5;
         let _ = draw_text(
             ui,
@@ -1312,39 +3059,588 @@ fn draw_dock_labels(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         ui.draw_list_mut()
             .push_clip(clip)
             .map_err(|error| error.to_string())?;
-        let _ = draw_text(
-            ui,
-            text,
-            ppp,
+        let fitted = fit_text_with_ellipsis(
             panel.title(lang),
-            floating.title_rect.min.x + 8.0,
-            floating.title_rect.min.y + 7.0,
-            12.0,
-            theme.colors.text,
+            (floating.title_rect.width() - 16.0).max(0.0),
+            11.5,
         );
+        if !fitted.is_empty() {
+            let _ = draw_text(
+                ui,
+                text,
+                ppp,
+                &fitted,
+                floating.title_rect.min.x + 8.0,
+                floating.title_rect.min.y + 7.0,
+                11.5,
+                theme.colors.text,
+            );
+        }
         let _ = ui.draw_list_mut().pop_clip();
     }
     Ok(())
 }
 
-fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
-    let FrameCtx {
-        ui,
-        text,
-        model,
-        theme,
-        ppp,
-        scene_error,
-        ..
-    } = ctx;
-    let ppp = *ppp;
-    let lang = model.lang;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewportControl {
+    Tool(ViewportTool),
+    Space,
+    Snap,
+    ResetCamera,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ViewportToolButton {
+    control: ViewportControl,
+    rect: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ViewportChromeLayout {
+    scene_bar: Option<Rect>,
+    location_toggle: Option<Rect>,
+    tools: Vec<ViewportToolButton>,
+    info_bar: Option<Rect>,
+    compass: Option<Rect>,
+}
+
+fn viewport_control_label(
+    control: ViewportControl,
+    lang: Lang,
+    space: TransformSpace,
+) -> &'static str {
     let s = lang.s();
-    if let Some(error) = *scene_error {
-        fill_rect(ui, ppp, content, theme.colors.surface)?;
-        draw_text(
+    match control {
+        ViewportControl::Tool(tool) => tool.label(lang),
+        ViewportControl::Space => space.label(lang),
+        ViewportControl::Snap => s.viewport_snap,
+        ViewportControl::ResetCamera => s.viewport_reset_camera,
+    }
+}
+
+fn viewport_control_key(control: ViewportControl) -> String {
+    match control {
+        ViewportControl::Tool(tool) => format!("viewport.tool.{}", tool.id()),
+        ViewportControl::Space => "viewport.space".to_string(),
+        ViewportControl::Snap => "viewport.snap".to_string(),
+        ViewportControl::ResetCamera => "viewport.reset_camera".to_string(),
+    }
+}
+
+fn layout_viewport_chrome(
+    content: Rect,
+    lang: Lang,
+    toggle_label: &str,
+    space: TransformSpace,
+) -> ViewportChromeLayout {
+    let mut layout = ViewportChromeLayout {
+        scene_bar: None,
+        location_toggle: None,
+        tools: Vec::new(),
+        info_bar: None,
+        compass: None,
+    };
+    if content.width() < 120.0 || content.height() < 60.0 {
+        return layout;
+    }
+    let row_height = 22.0;
+    let pad = 6.0;
+    let gap = 4.0;
+    let inner_left = content.min.x + pad;
+    let inner_right = content.max.x - pad;
+    let row1_y = content.min.y + pad;
+    let toggle_w = compact_label_width(toggle_label, 10.5, 18.0, 72.0);
+    if inner_right - inner_left >= toggle_w {
+        layout.location_toggle = Some(make_rect(
+            inner_right - toggle_w,
+            row1_y,
+            inner_right,
+            row1_y + row_height,
+            content,
+        ));
+    }
+    let scene_right = layout
+        .location_toggle
+        .map_or(inner_right, |rect| rect.min.x - 6.0);
+    let scene_width = scene_right - inner_left;
+    if scene_width >= 80.0 {
+        layout.scene_bar = Some(make_rect(
+            inner_left,
+            row1_y,
+            inner_left + scene_width,
+            row1_y + row_height,
+            content,
+        ));
+    }
+    let tools_y = row1_y + row_height + 4.0;
+    if tools_y + row_height > content.max.y - pad {
+        return layout;
+    }
+    let mut controls: Vec<ViewportControl> = ViewportTool::ALL
+        .into_iter()
+        .map(ViewportControl::Tool)
+        .collect();
+    controls.extend([
+        ViewportControl::Space,
+        ViewportControl::Snap,
+        ViewportControl::ResetCamera,
+    ]);
+    let mut x = inner_left;
+    for control in controls {
+        let label = viewport_control_label(control, lang, space);
+        let width = compact_label_width(label, 10.5, 14.0, 30.0);
+        if x + width > inner_right + 0.01 {
+            break;
+        }
+        let rect = make_rect(x, tools_y, x + width, tools_y + row_height, content);
+        layout.tools.push(ViewportToolButton { control, rect });
+        x += width + gap;
+    }
+    let below_tools = tools_y + row_height + 4.0;
+    let compass_size = 42.0;
+    let compass_top = content.max.y - pad - compass_size;
+    if compass_top >= below_tools && inner_right - inner_left >= compass_size + 20.0 {
+        layout.compass = Some(make_rect(
+            inner_right - compass_size,
+            compass_top,
+            inner_right,
+            content.max.y - pad,
+            content,
+        ));
+    }
+    let info_h = 34.0;
+    let info_top = content.max.y - pad - info_h;
+    let info_right = layout.compass.map_or(inner_right, |rect| rect.min.x - 6.0);
+    if info_top >= below_tools && info_right - inner_left >= 120.0 {
+        layout.info_bar = Some(make_rect(
+            inner_left,
+            info_top,
+            info_right,
+            content.max.y - pad,
+            content,
+        ));
+    }
+    layout
+}
+
+fn viewport_chrome_blocks_camera(
+    content: Rect,
+    cursor: Vec2,
+    lang: Lang,
+    toggle_label: &str,
+    space: TransformSpace,
+) -> bool {
+    let layout = layout_viewport_chrome(content, lang, toggle_label, space);
+    if layout
+        .location_toggle
+        .is_some_and(|rect| rect.contains(cursor))
+    {
+        return true;
+    }
+    if layout.scene_bar.is_some_and(|rect| rect.contains(cursor)) {
+        return true;
+    }
+    if layout.info_bar.is_some_and(|rect| rect.contains(cursor)) {
+        return true;
+    }
+    if layout.compass.is_some_and(|rect| rect.contains(cursor)) {
+        return true;
+    }
+    layout
+        .tools
+        .iter()
+        .any(|button| button.rect.contains(cursor))
+}
+
+fn draw_line_segment(
+    ui: &mut Ui,
+    ppp: f32,
+    a: Vec2,
+    b: Vec2,
+    thickness: f32,
+    color: Color,
+) -> Result<(), String> {
+    if !a.is_finite()
+        || !b.is_finite()
+        || !thickness.is_finite()
+        || thickness <= 0.0
+        || !ppp.is_finite()
+        || ppp <= 0.0
+    {
+        return Ok(());
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let length = (dx * dx + dy * dy).sqrt();
+    if !length.is_finite() || length <= 1.0e-4 {
+        return Ok(());
+    }
+    let half = thickness * 0.5;
+    let nx = -dy / length * half;
+    let ny = dx / length * half;
+    let corners = [
+        Vec2::new((a.x - nx) * ppp, (a.y - ny) * ppp),
+        Vec2::new((b.x - nx) * ppp, (b.y - ny) * ppp),
+        Vec2::new((b.x + nx) * ppp, (b.y + ny) * ppp),
+        Vec2::new((a.x + nx) * ppp, (a.y + ny) * ppp),
+    ];
+    if corners.iter().any(|corner| !corner.is_finite()) {
+        return Ok(());
+    }
+    let vertices = [
+        UiVertex::new(corners[0], Vec2::ZERO, color, 0),
+        UiVertex::new(corners[1], Vec2::ZERO, color, 0),
+        UiVertex::new(corners[2], Vec2::ZERO, color, 0),
+        UiVertex::new(corners[3], Vec2::ZERO, color, 0),
+    ];
+    ui.draw_list_mut()
+        .push_quad(UiQuad::new(0, UiShader::Rect, vertices, [0, 1, 2, 0, 2, 3]))
+        .map_err(|error| error.to_string())
+}
+
+fn draw_polyline(
+    ui: &mut Ui,
+    ppp: f32,
+    points: &[Vec2],
+    thickness: f32,
+    color: Color,
+) -> Result<(), String> {
+    if points.len() < 2 {
+        return Ok(());
+    }
+    for pair in points.windows(2) {
+        draw_line_segment(ui, ppp, pair[0], pair[1], thickness, color)?;
+    }
+    Ok(())
+}
+
+fn gizmo_axis_color(axis: GizmoAxis) -> Color {
+    match axis {
+        GizmoAxis::X => Color::new(238, 82, 82, 255),
+        GizmoAxis::Y => Color::new(92, 204, 116, 255),
+        GizmoAxis::Z => Color::new(88, 146, 244, 255),
+    }
+}
+
+fn draw_selection_brackets(
+    ui: &mut Ui,
+    ppp: f32,
+    rect: Rect,
+    color: Color,
+    thickness: f32,
+) -> Result<(), String> {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return Ok(());
+    }
+    outline_rect(ui, ppp, rect, thickness, color.with_alpha(150))?;
+    let length = (rect.width().min(rect.height()) * 0.24).clamp(5.0, 14.0);
+    let corners = [
+        (rect.min, 1.0, 1.0),
+        (Vec2::new(rect.max.x, rect.min.y), -1.0, 1.0),
+        (rect.max, -1.0, -1.0),
+        (Vec2::new(rect.min.x, rect.max.y), 1.0, -1.0),
+    ];
+    for (corner, sx, sy) in corners {
+        draw_line_segment(
             ui,
-            text,
+            ppp,
+            corner,
+            Vec2::new(corner.x + sx * length, corner.y),
+            thickness + 1.0,
+            color,
+        )?;
+        draw_line_segment(
+            ui,
+            ppp,
+            corner,
+            Vec2::new(corner.x, corner.y + sy * length),
+            thickness + 1.0,
+            color,
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_gizmo(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    frame: &GizmoFrame,
+    tool: ViewportTool,
+    highlight: Option<GizmoAxis>,
+) -> Result<(), String> {
+    match tool {
+        ViewportTool::Select => {}
+        ViewportTool::Move | ViewportTool::Scale => {
+            for axis in GizmoAxis::ALL {
+                let active = highlight == Some(axis);
+                let color = gizmo_axis_color(axis);
+                let color = if active { color } else { color.with_alpha(205) };
+                let thickness = if active { 3.2 } else { 2.2 };
+                let tip = frame.axis_tips[axis.index()];
+                draw_line_segment(ui, ppp, frame.origin, tip, thickness, color)?;
+                let half = if tool == ViewportTool::Scale {
+                    5.0
+                } else {
+                    4.5
+                };
+                let square = make_rect(
+                    tip.x - half,
+                    tip.y - half,
+                    tip.x + half,
+                    tip.y + half,
+                    Rect::new(tip, tip).unwrap_or_default(),
+                );
+                fill_rect(ui, ppp, square, color)?;
+                outline_rect(ui, ppp, square, 1.0, Color::new(12, 16, 22, 220))?;
+                let label_x = tip.x + if frame.origin.x <= tip.x { 7.0 } else { -15.0 };
+                let label_y = tip.y - 12.0;
+                let _ = draw_text(ui, text, ppp, axis.label(), label_x, label_y, 9.5, color);
+            }
+            if tool == ViewportTool::Scale {
+                let center = make_rect(
+                    frame.origin.x - 4.0,
+                    frame.origin.y - 4.0,
+                    frame.origin.x + 4.0,
+                    frame.origin.y + 4.0,
+                    Rect::new(frame.origin, frame.origin).unwrap_or_default(),
+                );
+                outline_rect(ui, ppp, center, 1.5, Color::new(240, 244, 255, 220))?;
+            }
+        }
+        ViewportTool::Rotate => {
+            for axis in GizmoAxis::ALL {
+                let active = highlight == Some(axis);
+                let color = gizmo_axis_color(axis);
+                let color = if active { color } else { color.with_alpha(190) };
+                let thickness = if active { 3.2 } else { 2.0 };
+                let ring = &frame.rings[axis.index()];
+                draw_polyline(ui, ppp, ring, thickness, color)?;
+            }
+            let center = make_rect(
+                frame.origin.x - 3.0,
+                frame.origin.y - 3.0,
+                frame.origin.x + 3.0,
+                frame.origin.y + 3.0,
+                Rect::new(frame.origin, frame.origin).unwrap_or_default(),
+            );
+            fill_rect(ui, ppp, center, Color::new(240, 244, 255, 230))?;
+        }
+    }
+    Ok(())
+}
+
+fn draw_viewport_scene_overlay(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    if !ctx.model.scene_preview_visible() {
+        return Ok(());
+    }
+    let Some(projector) = ViewProjector::new(content, &ctx.model.viewport) else {
+        return Ok(());
+    };
+    let ppp = ctx.ppp;
+    let theme = ctx.theme.clone();
+    let grid_alpha = if ctx.model.theme == ThemeMode::Dark {
+        46
+    } else {
+        64
+    };
+    let grid_color = theme.colors.border.with_alpha(grid_alpha);
+    let extent = 10_i32;
+    let extent_f = extent as f32;
+    for line in -extent..=extent {
+        let value = line as f32;
+        for (a, b) in [
+            ([-extent_f, 0.02, value], [extent_f, 0.02, value]),
+            ([value, 0.02, -extent_f], [value, 0.02, extent_f]),
+        ] {
+            if let (Some(start), Some(end)) = (projector.project(a), projector.project(b)) {
+                draw_line_segment(ctx.ui, ppp, start.screen, end.screen, 1.0, grid_color)?;
+            }
+        }
+    }
+    for axis in GizmoAxis::ALL {
+        let unit = axis.unit();
+        let end_world = [unit[0] * 2.5, 0.02 + unit[1] * 2.5, unit[2] * 2.5];
+        if let (Some(start), Some(end)) = (
+            projector.project([0.0, 0.02, 0.0]),
+            projector.project(end_world),
+        ) {
+            draw_line_segment(
+                ctx.ui,
+                ppp,
+                start.screen,
+                end.screen,
+                1.4,
+                gizmo_axis_color(axis).with_alpha(170),
+            )?;
+        }
+    }
+    let selected = ctx.model.selected_location_index();
+    let hovered = ctx.model.hovered_object();
+    if let Some(index) = hovered {
+        if Some(index) != selected && !ctx.model.is_object_hidden(index) {
+            if let Some(bounds) = ctx.model.object_world_bounds_by_index(index) {
+                if let Some(rect) = bounds_screen_rect(&projector, &bounds) {
+                    let visible = rect.intersection(content).unwrap_or(rect);
+                    draw_selection_brackets(
+                        ctx.ui,
+                        ppp,
+                        visible,
+                        Color::new(210, 228, 250, 200),
+                        1.0,
+                    )?;
+                }
+            }
+        }
+    }
+    if let Some(index) = selected {
+        if !ctx.model.is_object_hidden(index) {
+            if let Some(bounds) = ctx.model.object_world_bounds_by_index(index) {
+                if let Some(rect) = bounds_screen_rect(&projector, &bounds) {
+                    let visible = rect.intersection(content).unwrap_or(rect);
+                    draw_selection_brackets(
+                        ctx.ui,
+                        ppp,
+                        visible,
+                        Color::new(255, 184, 76, 255),
+                        1.8,
+                    )?;
+                }
+            }
+        }
+    }
+    if let Some((tool, active_axis, _)) = ctx.model.active_viewport_drag() {
+        if let Some(frame) = ctx.model.selected_gizmo_frame(content) {
+            draw_gizmo(ctx.ui, ctx.text, ppp, &frame, tool, Some(active_axis))?;
+        }
+    } else if let Some(frame) = ctx.model.selected_gizmo_frame(content) {
+        let tool = ctx.model.viewport_tool;
+        let hovered_axis = if content.contains(ctx.cursor) {
+            hit_test_gizmo(&frame, tool, ctx.cursor)
+        } else {
+            None
+        };
+        draw_gizmo(ctx.ui, ctx.text, ppp, &frame, tool, hovered_axis)?;
+    }
+    Ok(())
+}
+
+fn draw_viewport_bottom_overlay(
+    ctx: &mut FrameCtx<'_>,
+    chrome: &ViewportChromeLayout,
+    content: Rect,
+) -> Result<(), String> {
+    let ppp = ctx.ppp;
+    let theme = ctx.theme.clone();
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    if let Some(rect) = chrome.info_bar {
+        fill_rect(ctx.ui, ppp, rect, theme.colors.background.with_alpha(205))?;
+        outline_rect(ctx.ui, ppp, rect, 1.0, theme.colors.border.with_alpha(220))?;
+        let selection = ctx
+            .model
+            .selection_title(lang)
+            .unwrap_or_else(|| s.viewport_no_selection.to_string());
+        let tool = ctx.model.viewport_tool.label(lang);
+        let space = ctx.model.transform_space.label(lang);
+        let snap = if ctx.model.snap_enabled {
+            format!("{} {:.2}", s.viewport_snap, ctx.model.snap_step)
+        } else {
+            format!("{}: {}", s.viewport_snap, s.no)
+        };
+        let uniform = if ctx.model.viewport_tool == ViewportTool::Scale {
+            format!(" · {}", s.viewport_uniform_short)
+        } else {
+            String::new()
+        };
+        let line1 = format!("{selection} · {tool}{uniform} · {space} · {snap}");
+        let fitted1 = fit_text_wide(&line1, (rect.width() - 12.0).max(0.0), 10.0);
+        if !fitted1.is_empty() {
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted1,
+                rect.min.x + 6.0,
+                rect.min.y + 4.0,
+                10.0,
+                theme.colors.text,
+            )?;
+        }
+        let line2 = if ctx.model.viewport_drag_active() {
+            s.viewport_drag_hint
+        } else {
+            s.viewport_camera_short
+        };
+        let fitted2 = fit_text_wide(line2, (rect.width() - 12.0).max(0.0), 9.0);
+        if !fitted2.is_empty() {
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted2,
+                rect.min.x + 6.0,
+                rect.min.y + 18.0,
+                9.0,
+                theme.colors.text_muted,
+            )?;
+        }
+    }
+    if let Some(rect) = chrome.compass {
+        fill_rect(ctx.ui, ppp, rect, theme.colors.background.with_alpha(205))?;
+        outline_rect(ctx.ui, ppp, rect, 1.0, theme.colors.border.with_alpha(220))?;
+        if rect.width() >= 24.0 && rect.height() >= 24.0 {
+            if let Some(projector) = ViewProjector::new(content, &ctx.model.viewport) {
+                let center = rect.center();
+                let length = (rect.width().min(rect.height()) * 0.27).max(6.0);
+                for axis in GizmoAxis::ALL {
+                    let unit = axis.unit();
+                    let sx = unit[0] * projector.right[0]
+                        + unit[1] * projector.right[1]
+                        + unit[2] * projector.right[2];
+                    let sy = -(unit[0] * projector.up[0]
+                        + unit[1] * projector.up[1]
+                        + unit[2] * projector.up[2]);
+                    let magnitude = (sx * sx + sy * sy).sqrt();
+                    if !magnitude.is_finite() || magnitude <= 0.05 {
+                        continue;
+                    }
+                    let end = Vec2::new(
+                        center.x + sx / magnitude * length,
+                        center.y + sy / magnitude * length,
+                    );
+                    let color = gizmo_axis_color(axis).with_alpha(230);
+                    draw_line_segment(ctx.ui, ppp, center, end, 1.8, color)?;
+                    let label_x = (end.x - 3.0).clamp(rect.min.x + 2.0, rect.max.x - 8.0);
+                    let label_y = (end.y - 6.0).clamp(rect.min.y + 1.0, rect.max.y - 9.0);
+                    let _ = draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        axis.label(),
+                        label_x,
+                        label_y,
+                        7.5,
+                        color,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let scene_error = ctx.scene_error;
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    if let Some(error) = scene_error {
+        fill_rect(ctx.ui, ppp, content, theme.colors.surface)?;
+        draw_text(
+            ctx.ui,
+            ctx.text,
             ppp,
             s.viewport_unavailable,
             content.min.x + 12.0,
@@ -1353,8 +3649,8 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
             theme.colors.danger,
         )?;
         let _ = draw_wrapped(
-            ui,
-            text,
+            ctx.ui,
+            ctx.text,
             ppp,
             error,
             content.min.x + 12.0,
@@ -1368,129 +3664,125 @@ fn draw_viewport_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
     if content.width() < 120.0 || content.height() < 60.0 {
         return Ok(());
     }
-    let strip_width = (content.width() - 16.0).clamp(80.0, 430.0);
-    let strip = make_rect(
-        content.min.x + 8.0,
-        content.min.y + 8.0,
-        content.min.x + 8.0 + strip_width,
-        content.min.y + 8.0 + 68.0,
-        content,
-    );
-    fill_rect(ui, ppp, strip, Color::new(10, 13, 18, 190))?;
-    outline_rect(ui, ppp, strip, 1.0, Color::new(60, 72, 90, 220))?;
-    draw_text(
-        ui,
-        text,
-        ppp,
-        s.viewport_header,
-        strip.min.x + 8.0,
-        strip.min.y + 6.0,
-        12.0,
-        Color::new(140, 200, 255, 255),
-    )?;
-    draw_text(
-        ui,
-        text,
-        ppp,
-        s.viewport_controls,
-        strip.min.x + 8.0,
-        strip.min.y + 24.0,
-        10.0,
-        Color::new(200, 212, 228, 240),
-    )?;
-    let visible_text = if model.viewport.applied.visible {
-        s.viewport_yes
-    } else {
-        s.viewport_no
-    };
-    let location_name = model.location.scene().map_or_else(
-        || s.location_no_scene.to_string(),
-        |scene| scene.name.clone(),
-    );
-    let state_line = if model.location.active {
-        format!(
-            "{}: {} · {} {} · {} {}",
-            s.location_active_tag,
-            location_name,
-            model.location.object_count(),
-            s.location_objects,
-            model
-                .location
-                .scene()
-                .map_or(0, |scene| scene.materials.len()),
-            s.location_materials
-        )
-    } else {
-        format!(
-            "{} {} · {} {} · {} {:.2} · {} {} · {} {:.2} {}",
-            s.viewport_mesh,
-            model.viewport.mesh_shape.display_name(lang),
-            s.viewport_tex,
-            model.viewport.texture_preview.display_name(lang),
-            s.viewport_speed,
-            model.viewport.applied.speed,
-            s.viewport_visible,
-            visible_text,
-            s.viewport_phase,
-            model.viewport.phase,
-            s.unit_rad
-        )
-    };
-    draw_text(
-        ui,
-        text,
-        ppp,
-        &state_line,
-        strip.min.x + 8.0,
-        strip.min.y + 42.0,
-        10.0,
-        Color::new(178, 192, 210, 235),
-    )?;
-    let hint = if model.viewport.running && !model.viewport.paused {
-        s.playback_running
-    } else if model.viewport.running {
-        s.playback_paused
-    } else {
-        s.playback_stopped
-    };
-    draw_text(
-        ui,
-        text,
-        ppp,
-        hint,
-        strip.min.x + 8.0,
-        strip.min.y + 56.0,
-        10.0,
-        Color::new(150, 210, 170, 235),
-    )?;
-    // Location mode button in the top-right corner of the 3D viewport.
-    let toggle_label = if model.location.active {
+    let scene_visible = ctx.model.scene_preview_visible();
+    let toggle_label = if scene_visible {
         s.location_toggle_off
     } else {
         s.location_toggle_on
     };
-    let button_w = approx_text_width(toggle_label, 12.0) + 24.0;
-    if content.width() > button_w + 24.0 {
-        let toggle_rect = make_rect(
-            content.max.x - button_w - 8.0,
-            content.min.y + 8.0,
-            content.max.x - 8.0,
-            content.min.y + 32.0,
-            content,
-        );
-        if ui_button(
-            ui,
-            text,
-            ppp,
-            "viewport.location.toggle",
-            toggle_rect,
-            toggle_label,
-            true,
-            Color::new(180, 225, 255, 255),
-        )? {
-            model.location_toggle_active();
+    let space = ctx.model.transform_space;
+    let chrome = layout_viewport_chrome(content, lang, toggle_label, space);
+    draw_viewport_scene_overlay(ctx, content)?;
+    if let Some(rect) = chrome.scene_bar {
+        let overlay_bg = theme.colors.background.with_alpha(210);
+        let overlay_border = theme.colors.border.with_alpha(230);
+        fill_rect(ctx.ui, ppp, rect, overlay_bg)?;
+        outline_rect(ctx.ui, ppp, rect, 1.0, overlay_border)?;
+        let scene_name = if scene_visible {
+            ctx.model
+                .location
+                .scene()
+                .map_or(s.location_no_scene, |scene| scene.name.as_str())
+        } else {
+            "3Tone"
+        };
+        let mode = if !scene_visible {
+            s.viewport_mode_sandbox
+        } else if ctx.model.workspace == Workspace::World {
+            s.viewport_mode_world
+        } else {
+            s.viewport_mode_location
+        };
+        let line = format!("{}: {} · {}", s.viewport_scene, scene_name, mode);
+        let fitted = fit_text_wide(&line, rect.width() - 14.0, 10.5);
+        if !fitted.is_empty() {
+            let text_clip = ClipRect::from_logical(rect, ppp).map_err(|error| error.to_string())?;
+            ctx.ui
+                .draw_list_mut()
+                .push_clip(text_clip)
+                .map_err(|error| error.to_string())?;
+            let draw_result = draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                rect.min.x + 7.0,
+                rect.min.y + 6.0,
+                10.5,
+                theme.colors.text,
+            );
+            let _ = ctx.ui.draw_list_mut().pop_clip();
+            draw_result?;
         }
     }
+    if let Some(rect) = chrome.location_toggle {
+        let (clicked, hovered) = ui_tinted_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "viewport.location.toggle",
+            rect,
+            toggle_label,
+            scene_visible,
+            theme.colors.accent.with_alpha(80),
+            if scene_visible {
+                theme.colors.accent
+            } else {
+                theme.colors.text
+            },
+            10.5,
+        )?;
+        if clicked {
+            ctx.model.toggle_preview_mode();
+        }
+        if hovered {
+            *ctx.tooltip = Some((toggle_label.to_string(), rect));
+        }
+    }
+    for button in &chrome.tools {
+        let label = viewport_control_label(button.control, lang, space);
+        let active = match button.control {
+            ViewportControl::Tool(tool) => ctx.model.viewport_tool == tool,
+            ViewportControl::Space => ctx.model.transform_space == TransformSpace::Local,
+            ViewportControl::Snap => ctx.model.snap_enabled,
+            ViewportControl::ResetCamera => false,
+        };
+        let key = viewport_control_key(button.control);
+        let (clicked, hovered) = ui_tinted_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &key,
+            button.rect,
+            label,
+            active,
+            theme.colors.accent.with_alpha(70),
+            if active {
+                theme.colors.accent
+            } else {
+                theme.colors.text
+            },
+            10.5,
+        )?;
+        if clicked {
+            match button.control {
+                ViewportControl::Tool(tool) => ctx.model.set_viewport_tool(tool),
+                ViewportControl::Space => ctx.model.toggle_transform_space(),
+                ViewportControl::Snap => ctx.model.toggle_snap(),
+                ViewportControl::ResetCamera => ctx.model.reset_viewport_camera(),
+            }
+        }
+        if hovered {
+            let tip = match button.control {
+                ViewportControl::Tool(_) => s.viewport_tooltip_tool.to_string(),
+                ViewportControl::Space => s.viewport_tooltip_space.to_string(),
+                ViewportControl::Snap => s.viewport_tooltip_snap.to_string(),
+                ViewportControl::ResetCamera => s.viewport_tooltip_reset.to_string(),
+            };
+            *ctx.tooltip = Some((tip, button.rect));
+        }
+    }
+    draw_viewport_bottom_overlay(ctx, &chrome, content)?;
     Ok(())
 }
 
@@ -1597,29 +3889,6 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
         }
     }
 
-    // Minimap caption.
-    let minimap_width = (content.width() * 0.22).clamp(90.0, 160.0);
-    let minimap_height = minimap_width * 0.62;
-    if content.width() >= 220.0 && content.height() >= 160.0 {
-        let mapping = make_rect(
-            content.max.x - 10.0 - minimap_width,
-            content.max.y - 10.0 - minimap_height,
-            content.max.x - 10.0,
-            content.max.y - 10.0,
-            content,
-        );
-        let _ = draw_text(
-            ui,
-            text,
-            ppp,
-            s.minimap,
-            mapping.min.x + 5.0,
-            mapping.min.y + 3.0,
-            9.0,
-            Color::new(150, 170, 196, 230),
-        );
-    }
-
     let buttons = graph_button_rects(content);
     let next_kind =
         crate::model::NodeKind::ALL[model.palette_index % crate::model::NodeKind::ALL.len()];
@@ -1663,7 +3932,558 @@ fn draw_node_graph_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), St
     Ok(())
 }
 
+fn outliner_search_rect(content: Rect) -> Rect {
+    make_rect(
+        content.min.x + 6.0,
+        content.min.y + 6.0,
+        content.max.x - 6.0,
+        content.min.y + 28.0,
+        content,
+    )
+}
+
+fn outliner_filter_rect(content: Rect) -> Rect {
+    make_rect(
+        content.min.x + 6.0,
+        content.min.y + 32.0,
+        content.max.x - 6.0,
+        content.min.y + 52.0,
+        content,
+    )
+}
+
+fn outliner_list_rect(content: Rect) -> Rect {
+    make_rect(
+        content.min.x + 4.0,
+        content.min.y + 58.0,
+        content.max.x - 4.0,
+        content.max.y - 4.0,
+        content,
+    )
+}
+
+fn outliner_entry_height(entry: &crate::model::OutlinerEntry) -> f32 {
+    match entry.kind {
+        OutlinerEntryKind::Group => OUTLINER_GROUP_HEIGHT,
+        _ => OUTLINER_ROW_HEIGHT,
+    }
+}
+
+fn draw_outliner_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    if content.width() < 40.0 || content.height() < 40.0 {
+        return Ok(());
+    }
+    let search_rect = outliner_search_rect(content);
+    let query = ctx.model.outliner_search.clone();
+    let search_active = ctx.model.outliner_search_active;
+    if !query.is_empty() && search_rect.width() > 40.0 {
+        let clear_rect = make_rect(
+            search_rect.max.x - 20.0,
+            search_rect.min.y + 2.0,
+            search_rect.max.x - 2.0,
+            search_rect.max.y - 2.0,
+            search_rect,
+        );
+        if ui_button_sized(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "outliner.search.clear",
+            clear_rect,
+            "x",
+            true,
+            theme.colors.text_muted,
+            10.0,
+        )? {
+            ctx.model.clear_outliner_search();
+        }
+    }
+    let response = ctx
+        .ui
+        .button("outliner.search.field", search_rect, true)
+        .map_err(|error| error.to_string())?;
+    if response.hovered() {
+        *ctx.tooltip = Some((s.outliner_search_active.to_string(), search_rect));
+    }
+    if response.clicked() {
+        ctx.model.outliner_search_active = true;
+    }
+    let search_border = if search_active {
+        theme.colors.accent
+    } else {
+        theme.colors.border
+    };
+    outline_rect(ctx.ui, ppp, search_rect, 1.0, search_border)?;
+    let search_text = if query.is_empty() {
+        s.outliner_search_hint.to_string()
+    } else {
+        query.clone()
+    };
+    let search_budget = (search_rect.width() - if query.is_empty() { 12.0 } else { 26.0 }).max(0.0);
+    let fitted_search = fit_text_wide(&search_text, search_budget, 10.5);
+    if !fitted_search.is_empty() {
+        let text_rect = make_rect(
+            search_rect.min.x + 4.0,
+            search_rect.min.y + 1.0,
+            search_rect.max.x - 4.0,
+            search_rect.max.y - 1.0,
+            search_rect,
+        );
+        let clip = ClipRect::from_logical(text_rect, ppp).map_err(|error| error.to_string())?;
+        ctx.ui
+            .draw_list_mut()
+            .push_clip(clip)
+            .map_err(|error| error.to_string())?;
+        let draw_result = draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &fitted_search,
+            search_rect.min.x + 6.0,
+            search_rect.min.y + 5.0,
+            10.5,
+            if query.is_empty() {
+                theme.colors.text_disabled
+            } else {
+                theme.colors.text
+            },
+        );
+        let _ = ctx.ui.draw_list_mut().pop_clip();
+        draw_result?;
+    }
+
+    let filter_rect = outliner_filter_rect(content);
+    if filter_rect.width() > 20.0 {
+        let layer_label = match ctx.model.outliner_layer_filter {
+            Some(layer) => match layer {
+                threetone::environment_kit::SceneLayer::Ground => s.layer_ground,
+                threetone::environment_kit::SceneLayer::Structures => s.layer_structures,
+                threetone::environment_kit::SceneLayer::Props => s.layer_props,
+                threetone::environment_kit::SceneLayer::Nature => s.layer_nature,
+                threetone::environment_kit::SceneLayer::Interactive => s.layer_interactive,
+                threetone::environment_kit::SceneLayer::Triggers => s.layer_triggers,
+                threetone::environment_kit::SceneLayer::Decor => s.layer_decor,
+            },
+            None => s.outliner_layer_all,
+        };
+        let label = format!("{}: {}", s.outliner_filter_prefix, layer_label);
+        let (clicked, _) = ui_tinted_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "outliner.layer_filter",
+            filter_rect,
+            &label,
+            ctx.model.outliner_layer_filter.is_some(),
+            theme.colors.accent.with_alpha(70),
+            theme.colors.text,
+            10.5,
+        )?;
+        if clicked {
+            ctx.model.cycle_outliner_layer_filter();
+            *ctx.outliner_scroll = 0;
+        }
+    }
+
+    let list = outliner_list_rect(content);
+    if list.width() <= 4.0 || list.height() <= 4.0 {
+        return Ok(());
+    }
+    fill_rect(ctx.ui, ppp, list, theme.colors.background)?;
+    outline_rect(ctx.ui, ppp, list, 1.0, theme.colors.border)?;
+    let entries = ctx.model.outliner_entries(lang);
+    let max_scroll = entries.len().saturating_sub(1);
+    *ctx.outliner_max_scroll = max_scroll;
+    if *ctx.outliner_scroll > max_scroll {
+        *ctx.outliner_scroll = max_scroll;
+    }
+    if ctx.model.take_reveal_selection() {
+        if let Some(target_index) = entries.iter().position(|entry| entry.selected) {
+            let mut y_sim = list.min.y;
+            let mut last_visible = *ctx.outliner_scroll;
+            for (index, entry) in entries.iter().enumerate().skip(*ctx.outliner_scroll) {
+                let height = outliner_entry_height(entry);
+                if y_sim + height > list.max.y + 0.01 {
+                    break;
+                }
+                last_visible = index;
+                y_sim += height;
+            }
+            if target_index < *ctx.outliner_scroll || target_index > last_visible {
+                *ctx.outliner_scroll = target_index.saturating_sub(1).min(max_scroll);
+            }
+        }
+    }
+    let scroll = *ctx.outliner_scroll;
+    if entries.is_empty() {
+        let fitted = fit_text_wide(s.outliner_no_matches, list.width() - 12.0, 10.5);
+        if !fitted.is_empty() {
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                list.min.x + 6.0,
+                list.min.y + 8.0,
+                10.5,
+                theme.colors.text_muted,
+            )?;
+        }
+        return Ok(());
+    }
+    let scrollbar_reserve = if max_scroll > 0 { 6.0 } else { 0.0 };
+    let inner_right = list.max.x - scrollbar_reserve;
+    let mut y = list.min.y;
+    for (row_index, entry) in entries.iter().enumerate().skip(scroll) {
+        let height = outliner_entry_height(entry);
+        if y + height > list.max.y + 0.01 {
+            break;
+        }
+        let row_rect = make_rect(list.min.x, y, inner_right, y + height, list);
+        if entry.kind == OutlinerEntryKind::Group {
+            fill_rect(
+                ctx.ui,
+                ppp,
+                row_rect,
+                theme.colors.surface_alt.with_alpha(110),
+            )?;
+            let show_detail = row_rect.width() >= 150.0;
+            let detail = if show_detail {
+                fit_text_wide(&entry.detail, (row_rect.width() * 0.45).max(0.0), 9.5)
+            } else {
+                String::new()
+            };
+            let detail_width = text_width_est(&detail, 9.5);
+            let label_budget =
+                (row_rect.width() - 12.0 - if show_detail { detail_width + 6.0 } else { 0.0 })
+                    .max(0.0);
+            let label = fit_text_wide(&entry.label, label_budget, 10.5);
+            if !label.is_empty() {
+                let label_rect = make_rect(
+                    row_rect.min.x + 4.0,
+                    row_rect.min.y,
+                    (row_rect.min.x + 6.0 + label_budget + 2.0).min(row_rect.max.x - 2.0),
+                    row_rect.max.y,
+                    row_rect,
+                );
+                let clip =
+                    ClipRect::from_logical(label_rect, ppp).map_err(|error| error.to_string())?;
+                ctx.ui
+                    .draw_list_mut()
+                    .push_clip(clip)
+                    .map_err(|error| error.to_string())?;
+                let draw_result = draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &label,
+                    row_rect.min.x + 6.0,
+                    row_rect.min.y + 3.0,
+                    10.5,
+                    theme.colors.accent,
+                );
+                let _ = ctx.ui.draw_list_mut().pop_clip();
+                draw_result?;
+            }
+            if show_detail && !detail.is_empty() && detail_width + 24.0 < row_rect.width() {
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &detail,
+                    row_rect.max.x - detail_width - 5.0,
+                    row_rect.min.y + 4.0,
+                    9.5,
+                    theme.colors.text_muted,
+                )?;
+            }
+            y += height;
+            continue;
+        }
+        let vis_width = if entry.can_toggle_visibility {
+            20.0
+        } else {
+            0.0
+        };
+        let indicator_width = if entry.has_material || entry.has_collider {
+            12.0
+        } else {
+            0.0
+        };
+        let vis_rect = if entry.can_toggle_visibility {
+            Some(make_rect(
+                row_rect.max.x - 19.0,
+                row_rect.min.y + 2.0,
+                row_rect.max.x - 1.0,
+                row_rect.max.y - 1.0,
+                row_rect,
+            ))
+        } else {
+            None
+        };
+        if let Some(vis_rect) = vis_rect {
+            let key = format!("outliner.vis.{row_index}");
+            let vis_response = ctx
+                .ui
+                .button(&key, vis_rect, true)
+                .map_err(|error| error.to_string())?;
+            if vis_response.hovered() {
+                *ctx.tooltip = Some((s.outliner_visibility_tip.to_string(), vis_rect));
+            }
+            if vis_response.clicked() {
+                if let OutlinerEntryKind::LocationObject(index) = entry.kind {
+                    ctx.model.toggle_outliner_visibility(index);
+                }
+            }
+            let mark = 8.0;
+            let mark_rect = make_rect(
+                vis_rect.center().x - mark * 0.5,
+                vis_rect.center().y - mark * 0.5,
+                vis_rect.center().x + mark * 0.5,
+                vis_rect.center().y + mark * 0.5,
+                vis_rect,
+            );
+            if entry.hidden {
+                outline_rect(ctx.ui, ppp, mark_rect, 1.0, theme.colors.text_muted)?;
+            } else {
+                fill_rect(ctx.ui, ppp, mark_rect, theme.colors.accent)?;
+            }
+        }
+        let row_button_rect = make_rect(
+            row_rect.min.x,
+            row_rect.min.y,
+            row_rect.max.x - vis_width,
+            row_rect.max.y,
+            row_rect,
+        );
+        let key = format!("outliner.row.{row_index}");
+        let row_response = ctx
+            .ui
+            .button(&key, row_button_rect, true)
+            .map_err(|error| error.to_string())?;
+        if entry.selected {
+            fill_rect(
+                ctx.ui,
+                ppp,
+                row_button_rect,
+                theme.colors.accent.with_alpha(64),
+            )?;
+            outline_rect(ctx.ui, ppp, row_button_rect, 1.0, theme.colors.accent)?;
+        } else if row_response.hovered() {
+            fill_rect(
+                ctx.ui,
+                ppp,
+                row_button_rect,
+                theme.colors.surface_alt.with_alpha(120),
+            )?;
+        }
+        if row_response.clicked() && ctx.model.activate_outliner_entry(entry.kind) {
+            let text = lang::msg_outliner_selected(lang, &entry.label);
+            ctx.model.log_info(&text);
+            ctx.model.status = text;
+        }
+        let depth = f32::from(entry.depth.min(8)) * 10.0;
+        let left_pad = 6.0 + depth;
+        if entry.has_material || entry.has_collider {
+            let mut mark_x = row_rect.max.x - vis_width - 10.0;
+            if entry.has_material {
+                let mark = make_rect(
+                    mark_x,
+                    row_rect.min.y + 7.0,
+                    mark_x + 5.0,
+                    row_rect.min.y + 12.0,
+                    row_rect,
+                );
+                fill_rect(ctx.ui, ppp, mark, theme.colors.accent)?;
+                mark_x -= 8.0;
+            }
+            if entry.has_collider {
+                let mark = make_rect(
+                    mark_x,
+                    row_rect.min.y + 7.0,
+                    mark_x + 5.0,
+                    row_rect.min.y + 12.0,
+                    row_rect,
+                );
+                fill_rect(ctx.ui, ppp, mark, theme.colors.warning)?;
+            }
+        }
+        let text_left = row_rect.min.x + left_pad;
+        let text_right = (row_rect.max.x - vis_width - indicator_width - 2.0).max(text_left);
+        let text_width = (text_right - text_left).max(0.0);
+        let full_label = if entry.detail.is_empty() {
+            entry.label.clone()
+        } else {
+            format!("{} · {}", entry.label, entry.detail)
+        };
+        let fitted = fit_text_wide(&full_label, text_width, 10.5);
+        if !fitted.is_empty() && text_width > 1.0 {
+            let color = if entry.hidden {
+                theme.colors.text_disabled
+            } else if entry.selected {
+                theme.colors.text
+            } else {
+                theme.colors.text_muted
+            };
+            let text_rect = make_rect(
+                text_left,
+                row_rect.min.y,
+                text_right,
+                row_rect.max.y,
+                row_rect,
+            );
+            let clip = ClipRect::from_logical(text_rect, ppp).map_err(|error| error.to_string())?;
+            ctx.ui
+                .draw_list_mut()
+                .push_clip(clip)
+                .map_err(|error| error.to_string())?;
+            let draw_result = draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                text_left,
+                row_rect.min.y + 4.0,
+                10.5,
+                color,
+            );
+            let _ = ctx.ui.draw_list_mut().pop_clip();
+            draw_result?;
+        }
+        y += height;
+    }
+    if max_scroll > 0 {
+        let track = make_rect(
+            list.max.x - 5.0,
+            list.min.y + 2.0,
+            list.max.x - 2.0,
+            list.max.y - 2.0,
+            list,
+        );
+        fill_rect(ctx.ui, ppp, track, theme.colors.background)?;
+        let fraction = 1.0 / entries.len().max(1) as f32;
+        let visible_fraction =
+            (fraction * (list.height() / OUTLINER_ROW_HEIGHT).max(1.0)).clamp(0.08, 1.0);
+        let thumb_height = (track.height() * visible_fraction)
+            .max(12.0)
+            .min(track.height());
+        let position = if max_scroll == 0 {
+            0.0
+        } else {
+            scroll as f32 / max_scroll as f32
+        };
+        let thumb_y = track.min.y + (track.height() - thumb_height) * position.clamp(0.0, 1.0);
+        let thumb = make_rect(
+            track.min.x,
+            thumb_y,
+            track.max.x,
+            thumb_y + thumb_height,
+            track,
+        );
+        fill_rect(ctx.ui, ppp, thumb, theme.colors.scrollbar)?;
+    }
+    Ok(())
+}
+
+fn draw_timeline_log_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let header = format!(
+        "{} — {} {}",
+        s.panel_timeline_log,
+        ctx.model.console.len(),
+        s.console_entries
+    );
+    let fitted = fit_text_wide(&header, content.width() - 16.0, 11.5);
+    if !fitted.is_empty() {
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &fitted,
+            content.min.x + 8.0,
+            content.min.y + 7.0,
+            11.5,
+            theme.colors.accent,
+        )?;
+    }
+    let list = make_rect(
+        content.min.x + 6.0,
+        content.min.y + 26.0,
+        content.max.x - 8.0,
+        content.max.y - 6.0,
+        content,
+    );
+    if list.width() <= 4.0 || list.height() <= 4.0 {
+        return Ok(());
+    }
+    fill_rect(ctx.ui, ppp, list, theme.colors.background)?;
+    outline_rect(ctx.ui, ppp, list, 1.0, theme.colors.border)?;
+    let line_height = 15.0;
+    let visible = ((list.height() / line_height).floor() as usize).max(1);
+    let len = ctx.model.console.len();
+    let max_scroll = len.saturating_sub(visible);
+    *ctx.console_max_scroll = max_scroll;
+    ctx.model.console.clamp_scroll(max_scroll);
+    let scroll = ctx.model.console.scroll.min(len);
+    let end = len - scroll;
+    let start = end.saturating_sub(visible);
+    let rail_x = list.min.x + 9.0;
+    for (row, index) in (start..end).enumerate() {
+        let Some(entry) = ctx.model.console.get(index) else {
+            continue;
+        };
+        let color = match entry.level {
+            crate::model::LogLevel::Info => theme.colors.accent,
+            crate::model::LogLevel::Warn => theme.colors.warning,
+            crate::model::LogLevel::Error => theme.colors.danger,
+        };
+        let row_y = list.min.y + row as f32 * line_height;
+        let dot = make_rect(rail_x - 2.0, row_y + 5.0, rail_x + 2.0, row_y + 9.0, list);
+        fill_rect(ctx.ui, ppp, dot, color)?;
+        let line = format!(
+            "{:7.2}s {} {}",
+            entry.time,
+            entry.level.tag(lang),
+            entry.text
+        );
+        let fitted = fit_text_wide(&line, list.width() - 24.0, 10.5);
+        if !fitted.is_empty() {
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                list.min.x + 18.0,
+                row_y + 1.0,
+                10.5,
+                theme.colors.text,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    match ctx.model.workspace.host_view() {
+        crate::model::HostViewKind::GraphCanvas => draw_node_inspector_panel(ctx, content),
+        crate::model::HostViewKind::AssetBrowser => draw_assets_inspector_panel(ctx, content),
+        crate::model::HostViewKind::DiagnosticView => {
+            draw_diagnostics_inspector_panel(ctx, content)
+        }
+        crate::model::HostViewKind::WorldViewport
+        | crate::model::HostViewKind::LocationViewport
+        | crate::model::HostViewKind::RiggingViewport => draw_scene_inspector_panel(ctx, content),
+    }
+}
+
+fn draw_node_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     let FrameCtx {
         ui,
         text,
@@ -1672,7 +4492,7 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         ppp,
         inspector_scroll,
         inspector_max_scroll,
-        content_dir,
+        content_dir: _,
         ..
     } = ctx;
     let ppp = *ppp;
@@ -2195,121 +5015,1010 @@ fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             }
             y += 32.0;
         }
-    } else if let Some(item) = model.content.selected_item().cloned() {
-        y += draw_wrapped(
+    } else {
+        draw_text(ui, text, ppp, s.inspector_graph, x, y, 13.0, accent)?;
+        y += 20.0;
+        let lines = [
+            format!(
+                "{}: {} · {}: {}",
+                s.inspector_nodes_count,
+                model.graph.node_count(),
+                s.inspector_links_count,
+                model.graph.link_count()
+            ),
+            format!("{}: {}", s.inspector_workspace, model.workspace.label(lang)),
+            format!("{}: {}", s.inspector_theme, model.theme.display_name(lang)),
+            format!(
+                "{}: {}",
+                s.inspector_project_file,
+                model.project_path.display()
+            ),
+        ];
+        for line in lines {
+            y = draw_wrapped(
+                ui,
+                text,
+                ppp,
+                &line,
+                x,
+                y,
+                (right - x).max(40.0),
+                10.5,
+                muted,
+            )?;
+            y += 4.0;
+        }
+        y += 6.0;
+        let hint =
+            fit_text_with_ellipsis(s.inspector_no_graph_selection, (right - x).max(0.0), 10.5);
+        if !hint.is_empty() {
+            draw_text(ui, text, ppp, &hint, x, y, 10.5, text_color)?;
+        }
+        y += 18.0;
+    }
+
+    let content_height = (y - start_y).max(0.0);
+    let max_scroll = (content_height + 8.0 - content.height()).max(0.0);
+    **inspector_max_scroll = max_scroll;
+    if **inspector_scroll > max_scroll {
+        **inspector_scroll = max_scroll;
+    }
+    Ok(())
+}
+
+fn inspector_section(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    theme: &UiTheme,
+    title: &str,
+    x: f32,
+    y: f32,
+    right: f32,
+) -> Result<f32, String> {
+    let fitted = fit_text_with_ellipsis(title, (right - x).max(0.0), 11.0);
+    if !fitted.is_empty() {
+        draw_text(ui, text, ppp, &fitted, x, y, 11.0, theme.colors.accent)?;
+    }
+    fill_rect(
+        ui,
+        ppp,
+        make_rect(x, y + 14.0, right, y + 15.0, empty_rect()),
+        theme.colors.border,
+    )?;
+    Ok(y + 19.0)
+}
+
+fn inspector_line(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    value: &str,
+    x: f32,
+    y: f32,
+    right: f32,
+    size: f32,
+    color: Color,
+) -> Result<f32, String> {
+    let next = draw_wrapped(
+        ui,
+        text,
+        ppp,
+        value,
+        x,
+        y,
+        (right - x).max(24.0),
+        size,
+        color,
+    )?;
+    Ok(next + 2.0)
+}
+
+fn format_vec3(values: [f32; 3]) -> String {
+    let clean = |value: f32| if value.is_finite() { value } else { 0.0 };
+    format!(
+        "({:.2}, {:.2}, {:.2})",
+        clean(values[0]),
+        clean(values[1]),
+        clean(values[2])
+    )
+}
+
+fn inspector_transform(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    theme: &UiTheme,
+    lang: Lang,
+    transform: &crate::model::ObjectTransform,
+    x: f32,
+    mut y: f32,
+    right: f32,
+) -> Result<f32, String> {
+    let s = lang.s();
+    y = inspector_section(ui, text, ppp, theme, s.inspector_transform, x, y, right)?;
+    let rows = [
+        (s.inspector_position, format_vec3(transform.position)),
+        (s.inspector_rotation, format_vec3(transform.rotation_deg)),
+        (s.inspector_scale, format_vec3(transform.scale)),
+    ];
+    for (label, value) in rows {
+        let line = format!("{label}: {value}");
+        y = inspector_line(
             ui,
             text,
             ppp,
-            &format!("{}: {}", s.inspector_content, item.name),
+            &line,
             x,
             y,
-            right - x,
-            14.0,
-            accent,
+            right,
+            10.5,
+            theme.colors.text_muted,
         )?;
+    }
+    Ok(y + 4.0)
+}
+
+fn inspector_stepper_row(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    theme: &UiTheme,
+    key: &str,
+    label: &str,
+    value_text: &str,
+    x: f32,
+    y: f32,
+    right: f32,
+    fallback: Rect,
+) -> Result<(f32, bool, bool), String> {
+    let width = (right - x).max(0.0);
+    if width < 92.0 {
+        return Ok((y + 21.0, false, false));
+    }
+    let label_width = (width * 0.40).clamp(38.0, 72.0);
+    let fitted_label = fit_text_with_ellipsis(label, label_width - 4.0, 10.0);
+    if !fitted_label.is_empty() {
         draw_text(
             ui,
             text,
             ppp,
-            &format!(
-                "{}: {} ({})",
-                s.inspector_kind,
-                item.kind.label(lang),
-                item.kind.display_name(lang)
-            ),
+            &fitted_label,
             x,
-            y,
-            11.0,
-            text_color,
+            y + 3.0,
+            10.0,
+            theme.colors.text_muted,
         )?;
-        y += 17.0;
-        y = draw_wrapped(
+    }
+    let button_w = 20.0;
+    let gap = 2.0;
+    let plus_rect = make_rect(right - button_w, y, right, y + 18.0, fallback);
+    let minus_rect = make_rect(
+        right - button_w * 2.0 - gap,
+        y,
+        right - button_w - gap,
+        y + 18.0,
+        fallback,
+    );
+    let value_left = x + label_width;
+    let value_right = minus_rect.min.x - 4.0;
+    if value_right - value_left >= 16.0 {
+        let value_rect = make_rect(value_left, y, value_right, y + 18.0, fallback);
+        fill_rect(ui, ppp, value_rect, theme.colors.surface_alt)?;
+        outline_rect(ui, ppp, value_rect, 1.0, theme.colors.border)?;
+        let fitted_value = fit_text_wide(value_text, (value_rect.width() - 6.0).max(0.0), 9.5);
+        if !fitted_value.is_empty() {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &fitted_value,
+                value_rect.min.x + 3.0,
+                value_rect.min.y + 3.5,
+                9.5,
+                theme.colors.text,
+            )?;
+        }
+    }
+    let minus_key = format!("insp.{key}.minus");
+    let plus_key = format!("insp.{key}.plus");
+    let minus_clicked = ui_button_sized(
+        ui,
+        text,
+        ppp,
+        &minus_key,
+        minus_rect,
+        "-",
+        true,
+        theme.colors.text,
+        10.5,
+    )?;
+    let plus_clicked = ui_button_sized(
+        ui,
+        text,
+        ppp,
+        &plus_key,
+        plus_rect,
+        "+",
+        true,
+        theme.colors.text,
+        10.5,
+    )?;
+    Ok((y + 21.0, minus_clicked, plus_clicked))
+}
+
+fn inspector_object_transform_editor(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    theme: &UiTheme,
+    lang: Lang,
+    model: &mut EditorModel,
+    transform: &crate::model::ObjectTransform,
+    x: f32,
+    mut y: f32,
+    right: f32,
+    fallback: Rect,
+) -> Result<f32, String> {
+    const POSITION_STEP: f32 = 0.25;
+    const ROTATION_STEP: f32 = 15.0;
+    const SCALE_STEP: f32 = 0.05;
+    let s = lang.s();
+    y = inspector_section(ui, text, ppp, theme, s.inspector_transform, x, y, right)?;
+    let axis_names = ["X", "Y", "Z"];
+    for (axis, axis_name) in axis_names.iter().enumerate() {
+        let label = format!("{} {axis_name}", s.inspector_position);
+        let value = format!("{:.2}", transform.position[axis]);
+        let key = format!("pos.{}", axis_name.to_ascii_lowercase());
+        let (next_y, minus, plus) = inspector_stepper_row(
+            ui, text, ppp, theme, &key, &label, &value, x, y, right, fallback,
+        )?;
+        if minus {
+            let _ = model.nudge_selected_object_position(axis, -POSITION_STEP);
+        }
+        if plus {
+            let _ = model.nudge_selected_object_position(axis, POSITION_STEP);
+        }
+        y = next_y;
+    }
+    for (axis, axis_name) in axis_names.iter().enumerate() {
+        let label = format!("{} {axis_name}", s.inspector_rotation);
+        let raw = transform.rotation_deg[axis];
+        let clean = if raw.is_finite() && raw.abs() >= 0.05 {
+            raw
+        } else {
+            0.0
+        };
+        let value = format!("{clean:.1}°");
+        let key = format!("rot.{}", axis_name.to_ascii_lowercase());
+        let (next_y, minus, plus) = inspector_stepper_row(
+            ui, text, ppp, theme, &key, &label, &value, x, y, right, fallback,
+        )?;
+        if minus {
+            let _ = model.nudge_selected_object_rotation(axis, -ROTATION_STEP);
+        }
+        if plus {
+            let _ = model.nudge_selected_object_rotation(axis, ROTATION_STEP);
+        }
+        y = next_y;
+    }
+    let scale_value = format!("{:.2}", transform.scale[0]);
+    let (next_y, minus, plus) = inspector_stepper_row(
+        ui,
+        text,
+        ppp,
+        theme,
+        "scale",
+        s.inspector_scale,
+        &scale_value,
+        x,
+        y,
+        right,
+        fallback,
+    )?;
+    if minus {
+        let _ = model.nudge_selected_object_scale(-SCALE_STEP);
+    }
+    if plus {
+        let _ = model.nudge_selected_object_scale(SCALE_STEP);
+    }
+    y = next_y;
+    let note = fit_text_with_ellipsis(s.viewport_uniform_scale_note, (right - x).max(0.0), 9.0);
+    if !note.is_empty() {
+        draw_text(ui, text, ppp, &note, x, y, 9.0, theme.colors.text_muted)?;
+    }
+    Ok(y + 15.0)
+}
+
+fn draw_assets_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let start_scroll = *ctx.inspector_scroll;
+    let start_y = content.min.y + 8.0 - start_scroll.clamp(0.0, f32::MAX);
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        inspector_scroll,
+        inspector_max_scroll,
+        content_dir,
+        ..
+    } = ctx;
+    let mut y = start_y;
+    let x = content.min.x + 10.0;
+    let right = content.max.x - 10.0;
+    let text_color = theme.colors.text;
+    let muted = theme.colors.text_muted;
+    let accent = theme.colors.accent;
+    y = inspector_section(
+        ui,
+        text,
+        ppp,
+        &theme,
+        s.inspector_asset_summary,
+        x,
+        y,
+        right,
+    )?;
+    if let Some(item) = model.content.selected_item().cloned() {
+        y = inspector_line(
             ui,
             text,
             ppp,
-            &item.detail,
+            &format!("{} ({})", item.name, item.kind.display_name(lang)),
             x,
             y,
-            (right - x).max(40.0),
-            11.0,
+            right,
+            11.5,
+            accent,
+        )?;
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &format!("{}: {}", s.inspector_asset_type, item.kind.label(lang)),
+            x,
+            y,
+            right,
+            10.5,
             muted,
         )?;
+        y = inspector_line(ui, text, ppp, &item.detail, x, y, right, 10.5, text_color)?;
         let source_line = match &item.source {
             crate::model::ContentSource::Builtin => s.inspector_source_builtin.to_string(),
             crate::model::ContentSource::File(path) => {
                 format!("{}: {}", s.inspector_source_file, path.display())
             }
         };
-        y = draw_wrapped(
-            ui,
-            text,
-            ppp,
-            &source_line,
-            x,
+        y = inspector_line(ui, text, ppp, &source_line, x, y, right, 10.0, muted)?;
+        y += 4.0;
+        let apply_rect = make_rect(x, y, (x + 108.0).min(right), y + 22.0, content);
+        let refresh_rect = make_rect(
+            (x + 114.0).min(right),
             y,
-            (right - x).max(40.0),
-            10.0,
-            muted,
-        )?;
-        y += 8.0;
-        let apply_rect = make_rect(x, y, x + 118.0, y + 24.0, content);
-        let refresh_rect = make_rect(x + 124.0, y, x + 206.0, y + 24.0, content);
-        if ui_button(
-            ui,
-            text,
-            ppp,
-            "insp.content_apply",
-            apply_rect,
-            s.inspector_content_apply,
-            true,
-            text_color,
-        )? {
+            (x + 186.0).min(right),
+            y + 22.0,
+            content,
+        );
+        if apply_rect.width() > 0.0
+            && ui_button_sized(
+                ui,
+                text,
+                ppp,
+                "insp.content_apply",
+                apply_rect,
+                s.inspector_content_apply,
+                true,
+                text_color,
+                10.5,
+            )?
+        {
             let _ = model.apply_selected_content();
         }
-        if ui_button(
-            ui,
-            text,
-            ppp,
-            "insp.content_refresh",
-            refresh_rect,
-            s.inspector_content_refresh,
-            true,
-            text_color,
-        )? {
+        if refresh_rect.width() > 0.0
+            && ui_button_sized(
+                ui,
+                text,
+                ppp,
+                "insp.content_refresh",
+                refresh_rect,
+                s.inspector_content_refresh,
+                true,
+                text_color,
+                10.5,
+            )?
+        {
             model.refresh_content(*content_dir);
         }
-        y += 32.0;
+        y += 30.0;
     } else {
-        draw_text(ui, text, ppp, s.panel_inspector, x, y, 14.0, accent)?;
-        y += 22.0;
-        y = draw_wrapped(
+        y = inspector_line(
             ui,
             text,
             ppp,
-            s.inspector_help,
+            s.inspector_asset_none,
             x,
             y,
-            (right - x).max(40.0),
-            11.0,
+            right,
+            10.5,
             muted,
         )?;
-        y += 10.0;
-        let project_line = format!(
+    }
+    y = inspector_section(
+        ui,
+        text,
+        ppp,
+        &theme,
+        s.inspector_project_summary,
+        x,
+        y,
+        right,
+    )?;
+    let lines = [
+        format!(
             "{}: {}",
             s.inspector_project_file,
             model.project_path.display()
-        );
-        y = draw_wrapped(
+        ),
+        format!("{}: {}", s.inspector_content, model.content.items.len()),
+        format!("{}: {}", s.content_scanned, model.content.scanned_count()),
+    ];
+    for line in lines {
+        y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+    }
+    let content_height = (y - start_y).max(0.0);
+    let max_scroll = (content_height + 8.0 - content.height()).max(0.0);
+    **inspector_max_scroll = max_scroll;
+    if **inspector_scroll > max_scroll {
+        **inspector_scroll = max_scroll;
+    }
+    Ok(())
+}
+
+fn draw_diagnostics_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let start_scroll = *ctx.inspector_scroll;
+    let start_y = content.min.y + 8.0 - start_scroll.clamp(0.0, f32::MAX);
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        profiler,
+        inspector_scroll,
+        inspector_max_scroll,
+        ..
+    } = ctx;
+    let mut y = start_y;
+    let x = content.min.x + 10.0;
+    let right = content.max.x - 10.0;
+    let muted = theme.colors.text_muted;
+    y = inspector_section(ui, text, ppp, &theme, s.inspector_diagnostics, x, y, right)?;
+    let summary = profiler.summary();
+    let latest = profiler.latest();
+    let fps = match latest {
+        Some(sample) if sample.total_seconds > 0.0 => 1.0 / sample.total_seconds,
+        Some(sample) if sample.delta_seconds > 0.0 => 1.0 / sample.delta_seconds,
+        _ => 0.0,
+    };
+    let error_count = model
+        .console
+        .entries()
+        .filter(|entry| entry.level == crate::model::LogLevel::Error)
+        .count();
+    let warning_count = model
+        .console
+        .entries()
+        .filter(|entry| entry.level == crate::model::LogLevel::Warn)
+        .count();
+    let frame_ms = latest.map_or(0.0, |sample| sample.total_milliseconds());
+    let lines = [
+        format!(
+            "{}: {} · {}: {} · {}: {}",
+            s.console_title,
+            model.console.len(),
+            s.inspector_diag_errors,
+            error_count,
+            s.inspector_diag_warnings,
+            warning_count
+        ),
+        if summary.samples > 0 {
+            format!(
+                "{}: FPS {:.1} · {} {:.2} {} · {} {}",
+                s.inspector_diag_profiler,
+                fps,
+                s.profiler_frame,
+                summary.total.average_milliseconds(),
+                s.profiler_ms,
+                s.profiler_frames,
+                summary.samples
+            )
+        } else {
+            format!(
+                "{}: {}",
+                s.inspector_diag_profiler, s.inspector_diag_no_frames
+            )
+        },
+        format!("{}: {:.2} {}", s.profiler_frame, frame_ms, s.profiler_ms),
+        format!("{}: {}", s.inspector_workspace, model.workspace.label(lang)),
+        format!(
+            "{}: {}",
+            s.inspector_project_file,
+            model.project_path.display()
+        ),
+    ];
+    for line in lines {
+        y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+    }
+    let last_error = model
+        .console
+        .entries()
+        .filter(|entry| entry.level == crate::model::LogLevel::Error)
+        .last()
+        .map(|entry| format!("{}: {}", s.status_last_error, entry.text));
+    if let Some(error) = last_error {
+        y += 4.0;
+        y = inspector_section(ui, text, ppp, &theme, s.status_last_error, x, y, right)?;
+        y = inspector_line(
             ui,
             text,
             ppp,
-            &project_line,
+            &error,
             x,
             y,
-            (right - x).max(40.0),
-            10.0,
+            right,
+            10.5,
+            theme.colors.danger,
+        )?;
+    }
+    let clear_rect = make_rect(x, y + 4.0, (x + 96.0).min(right), y + 26.0, content);
+    if clear_rect.width() > 0.0
+        && ui_button_sized(
+            ui,
+            text,
+            ppp,
+            "diag.clear_console",
+            clear_rect,
+            s.console_clear,
+            true,
+            theme.colors.text,
+            10.5,
+        )?
+    {
+        model.console.clear();
+    }
+    y += 34.0;
+    let content_height = (y - start_y).max(0.0);
+    let max_scroll = (content_height + 8.0 - content.height()).max(0.0);
+    **inspector_max_scroll = max_scroll;
+    if **inspector_scroll > max_scroll {
+        **inspector_scroll = max_scroll;
+    }
+    Ok(())
+}
+
+fn draw_scene_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let start_scroll = *ctx.inspector_scroll;
+    let start_y = content.min.y + 8.0 - start_scroll.clamp(0.0, f32::MAX);
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        inspector_scroll,
+        inspector_max_scroll,
+        content_dir: _,
+        ..
+    } = ctx;
+    let mut y = start_y;
+    let x = content.min.x + 10.0;
+    let right = content.max.x - 10.0;
+    let muted = theme.colors.text_muted;
+    let accent = theme.colors.accent;
+
+    if let Some(index) = model.selected_location_index() {
+        let object = model
+            .location
+            .scene()
+            .and_then(|scene| scene.objects.get(index))
+            .cloned();
+        if let Some(object) = object {
+            let title = format!("{}: {}", s.inspector_selection, object.id);
+            y = inspector_line(ui, text, ppp, &title, x, y, right, 12.5, accent)?;
+            if let Some(transform) = model.location_object_transform(index) {
+                y = inspector_object_transform_editor(
+                    ui, text, ppp, &theme, lang, model, &transform, x, y, right, content,
+                )?;
+            }
+            y = inspector_section(ui, text, ppp, &theme, s.inspector_summary, x, y, right)?;
+            let module = match lang {
+                Lang::Ru => object.module.label_ru(),
+                Lang::En => object.module.id(),
+            };
+            let layer = match object.layer {
+                threetone::environment_kit::SceneLayer::Ground => s.layer_ground,
+                threetone::environment_kit::SceneLayer::Structures => s.layer_structures,
+                threetone::environment_kit::SceneLayer::Props => s.layer_props,
+                threetone::environment_kit::SceneLayer::Nature => s.layer_nature,
+                threetone::environment_kit::SceneLayer::Interactive => s.layer_interactive,
+                threetone::environment_kit::SceneLayer::Triggers => s.layer_triggers,
+                threetone::environment_kit::SceneLayer::Decor => s.layer_decor,
+            };
+            let material = object
+                .material
+                .map_or_else(|| "-".to_string(), |material| material.id().to_string());
+            let collider = match &object.collider {
+                Some(threetone::environment_kit::KitCollider::Box { .. }) => "box",
+                Some(threetone::environment_kit::KitCollider::Sphere { .. }) => "sphere",
+                None => "-",
+            };
+            let hidden = model.outliner_hidden.contains(&object.id);
+            let visible = if hidden {
+                s.viewport_no
+            } else {
+                s.viewport_yes
+            };
+            let anchors = model.object_anchor_count(index);
+            let lines = [
+                format!("{}: {module}", s.inspector_module),
+                format!("{}: {layer}", s.inspector_layer),
+                format!("{}: {material}", s.inspector_material),
+                format!("{}: {collider}", s.inspector_collider),
+                format!("{}: {visible}", s.inspector_visible),
+                format!(
+                    "{}: {}",
+                    s.inspector_anchors,
+                    anchors.map_or_else(|| "-".to_string(), |count| count.to_string())
+                ),
+                format!(
+                    "{}: {:.2} · {}: {:.0}",
+                    s.location_scale,
+                    object.params.scale,
+                    s.location_variant,
+                    object.params.variant
+                ),
+                format!(
+                    "{}: {:.2} · {}: {:.2} · {}: {}",
+                    s.location_moss,
+                    object.params.moss,
+                    s.location_glow,
+                    object.params.glow,
+                    s.location_seed,
+                    object.params.seed
+                ),
+            ];
+            for line in lines {
+                y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+            }
+            y += 6.0;
+        }
+    } else if let Some(transform) = model.selection_transform() {
+        let title = model
+            .selection_title(lang)
+            .unwrap_or_else(|| s.inspector_selection.to_string());
+        y = inspector_line(ui, text, ppp, &title, x, y, right, 12.5, accent)?;
+        y = inspector_transform(ui, text, ppp, &theme, lang, &transform, x, y, right)?;
+        y = inspector_section(ui, text, ppp, &theme, s.inspector_summary, x, y, right)?;
+        let lines = match model.selection {
+            SceneSelection::SandboxObject => vec![
+                format!("{}: {}", s.inspector_object_type, s.inspector_type_object),
+                format!(
+                    "{}: {}",
+                    s.viewport_mesh,
+                    model.viewport.mesh_shape.display_name(lang)
+                ),
+                format!(
+                    "{}: {}",
+                    s.viewport_tex,
+                    model.viewport.texture_preview.display_name(lang)
+                ),
+                format!(
+                    "{}: {}",
+                    s.viewport_visible,
+                    if model.viewport.applied.visible {
+                        s.viewport_yes
+                    } else {
+                        s.viewport_no
+                    }
+                ),
+                format!(
+                    "{}: {:.2} · {}: {:.2} · {}: {:.3} {}",
+                    s.viewport_speed,
+                    model.viewport.applied.speed,
+                    s.port_brightness,
+                    model.viewport.applied.brightness,
+                    s.viewport_phase,
+                    model.viewport.phase,
+                    s.unit_rad
+                ),
+            ],
+            SceneSelection::SandboxCamera => vec![
+                format!("{}: {}", s.inspector_object_type, s.inspector_type_camera),
+                format!(
+                    "{}: yaw {:.0}° · pitch {:.0}° · {:.2}",
+                    s.location_scale,
+                    model.viewport.yaw.to_degrees(),
+                    model.viewport.pitch.to_degrees(),
+                    model.viewport.distance
+                ),
+                format!(
+                    "{}: {}",
+                    s.location_object,
+                    format_vec3(model.viewport.target)
+                ),
+            ],
+            SceneSelection::SandboxLight => vec![
+                format!("{}: {}", s.inspector_object_type, s.inspector_type_light),
+                format!(
+                    "{}: {:.2} · {}: {}",
+                    s.viewport_speed,
+                    model.viewport.applied.speed,
+                    s.viewport_visible,
+                    if model.viewport.applied.visible {
+                        s.viewport_yes
+                    } else {
+                        s.viewport_no
+                    }
+                ),
+            ],
+            _ => Vec::new(),
+        };
+        for line in lines {
+            y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+        }
+        y += 6.0;
+    } else {
+        y = inspector_section(
+            ui,
+            text,
+            ppp,
+            &theme,
+            s.inspector_scene_summary,
+            x,
+            y,
+            right,
+        )?;
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            s.inspector_no_selection_hint,
+            x,
+            y,
+            right,
+            10.5,
             muted,
         )?;
+        y += 4.0;
+        y = inspector_section(
+            ui,
+            text,
+            ppp,
+            &theme,
+            s.inspector_project_summary,
+            x,
+            y,
+            right,
+        )?;
+        let project_lines = [
+            format!(
+                "{}: {}",
+                s.inspector_project_file,
+                model.project_path.display()
+            ),
+            format!("{}: {}", s.inspector_workspace, model.workspace.label(lang)),
+            format!("{}: {}", s.inspector_theme, model.theme.display_name(lang)),
+            format!("{}: {}", s.inspector_language, lang.as_str()),
+            format!(
+                "{}: {} {}/{} · {} {}",
+                s.inspector_history,
+                s.status_history_undo,
+                model.history_undo_depth(),
+                model.history().max_entries(),
+                s.status_history_redo,
+                model.history_redo_depth()
+            ),
+        ];
+        for line in project_lines {
+            y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+        }
+        y += 4.0;
+        match model.workspace.context() {
+            crate::model::WorkspaceContext::Location => {
+                y = inspector_section(ui, text, ppp, &theme, s.inspector_scene_data, x, y, right)?;
+                if let Some(scene) = model.location.scene() {
+                    let lines = [
+                        scene.name.clone(),
+                        format!(
+                            "{}: {} · {}: {} · {}: {} · {}: {}",
+                            s.inspector_objects_count,
+                            scene.objects.len(),
+                            s.inspector_materials_count,
+                            scene.materials.len(),
+                            s.inspector_lights_count,
+                            scene.lights.len(),
+                            s.inspector_particles_count,
+                            scene.particles.len()
+                        ),
+                        format!(
+                            "{}: {} · {}: {}",
+                            s.location_preset,
+                            model.location.preset.label_ru(),
+                            s.location_seed,
+                            model.location.seed
+                        ),
+                        format!(
+                            "{}: {}",
+                            s.location_active_tag,
+                            if model.location.active {
+                                s.viewport_yes
+                            } else {
+                                s.viewport_no
+                            }
+                        ),
+                    ];
+                    for line in lines {
+                        y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+                    }
+                } else {
+                    y = inspector_line(
+                        ui,
+                        text,
+                        ppp,
+                        s.location_no_scene,
+                        x,
+                        y,
+                        right,
+                        10.5,
+                        theme.colors.danger,
+                    )?;
+                }
+            }
+            crate::model::WorkspaceContext::Rigging => {
+                y = inspector_section(ui, text, ppp, &theme, s.panel_rigging, x, y, right)?;
+                let lines = vec![
+                    format!("{}: {}", s.rigging_joints, model.rigging.skeleton.len()),
+                    format!(
+                        "{}: {} · {}: {}",
+                        s.inspector_selected_joint,
+                        model
+                            .rigging
+                            .selected_joint
+                            .map_or_else(|| "-".to_string(), |index| format!("#{index}")),
+                        s.rigging_vertex,
+                        model.rigging.vertex
+                    ),
+                    format!(
+                        "{}: {}",
+                        s.inspector_weight_records,
+                        model.rigging.preview_count()
+                    ),
+                    match model.rigging_preview() {
+                        Some(preview) => format!(
+                            "{}: {} · {}: {} · {}: {} · {}: {:016x}",
+                            s.inspector_preview,
+                            s.inspector_preview_built,
+                            s.rigging_preview_vertices,
+                            preview.base_vertices(),
+                            s.rigging_preview_triangles,
+                            preview.triangle_count(),
+                            s.rigging_preview_checksum,
+                            preview.checksum()
+                        ),
+                        None => {
+                            format!("{}: {}", s.inspector_preview, s.inspector_preview_not_built)
+                        }
+                    },
+                ];
+                for line in lines {
+                    y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+                }
+                if let Some(index) = model.rigging.selected_joint {
+                    if let Some(joint) = model.rigging.skeleton.joint(index) {
+                        y += 4.0;
+                        y = inspector_section(
+                            ui,
+                            text,
+                            ppp,
+                            &theme,
+                            s.inspector_selected_joint_data,
+                            x,
+                            y,
+                            right,
+                        )?;
+                        let parent = joint.parent.map_or_else(
+                            || s.rigging_root.to_string(),
+                            |parent| format!("#{parent}"),
+                        );
+                        let joint_lines = [
+                            format!("#{index} {}", joint.name),
+                            format!("{}: {parent}", s.inspector_joint_parent),
+                            format!(
+                                "{}: ({:.2}, {:.2}, {:.2})",
+                                s.inspector_joint_rest,
+                                joint.rest_translation[0],
+                                joint.rest_translation[1],
+                                joint.rest_translation[2]
+                            ),
+                            format!(
+                                "{}: {}",
+                                s.inspector_joint_limits,
+                                if joint.limits_enabled() {
+                                    s.rigging_limits_on
+                                } else {
+                                    s.rigging_limits_off
+                                }
+                            ),
+                            format!(
+                                "{}: {}",
+                                s.inspector_joint_weighted,
+                                model
+                                    .rigging_preview()
+                                    .map_or(0, crate::rigging::RigPreview::weighted_vertices)
+                            ),
+                        ];
+                        for line in joint_lines {
+                            y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+                        }
+                    }
+                }
+            }
+            crate::model::WorkspaceContext::World
+            | crate::model::WorkspaceContext::Graph
+            | crate::model::WorkspaceContext::Assets
+            | crate::model::WorkspaceContext::Diagnostics => {
+                y = inspector_section(ui, text, ppp, &theme, s.inspector_scene_data, x, y, right)?;
+                let mut lines = vec![
+                    format!(
+                        "{} {} · {} {} · {} {}",
+                        s.viewport_mesh,
+                        model.viewport.mesh_shape.display_name(lang),
+                        s.viewport_tex,
+                        model.viewport.texture_preview.display_name(lang),
+                        s.viewport_visible,
+                        if model.viewport.applied.visible {
+                            s.viewport_yes
+                        } else {
+                            s.viewport_no
+                        }
+                    ),
+                    format!(
+                        "{}: {} · {}: {} · {}: {}",
+                        s.inspector_nodes_count,
+                        model.graph.node_count(),
+                        s.inspector_links_count,
+                        model.graph.link_count(),
+                        s.inspector_content,
+                        model.content.items.len()
+                    ),
+                ];
+                if let Some(scene) = model.location.scene() {
+                    lines.push(format!(
+                        "{}: {} · {}: {} · {}: {} · {}: {} · {}: {}",
+                        s.viewport_scene,
+                        scene.name,
+                        s.inspector_objects_count,
+                        scene.objects.len(),
+                        s.inspector_materials_count,
+                        scene.materials.len(),
+                        s.inspector_lights_count,
+                        scene.lights.len(),
+                        s.inspector_particles_count,
+                        scene.particles.len()
+                    ));
+                }
+                for line in lines {
+                    y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+                }
+            }
+        }
     }
 
     let content_height = (y - start_y).max(0.0);
@@ -2665,6 +6374,919 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
     Ok(())
 }
 
+fn layout_rigging_top_buttons(y: f32, content: Rect, lang: Lang) -> ([Rect; 5], f32) {
+    let s = lang.s();
+    let labels = [
+        s.rigging_add_joint,
+        s.rigging_add_chain,
+        s.rigging_validate,
+        s.rigging_synthetic,
+        s.rigging_native,
+    ];
+    let x = content.min.x + 8.0;
+    let right = (content.max.x - 8.0).max(x);
+    let (flow, next_y) = layout_button_flow(&labels, x, y, right, content, 11.0, 16.0, 66.0, 20.0);
+    let mut rects = [content; 5];
+    for (slot, rect) in rects.iter_mut().zip(flow) {
+        *slot = rect;
+    }
+    (rects, next_y)
+}
+
+#[cfg(test)]
+fn rigging_top_button_rects(content: Rect, lang: Lang) -> [Rect; 5] {
+    layout_rigging_top_buttons(content.min.y + 22.0, content, lang).0
+}
+
+fn draw_slider_row(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    muted: Color,
+    content: Rect,
+    x: f32,
+    y: f32,
+    right: f32,
+    key: &str,
+    label: &str,
+    value_text: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+) -> Result<(bool, f32), String> {
+    let available = (right - x).max(0.0);
+    let label_width = approx_text_width(label, 10.0);
+    let value_width = approx_text_width(value_text, 9.0);
+    let label_column = label_width.min(120.0);
+    let single_row_min = label_column + 6.0 + value_width + 6.0 + 60.0;
+    if available >= single_row_min {
+        let fitted_label = fit_text_with_ellipsis(label, label_column, 10.0);
+        draw_text(ui, text, ppp, &fitted_label, x, y + 1.0, 10.0, muted)?;
+        let value_x =
+            (x + label_column + 6.0).max(x + approx_text_width(&fitted_label, 10.0) + 6.0);
+        draw_text(ui, text, ppp, value_text, value_x, y + 1.0, 9.0, muted)?;
+        let slider_left = value_x + value_width + 6.0;
+        let slider_right = (right - 4.0).max(slider_left);
+        let mut changed = false;
+        if slider_right - slider_left >= 8.0 {
+            let slider_rect = make_rect(slider_left, y + 1.0, slider_right, y + 15.0, content);
+            changed = ui_slider(ui, key, slider_rect, value, min, max, true)?;
+        }
+        Ok((changed, 17.0))
+    } else {
+        let label_budget = (available - value_width - 4.0).max(0.0);
+        let fitted_label = fit_text_with_ellipsis(label, label_budget, 10.0);
+        if !fitted_label.is_empty() {
+            draw_text(ui, text, ppp, &fitted_label, x, y + 1.0, 10.0, muted)?;
+        }
+        if available >= value_width {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                value_text,
+                right - value_width,
+                y + 1.0,
+                9.0,
+                muted,
+            )?;
+        }
+        let mut changed = false;
+        if available >= 8.0 {
+            let slider_rect = make_rect(x, y + 15.0, right, y + 29.0, content);
+            changed = ui_slider(ui, key, slider_rect, value, min, max, true)?;
+        }
+        Ok((changed, 32.0))
+    }
+}
+
+fn rigging_joint_depth(skeleton: &crate::rigging::Skeleton, index: usize) -> usize {
+    let mut depth = 0usize;
+    let mut current = skeleton.joint(index).and_then(|joint| joint.parent);
+    while let Some(parent) = current {
+        depth = depth.saturating_add(1);
+        if depth >= 8 {
+            break;
+        }
+        current = skeleton.joint(parent).and_then(|joint| joint.parent);
+    }
+    depth
+}
+
+fn find_native_rig_asset(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_rigged.native.json"))
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn report_rigging_error(model: &mut EditorModel, error: &crate::rigging::RigError) {
+    let lang = model.lang;
+    let text = lang::msg_rigging_error(lang, &error.to_string());
+    model.rigging.last_message = text.clone();
+    model.rigging.last_ok = false;
+    model.log_error(&text);
+    model.status = text;
+}
+
+fn report_rigging_text(model: &mut EditorModel, message: &str) {
+    let lang = model.lang;
+    let text = lang::msg_rigging_preview_error(lang, message);
+    model.rigging.last_message = text.clone();
+    model.rigging.last_ok = false;
+    model.log_error(&text);
+    model.status = text;
+}
+
+fn draw_rigging_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        content_dir,
+        rigging_max_scroll,
+        rigging_scroll,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
+    let x = content.min.x + 8.0;
+    let right = (content.max.x - 8.0).max(x);
+    let start_y = content.min.y + 6.0 - **rigging_scroll;
+    let mut y = start_y;
+    let accent = theme.colors.accent;
+    let text_color = theme.colors.text;
+    let muted = theme.colors.text_muted;
+    let button_h = 20.0;
+
+    let title = fit_text_with_ellipsis(s.rigging_title, (right - x).max(0.0), 12.0);
+    if !title.is_empty() {
+        draw_text(ui, text, ppp, &title, x, y, 12.0, accent)?;
+    }
+    y += 16.0;
+
+    let (top, top_next_y) = layout_rigging_top_buttons(y, content, lang);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "rigging.add_joint",
+        top[0],
+        s.rigging_add_joint,
+        true,
+        text_color,
+    )? {
+        match model.rigging_add_child_joint() {
+            Ok(_) => {
+                let notice = model.rigging.last_message.clone();
+                model.log_info(&notice);
+                model.status = notice;
+            }
+            Err(error) => report_rigging_error(model, &error),
+        }
+    }
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "rigging.add_chain",
+        top[1],
+        s.rigging_add_chain,
+        true,
+        text_color,
+    )? {
+        if let Err(error) = model.rigging_add_chain_batch() {
+            report_rigging_error(model, &error);
+        }
+    }
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "rigging.validate",
+        top[2],
+        s.rigging_validate,
+        true,
+        text_color,
+    )? {
+        let _ = model.rigging_validate();
+    }
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "rigging.synthetic",
+        top[3],
+        s.rigging_synthetic,
+        true,
+        if matches!(&model.rigging.preview_source, RigPreviewSource::Synthetic) {
+            accent
+        } else {
+            text_color
+        },
+    )? {
+        let _ = model.rigging_use_synthetic_preview();
+    }
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "rigging.native",
+        top[4],
+        s.rigging_native,
+        true,
+        if matches!(&model.rigging.preview_source, RigPreviewSource::Native(_)) {
+            accent
+        } else {
+            text_color
+        },
+    )? {
+        match (*content_dir).and_then(find_native_rig_asset) {
+            Some(path) => {
+                let _ = model.rigging_load_native_preview(&path);
+            }
+            None => {
+                report_rigging_text(
+                    model,
+                    "native-ассет *_rigged.native.json не найден в папке ресурсов",
+                );
+            }
+        }
+    }
+    y = top_next_y + 2.0;
+
+    let available = (right - x).max(0.0);
+    let preview_button_w = (text_width_est(s.rigging_preview_build, 11.0) + 18.0)
+        .max(108.0)
+        .min(available);
+    let preview_label = match &model.rigging.preview_source {
+        RigPreviewSource::Synthetic => {
+            format!("{}: {}", s.rigging_preview_source, s.rigging_synthetic)
+        }
+        RigPreviewSource::Native(path) => format!(
+            "{}: {}",
+            s.rigging_preview_source,
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map_or_else(|| path.display().to_string(), str::to_string)
+        ),
+    };
+    let source_max = (available - preview_button_w - 8.0).max(0.0);
+    let source_clipped = fit_text_with_ellipsis(&preview_label, source_max, 11.0);
+    if !source_clipped.is_empty() {
+        draw_text(ui, text, ppp, &source_clipped, x, y + 3.0, 11.0, muted)?;
+    }
+    let preview_button_rect = make_rect(right - preview_button_w, y, right, y + button_h, content);
+    if preview_button_rect.width() > 0.0
+        && ui_button(
+            ui,
+            text,
+            ppp,
+            "rigging.preview_build",
+            preview_button_rect,
+            s.rigging_preview_build,
+            true,
+            text_color,
+        )?
+    {
+        let _ = model.rigging_preview_build();
+    }
+    y += button_h + 4.0;
+
+    let joint_count = model.rigging.skeleton.len();
+    let skeleton_line = fit_text_with_ellipsis(
+        &format!(
+            "{} · {}: {}",
+            s.rigging_skeleton, s.rigging_joints, joint_count
+        ),
+        (right - x).max(0.0),
+        11.0,
+    );
+    if !skeleton_line.is_empty() {
+        draw_text(ui, text, ppp, &skeleton_line, x, y, 11.0, accent)?;
+    }
+    y += 15.0;
+
+    let max_rows = 4usize;
+    let selected_index = model.rigging.selected_joint;
+    let first_row = if joint_count <= max_rows {
+        0
+    } else {
+        let center = selected_index.unwrap_or(0);
+        center
+            .saturating_sub(max_rows / 2)
+            .min(joint_count - max_rows)
+    };
+    let last_row = (first_row + max_rows).min(joint_count);
+    for index in first_row..last_row {
+        let Some(joint) = model.rigging.skeleton.joint(index) else {
+            continue;
+        };
+        let joint_name = joint.name.clone();
+        let row_rect = make_rect(x, y, right, y + 16.0, content);
+        let key = format!("rigging.joint.{index}");
+        let clicked = ui_button(ui, text, ppp, &key, row_rect, "", true, text_color)?;
+        if clicked {
+            if let Err(error) = model.rigging_select_joint(Some(index)) {
+                report_rigging_error(model, &error);
+            }
+        }
+        if model.rigging.selected_joint == Some(index) {
+            fill_rect(ui, ppp, row_rect, accent.with_alpha(52))?;
+            outline_rect(ui, ppp, row_rect, 1.0, accent)?;
+        }
+        let depth = rigging_joint_depth(&model.rigging.skeleton, index);
+        let indent = (depth.min(4) as f32) * 10.0;
+        let label_budget = (row_rect.width() - 8.0 - indent).max(0.0);
+        let label = fit_text_with_ellipsis(&format!("#{index} {joint_name}"), label_budget, 10.0);
+        let color = if model.rigging.selected_joint == Some(index) {
+            accent
+        } else {
+            text_color
+        };
+        if !label.is_empty() {
+            let _ = draw_text(
+                ui,
+                text,
+                ppp,
+                &label,
+                row_rect.min.x + 4.0 + indent,
+                row_rect.min.y + 2.0,
+                10.0,
+                color,
+            );
+        }
+        y += 16.0;
+    }
+    if joint_count > max_rows {
+        let more_label = format!(
+            "... {}/{}",
+            selected_index.unwrap_or(0).min(joint_count - 1) + 1,
+            joint_count
+        );
+        let more_label = fit_text_with_ellipsis(&more_label, (right - x).max(0.0), 9.0);
+        if !more_label.is_empty() {
+            draw_text(ui, text, ppp, &more_label, x, y, 9.0, muted)?;
+        }
+        y += 12.0;
+    }
+    y += 2.0;
+
+    if let Some(index) = model.rigging.selected_joint {
+        if let Some(joint) = model.rigging.skeleton.joint(index).cloned() {
+            let parent_label = match joint.parent {
+                Some(parent) => format!("#{parent}"),
+                None => s.rigging_root.to_string(),
+            };
+            let limits_label = if joint.limits_enabled() {
+                s.rigging_limits_on
+            } else {
+                s.rigging_limits_off
+            };
+            let available = (right - x).max(0.0);
+            let toggle_w = (approx_text_width(s.rigging_limits_toggle, 10.0) + 14.0).max(66.0);
+            let show_toggle = available > toggle_w + 80.0;
+            let line_budget = if show_toggle {
+                (available - toggle_w - 8.0).max(0.0)
+            } else {
+                available
+            };
+            let joint_line = fit_text_with_ellipsis(
+                &format!(
+                    "{} #{} '{}' · {}: {}",
+                    s.rigging_selected_joint, index, joint.name, s.rigging_parent, parent_label
+                ),
+                line_budget,
+                10.0,
+            );
+            if !joint_line.is_empty() {
+                draw_text(ui, text, ppp, &joint_line, x, y, 10.0, text_color)?;
+            }
+            if show_toggle {
+                let toggle_rect = make_rect(right - toggle_w, y - 2.0, right, y + 16.0, content);
+                if ui_button(
+                    ui,
+                    text,
+                    ppp,
+                    "rigging.limits.toggle",
+                    toggle_rect,
+                    s.rigging_limits_toggle,
+                    true,
+                    if joint.limits_enabled() {
+                        accent
+                    } else {
+                        muted
+                    },
+                )? {
+                    match model.rigging_toggle_selected_limits() {
+                        Ok(true) => {
+                            let notice = model.rigging.last_message.clone();
+                            model.log_info(&notice);
+                            model.status = notice;
+                        }
+                        Ok(false) => {}
+                        Err(error) => report_rigging_error(model, &error),
+                    }
+                }
+            }
+            y += 14.0;
+            let rest_label = format!(
+                "{}: ({:.2}, {:.2}, {:.2}) · {}: {}",
+                s.rigging_rest,
+                joint.rest_translation[0],
+                joint.rest_translation[1],
+                joint.rest_translation[2],
+                s.rigging_limits,
+                limits_label
+            );
+            let rest_label = fit_text_with_ellipsis(&rest_label, available, 9.0);
+            if !rest_label.is_empty() {
+                draw_text(ui, text, ppp, &rest_label, x, y, 9.0, muted)?;
+            }
+            y += 13.0;
+            let bind_label = model
+                .rigging_preview()
+                .and_then(|preview| preview.skeleton().joint(index))
+                .and_then(|joint| joint.bind_world.apply_point([0.0, 0.0, 0.0]).ok())
+                .map_or_else(
+                    || format!("{}: -", s.rigging_bind),
+                    |point| {
+                        format!(
+                            "{}: ({:.2}, {:.2}, {:.2})",
+                            s.rigging_bind, point[0], point[1], point[2]
+                        )
+                    },
+                );
+            let bind_label = fit_text_with_ellipsis(&bind_label, available, 9.0);
+            if !bind_label.is_empty() {
+                draw_text(ui, text, ppp, &bind_label, x, y, 9.0, muted)?;
+            }
+            y += 15.0;
+        }
+    } else {
+        let no_joint = fit_text_with_ellipsis(s.rigging_no_joint, (right - x).max(0.0), 10.0);
+        if !no_joint.is_empty() {
+            draw_text(ui, text, ppp, &no_joint, x, y, 10.0, muted)?;
+        }
+        y += 15.0;
+    }
+
+    let weights_line = fit_text_with_ellipsis(
+        &format!(
+            "{} · {}: {} · {}: {}",
+            s.rigging_weights,
+            s.rigging_preview_weighted,
+            model.rigging.preview_count(),
+            s.rigging_weight_records,
+            model.rigging.weights.len()
+        ),
+        (right - x).max(0.0),
+        11.0,
+    );
+    if !weights_line.is_empty() {
+        draw_text(ui, text, ppp, &weights_line, x, y, 11.0, accent)?;
+    }
+    y += 16.0;
+
+    let max_vertices = model
+        .rigging_preview()
+        .map_or(32usize, |preview| preview.base_vertices().max(1));
+    let raw_vertex_label = format!("{}: {}", s.rigging_vertex, model.rigging.vertex);
+    let max_suffix = format!("/ {}", max_vertices.saturating_sub(1));
+    let max_suffix_w = approx_text_width(&max_suffix, 9.0);
+    let available = (right - x).max(0.0);
+    let min_controls = 6.0 + 22.0 + 3.0 + 22.0 + 4.0 + max_suffix_w;
+    let (prev_rect, next_rect, suffix_pos, nav_next_y) = if available >= min_controls {
+        let label_budget = available - min_controls;
+        let vertex_label = fit_text_with_ellipsis(&raw_vertex_label, label_budget, 10.0);
+        if !vertex_label.is_empty() {
+            draw_text(ui, text, ppp, &vertex_label, x, y + 2.0, 10.0, text_color)?;
+        }
+        let label_w = if vertex_label.is_empty() {
+            0.0
+        } else {
+            approx_text_width(&vertex_label, 10.0) + 6.0
+        };
+        let prev = make_rect(
+            x + label_w,
+            y,
+            (x + label_w + 22.0).min(right),
+            y + 18.0,
+            content,
+        );
+        let next_x = prev.max.x + 3.0;
+        let next = make_rect(next_x, y, (next_x + 22.0).min(right), y + 18.0, content);
+        let suffix_x = next.max.x + 4.0;
+        let suffix_pos = if suffix_x + max_suffix_w <= right + 0.01 {
+            Some((suffix_x, y + 2.0))
+        } else {
+            None
+        };
+        (prev, next, suffix_pos, y + 20.0)
+    } else {
+        let labels = [s.rigging_vertex_prev, s.rigging_vertex_next];
+        let (rects, next_y) =
+            layout_button_flow(&labels, x, y, right, content, 10.0, 8.0, 22.0, 18.0);
+        let prev = rects
+            .first()
+            .copied()
+            .unwrap_or_else(|| make_rect(x, y, x, y, content));
+        let next = rects
+            .get(1)
+            .copied()
+            .unwrap_or_else(|| make_rect(x, y, x, y, content));
+        (prev, next, None, next_y)
+    };
+    if prev_rect.width() > 0.0
+        && ui_button(
+            ui,
+            text,
+            ppp,
+            "rigging.vertex.prev",
+            prev_rect,
+            s.rigging_vertex_prev,
+            true,
+            text_color,
+        )?
+    {
+        let target = model.rigging.vertex.saturating_sub(1);
+        let _ = model.rigging_select_vertex(target);
+    }
+    if next_rect.width() > 0.0
+        && ui_button(
+            ui,
+            text,
+            ppp,
+            "rigging.vertex.next",
+            next_rect,
+            s.rigging_vertex_next,
+            true,
+            text_color,
+        )?
+    {
+        let target = model
+            .rigging
+            .vertex
+            .saturating_add(1)
+            .min(max_vertices.saturating_sub(1));
+        let _ = model.rigging_select_vertex(target);
+    }
+    if let Some((suffix_x, suffix_y)) = suffix_pos {
+        draw_text(ui, text, ppp, &max_suffix, suffix_x, suffix_y, 9.0, muted)?;
+    }
+    y = nav_next_y;
+
+    let mut brush = model.rigging.brush_weight;
+    let brush_value_text = format!("{brush:.2}");
+    let (brush_changed, brush_used) = draw_slider_row(
+        ui,
+        text,
+        ppp,
+        muted,
+        content,
+        x,
+        y,
+        right,
+        "rigging.brush",
+        s.rigging_brush,
+        &brush_value_text,
+        &mut brush,
+        0.01,
+        1.0,
+    )?;
+    if brush_changed {
+        model.rigging.brush_weight = brush.clamp(0.01, 1.0);
+    }
+    y += brush_used;
+    let mut paint_strength = model.rigging.paint_strength;
+    let paint_value_text = format!("{paint_strength:.2}");
+    let (paint_changed, paint_used) = draw_slider_row(
+        ui,
+        text,
+        ppp,
+        muted,
+        content,
+        x,
+        y,
+        right,
+        "rigging.paint_strength",
+        s.rigging_paint_strength,
+        &paint_value_text,
+        &mut paint_strength,
+        0.01,
+        1.0,
+    )?;
+    if paint_changed {
+        model.rigging.paint_strength = paint_strength.clamp(0.01, 1.0);
+    }
+    y += paint_used;
+
+    let weight_actions = [
+        (s.rigging_assign, "rigging.assign"),
+        (s.rigging_paint, "rigging.paint"),
+        (s.rigging_normalize, "rigging.normalize"),
+        (s.rigging_auto_weights, "rigging.auto_weights"),
+        (s.rigging_clear_weights, "rigging.clear_weights"),
+    ];
+    let action_labels: Vec<&str> = weight_actions.iter().map(|(label, _)| *label).collect();
+    let (action_rects, action_next_y) =
+        layout_button_flow(&action_labels, x, y, right, content, 11.0, 16.0, 64.0, 20.0);
+    for ((label, key), rect) in weight_actions.into_iter().zip(action_rects) {
+        if rect.width() <= 0.0 {
+            continue;
+        }
+        let clicked = ui_button(ui, text, ppp, key, rect, label, true, text_color)?;
+        if clicked {
+            match key {
+                "rigging.assign" => match model.rigging.selected_joint {
+                    Some(joint) => {
+                        let value = model.rigging.brush_weight.clamp(0.01, 1.0);
+                        let vertex = model.rigging.vertex;
+                        let joint_count = model.rigging.skeleton.len();
+                        let result = Weight::new(joint, value, joint_count).and_then(|weight| {
+                            model.rigging_assign_weights(vertex, vec![weight], true)
+                        });
+                        match result {
+                            Ok(()) => {
+                                let notice = lang::msg_rigging_weights_assigned(lang, vertex);
+                                model.rigging.last_message.clone_from(&notice);
+                                model.log_info(&notice);
+                                model.status = notice;
+                            }
+                            Err(error) => report_rigging_error(model, &error),
+                        }
+                    }
+                    None => report_rigging_error(
+                        model,
+                        &crate::rigging::RigError::InvalidValue {
+                            context: "selected_joint",
+                        },
+                    ),
+                },
+                "rigging.paint" => match model.rigging.selected_joint {
+                    Some(joint) => {
+                        let amount = model.rigging.paint_strength.clamp(0.01, 1.0);
+                        let vertex = model.rigging.vertex;
+                        match model.rigging_paint_weight(vertex, joint, amount) {
+                            Ok(true) => {
+                                let notice = lang::msg_rigging_weights_painted(lang, vertex, joint);
+                                model.rigging.last_message.clone_from(&notice);
+                                model.log_info(&notice);
+                                model.status = notice;
+                            }
+                            Ok(false) => {}
+                            Err(error) => report_rigging_error(model, &error),
+                        }
+                    }
+                    None => report_rigging_error(
+                        model,
+                        &crate::rigging::RigError::InvalidValue {
+                            context: "selected_joint",
+                        },
+                    ),
+                },
+                "rigging.normalize" => match model.rigging_normalize_weights() {
+                    Ok(changed) => {
+                        let notice = lang::msg_rigging_normalized(lang, changed);
+                        model.log_info(&notice);
+                        model.status = notice;
+                    }
+                    Err(error) => report_rigging_error(model, &error),
+                },
+                "rigging.auto_weights" => {
+                    if let Err(error) = model.rigging_auto_weights_batch() {
+                        report_rigging_error(model, &error);
+                    }
+                }
+                "rigging.clear_weights" => {
+                    let vertex = model.rigging.vertex;
+                    match model.rigging_clear_vertex_weights(vertex) {
+                        Ok(true) => {
+                            let notice = lang::msg_rigging_weights_cleared(lang, vertex);
+                            model.rigging.last_message.clone_from(&notice);
+                            model.log_info(&notice);
+                            model.status = notice;
+                        }
+                        Ok(false) => {}
+                        Err(error) => report_rigging_error(model, &error),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    y = action_next_y;
+
+    let mut max_influences = model.rigging.max_influences as f32;
+    let max_influences_text = format!("{}", model.rigging.max_influences);
+    let (max_influences_changed, max_influences_used) = draw_slider_row(
+        ui,
+        text,
+        ppp,
+        muted,
+        content,
+        x,
+        y,
+        right,
+        "rigging.max_influences",
+        s.rigging_max_influences,
+        &max_influences_text,
+        &mut max_influences,
+        1.0,
+        MAX_INFLUENCES as f32,
+    )?;
+    if max_influences_changed {
+        let limit = max_influences.round().clamp(1.0, MAX_INFLUENCES as f32) as usize;
+        if limit != model.rigging.max_influences {
+            if let Err(error) = model.rigging_set_max_influences(limit) {
+                report_rigging_error(model, &error);
+            }
+        }
+    }
+    y += max_influences_used;
+
+    let history_labels = [s.rigging_undo, s.rigging_redo];
+    let (history_rects, history_next_y) = layout_button_flow(
+        &history_labels,
+        x,
+        y,
+        right,
+        content,
+        11.0,
+        16.0,
+        78.0,
+        20.0,
+    );
+    if let Some(undo_rect) = history_rects.first().copied() {
+        if undo_rect.width() > 0.0
+            && ui_button(
+                ui,
+                text,
+                ppp,
+                "rigging.undo",
+                undo_rect,
+                s.rigging_undo,
+                model.history_can_undo(),
+                text_color,
+            )?
+        {
+            let _ = model.undo();
+        }
+    }
+    if let Some(redo_rect) = history_rects.get(1).copied() {
+        if redo_rect.width() > 0.0
+            && ui_button(
+                ui,
+                text,
+                ppp,
+                "rigging.redo",
+                redo_rect,
+                s.rigging_redo,
+                model.history_can_redo(),
+                text_color,
+            )?
+        {
+            let _ = model.redo();
+        }
+    }
+    y = history_next_y;
+    let batch_state = if model.history_batch_depth() > 0 {
+        s.rigging_batch_active
+    } else {
+        s.rigging_batch_idle
+    };
+    let next_label = model
+        .next_undo_label()
+        .or_else(|| model.next_redo_label())
+        .map_or_else(String::new, |label| format!(" · {label}"));
+    let history_line = fit_text_with_ellipsis(
+        &format!(
+            "{} {} · {}{}",
+            s.rigging_batch_idle,
+            model.history_batch_depth(),
+            batch_state,
+            next_label
+        ),
+        (right - x).max(0.0),
+        9.0,
+    );
+    if !history_line.is_empty() {
+        draw_text(ui, text, ppp, &history_line, x, y, 9.0, muted)?;
+        y += 13.0;
+    }
+
+    if model.history_batch_depth() == 0 {
+        let labels = [s.rigging_batch_start];
+        let (rects, next_y) =
+            layout_button_flow(&labels, x, y, right, content, 11.0, 16.0, 120.0, 20.0);
+        if let Some(start_rect) = rects.first().copied() {
+            if start_rect.width() > 0.0
+                && ui_button(
+                    ui,
+                    text,
+                    ppp,
+                    "rigging.batch.start",
+                    start_rect,
+                    s.rigging_batch_start,
+                    true,
+                    text_color,
+                )?
+            {
+                let _ = model.begin_history_batch(s.rigging_batch_label);
+            }
+        }
+        y = next_y;
+    } else {
+        let labels = [s.rigging_batch_end, s.rigging_batch_cancel];
+        let keys = ["rigging.batch.end", "rigging.batch.cancel"];
+        let (rects, next_y) =
+            layout_button_flow(&labels, x, y, right, content, 11.0, 16.0, 120.0, 20.0);
+        for (index, label) in labels.iter().enumerate() {
+            let Some(rect) = rects.get(index).copied() else {
+                continue;
+            };
+            let Some(key) = keys.get(index).copied() else {
+                continue;
+            };
+            if rect.width() <= 0.0 {
+                continue;
+            }
+            if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+                if index == 0 {
+                    let _ = model.end_history_batch();
+                } else {
+                    let _ = model.cancel_history_batch();
+                }
+            }
+        }
+        y = next_y;
+    }
+
+    let preview_line = match model.rigging_preview() {
+        Some(preview) => format!(
+            "{} [{}]: {}: {} · {}: {} · {}: {} · {}: #{} · {}: {:.3} · {}: {:016x}",
+            s.rigging_preview,
+            preview.mode_label(),
+            s.rigging_preview_vertices,
+            preview.base_vertices(),
+            s.rigging_preview_triangles,
+            preview.triangle_count(),
+            s.rigging_preview_weighted,
+            preview.weighted_vertices(),
+            s.rigging_pose_joint,
+            preview.pose_joint(),
+            s.rigging_preview_displacement,
+            preview.max_displacement(),
+            s.rigging_preview_checksum,
+            preview.checksum(),
+        ),
+        None => format!("{}: {}", s.rigging_preview, s.rigging_preview_disabled),
+    };
+    let preview_line = fit_text_with_ellipsis(&preview_line, (right - x).max(0.0), 9.0);
+    if !preview_line.is_empty() {
+        draw_text(ui, text, ppp, &preview_line, x, y, 9.0, muted)?;
+    }
+    y += 14.0;
+
+    let status_color = if model.rigging.last_ok {
+        theme.colors.success
+    } else {
+        theme.colors.danger
+    };
+    let status_message = model.rigging.last_message.clone();
+    y = draw_wrapped(
+        ui,
+        text,
+        ppp,
+        &status_message,
+        x,
+        y,
+        (right - x).max(40.0),
+        10.0,
+        status_color,
+    )?;
+
+    let content_height = (y - start_y).max(0.0);
+    let max_scroll = (content_height + 8.0 - content.height()).max(0.0);
+    **rigging_max_scroll = max_scroll;
+    if **rigging_scroll > max_scroll {
+        **rigging_scroll = max_scroll;
+    }
+    Ok(())
+}
+
 fn draw_console_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     let FrameCtx {
         ui,
@@ -2892,8 +7514,7 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
             fill_rect(ui, ppp, row_rect, theme.colors.accent.with_alpha(56))?;
             outline_rect(ui, ppp, row_rect, 1.0, theme.colors.accent)?;
         }
-        if clicked {
-            model.graph.clear_selection();
+        if clicked && model.content.selected != Some(index) {
             model.select_content(Some(index));
         }
         if let Some(item) = model.content.items.get(index) {
@@ -3098,7 +7719,6 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             Some(sample) if sample.delta_seconds > 0.0 => 1.0 / sample.delta_seconds,
             _ => 0.0,
         };
-        let mut x = 8.0;
         let text_y = top + 4.0;
         let fps_label = format!(
             "КАДР/С {fps:5.1} · {:.2} {} · {} {}",
@@ -3107,68 +7727,60 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             summary.samples,
             s.status_frames
         );
-        draw_text(
-            ui,
-            text,
-            ppp,
-            &fps_label,
-            x,
-            text_y,
-            11.0,
-            theme.colors.text_muted,
-        )?;
-        x += approx_text_width(&fps_label, 11.0) + 14.0;
-
-        let selection = if let Some(node) = model.graph.selected_nodes().iter().next() {
-            let title = model.node_data.get(node).map_or_else(
-                || {
-                    model
-                        .graph
-                        .node(*node)
-                        .map_or("?", |n| n.title())
-                        .to_string()
-                },
-                |data| data.kind.title(lang).to_string(),
-            );
-            format!("{} #{} '{}'", s.status_sel_node, node.get(), title)
-        } else if let Some(link) = model.graph.selected_links().iter().next() {
-            format!("{} #{}", s.status_sel_link, link.get())
-        } else if let Some(item) = model.content.selected_item() {
-            format!("{} {}", s.status_sel_content, item.name)
-        } else {
-            s.status_sel_none.to_string()
+        let selection = match model.selection {
+            SceneSelection::LocationObject(index) => model
+                .location
+                .scene()
+                .and_then(|scene| scene.objects.get(index))
+                .map_or_else(
+                    || s.status_sel_object.to_string(),
+                    |object| format!("{} {}", s.status_sel_object, object.id),
+                ),
+            SceneSelection::SandboxObject => format!(
+                "{} {}",
+                s.status_sel_object,
+                model.viewport.mesh_shape.display_name(lang)
+            ),
+            SceneSelection::SandboxCamera => s.status_sel_camera.to_string(),
+            SceneSelection::SandboxLight => s.status_sel_light.to_string(),
+            SceneSelection::None => {
+                if let Some(node) = model.graph.selected_nodes().iter().next() {
+                    let title = model.node_data.get(node).map_or_else(
+                        || {
+                            model
+                                .graph
+                                .node(*node)
+                                .map_or("?", |n| n.title())
+                                .to_string()
+                        },
+                        |data| data.kind.title(lang).to_string(),
+                    );
+                    format!("{} #{} '{}'", s.status_sel_node, node.get(), title)
+                } else if let Some(link) = model.graph.selected_links().iter().next() {
+                    format!("{} #{}", s.status_sel_link, link.get())
+                } else if matches!(model.workspace, Workspace::Rigging)
+                    && model.rigging.selected_joint.is_some()
+                {
+                    format!(
+                        "{} #{}",
+                        s.status_sel_joint,
+                        model.rigging.selected_joint.unwrap_or_default()
+                    )
+                } else if let Some(item) = model.content.selected_item() {
+                    format!("{} {}", s.status_sel_content, item.name)
+                } else {
+                    s.status_sel_none.to_string()
+                }
+            }
         };
-        draw_text(
-            ui,
-            text,
-            ppp,
-            &selection,
-            x,
-            text_y,
-            11.0,
-            theme.colors.text,
-        )?;
-        x += approx_text_width(&selection, 11.0) + 14.0;
-
         let zoom_label = format!(
-            "{} {:.2} · {} {}",
+            "{} · {} {:.2} · {} {}",
+            model.workspace.label(lang),
             s.status_graph_zoom,
             model.graph.camera().zoom(),
             s.status_theme,
             model.theme.display_name(lang)
         );
-        draw_text(
-            ui,
-            text,
-            ppp,
-            &zoom_label,
-            x,
-            text_y,
-            11.0,
-            theme.colors.text_muted,
-        )?;
-        x += approx_text_width(&zoom_label, 11.0) + 14.0;
-
         let history_label = format!(
             "{} {}/{} · {} {}",
             s.status_history_undo,
@@ -3182,44 +7794,12 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         } else {
             theme.colors.text_muted
         };
-        draw_text(
-            ui,
-            text,
-            ppp,
-            &history_label,
-            x,
-            text_y,
-            11.0,
-            history_color,
-        )?;
-        x += approx_text_width(&history_label, 11.0) + 14.0;
-
-        if let Some(notice) = model
+        let notice_text = model
             .console
             .entries()
             .filter(|entry| entry.level == crate::model::LogLevel::Error)
             .last()
-        {
-            let notice_text = format!("{}: {}", s.status_last_error, notice.text);
-            let max_width = (window_size.x - x - 280.0).max(0.0);
-            if max_width > 80.0 {
-                let clipped: String = notice_text
-                    .chars()
-                    .take((max_width / (11.0 * 0.56)) as usize)
-                    .collect();
-                draw_text(
-                    ui,
-                    text,
-                    ppp,
-                    &clipped,
-                    x,
-                    text_y,
-                    11.0,
-                    theme.colors.danger,
-                )?;
-            }
-        }
-
+            .map(|notice| format!("{}: {}", s.status_last_error, notice.text));
         let file_name = model
             .project_path
             .file_name()
@@ -3227,18 +7807,75 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
             .unwrap_or(s.default_project_name);
         let dirty_mark = if model.dirty { " *" } else { "" };
         let right_label = format!("{} · {}{}", model.status, file_name, dirty_mark);
-        let right_width = approx_text_width(&right_label, 11.0);
-        let right_x = (window_size.x - right_width - 10.0).max(0.0);
-        draw_text(
-            ui,
-            text,
-            ppp,
+        let left_labels = [
+            fps_label.as_str(),
+            selection.as_str(),
+            zoom_label.as_str(),
+            history_label.as_str(),
+        ];
+        let layout = layout_status_bar(
+            window_size.x,
             &right_label,
-            right_x,
-            text_y,
-            11.0,
-            theme.colors.accent,
-        )?;
+            &left_labels,
+            notice_text.as_deref(),
+        );
+        let left_colors = [
+            theme.colors.text_muted,
+            theme.colors.text,
+            theme.colors.text_muted,
+            history_color,
+        ];
+        for (segment, color) in layout.left.iter().zip(left_colors) {
+            if let Some(segment) = segment {
+                if !segment.text.is_empty() && segment.width > 1.0 {
+                    let fitted = fit_text_wide(&segment.text, segment.width, STATUS_TEXT_SIZE);
+                    if !fitted.is_empty() {
+                        draw_text(
+                            ui,
+                            text,
+                            ppp,
+                            &fitted,
+                            segment.x,
+                            text_y,
+                            STATUS_TEXT_SIZE,
+                            color,
+                        )?;
+                    }
+                }
+            }
+        }
+        if let Some(segment) = &layout.error {
+            if !segment.text.is_empty() && segment.width > 1.0 {
+                let fitted = fit_text_wide(&segment.text, segment.width, STATUS_TEXT_SIZE);
+                if !fitted.is_empty() {
+                    draw_text(
+                        ui,
+                        text,
+                        ppp,
+                        &fitted,
+                        segment.x,
+                        text_y,
+                        STATUS_TEXT_SIZE,
+                        theme.colors.danger,
+                    )?;
+                }
+            }
+        }
+        if !layout.right.text.is_empty() && layout.right.width > 1.0 {
+            let fitted = fit_text_wide(&layout.right.text, layout.right.width, STATUS_TEXT_SIZE);
+            if !fitted.is_empty() {
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    &fitted,
+                    layout.right.x,
+                    text_y,
+                    STATUS_TEXT_SIZE,
+                    theme.colors.accent,
+                )?;
+            }
+        }
         Ok(())
     })();
     let _ = ui.draw_list_mut().pop_clip();
@@ -3304,6 +7941,25 @@ mod tests {
         app.update(dt, &snapshot, [1280, 800]);
     }
 
+    fn click_at(app: &mut EditorApp, input: &mut InputState, point: Vec2, size: [u32; 2]) {
+        let press = input.update([
+            InputEvent::Cursor {
+                x: f64::from(point.x),
+                y: f64::from(point.y),
+            },
+            InputEvent::MouseButton {
+                code: MOUSE_LEFT,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        app.update(0.016, &press, size);
+        let release = input.update([InputEvent::MouseButton {
+            code: MOUSE_LEFT,
+            state: ButtonState::Released,
+        }]);
+        app.update(0.016, &release, size);
+    }
+
     #[test]
     fn ui_input_maps_mouse_wheel_keys_and_modifiers() {
         let snapshot = InputSnapshot {
@@ -3336,28 +7992,14 @@ mod tests {
         assert!(!app.ui.draw_list().is_empty());
         assert!(app.ui.draw_list().validate().is_ok());
         assert!(app.model.graph.node_count() >= 7);
-        // Click the Theme toolbar button (open dock layout, toolbar coordinates).
-        let s = Lang::Ru.s();
-        let mut theme_x = 10.0 + approx_text_width(s.win_title, 14.0) + 16.0;
-        for label in [
-            s.cmd_new,
-            s.cmd_open,
-            s.cmd_save,
-            s.cmd_validate,
-            s.cmd_run,
-            s.cmd_pause,
-            s.cmd_step,
-        ] {
-            theme_x += toolbar_button_width(label) + 4.0;
-        }
-        theme_x += toolbar_button_width(s.cmd_theme) * 0.5;
-        let theme_pos = (theme_x, 16.0);
-        let before = app.model.theme;
+        // Compact top bar: language button and workspace switcher work.
+        let layout = layout_top_bar(1280.0, Lang::Ru);
+        let lang_pos = layout.lang.center();
         let mut input = InputState::new();
         let press = input.update([
             InputEvent::Cursor {
-                x: theme_pos.0 as f64,
-                y: theme_pos.1 as f64,
+                x: f64::from(lang_pos.x),
+                y: f64::from(lang_pos.y),
             },
             InputEvent::MouseButton {
                 code: MOUSE_LEFT,
@@ -3370,7 +8012,27 @@ mod tests {
             state: ButtonState::Released,
         }]);
         app.update(0.016, &release, [1280, 800]);
-        assert_ne!(app.model.theme, before);
+        assert_eq!(app.model.lang, Lang::En);
+        let layout_en = layout_top_bar(1280.0, Lang::En);
+        let nodes_pos = layout_en.workspaces[1].center();
+        let press = input.update([
+            InputEvent::Cursor {
+                x: f64::from(nodes_pos.x),
+                y: f64::from(nodes_pos.y),
+            },
+            InputEvent::MouseButton {
+                code: MOUSE_LEFT,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        app.update(0.016, &press, [1280, 800]);
+        let release = input.update([InputEvent::MouseButton {
+            code: MOUSE_LEFT,
+            state: ButtonState::Released,
+        }]);
+        app.update(0.016, &release, [1280, 800]);
+        assert_eq!(app.model.workspace, Workspace::Nodes);
+        assert!(app.model.dock.layout().is_open(Panel::NodeGraph.id()));
         assert!(!app.ui.draw_list().is_empty());
     }
 
@@ -3378,11 +8040,11 @@ mod tests {
     fn graph_canvas_pointer_drag_and_viewport_orbit_work_through_app() {
         let mut app = new_app();
         app.update(0.016, &InputSnapshot::default(), [1280, 800]);
-        let canvas = app.find_panel_content(Panel::NodeGraph).unwrap();
         let viewport_rect = app.find_panel_content(Panel::Viewport).unwrap();
         let mut input = InputState::new();
 
-        // Drag in the viewport interior changes yaw.
+        // RMB drag in the viewport interior changes yaw (LMB is reserved for
+        // selection/gizmo manipulation).
         let start = Vec2::new(viewport_rect.center().x, viewport_rect.center().y);
         let yaw_before = app.model.viewport.yaw;
         let snap = input.update([
@@ -3391,7 +8053,7 @@ mod tests {
                 y: f64::from(start.y),
             },
             InputEvent::MouseButton {
-                code: MOUSE_LEFT,
+                code: MOUSE_RIGHT,
                 state: ButtonState::Pressed,
             },
         ]);
@@ -3402,11 +8064,16 @@ mod tests {
         }]);
         app.update(0.016, &snap, [1280, 800]);
         let snap = input.update([InputEvent::MouseButton {
-            code: MOUSE_LEFT,
+            code: MOUSE_RIGHT,
             state: ButtonState::Released,
         }]);
         app.update(0.016, &snap, [1280, 800]);
         assert_ne!(app.model.viewport.yaw, yaw_before);
+
+        // Switch to the Nodes workspace for graph canvas interactions.
+        assert!(app.model.switch_workspace(Workspace::Nodes));
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let canvas = app.find_panel_content(Panel::NodeGraph).unwrap();
 
         // Empty-canvas marquee works; palette buttons are excluded from graph drags.
         let empty = (canvas.max.x - 14.0, canvas.max.y - 14.0);
@@ -3748,11 +8415,20 @@ mod tests {
     fn location_panel_and_3d_preview_use_environment_kit() {
         let mut app = new_app();
         app.model.focus_panel(Panel::Location);
-        app.model.location_toggle_active();
         app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        // Entering Location workspace automatically enables the NativeScene preview.
         assert!(app.model.location.active);
+        assert!(matches!(
+            app.model.selection,
+            SceneSelection::LocationObject(_)
+        ));
         assert!(app.model.location.object_count() >= 100);
         assert!(app.ui.draw_list().validate().is_ok());
+        // Returning to World disables the location preview (explicit sandbox mode).
+        assert!(app.model.switch_workspace(Workspace::World));
+        assert!(!app.model.location.active);
+        assert!(app.model.switch_workspace(Workspace::Location));
+        assert!(app.model.location.active);
         // Panel controls are reachable through model commands.
         app.model.location_generate();
         app.model.location_cycle_preset();
@@ -3835,5 +8511,1048 @@ mod tests {
             Some(saved_name)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rigging_panel_buttons_drive_model_history_batches_and_preview() {
+        let mut app = new_app();
+        app.model.focus_panel(Panel::Rigging);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let content = app.find_panel_content(Panel::Rigging).unwrap();
+        let buttons = rigging_top_button_rects(content, Lang::Ru);
+        let click = |app: &mut EditorApp, input: &mut InputState, point: Vec2| {
+            let snap = input.update([
+                InputEvent::Cursor {
+                    x: f64::from(point.x),
+                    y: f64::from(point.y),
+                },
+                InputEvent::MouseButton {
+                    code: MOUSE_LEFT,
+                    state: ButtonState::Pressed,
+                },
+                InputEvent::MouseButton {
+                    code: MOUSE_LEFT,
+                    state: ButtonState::Released,
+                },
+            ]);
+            app.update(0.016, &snap, [1280, 800]);
+        };
+        let mut input = InputState::new();
+        click(&mut app, &mut input, buttons[0].center());
+        assert_eq!(app.model.rigging.skeleton.len(), 2);
+        assert_eq!(app.model.history_undo_depth(), 1);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // Scrolled or single update redraw keeps the Chain button clickable.
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        click(&mut app, &mut input, buttons[1].center());
+        assert_eq!(app.model.rigging.skeleton.len(), 5);
+        assert_eq!(app.model.history_undo_depth(), 2);
+        assert_eq!(app.model.history_batch_depth(), 0);
+
+        click(&mut app, &mut input, buttons[3].center());
+        assert!(app.model.rigging_preview().is_some());
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // Scroll wheel over the Rigging panel is bounded and the panel still draws.
+        app.rigging_scroll = 400.0;
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert!(app.rigging_scroll <= app.rigging_max_scroll + 1e-3);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        app.model.execute_command(EditorCommand::Language);
+        app.rigging_scroll = 0.0;
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert_eq!(app.model.lang, Lang::En);
+        assert!(app.ui.draw_list().validate().is_ok());
+        assert_eq!(Panel::Rigging.title(Lang::En), "Rigging");
+    }
+
+    #[test]
+    fn rigging_native_asset_discovery_is_deterministic() {
+        let dir = std::env::temp_dir().join(format!("3tone_rig_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b_rigged.native.json"), "{}").unwrap();
+        std::fs::write(dir.join("a_rigged.native.json"), "{}").unwrap();
+        std::fs::write(dir.join("plain.native.json"), "{}").unwrap();
+        let found = find_native_rig_asset(&dir).unwrap();
+        assert_eq!(
+            found.file_name().and_then(|name| name.to_str()),
+            Some("a_rigged.native.json")
+        );
+        assert!(find_native_rig_asset(&dir.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_bar_layout_truncates_without_overlap() {
+        let window_width = 1280.0;
+        let left = [
+            "КАДР/С  60.0 · 16.67 мс · 120 кадров",
+            "выбор: нет",
+            "масштаб графа 1.00 · тема Тёмная",
+            "отмена 2/128 · повтор 0",
+        ];
+        let right_long = "превью скиннинга собрано: синтетический скелет/меш (хеш 0123456789abcdef) · очень_длинное_имя_проекта_редактора.native.json *";
+        let error_long =
+            "последняя ошибка: очень длинное сообщение об ошибке native-ассета, не перекрывающее статус";
+        let layout = layout_status_bar(window_width, right_long, &left, Some(error_long));
+        assert!(layout.right.width <= window_width * STATUS_RIGHT_MAX_FRACTION + 1e-3);
+        assert!(layout.right.text.ends_with('…'));
+        assert!(layout.right.x + layout.right.width <= window_width - STATUS_PADDING_X + 0.01);
+        let right_limit = layout.right.x - STATUS_RIGHT_GAP + 0.01;
+        let mut previous_end = 0.0_f32;
+        for segment in layout.left.iter().flatten() {
+            assert!(segment.width > 0.0);
+            assert!(segment.x >= previous_end - 0.01);
+            assert!(segment.x + segment.width <= right_limit);
+            previous_end = segment.x + segment.width;
+        }
+        if let Some(segment) = &layout.error {
+            assert!(segment.x >= previous_end - 0.01);
+            assert!(segment.x + segment.width <= right_limit);
+            assert!(segment.text.ends_with('…'));
+        }
+
+        let short = layout_status_bar(
+            window_width,
+            "готов · project.json",
+            &left,
+            Some("последняя ошибка: короткая"),
+        );
+        assert_eq!(short.right.text, "готов · project.json");
+        for segment in short.left.iter().flatten().chain(short.error.iter()) {
+            assert!(segment.width > 0.0);
+            assert!(segment.x + segment.width <= short.right.x - STATUS_RIGHT_GAP + 0.01);
+        }
+
+        assert_eq!(fit_text_with_ellipsis("abcdef", 0.0, 11.0), "");
+        assert_eq!(fit_text_with_ellipsis("abc", 1000.0, 11.0), "abc");
+        let fitted = fit_text_with_ellipsis("abcdefghij", 11.0 * 0.56 * 4.0, 11.0);
+        assert_eq!(fitted.chars().count(), 4);
+        assert!(fitted.ends_with('…'));
+
+        for width in [0.0_f32, 10.0, 40.0, 120.0, 320.0] {
+            let tiny = layout_status_bar(width, right_long, &left, Some(error_long));
+            for segment in tiny
+                .left
+                .iter()
+                .flatten()
+                .chain(tiny.error.iter())
+                .chain(std::iter::once(&tiny.right))
+            {
+                assert!(segment.x.is_finite() && segment.width.is_finite());
+                assert!(segment.x >= -0.01);
+                assert!(segment.width >= 0.0);
+                assert!(segment.x + segment.width <= width + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn rigging_button_flow_wraps_within_narrow_panel() {
+        let labels = [
+            "Назначить",
+            "Покрасить",
+            "Нормализовать",
+            "Авто-веса",
+            "Очистить",
+        ];
+        let content = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(160.0, 400.0)).unwrap();
+        let (rects, next_y) =
+            layout_button_flow(&labels, 8.0, 40.0, 152.0, content, 10.0, 14.0, 64.0, 19.0);
+        assert_eq!(rects.len(), labels.len());
+        assert!(
+            next_y > 40.0 + 19.0,
+            "buttons should wrap on a narrow panel"
+        );
+        let mut row_ys: Vec<i32> = Vec::new();
+        for rect in &rects {
+            assert!(rect.min.x >= 8.0 - 0.01);
+            assert!(rect.max.x <= 152.0 + 0.01);
+            assert!(rect.min.y >= 40.0 - 0.01);
+            assert!(rect.max.y <= next_y + 0.01);
+            let row = (rect.min.y * 10.0).round() as i32;
+            if row_ys.last() != Some(&row) {
+                assert!(!row_ys.contains(&row));
+                row_ys.push(row);
+            }
+            if let Some(previous) = rects
+                .iter()
+                .find(|other| other.min.y == rect.min.y && other.min.x < rect.min.x)
+            {
+                assert!(previous.max.x <= rect.min.x + 0.01);
+            } else {
+                assert!((rect.min.x - 8.0).abs() <= 0.01);
+            }
+        }
+        assert!(row_ys.len() > 1);
+
+        let wide = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(560.0, 400.0)).unwrap();
+        let (wide_rects, _) =
+            layout_button_flow(&labels, 8.0, 40.0, 552.0, wide, 10.0, 14.0, 64.0, 19.0);
+        assert!(wide_rects.iter().all(|rect| rect.min.y == 40.0));
+        assert!(wide_rects.iter().all(|rect| rect.max.x <= 552.0 + 0.01));
+
+        for width in [40.0_f32, 80.0, 120.0] {
+            let tiny = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(width, 400.0)).unwrap();
+            let (tiny_rects, tiny_next) = layout_button_flow(
+                &labels,
+                8.0,
+                40.0,
+                (width - 8.0).max(8.0),
+                tiny,
+                10.0,
+                14.0,
+                64.0,
+                19.0,
+            );
+            assert_eq!(tiny_rects.len(), labels.len());
+            for rect in &tiny_rects {
+                assert!(rect.min.x >= 8.0 - 0.01);
+                assert!(rect.max.x <= (width - 8.0).max(8.0) + 0.01);
+                assert!(rect.max.y <= tiny_next + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn rigging_panel_renders_at_narrow_window_sizes() {
+        let mut app = new_app();
+        app.model.focus_panel(Panel::Rigging);
+        for size in [[720, 480], [1024, 640], [1280, 800]] {
+            app.update(0.016, &InputSnapshot::default(), size);
+            assert!(app.ui.draw_list().validate().is_ok());
+        }
+        app.model.rigging_use_synthetic_preview().unwrap();
+        app.update(0.016, &InputSnapshot::default(), [720, 480]);
+        assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    fn assert_rects_do_not_overlap(rects: &[Rect], context: &str) {
+        for (index, rect) in rects.iter().enumerate() {
+            for other in rects.iter().skip(index + 1) {
+                let overlap = rect.intersection(*other);
+                assert!(
+                    overlap.map_or(true, |intersection| {
+                        intersection.width() <= 0.01 || intersection.height() <= 0.01
+                    }),
+                    "{context}: {rect:?} overlaps {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn top_bar_and_menu_layouts_are_compact_and_non_overlapping() {
+        assert!(TOOLBAR_HEIGHT <= 32.0);
+        for width in [1024.0_f32, 1280.0] {
+            let height = if width < 1100.0 { 640.0 } else { 800.0 };
+            for lang in [Lang::Ru, Lang::En] {
+                let layout = layout_top_bar(width, lang);
+                assert_eq!(layout.brand.min.y, TOP_BAR_BUTTON_Y);
+                assert_eq!(layout.project.min.y, TOP_BAR_BUTTON_Y);
+                assert!(layout.project.width() > 0.0);
+                assert!(layout.save.width() > 0.0);
+                assert!(layout.undo.width() > 0.0);
+                assert!(layout.redo.width() > 0.0);
+                assert!(layout.run.width() > 0.0);
+                assert!(layout.search.width() > 0.0);
+                assert!(layout.commands.width() > 0.0);
+                assert!(layout.lang.width() > 0.0);
+                assert_eq!(layout.workspaces.len(), 6);
+                assert!(layout.workspaces.iter().all(|rect| rect.width() > 0.0));
+                let mut ordered = vec![
+                    layout.brand,
+                    layout.project,
+                    layout.save,
+                    layout.undo,
+                    layout.redo,
+                    layout.run,
+                    layout.search,
+                    layout.commands,
+                ];
+                ordered.extend_from_slice(&layout.workspaces);
+                ordered.push(layout.lang);
+                let mut previous_right = 0.0_f32;
+                for rect in &ordered {
+                    assert!(rect.min.is_finite() && rect.max.is_finite());
+                    assert!(rect.min.x >= 0.0 && rect.max.x <= width + 0.01);
+                    assert!(rect.min.y >= 0.0 && rect.max.y <= TOOLBAR_HEIGHT + 0.01);
+                    assert!(
+                        rect.min.x >= previous_right - 0.01,
+                        "order overlap at width {width}: {rect:?}"
+                    );
+                    previous_right = rect.max.x;
+                }
+                assert!(previous_right <= width - 7.99);
+                assert_rects_do_not_overlap(&ordered, "top bar");
+                let window_size = Vec2::new(width, height);
+                for (anchor, menu) in [
+                    (
+                        layout.project,
+                        layout_project_menu(layout.project, window_size, lang),
+                    ),
+                    (
+                        layout.commands,
+                        layout_commands_menu(layout.commands, window_size, lang),
+                    ),
+                ] {
+                    assert!(menu.rect.width() > 0.0 && menu.rect.height() > 0.0);
+                    assert!(menu.rect.min.x >= 0.0 && menu.rect.max.x <= width + 0.01);
+                    assert!(menu.rect.min.y >= TOOLBAR_HEIGHT);
+                    assert!(menu.rect.max.y <= height - STATUS_HEIGHT + 0.01);
+                    assert!(menu.rect.min.x <= anchor.max.x);
+                    assert!(!menu.buttons.is_empty());
+                    for button in &menu.buttons {
+                        assert!(button.rect.width() > 0.0);
+                        assert!(button.rect.min.x >= menu.rect.min.x - 0.01);
+                        assert!(button.rect.max.x <= menu.rect.max.x + 0.01);
+                        assert!(button.rect.min.y >= menu.rect.min.y - 0.01);
+                        assert!(button.rect.max.y <= menu.rect.max.y + 0.01);
+                    }
+                    let rects: Vec<Rect> = menu.buttons.iter().map(|button| button.rect).collect();
+                    assert_rects_do_not_overlap(&rects, "menu");
+                }
+                let palette = layout_search_palette(layout.search, window_size, lang, &[]);
+                assert!(palette.rect.width() > 0.0 && palette.rect.height() > 0.0);
+                assert!(palette.input.min.x >= palette.rect.min.x);
+                assert!(palette.input.max.x <= palette.rect.max.x);
+                assert!(palette.input.min.y >= palette.rect.min.y);
+                assert!(palette.input.max.y <= palette.rect.max.y);
+                assert!(palette.empty.is_some());
+                assert!(palette.rect.min.y >= TOOLBAR_HEIGHT);
+                assert!(palette.rect.max.y <= height - STATUS_HEIGHT + 0.01);
+            }
+        }
+        let tiny = layout_top_bar(40.0, Lang::Ru);
+        let mut tiny_rects = vec![
+            tiny.brand,
+            tiny.project,
+            tiny.save,
+            tiny.undo,
+            tiny.redo,
+            tiny.run,
+            tiny.search,
+            tiny.commands,
+            tiny.lang,
+        ];
+        tiny_rects.extend_from_slice(&tiny.workspaces);
+        for rect in tiny_rects {
+            assert!(rect.min.is_finite() && rect.max.is_finite());
+            assert!(rect.min.x >= 0.0 && rect.max.x <= 40.0 + 0.01);
+        }
+    }
+
+    #[test]
+    fn workbench_renders_responsively_at_1024x640_and_1280x800() {
+        let path =
+            std::env::temp_dir().join(format!("3tone_app_responsive_{}.json", std::process::id()));
+        let mut app = EditorApp::new(path, None, [1280, 800]).unwrap();
+        for size in [[1024_u32, 640], [1280, 800]] {
+            let width = size[0] as f32;
+            let height = size[1] as f32;
+            for workspace in Workspace::ALL {
+                let _ = app.model.switch_workspace(workspace);
+                app.update(0.016, &InputSnapshot::default(), size);
+                assert!(app.ui.draw_list().validate().is_ok());
+                assert!(!app.ui.draw_list().is_empty());
+                assert_eq!(app.dock_viewport.min.y, TOOLBAR_HEIGHT);
+                assert!((app.dock_viewport.max.y - (height - STATUS_HEIGHT)).abs() < 0.01);
+                assert_eq!(app.dock_viewport.min.x, 0.0);
+                assert!((app.dock_viewport.max.x - width).abs() < 0.01);
+                assert!(app.dock_viewport.min.y >= TOOLBAR_HEIGHT);
+                assert!(app.dock_viewport.max.y <= height - STATUS_HEIGHT + 0.01);
+                let placements = app.model.dock.layout().layout(app.dock_viewport).unwrap();
+                for (index, placement) in placements.iter().enumerate() {
+                    assert!(
+                        app.dock_viewport.contains_rect(placement.rect),
+                        "placement {placement:?} outside dock viewport"
+                    );
+                    for other in placements.iter().skip(index + 1) {
+                        let overlap = placement.rect.intersection(other.rect);
+                        assert!(
+                            overlap.map_or(true, |intersection| {
+                                intersection.width() <= 0.01 || intersection.height() <= 0.01
+                            }),
+                            "overlapping placements {placement:?} and {other:?}"
+                        );
+                    }
+                }
+                if let Some(viewport) = app.viewport_content_rect {
+                    assert!(app.dock_viewport.contains_rect(viewport));
+                    if matches!(workspace, Workspace::World | Workspace::Location) {
+                        assert!(
+                            viewport.width() >= width * 0.55 - 0.01,
+                            "viewport {} / {}",
+                            viewport.width(),
+                            width
+                        );
+                    }
+                    assert!(viewport.max.y <= height - STATUS_HEIGHT + 0.01);
+                }
+            }
+        }
+        assert!(app.model.switch_workspace(Workspace::World));
+        for size in [[1024_u32, 640], [1280, 800]] {
+            app.update(0.016, &InputSnapshot::default(), size);
+            let (control, collapsed) =
+                bottom_control_rect(app.model.dock.layout(), app.dock_viewport, false).unwrap();
+            assert!(!collapsed);
+            assert!(app.dock_viewport.contains_rect(control));
+            let open_viewport = app.viewport_content_rect.unwrap();
+            assert!(app.model.toggle_bottom_panel());
+            app.update(0.016, &InputSnapshot::default(), size);
+            assert!(app.model.bottom_collapsed);
+            let (expand, collapsed) = bottom_control_rect(
+                app.model.dock.layout(),
+                app.dock_viewport,
+                app.model.bottom_collapsed,
+            )
+            .unwrap();
+            assert!(collapsed);
+            assert!(app.dock_viewport.contains_rect(expand));
+            assert!(app.ui.draw_list().validate().is_ok());
+            let collapsed_viewport = app.viewport_content_rect.unwrap();
+            assert!(collapsed_viewport.height() > open_viewport.height());
+            assert!(app.model.toggle_bottom_panel());
+            app.update(0.016, &InputSnapshot::default(), size);
+            assert!(!app.model.bottom_collapsed);
+            assert!(app.ui.draw_list().validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn outliner_viewport_chrome_and_top_menu_interactions_work_through_app() {
+        let mut app = new_app();
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let mut input = InputState::new();
+        let outliner = app.find_panel_content(Panel::Outliner).unwrap();
+        let list = outliner_list_rect(outliner);
+        // Second row is the first Outliner item below the group header.
+        let row_point = Vec2::new(list.min.x + 40.0, list.min.y + OUTLINER_GROUP_HEIGHT + 10.0);
+        click_at(&mut app, &mut input, row_point, [1280, 800]);
+        assert_eq!(app.model.selection, SceneSelection::SandboxObject);
+        assert_eq!(
+            app.viewport_overlay_hook().selection,
+            SceneSelection::SandboxObject
+        );
+        assert!(app.viewport_overlay_hook().content_rect.is_some());
+
+        // Viewport tool strip updates the T-222 hook fields.
+        let viewport = app.find_panel_content(Panel::Viewport).unwrap();
+        let s = Lang::Ru.s();
+        let chrome = layout_viewport_chrome(
+            viewport,
+            Lang::Ru,
+            s.location_toggle_on,
+            app.model.transform_space,
+        );
+        let move_point = chrome
+            .tools
+            .iter()
+            .find(|button| button.control == ViewportControl::Tool(ViewportTool::Move))
+            .map(|button| button.rect.center())
+            .unwrap();
+        click_at(&mut app, &mut input, move_point, [1280, 800]);
+        assert_eq!(app.model.viewport_tool, ViewportTool::Move);
+        assert_eq!(app.viewport_overlay_hook().tool, ViewportTool::Move);
+        let chrome = layout_viewport_chrome(
+            viewport,
+            Lang::Ru,
+            s.location_toggle_on,
+            app.model.transform_space,
+        );
+        let space_point = chrome
+            .tools
+            .iter()
+            .find(|button| button.control == ViewportControl::Space)
+            .map(|button| button.rect.center())
+            .unwrap();
+        click_at(&mut app, &mut input, space_point, [1280, 800]);
+        assert_eq!(app.model.transform_space, TransformSpace::Local);
+        let chrome = layout_viewport_chrome(
+            viewport,
+            Lang::Ru,
+            s.location_toggle_on,
+            app.model.transform_space,
+        );
+        let snap_point = chrome
+            .tools
+            .iter()
+            .find(|button| button.control == ViewportControl::Snap)
+            .map(|button| button.rect.center())
+            .unwrap();
+        click_at(&mut app, &mut input, snap_point, [1280, 800]);
+        assert!(app.model.snap_enabled);
+
+        // Commands menu opens and executes secondary commands.
+        let bar = layout_top_bar(1280.0, Lang::Ru);
+        click_at(&mut app, &mut input, bar.commands.center(), [1280, 800]);
+        assert_eq!(app.top_menu, TopMenuMode::Commands);
+        assert!(app.ui.draw_list().validate().is_ok());
+        let menu = layout_commands_menu(bar.commands, Vec2::new(1280.0, 800.0), Lang::Ru);
+        let theme_point = menu
+            .buttons
+            .iter()
+            .find(|button| button.action == TopMenuAction::Command(EditorCommand::Theme))
+            .map(|button| button.rect.center())
+            .unwrap();
+        let before_theme = app.model.theme;
+        click_at(&mut app, &mut input, theme_point, [1280, 800]);
+        assert_ne!(app.model.theme, before_theme);
+        assert_eq!(app.top_menu, TopMenuMode::Closed);
+        assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    #[test]
+    fn global_search_palette_navigates_across_workspaces_and_project_menu_resets_layout() {
+        let mut app = new_app();
+        app.model.set_language(Lang::En);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let mut input = InputState::new();
+        let bar = layout_top_bar(1280.0, Lang::En);
+        click_at(&mut app, &mut input, bar.search.center(), [1280, 800]);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert_eq!(app.top_menu, TopMenuMode::Search);
+        assert!(app.model.global_search_active);
+        assert!(app.ui.draw_list().validate().is_ok());
+        // Type "cube" into the search palette.
+        for code in [67, 85, 66, 69] {
+            let snapshot = InputState::new().update([InputEvent::Key {
+                code,
+                state: ButtonState::Pressed,
+            }]);
+            app.update(0.016, &snapshot, [1280, 800]);
+        }
+        assert_eq!(app.model.global_search, "cube");
+        assert!(app.ui.draw_list().validate().is_ok());
+        let results = app.model.global_search_results(Lang::En);
+        let palette =
+            layout_search_palette(bar.search, Vec2::new(1280.0, 800.0), Lang::En, &results);
+        let cube_index = app
+            .model
+            .content
+            .items
+            .iter()
+            .position(|item| item.builtin == Some(crate::model::BuiltinAsset::CubeMesh))
+            .unwrap();
+        let palette_index = palette
+            .results
+            .iter()
+            .position(|entry| entry.action == crate::model::SearchAction::SelectContent(cube_index))
+            .unwrap();
+        click_at(
+            &mut app,
+            &mut input,
+            palette.results[palette_index].rect.center(),
+            [1280, 800],
+        );
+        assert_eq!(app.model.workspace, Workspace::Assets);
+        assert_eq!(app.model.content.selected, Some(cube_index));
+        assert_eq!(app.top_menu, TopMenuMode::Closed);
+        assert!(!app.model.global_search_active);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // Project menu: reset layout restores the Assets workspace default.
+        app.model.close_panel(Panel::Inspector);
+        assert!(!app.model.dock.layout().is_open(Panel::Inspector.id()));
+        let bar = layout_top_bar(1280.0, Lang::En);
+        click_at(&mut app, &mut input, bar.project.center(), [1280, 800]);
+        assert_eq!(app.top_menu, TopMenuMode::Project);
+        let project_menu = layout_project_menu(bar.project, Vec2::new(1280.0, 800.0), Lang::En);
+        let reset_point = project_menu
+            .buttons
+            .iter()
+            .find(|button| button.action == TopMenuAction::ResetLayout)
+            .map(|button| button.rect.center())
+            .unwrap();
+        click_at(&mut app, &mut input, reset_point, [1280, 800]);
+        assert_eq!(app.top_menu, TopMenuMode::Closed);
+        assert!(app.model.dock.layout().is_open(Panel::Inspector.id()));
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // Ctrl+F opens the palette and Escape closes it without quitting.
+        let snapshot = InputState::new().update([
+            InputEvent::Key {
+                code: KEY_CTRL_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: 70,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        app.update(0.016, &snapshot, [1280, 800]);
+        assert_eq!(app.top_menu, TopMenuMode::Search);
+        assert!(app.model.global_search_active);
+        let snapshot = InputState::new().update([InputEvent::Key {
+            code: 256,
+            state: ButtonState::Pressed,
+        }]);
+        app.update(0.016, &snapshot, [1280, 800]);
+        assert_eq!(app.top_menu, TopMenuMode::Closed);
+        assert!(!app.model.global_search_active);
+        assert!(!app.model.quit);
+    }
+
+    #[test]
+    fn ellipsis_truncates_long_project_and_viewport_chrome_stays_inside() {
+        let mut app = new_app();
+        app.model.project_path = std::env::temp_dir()
+            .join("очень_длинное_название_проекта_редактора_3tone_workbench_redesign.json");
+        app.model.dirty = true;
+        app.update(0.016, &InputSnapshot::default(), [1024, 640]);
+        assert!(app.ui.draw_list().validate().is_ok());
+        let layout = layout_top_bar(1024.0, Lang::Ru);
+        assert!(layout.project.width() > 0.0);
+        let label = top_bar_project_label(&app.model, Lang::Ru);
+        let fitted = fit_text_with_ellipsis(&label, layout.project.width() - 2.0, 11.0);
+        assert!(fitted.ends_with('…'));
+        assert!(approx_text_width(&fitted, 11.0) <= layout.project.width() - 2.0 + 0.01);
+        assert_eq!(
+            fit_text_with_ellipsis("abcdef", 11.0 * 0.56 * 4.0, 11.0),
+            "abc…"
+        );
+        for content_rect in [
+            Rect::new(Vec2::new(100.0, 100.0), Vec2::new(360.0, 220.0)).unwrap(),
+            Rect::new(Vec2::new(0.0, 0.0), Vec2::new(735.0, 544.0)).unwrap(),
+        ] {
+            let chrome = layout_viewport_chrome(
+                content_rect,
+                Lang::Ru,
+                "Показать локацию",
+                TransformSpace::World,
+            );
+            let mut rects: Vec<Rect> = Vec::new();
+            if let Some(rect) = chrome.scene_bar {
+                assert!(content_rect.contains_rect(rect));
+                rects.push(rect);
+            }
+            if let Some(rect) = chrome.location_toggle {
+                assert!(content_rect.contains_rect(rect));
+                rects.push(rect);
+            }
+            for tool in &chrome.tools {
+                assert!(content_rect.contains_rect(tool.rect));
+                rects.push(tool.rect);
+            }
+            for (index, rect) in rects.iter().enumerate() {
+                for other in rects.iter().skip(index + 1) {
+                    assert!(!rect.intersects(*other));
+                }
+            }
+        }
+        // Very narrow panels hide overlay controls instead of clipping.
+        let tiny = Rect::new(Vec2::new(0.0, 0.0), Vec2::new(70.0, 40.0)).unwrap();
+        let chrome =
+            layout_viewport_chrome(tiny, Lang::Ru, "Показать локацию", TransformSpace::World);
+        assert!(chrome.scene_bar.is_none());
+        assert!(chrome.location_toggle.is_none());
+        assert!(chrome.tools.is_empty());
+    }
+
+    #[test]
+    fn bottom_tool_dock_click_collapses_expands_and_all_workspace_inspectors_draw() {
+        let mut app = new_app();
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let mut input = InputState::new();
+        let (collapse_rect, collapsed) =
+            bottom_control_rect(app.model.dock.layout(), app.dock_viewport, false).unwrap();
+        assert!(!collapsed);
+        click_at(&mut app, &mut input, collapse_rect.center(), [1280, 800]);
+        assert!(app.model.bottom_collapsed);
+        for panel in Panel::BOTTOM_TABS {
+            assert!(!app.model.dock.layout().is_open(panel.id()));
+        }
+        assert!(app.ui.draw_list().validate().is_ok());
+        let (expand_rect, collapsed) = bottom_control_rect(
+            app.model.dock.layout(),
+            app.dock_viewport,
+            app.model.bottom_collapsed,
+        )
+        .unwrap();
+        assert!(collapsed);
+        click_at(&mut app, &mut input, expand_rect.center(), [1280, 800]);
+        assert!(!app.model.bottom_collapsed);
+        for panel in Panel::BOTTOM_TABS {
+            assert!(app.model.dock.layout().is_open(panel.id()));
+        }
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // Every workspace inspector context renders at both reference sizes.
+        for size in [[1024_u32, 640], [1280, 800]] {
+            for workspace in Workspace::ALL {
+                let _ = app.model.switch_workspace(workspace);
+                app.update(0.016, &InputSnapshot::default(), size);
+                assert!(
+                    app.ui.draw_list().validate().is_ok(),
+                    "draw invalid for {workspace:?} at {size:?}"
+                );
+                assert!(!app.ui.draw_list().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn resize_1280_to_1024_recomputes_geometry_top_bar_and_all_workspaces() {
+        let mut app = new_app();
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let wide_viewport = app.find_panel_content(Panel::Viewport).unwrap();
+        // Live resize down to 1024x640 must fit top bar, 3-column workbench and
+        // status bar without stale 1280x800 coordinates.
+        app.update(0.016, &InputSnapshot::default(), [1024, 640]);
+        let bar = layout_top_bar(1024.0, Lang::Ru);
+        assert!(bar.brand.width() > 0.0);
+        assert!(bar.project.width() > 0.0);
+        assert!(bar.save.width() > 0.0 && bar.search.width() > 0.0 && bar.commands.width() > 0.0);
+        assert!(bar.workspaces.iter().all(|rect| rect.width() > 0.0));
+        assert!(bar.workspaces.iter().all(|rect| rect.max.x <= 1024.01));
+        assert!(app.dock_viewport.min.y >= TOOLBAR_HEIGHT);
+        assert!(app.dock_viewport.max.y <= 640.0 - STATUS_HEIGHT + 0.01);
+        let outliner = app.find_panel_content(Panel::Outliner).unwrap();
+        let viewport = app.find_panel_content(Panel::Viewport).unwrap();
+        let inspector = app.find_panel_content(Panel::Inspector).unwrap();
+        assert!(outliner.width() >= 185.0);
+        assert!(viewport.width() >= 1024.0 * 0.55 - 0.01);
+        assert!(inspector.width() >= 245.0 && inspector.width() <= 310.0);
+        assert!(viewport.width() < wide_viewport.width());
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let restored_viewport = app.find_panel_content(Panel::Viewport).unwrap();
+        assert!(restored_viewport.width() >= 1280.0 * 0.55 - 0.01);
+        assert!(restored_viewport.width() > viewport.width());
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        for size in [[1024_u32, 640], [1280, 800]] {
+            for workspace in Workspace::ALL {
+                let _ = app.model.switch_workspace(workspace);
+                app.update(0.016, &InputSnapshot::default(), size);
+                assert!(app.ui.draw_list().validate().is_ok());
+                let placements = app.model.dock.layout().layout(app.dock_viewport).unwrap();
+                assert!(!placements.is_empty());
+                for (index, placement) in placements.iter().enumerate() {
+                    assert!(placement.rect.width() > 1.0 && placement.rect.height() > 1.0);
+                    assert!(
+                        app.dock_viewport.contains_rect(placement.rect),
+                        "{workspace:?} {size:?}: {placement:?} outside {:?}",
+                        app.dock_viewport
+                    );
+                    for other in placements.iter().skip(index + 1) {
+                        let overlap = placement.rect.intersection(other.rect);
+                        assert!(overlap
+                            .map_or(true, |hit| { hit.width() <= 0.01 || hit.height() <= 0.01 }));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rigging_weight_and_top_labels_fit_without_ellipsis() {
+        let s = Lang::Ru.s();
+        let top_labels = [
+            s.rigging_add_joint,
+            s.rigging_add_chain,
+            s.rigging_validate,
+            s.rigging_synthetic,
+            s.rigging_native,
+        ];
+        let weight_labels = [
+            s.rigging_assign,
+            s.rigging_paint,
+            s.rigging_normalize,
+            s.rigging_auto_weights,
+            s.rigging_clear_weights,
+        ];
+        for size in [[1024_u32, 640], [1280, 800]] {
+            let mut app = new_app();
+            let _ = app.model.switch_workspace(Workspace::Rigging);
+            app.update(0.016, &InputSnapshot::default(), size);
+            let content = app.find_panel_content(Panel::Rigging).unwrap();
+            assert!(content.width() >= 320.0);
+            let x = content.min.x + 8.0;
+            let right = (content.max.x - 8.0).max(x);
+            let top = layout_rigging_top_buttons(content.min.y + 22.0, content, Lang::Ru).0;
+            for (label, rect) in top_labels.iter().zip(top.iter()) {
+                let fitted = fit_text_wide(label, (rect.width() - 4.0).max(0.0), 11.0);
+                assert_eq!(fitted, *label, "top label truncated: {label} in {rect:?}");
+            }
+            let (weights, _) = layout_button_flow(
+                &weight_labels,
+                x,
+                content.min.y + 160.0,
+                right,
+                content,
+                11.0,
+                16.0,
+                64.0,
+                20.0,
+            );
+            for (label, rect) in weight_labels.iter().zip(weights.iter()) {
+                let fitted = fit_text_wide(label, (rect.width() - 4.0).max(0.0), 11.0);
+                assert_eq!(
+                    fitted, *label,
+                    "weight label truncated: {label} in {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outliner_ellipsis_and_repeated_selection_logging() {
+        let mut app = new_app();
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let mut input = InputState::new();
+        let outliner = app.find_panel_content(Panel::Outliner).unwrap();
+        let list = outliner_list_rect(outliner);
+        let row_point = Vec2::new(list.min.x + 40.0, list.min.y + OUTLINER_GROUP_HEIGHT + 10.0);
+        click_at(&mut app, &mut input, row_point, [1280, 800]);
+        let count_selection_logs = |app: &EditorApp| {
+            app.model
+                .console
+                .entries()
+                .filter(|entry| entry.text.contains("выбрано:"))
+                .count()
+        };
+        assert_eq!(count_selection_logs(&app), 1);
+        // Repeat click on the already selected row and resizes must not spam logs.
+        click_at(&mut app, &mut input, row_point, [1280, 800]);
+        assert_eq!(count_selection_logs(&app), 1);
+        app.update(0.016, &InputSnapshot::default(), [1024, 640]);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        assert_eq!(count_selection_logs(&app), 1);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        let long = "очень_длинный_идентификатор_объекта_локации_для_проверки_обрезки";
+        let fitted = fit_text_wide(long, 120.0, 10.5);
+        assert!(fitted.ends_with('…'));
+        assert!(text_width_est(&fitted, 10.5) <= 120.0 + 0.01);
+        if let Some(scene) = app.model.location.scene.as_mut() {
+            if let Some(object) = scene.objects.first_mut() {
+                object.id = long.to_string();
+            }
+        }
+        let _ = app.model.switch_workspace(Workspace::Location);
+        app.update(0.016, &InputSnapshot::default(), [1024, 640]);
+        assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    fn install_app_synthetic_scene(app: &mut EditorApp) {
+        use threetone::environment_kit::{KitParams, SceneLayer};
+        let object = threetone::native_scene::NativeObject {
+            id: "app_crate".to_string(),
+            module: threetone::environment_kit::KitModuleId::ArdenCrate,
+            material: None,
+            transform: threetone::ga::Motor::translation(0.0, 0.0, 0.0).unwrap(),
+            layer: SceneLayer::Props,
+            collider: None,
+            params: KitParams {
+                seed: 7,
+                scale: 1.0,
+                variant: 0,
+                moss: 0.0,
+                glow: 1.0,
+            },
+        };
+        let scene = threetone::native_scene::NativeScene {
+            name: "App synthetic".to_string(),
+            seed: 1,
+            materials: Vec::new(),
+            objects: vec![object],
+            lights: Vec::new(),
+            particles: Vec::new(),
+            terrain: None,
+            sky: None,
+            lighting: None,
+            waters: Vec::new(),
+            dynamics: Vec::new(),
+        };
+        app.model.location.scene = Some(scene);
+        app.model.location.selected = 0;
+        app.model.location.revision = app.model.location.revision.wrapping_add(1).max(1);
+        app.model.selection = SceneSelection::None;
+        app.model.viewport.yaw = 0.0;
+        app.model.viewport.pitch = 0.0;
+        app.model.viewport.distance = 6.0;
+        app.model.viewport.target = [0.0, 0.0, 0.0];
+    }
+
+    fn press_key(app: &mut EditorApp, code: i32, size: [u32; 2]) {
+        let snapshot = InputState::new().update([InputEvent::Key {
+            code,
+            state: ButtonState::Pressed,
+        }]);
+        app.update(0.016, &snapshot, size);
+    }
+
+    #[test]
+    fn viewport_direct_manipulation_pick_shortcuts_and_drag_cancel_work_through_app() {
+        let mut app = new_app();
+        install_app_synthetic_scene(&mut app);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let viewport = app.find_panel_content(Panel::Viewport).unwrap();
+        let projector = ViewProjector::new(viewport, &app.model.viewport).unwrap();
+        let target = projector.project([0.0, 0.0, 0.0]).unwrap().screen;
+        assert!(viewport.contains(target));
+        let mut input = InputState::new();
+        let yaw_before = app.model.viewport.yaw;
+        click_at(&mut app, &mut input, target, [1280, 800]);
+        assert_eq!(app.model.selection, SceneSelection::LocationObject(0));
+        assert_eq!(app.model.selected_location_index(), Some(0));
+        assert_eq!(app.model.viewport.yaw, yaw_before, "LMB must not orbit");
+        assert!(app.ui.draw_list().validate().is_ok());
+        // Hover highlight is tracked without changing selection.
+        let hover_snapshot = InputState::new().update([InputEvent::Cursor {
+            x: f64::from(target.x),
+            y: f64::from(target.y),
+        }]);
+        app.update(0.016, &hover_snapshot, [1280, 800]);
+        assert_eq!(app.model.hovered_object(), Some(0));
+
+        // Q/W/E/R tool shortcuts and L local/global toggle.
+        press_key(&mut app, 87, [1280, 800]);
+        assert_eq!(app.model.viewport_tool, ViewportTool::Move);
+        press_key(&mut app, 69, [1280, 800]);
+        assert_eq!(app.model.viewport_tool, ViewportTool::Rotate);
+        press_key(&mut app, 82, [1280, 800]);
+        assert_eq!(app.model.viewport_tool, ViewportTool::Scale);
+        press_key(&mut app, 81, [1280, 800]);
+        assert_eq!(app.model.viewport_tool, ViewportTool::Select);
+        press_key(&mut app, 76, [1280, 800]);
+        assert_eq!(app.model.transform_space, TransformSpace::Local);
+        press_key(&mut app, 76, [1280, 800]);
+        assert_eq!(app.model.transform_space, TransformSpace::World);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        // App-level LMB gizmo drag updates live and Escape restores state.
+        press_key(&mut app, 87, [1280, 800]);
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let viewport = app.find_panel_content(Panel::Viewport).unwrap();
+        let frame = app.model.selected_gizmo_frame(viewport).unwrap();
+        let tip = frame.axis_tips[GizmoAxis::X.index()];
+        let (screen_axis, _) = frame.axis_screen(GizmoAxis::X).unwrap();
+        let press = InputState::new().update([
+            InputEvent::Cursor {
+                x: f64::from(tip.x),
+                y: f64::from(tip.y),
+            },
+            InputEvent::MouseButton {
+                code: MOUSE_LEFT,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        app.update(0.016, &press, [1280, 800]);
+        assert!(app.model.viewport_drag_active());
+        let moved_point = tip + screen_axis * 90.0;
+        let moved = InputState::new().update([InputEvent::Cursor {
+            x: f64::from(moved_point.x),
+            y: f64::from(moved_point.y),
+        }]);
+        app.update(0.016, &moved, [1280, 800]);
+        let live_position = app.model.selection_transform().unwrap().position;
+        assert!(live_position[0] > 0.0);
+        assert!(app.ui.draw_list().validate().is_ok());
+        let escape = InputState::new().update([InputEvent::Key {
+            code: KEY_ESCAPE,
+            state: ButtonState::Pressed,
+        }]);
+        app.update(0.016, &escape, [1280, 800]);
+        assert!(!app.model.quit);
+        assert!(!app.model.viewport_drag_active());
+        let restored = app.model.selection_transform().unwrap().position;
+        assert!(restored[0].abs() < 1.0e-5);
+        assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    #[test]
+    fn inspector_transform_steppers_edit_selected_object_and_sync() {
+        let mut app = new_app();
+        install_app_synthetic_scene(&mut app);
+        assert!(app
+            .model
+            .select_scene_selection(SceneSelection::LocationObject(0)));
+        app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+        let content = app.find_panel_content(Panel::Inspector).unwrap();
+        let row_base = content.min.y + 8.0 + 12.5 * 1.38 + 2.0 + 19.0;
+        let right = content.max.x - 10.0;
+        let plus = |row: usize| Vec2::new(right - 10.0, row_base + row as f32 * 21.0 + 9.0);
+        let minus = |row: usize| Vec2::new(right - 32.0, row_base + row as f32 * 21.0 + 9.0);
+        let mut input = InputState::new();
+        let before = app.model.selection_transform().unwrap();
+        // Row 0: position X (+0.25); row 3: rotation X (+15 deg);
+        // row 6: uniform scale (+0.05).
+        click_at(&mut app, &mut input, plus(0), [1280, 800]);
+        let after_pos = app.model.selection_transform().unwrap();
+        assert!((after_pos.position[0] - before.position[0] - 0.25).abs() < 1.0e-4);
+        click_at(&mut app, &mut input, plus(3), [1280, 800]);
+        let after_rot = app.model.selection_transform().unwrap();
+        assert!((after_rot.rotation_deg[0] - before.rotation_deg[0] - 15.0).abs() < 0.2);
+        click_at(&mut app, &mut input, plus(6), [1280, 800]);
+        let after_scale = app.model.selection_transform().unwrap();
+        assert!((after_scale.scale[0] - before.scale[0] - 0.05).abs() < 1.0e-4);
+        assert_eq!(app.model.history_undo_depth(), 3);
+        assert_eq!(app.model.selected_location_index(), Some(0));
+        assert!(app
+            .model
+            .outliner_entries(Lang::Ru)
+            .iter()
+            .any(|entry| entry.kind == OutlinerEntryKind::LocationObject(0) && entry.selected));
+        click_at(&mut app, &mut input, minus(0), [1280, 800]);
+        let after_minus = app.model.selection_transform().unwrap();
+        assert!((after_minus.position[0] - before.position[0]).abs() < 1.0e-4);
+        assert_eq!(app.model.history_undo_depth(), 4);
+        assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    #[test]
+    fn viewport_direct_manipulation_chrome_and_overlays_fit_reference_sizes() {
+        let mut app = new_app();
+        for size in [[1024_u32, 640], [1280, 800]] {
+            let width = size[0] as f32;
+            let height = size[1] as f32;
+            app.update(0.016, &InputSnapshot::default(), size);
+            let content = app.find_panel_content(Panel::Viewport).unwrap();
+            for lang in [Lang::Ru, Lang::En] {
+                let s = lang.s();
+                let chrome = layout_viewport_chrome(
+                    content,
+                    lang,
+                    s.location_toggle_off,
+                    TransformSpace::World,
+                );
+                let scene_bar = chrome.scene_bar.expect("scene bar");
+                let toggle = chrome.location_toggle.expect("toggle");
+                let info = chrome.info_bar.expect("info bar");
+                let compass = chrome.compass.expect("compass");
+                assert!(chrome.tools.len() >= 6, "tools must stay visible");
+                let mut rects = vec![scene_bar, toggle, info, compass];
+                rects.extend(chrome.tools.iter().map(|button| button.rect));
+                for rect in &rects {
+                    assert!(
+                        content.contains_rect(*rect),
+                        "{lang:?} {size:?}: {rect:?} outside {content:?}"
+                    );
+                }
+                assert_rects_do_not_overlap(&rects, "viewport chrome");
+                assert!(scene_bar.min.y < info.min.y);
+                assert!(toggle.min.y < compass.min.y);
+                assert!(info.max.x <= compass.min.x + 0.01);
+            }
+            // All manipulation tools + selection draw cleanly at both sizes.
+            install_app_synthetic_scene(&mut app);
+            app.model
+                .select_scene_selection(SceneSelection::LocationObject(0));
+            for tool in ViewportTool::ALL {
+                app.model.set_viewport_tool(tool);
+                app.update(0.016, &InputSnapshot::default(), size);
+                assert!(app.ui.draw_list().validate().is_ok());
+            }
+            assert!(width >= 1024.0 && height >= 640.0);
+            assert!(app.model.workspace == Workspace::World);
+        }
     }
 }

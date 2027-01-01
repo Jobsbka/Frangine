@@ -2579,6 +2579,90 @@ mod tests {
         assert!(b.position_feet[1].abs() < 0.5);
     }
 
+    // Benchmark-smoke test (hash/fold, no Instant)
+    #[test]
+    fn character_controller_benchmark_smoke_hash_fold() {
+        let world = world_with_floor();
+        let filter = CollisionFilter::physics_world();
+        let mut hash_accumulator: u32 = 0;
+
+        for preset_kind in [CharacterPreset::Knight, CharacterPreset::Kitten] {
+            let config = match preset_kind {
+                CharacterPreset::Knight | CharacterPreset::Custom => CharacterConfig::knight(),
+                CharacterPreset::Kitten => CharacterConfig::kitten(),
+            };
+            let mut controller = CharacterController::new(config, v3(0.0, 0.0, 0.0)).unwrap();
+
+            for step in 0..100 {
+                let input = CharacterInput {
+                    move_axis: v3((step as f32 * 0.1).sin(), 0.0, (step as f32 * 0.1).cos()),
+                    jump_pressed: step % 25 == 0,
+                    sprint: step % 2 == 0,
+                    ..Default::default()
+                };
+                let dt = 1.0 / 60.0;
+                let _ = controller.update(dt, input, &world, filter);
+
+                let pos = controller.state().position_feet;
+                let vel = controller.state().velocity;
+                let bits_pos = pos[0].to_bits() ^ pos[1].to_bits() ^ pos[2].to_bits();
+                let bits_vel = vel[0].to_bits() ^ vel[1].to_bits() ^ vel[2].to_bits();
+                hash_accumulator = hash_accumulator.wrapping_add(bits_pos ^ bits_vel);
+            }
+        }
+        assert_ne!(hash_accumulator, 0);
+    }
+
+    #[test]
+    fn boundary_and_edge_inputs_validation() {
+        // NaN/Inf inputs
+        let mut c = CharacterController::new(CharacterConfig::knight(), v3(0.0, 0.0, 0.0)).unwrap();
+        let world = world_with_floor();
+        let filter = CollisionFilter::physics_world();
+
+        let nan_input = CharacterInput {
+            move_axis: v3(f32::NAN, 0.0, 0.0),
+            ..Default::default()
+        };
+        assert!(c.update(1.0 / 60.0, nan_input, &world, filter).is_err());
+
+        let inf_input = CharacterInput {
+            move_axis: v3(0.0, 0.0, f32::INFINITY),
+            desired_facing: Some(v3(f32::NEG_INFINITY, 0.0, 0.0)),
+            ..Default::default()
+        };
+        assert!(c.update(1.0 / 60.0, inf_input, &world, filter).is_err());
+
+        // Invalid dt extremes
+        assert!(c
+            .update(0.0, CharacterInput::default(), &world, filter)
+            .is_err());
+        assert!(c
+            .update(-0.1, CharacterInput::default(), &world, filter)
+            .is_err());
+        assert!(c
+            .update(1.5, CharacterInput::default(), &world, filter)
+            .is_err());
+        assert!(c
+            .update(f32::NAN, CharacterInput::default(), &world, filter)
+            .is_err());
+
+        // Invalid platform motion
+        let bad_pm = PlatformMotion {
+            linear_velocity: v3(f32::NAN, 0.0, 0.0),
+            ..Default::default()
+        };
+        assert!(c
+            .update_with_platform(
+                1.0 / 60.0,
+                CharacterInput::default(),
+                &world,
+                filter,
+                bad_pm
+            )
+            .is_err());
+    }
+
     #[test]
     fn ledge_climb_probe_finds_walkable_ledge() {
         let mut world = world_with_floor();

@@ -8,7 +8,12 @@
 use std::fmt;
 
 const MAX_DEPTH: usize = 128;
+/// Maximum accepted input size in bytes.
 const MAX_LENGTH: usize = 512 * 1024 * 1024;
+/// Maximum number of elements in a single array or object.
+const MAX_CONTAINER_LEN: usize = 1_000_000;
+/// Maximum serialized output size in bytes.
+const MAX_OUTPUT_LENGTH: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 /// Dependency-free JSON value with insertion-ordered object entries.
@@ -42,6 +47,9 @@ impl Value {
         let key = key.into();
         if entries.iter().any(|(existing, _)| existing == &key) {
             return Err(JsonError::DuplicateKey);
+        }
+        if entries.len() >= MAX_CONTAINER_LEN {
+            return Err(JsonError::LengthLimit);
         }
         entries.push((key, value));
         Ok(())
@@ -81,10 +89,18 @@ impl Value {
     /// Return a non-negative integral number as `u64` when exactly representable.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(value)
-                if *value >= 0.0 && *value <= u64::MAX as f64 && value.fract() == 0.0 =>
-            {
-                Some(*value as u64)
+            Self::Number(value) if value.is_finite() && *value >= 0.0 && value.fract() == 0.0 => {
+                // 2^64 is the first integer not representable as u64.
+                let upper_exclusive = 18_446_744_073_709_551_616.0_f64;
+                if *value >= upper_exclusive {
+                    return None;
+                }
+                let converted = *value as u64;
+                if (converted as f64) == *value {
+                    Some(converted)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -228,14 +244,20 @@ pub fn parse(input: &str) -> Result<Value, JsonError> {
 /// Serialize a JSON value to compact text.
 pub fn to_string(value: &Value) -> Result<String, JsonError> {
     let mut output = String::new();
-    write_value(value, &mut output)?;
+    write_value(value, &mut output, 0)?;
+    if output.len() > MAX_OUTPUT_LENGTH {
+        return Err(JsonError::LengthLimit);
+    }
     Ok(output)
 }
 
 /// Serialize a JSON value to indented text.
 pub fn to_string_pretty(value: &Value) -> Result<String, JsonError> {
     let mut output = String::new();
-    write_pretty(value, 0, &mut output)?;
+    write_pretty(value, 0, &mut output, 0)?;
+    if output.len() > MAX_OUTPUT_LENGTH {
+        return Err(JsonError::LengthLimit);
+    }
     Ok(output)
 }
 
@@ -303,12 +325,13 @@ impl Parser<'_> {
     }
 
     fn expect(&mut self, token: &[u8]) -> Result<(), JsonError> {
-        if self.bytes[self.position..].starts_with(token) {
-            self.position += token.len();
+        let end = self.position.saturating_add(token.len());
+        if self.bytes.get(self.position..end) == Some(token) {
+            self.position = end;
             Ok(())
         } else {
             Err(JsonError::UnexpectedCharacter {
-                position: self.position,
+                position: self.position.min(self.bytes.len()),
             })
         }
     }
@@ -468,7 +491,7 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             values.push(self.parse_value(depth)?);
-            if values.len() > MAX_LENGTH {
+            if values.len() > MAX_CONTAINER_LEN {
                 return Err(JsonError::LengthLimit);
             }
             self.skip_whitespace();
@@ -516,7 +539,7 @@ impl Parser<'_> {
                 return Err(JsonError::DuplicateKey);
             }
             entries.push((key, value));
-            if entries.len() > MAX_LENGTH {
+            if entries.len() > MAX_CONTAINER_LEN {
                 return Err(JsonError::LengthLimit);
             }
             self.skip_whitespace();
@@ -536,7 +559,17 @@ impl Parser<'_> {
     }
 }
 
-fn write_value(value: &Value, output: &mut String) -> Result<(), JsonError> {
+fn check_output_limit(output: &str) -> Result<(), JsonError> {
+    if output.len() > MAX_OUTPUT_LENGTH {
+        return Err(JsonError::LengthLimit);
+    }
+    Ok(())
+}
+
+fn write_value(value: &Value, output: &mut String, depth: usize) -> Result<(), JsonError> {
+    if depth > MAX_DEPTH {
+        return Err(JsonError::DepthLimit);
+    }
     match value {
         Value::Null => output.push_str("null"),
         Value::Bool(true) => output.push_str("true"),
@@ -545,16 +578,18 @@ fn write_value(value: &Value, output: &mut String) -> Result<(), JsonError> {
             if !number.is_finite() {
                 return Err(JsonError::NonFinite);
             }
-            output.push_str(&number.to_string());
+            let rendered = number.to_string();
+            output.push_str(&rendered);
         }
-        Value::String(text) => write_string(text, output),
+        Value::String(text) => write_string(text, output)?,
         Value::Array(values) => {
             output.push('[');
             for (index, value) in values.iter().enumerate() {
                 if index != 0 {
                     output.push(',');
                 }
-                write_value(value, output)?;
+                write_value(value, output, depth + 1)?;
+                check_output_limit(output)?;
             }
             output.push(']');
         }
@@ -564,28 +599,39 @@ fn write_value(value: &Value, output: &mut String) -> Result<(), JsonError> {
                 if index != 0 {
                     output.push(',');
                 }
-                write_string(key, output);
+                write_string(key, output)?;
                 output.push(':');
-                write_value(value, output)?;
+                write_value(value, output, depth + 1)?;
+                check_output_limit(output)?;
             }
             output.push('}');
         }
     }
+    check_output_limit(output)?;
     Ok(())
 }
 
-fn write_pretty(value: &Value, indent: usize, output: &mut String) -> Result<(), JsonError> {
+fn write_pretty(
+    value: &Value,
+    indent: usize,
+    output: &mut String,
+    depth: usize,
+) -> Result<(), JsonError> {
+    if depth > MAX_DEPTH {
+        return Err(JsonError::DepthLimit);
+    }
     match value {
         Value::Array(values) if values.is_empty() => output.push_str("[]"),
         Value::Array(values) => {
             output.push_str("[\n");
             for (index, value) in values.iter().enumerate() {
                 output.push_str(&"    ".repeat(indent + 1));
-                write_pretty(value, indent + 1, output)?;
+                write_pretty(value, indent + 1, output, depth + 1)?;
                 if index + 1 != values.len() {
                     output.push(',');
                 }
                 output.push('\n');
+                check_output_limit(output)?;
             }
             output.push_str(&"    ".repeat(indent));
             output.push(']');
@@ -595,23 +641,25 @@ fn write_pretty(value: &Value, indent: usize, output: &mut String) -> Result<(),
             output.push_str("{\n");
             for (index, (key, value)) in entries.iter().enumerate() {
                 output.push_str(&"    ".repeat(indent + 1));
-                write_string(key, output);
+                write_string(key, output)?;
                 output.push_str(": ");
-                write_pretty(value, indent + 1, output)?;
+                write_pretty(value, indent + 1, output, depth + 1)?;
                 if index + 1 != entries.len() {
                     output.push(',');
                 }
                 output.push('\n');
+                check_output_limit(output)?;
             }
             output.push_str(&"    ".repeat(indent));
             output.push('}');
         }
-        other => write_value(other, output)?,
+        other => write_value(other, output, depth)?,
     }
+    check_output_limit(output)?;
     Ok(())
 }
 
-fn write_string(text: &str, output: &mut String) {
+fn write_string(text: &str, output: &mut String) -> Result<(), JsonError> {
     output.push('"');
     for ch in text.chars() {
         match ch {
@@ -628,8 +676,13 @@ fn write_string(text: &str, output: &mut String) {
             }
             c => output.push(c),
         }
+        if output.len() > MAX_OUTPUT_LENGTH {
+            return Err(JsonError::LengthLimit);
+        }
     }
     output.push('"');
+    check_output_limit(output)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -685,5 +738,182 @@ mod tests {
             "]".repeat(MAX_DEPTH + 2)
         );
         assert_eq!(parse(&deep), Err(JsonError::DepthLimit));
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_and_bad_numbers() {
+        assert_eq!(parse(r#"{"a":1,"a":2}"#), Err(JsonError::DuplicateKey));
+        // Leading zero is rejected (parser consumes "0" then sees trailing "1").
+        assert!(parse("01").is_err());
+        assert!(matches!(parse("-"), Err(JsonError::InvalidNumber { .. })));
+        assert!(matches!(parse("1e"), Err(JsonError::InvalidNumber { .. })));
+        assert!(matches!(parse("1."), Err(JsonError::InvalidNumber { .. })));
+        assert!(matches!(
+            parse("1e99999999999999999999"),
+            Err(JsonError::NonFinite)
+        ));
+        assert!(matches!(
+            parse("-1e99999999999999999999"),
+            Err(JsonError::NonFinite)
+        ));
+        assert!(parse("0").is_ok());
+        assert!(parse("-0").is_ok());
+        assert!(parse("1e2").is_ok());
+        assert!(parse("1.25E-2").is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_strings_and_unicode() {
+        assert!(matches!(
+            parse("\"\\x\""),
+            Err(JsonError::InvalidEscape { .. })
+        ));
+        assert!(matches!(
+            parse("\"\\uD800\""),
+            Err(JsonError::InvalidUnicode { .. })
+        ));
+        assert!(matches!(
+            parse("\"\\uD800\\u0041\""),
+            Err(JsonError::InvalidUnicode { .. })
+        ));
+        assert!(matches!(
+            parse("\"\\uDC00\\uD800\""),
+            Err(JsonError::InvalidUnicode { .. })
+        ));
+        assert!(matches!(
+            parse("\"\u{0001}\""),
+            Err(JsonError::UnexpectedCharacter { .. })
+        ));
+        assert_eq!(parse("\"unterminated"), Err(JsonError::UnterminatedString));
+    }
+
+    #[test]
+    fn rejects_trailing_and_structural_errors() {
+        assert_eq!(parse("{\"a\":1} trailing"), Err(JsonError::TrailingData));
+        assert!(matches!(
+            parse("[1,2,]"),
+            Err(JsonError::UnexpectedCharacter { .. })
+        ));
+        assert!(matches!(
+            parse("{\"a\" 1}"),
+            Err(JsonError::UnexpectedCharacter { .. })
+        ));
+        assert!(matches!(
+            parse("{1:2}"),
+            Err(JsonError::UnexpectedCharacter { .. })
+        ));
+    }
+
+    #[test]
+    fn value_api_validates_types_and_duplicates() {
+        let mut object = Value::object();
+        object.insert("a", Value::Bool(true)).unwrap();
+        assert_eq!(
+            object.insert("a", Value::Bool(false)),
+            Err(JsonError::DuplicateKey)
+        );
+        let mut not_object = Value::Array(Vec::new());
+        assert_eq!(not_object.insert("a", Value::Null), Err(JsonError::Type));
+        assert_eq!(Value::number(f64::NAN), Err(JsonError::NonFinite));
+        assert_eq!(Value::number(f64::INFINITY), Err(JsonError::NonFinite));
+        assert_eq!(Value::number(f64::NEG_INFINITY), Err(JsonError::NonFinite));
+
+        let object = parse(r#"{"name":"ok","n":42}"#).unwrap();
+        assert_eq!(object.get("name").and_then(Value::as_str), Some("ok"));
+        assert_eq!(object.get("n").and_then(Value::as_u64), Some(42));
+        assert_eq!(object.get("missing"), None);
+
+        let taken = object.clone().take("name").unwrap();
+        assert_eq!(taken, Value::string("ok"));
+        assert_eq!(
+            object.take("missing"),
+            Err(JsonError::MissingField("missing".into()))
+        );
+        assert_eq!(Value::Null.take("x"), Err(JsonError::Type));
+    }
+
+    #[test]
+    fn as_u64_rejects_imprecise_or_out_of_range_numbers() {
+        assert_eq!(Value::Number(0.0).as_u64(), Some(0));
+        assert_eq!(Value::Number(-1.0).as_u64(), None);
+        assert_eq!(Value::Number(1.5).as_u64(), None);
+        // u64::MAX rounds to 2^64 as f64 and must not be accepted as an exact u64.
+        assert_eq!(Value::Number(u64::MAX as f64).as_u64(), None);
+        // 2^63 is exactly representable.
+        assert_eq!(
+            Value::Number(9_223_372_036_854_775_808_f64).as_u64(),
+            Some(9_223_372_036_854_775_808_u64)
+        );
+    }
+
+    #[test]
+    fn serialization_rejects_non_finite_and_deep_values() {
+        let mut bad = Value::object();
+        bad.insert("x", Value::Number(f64::NAN)).unwrap();
+        assert_eq!(to_string(&bad), Err(JsonError::NonFinite));
+
+        let mut deep = Value::Null;
+        for _ in 0..(MAX_DEPTH + 2) {
+            deep = Value::Array(vec![deep]);
+        }
+        assert_eq!(to_string(&deep), Err(JsonError::DepthLimit));
+        assert_eq!(to_string_pretty(&deep), Err(JsonError::DepthLimit));
+    }
+
+    #[test]
+    fn round_trip_preserves_escapes_and_order() {
+        let mut object = Value::object();
+        object
+            .insert("z", Value::string("line\n\"tab\"\t\\"))
+            .unwrap();
+        object
+            .insert("a", Value::Array(vec![Value::Null, Value::Bool(false)]))
+            .unwrap();
+        let compact = to_string(&object).unwrap();
+        let pretty = to_string_pretty(&object).unwrap();
+        let parsed_compact = parse(&compact).unwrap();
+        let parsed_pretty = parse(&pretty).unwrap();
+        assert_eq!(parsed_compact, object);
+        assert_eq!(parsed_pretty, object);
+        // Insertion order is preserved.
+        let keys: Vec<&str> = parsed_compact
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(keys, vec!["z", "a"]);
+    }
+
+    #[test]
+    fn benchmark_smoke_parse_and_serialize() {
+        let mut root = Value::object();
+        let mut items = Vec::new();
+        for index in 0..256u32 {
+            let mut item = Value::object();
+            item.insert("id", Value::Number(f64::from(index))).unwrap();
+            item.insert("name", Value::string(format!("item-{index}")))
+                .unwrap();
+            item.insert(
+                "flags",
+                Value::Array(vec![Value::Bool(index % 2 == 0), Value::Null]),
+            )
+            .unwrap();
+            items.push(item);
+        }
+        root.insert("items", Value::Array(items)).unwrap();
+        root.insert("ok", Value::Bool(true)).unwrap();
+
+        let mut checksum: u64 = 0;
+        for _ in 0..64 {
+            let text = to_string(&root).unwrap();
+            let parsed = parse(&text).unwrap();
+            checksum = checksum.wrapping_add(text.len() as u64);
+            checksum = checksum.wrapping_add(parsed.as_object().map_or(0, |v| v.len() as u64));
+        }
+        assert_eq!(
+            checksum,
+            64 * ((to_string(&root).unwrap().len() as u64) + 2)
+        );
     }
 }

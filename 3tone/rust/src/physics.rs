@@ -1440,6 +1440,8 @@ impl PhysicsWorld {
             if !v_is_finite(body.position) {
                 return Err(PhysicsError::NumericOverflow("position"));
             }
+            ensure_coordinate_vec3(body.position, "position")
+                .map_err(|_| PhysicsError::NumericOverflow("position"))?;
             body.orientation = q_integrate(body.orientation, body.angular_velocity, h)
                 .ok_or(PhysicsError::NumericOverflow("orientation"))?;
             body.clamp_velocities();
@@ -1460,12 +1462,12 @@ impl PhysicsWorld {
         jinsert(
             &mut document,
             "next_body_id",
-            jnum(self.next_body_id as f32, "next_body_id")?,
+            j_u64_id(self.next_body_id, "next_body_id")?,
         )?;
         jinsert(
             &mut document,
             "next_constraint_id",
-            jnum(self.next_constraint_id as f32, "next_constraint_id")?,
+            j_u64_id(self.next_constraint_id, "next_constraint_id")?,
         )?;
         let mut body_records = Vec::with_capacity(self.bodies.len());
         for (handle, body) in &self.bodies {
@@ -1559,7 +1561,7 @@ impl PhysicsWorld {
 }
 
 fn validate_next_id(next_id: u64, maximum_id: u64, kind: &'static str) -> Result<(), PhysicsError> {
-    if next_id == 0 || next_id > MAX_JSON_SAFE_INTEGER || next_id <= maximum_id {
+    if next_id == 0 || next_id >= MAX_JSON_SAFE_INTEGER || next_id <= maximum_id {
         return Err(PhysicsError::InvalidField(match kind {
             "body" => "next_body_id",
             _ => "next_constraint_id",
@@ -2169,6 +2171,13 @@ fn jnum(value: f32, field: &'static str) -> Result<json::Value, PhysicsError> {
     json::Value::number(f64::from(value)).map_err(|_| PhysicsError::NonFinite(field))
 }
 
+fn j_u64_id(value: u64, field: &'static str) -> Result<json::Value, PhysicsError> {
+    if value > MAX_JSON_SAFE_INTEGER {
+        return Err(PhysicsError::InvalidField(field));
+    }
+    json::Value::number(value as f64).map_err(|_| PhysicsError::NonFinite(field))
+}
+
 fn jinsert(
     object: &mut json::Value,
     key: &'static str,
@@ -2413,7 +2422,7 @@ fn shape_from_json(value: &json::Value) -> Result<Shape, PhysicsError> {
 
 fn body_to_json(handle: BodyHandle, body: &RigidBody) -> Result<json::Value, PhysicsError> {
     let mut object = json::Value::object();
-    jinsert(&mut object, "id", jnum(handle.get() as f32, "body.id")?)?;
+    jinsert(&mut object, "id", j_u64_id(handle.get(), "body.id")?)?;
     jinsert(&mut object, "shape", shape_to_json(body.shape)?)?;
     jinsert(
         &mut object,
@@ -2484,6 +2493,9 @@ fn body_from_json(value: &json::Value) -> Result<(BodyHandle, RigidBody), Physic
         "body",
     )?;
     let raw_id = json_u64(field(value, "id")?, "body.id")?;
+    if raw_id > MAX_JSON_SAFE_INTEGER {
+        return Err(PhysicsError::InvalidField("body.id"));
+    }
     let handle = BodyHandle::from_raw(raw_id).ok_or(PhysicsError::InvalidField("body.id"))?;
     let shape = shape_from_json(field(value, "shape")?)?;
     let motion_text = field(value, "motion")?
@@ -2512,11 +2524,7 @@ fn constraint_to_json(
     constraint: &Constraint,
 ) -> Result<json::Value, PhysicsError> {
     let mut object = json::Value::object();
-    jinsert(
-        &mut object,
-        "id",
-        jnum(handle.get() as f32, "constraint.id")?,
-    )?;
+    jinsert(&mut object, "id", j_u64_id(handle.get(), "constraint.id")?)?;
     let (kind_name, rest_length) = match constraint.kind {
         ConstraintKind::Distance { rest_length } => ("distance", rest_length),
         ConstraintKind::Hinge => ("hinge", 0.0),
@@ -2525,10 +2533,10 @@ fn constraint_to_json(
     jinsert(
         &mut object,
         "body_a",
-        jnum(constraint.body_a.get() as f32, "body_a")?,
+        j_u64_id(constraint.body_a.get(), "body_a")?,
     )?;
     let body_b = match constraint.body_b {
-        Some(handle) => jnum(handle.get() as f32, "body_b")?,
+        Some(handle) => j_u64_id(handle.get(), "body_b")?,
         None => json::Value::Null,
     };
     jinsert(&mut object, "body_b", body_b)?;
@@ -2571,6 +2579,9 @@ fn constraint_from_json(
         "constraint",
     )?;
     let raw_id = json_u64(field(value, "id")?, "constraint.id")?;
+    if raw_id > MAX_JSON_SAFE_INTEGER {
+        return Err(PhysicsError::InvalidField("constraint.id"));
+    }
     let handle =
         ConstraintHandle::from_raw(raw_id).ok_or(PhysicsError::InvalidField("constraint.id"))?;
     let kind_text = field(value, "kind")?
@@ -3688,9 +3699,11 @@ mod tests {
             handles.push(world.add_body(desc).unwrap());
         }
         let mut total_contacts = 0;
+        let mut checksum = 0_i64;
         for _ in 0..60 {
             let report = world.step_fixed().unwrap();
             total_contacts += report.contacts;
+            checksum = checksum.wrapping_add(report.contacts as i64);
         }
         assert!(total_contacts > 0);
         for handle in handles {
@@ -3699,6 +3712,169 @@ mod tests {
             assert!(v_is_finite(body.position()));
             assert!(v_is_finite(body.linear_velocity()));
             assert!(v_is_finite(body.angular_velocity()));
+            let quantized = (body.position()[1] * 1000.0) as i64;
+            checksum = checksum.wrapping_add(quantized);
         }
+        // Deterministic smoke checksum (no wall-clock); value is stable for this scenario.
+        assert_ne!(checksum, 0);
+    }
+
+    #[test]
+    fn json_round_trip_preserves_large_safe_integer_ids() {
+        // IDs above 2^24 lose precision in f32; serialization must preserve them as integer-safe f64.
+        let large_id: u64 = (1_u64 << 40) + 12345;
+        let large_constraint_id: u64 = (1_u64 << 40) + 999;
+        let json_text = format!(
+            concat!(
+                "{{\"version\":1,",
+                "\"config\":{{\"gravity\":[0,0,0],\"fixed_dt\":0.016666668,",
+                "\"substeps\":1,\"solver_iterations\":8,",
+                "\"ground_y\":null,\"contact_slop\":0.005,\"restitution_threshold\":0.5}},",
+                "\"next_body_id\":{},\"next_constraint_id\":{},",
+                "\"bodies\":[{{\"id\":{},\"shape\":{{\"type\":\"sphere\",\"radius\":0.5}},",
+                "\"motion\":\"dynamic\",\"position\":[0,1,0],\"orientation\":[0,0,0,1],",
+                "\"linear_velocity\":[0,0,0],\"angular_velocity\":[0,0,0],",
+                "\"mass\":1,\"restitution\":0.2,\"friction\":0.5,",
+                "\"linear_damping\":0,\"angular_damping\":0}}],",
+                "\"constraints\":[{{\"id\":{},\"kind\":\"hinge\",\"body_a\":{},\"body_b\":null,",
+                "\"anchor_a\":[0,0,0],\"anchor_b\":[0,2,0],\"rest_length\":0}}]}}"
+            ),
+            large_id + 1,
+            large_constraint_id + 1,
+            large_id,
+            large_constraint_id,
+            large_id
+        );
+        let world = PhysicsWorld::from_json(&json_text).unwrap();
+        let serialized = world.to_json().unwrap();
+        let restored = PhysicsWorld::from_json(&serialized).unwrap();
+        assert_eq!(restored, world);
+
+        let parsed = json::parse(&serialized).unwrap();
+        let bodies = parsed
+            .get("bodies")
+            .and_then(json::Value::as_array)
+            .unwrap();
+        let body_id = bodies[0].get("id").and_then(json::Value::as_u64).unwrap();
+        assert_eq!(body_id, large_id);
+        let constraints = parsed
+            .get("constraints")
+            .and_then(json::Value::as_array)
+            .unwrap();
+        let constraint_id = constraints[0]
+            .get("id")
+            .and_then(json::Value::as_u64)
+            .unwrap();
+        assert_eq!(constraint_id, large_constraint_id);
+        let next_body_id = parsed
+            .get("next_body_id")
+            .and_then(json::Value::as_u64)
+            .unwrap();
+        assert_eq!(next_body_id, large_id + 1);
+    }
+
+    #[test]
+    fn json_rejects_next_id_at_safe_integer_limit() {
+        let json_text = format!(
+            concat!(
+                "{{\"version\":1,",
+                "\"config\":{{\"gravity\":[0,0,0],\"fixed_dt\":0.016666668,",
+                "\"substeps\":1,\"solver_iterations\":8,",
+                "\"ground_y\":null,\"contact_slop\":0.005,\"restitution_threshold\":0.5}},",
+                "\"next_body_id\":{},\"next_constraint_id\":1,",
+                "\"bodies\":[],\"constraints\":[]}}"
+            ),
+            MAX_JSON_SAFE_INTEGER
+        );
+        assert_eq!(
+            PhysicsWorld::from_json(&json_text).unwrap_err(),
+            PhysicsError::InvalidField("next_body_id")
+        );
+    }
+
+    #[test]
+    fn step_rejects_position_overflow_transactionally() {
+        let mut world = PhysicsWorld::new(WorldConfig {
+            gravity: [0.0, 0.0, 0.0],
+            substeps: 1,
+            ..WorldConfig::default()
+        })
+        .unwrap();
+        let mut desc = BodyDesc::sphere(0.5, 1.0);
+        desc.position = [MAX_COORDINATE - 1.0, 0.0, 0.0];
+        desc.linear_velocity = [MAX_LINEAR_VELOCITY, 0.0, 0.0];
+        let body = world.add_body(desc).unwrap();
+        let snapshot = world.clone();
+        let mut saw_overflow = false;
+        for _ in 0..200 {
+            match world.step(1.0) {
+                Ok(_) => {}
+                Err(PhysicsError::NumericOverflow("position")) => {
+                    saw_overflow = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            saw_overflow,
+            "simulation should eventually exceed coordinate limit"
+        );
+        // World was mutated by successful steps before overflow; transactional guarantee is per-step.
+        // A failed step must not leave a partially-integrated state: compare against re-simulated prefix.
+        let mut replay = snapshot;
+        let mut replay_overflow = false;
+        for _ in 0..200 {
+            match replay.step(1.0) {
+                Ok(_) => {}
+                Err(PhysicsError::NumericOverflow("position")) => {
+                    replay_overflow = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected replay error: {other:?}"),
+            }
+        }
+        assert!(replay_overflow);
+        assert_eq!(world, replay);
+        let pos = world.body(body).unwrap().position()[0];
+        assert!(pos.is_finite());
+        assert!(pos <= MAX_COORDINATE);
+    }
+
+    #[test]
+    fn invalid_step_does_not_mutate_world() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let body = world
+            .add_body(BodyDesc::sphere(0.5, 1.0).with_position([0.0, 10.0, 0.0]))
+            .unwrap();
+        let snapshot = world.clone();
+        assert!(world.step(f32::NAN).is_err());
+        assert!(world.step(f32::INFINITY).is_err());
+        assert!(world.step(-1.0).is_err());
+        assert!(world.step(0.0).is_err());
+        assert!(world.step(MAX_DT + 1.0).is_err());
+        assert_eq!(world, snapshot);
+        assert_eq!(world.body(body).unwrap().position(), [0.0, 10.0, 0.0]);
+    }
+
+    #[test]
+    fn invalid_force_accumulation_is_transactional() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let body = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        world.apply_central_force(body, [100.0, 0.0, 0.0]).unwrap();
+        let snapshot = world.clone();
+        assert!(world
+            .apply_central_force(body, [f32::NAN, 0.0, 0.0])
+            .is_err());
+        assert!(world
+            .apply_central_force(body, [MAX_FORCE, 0.0, 0.0])
+            .is_err());
+        assert!(world
+            .apply_torque(body, [0.0, MAX_TORQUE * 2.0, 0.0])
+            .is_err());
+        assert!(world
+            .apply_force(body, [1.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0])
+            .is_err());
+        assert_eq!(world, snapshot);
     }
 }

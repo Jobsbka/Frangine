@@ -15,7 +15,7 @@
 //! actor transform with it (`actor_motor.compose(&rig.mesh_bind_motor)`) so
 //! the mesh is drawn in the canonical engine frame. With
 //! [`MeshImportOptions::identity`] on Blender's Z-up geometry, this motor is the
-//! `-90°` X rotation that places the character upright (+Y up) and its height
+//! `-90Р’В°` X rotation that places the character upright (+Y up) and its height
 //! matches the expected model height. If another right-handed
 //! [`CoordinateSystem`] or a non-unit
 //! `unit_scale` is requested, the vertices are converted by `parse_fbx_meshes`
@@ -91,13 +91,20 @@ use crate::skinning::{SkinWeights, SkinningError, SkinningMode, MAX_INFLUENCES};
 /// [`FbxRigError::TooManyInfluences`].
 pub const MAX_RIG_TOTAL_INFLUENCES: usize = 16_000_000;
 
+/// Maximum number of control points accepted by rig assembly.
+///
+/// This bounds control-point tables (`counts`/`offsets`/`cursor`/per-point
+/// canonicalized weights) independently from raw influence count. Exceeding it
+/// returns [`FbxRigError::TooManyControlPoints`].
+pub const MAX_RIG_CONTROL_POINTS: usize = 4_000_000;
+
 /// Absolute motor coefficient tolerance used for cluster/mesh bind consistency.
 const MESH_BIND_TOLERANCE: f32 = 1.0e-3;
 
 /// Maximum allowed absolute motor-coefficient error for bind checks.
 ///
-/// This enforces the bind-pose invariant: `W_rest * inv_bind ≈ I` and
-/// rest FK bind world ≈ cluster bind target (`B_j` in mesh-local space).
+/// This enforces the bind-pose invariant: `W_rest * inv_bind РІвЂ°в‚¬ I` and
+/// rest FK bind world РІвЂ°в‚¬ cluster bind target (`B_j` in mesh-local space).
 /// The known `cat_rigged.fbx` fixture passes with ~1.08e-7 max error.
 pub const MAX_BIND_CHECK_ERROR: f32 = 1.0e-4;
 
@@ -217,6 +224,8 @@ pub enum FbxRigError {
         /// Number of meshes found.
         count: usize,
     },
+    /// The mesh contains no vertices.
+    EmptyMesh,
     /// The file contains no skin deformer.
     MissingSkin,
     /// Rig assembly expects exactly one skin deformer.
@@ -276,6 +285,11 @@ pub enum FbxRigError {
         /// Duplicated model id.
         model: i64,
     },
+    /// Two selected joints share the same name.
+    DuplicateJointName {
+        /// Duplicated joint name.
+        name: String,
+    },
     /// The joint hierarchy contains a cycle.
     HierarchyCycle,
     /// The selected joint hierarchy is disconnected or incomplete.
@@ -301,6 +315,13 @@ pub enum FbxRigError {
     TooManyInfluences {
         /// Requested number of raw entries.
         entries: usize,
+        /// Current limit.
+        limit: usize,
+    },
+    /// Control point count exceeds [`MAX_RIG_CONTROL_POINTS`].
+    TooManyControlPoints {
+        /// Requested number of control points.
+        control_points: usize,
         /// Current limit.
         limit: usize,
     },
@@ -346,7 +367,7 @@ pub enum FbxRigError {
         /// Maximum coefficient deviation.
         max_error: f32,
     },
-    /// Computed bind pose does not satisfy `W_rest * inv_bind ≈ I` / target bind.
+    /// Computed bind pose does not satisfy `W_rest * inv_bind РІвЂ°в‚¬ I` / target bind.
     BindPoseMismatch {
         /// Maximum `W_rest * inv_bind` coefficient error.
         bind_check_max_error: f32,
@@ -390,12 +411,7 @@ pub enum FbxRigError {
 }
 
 /// Write the verbose error variants that would make `Display::fmt` too long.
-///
-/// Returns `Ok(true)` when the variant was handled here.
-fn write_verbose_rig_error(
-    error: &FbxRigError,
-    f: &mut fmt::Formatter<'_>,
-) -> Result<bool, fmt::Error> {
+fn write_verbose_rig_error(error: &FbxRigError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match error {
         FbxRigError::UnsupportedJointModel {
             cluster,
@@ -405,15 +421,13 @@ fn write_verbose_rig_error(
             write!(
                 f,
                 "FBX cluster {cluster} links model {model} subtype {subtype:?}"
-            )?;
-            Ok(true)
+            )
         }
         FbxRigError::MissingAncestorBind { model, reason } => {
             write!(
                 f,
                 "FBX joint model {model} has no cluster and no computable bind: {reason}"
-            )?;
-            Ok(true)
+            )
         }
         FbxRigError::DisconnectedJointHierarchy {
             selected,
@@ -422,16 +436,14 @@ fn write_verbose_rig_error(
             write!(
                 f,
                 "FBX joint hierarchy is disconnected: selected {selected} joints but reachable {reachable} from root"
-            )?;
-            Ok(true)
+            )
         }
         FbxRigError::TooManyJoints { joints, limit } => {
             write!(
                 f,
                 "FBX rig has {joints} joints exceeding the {limit}-joint GPU palette; \
                  use UBO/texture or JOINTS_1"
-            )?;
-            Ok(true)
+            )
         }
         FbxRigError::BindPoseMismatch {
             bind_check_max_error,
@@ -441,18 +453,54 @@ fn write_verbose_rig_error(
             write!(
                 f,
                 "FBX bind pose check failed (W_rest*inv_bind error {bind_check_max_error}, target bind error {target_bind_max_error}, limit {limit})"
-            )?;
-            Ok(true)
+            )
         }
-        _ => Ok(false),
+        _ => Ok(()),
+    }
+}
+
+/// Write the cluster/weight error variants for compact `Display` output.
+fn write_cluster_weight_rig_error(error: &FbxRigError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match error {
+        FbxRigError::InvalidClusterWeights { cluster } => {
+            write!(f, "FBX cluster {cluster} has mismatched Indexes/Weights")
+        }
+        FbxRigError::InvalidClusterWeight { cluster, index } => {
+            write!(f, "FBX cluster {cluster} weight {index} is invalid")
+        }
+        FbxRigError::InvalidClusterTransform { cluster, source } => {
+            write!(f, "FBX cluster {cluster} invalid Transform: {source}")
+        }
+        FbxRigError::InvalidClusterTransformLink { cluster, source } => {
+            write!(f, "FBX cluster {cluster} invalid TransformLink: {source}")
+        }
+        FbxRigError::InconsistentMeshBind { cluster, max_error } => write!(
+            f,
+            "FBX cluster {cluster} bind disagrees with mesh bind (error {max_error})"
+        ),
+        FbxRigError::UnsupportedLinkMode { cluster, mode } => {
+            write!(f, "FBX cluster {cluster} uses unsupported mode {mode}")
+        }
+        FbxRigError::UncoveredVertex {
+            vertex,
+            control_point,
+        } => write!(
+            f,
+            "FBX vertex {vertex} (control point {control_point}) has no influence"
+        ),
+        FbxRigError::InvalidWeight {
+            control_point,
+            source,
+        } => write!(
+            f,
+            "FBX control point {control_point} has invalid weights: {source}"
+        ),
+        _ => Ok(()),
     }
 }
 
 impl fmt::Display for FbxRigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if write_verbose_rig_error(self, f)? {
-            return Ok(());
-        }
         match self {
             Self::Fbx(error) => write!(f, "FBX parse error: {error}"),
             Self::InvalidImportOptions(error) => write!(f, "invalid mesh import options: {error}"),
@@ -461,6 +509,7 @@ impl fmt::Display for FbxRigError {
             }
             Self::MissingMesh => f.write_str("FBX file contains no mesh for a rig"),
             Self::MultipleMeshes { count } => write!(f, "FBX rig expects one mesh, found {count}"),
+            Self::EmptyMesh => f.write_str("FBX rig mesh contains no vertices"),
             Self::MissingSkin => f.write_str("FBX file contains no skin deformer"),
             Self::MultipleSkins { count } => write!(f, "FBX rig expects one skin, found {count}"),
             Self::SkinHasNoClusters => f.write_str("FBX skin contains no clusters"),
@@ -470,11 +519,6 @@ impl fmt::Display for FbxRigError {
             Self::UnknownJointModel { cluster, model } => {
                 write!(f, "FBX cluster {cluster} references unknown model {model}")
             }
-            Self::UnsupportedJointModel { .. }
-            | Self::MissingAncestorBind { .. }
-            | Self::DisconnectedJointHierarchy { .. }
-            | Self::TooManyJoints { .. }
-            | Self::BindPoseMismatch { .. } => Ok(()),
             Self::DuplicateClusterForJoint { model } => {
                 write!(f, "multiple FBX clusters link model {model}")
             }
@@ -485,12 +529,24 @@ impl fmt::Display for FbxRigError {
                 write!(f, "FBX model {model} references unknown parent {parent}")
             }
             Self::DuplicateModelId { model } => write!(f, "duplicate FBX model id {model}"),
+            Self::DuplicateJointName { name } => {
+                write!(f, "duplicate FBX joint name {name:?}")
+            }
             Self::HierarchyCycle => f.write_str("FBX joint hierarchy contains a cycle"),
             Self::MultipleRootJoints { roots } => {
                 write!(f, "FBX skin selects {roots} roots; expected one")
             }
             Self::TooManyInfluences { entries, limit } => {
                 write!(f, "FBX rig has {entries} influences over limit {limit}")
+            }
+            Self::TooManyControlPoints {
+                control_points,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "FBX rig has {control_points} control points over limit {limit}"
+                )
             }
             Self::ControlPointOverflow => f.write_str("FBX control point range overflows usize"),
             Self::InvalidMeshMapping {
@@ -500,39 +556,19 @@ impl fmt::Display for FbxRigError {
                 f,
                 "FBX mesh has {vertices} vertices but {control_points} control point indices"
             ),
-            Self::InvalidClusterWeights { cluster } => {
-                write!(f, "FBX cluster {cluster} has mismatched Indexes/Weights")
-            }
-            Self::InvalidClusterWeight { cluster, index } => {
-                write!(f, "FBX cluster {cluster} weight {index} is invalid")
-            }
-            Self::InvalidClusterTransform { cluster, source } => {
-                write!(f, "FBX cluster {cluster} invalid Transform: {source}")
-            }
-            Self::InvalidClusterTransformLink { cluster, source } => {
-                write!(f, "FBX cluster {cluster} invalid TransformLink: {source}")
-            }
-            Self::InconsistentMeshBind { cluster, max_error } => write!(
-                f,
-                "FBX cluster {cluster} bind disagrees with mesh bind (error {max_error})"
-            ),
-            Self::UnsupportedLinkMode { cluster, mode } => {
-                write!(f, "FBX cluster {cluster} uses unsupported mode {mode}")
-            }
-            Self::UncoveredVertex {
-                vertex,
-                control_point,
-            } => write!(
-                f,
-                "FBX vertex {vertex} (control point {control_point}) has no influence"
-            ),
-            Self::InvalidWeight {
-                control_point,
-                source,
-            } => write!(
-                f,
-                "FBX control point {control_point} has invalid weights: {source}"
-            ),
+            Self::UnsupportedJointModel { .. }
+            | Self::MissingAncestorBind { .. }
+            | Self::DisconnectedJointHierarchy { .. }
+            | Self::TooManyJoints { .. }
+            | Self::BindPoseMismatch { .. } => write_verbose_rig_error(self, f),
+            Self::InvalidClusterWeights { .. }
+            | Self::InvalidClusterWeight { .. }
+            | Self::InvalidClusterTransform { .. }
+            | Self::InvalidClusterTransformLink { .. }
+            | Self::InconsistentMeshBind { .. }
+            | Self::UnsupportedLinkMode { .. }
+            | Self::UncoveredVertex { .. }
+            | Self::InvalidWeight { .. } => write_cluster_weight_rig_error(self, f),
             Self::InternalInvariant { message } => {
                 write!(f, "FBX rig internal invariant: {message}")
             }
@@ -590,10 +626,17 @@ fn try_reserve<T>(vector: &mut Vec<T>, additional: usize) -> Result<(), FbxRigEr
 
 /// Maximum coefficient difference between two motors, treating `M` and `-M` as
 /// the same rigid transform (unit motors have a two-fold sign cover).
+///
+/// Returns `f32::INFINITY` if either motor contains non-finite values, which
+/// indicates a malformed bind matrix that must be rejected. `INFINITY` is used
+/// (not `NAN`) so callers' threshold comparisons deterministically fail closed.
 fn motor_max_abs_diff(lhs: &Motor, rhs: &Motor) -> f32 {
     let mut direct = 0.0_f32;
     let mut opposite = 0.0_f32;
     for (a, b) in lhs.coefficients().iter().zip(rhs.coefficients().iter()) {
+        if !a.is_finite() || !b.is_finite() {
+            return f32::INFINITY;
+        }
         let difference = (*a - *b).abs();
         if difference > direct {
             direct = difference;
@@ -603,7 +646,12 @@ fn motor_max_abs_diff(lhs: &Motor, rhs: &Motor) -> f32 {
             opposite = sum;
         }
     }
-    direct.min(opposite)
+    let result = direct.min(opposite);
+    if result.is_finite() {
+        result
+    } else {
+        f32::INFINITY
+    }
 }
 
 fn checked_scaled_f32(value: f64) -> Result<f32, FbxRigError> {
@@ -1185,6 +1233,15 @@ fn measure_bind_errors(
     skeleton: &SkeletonAsset,
     bind_targets: &[Motor],
 ) -> Result<(f32, f32), FbxRigError> {
+    if bind_targets.len() != skeleton.len() {
+        return Err(FbxRigError::InternalInvariant {
+            message: format!(
+                "bind target count mismatch: skeleton has {} joints but {} bind targets were built",
+                skeleton.len(),
+                bind_targets.len()
+            ),
+        });
+    }
     let identity = Motor::identity();
     let mut bind_check_max_error = 0.0_f32;
     let mut target_bind_max_error = 0.0_f32;
@@ -1194,20 +1251,36 @@ fn measure_bind_errors(
         if error > bind_check_max_error {
             bind_check_max_error = error;
         }
-        if let Some(target) = bind_targets.get(index) {
-            let error = motor_max_abs_diff(&joint.bind_world, target);
-            if error > target_bind_max_error {
-                target_bind_max_error = error;
-            }
+        let target = bind_targets
+            .get(index)
+            .ok_or_else(|| FbxRigError::InternalInvariant {
+                message: format!("missing bind target for joint {index}"),
+            })?;
+        let error = motor_max_abs_diff(&joint.bind_world, target);
+        if error > target_bind_max_error {
+            target_bind_max_error = error;
         }
     }
     Ok((bind_check_max_error, target_bind_max_error))
+}
+
+fn validate_joint_names(rest_joints: &[RestJoint]) -> Result<(), FbxRigError> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for joint in rest_joints {
+        if !seen.insert(joint.name.clone()) {
+            return Err(FbxRigError::DuplicateJointName {
+                name: joint.name.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn build_skeleton(
     rest_joints: Vec<RestJoint>,
     bind_targets: &[Motor],
 ) -> Result<(SkeletonAsset, f32, f32), FbxRigError> {
+    validate_joint_names(&rest_joints)?;
     let skeleton = SkeletonAsset::from_rest_pose(rest_joints)?;
     let (bind_check_max_error, target_bind_max_error) =
         measure_bind_errors(&skeleton, bind_targets)?;
@@ -1232,10 +1305,19 @@ fn control_point_count(mesh: &FbxMesh, skin: &FbxSkin) -> Result<usize, FbxRigEr
         }
     }
     match greatest {
-        Some(max) => usize::try_from(max)
-            .ok()
-            .and_then(|value| value.checked_add(1))
-            .ok_or(FbxRigError::ControlPointOverflow),
+        Some(max) => {
+            let count = usize::try_from(max)
+                .ok()
+                .and_then(|value| value.checked_add(1))
+                .ok_or(FbxRigError::ControlPointOverflow)?;
+            if count > MAX_RIG_CONTROL_POINTS {
+                return Err(FbxRigError::TooManyControlPoints {
+                    control_points: count,
+                    limit: MAX_RIG_CONTROL_POINTS,
+                });
+            }
+            Ok(count)
+        }
         None => Ok(0),
     }
 }
@@ -1441,6 +1523,9 @@ pub fn assemble_fbx_rig(
 ) -> Result<FbxRig, FbxRigError> {
     let frame = ImportFrame::from_options(options)?;
     let vertex_count = mesh.mesh.vertices.len();
+    if vertex_count == 0 {
+        return Err(FbxRigError::EmptyMesh);
+    }
     if mesh.control_point_indices.len() != vertex_count {
         return Err(FbxRigError::InvalidMeshMapping {
             vertices: vertex_count,
@@ -2735,8 +2820,8 @@ mod tests {
         let candidates = [
             manifest.join("examples/3d/kitten_rigged.fbx"),
             manifest.join("../../examples/3d/kitten_rigged.fbx"),
-            manifest.join("кир/3D/котенок.fbx"),
-            manifest.join("../../кир/3D/котенок.fbx"),
+            manifest.join("Р С”Р С‘РЎР‚/3D/Р С”Р С•РЎвЂљР ВµР Р…Р С•Р С”.fbx"),
+            manifest.join("../../Р С”Р С‘РЎР‚/3D/Р С”Р С•РЎвЂљР ВµР Р…Р С•Р С”.fbx"),
         ];
         let Some(path) = candidates.iter().find(|path| path.is_file()) else {
             return;
@@ -2776,5 +2861,76 @@ mod tests {
         if !skins.is_empty() {
             rig.expect("rigged fixture must assemble");
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_joint_names() {
+        let identity = Motor::identity();
+        let root_cluster = bone_space_cluster(Some(10), &[(0, 1.0)], &identity, &identity);
+        let child_cluster =
+            bone_space_cluster(Some(11), &[(1, 1.0), (2, 1.0)], &identity, &identity);
+        let (mesh, hierarchy, skin) = simple_rig_fixture(
+            FbxSkinningType::Linear,
+            vec![root_cluster, child_cluster],
+            vec![
+                model(10, "dup", "LimbNode", None),
+                model(11, "dup", "LimbNode", Some(10)),
+            ],
+        );
+        let error = assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity())
+            .expect_err("duplicate names must be rejected");
+        assert!(matches!(
+            error,
+            FbxRigError::DuplicateJointName { ref name } if name == "dup"
+        ));
+        assert!(error.to_string().contains("duplicate FBX joint name"));
+    }
+
+    #[test]
+    fn rejects_empty_mesh() {
+        let identity = Motor::identity();
+        let cluster = bone_space_cluster(Some(10), &[(0, 1.0)], &identity, &identity);
+        let mesh = mesh_part(&[], &[], &[]);
+        let hierarchy = FbxHierarchy {
+            global: crate::fbx::FbxGlobalSettings::default(),
+            models: vec![model(10, "root", "LimbNode", None)],
+        };
+        let skin = FbxSkin {
+            geometry_id: 1,
+            skinning_type: FbxSkinningType::Linear,
+            clusters: vec![cluster],
+        };
+        let error = assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity())
+            .expect_err("empty mesh");
+        assert!(matches!(error, FbxRigError::EmptyMesh));
+    }
+
+    #[test]
+    fn rejects_nan_transform_matrix_as_typed_error() {
+        let identity = Motor::identity();
+        let mut bad = bone_space_cluster(Some(10), &[(0, 1.0)], &identity, &identity);
+        bad.transform[0] = f32::NAN;
+        let (mesh, hierarchy, skin) = simple_rig_fixture(
+            FbxSkinningType::Linear,
+            vec![bad],
+            vec![model(10, "root", "LimbNode", None)],
+        );
+        let error = assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity())
+            .expect_err("nan matrix must be rejected");
+        assert!(matches!(
+            error,
+            FbxRigError::InvalidClusterTransform { cluster: 0, .. } | FbxRigError::Ga(_)
+        ));
+    }
+
+    #[test]
+    fn control_point_limit_error_is_typed() {
+        let err = FbxRigError::TooManyControlPoints {
+            control_points: 5,
+            limit: 4,
+        };
+        let text = err.to_string();
+        assert!(text.contains("control points"));
+        assert!(text.contains('5'));
     }
 }

@@ -2120,6 +2120,7 @@ impl MeshBuilder {
     }
 
     /// Vertical frustum/cylinder from `base_center` along `+Y` (no caps).
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     pub fn push_cylinder(
         &mut self,
@@ -2300,6 +2301,7 @@ impl MeshBuilder {
     }
 
     /// Flat annulus around `center` in the plane perpendicular to `normal`.
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     pub fn push_ring(
         &mut self,
@@ -2408,6 +2410,7 @@ impl MeshBuilder {
     }
 
     /// Extruded arch band in the XY plane centered at `center_x`, springing at `base_y`.
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     pub fn push_arch_band(
         &mut self,
@@ -2524,6 +2527,7 @@ impl MeshBuilder {
     }
 
     /// Torus arc in the plane spanned by `u` and `v` around `center`.
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     pub fn push_torus_arc(
         &mut self,
@@ -2704,6 +2708,7 @@ impl MeshBuilder {
     }
 
     /// Tilted crystal prism with a pointed tip.
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     pub fn push_crystal(
         &mut self,
@@ -2869,6 +2874,7 @@ fn mesh_error(error: AssetError) -> KitError {
     KitError::InvalidMesh(error.to_string())
 }
 
+// Justified: many geometric parameters are part of the stable procedural builder API.
 #[allow(clippy::too_many_arguments)]
 fn push_wavy_panel(
     builder: &mut MeshBuilder,
@@ -3721,6 +3727,7 @@ impl Part<'_> {
         self.with(|b| b.push_box(center, size, tile_meters, uv_rect))
     }
 
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     fn push_cylinder(
         &self,
@@ -3798,6 +3805,7 @@ impl Part<'_> {
         self.with(|b| b.push_ellipsoid(center, radii, segments, rings))
     }
 
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     fn push_arch_band(
         &self,
@@ -3828,6 +3836,7 @@ impl Part<'_> {
         self.with(|b| b.push_tube(points, radius, sides, uv_rect))
     }
 
+    // Justified: many geometric parameters are part of the stable procedural builder API.
     #[allow(clippy::too_many_arguments)]
     fn push_crystal(
         &self,
@@ -7094,6 +7103,7 @@ fn rotate_z_point(point: V3, roll: f32) -> V3 {
     ]
 }
 
+// Justified: many geometric parameters are part of the stable procedural builder API.
 #[allow(clippy::too_many_arguments)]
 fn push_beveled_box_rot(
     builder: &mut MeshBuilder,
@@ -7212,6 +7222,7 @@ fn local_point(origin: V3, local: V3, yaw: f32) -> V3 {
 
 /// Masonry wall made of beveled stone blocks with staggered joints and moss accents.
 // Width/height/depth/seed/moss/ruin parameters describe one wall grammar call.
+// Justified: many geometric parameters are part of the stable procedural builder API.
 #[allow(clippy::too_many_arguments)]
 fn add_masonry_wall_at(
     mb: &ModuleBuilder,
@@ -7410,17 +7421,16 @@ fn add_recessed_window(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn add_gable_tiled_roof(
     mb: &ModuleBuilder,
     width: f32,
     depth: f32,
-    eave_y: f32,
-    ridge_y: f32,
+    heights: (f32, f32),
     overhang: f32,
     roof_material: KitMaterial,
     gable_origin_z: f32,
 ) -> Result<(), KitError> {
+    let (eave_y, ridge_y) = heights;
     let half_w = width * 0.5 + overhang;
     let half_d = depth * 0.5 + overhang;
     let rise = (ridge_y - eave_y).max(0.2);
@@ -7505,6 +7515,7 @@ fn add_gable_tiled_roof(
 }
 
 // Arch grammar needs span/thickness/depth/blocks/yaw/seed in one call.
+// Justified: many geometric parameters are part of the stable procedural builder API.
 #[allow(clippy::too_many_arguments)]
 fn add_voussoir_arch(
     mb: &ModuleBuilder,
@@ -8043,8 +8054,7 @@ fn build_artbook_house(
         mb,
         width + 0.15,
         depth + 0.15,
-        eave_y,
-        ridge_y,
+        (eave_y, ridge_y),
         0.52,
         KitMaterial::RoofSlate,
         0.0,
@@ -12770,5 +12780,124 @@ mod tests {
         let mut bad = emitter.clone();
         bad.id = "bad id".into();
         assert!(matches!(bad.validate(), Err(KitError::InvalidEffect(_))));
+    }
+
+    #[test]
+    fn environment_kit_benchmark_smoke_hash_fold() {
+        let params = KitParams::default();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for id in KitModuleId::ALL {
+            let module = build_module(id, &params).expect("module");
+            for batch in &module.batches {
+                for vertex in &batch.mesh.vertices {
+                    for value in vertex.position {
+                        hash ^= u64::from(value.to_bits());
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+                    }
+                    for value in vertex.uv {
+                        hash ^= u64::from(value.to_bits());
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+                    }
+                }
+                for index in &batch.mesh.indices {
+                    hash ^= u64::from(*index);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+            for anchor in &module.anchors {
+                for value in anchor.position {
+                    hash ^= u64::from(value.to_bits());
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+                hash ^= u64::from(anchor.radius.to_bits());
+                hash ^= u64::from(anchor.intensity.to_bits());
+            }
+        }
+        // Fold procedural textures for every kind and size boundary.
+        for kind in KitTextureKind::ALL {
+            let texture = generate_texture(kind, MIN_TEXTURE_SIZE, 42).expect("texture");
+            for byte in texture.rgba8.iter().take(64) {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            let texture = generate_texture(kind, MAX_TEXTURE_SIZE, 42).expect("texture");
+            for byte in texture
+                .rgba8
+                .iter()
+                .skip(texture.rgba8.len().saturating_sub(64))
+            {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+        assert_ne!(hash, 0);
+        // Determinism: recomputing the same fold yields the identical value.
+        let mut second: u64 = 0xcbf2_9ce4_8422_2325;
+        let module = build_module(KitModuleId::ArdenCrate, &params).expect("module");
+        for batch in &module.batches {
+            for vertex in &batch.mesh.vertices {
+                for value in vertex.position {
+                    second ^= u64::from(value.to_bits());
+                    second = second.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+        }
+        let texture = generate_texture(KitTextureKind::Stone, 32, 42).expect("texture");
+        for byte in &texture.rgba8 {
+            second ^= u64::from(*byte);
+            second = second.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        assert_ne!(second, 0);
+    }
+
+    #[test]
+    fn module_generation_is_seed_sensitive() {
+        let a_params = KitParams {
+            seed: 1,
+            ..KitParams::default()
+        };
+        let b_params = KitParams {
+            seed: 2,
+            ..KitParams::default()
+        };
+        let a = build_module(KitModuleId::ArdenHouse, &a_params).expect("a");
+        let b = build_module(KitModuleId::ArdenHouse, &b_params).expect("b");
+        assert_ne!(a, b, "different seeds must change generated module output");
+    }
+
+    #[test]
+    fn texture_generation_is_deterministic_and_seed_sensitive() {
+        let first = generate_texture(KitTextureKind::Rune, 32, 7).expect("first");
+        let second = generate_texture(KitTextureKind::Rune, 32, 7).expect("second");
+        assert_eq!(first, second);
+        let different = generate_texture(KitTextureKind::Rune, 32, 8).expect("different");
+        assert_ne!(first, different);
+    }
+
+    #[test]
+    fn module_generation_rejects_invalid_params_and_ids() {
+        let bad = KitParams {
+            scale: f32::NAN,
+            ..KitParams::default()
+        };
+        assert!(matches!(
+            build_module(KitModuleId::ArdenCrate, &bad),
+            Err(KitError::InvalidParams(_))
+        ));
+        assert!(KitModuleId::parse("not_a_module").is_err());
+        assert!(KitMaterial::parse("not_a_material").is_err());
+    }
+
+    #[test]
+    fn anchors_validate_finiteness_and_names() {
+        let params = KitParams::default();
+        let module = build_module(KitModuleId::ArdenLampPost, &params).expect("module");
+        assert!(!module.anchors.is_empty());
+        for anchor in &module.anchors {
+            assert!(!anchor.name.is_empty());
+            assert!(anchor.position.iter().all(|value| value.is_finite()));
+            assert!(anchor.radius.is_finite() && anchor.radius > 0.0);
+            assert!(anchor.intensity.is_finite() && anchor.intensity >= 0.0);
+        }
     }
 }

@@ -48,6 +48,8 @@ pub struct SceneFrame<'a> {
     pub texture: Option<&'a TextureAsset>,
     /// Active native location preview (when the Location mode is enabled).
     pub location: Option<LocationPreviewFrame<'a>>,
+    /// Skinned mesh preview built on engine `SkeletonAsset`/`MeshAsset`.
+    pub rig_preview: Option<&'a MeshAsset>,
 }
 
 /// Owned GPU resources and command recording state for the editor viewport.
@@ -61,6 +63,11 @@ pub struct ViewportScene {
     texture: ResourceHandle,
     object_material: ResourceHandle,
     floor_material: ResourceHandle,
+    rig_mesh: ResourceHandle,
+    rig_material: ResourceHandle,
+    rig_preview_uploaded: bool,
+    rig_preview_checksum: Option<u64>,
+    rig_preview_indices: u32,
     cube_data: MeshAsset,
     sphere_data: MeshAsset,
     plane_data: MeshAsset,
@@ -99,6 +106,8 @@ impl ViewportScene {
         let texture = insert(&mut arena)?;
         let object_material = insert(&mut arena)?;
         let floor_material = insert(&mut arena)?;
+        let rig_mesh = insert(&mut arena)?;
+        let rig_material = insert(&mut arena)?;
         let cube_data = build_cube_mesh(lang)?;
         let sphere_data = build_sphere_mesh(lang)?;
         let plane_data = build_plane_mesh(lang)?;
@@ -117,6 +126,11 @@ impl ViewportScene {
             texture,
             object_material,
             floor_material,
+            rig_mesh,
+            rig_material,
+            rig_preview_uploaded: false,
+            rig_preview_checksum: None,
+            rig_preview_indices: 0,
             cube_data,
             sphere_data,
             plane_data,
@@ -309,7 +323,17 @@ impl ViewportScene {
             model: floor_model,
             index_count: self.plane_indices,
         });
-        if frame.visible {
+        if let Some(preview_mesh) = frame.rig_preview {
+            self.ensure_rig_preview_uploaded(renderer, preview_mesh)?;
+            if self.rig_preview_indices > 0 {
+                self.pending.push(DrawCommand::DrawIndexed {
+                    mesh: self.rig_mesh,
+                    material: self.rig_material,
+                    model: translation_matrix(0.0, 0.0, 0.0),
+                    index_count: self.rig_preview_indices,
+                });
+            }
+        } else if frame.visible {
             let phase = if frame.phase.is_finite() {
                 frame.phase
             } else {
@@ -478,10 +502,52 @@ impl ViewportScene {
         Ok(())
     }
 
+    fn ensure_rig_preview_uploaded(
+        &mut self,
+        renderer: &mut dyn Renderer,
+        mesh: &MeshAsset,
+    ) -> Result<(), String> {
+        let lang = self.lang;
+        let s = lang.s();
+        let checksum = mesh_checksum(mesh);
+        if self.rig_preview_checksum == Some(checksum) && self.rig_preview_uploaded {
+            return Ok(());
+        }
+        if self.rig_preview_uploaded {
+            renderer
+                .release_resource(self.rig_mesh)
+                .map_err(|error| lang::msg_with_error(lang, s.err_scene_mesh_upload, &error))?;
+            renderer
+                .release_resource(self.rig_material)
+                .map_err(|error| {
+                    lang::msg_with_error(lang, s.err_scene_material_release, &error)
+                })?;
+            self.rig_preview_uploaded = false;
+        }
+        let indices = u32::try_from(mesh.indices.len())
+            .map_err(|_| lang.s().err_scene_mesh_indices.to_string())?;
+        renderer
+            .upload_mesh(self.rig_mesh, mesh)
+            .map_err(|error| lang::msg_with_error(lang, s.err_scene_mesh_upload, &error))?;
+        let material = Material::with_texture([0.42, 0.74, 1.0, 1.0], self.texture)
+            .map_err(|error| lang::msg_with_error(lang, s.err_scene_material_validate, &error))?;
+        renderer
+            .upload_material(self.rig_material, &material)
+            .map_err(|error| lang::msg_with_error(lang, s.err_scene_material_upload, &error))?;
+        self.rig_preview_uploaded = true;
+        self.rig_preview_checksum = Some(checksum);
+        self.rig_preview_indices = indices;
+        Ok(())
+    }
+
     /// Release all backend resources owned by the scene (called during shutdown).
     pub fn release(&mut self, renderer: &mut dyn Renderer) -> Result<(), String> {
         self.location.release(renderer);
-        if self.meshes_uploaded || self.texture_uploaded || self.materials_uploaded {
+        if self.meshes_uploaded
+            || self.texture_uploaded
+            || self.materials_uploaded
+            || self.rig_preview_uploaded
+        {
             let lang = self.lang;
             renderer.release_all().map_err(|error| {
                 lang::msg_with_error(lang, lang.s().err_scene_renderer_release, &error)
@@ -489,7 +555,10 @@ impl ViewportScene {
             self.meshes_uploaded = false;
             self.texture_uploaded = false;
             self.materials_uploaded = false;
+            self.rig_preview_uploaded = false;
             self.texture_checksum = None;
+            self.rig_preview_checksum = None;
+            self.rig_preview_indices = 0;
             self.object_albedo = None;
             self.floor_albedo = None;
         }
@@ -525,6 +594,35 @@ fn texture_checksum(texture: &TextureAsset) -> u64 {
     mix(&texture.width.to_le_bytes());
     mix(&texture.height.to_le_bytes());
     mix(&texture.rgba8);
+    hash
+}
+
+fn mesh_checksum(mesh: &MeshAsset) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix_u32 = |value: u32| {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for vertex in &mesh.vertices {
+        for value in vertex.position {
+            mix_u32(value.to_bits());
+        }
+        for value in vertex.uv {
+            mix_u32(value.to_bits());
+        }
+    }
+    if let Some(normals) = mesh.normals() {
+        for normal in normals {
+            for value in normal {
+                mix_u32(value.to_bits());
+            }
+        }
+    }
+    for index in &mesh.indices {
+        mix_u32(*index);
+    }
     hash
 }
 
@@ -890,6 +988,7 @@ mod tests {
             brightness: 0.8,
             texture,
             location: None,
+            rig_preview: None,
         }
     }
 
@@ -1072,5 +1171,42 @@ mod tests {
         assert!(viewport.active_texture().is_some());
         viewport.reset_camera();
         assert!((viewport.yaw - 0.72).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rig_preview_mesh_uploads_draws_and_reuploads_on_change() {
+        let mut scene = ViewportScene::new().unwrap();
+        let mut renderer = RecordingRenderer::new();
+        let rect = threetone::ui_core::Rect::new(
+            threetone::ui_core::Vec2::new(100.0, 80.0),
+            threetone::ui_core::Vec2::new(500.0, 360.0),
+        )
+        .unwrap();
+        let mesh = build_plane_mesh(Lang::Ru).unwrap();
+        let mut rig_frame = frame(None, Some(rect));
+        rig_frame.rig_preview = Some(&mesh);
+        scene.render(&mut renderer, &rig_frame).unwrap();
+        assert_eq!(renderer.uploaded_meshes, 4);
+        assert_eq!(renderer.uploaded_materials, 3);
+        let draws = renderer
+            .submitted
+            .iter()
+            .filter(|command| matches!(command, DrawCommand::DrawIndexed { .. }))
+            .count();
+        assert_eq!(draws, 2); // floor + skinned preview
+        scene.render(&mut renderer, &rig_frame).unwrap();
+        assert_eq!(renderer.uploaded_meshes, 4);
+        assert_eq!(renderer.uploaded_materials, 3);
+        let mut changed = mesh.clone();
+        changed.vertices[0].position[0] += 0.25;
+        let mut changed_frame = frame(None, Some(rect));
+        changed_frame.rig_preview = Some(&changed);
+        scene.render(&mut renderer, &changed_frame).unwrap();
+        assert_eq!(renderer.uploaded_meshes, 5);
+        assert_eq!(renderer.uploaded_materials, 4);
+        assert!(renderer.released >= 2);
+        assert!(scene.error().is_none());
+        let _ = scene.release(&mut renderer).unwrap();
+        assert!(renderer.released >= 1);
     }
 }

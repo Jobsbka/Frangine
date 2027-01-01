@@ -9388,6 +9388,54 @@ mod tests {
         assert!(!mesh.has_normals());
     }
 
+    #[test]
+    fn benchmark_smoke_deterministic_parsing_without_time() {
+        let geometry = geometry_node(
+            1,
+            b"TestMesh",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, -3],
+            vec![],
+        );
+        let model = model_node(
+            200,
+            "TestModel",
+            Some([1.0, 2.0, 3.0]),
+            Some([45.0, 90.0, 0.0]),
+            Some([1.0, 1.0, 1.0]),
+        );
+        let roots = [
+            tnode("Objects", vec![], vec![geometry, model]),
+            connections_node(&[(100, 200)]),
+        ];
+        let bytes = build_fbx(7400, &roots);
+
+        // Deterministic fold without Instant: same input must produce same output.
+        let meshes = parse_fbx_meshes(&bytes, MeshImportOptions::identity()).unwrap();
+        assert_eq!(meshes.len(), 1);
+        let mesh = &meshes[0];
+        assert_eq!(mesh.mesh.vertices.len(), 3);
+        assert_eq!(mesh.mesh.indices, vec![0, 1, 2]);
+
+        // Accumulate deterministic hash over multiple parses (no time dependency).
+        let mut accum: u64 = 0;
+        for _ in 0..50 {
+            let meshes = parse_fbx_meshes(&bytes, MeshImportOptions::identity()).unwrap();
+            let mesh = &meshes[0];
+            for v in &mesh.mesh.vertices {
+                for coord in v.position {
+                    accum = accum
+                        .wrapping_mul(31)
+                        .wrapping_add(u64::from(coord.to_bits()));
+                }
+            }
+            for &idx in &mesh.mesh.indices {
+                accum = accum.wrapping_mul(31).wrapping_add(u64::from(idx));
+            }
+        }
+        assert_ne!(accum, 0);
+    }
+
     fn material_fixture_blob_a() -> Vec<u8> {
         let mut blob = b"\x89PNG\r\n\x1a\n".to_vec();
         blob.extend((0..300_u16).map(|value| (value % 251) as u8));

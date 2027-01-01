@@ -258,6 +258,9 @@ impl LocationState {
         if path.as_os_str().is_empty() {
             return Err("путь файла локации пуст".into());
         }
+        scene
+            .validate()
+            .map_err(|error| format!("валидация native-сцены: {error}"))?;
         let text = scene
             .to_json_pretty()
             .map_err(|error| format!("сериализация native-сцены: {error}"))?;
@@ -268,8 +271,24 @@ impl LocationState {
                 })?;
             }
         }
-        fs::write(path, text)
-            .map_err(|error| format!("не удалось записать '{}': {error}", path.display()))?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| format!("некорректный путь файла локации '{}'", path.display()))?;
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(".{}.tmp", std::process::id()));
+        let temp_path = path.with_file_name(temp_name);
+        if let Err(error) = fs::write(&temp_path, text) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("не удалось записать '{}': {error}", path.display()));
+        }
+        if let Err(error) = fs::rename(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!(
+                "не удалось сохранить '{}' (атомарная замена): {error}",
+                path.display()
+            ));
+        }
         self.path = path.to_path_buf();
         self.last_message = format!("сохранено: {}", path.display());
         self.last_ok = true;

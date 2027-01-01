@@ -918,7 +918,8 @@ impl AssetManager {
         if let Some(asset) = self.cached_texture(&key)? {
             return Ok(asset);
         }
-        let texture = Arc::new(image::load_image(&path)?);
+        let bytes = read_limited(&path)?;
+        let texture = Arc::new(image::decode_image(&bytes)?);
         self.store_texture(key, texture)
     }
 
@@ -1067,6 +1068,7 @@ impl AssetManager {
                 return Ok(Arc::clone(pack));
             }
         }
+        check_file_size_limit(resolved)?;
         let reader = Arc::new(PackReader::load_from_file(resolved)?);
         let mut packs = self.packs.write().map_err(|_| AssetError::PoisonedLock)?;
         if let Some(existing) = packs.get(resolved) {
@@ -1089,6 +1091,7 @@ impl AssetManager {
     /// reported as [`AssetError::Pack`] and leave the mount table and caches unchanged.
     pub fn mount_pack(&self, path: impl AsRef<Path>) -> Result<usize, AssetError> {
         let resolved = self.resolve_pack_path(path.as_ref())?;
+        check_file_size_limit(&resolved)?;
         let reader = Arc::new(PackReader::load_from_file(&resolved)?);
         let count = reader.len();
         // Lock order: packs -> textures -> meshes (never acquire packs while holding a
@@ -1150,13 +1153,17 @@ impl AssetManager {
             .try_reserve(pack.len())
             .map_err(|_| AssetError::SizeLimit)?;
         for name in pack.names() {
-            if let (Some(kind), Some(size)) = (pack.kind(name), pack.size(name)) {
-                entries.push(PackEntryInfo {
-                    name: name.to_owned(),
-                    kind,
-                    size,
-                });
-            }
+            let kind = pack
+                .kind(name)
+                .ok_or(AssetError::Pack(PackError::InvalidFormat))?;
+            let size = pack
+                .size(name)
+                .ok_or(AssetError::Pack(PackError::InvalidFormat))?;
+            entries.push(PackEntryInfo {
+                name: name.to_owned(),
+                kind,
+                size,
+            });
         }
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(entries)
@@ -1261,15 +1268,58 @@ fn write_asset(path: &Path, bytes: &[u8]) -> Result<(), AssetError> {
     {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, bytes)?;
+    let temp_path = temp_sibling_path(path);
+    if let Err(error) = fs::write(&temp_path, bytes) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(AssetError::Io(error));
+    }
+    if let Err(rename_error) = fs::rename(&temp_path, path) {
+        // Windows cannot atomically replace an existing file via rename.
+        if path.exists() {
+            fs::remove_file(path).map_err(AssetError::Io)?;
+            match fs::rename(&temp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(AssetError::Io(error));
+                }
+            }
+        }
+        let _ = fs::remove_file(&temp_path);
+        return Err(AssetError::Io(rename_error));
+    }
     Ok(())
 }
 
-fn read_limited(path: &Path) -> Result<Vec<u8>, AssetError> {
+fn temp_sibling_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("asset");
+    let pid = std::process::id();
+    let mut candidate = path.with_file_name(format!(".{file_name}.{pid}.tmp"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for index in 0_u32..1024 {
+        candidate = path.with_file_name(format!(".{file_name}.{pid}.{index}.tmp"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.with_file_name(format!(".{file_name}.{pid}.fallback.tmp"))
+}
+
+fn check_file_size_limit(path: &Path) -> Result<(), AssetError> {
     let metadata = fs::metadata(path)?;
     if metadata.len() > MAX_ASSET_BYTES as u64 {
         return Err(AssetError::SizeLimit);
     }
+    Ok(())
+}
+
+fn read_limited(path: &Path) -> Result<Vec<u8>, AssetError> {
+    check_file_size_limit(path)?;
     Ok(fs::read(path)?)
 }
 fn cache_key(path: &Path) -> PathBuf {
@@ -2925,5 +2975,169 @@ f 1 2 3
             MeshAsset::from_bytes(&bytes),
             Err(AssetError::InvalidFormat)
         ));
+    }
+
+    #[test]
+    fn save_texture_and_mesh_use_atomic_write_without_temp_leftovers() {
+        let temp = TempDir::new("atomic_save");
+        let manager = AssetManager::new();
+        let texture_path = temp.path().join("nested/tex.3tex");
+        let mesh_path = temp.path().join("nested/mesh.3msh");
+        let texture = sample_texture([10, 20, 30, 40]);
+        let mesh = sample_mesh();
+
+        manager
+            .save_texture(&texture_path, texture.clone())
+            .unwrap();
+        manager.save_mesh(&mesh_path, mesh.clone()).unwrap();
+
+        let loaded_texture = manager.load_texture(&texture_path).unwrap();
+        let loaded_mesh = manager.load_mesh(&mesh_path).unwrap();
+        assert_eq!(*loaded_texture, texture);
+        assert_eq!(*loaded_mesh, mesh);
+
+        // Overwrite should replace content without leaving temp siblings behind.
+        let texture2 = sample_texture([1, 2, 3, 4]);
+        let mesh2 =
+            MeshAsset::new(vec![Vertex3::new([9.0, 8.0, 7.0], [0.0, 1.0])], vec![0]).unwrap();
+        manager
+            .save_texture(&texture_path, texture2.clone())
+            .unwrap();
+        manager.save_mesh(&mesh_path, mesh2.clone()).unwrap();
+        assert_eq!(*manager.load_texture(&texture_path).unwrap(), texture2);
+        assert_eq!(*manager.load_mesh(&mesh_path).unwrap(), mesh2);
+
+        let leftovers: Vec<String> = fs::read_dir(texture_path.parent().unwrap())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_and_eviction_handle_empty_missing_and_relative_paths() {
+        let temp = TempDir::new("resolve_hardening");
+        let manager = AssetManager::new();
+        assert_eq!(manager.resolve_path(""), None);
+        assert_eq!(manager.resolve_path("missing.asset"), None);
+        assert!(!manager.evict_texture("missing.3tex").unwrap());
+        assert!(!manager.evict_mesh("missing.3msh").unwrap());
+
+        let texture_path = temp.path().join("a.3tex");
+        let mesh_path = temp.path().join("b.3msh");
+        manager
+            .save_texture(&texture_path, sample_texture([5, 6, 7, 8]))
+            .unwrap();
+        manager.save_mesh(&mesh_path, sample_mesh()).unwrap();
+        assert_eq!(manager.cache_len().unwrap(), 2);
+        assert!(manager.evict_texture(&texture_path).unwrap());
+        assert!(manager.evict_mesh(&mesh_path).unwrap());
+        assert_eq!(manager.cache_len().unwrap(), 0);
+    }
+
+    #[test]
+    fn pack_invalid_paths_and_entries_return_typed_errors() {
+        let temp = TempDir::new("pack_hardening");
+        let manager = AssetManager::new();
+        let missing = temp.path().join("missing.3pak");
+
+        let mount_err = manager.mount_pack(&missing).unwrap_err();
+        assert!(matches!(
+            mount_err,
+            AssetError::Pack(PackError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+
+        let entries_err = manager.pack_entries(&missing).unwrap_err();
+        assert!(matches!(
+            entries_err,
+            AssetError::Pack(PackError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+
+        let tex_err = manager.load_pack_texture(&missing, "tex").unwrap_err();
+        assert!(matches!(
+            tex_err,
+            AssetError::Pack(PackError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+
+        let mesh_err = manager.load_pack_mesh(&missing, "mesh").unwrap_err();
+        assert!(matches!(
+            mesh_err,
+            AssetError::Pack(PackError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+
+        // Existing but corrupt pack must not be mounted.
+        let corrupt = temp.path().join("corrupt.3pak");
+        fs::write(&corrupt, b"not a pack").unwrap();
+        assert!(matches!(
+            manager.mount_pack(&corrupt),
+            Err(AssetError::Pack(PackError::InvalidFormat))
+        ));
+        assert!(manager.mounted_packs().unwrap().is_empty());
+        assert_eq!(manager.cache_len().unwrap(), 0);
+    }
+
+    #[test]
+    fn load_texture_image_uses_limited_decode_path() {
+        let temp = TempDir::new("texture_image_hardening");
+        let manager = AssetManager::new();
+        let png_path = temp.path().join("ok.png");
+        fs::write(&png_path, sample_png()).unwrap();
+        let loaded = manager.load_texture_image(&png_path).unwrap();
+        assert_eq!(loaded.width, 1);
+        assert_eq!(loaded.height, 1);
+        assert_eq!(manager.texture_count().unwrap(), 1);
+
+        let bad_path = temp.path().join("bad.png");
+        fs::write(&bad_path, b"not an image").unwrap();
+        let err = manager.load_texture_image(&bad_path).unwrap_err();
+        assert!(matches!(err, AssetError::Image(_)));
+        assert_eq!(manager.texture_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn benchmark_smoke_asset_cache_and_decode_deterministic() {
+        let temp = TempDir::new("asset_bench_smoke");
+        let manager = AssetManager::new();
+        let texture_path = temp.path().join("bench.3tex");
+        let mesh_path = temp.path().join("bench.3msh");
+        let texture = sample_texture([9, 8, 7, 6]);
+        let mesh = sample_mesh();
+        fs::write(&texture_path, texture.encode()).unwrap();
+        fs::write(&mesh_path, mesh.encode().unwrap()).unwrap();
+
+        let mut checksum: u64 = 0;
+        for _ in 0..64 {
+            let tex = manager.load_texture_auto(&texture_path).unwrap();
+            let msh = manager.load_mesh_auto(&mesh_path).unwrap();
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(u64::from(tex.width));
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(u64::from(tex.rgba8[0]));
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(msh.vertices.len() as u64);
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(msh.indices.len() as u64);
+        }
+
+        // Deterministic expected fold for the same inputs.
+        let mut expected: u64 = 0;
+        for _ in 0..64 {
+            expected = expected.wrapping_mul(131).wrapping_add(1);
+            expected = expected.wrapping_mul(131).wrapping_add(9);
+            expected = expected.wrapping_mul(131).wrapping_add(3);
+            expected = expected.wrapping_mul(131).wrapping_add(3);
+        }
+        assert_eq!(checksum, expected);
+        assert_eq!(manager.texture_count().unwrap(), 1);
+        assert_eq!(manager.mesh_count().unwrap(), 1);
     }
 }

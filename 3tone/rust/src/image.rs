@@ -52,6 +52,9 @@ impl From<std::io::Error> for ImageError {
 /// Decode an image by magic bytes. PNG and BMP are detected by signature; callers that
 /// know a file is TGA should call [`decode_tga`] or [`load_image`] with a path.
 pub fn decode_image(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ImageError::LimitExceeded);
+    }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(bytes)
     } else if bytes.starts_with(b"BM") {
@@ -239,6 +242,12 @@ fn parse_png_chunk(kind: &[u8], data: &[u8], state: &mut PngState) -> Result<(),
                 || data.len() > MAX_PNG_PLTE_BYTES
             {
                 return Err(ImageError::InvalidFormat);
+            }
+            if let Some(header) = state.header.as_ref() {
+                // PLTE is forbidden for grayscale and grayscale+alpha.
+                if header.color_type == 0 || header.color_type == 4 {
+                    return Err(ImageError::InvalidFormat);
+                }
             }
             state.palette = Some(
                 data.chunks_exact(3)
@@ -470,6 +479,15 @@ fn expand_png(
     } else {
         None
     };
+    let transparent_rgb = if header.color_type == 2 && transparency.len() == 6 {
+        Some([
+            u16::from(transparency[0]) * 256 + u16::from(transparency[1]),
+            u16::from(transparency[2]) * 256 + u16::from(transparency[3]),
+            u16::from(transparency[4]) * 256 + u16::from(transparency[5]),
+        ])
+    } else {
+        None
+    };
     for y in 0..height {
         let row = &pixels[y * row_bytes..(y + 1) * row_bytes];
         for x in 0..width {
@@ -487,7 +505,17 @@ fn expand_png(
                 2 => {
                     let base = x * 3;
                     let pixel = row.get(base..base + 3).ok_or(ImageError::InvalidFormat)?;
-                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                    let alpha = if transparent_rgb
+                        == Some([
+                            u16::from(pixel[0]),
+                            u16::from(pixel[1]),
+                            u16::from(pixel[2]),
+                        ]) {
+                        0
+                    } else {
+                        255
+                    };
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
                 }
                 3 => {
                     let palette = palette.ok_or(ImageError::InvalidFormat)?;
@@ -692,7 +720,14 @@ const DIST_EXTRA: [u32; 30] = [
 fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
     let mut reader = BitReader::new(data);
     let mut output = Vec::new();
+    let mut blocks = 0usize;
+    // Empty non-final blocks are rejected below, so block count is bounded by progress.
+    let max_blocks = data.len().saturating_add(max_output).saturating_add(2);
     loop {
+        blocks += 1;
+        if blocks > max_blocks {
+            return Err(ImageError::LimitExceeded);
+        }
         let final_block = reader.read_bits(1)? == 1;
         let block_type = reader.read_bits(2)?;
         match block_type {
@@ -710,6 +745,10 @@ fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
                 {
                     return Err(ImageError::InvalidFormat);
                 }
+                if length == 0 && !final_block {
+                    // Empty non-final stored blocks make no progress and can be used for DoS.
+                    return Err(ImageError::InvalidFormat);
+                }
                 output.reserve(length);
                 for _ in 0..length {
                     output.push(reader.read_byte()?);
@@ -724,6 +763,7 @@ fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
                 } else {
                     dynamic_huffman(&mut reader)?
                 };
+                let mut block_produced = 0usize;
                 loop {
                     let symbol = literal.decode(&mut reader)? as usize;
                     if symbol == 256 {
@@ -734,6 +774,7 @@ fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
                             return Err(ImageError::InvalidFormat);
                         }
                         output.push(symbol as u8);
+                        block_produced += 1;
                     } else {
                         let length_index =
                             symbol.checked_sub(257).ok_or(ImageError::InvalidFormat)?;
@@ -762,7 +803,11 @@ fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>, ImageError> {
                             let byte = output[output.len() - distance];
                             output.push(byte);
                         }
+                        block_produced += length;
                     }
+                }
+                if block_produced == 0 && !final_block {
+                    return Err(ImageError::InvalidFormat);
                 }
             }
             _ => return Err(ImageError::InvalidFormat),
@@ -880,17 +925,11 @@ fn adler32(data: &[u8]) -> u32 {
 /// Encode an RGBA8 texture as a valid non-interlaced PNG using stored (uncompressed)
 /// DEFLATE blocks. The output is deterministic and decodable by [`decode_png`].
 pub fn encode_png(texture: &TextureAsset) -> Result<Vec<u8>, ImageError> {
+    validate_texture_for_png(texture)?;
     let width = texture.width;
     let height = texture.height;
     let width_usize = width as usize;
     let height_usize = height as usize;
-    let expected = width_usize
-        .checked_mul(height_usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or(ImageError::LimitExceeded)?;
-    if expected != texture.rgba8.len() || expected > MAX_DECODED_BYTES {
-        return Err(ImageError::LimitExceeded);
-    }
     let row_bytes = width_usize
         .checked_mul(4)
         .ok_or(ImageError::LimitExceeded)?;
@@ -907,9 +946,9 @@ pub fn encode_png(texture: &TextureAsset) -> Result<Vec<u8>, ImageError> {
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    append_png_chunk(&mut out, *b"IHDR", &ihdr);
-    append_png_chunk(&mut out, *b"IDAT", &compressed);
-    append_png_chunk(&mut out, *b"IEND", &[]);
+    append_png_chunk(&mut out, *b"IHDR", &ihdr)?;
+    append_png_chunk(&mut out, *b"IDAT", &compressed)?;
+    append_png_chunk(&mut out, *b"IEND", &[])?;
     Ok(out)
 }
 
@@ -930,14 +969,16 @@ fn encode_png_scanlines(rgba: &[u8], width: usize, height: usize, row_bytes: usi
     raw
 }
 
-fn append_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+fn append_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) -> Result<(), ImageError> {
+    let length = u32::try_from(data.len()).map_err(|_| ImageError::LimitExceeded)?;
+    out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(&kind);
     out.extend_from_slice(data);
     let mut crc_input = Vec::with_capacity(4 + data.len());
     crc_input.extend_from_slice(&kind);
     crc_input.extend_from_slice(data);
     out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    Ok(())
 }
 
 fn zlib_store(data: &[u8]) -> Vec<u8> {
@@ -1150,14 +1191,12 @@ pub fn encode_png_indexed(texture: &TextureAsset, bit_depth: u8) -> Result<Vec<u
 }
 
 fn validate_texture_for_png(texture: &TextureAsset) -> Result<(), ImageError> {
-    let width_usize = texture.width as usize;
-    let height_usize = texture.height as usize;
-    let expected = width_usize
-        .checked_mul(height_usize)
-        .and_then(|pixels| pixels.checked_mul(4))
+    let expected_pixels = validate_dimensions(texture.width, texture.height)?;
+    let expected = expected_pixels
+        .checked_mul(4)
         .ok_or(ImageError::LimitExceeded)?;
-    if expected != texture.rgba8.len() || expected > MAX_DECODED_BYTES {
-        return Err(ImageError::LimitExceeded);
+    if expected != texture.rgba8.len() {
+        return Err(ImageError::InvalidFormat);
     }
     Ok(())
 }
@@ -1180,21 +1219,27 @@ fn build_png_from_raw(
     trns: Option<&[u8]>,
     raw: &[u8],
 ) -> Result<Vec<u8>, ImageError> {
+    if width == 0 || height == 0 {
+        return Err(ImageError::InvalidFormat);
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(ImageError::LimitExceeded);
+    }
     let compressed = zlib_store(raw);
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
-    append_png_chunk(&mut out, *b"IHDR", &ihdr);
+    append_png_chunk(&mut out, *b"IHDR", &ihdr)?;
     if let Some(p) = palette {
-        append_png_chunk(&mut out, *b"PLTE", p);
+        append_png_chunk(&mut out, *b"PLTE", p)?;
     }
     if let Some(t) = trns {
-        append_png_chunk(&mut out, *b"tRNS", t);
+        append_png_chunk(&mut out, *b"tRNS", t)?;
     }
-    append_png_chunk(&mut out, *b"IDAT", &compressed);
-    append_png_chunk(&mut out, *b"IEND", &[]);
+    append_png_chunk(&mut out, *b"IDAT", &compressed)?;
+    append_png_chunk(&mut out, *b"IEND", &[])?;
     Ok(out)
 }
 
@@ -1202,11 +1247,24 @@ fn build_png_from_raw(
 // BMP
 // ---------------------------------------------------------------------------
 
-/// Decode BMP data into an RGBA8 texture.
-pub fn decode_bmp(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
-    if bytes.len() < 26 || !bytes.starts_with(b"BM") {
-        return Err(ImageError::InvalidFormat);
-    }
+/// Validated BITMAPINFOHEADER fields and derived row layout for BMP decoding.
+struct BmpHeader {
+    pixel_offset: usize,
+    width: i32,
+    width_u32: u32,
+    height: u32,
+    top_down: bool,
+    bytes_per_pixel: usize,
+    row_bytes: usize,
+    stride: usize,
+    pixel_count: usize,
+}
+
+/// Parse and validate the BMP information header and pixel-buffer bounds.
+///
+/// The caller has already checked the total size limit and the `BM` magic;
+/// every remaining header read is range-checked here.
+fn parse_bmp_header(bytes: &[u8]) -> Result<BmpHeader, ImageError> {
     let pixel_offset = u32::from_le_bytes(
         bytes[10..14]
             .try_into()
@@ -1254,27 +1312,73 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
     let top_down = raw_height < 0;
     let height = raw_height.unsigned_abs();
     let width_u32 = u32::try_from(width).map_err(|_| ImageError::InvalidFormat)?;
-    let pixels = validate_dimensions(width_u32, height)?;
+    let pixel_count = validate_dimensions(width_u32, height)?;
     let bytes_per_pixel = usize::from(bits_per_pixel / 8);
     let row_bytes = (width as usize)
         .checked_mul(bytes_per_pixel)
         .ok_or(ImageError::LimitExceeded)?;
-    let stride = (row_bytes + 3) & !3;
+    let stride = row_bytes
+        .checked_add(3)
+        .map(|value| value & !3)
+        .ok_or(ImageError::LimitExceeded)?;
     let required = height
         .try_into()
         .ok()
         .and_then(|h: usize| h.checked_mul(stride))
         .and_then(|n| n.checked_add(pixel_offset))
         .ok_or(ImageError::LimitExceeded)?;
-    if required > bytes.len() || pixel_offset < 14 + dib_size {
+    if required > bytes.len() || pixel_offset < 14 + dib_size || pixel_offset > bytes.len() {
         return Err(ImageError::InvalidFormat);
     }
-    let mut rgba = vec![0_u8; pixels * 4];
+    Ok(BmpHeader {
+        pixel_offset,
+        width,
+        width_u32,
+        height,
+        top_down,
+        bytes_per_pixel,
+        row_bytes,
+        stride,
+        pixel_count,
+    })
+}
+
+/// Decode BMP data into an RGBA8 texture.
+pub fn decode_bmp(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ImageError::LimitExceeded);
+    }
+    if bytes.len() < 26 || !bytes.starts_with(b"BM") {
+        return Err(ImageError::InvalidFormat);
+    }
+    let BmpHeader {
+        pixel_offset,
+        width,
+        width_u32,
+        height,
+        top_down,
+        bytes_per_pixel,
+        row_bytes,
+        stride,
+        pixel_count,
+    } = parse_bmp_header(bytes)?;
+    let mut rgba = vec![0_u8; pixel_count * 4];
     let rows = height as usize;
     for y in 0..rows {
         let source_y = if top_down { y } else { rows - 1 - y };
-        let row =
-            &bytes[pixel_offset + source_y * stride..pixel_offset + source_y * stride + row_bytes];
+        let row_start = pixel_offset
+            .checked_add(
+                source_y
+                    .checked_mul(stride)
+                    .ok_or(ImageError::LimitExceeded)?,
+            )
+            .ok_or(ImageError::LimitExceeded)?;
+        let row_end = row_start
+            .checked_add(row_bytes)
+            .ok_or(ImageError::LimitExceeded)?;
+        let row = bytes
+            .get(row_start..row_end)
+            .ok_or(ImageError::InvalidFormat)?;
         let out_start = y * (width as usize) * 4;
         for x in 0..width as usize {
             let b = row[x * bytes_per_pixel];
@@ -1298,6 +1402,9 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
 
 /// Decode TGA data into an RGBA8 texture.
 pub fn decode_tga(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ImageError::LimitExceeded);
+    }
     if bytes.len() < 18 {
         return Err(ImageError::InvalidFormat);
     }
@@ -1311,12 +1418,28 @@ pub fn decode_tga(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
     let height = u32::from(u16::from_le_bytes([bytes[14], bytes[15]]));
     let pixel_depth = bytes[16];
     let descriptor = bytes[17];
+    if descriptor & 0xC0 != 0 {
+        return Err(ImageError::UnsupportedFormat);
+    }
+    let alpha_attribute_bits = descriptor & 0x0F;
     let channels = match (image_type, pixel_depth) {
         (2 | 10, 24) => 3,
         (2 | 10, 32) => 4,
         (3 | 11, 8) => 1,
         _ => return Err(ImageError::UnsupportedFormat),
     };
+    match channels {
+        4 => {
+            if alpha_attribute_bits != 0 && alpha_attribute_bits != 8 {
+                return Err(ImageError::UnsupportedFormat);
+            }
+        }
+        _ => {
+            if alpha_attribute_bits != 0 {
+                return Err(ImageError::UnsupportedFormat);
+            }
+        }
+    }
     let pixels = validate_dimensions(width, height)?;
     let start = 18_usize
         .checked_add(id_length)
@@ -1325,7 +1448,7 @@ pub fn decode_tga(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
         return Err(ImageError::InvalidFormat);
     }
     let decoded = decode_tga_pixels(bytes, start, pixels, channels, image_type)?;
-    let rgba = expand_tga_pixels(&decoded, width, height, channels, descriptor);
+    let rgba = expand_tga_pixels(&decoded, width, height, channels, descriptor)?;
     TextureAsset::new(width, height, rgba).map_err(|_| ImageError::LimitExceeded)
 }
 
@@ -1387,12 +1510,26 @@ fn expand_tga_pixels(
     height: u32,
     channels: usize,
     descriptor: u8,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ImageError> {
     let width_usize = width as usize;
     let height_usize = height as usize;
+    let pixel_count = width_usize
+        .checked_mul(height_usize)
+        .ok_or(ImageError::LimitExceeded)?;
+    let expected = pixel_count
+        .checked_mul(channels)
+        .ok_or(ImageError::LimitExceeded)?;
+    if decoded.len() != expected {
+        return Err(ImageError::InvalidFormat);
+    }
     let top_origin = descriptor & 0x20 != 0;
     let right_origin = descriptor & 0x10 != 0;
-    let mut rgba = vec![0_u8; width_usize * height_usize * 4];
+    let mut rgba = vec![
+        0_u8;
+        pixel_count
+            .checked_mul(4)
+            .ok_or(ImageError::LimitExceeded)?
+    ];
     for source_y in 0..height_usize {
         let y = if top_origin {
             source_y
@@ -1407,28 +1544,24 @@ fn expand_tga_pixels(
             };
             let source_index = (source_y * width_usize + source_x) * channels;
             let destination_index = (y * width_usize + x) * 4;
+            let source = decoded
+                .get(source_index..source_index + channels)
+                .ok_or(ImageError::InvalidFormat)?;
+            let destination = rgba
+                .get_mut(destination_index..destination_index + 4)
+                .ok_or(ImageError::InvalidFormat)?;
             let pixel = match channels {
                 1 => {
-                    let gray = decoded[source_index];
+                    let gray = source[0];
                     [gray, gray, gray, 255]
                 }
-                3 => [
-                    decoded[source_index + 2],
-                    decoded[source_index + 1],
-                    decoded[source_index],
-                    255,
-                ],
-                _ => [
-                    decoded[source_index + 2],
-                    decoded[source_index + 1],
-                    decoded[source_index],
-                    decoded[source_index + 3],
-                ],
+                3 => [source[2], source[1], source[0], 255],
+                _ => [source[2], source[1], source[0], source[3]],
             };
-            rgba[destination_index..destination_index + 4].copy_from_slice(&pixel);
+            destination.copy_from_slice(&pixel);
         }
     }
-    rgba
+    Ok(rgba)
 }
 
 #[cfg(test)]
@@ -2136,6 +2269,131 @@ mod tests {
         let a = encode_png(&tex).unwrap();
         let b = encode_png(&tex).unwrap();
         assert_eq!(a, b);
-        let _ = decode_png(&a).unwrap();
+        let decoded = decode_png(&a).unwrap();
+        assert_eq!(decoded.rgba8, tex.rgba8);
+    }
+
+    #[test]
+    fn png_decode_benchmark_smoke_deterministic() {
+        let tex = TextureAsset::new(8, 8, [11, 22, 33, 255].repeat(64)).unwrap();
+        let bytes = encode_png(&tex).unwrap();
+        let mut fold: u64 = 0;
+        for _ in 0..64 {
+            let decoded = decode_png(&bytes).unwrap();
+            fold = fold.wrapping_add(decoded.rgba8.len() as u64);
+            fold = fold.wrapping_add(u64::from(decoded.rgba8[0]));
+            fold = fold.wrapping_add(u64::from(*decoded.rgba8.last().unwrap_or(&0)));
+        }
+        let expected = (64_u64) * ((8_u64 * 8_u64 * 4_u64) + 11_u64 + 255_u64);
+        assert_eq!(fold, expected);
+    }
+
+    #[test]
+    fn rejects_png_empty_nonfinal_stored_block() {
+        // zlib header + one empty non-final stored block + final empty stored block + adler32
+        let mut zlib = vec![0x78, 0x01];
+        // BFINAL=0, BTYPE=00, align to byte already at byte boundary
+        zlib.push(0x00);
+        zlib.extend_from_slice(&0_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!0_u16).to_le_bytes());
+        // final empty stored block
+        zlib.push(0x01);
+        zlib.extend_from_slice(&0_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!0_u16).to_le_bytes());
+        zlib.extend_from_slice(&adler32(&[]).to_be_bytes());
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png_chunk(&mut png, *b"IHDR", &ihdr);
+        png_chunk(&mut png, *b"IDAT", &zlib);
+        png_chunk(&mut png, *b"IEND", &[]);
+        assert!(matches!(decode_png(&png), Err(ImageError::InvalidFormat)));
+    }
+
+    #[test]
+    fn decodes_rgb_png_with_trns_transparency() {
+        // 1x2 RGB: first pixel is transparent key (1,2,3), second is opaque.
+        let raw = vec![0, 1, 2, 3, 0, 4, 5, 6];
+        let bytes = build_png(1, 2, 2, 8, 0, None, Some(&[0, 1, 0, 2, 0, 3]), &raw);
+        let texture = decode_png(&bytes).unwrap();
+        assert_eq!(texture.rgba8, vec![1, 2, 3, 0, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn rejects_png_plte_for_grayscale() {
+        let raw = vec![0, 10];
+        let bytes = build_png(1, 1, 0, 8, 0, Some(&[0, 0, 0]), None, &raw);
+        assert!(matches!(decode_png(&bytes), Err(ImageError::InvalidFormat)));
+    }
+
+    #[test]
+    fn rejects_tga_invalid_descriptor_and_truncated() {
+        let mut tga = vec![0_u8; 18 + 4];
+        tga[2] = 2;
+        tga[12] = 1;
+        tga[14] = 1;
+        tga[16] = 32;
+        tga[17] = 0x28; // top-origin + 8 alpha bits: valid
+        tga[18..22].copy_from_slice(&[0, 0, 255, 255]);
+        assert_eq!(decode_tga(&tga).unwrap().rgba8, vec![255, 0, 0, 255]);
+
+        let mut bad = tga.clone();
+        bad[17] = 0xC0; // reserved bits set
+        assert!(matches!(
+            decode_tga(&bad),
+            Err(ImageError::UnsupportedFormat)
+        ));
+
+        let mut bad_alpha = tga.clone();
+        bad_alpha[17] = 0x24; // 4 alpha attribute bits for 32-bit image
+        assert!(matches!(
+            decode_tga(&bad_alpha),
+            Err(ImageError::UnsupportedFormat)
+        ));
+
+        let mut truncated = tga.clone();
+        truncated.truncate(18); // valid header, missing pixel payload
+        assert!(matches!(
+            decode_tga(&truncated),
+            Err(ImageError::InvalidFormat)
+        ));
+    }
+
+    #[test]
+    fn rejects_bmp_invalid_layout() {
+        let mut bmp = vec![0_u8; 54 + 4];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54_u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32_u16.to_le_bytes());
+        bmp[30..34].copy_from_slice(&0_u32.to_le_bytes());
+        bmp[54..58].copy_from_slice(&[255, 0, 0, 255]);
+        assert_eq!(decode_bmp(&bmp).unwrap().rgba8, vec![0, 0, 255, 255]);
+
+        let mut bad_offset = bmp.clone();
+        bad_offset[10..14].copy_from_slice(&10_u32.to_le_bytes());
+        assert!(matches!(
+            decode_bmp(&bad_offset),
+            Err(ImageError::InvalidFormat)
+        ));
+
+        let mut bad_compression = bmp.clone();
+        bad_compression[30..34].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(matches!(
+            decode_bmp(&bad_compression),
+            Err(ImageError::UnsupportedFormat)
+        ));
+
+        let mut truncated = bmp.clone();
+        truncated.truncate(57);
+        assert!(matches!(
+            decode_bmp(&truncated),
+            Err(ImageError::InvalidFormat)
+        ));
     }
 }

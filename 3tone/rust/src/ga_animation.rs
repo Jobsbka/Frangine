@@ -163,6 +163,64 @@ pub enum MotorInterpolation {
     Nlerp,
 }
 
+impl MotorInterpolation {
+    /// Stable lowercase name of the interpolation mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Slerp => "slerp",
+            Self::Nlerp => "nlerp",
+        }
+    }
+
+    /// Parse an interpolation mode by its exact lowercase [`Self::as_str`] name.
+    pub fn parse(text: &str) -> Result<Self, AnimError> {
+        match text {
+            "slerp" => Ok(Self::Slerp),
+            "nlerp" => Ok(Self::Nlerp),
+            _ => Err(AnimError::InvalidInterpolation),
+        }
+    }
+}
+
+/// Loop/wrap mode for sampling outside the key time range.
+///
+/// `Clamp` preserves the existing default behavior: finite times before the
+/// first key return the first pose and finite times after the last key return
+/// the last pose.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LoopMode {
+    /// Clamp to the first/last key (default).
+    #[default]
+    Clamp,
+    /// Repeat the track interval `[first, last]` by wrapping time.
+    Repeat,
+    /// Ping-pong the track interval forward and backward.
+    PingPong,
+}
+
+impl LoopMode {
+    /// Stable lowercase name of the loop mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clamp => "clamp",
+            Self::Repeat => "repeat",
+            Self::PingPong => "ping_pong",
+        }
+    }
+
+    /// Parse a loop mode by its exact lowercase [`Self::as_str`] name.
+    pub fn parse(text: &str) -> Result<Self, AnimError> {
+        match text {
+            "clamp" => Ok(Self::Clamp),
+            "repeat" => Ok(Self::Repeat),
+            "ping_pong" => Ok(Self::PingPong),
+            _ => Err(AnimError::InvalidLoopMode),
+        }
+    }
+}
+
 /// One keyframe of a [`MotorTrack`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotorKeyframe {
@@ -186,6 +244,8 @@ impl MotorKeyframe {
         if !is_valid_key_time(time) {
             return Err(AnimError::InvalidKeyTime { index: 0 });
         }
+        // Normalize -0.0 to +0.0 for deterministic storage/comparisons.
+        let time = if time == 0.0 { 0.0 } else { time };
         let pose = pose
             .normalize()
             .map_err(|source| AnimError::InvalidPose { index: 0, source })?;
@@ -242,12 +302,15 @@ impl MotorTrack {
             if !is_valid_key_time(key.time) {
                 return Err(AnimError::InvalidKeyTime { index });
             }
+            // Normalize -0.0 to +0.0 for deterministic storage/comparisons.
+            let time = if key.time == 0.0 { 0.0 } else { key.time };
             if let Some(previous) = previous_time {
-                if key.time <= previous {
+                if time <= previous {
                     return Err(AnimError::NonIncreasingKeyTime { index });
                 }
             }
-            previous_time = Some(key.time);
+            previous_time = Some(time);
+            key.time = time;
             key.pose = key
                 .pose
                 .normalize()
@@ -312,6 +375,116 @@ impl MotorTrack {
     /// `MotorInterpolation::Slerp` preserves existing behavior; `Nlerp` uses
     /// deterministic normalized linear motor interpolation.
     pub fn sample_with_interp(
+        &self,
+        time: f32,
+        easing: Easing,
+        interp: MotorInterpolation,
+    ) -> Result<Motor, AnimError> {
+        self.sample_looped_with_interp(time, easing, LoopMode::Clamp, interp)
+    }
+
+    /// Sample the track at `time` using the track easing and a loop mode.
+    pub fn sample_looped(&self, time: f32, mode: LoopMode) -> Result<Motor, AnimError> {
+        self.sample_looped_with_interp(time, self.easing, mode, MotorInterpolation::Slerp)
+    }
+
+    /// Sample the track at `time` with caller-supplied easing and loop mode.
+    pub fn sample_looped_with(
+        &self,
+        time: f32,
+        easing: Easing,
+        mode: LoopMode,
+    ) -> Result<Motor, AnimError> {
+        self.sample_looped_with_interp(time, easing, mode, MotorInterpolation::Slerp)
+    }
+
+    /// Sample the track at `time` with caller-supplied easing, loop mode and interpolation.
+    ///
+    /// `LoopMode::Clamp` preserves existing behavior. `Repeat` and `PingPong`
+    /// wrap finite times into the track interval `[first_time, last_time]`.
+    /// Tracks with zero duration (single key) always return the single pose for
+    /// any finite sample time.
+    pub fn sample_looped_with_interp(
+        &self,
+        time: f32,
+        easing: Easing,
+        mode: LoopMode,
+        interp: MotorInterpolation,
+    ) -> Result<Motor, AnimError> {
+        if !time.is_finite() {
+            return Err(AnimError::InvalidTime);
+        }
+        let mapped = self.map_time_for_mode(time, mode)?;
+        self.sample_clamped(mapped, easing, interp)
+    }
+
+    /// Number of validated keyframes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// A track is never empty after successful construction.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    fn map_time_for_mode(&self, time: f32, mode: LoopMode) -> Result<f32, AnimError> {
+        let first = self.keys.first().ok_or(AnimError::EmptyTrack)?;
+        let last = self.keys.last().ok_or(AnimError::EmptyTrack)?;
+        if matches!(mode, LoopMode::Clamp) {
+            return Ok(time);
+        }
+        let start = f64::from(first.time);
+        let end = f64::from(last.time);
+        let duration = end - start;
+        if !duration.is_finite() || duration < 0.0 {
+            return Err(AnimError::NumericOverflow);
+        }
+        if duration == 0.0 {
+            return Ok(first.time);
+        }
+        let t = f64::from(time);
+        let mapped = match mode {
+            LoopMode::Clamp => t,
+            LoopMode::Repeat => {
+                let offset = t - start;
+                let wrapped = offset.rem_euclid(duration);
+                start + wrapped
+            }
+            LoopMode::PingPong => {
+                let period = duration * 2.0;
+                if !period.is_finite() || period <= 0.0 {
+                    return Err(AnimError::NumericOverflow);
+                }
+                let offset = t - start;
+                let mut phase = offset.rem_euclid(period);
+                if phase > duration {
+                    phase = period - phase;
+                }
+                start + phase
+            }
+        };
+        if !mapped.is_finite() {
+            return Err(AnimError::NumericOverflow);
+        }
+        let clamped = mapped.clamp(start, end);
+        let result = clamped as f32;
+        if !result.is_finite() {
+            return Err(AnimError::NumericOverflow);
+        }
+        // Keep result inside the valid key range after f32 rounding.
+        if result < first.time {
+            return Ok(first.time);
+        }
+        if result > last.time {
+            return Ok(last.time);
+        }
+        Ok(result)
+    }
+
+    fn sample_clamped(
         &self,
         time: f32,
         easing: Easing,
@@ -402,6 +575,10 @@ pub enum AnimError {
     /// An easing parameter is outside the valid `0.0..=1.0` domain or an
     /// easing name is unknown.
     InvalidEasing,
+    /// An interpolation mode name is unknown.
+    InvalidInterpolation,
+    /// A loop mode name is unknown.
+    InvalidLoopMode,
     /// An interpolation result overflowed `f32` or was non-finite.
     NumericOverflow,
     /// Reserve for a keyframe buffer allocation failure.
@@ -427,6 +604,8 @@ impl fmt::Display for AnimError {
             }
             Self::InvalidTime => f.write_str("sample time must be finite"),
             Self::InvalidEasing => f.write_str("easing parameter must be finite and within 0..=1"),
+            Self::InvalidInterpolation => f.write_str("interpolation mode name is unknown"),
+            Self::InvalidLoopMode => f.write_str("loop mode name is unknown"),
             Self::NumericOverflow => f.write_str("numeric overflow in motor animation"),
             Self::AllocationFailed => f.write_str("failed to allocate motor keyframes"),
         }
@@ -1095,5 +1274,168 @@ mod tests {
         }
         assert!(acc.is_finite());
         assert!(acc > 0.0);
+    }
+
+    #[test]
+    fn interpolation_mode_name_roundtrip_and_invalid() {
+        let cases = [
+            (MotorInterpolation::Slerp, "slerp"),
+            (MotorInterpolation::Nlerp, "nlerp"),
+        ];
+        for (mode, name) in cases {
+            assert_eq!(mode.as_str(), name);
+            assert_eq!(MotorInterpolation::parse(name), Ok(mode));
+        }
+        assert_eq!(MotorInterpolation::default(), MotorInterpolation::Slerp);
+        for bad in ["", "Slerp", "linear", "nlerp "] {
+            assert_eq!(
+                MotorInterpolation::parse(bad),
+                Err(AnimError::InvalidInterpolation)
+            );
+        }
+    }
+
+    #[test]
+    fn loop_mode_name_roundtrip_and_invalid() {
+        let cases = [
+            (LoopMode::Clamp, "clamp"),
+            (LoopMode::Repeat, "repeat"),
+            (LoopMode::PingPong, "ping_pong"),
+        ];
+        for (mode, name) in cases {
+            assert_eq!(mode.as_str(), name);
+            assert_eq!(LoopMode::parse(name), Ok(mode));
+        }
+        assert_eq!(LoopMode::default(), LoopMode::Clamp);
+        for bad in ["", "Clamp", "loop", "ping-pong"] {
+            assert_eq!(LoopMode::parse(bad), Err(AnimError::InvalidLoopMode));
+        }
+    }
+
+    #[test]
+    fn sample_looped_repeat_wraps_time_deterministically() {
+        let track = MotorTrack::new(
+            vec![key(0.0, identity()), key(1.0, translation(10.0, 0.0, 0.0))],
+            Easing::Linear,
+        )
+        .expect("track");
+        let p = track
+            .sample_looped(1.25, LoopMode::Repeat)
+            .expect("repeat sample");
+        assert_point_close(
+            p.apply_point([0.0; 3]).expect("point"),
+            [2.5, 0.0, 0.0],
+            TOL,
+        );
+        let p_neg = track
+            .sample_looped(-0.25, LoopMode::Repeat)
+            .expect("repeat negative");
+        assert_point_close(
+            p_neg.apply_point([0.0; 3]).expect("point"),
+            [7.5, 0.0, 0.0],
+            TOL,
+        );
+        let at_start = track
+            .sample_looped(2.0, LoopMode::Repeat)
+            .expect("repeat boundary");
+        assert_point_close(
+            at_start.apply_point([0.0; 3]).expect("point"),
+            [0.0, 0.0, 0.0],
+            TOL,
+        );
+    }
+
+    #[test]
+    fn sample_looped_ping_pong_wraps_forward_and_backward() {
+        let track = MotorTrack::new(
+            vec![key(0.0, identity()), key(1.0, translation(10.0, 0.0, 0.0))],
+            Easing::Linear,
+        )
+        .expect("track");
+        let forward = track
+            .sample_looped(0.25, LoopMode::PingPong)
+            .expect("forward");
+        assert_point_close(
+            forward.apply_point([0.0; 3]).expect("point"),
+            [2.5, 0.0, 0.0],
+            TOL,
+        );
+        let backward = track
+            .sample_looped(1.25, LoopMode::PingPong)
+            .expect("backward");
+        assert_point_close(
+            backward.apply_point([0.0; 3]).expect("point"),
+            [7.5, 0.0, 0.0],
+            TOL,
+        );
+        let end = track.sample_looped(1.0, LoopMode::PingPong).expect("end");
+        assert_point_close(
+            end.apply_point([0.0; 3]).expect("point"),
+            [10.0, 0.0, 0.0],
+            TOL,
+        );
+        let wrapped_start = track
+            .sample_looped(2.0, LoopMode::PingPong)
+            .expect("wrapped start");
+        assert_point_close(
+            wrapped_start.apply_point([0.0; 3]).expect("point"),
+            [0.0, 0.0, 0.0],
+            TOL,
+        );
+    }
+
+    #[test]
+    fn sample_looped_single_key_and_invalid_time() {
+        let pose = translation(1.0, 2.0, 3.0);
+        let track = MotorTrack::new(vec![key(5.0, pose)], Easing::Linear).expect("track");
+        for mode in [LoopMode::Clamp, LoopMode::Repeat, LoopMode::PingPong] {
+            let sampled = track.sample_looped(999.0, mode).expect("finite sample");
+            assert_eq!(sampled, track.keys()[0].pose);
+            let sampled_neg = track.sample_looped(-999.0, mode).expect("negative sample");
+            assert_eq!(sampled_neg, track.keys()[0].pose);
+        }
+        assert_eq!(
+            track.sample_looped(f32::NAN, LoopMode::Repeat),
+            Err(AnimError::InvalidTime)
+        );
+        assert_eq!(
+            track.sample_looped(f32::INFINITY, LoopMode::PingPong),
+            Err(AnimError::InvalidTime)
+        );
+    }
+
+    #[test]
+    fn keyframe_negative_zero_is_normalized() {
+        let frame = MotorKeyframe::new(-0.0, identity()).expect("keyframe");
+        assert_eq!(frame.time, 0.0);
+        assert!(frame.time.is_sign_positive());
+        let track = MotorTrack::new(
+            vec![key(-0.0, identity()), key(1.0, identity())],
+            Easing::Linear,
+        )
+        .expect("track");
+        assert_eq!(track.keys()[0].time, 0.0);
+        assert!(track.keys()[0].time.is_sign_positive());
+    }
+
+    #[test]
+    fn track_len_and_error_variants_display() {
+        let track = MotorTrack::new(
+            vec![key(0.0, identity()), key(1.0, identity())],
+            Easing::Linear,
+        )
+        .expect("track");
+        assert_eq!(track.len(), 2);
+        assert!(!track.is_empty());
+        assert_eq!(
+            AnimError::InvalidInterpolation.to_string(),
+            "interpolation mode name is unknown"
+        );
+        assert_eq!(
+            AnimError::InvalidLoopMode.to_string(),
+            "loop mode name is unknown"
+        );
+        assert!(AnimError::InvalidInterpolation.source().is_none());
+        assert!(AnimError::InvalidLoopMode.source().is_none());
     }
 }

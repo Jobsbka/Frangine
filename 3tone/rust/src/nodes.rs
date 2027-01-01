@@ -379,7 +379,10 @@ impl NodeKernel for TextTextureKernel {
             _ => return Err("TextTexture requires a text fontPath parameter".into()),
         };
         let font_size = match node.parameter("fontSize") {
-            Some(Value::Number(size)) => *size as f32,
+            Some(Value::Number(size)) if size.is_finite() => *size as f32,
+            Some(Value::Number(_)) => {
+                return Err("TextTexture fontSize must be finite".into());
+            }
             Some(Value::Integer(size)) => *size as f32,
             None => 24.0,
             Some(other) => {
@@ -434,7 +437,16 @@ impl NodeKernel for ConstantMultivectorPgaKernel {
             ));
         }
         match node.parameter("value") {
-            Some(Value::Pga3d(value)) => Ok(vec![Value::Pga3d(*value)]),
+            Some(Value::Pga3d(value)) => {
+                if !value
+                    .coefficients()
+                    .iter()
+                    .all(|coefficient| coefficient.is_finite())
+                {
+                    return Err("ConstantMultivectorPGA value must be finite".into());
+                }
+                Ok(vec![Value::Pga3d(*value)])
+            }
             Some(other) => Err(format!(
                 "ConstantMultivectorPGA value must be pga3d, got {}",
                 other.type_name()
@@ -450,9 +462,18 @@ impl NodeKernel for GeometricProductPgaKernel {
         let [Value::Pga3d(lhs), Value::Pga3d(rhs)] = inputs else {
             return Err("GeometricProductPGA expects two pga3d inputs".into());
         };
-        lhs.geometric_product(rhs)
-            .map(|value| vec![Value::Pga3d(value)])
-            .map_err(|error| format!("GeometricProductPGA failed: {error}"))
+        if !lhs.coefficients().iter().all(|value| value.is_finite())
+            || !rhs.coefficients().iter().all(|value| value.is_finite())
+        {
+            return Err("GeometricProductPGA inputs must be finite".into());
+        }
+        let result = lhs
+            .geometric_product(rhs)
+            .map_err(|error| format!("GeometricProductPGA failed: {error}"))?;
+        if !result.coefficients().iter().all(|value| value.is_finite()) {
+            return Err("GeometricProductPGA output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(result)])
     }
 }
 
@@ -462,9 +483,18 @@ impl NodeKernel for WedgePgaKernel {
         let [Value::Pga3d(lhs), Value::Pga3d(rhs)] = inputs else {
             return Err("WedgePGA expects two pga3d inputs".into());
         };
-        lhs.wedge(rhs)
-            .map(|value| vec![Value::Pga3d(value)])
-            .map_err(|error| format!("WedgePGA failed: {error}"))
+        if !lhs.coefficients().iter().all(|value| value.is_finite())
+            || !rhs.coefficients().iter().all(|value| value.is_finite())
+        {
+            return Err("WedgePGA inputs must be finite".into());
+        }
+        let result = lhs
+            .wedge(rhs)
+            .map_err(|error| format!("WedgePGA failed: {error}"))?;
+        if !result.coefficients().iter().all(|value| value.is_finite()) {
+            return Err("WedgePGA output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(result)])
     }
 }
 
@@ -474,9 +504,18 @@ impl NodeKernel for LeftContractionPgaKernel {
         let [Value::Pga3d(lhs), Value::Pga3d(rhs)] = inputs else {
             return Err("LeftContractionPGA expects two pga3d inputs".into());
         };
-        lhs.left_contraction(rhs)
-            .map(|value| vec![Value::Pga3d(value)])
-            .map_err(|error| format!("LeftContractionPGA failed: {error}"))
+        if !lhs.coefficients().iter().all(|value| value.is_finite())
+            || !rhs.coefficients().iter().all(|value| value.is_finite())
+        {
+            return Err("LeftContractionPGA inputs must be finite".into());
+        }
+        let result = lhs
+            .left_contraction(rhs)
+            .map_err(|error| format!("LeftContractionPGA failed: {error}"))?;
+        if !result.coefficients().iter().all(|value| value.is_finite()) {
+            return Err("LeftContractionPGA output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(result)])
     }
 }
 
@@ -486,7 +525,22 @@ impl NodeKernel for ReversePgaKernel {
         let [Value::Pga3d(value)] = inputs else {
             return Err("ReversePGA expects one pga3d input".into());
         };
-        Ok(vec![Value::Pga3d(value.reverse())])
+        if !value
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("ReversePGA input must be finite".into());
+        }
+        let result = value.reverse();
+        if !result
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("ReversePGA output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(result)])
     }
 }
 
@@ -499,6 +553,13 @@ impl NodeKernel for GradePgaKernel {
         let [Value::Pga3d(value)] = inputs else {
             return Err("GradePGA expects one pga3d input".into());
         };
+        if !value
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("GradePGA input must be finite".into());
+        }
         let grade = match node.parameter("grade") {
             Some(Value::Integer(grade)) => *grade,
             Some(other) => {
@@ -515,10 +576,17 @@ impl NodeKernel for GradePgaKernel {
                 Pga3d::DIMENSION
             ));
         }
-        value
+        let graded = value
             .grade(grade as usize)
-            .map(|graded| vec![Value::Pga3d(graded)])
-            .map_err(|error| format!("GradePGA failed: {error}"))
+            .map_err(|error| format!("GradePGA failed: {error}"))?;
+        if !graded
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("GradePGA output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(graded)])
     }
 }
 
@@ -528,10 +596,24 @@ impl NodeKernel for NormalizePgaKernel {
         let [Value::Pga3d(value)] = inputs else {
             return Err("NormalizePGA expects one pga3d input".into());
         };
-        value
+        if !value
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("NormalizePGA input must be finite".into());
+        }
+        let normalized = value
             .normalize()
-            .map(|normalized| vec![Value::Pga3d(normalized)])
-            .map_err(|error| format!("NormalizePGA failed: {error}"))
+            .map_err(|error| format!("NormalizePGA failed: {error}"))?;
+        if !normalized
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("NormalizePGA output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(normalized)])
     }
 }
 
@@ -546,6 +628,12 @@ impl NodeKernel for ConstructMotorPgaKernel {
         };
         if !angle.is_finite() {
             return Err("ConstructMotorPGA angle must be finite".into());
+        }
+        if !axis.iter().all(|value| value.is_finite()) {
+            return Err("ConstructMotorPGA axis must be finite".into());
+        }
+        if !translation.iter().all(|value| value.is_finite()) {
+            return Err("ConstructMotorPGA translation must be finite".into());
         }
         if angle.abs() > f64::from(f32::MAX) {
             return Err("ConstructMotorPGA angle is outside the f32 range".into());
@@ -562,10 +650,31 @@ impl NodeKernel for VersorTransformPgaKernel {
         let [Value::Motor(motor), Value::Pga3d(value)] = inputs else {
             return Err("VersorTransformPGA expects motor and pga3d inputs".into());
         };
-        motor
+        if !value
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("VersorTransformPGA value must be finite".into());
+        }
+        if !motor
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("VersorTransformPGA motor must be finite".into());
+        }
+        let transformed = motor
             .apply_multivector(value)
-            .map(|transformed| vec![Value::Pga3d(transformed)])
-            .map_err(|error| format!("VersorTransformPGA failed: {error}"))
+            .map_err(|error| format!("VersorTransformPGA failed: {error}"))?;
+        if !transformed
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("VersorTransformPGA output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(transformed)])
     }
 }
 
@@ -577,6 +686,17 @@ impl NodeKernel for SlerpPgaKernel {
         };
         if !t.is_finite() {
             return Err("SlerpPGA t must be finite".into());
+        }
+        if !start
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+            || !end
+                .coefficients()
+                .iter()
+                .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("SlerpPGA motors must be finite".into());
         }
         if t.abs() > f64::from(f32::MAX) {
             return Err("SlerpPGA t is outside the f32 range".into());
@@ -594,10 +714,23 @@ impl NodeKernel for TransformPointPgaKernel {
         let [Value::Motor(motor), Value::Vector3(point)] = inputs else {
             return Err("TransformPointPGA expects motor and vec3 inputs".into());
         };
-        motor
+        if !point.iter().all(|value| value.is_finite()) {
+            return Err("TransformPointPGA point must be finite".into());
+        }
+        if !motor
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("TransformPointPGA motor must be finite".into());
+        }
+        let transformed = motor
             .apply_point(*point)
-            .map(|point| vec![Value::Vector3(point)])
-            .map_err(|error| format!("TransformPointPGA failed: {error}"))
+            .map_err(|error| format!("TransformPointPGA failed: {error}"))?;
+        if !transformed.iter().all(|value| value.is_finite()) {
+            return Err("TransformPointPGA output must be finite".into());
+        }
+        Ok(vec![Value::Vector3(transformed)])
     }
 }
 
@@ -607,18 +740,34 @@ impl NodeKernel for ExtractPointPgaKernel {
         let [Value::Pga3d(value)] = inputs else {
             return Err("ExtractPointPGA expects one pga3d input".into());
         };
-        value
+        if !value
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("ExtractPointPGA input must be finite".into());
+        }
+        let point = value
             .extract_point(EPSILON)
-            .map(|point| vec![Value::Vector3(point)])
-            .map_err(|error| format!("ExtractPointPGA failed: {error}"))
+            .map_err(|error| format!("ExtractPointPGA failed: {error}"))?;
+        if !point.iter().all(|value| value.is_finite()) {
+            return Err("ExtractPointPGA output must be finite".into());
+        }
+        Ok(vec![Value::Vector3(point)])
     }
 }
 
 fn sample_ga_field(field: &GaField, position: [f32; 3]) -> Result<Vec<Value>, String> {
-    field
+    if !position.iter().all(|value| value.is_finite()) {
+        return Err("GaFieldSample position must be finite".into());
+    }
+    let sample = field
         .sample_trilinear(position)
-        .map(|sample| vec![Value::Pga3d(sample)])
-        .map_err(|error| format!("GaFieldSample failed: {error}"))
+        .map_err(|error| format!("GaFieldSample failed: {error}"))?;
+    if !sample.coefficients().iter().all(|value| value.is_finite()) {
+        return Err("GaFieldSample output must be finite".into());
+    }
+    Ok(vec![Value::Pga3d(sample)])
 }
 
 /// `GaFieldSample` kernel.
@@ -706,7 +855,15 @@ impl NodeKernel for GaValueToPga3dKernel {
         let [Value::GaValue(value)] = inputs else {
             return Err("GaValueToPga3d expects one ga_value input".into());
         };
-        Ok(vec![Value::Pga3d(value.into_value())])
+        let pga = value.into_value();
+        if !pga
+            .coefficients()
+            .iter()
+            .all(|coefficient| coefficient.is_finite())
+        {
+            return Err("GaValueToPga3d output must be finite".into());
+        }
+        Ok(vec![Value::Pga3d(pga)])
     }
 }
 
@@ -840,23 +997,35 @@ fn register_vector_kernels(executor: &mut Executor<'_>) {
 
 fn register_quaternion_kernels(executor: &mut Executor<'_>) {
     executor.register_kind("QuaternionSlerp", |inputs: &[Value]| match inputs {
-        [Value::Quaternion(a), Value::Quaternion(b), Value::Number(t)] => Quaternion {
-            x: a[0],
-            y: a[1],
-            z: a[2],
-            w: a[3],
-        }
-        .slerp(
+        [Value::Quaternion(a), Value::Quaternion(b), Value::Number(t)] => {
+            if !a.iter().all(|value| value.is_finite()) || !b.iter().all(|value| value.is_finite())
+            {
+                return Err("QuaternionSlerp inputs must be finite".into());
+            }
+            if !t.is_finite() {
+                return Err("QuaternionSlerp t must be finite".into());
+            }
+            if t.abs() > f64::from(f32::MAX) {
+                return Err("QuaternionSlerp t is outside the f32 range".into());
+            }
             Quaternion {
-                x: b[0],
-                y: b[1],
-                z: b[2],
-                w: b[3],
-            },
-            *t as f32,
-        )
-        .map(|q| vec![Value::Quaternion([q.x, q.y, q.z, q.w])])
-        .map_err(|e| e.to_string()),
+                x: a[0],
+                y: a[1],
+                z: a[2],
+                w: a[3],
+            }
+            .slerp(
+                Quaternion {
+                    x: b[0],
+                    y: b[1],
+                    z: b[2],
+                    w: b[3],
+                },
+                *t as f32,
+            )
+            .map(|q| vec![Value::Quaternion([q.x, q.y, q.z, q.w])])
+            .map_err(|e| e.to_string())
+        }
         _ => Err("QuaternionSlerp expects quaternion, quaternion, number".into()),
     });
 }
@@ -2959,5 +3128,136 @@ mod tests {
         register_core_kernels(&mut executor2);
         let err2 = executor2.run().unwrap_err().to_string();
         assert!(err2.contains("out of range"));
+    }
+
+    fn fold_benchmark_node_values(values: &std::collections::BTreeMap<NodeId, Vec<Value>>) -> u64 {
+        let mut fold = 0_u64;
+        for (id, values) in values {
+            fold = fold.wrapping_add(id.get());
+            for value in values {
+                match value {
+                    Value::Vector3(v) => {
+                        for component in v {
+                            fold = fold
+                                .wrapping_mul(31)
+                                .wrapping_add(u64::from(component.to_bits()));
+                        }
+                    }
+                    Value::Texture(texture) => {
+                        for byte in &texture.rgba8 {
+                            fold = fold.wrapping_add(u64::from(*byte));
+                        }
+                    }
+                    Value::Text(text) => {
+                        for byte in text.bytes() {
+                            fold = fold.wrapping_add(u64::from(byte));
+                        }
+                    }
+                    Value::Matrix4(matrix) => {
+                        for component in matrix {
+                            fold = fold
+                                .wrapping_mul(17)
+                                .wrapping_add(u64::from(component.to_bits()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fold
+    }
+
+    #[test]
+    fn benchmark_smoke_nodes_deterministic() {
+        let mut graph = Graph::new();
+        let x = graph
+            .add_node(Node::new("ConstantVec3", vec![], vec!["vec3".into()]))
+            .unwrap();
+        let y = graph
+            .add_node(Node::new("ConstantVec3", vec![], vec!["vec3".into()]))
+            .unwrap();
+        graph
+            .node_mut(x)
+            .unwrap()
+            .set_parameter("value", Value::Vector3([1.0, 2.0, 3.0]));
+        graph
+            .node_mut(y)
+            .unwrap()
+            .set_parameter("value", Value::Vector3([4.0, 5.0, 6.0]));
+        let add = graph
+            .add_node(Node::new(
+                "Vector3Add",
+                vec!["vec3".into(), "vec3".into()],
+                vec!["vec3".into()],
+            ))
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: x,
+                source_port: 0,
+                destination: add,
+                destination_port: 0,
+            })
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: y,
+                source_port: 0,
+                destination: add,
+                destination_port: 1,
+            })
+            .unwrap();
+
+        let checker = graph
+            .add_node(Node::new("CheckerTexture", vec![], vec!["texture".into()]))
+            .unwrap();
+        {
+            let node = graph.node_mut(checker).unwrap();
+            node.set_parameter("width", Value::Integer(8));
+            node.set_parameter("height", Value::Integer(8));
+            node.set_parameter("cellsX", Value::Integer(2));
+            node.set_parameter("cellsY", Value::Integer(2));
+        }
+
+        let noise = graph
+            .add_node(Node::new("NoiseTexture", vec![], vec!["texture".into()]))
+            .unwrap();
+        {
+            let node = graph.node_mut(noise).unwrap();
+            node.set_parameter("width", Value::Integer(8));
+            node.set_parameter("height", Value::Integer(8));
+            node.set_parameter("seed", Value::Integer(7));
+            node.set_parameter("scale", Value::Number(4.0));
+        }
+
+        let mat = graph
+            .add_node(Node::new(
+                "Material",
+                vec!["text".into()],
+                vec!["text".into()],
+            ))
+            .unwrap();
+        let params = add_constant(&mut graph, "ConstantText", "text", Value::Text("{}".into()));
+        graph
+            .connect(Connection {
+                source: params,
+                source_port: 0,
+                destination: mat,
+                destination_port: 0,
+            })
+            .unwrap();
+        graph
+            .node_mut(mat)
+            .unwrap()
+            .set_parameter("name", Value::Text("bench".into()));
+
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let first = executor.run().unwrap();
+        let second = executor.run().unwrap();
+        assert_eq!(first, second);
+
+        let fold = fold_benchmark_node_values(&first);
+        assert_ne!(fold, 0);
     }
 }

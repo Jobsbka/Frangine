@@ -4396,6 +4396,40 @@ mod tests {
     }
 
     #[test]
+    fn benchmark_smoke_native_asset_codec_and_validation_hash() {
+        let fixture = full_fixture();
+        let json_str = fixture
+            .asset
+            .to_json_str()
+            .expect("serialize for benchmark");
+        let mut accum: u64 = 0;
+        for _ in 0..100 {
+            let parsed = NativeAsset::from_json_str(&json_str).expect("parse benchmark");
+            let re_str = parsed.to_json_str().expect("re-serialize benchmark");
+            for byte in re_str.bytes() {
+                accum = accum.wrapping_mul(31).wrapping_add(u64::from(byte));
+            }
+        }
+        assert_ne!(accum, 0);
+    }
+
+    #[test]
+    fn benchmark_smoke_fbx_adapters_and_conversions() {
+        let rig = synthetic_rig();
+        let mut accum: u64 = 0;
+        for _ in 0..50 {
+            let asset =
+                NativeAsset::from_fbx_rig(&rig, "bench_rig", "Bench Rig").expect("rig bench");
+            let skeleton = asset.to_skeleton().expect("skeleton bench");
+            let mesh = asset.to_mesh().expect("mesh bench");
+            accum = accum
+                .wrapping_add(skeleton.len() as u64)
+                .wrapping_add(mesh.vertices.len() as u64);
+        }
+        assert_ne!(accum, 0);
+    }
+
+    #[test]
     fn fbx_rig_adapter_handles_real_cat_when_available() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples")

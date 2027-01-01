@@ -50,6 +50,11 @@ type LRESULT = isize;
 
 const WM_DESTROY: c_uint = 0x0002;
 const WM_SIZE: c_uint = 0x0005;
+const WM_APP: c_uint = 0x8000;
+/// Private notification posted from [`window_proc`] on `WM_SIZE` so the
+/// resize reaches the `poll_events` message queue (synchronous `WM_SIZE`
+/// messages never enter `PeekMessageW` and therefore cannot refresh `size`).
+const WM_SIZE_NOTIFY: c_uint = WM_APP + 1;
 const WM_SETFOCUS: c_uint = 0x0007;
 const WM_KILLFOCUS: c_uint = 0x0008;
 const WM_CLOSE: c_uint = 0x0010;
@@ -184,6 +189,7 @@ extern "system" {
     fn TranslateMessage(message: *const Msg) -> c_int;
     fn DispatchMessageW(message: *const Msg) -> LRESULT;
     fn DefWindowProcW(window: HWND, message: c_uint, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn PostMessageW(window: HWND, message: c_uint, w_param: WPARAM, l_param: LPARAM) -> c_int;
     fn PostQuitMessage(code: c_int);
     fn GetDC(window: HWND) -> HDC;
     fn ReleaseDC(window: HWND, device: HDC) -> c_int;
@@ -270,6 +276,17 @@ unsafe extern "system" fn window_proc(
         WM_DESTROY => {
             PostQuitMessage(0);
             0
+        }
+        WM_SIZE => {
+            // WM_SIZE is sent synchronously to the window procedure, so it is
+            // not queued for PeekMessageW in `poll_events`. Post a private
+            // notification carrying the same packed dimensions so the window
+            // state can refresh its client size on the next queue drain.
+            // SAFETY: `window` is the live HWND supplied by Windows for this
+            // message; PostMessageW only enqueues a message to the owning
+            // thread and retains no pointers.
+            let _ = unsafe { PostMessageW(window, WM_SIZE_NOTIFY, w_param, l_param) };
+            DefWindowProcW(window, message, w_param, l_param)
         }
         _ => DefWindowProcW(window, message, w_param, l_param),
     }
@@ -815,6 +832,13 @@ fn size_from_wm_size_lparam(l_param: LPARAM) -> Option<[u32; 2]> {
     }
 }
 
+/// Resolve the new client size for a resize notification: prefer the live
+/// `GetClientRect` result, and fall back to the packed `WM_SIZE` lParam when
+/// the client rectangle could not be queried.
+fn resolve_wm_size_update(client_size: Option<[u32; 2]>, l_param: LPARAM) -> Option<[u32; 2]> {
+    client_size.or_else(|| size_from_wm_size_lparam(l_param))
+}
+
 impl Win32Window {
     /// Query the current client area size, returning `None` if `GetClientRect` fails or
     /// reports invalid extents.
@@ -981,14 +1005,14 @@ impl Win32Window {
                 }
                 events.push(InputEvent::Focused(false));
             }
-            WM_SIZE => {
+            WM_SIZE | WM_SIZE_NOTIFY => {
                 // Query the actual client rectangle instead of trusting WM_SIZE lParam:
                 // on high-DPI desktops the message may carry logical pixels while the
                 // OpenGL drawable uses physical pixels (fullscreen rendered only a corner).
                 // If the query fails, fall back to the packed lParam dimensions rather than
                 // silently ignoring the resize.
-                let size = Self::query_client_size(self.hwnd)
-                    .or_else(|| size_from_wm_size_lparam(message.l_param));
+                let size =
+                    resolve_wm_size_update(Self::query_client_size(self.hwnd), message.l_param);
                 if let Some(size) = size {
                     self.size = size;
                     if self.flag(WINDOW_CURSOR_CAPTURED) && self.flag(WINDOW_FOCUSED) {
@@ -1749,6 +1773,22 @@ mod tests {
         assert_eq!(size_from_wm_size_lparam(0x02D0_0000), None);
         // Zero height (high word 0) with a non-zero width is rejected.
         assert_eq!(size_from_wm_size_lparam(0x0000_0500), None);
+    }
+
+    #[test]
+    fn wm_size_update_prefers_client_rect_and_falls_back_to_lparam() {
+        // The private notification id must stay in the WM_APP range; checked at compile time.
+        const _: () = assert!(WM_SIZE_NOTIFY >= WM_APP);
+
+        let packed = ((640_u32 << 16) | 1024_u32) as isize;
+        assert_eq!(
+            resolve_wm_size_update(Some([1024, 640]), packed),
+            Some([1024, 640])
+        );
+        assert_eq!(resolve_wm_size_update(None, packed), Some([1024, 640]));
+        assert_eq!(resolve_wm_size_update(None, 0), None);
+        // The private notification id also differs from WM_SIZE.
+        assert_ne!(WM_SIZE_NOTIFY, WM_SIZE);
     }
 
     #[test]

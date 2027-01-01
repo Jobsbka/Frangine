@@ -10,6 +10,16 @@
 //! The module also provides the deterministic code generator for the DEMO-004
 //! location «Двор у Прохода» and the shared layout constants so the demo and the
 //! editor preview agree on coordinates, colliders and anchor names.
+//!
+//! Contract and invariants:
+//! - v1 schema only; field order in serialized documents is fixed and deterministic.
+//! - References are acyclic by construction: a flat object table and one-way
+//!   `dynamics[*].object -> objects[*].id` links; no recursive entities exist.
+//! - Parsing is transactional: [`NativeScene::from_json_str`] and
+//!   [`NativeScene::from_json_value`] build a fresh value and call
+//!   [`NativeScene::validate`] before returning it, never mutating caller state.
+//! - Callers mutating a scene through [`NativeScene::object_mut`] must call
+//!   [`NativeScene::validate`] before serializing or building a kit.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -43,6 +53,12 @@ pub const MAX_SCENE_WATERS: usize = MAX_WATER_BASINS;
 pub const MAX_SCENE_DYNAMICS: usize = MAX_DYNAMIC_MODULES;
 /// Largest integer that round-trips exactly through the engine JSON number (`f64`).
 pub const MAX_JSON_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+/// Maximum UTF-8 byte length of a serialized native scene document.
+pub const MAX_SCENE_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum nesting depth of a native scene JSON document.
+pub const MAX_SCENE_JSON_DEPTH: usize = 32;
+/// Maximum number of JSON value nodes in a native scene document.
+pub const MAX_SCENE_JSON_NODES: usize = 200_000;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -213,7 +229,7 @@ impl NativeMaterial {
             albedo: spec.albedo,
             texture: spec.texture,
             texture_size,
-            texture_seed: texture_seed & MAX_JSON_SAFE_INTEGER,
+            texture_seed,
         };
         material.validate()?;
         Ok(material)
@@ -457,15 +473,29 @@ pub struct NativeScene {
 // Validation helpers
 // ---------------------------------------------------------------------------
 
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{FEFF}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+    )
+}
+
+fn is_invalid_id_char(ch: char) -> bool {
+    ch.is_control() || ch.is_whitespace() || is_format_char(ch)
+}
+
 fn validate_id(path: &str, id: &str) -> Result<(), NativeSceneError> {
     if id.is_empty() || id.chars().count() > MAX_ID_CHARS {
         return Err(NativeSceneError::InvalidId(format!(
             "{path}: '{id}' пустой или длиннее {MAX_ID_CHARS} символов"
         )));
     }
-    if id.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if id.chars().any(is_invalid_id_char) {
         return Err(NativeSceneError::InvalidId(format!(
-            "{path}: '{id}' содержит пробел или управляющий символ"
+            "{path}: '{id}' содержит пробел или невидимый/управляющий символ"
         )));
     }
     Ok(())
@@ -499,10 +529,15 @@ fn check_keys(
             "{path}: ожидался объект"
         )));
     };
-    for (key, _) in entries {
-        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
-            return Err(NativeSceneError::UnknownField(format!("{path}.{key}")));
-        }
+    // Report the lexicographically smallest unknown key so diagnostics are
+    // independent of the field order in the input document.
+    let unknown = entries
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| !required.contains(key) && !optional.contains(key))
+        .min();
+    if let Some(key) = unknown {
+        return Err(NativeSceneError::UnknownField(format!("{path}.{key}")));
     }
     for key in required {
         if !entries.iter().any(|(name, _)| name == key) {
@@ -625,14 +660,18 @@ impl NativeScene {
     /// Validate the whole scene invariants (ids unique, limits, fields).
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), NativeSceneError> {
-        if self.name.is_empty() || self.name.chars().count() > MAX_SCENE_NAME_CHARS {
+        if self.name.trim().is_empty() || self.name.chars().count() > MAX_SCENE_NAME_CHARS {
             return Err(NativeSceneError::InvalidName(format!(
                 "имя сцены пустое или длиннее {MAX_SCENE_NAME_CHARS} символов"
             )));
         }
-        if self.name.chars().any(char::is_control) {
+        if self
+            .name
+            .chars()
+            .any(|ch| ch.is_control() || is_format_char(ch))
+        {
             return Err(NativeSceneError::InvalidName(
-                "имя сцены содержит управляющий символ".into(),
+                "имя сцены содержит управляющий или невидимый символ".into(),
             ));
         }
         if self.seed > MAX_JSON_SAFE_INTEGER {
@@ -781,28 +820,47 @@ impl NativeScene {
     pub fn build_kit(&self) -> Result<EnvironmentKit, NativeSceneError> {
         let placements = self.to_placements()?;
         let mut kit = EnvironmentKit::build(&placements).map_err(NativeSceneError::from)?;
+        let mut light_ids: BTreeSet<String> =
+            kit.lights.iter().map(|light| light.id.clone()).collect();
         for light in &self.lights {
             if kit.lights.len() >= MAX_KIT_LIGHTS {
                 return Err(NativeSceneError::LimitExceeded(format!(
                     "точек света больше лимита {MAX_KIT_LIGHTS}"
                 )));
             }
+            let id = format!("scene:{}", light.id);
+            if !light_ids.insert(id.clone()) {
+                return Err(NativeSceneError::InvalidLight(format!(
+                    "дубликат id источника света '{id}' в kit"
+                )));
+            }
             kit.lights.push(KitLight {
-                id: format!("scene:{}", light.id),
+                id,
                 position: light.position,
                 color: light.color,
                 range: light.range,
                 intensity: light.intensity,
             });
         }
+        let mut particle_ids: BTreeSet<String> = kit
+            .particles
+            .iter()
+            .map(|particle| particle.id.clone())
+            .collect();
         for particle in &self.particles {
             if kit.particles.len() >= MAX_KIT_PARTICLES {
                 return Err(NativeSceneError::LimitExceeded(format!(
                     "эмиттеров частиц больше лимита {MAX_KIT_PARTICLES}"
                 )));
             }
+            let id = format!("scene:{}", particle.id);
+            if !particle_ids.insert(id.clone()) {
+                return Err(NativeSceneError::InvalidParticle(format!(
+                    "дубликат id эмиттера частиц '{id}' в kit"
+                )));
+            }
             kit.particles.push(KitParticleEmitter {
-                id: format!("scene:{}", particle.id),
+                id,
                 kind: particle.kind,
                 position: particle.position,
                 color: particle.color,
@@ -1141,6 +1199,12 @@ impl NativeScene {
 
     /// Parse a strict JSON document into a validated native scene.
     pub fn from_json_str(text: &str) -> Result<Self, NativeSceneError> {
+        if text.len() > MAX_SCENE_JSON_BYTES {
+            return Err(NativeSceneError::LimitExceeded(format!(
+                "размер JSON сцены {} байт больше лимита {MAX_SCENE_JSON_BYTES}",
+                text.len()
+            )));
+        }
         let value = json::parse(text).map_err(|error| NativeSceneError::Json(error.to_string()))?;
         Self::from_json_value(&value)
     }
@@ -1148,6 +1212,7 @@ impl NativeScene {
     /// Parse a `json::Value` document into a validated native scene.
     #[allow(clippy::too_many_lines)]
     pub fn from_json_value(root: &JsonValue) -> Result<Self, NativeSceneError> {
+        check_json_budget(root)?;
         check_keys(
             root,
             "scene",
@@ -1292,6 +1357,40 @@ impl NativeScene {
         scene.validate()?;
         Ok(scene)
     }
+}
+
+fn check_json_budget(root: &JsonValue) -> Result<(), NativeSceneError> {
+    use std::collections::VecDeque;
+
+    let mut queue = VecDeque::from([(root, 1_usize)]);
+    let mut nodes = 0_usize;
+    while let Some((value, depth)) = queue.pop_front() {
+        if depth > MAX_SCENE_JSON_DEPTH {
+            return Err(NativeSceneError::LimitExceeded(format!(
+                "глубина JSON сцены больше лимита {MAX_SCENE_JSON_DEPTH}"
+            )));
+        }
+        nodes += 1;
+        if nodes > MAX_SCENE_JSON_NODES {
+            return Err(NativeSceneError::LimitExceeded(format!(
+                "узлов JSON сцены больше лимита {MAX_SCENE_JSON_NODES}"
+            )));
+        }
+        match value {
+            JsonValue::Array(items) => {
+                for item in items {
+                    queue.push_back((item, depth + 1));
+                }
+            }
+            JsonValue::Object(entries) => {
+                for (_, item) in entries {
+                    queue.push_back((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn json_array<'a>(
@@ -1485,6 +1584,11 @@ fn parse_object(value: &JsonValue, path: &str) -> Result<NativeObject, NativeSce
 fn parse_collider(value: &JsonValue, path: &str) -> Result<Option<KitCollider>, NativeSceneError> {
     if matches!(value, JsonValue::Null) {
         return Ok(None);
+    }
+    if value.as_object().is_none() {
+        return Err(NativeSceneError::WrongType(format!(
+            "{path}: ожидался объект"
+        )));
     }
     let kind = json_string(require(value, "type", path)?, &format!("{path}.type"))?;
     match kind {
@@ -2547,7 +2651,11 @@ pub mod courtyard {
 pub fn courtyard_u_prohoda(seed: u64) -> Result<NativeScene, NativeSceneError> {
     use courtyard as c;
 
-    let seed = seed & MAX_JSON_SAFE_INTEGER;
+    if seed > MAX_JSON_SAFE_INTEGER {
+        return Err(NativeSceneError::InvalidNumber(format!(
+            "seed {seed} не точен в JSON (максимум {MAX_JSON_SAFE_INTEGER})"
+        )));
+    }
     let mut objects: Vec<NativeObject> = Vec::new();
     let mut next_index = 0_u32;
 
@@ -5075,5 +5183,161 @@ mod tests {
         assert!(NativeScene::from_json_str(&bad_particle_kind).is_err());
         let null_waters = text.replace("\"waters\":[", "\"waters\":null,\"x\":[");
         assert!(NativeScene::from_json_str(&null_waters).is_err());
+    }
+
+    #[test]
+    fn json_budget_limits_are_enforced() {
+        let oversized = format!("{}{}", " ".repeat(MAX_SCENE_JSON_BYTES), "{}");
+        assert!(matches!(
+            NativeScene::from_json_str(&oversized),
+            Err(NativeSceneError::LimitExceeded(_))
+        ));
+
+        let mut deep = JsonValue::number(1.0).unwrap();
+        for _ in 0..MAX_SCENE_JSON_DEPTH {
+            deep = JsonValue::Array(vec![deep]);
+        }
+        assert!(matches!(
+            NativeScene::from_json_value(&deep),
+            Err(NativeSceneError::LimitExceeded(_))
+        ));
+
+        let mut many = JsonValue::object();
+        let nodes = (0..=MAX_SCENE_JSON_NODES)
+            .map(|_| JsonValue::number(1.0).unwrap())
+            .collect();
+        insert_field(&mut many, "nodes", JsonValue::Array(nodes)).unwrap();
+        assert!(matches!(
+            NativeScene::from_json_value(&many),
+            Err(NativeSceneError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_field_diagnostics_are_order_independent() {
+        let text = simple_scene().to_json_string().unwrap();
+        let first = text.replacen('{', "{\"zzz\":1,\"aaa\":1,", 1);
+        let second = text.replacen('{', "{\"aaa\":1,\"zzz\":1,", 1);
+        let first_error = NativeScene::from_json_str(&first).unwrap_err();
+        let second_error = NativeScene::from_json_str(&second).unwrap_err();
+        assert_eq!(first_error, second_error);
+        assert!(matches!(
+            first_error,
+            NativeSceneError::UnknownField(path) if path == "scene.aaa"
+        ));
+
+        let mut bad_collider = json::parse(&text).unwrap();
+        if let JsonValue::Object(entries) = &mut bad_collider {
+            for (key, value) in entries.iter_mut() {
+                if key == "objects" {
+                    if let JsonValue::Array(objects) = value {
+                        if let JsonValue::Object(object) = &mut objects[0] {
+                            for (object_key, object_value) in object.iter_mut() {
+                                if object_key == "collider" {
+                                    *object_value = JsonValue::number(42.0).unwrap();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            NativeScene::from_json_value(&bad_collider),
+            Err(NativeSceneError::WrongType(path)) if path.contains("collider")
+        ));
+    }
+
+    #[test]
+    fn invisible_characters_and_blank_names_are_rejected() {
+        for name in ["", "   ", "\u{FEFF}", "Двор\u{200B}"] {
+            let mut scene = simple_scene();
+            scene.name = name.into();
+            assert!(matches!(
+                scene.validate(),
+                Err(NativeSceneError::InvalidName(_))
+            ));
+        }
+        for id in ["crate\u{FEFF}", "crate\u{200B}", "crate\u{202E}"] {
+            let mut scene = simple_scene();
+            scene.objects[0].id = id.into();
+            assert!(matches!(
+                scene.validate(),
+                Err(NativeSceneError::InvalidId(_))
+            ));
+            let text = simple_scene()
+                .to_json_string()
+                .unwrap()
+                .replace("crate_1", id);
+            assert!(matches!(
+                NativeScene::from_json_str(&text),
+                Err(NativeSceneError::InvalidId(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn unsafe_seeds_are_rejected_without_silent_truncation() {
+        assert!(matches!(
+            courtyard_u_prohoda(MAX_JSON_SAFE_INTEGER + 1),
+            Err(NativeSceneError::InvalidNumber(_))
+        ));
+        assert!(matches!(
+            NativeMaterial::from_kit(KitMaterial::Stone, 32, MAX_JSON_SAFE_INTEGER + 1),
+            Err(NativeSceneError::InvalidMaterial(_))
+        ));
+        // The largest JSON-safe seed is accepted with deterministic derived seeds.
+        let scene = courtyard_u_prohoda(MAX_JSON_SAFE_INTEGER).unwrap();
+        scene.validate().unwrap();
+        assert_eq!(scene.seed, MAX_JSON_SAFE_INTEGER);
+    }
+
+    #[test]
+    fn build_kit_rejects_derived_effect_id_collisions() {
+        let mut light_scene = simple_scene();
+        light_scene.objects[0].id = "scene".into();
+        light_scene.objects[0].module = KitModuleId::ArdenBrazier;
+        light_scene.lights[0].id = "fire".into();
+        assert!(matches!(
+            light_scene.build_kit(),
+            Err(NativeSceneError::InvalidLight(_))
+        ));
+
+        let mut particle_scene = simple_scene();
+        particle_scene.objects[0].id = "scene".into();
+        particle_scene.objects[0].module = KitModuleId::ArdenBrazier;
+        particle_scene.particles[0].id = "fire".into();
+        assert!(matches!(
+            particle_scene.build_kit(),
+            Err(NativeSceneError::InvalidParticle(_))
+        ));
+    }
+
+    #[test]
+    fn deterministic_serialization_fold_is_stable() {
+        let fold = |text: &str| {
+            text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |acc, byte| {
+                (acc ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        };
+        let canonical = courtyard_u_prohoda(courtyard::DEFAULT_SEED)
+            .unwrap()
+            .to_json_string()
+            .unwrap();
+        let expected = fold(&canonical);
+        assert_ne!(expected, 0);
+        for _ in 0..4 {
+            let regenerated = courtyard_u_prohoda(courtyard::DEFAULT_SEED)
+                .unwrap()
+                .to_json_string()
+                .unwrap();
+            assert_eq!(regenerated, canonical);
+            assert_eq!(fold(&regenerated), expected);
+            let reparsed = NativeScene::from_json_str(&canonical)
+                .unwrap()
+                .to_json_string()
+                .unwrap();
+            assert_eq!(fold(&reparsed), expected);
+        }
     }
 }

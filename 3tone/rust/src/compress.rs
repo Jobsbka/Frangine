@@ -758,4 +758,140 @@ mod tests {
         );
         assert!(CompressError::InvalidMagic.to_string().contains("magic"));
     }
+
+    #[test]
+    fn hardening_rejects_declared_length_above_max_output_and_global_limit() {
+        let compressed = compress(b"abcabcabcabc").unwrap();
+        assert_eq!(
+            decompress(&compressed, 3),
+            Err(CompressError::OutputLimitExceeded)
+        );
+        let over_global = raw_header(MAX_DECOMPRESSED_BYTES as u64 + 1);
+        assert_eq!(
+            decompress(&over_global, usize::MAX),
+            Err(CompressError::OutputLimitExceeded)
+        );
+        let huge_declared = raw_header(u64::MAX);
+        assert_eq!(
+            decompress(&huge_declared, usize::MAX),
+            Err(CompressError::OutputLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn hardening_rejects_input_size_above_compressed_limit() {
+        let oversized = vec![0u8; MAX_COMPRESSED_BYTES + 1];
+        assert_eq!(
+            decompress(&oversized, MAX_DECOMPRESSED_BYTES),
+            Err(CompressError::InputLimitExceeded)
+        );
+        let too_much_input = vec![0u8; MAX_INPUT_BYTES + 1];
+        assert_eq!(
+            compress(&too_much_input),
+            Err(CompressError::InputLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn hardening_round_trips_boundary_and_incompressible_lengths() {
+        for len in [
+            0usize, 1, 2, 3, 4, 5, 14, 15, 16, 254, 255, 256, 257, 65534, 65535, 65536,
+        ] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                .collect();
+            let compressed = compress(&data).unwrap();
+            let decoded = decompress(&compressed, data.len()).unwrap();
+            assert_eq!(decoded, data, "round-trip failed for length {len}");
+            assert_eq!(decompress(&compressed, data.len() + 7).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn hardening_rejects_match_overflow_and_overlong_match() {
+        // Match length field overflow must not panic and must be rejected.
+        let mut data = raw_header(8);
+        data.extend_from_slice(&[0x0F, b'a', 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00]);
+        assert!(decompress(&data, 8).is_err());
+
+        // A match that would extend past the declared length is rejected.
+        let overlong = stream(4, &[0x00, 0x01, 0x00]);
+        assert_eq!(decompress(&overlong, 16), Err(CompressError::InvalidOffset));
+    }
+
+    #[test]
+    fn hardening_rejects_trailing_bytes_in_all_terminal_forms() {
+        let empty = compress(&[]).unwrap();
+        let mut trailing_empty = empty.clone();
+        trailing_empty.push(0);
+        assert_eq!(
+            decompress(&trailing_empty, 0),
+            Err(CompressError::TrailingBytes)
+        );
+
+        let good = compress(b"abcabcabcabc").unwrap();
+        let mut trailing_good = good;
+        trailing_good.push(0);
+        assert_eq!(
+            decompress(&trailing_good, 100),
+            Err(CompressError::TrailingBytes)
+        );
+
+        assert_eq!(
+            decompress(&stream(0, &[0]), 16),
+            Err(CompressError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn hardening_terminal_literal_requires_zero_match_nibble() {
+        // Filling the output with literals while carrying a nonzero match nibble is invalid.
+        assert_eq!(
+            decompress(&stream(1, &[0x11, b'a']), 16),
+            Err(CompressError::InvalidFormat)
+        );
+        // A terminal match that lands exactly on the declared length is accepted.
+        let exact = stream(5, &[0x10, b'a', 0x01, 0x00]);
+        assert_eq!(decompress(&exact, 5).unwrap(), b"aaaaa");
+    }
+
+    #[test]
+    fn benchmark_smoke_compress_decompress_deterministic_fold() {
+        let mut data = Vec::with_capacity(256 * 1024);
+        let mut state = 0x85eb_ca6b_u32;
+        while data.len() < 256 * 1024 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.push((state >> 24) as u8);
+            // Add some repeated structure to exercise matches.
+            if data.len() % 97 == 0 {
+                data.extend_from_slice(b"3Tone compression benchmark smoke");
+            }
+        }
+        data.truncate(256 * 1024);
+
+        let compressed_first = compress(&data).unwrap();
+        let compressed_second = compress(&data).unwrap();
+        assert_eq!(compressed_first, compressed_second);
+
+        let decoded_first = decompress(&compressed_first, data.len()).unwrap();
+        let decoded_second = decompress(&compressed_second, data.len()).unwrap();
+        assert_eq!(decoded_first, data);
+        assert_eq!(decoded_second, data);
+
+        let fold_bytes = |bytes: &[u8]| -> u64 {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for &byte in bytes {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            hash
+        };
+        let compressed_fold_first = fold_bytes(&compressed_first);
+        let compressed_fold_second = fold_bytes(&compressed_second);
+        let decoded_fold_first = fold_bytes(&decoded_first);
+        let decoded_fold_second = fold_bytes(&decoded_second);
+        assert_eq!(compressed_fold_first, compressed_fold_second);
+        assert_eq!(decoded_fold_first, decoded_fold_second);
+        assert_eq!(decoded_fold_first, fold_bytes(&data));
+    }
 }

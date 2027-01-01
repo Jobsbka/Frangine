@@ -22,6 +22,7 @@
 //! * Texture slot values are non-empty, at most [`MAX_NAME_LEN`] bytes, and restricted to
 //!   ASCII letters, digits, `_`, `.`, and `-`.
 //! * At most [`MAX_PARAMETERS`] parameters and [`MAX_TEXTURES`] textures may be stored.
+//! * JSON payloads larger than [`MAX_JSON_BYTES`] are rejected before parsing.
 //! * All floating-point components must be finite; `NaN` and infinities are rejected with
 //!   [`MaterialError::NonFinite`].
 //! * Mutations validate all inputs before changing maps, so a rejected mutation leaves the
@@ -83,6 +84,9 @@ pub const MAX_PARAMETERS: usize = 64;
 
 /// Maximum number of sampler-to-texture bindings stored in one material.
 pub const MAX_TEXTURES: usize = 16;
+
+/// Maximum accepted JSON payload size for [`MaterialDesc::from_json_str`].
+pub const MAX_JSON_BYTES: usize = 256 * 1024;
 
 /// Typed errors produced by material construction, validation, and JSON persistence.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -601,6 +605,11 @@ impl MaterialDesc {
 
     /// Parse a strict schema-1 JSON string into a new material.
     pub fn from_json_str(text: &str) -> Result<Self, MaterialError> {
+        if text.len() > MAX_JSON_BYTES {
+            return Err(MaterialError::InvalidJson(format!(
+                "material JSON payload exceeds {MAX_JSON_BYTES} bytes"
+            )));
+        }
         let value = json::parse(text).map_err(MaterialError::from)?;
         Self::from_json(&value)
     }
@@ -1756,6 +1765,169 @@ void main() {
             let expects_source = matches!(error, MaterialError::Json(_));
             assert_eq!(dyn_error.source().is_some(), expects_source);
         }
+    }
+
+    #[test]
+    fn json_rejects_oversized_payload() {
+        let mut oversized = String::from(
+            "{\"schema\":1,\"name\":\"m\",\"parameters\":{},\"textures\":{},\"pad\":\"",
+        );
+        while oversized.len() <= MAX_JSON_BYTES {
+            oversized.push('a');
+        }
+        oversized.push_str("\"}");
+        let err = MaterialDesc::from_json_str(&oversized).unwrap_err();
+        assert_eq!(
+            err,
+            MaterialError::InvalidJson(format!(
+                "material JSON payload exceeds {MAX_JSON_BYTES} bytes"
+            ))
+        );
+    }
+
+    #[test]
+    fn json_accepts_schema_one_as_integer_float() {
+        let material = MaterialDesc::from_json_str(
+            r#"{"schema":1.0,"name":"m","parameters":{},"textures":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(material.name(), "m");
+    }
+
+    #[test]
+    fn negative_zero_is_finite_and_round_trips() {
+        let mut material = MaterialDesc::new("neg-zero").unwrap();
+        material
+            .set_value("u_a", MaterialValue::float(-0.0_f32).unwrap())
+            .unwrap();
+        let text = material.to_json_str().unwrap();
+        let restored = MaterialDesc::from_json_str(&text).unwrap();
+        assert_eq!(restored.value("u_a"), Some(&MaterialValue::Float(-0.0)));
+    }
+
+    #[test]
+    fn json_rejects_duplicate_parameter_and_texture_entries_in_manual_object() {
+        let mut document = MaterialDesc::new("m").unwrap().to_json().unwrap();
+        let mut entry = JsonValue::object();
+        entry.insert("type", JsonValue::string("int")).unwrap();
+        entry
+            .insert("value", JsonValue::number(1.0).unwrap())
+            .unwrap();
+        let parameters = vec![("u_a".to_owned(), entry.clone()), ("u_a".to_owned(), entry)];
+        replace_field(&mut document, "parameters", JsonValue::Object(parameters));
+        let err = MaterialDesc::from_json(&document).unwrap_err();
+        assert_eq!(
+            err,
+            MaterialError::InvalidJson("duplicate parameter 'u_a'".to_owned())
+        );
+
+        let mut document = MaterialDesc::new("m").unwrap().to_json().unwrap();
+        let textures = vec![
+            ("u_t".to_owned(), JsonValue::string("a")),
+            ("u_t".to_owned(), JsonValue::string("b")),
+        ];
+        replace_field(&mut document, "textures", JsonValue::Object(textures));
+        let err = MaterialDesc::from_json(&document).unwrap_err();
+        assert_eq!(
+            err,
+            MaterialError::InvalidJson("duplicate texture sampler 'u_t'".to_owned())
+        );
+    }
+
+    #[test]
+    fn json_rejects_wrong_parameter_and_texture_container_types() {
+        let mut document = MaterialDesc::new("m").unwrap().to_json().unwrap();
+        replace_field(&mut document, "parameters", JsonValue::Array(Vec::new()));
+        let err = MaterialDesc::from_json(&document).unwrap_err();
+        assert_eq!(
+            err,
+            MaterialError::InvalidJson("'parameters' in material must be an object".to_owned())
+        );
+
+        let mut document = MaterialDesc::new("m").unwrap().to_json().unwrap();
+        replace_field(&mut document, "textures", JsonValue::Array(Vec::new()));
+        let err = MaterialDesc::from_json(&document).unwrap_err();
+        assert_eq!(
+            err,
+            MaterialError::InvalidJson("'textures' in material must be an object".to_owned())
+        );
+    }
+
+    #[test]
+    fn mat3_mat4_round_trip_preserves_component_order() {
+        let mut material = MaterialDesc::new("mats").unwrap();
+        let mat3: [f32; 9] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let mut mat4 = [0.0_f32; 16];
+        for (index, slot) in mat4.iter_mut().enumerate() {
+            *slot = index as f32 + 10.0;
+        }
+        material
+            .set_value("u_m3", MaterialValue::mat3(mat3).unwrap())
+            .unwrap();
+        material
+            .set_value("u_m4", MaterialValue::mat4(mat4).unwrap())
+            .unwrap();
+        let restored = MaterialDesc::from_json_str(&material.to_json_str().unwrap()).unwrap();
+        assert_eq!(restored.value("u_m3"), Some(&MaterialValue::Mat3(mat3)));
+        assert_eq!(restored.value("u_m4"), Some(&MaterialValue::Mat4(mat4)));
+    }
+
+    #[test]
+    fn benchmark_smoke_deterministic_material_pipeline() {
+        fn run() -> (u64, usize, usize) {
+            let reflection = lit_textured_reflection();
+            let mut checksum: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut total_json_len: usize = 0;
+            let mut total_bindings: usize = 0;
+            for round in 0..256_u32 {
+                let mut material = MaterialDesc::new("bench").unwrap();
+                material
+                    .set_value(
+                        "u_albedo",
+                        MaterialValue::vec4([round as f32 / 255.0, 0.25, 0.5, 1.0]).unwrap(),
+                    )
+                    .unwrap();
+                material
+                    .set_value("u_use_texture", MaterialValue::int((round % 2) as i32))
+                    .unwrap();
+                material
+                    .set_value(
+                        "u_model",
+                        MaterialValue::mat4({
+                            let mut m = [0.0_f32; 16];
+                            m[0] = 1.0;
+                            m[5] = 1.0;
+                            m[10] = 1.0;
+                            m[15] = 1.0;
+                            m[12] = round as f32;
+                            m
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+                material
+                    .set_value("u_light_dir", MaterialValue::vec3([0.0, 1.0, 0.0]).unwrap())
+                    .unwrap();
+                material.set_texture("u_texture", "checker").unwrap();
+                let json = material.to_json_str().unwrap();
+                let restored = MaterialDesc::from_json_str(&json).unwrap();
+                let bindings = resolve_material_bindings(&reflection, &restored).unwrap();
+                checksum = checksum.wrapping_mul(1_099_511_628_211);
+                checksum ^= json.len() as u64;
+                checksum ^= (bindings.uniforms.len() as u64) << 8;
+                checksum ^= bindings.textures.len() as u64;
+                checksum ^= u64::from(round);
+                total_json_len += json.len();
+                total_bindings += bindings.uniforms.len() + bindings.textures.len();
+            }
+            (checksum, total_json_len, total_bindings)
+        }
+
+        let first = run();
+        let second = run();
+        assert_eq!(first, second);
+        assert!(first.1 > 0);
+        assert_eq!(first.2, 256 * (4 + 1));
     }
 
     fn replace_field(document: &mut JsonValue, key: &str, replacement: JsonValue) {

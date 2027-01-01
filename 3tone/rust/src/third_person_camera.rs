@@ -448,13 +448,15 @@ impl CameraPreset {
             self.first_person_forward_offset,
             "first_person_forward_offset",
         )?;
-        if !(MIN_PIVOT_HEIGHT..=MAX_PIVOT_HEIGHT).contains(&self.pivot_height)
-            || !(1.0..=2.5).contains(&self.first_person_eye_height)
-                && self.kind == CameraPresetKind::Knight
-        {
+        if !(MIN_PIVOT_HEIGHT..=MAX_PIVOT_HEIGHT).contains(&self.pivot_height) {
             return Err(CameraRigError::InvalidParameter("pivot_height"));
         }
         if !(0.1..=MAX_PIVOT_HEIGHT).contains(&self.first_person_eye_height) {
+            return Err(CameraRigError::InvalidParameter("first_person_eye_height"));
+        }
+        if self.kind == CameraPresetKind::Knight
+            && !(1.0..=2.5).contains(&self.first_person_eye_height)
+        {
             return Err(CameraRigError::InvalidParameter("first_person_eye_height"));
         }
         if !(0.0..=0.30).contains(&self.first_person_forward_offset) {
@@ -1079,6 +1081,7 @@ impl CharacterCamera {
         let mut collided = false;
         if requested > DEFAULT_EPSILON {
             if let Some(hit) = collider.raycast(self.smoothed_pivot, eye_dir, requested)? {
+                validate_ray_hit(hit, requested)?;
                 let safe = (hit.distance - self.preset.collision_margin)
                     .max(limits.min_collision_distance.min(requested))
                     .min(requested);
@@ -1110,6 +1113,7 @@ impl CharacterCamera {
             self.smoothed_pivot[2] + eye_dir[2] * final_distance,
         ];
         eye = collider.correct_sphere_penetration(eye, self.preset.collision_radius)?;
+        ensure_finite3(eye, "camera_position")?;
         let min_eye_y = target_origin[1] + 0.05;
         if eye[1] < min_eye_y {
             eye[1] = min_eye_y;
@@ -1203,15 +1207,15 @@ impl CharacterCamera {
             eye[2] += flat_forward[2] * offset;
         }
         let mut near = clamp(self.preset.first_person_near, 0.05, 0.1);
-        if let Some(hit) = collider.raycast(eye, forward, near + 0.05)? {
-            if hit.distance.is_finite() && hit.distance > DEFAULT_EPSILON {
-                let safe_near = clamp(hit.distance * 0.5, 0.01, near);
-                let push_back = clamp((near + 0.02) - hit.distance, 0.0, 0.08);
-                eye[0] -= forward[0] * push_back;
-                eye[1] -= forward[1] * push_back;
-                eye[2] -= forward[2] * push_back;
-                near = safe_near;
-            }
+        let fp_probe = near + 0.05;
+        if let Some(hit) = collider.raycast(eye, forward, fp_probe)? {
+            validate_ray_hit(hit, fp_probe)?;
+            let safe_near = clamp(hit.distance * 0.5, 0.01, near);
+            let push_back = clamp((near + 0.02) - hit.distance, 0.0, 0.08);
+            eye[0] -= forward[0] * push_back;
+            eye[1] -= forward[1] * push_back;
+            eye[2] -= forward[2] * push_back;
+            near = safe_near;
         }
         self.near = near;
         let look_target = [
@@ -1330,6 +1334,18 @@ fn validate_state(state: &CameraState) -> Result<(), CameraRigError> {
         if value.abs() > MAX_HEAD_OFFSET + 0.001 {
             return Err(CameraRigError::InvalidParameter("head_offset"));
         }
+    }
+    Ok(())
+}
+
+fn validate_ray_hit(hit: CameraRayHit, max_distance: f32) -> Result<(), CameraRigError> {
+    ensure_finite(hit.distance, "ray_hit_distance")?;
+    ensure_finite3(hit.point, "ray_hit_point")?;
+    ensure_finite3(hit.normal, "ray_hit_normal")?;
+    if hit.distance <= DEFAULT_EPSILON || hit.distance > max_distance {
+        return Err(CameraRigError::CollisionQuery(
+            "raycast вернул некорректное попадание".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -2025,5 +2041,179 @@ mod tests {
                 "first_person_forward_offset"
             ))
         ));
+    }
+
+    #[test]
+    fn preset_validation_rejects_knight_eye_height_out_of_range() {
+        let mut bad = CameraPreset::knight();
+        bad.first_person_eye_height = 0.9;
+        let err = bad.validate().expect_err("knight eye height too low");
+        assert!(matches!(
+            err,
+            CameraRigError::InvalidParameter("first_person_eye_height")
+        ));
+
+        let mut bad = CameraPreset::knight();
+        bad.first_person_eye_height = 2.6;
+        let err = bad.validate().expect_err("knight eye height too high");
+        assert!(matches!(
+            err,
+            CameraRigError::InvalidParameter("first_person_eye_height")
+        ));
+
+        let mut kitten = CameraPreset::kitten();
+        kitten.first_person_eye_height = 0.45;
+        kitten
+            .validate()
+            .expect("kitten keeps its own eye height range");
+    }
+
+    #[test]
+    fn collision_bad_hit_does_not_mutate_state() {
+        struct BadHitCollider;
+        impl CameraCollider for BadHitCollider {
+            fn raycast(
+                &self,
+                _origin: [f32; 3],
+                _direction: [f32; 3],
+                max_distance: f32,
+            ) -> Result<Option<CameraRayHit>, CameraRigError> {
+                let _ = max_distance;
+                Ok(Some(CameraRayHit {
+                    distance: f32::NAN,
+                    point: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                }))
+            }
+        }
+
+        let mut cam = CharacterCamera::new(CameraPreset::knight()).expect("cam");
+        let target = motor_at(0.0, 0.0, 0.0);
+        cam.update(0.016, CameraInput::default(), &target, &())
+            .expect("ok");
+        let before = cam.clone();
+
+        for hit in [
+            CameraRayHit {
+                distance: f32::NAN,
+                point: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+            },
+            CameraRayHit {
+                distance: f32::INFINITY,
+                point: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+            },
+            CameraRayHit {
+                distance: -1.0,
+                point: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+            },
+            CameraRayHit {
+                distance: 0.5,
+                point: [f32::NAN, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+            },
+            CameraRayHit {
+                distance: 10.0,
+                point: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+            },
+        ] {
+            struct OneHit(CameraRayHit);
+            impl CameraCollider for OneHit {
+                fn raycast(
+                    &self,
+                    _origin: [f32; 3],
+                    _direction: [f32; 3],
+                    _max_distance: f32,
+                ) -> Result<Option<CameraRayHit>, CameraRigError> {
+                    Ok(Some(self.0))
+                }
+            }
+            let err = cam
+                .update(0.016, CameraInput::default(), &target, &OneHit(hit))
+                .expect_err("bad hit must fail");
+            assert!(matches!(
+                err,
+                CameraRigError::CollisionQuery(_) | CameraRigError::InvalidParameter(_)
+            ));
+            assert_eq!(cam, before);
+        }
+
+        let err = cam
+            .update(0.016, CameraInput::default(), &target, &BadHitCollider)
+            .expect_err("nan hit must fail");
+        assert!(matches!(
+            err,
+            CameraRigError::CollisionQuery(_) | CameraRigError::InvalidParameter(_)
+        ));
+        assert_eq!(cam, before);
+    }
+
+    #[test]
+    fn collision_bad_penetration_does_not_mutate_state() {
+        struct BadPenetration;
+        impl CameraCollider for BadPenetration {
+            fn raycast(
+                &self,
+                _origin: [f32; 3],
+                _direction: [f32; 3],
+                _max_distance: f32,
+            ) -> Result<Option<CameraRayHit>, CameraRigError> {
+                Ok(None)
+            }
+            fn correct_sphere_penetration(
+                &self,
+                _position: [f32; 3],
+                _camera_radius: f32,
+            ) -> Result<[f32; 3], CameraRigError> {
+                Ok([f32::NAN, 0.0, 0.0])
+            }
+        }
+
+        let mut cam = CharacterCamera::new(CameraPreset::knight()).expect("cam");
+        let target = motor_at(0.0, 0.0, 0.0);
+        cam.update(0.016, CameraInput::default(), &target, &())
+            .expect("ok");
+        let before = cam.clone();
+        let err = cam
+            .update(0.016, CameraInput::default(), &target, &BadPenetration)
+            .expect_err("bad penetration must fail");
+        assert!(matches!(err, CameraRigError::InvalidParameter(_)));
+        assert_eq!(cam, before);
+    }
+
+    #[test]
+    fn update_benchmark_smoke_is_deterministic() {
+        fn run() -> f32 {
+            let mut cam = CharacterCamera::new(CameraPreset::knight()).expect("cam");
+            let mut checksum = 0.0_f32;
+            let dt = 1.0 / 60.0;
+            for frame in 0..2_000 {
+                let t = frame as f32 * dt;
+                let target = motor_at((t * 0.7).sin() * 2.0, (t * 1.3).sin() * 0.2, t * 0.5);
+                let input = CameraInput {
+                    yaw_delta: 0.001 * ((frame % 7) as f32 - 3.0),
+                    pitch_delta: 0.0005 * ((frame % 5) as f32 - 2.0),
+                    zoom_delta: if frame % 200 < 100 { 0.01 } else { -0.01 },
+                    stride: if frame % 120 < 80 { 1.0 } else { 0.0 },
+                    ..CameraInput::default()
+                };
+                let state = cam.update(dt, input, &target, &()).expect("update");
+                checksum += state.eye[0] * 0.1 + state.eye[1] * 0.2 + state.eye[2] * 0.3;
+                checksum += state.distance * 0.01 + state.fov_y_degrees * 0.001;
+            }
+            checksum
+        }
+
+        let a = run();
+        let b = run();
+        assert!(a.is_finite());
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "camera update must be deterministic"
+        );
     }
 }

@@ -62,6 +62,8 @@ fn help_text() -> String {
   validate-graph <file.json>                     проверить граф узлов
   validate-scene <file.native.json> [--json]     проверить native-сцену (отчёт в stdout)
   lint-native <asset.json> [--json]              проверить native-ассет (mesh/skeleton/skin/animation)
+  inspect-native <asset.json> [--json]           сводка native-ассета (меши/скелет/skin/анимации/материалы)
+  inspect-scene <scene.native.json> [--json]     сводка native-сцены (объекты/слои/коллайдеры/триггеры/якоря)
   run-graph <file.json>                          выполнить граф узлов
   native-smoke <frames>                          запустить окно и звук на заданном числе кадров
   native-smoke-no-audio <frames>                 то же без звука
@@ -106,7 +108,12 @@ fn run(args: &[String]) -> Result<CliExit, String> {
             );
             Ok(CliExit::Success)
         }
-        [command, rest @ ..] if command == "validate-scene" || command == "lint-native" => {
+        [command, rest @ ..]
+            if command == "validate-scene"
+                || command == "lint-native"
+                || command == "inspect-native"
+                || command == "inspect-scene" =>
+        {
             run_lint_command(command, rest)
         }
         [command, path] if command == "run-graph" => {
@@ -118,33 +125,7 @@ fn run(args: &[String]) -> Result<CliExit, String> {
             }
             Ok(CliExit::Success)
         }
-        [command, frames] if command == "native-smoke" => {
-            let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Native, false).map(|()| CliExit::Success)
-        }
-        [command, frames] if command == "native-smoke-no-audio" => {
-            let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Disabled, false).map(|()| CliExit::Success)
-        }
-        [command, frames] if command == "native-profile" => {
-            let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Native, true).map(|()| CliExit::Success)
-        }
-        [command, frames] if command == "headless-smoke" => {
-            let frames = parse_frames(frames)?;
-            let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Native, false).map(|()| CliExit::Success)
-        }
-        [command, frames] if command == "headless-smoke-no-audio" => {
-            let frames = parse_frames(frames)?;
-            let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Disabled, false).map(|()| CliExit::Success)
-        }
-        [command, frames] if command == "headless-profile" => {
-            let frames = parse_frames(frames)?;
-            let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Disabled, true).map(|()| CliExit::Success)
-        }
+        [command, frames] if is_smoke_command(command) => run_smoke_command(command, frames),
         [command] if command == "native-render-check" => {
             run_render_check(&platform()).map(|()| CliExit::Success)
         }
@@ -188,12 +169,54 @@ fn run(args: &[String]) -> Result<CliExit, String> {
     }
 }
 
+fn is_smoke_command(command: &str) -> bool {
+    matches!(
+        command,
+        "native-smoke"
+            | "native-smoke-no-audio"
+            | "native-profile"
+            | "headless-smoke"
+            | "headless-smoke-no-audio"
+            | "headless-profile"
+    )
+}
+
+fn run_smoke_command(command: &str, frames: &str) -> Result<CliExit, String> {
+    let frames = parse_frames(frames)?;
+    match command {
+        "native-smoke" => run_smoke(&platform(), frames, SmokeAudio::Native, false),
+        "native-smoke-no-audio" => run_smoke(&platform(), frames, SmokeAudio::Disabled, false),
+        "native-profile" => run_smoke(&platform(), frames, SmokeAudio::Native, true),
+        "headless-smoke" => {
+            let platform = HeadlessPlatform::new(frames)?;
+            run_smoke(&platform, frames, SmokeAudio::Native, false)
+        }
+        "headless-smoke-no-audio" => {
+            let platform = HeadlessPlatform::new(frames)?;
+            run_smoke(&platform, frames, SmokeAudio::Disabled, false)
+        }
+        "headless-profile" => {
+            let platform = HeadlessPlatform::new(frames)?;
+            run_smoke(&platform, frames, SmokeAudio::Disabled, true)
+        }
+        _ => Err(format!(
+            "неизвестная команда или неверные аргументы\n\n{}",
+            help_text()
+        )),
+    }
+    .map(|()| CliExit::Success)
+}
+
 fn run_lint_command(command: &str, rest: &[String]) -> Result<CliExit, String> {
     match (command, rest) {
         ("validate-scene", [path]) => run_validate_scene(path, false),
         ("validate-scene", [path, flag]) if flag == "--json" => run_validate_scene(path, true),
         ("lint-native", [path]) => run_lint_native(path, false),
         ("lint-native", [path, flag]) if flag == "--json" => run_lint_native(path, true),
+        ("inspect-native", [path]) => run_inspect_native(path, false),
+        ("inspect-native", [path, flag]) if flag == "--json" => run_inspect_native(path, true),
+        ("inspect-scene", [path]) => run_inspect_scene(path, false),
+        ("inspect-scene", [path, flag]) if flag == "--json" => run_inspect_scene(path, true),
         _ => Err(format!(
             "неизвестная команда или неверные аргументы\n\n{}",
             help_text()
@@ -228,6 +251,40 @@ fn emit_lint_report(report: &asset_lint::Report, as_json: bool) -> Result<(), St
         let text = report
             .to_json_string()
             .map_err(|error| format!("не удалось сформировать JSON-отчёт проверки: {error}"))?;
+        println!("{text}");
+    } else {
+        println!("{}", report.human_summary());
+    }
+    Ok(())
+}
+
+fn run_inspect_native(path: &str, as_json: bool) -> Result<CliExit, String> {
+    let report = asset_lint::inspect_native_file(Path::new(path))
+        .map_err(|error| format!("не удалось проинспектировать native-ассет {path}: {error}"))?;
+    emit_inspect_report(&report, as_json)?;
+    Ok(if report.ok {
+        CliExit::Success
+    } else {
+        CliExit::LintErrors
+    })
+}
+
+fn run_inspect_scene(path: &str, as_json: bool) -> Result<CliExit, String> {
+    let report = asset_lint::inspect_scene_file(Path::new(path))
+        .map_err(|error| format!("не удалось проинспектировать сцену {path}: {error}"))?;
+    emit_inspect_report(&report, as_json)?;
+    Ok(if report.ok {
+        CliExit::Success
+    } else {
+        CliExit::LintErrors
+    })
+}
+
+fn emit_inspect_report(report: &asset_lint::InspectReport, as_json: bool) -> Result<(), String> {
+    if as_json {
+        let text = report
+            .to_json_string()
+            .map_err(|error| format!("не удалось сформировать JSON-отчёт инспекции: {error}"))?;
         println!("{text}");
     } else {
         println!("{}", report.human_summary());
@@ -770,6 +827,8 @@ mod tests {
             "validate-graph",
             "validate-scene",
             "lint-native",
+            "inspect-native",
+            "inspect-scene",
             "run-graph",
             "native-smoke",
             "native-smoke-no-audio",
@@ -1155,5 +1214,114 @@ mod tests {
         assert!(help.contains("Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта; 2 — ошибка использования или ввода-вывода."));
         assert!(help.contains("validate-scene <file.native.json> [--json]"));
         assert!(help.contains("lint-native <asset.json> [--json]"));
+        assert!(help.contains("inspect-native <asset.json> [--json]"));
+        assert!(help.contains("inspect-scene <scene.native.json> [--json]"));
+    }
+
+    #[test]
+    fn inspect_commands_report_summaries_errors_and_usage_codes() {
+        let mesh = MeshAsset::from_obj(
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
+        )
+        .unwrap();
+        let asset = NativeAsset::from_mesh(&mesh, "demo", "Demo").unwrap();
+        let native_path = temp_path("inspect-native.json");
+        fs::write(&native_path, asset.to_json_str().unwrap()).unwrap();
+
+        let ok = run(&["inspect-native".into(), native_path.clone()]);
+        assert_eq!(exit_code_for(&ok), 0);
+        assert_eq!(ok.unwrap(), CliExit::Success);
+        let ok_json = run(&[
+            "inspect-native".into(),
+            native_path.clone(),
+            "--json".into(),
+        ]);
+        assert_eq!(exit_code_for(&ok_json), 0);
+
+        let first_json = asset_lint::inspect_native_file(Path::new(&native_path))
+            .unwrap()
+            .to_json_string()
+            .unwrap();
+        let second_json = asset_lint::inspect_native_file(Path::new(&native_path))
+            .unwrap()
+            .to_json_string()
+            .unwrap();
+        assert_eq!(first_json, second_json);
+        assert!(first_json.contains("\"schema\":\"native_asset\""));
+        assert!(first_json.contains("\"vertices\":3"));
+
+        let bad_native = temp_path("inspect-bad-native.json");
+        fs::write(&bad_native, "{}").unwrap();
+        let invalid = run(&["inspect-native".into(), bad_native.clone()]);
+        assert_eq!(exit_code_for(&invalid), 1);
+        assert_eq!(invalid.unwrap(), CliExit::LintErrors);
+        let invalid_json = run(&["inspect-native".into(), bad_native.clone(), "--json".into()]);
+        assert_eq!(exit_code_for(&invalid_json), 1);
+
+        let missing_native = temp_path("inspect-missing-native.json");
+        let missing = run(&["inspect-native".into(), missing_native]);
+        assert_eq!(exit_code_for(&missing), 2);
+        let error = missing.unwrap_err();
+        assert!(error.contains("не удалось проинспектировать native-ассет"));
+        assert!(contains_cyrillic(&error));
+
+        let scene_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("editor")
+            .join("locations")
+            .join("dvor_u_prohoda.native.json");
+        let scene = scene_path.to_string_lossy().into_owned();
+        let scene_ok = run(&["inspect-scene".into(), scene.clone()]);
+        assert_eq!(exit_code_for(&scene_ok), 0);
+        assert_eq!(scene_ok.unwrap(), CliExit::Success);
+        let scene_json = run(&["inspect-scene".into(), scene.clone(), "--json".into()]);
+        assert_eq!(exit_code_for(&scene_json), 0);
+        let scene_first = asset_lint::inspect_scene_file(&scene_path)
+            .unwrap()
+            .to_json_string()
+            .unwrap();
+        let scene_second = asset_lint::inspect_scene_file(&scene_path)
+            .unwrap()
+            .to_json_string()
+            .unwrap();
+        assert_eq!(scene_first, scene_second);
+        assert!(scene_first.contains("\"schema\":\"3tone.native_scene\""));
+        assert!(scene_first.contains("\"objects\":102"));
+
+        let bad_scene = temp_path("inspect-bad-scene.json");
+        fs::write(&bad_scene, "{ \"format\": ").unwrap();
+        let invalid_scene = run(&["inspect-scene".into(), bad_scene.clone()]);
+        assert_eq!(exit_code_for(&invalid_scene), 1);
+        let missing_scene = temp_path("inspect-missing-scene.json");
+        let missing_scene_run = run(&["inspect-scene".into(), missing_scene]);
+        assert_eq!(exit_code_for(&missing_scene_run), 2);
+        let error = missing_scene_run.unwrap_err();
+        assert!(error.contains("не удалось проинспектировать сцену"));
+        assert!(contains_cyrillic(&error));
+
+        for args in [
+            vec!["inspect-native".to_string()],
+            vec!["inspect-scene".to_string()],
+            vec![
+                "inspect-native".to_string(),
+                native_path.clone(),
+                "--bogus".to_string(),
+            ],
+            vec![
+                "inspect-scene".to_string(),
+                scene.clone(),
+                "--bogus".to_string(),
+            ],
+        ] {
+            let usage = run(&args);
+            assert_eq!(exit_code_for(&usage), 2);
+            let error = usage.unwrap_err();
+            assert!(error.contains("неизвестная команда"));
+            assert!(contains_cyrillic(&error));
+        }
+
+        let _ = fs::remove_file(&native_path);
+        let _ = fs::remove_file(&bad_native);
+        let _ = fs::remove_file(&bad_scene);
     }
 }

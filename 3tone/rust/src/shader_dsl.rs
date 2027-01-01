@@ -871,25 +871,34 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
+    eof: Token,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
+        let eof_span = if tokens.is_empty() {
+            Span::new(1, 1, 0)
+        } else {
+            tokens[tokens.len() - 1].span
+        };
+        // Keep a private EOF token so parser lookups never need to unwrap.
+        let eof = Token {
+            kind: TokenKind::Eof,
+            span: eof_span,
+        };
         Self {
             tokens,
             pos: 0,
             nesting: 0,
+            eof,
         }
     }
 
     fn peek(&self) -> &Token {
-        // Invariant: `Lexer::lex` always appends `TokenKind::Eof` as its final
-        // token and `Parser::new` is only called with that token list, which
-        // `parse_program` never truncates. Falling back to the last token lets
-        // the parser keep seeing EOF once `pos` runs past the end.
-        self.tokens
-            .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().expect("token list has eof"))
+        match self.tokens.get(self.pos) {
+            Some(token) => token,
+            None => &self.eof,
+        }
     }
     fn at_eof(&self) -> bool {
         matches!(self.peek().kind, TokenKind::Eof)
@@ -1072,18 +1081,11 @@ impl Parser {
 
     fn parse_type(
         &mut self,
-        program: &ShaderDslProgram,
+        _program: &ShaderDslProgram,
     ) -> Result<(DslType, Span), ShaderDslError> {
-        let (name, span) = self.expect_ident("type")?;
-        if let Some(t) = DslType::from_name(&name) {
-            return Ok((t, span));
-        }
-        if program.structs.iter().any(|s| s.name == name) {
-            return Ok((DslType::Struct(name), span));
-        }
-        // Allow forward reference to struct name by accepting identifier as struct type.
-        // It will be validated later only when unknown and not declared; keep strict now by checking known set.
-        Err(ShaderDslError::UnknownType { span, name })
+        // Accept any identifier as a (possibly forward-referenced) struct type here.
+        // Unknown types are rejected later by `validate_type_exists` with a span.
+        self.parse_type_loose()
     }
 
     fn parse_type_loose(&mut self) -> Result<(DslType, Span), ShaderDslError> {
@@ -1573,7 +1575,7 @@ fn validate_program(program: &ShaderDslProgram) -> Result<(), ShaderDslError> {
     // duplicate global names
     let mut seen: Vec<(String, Span)> = Vec::new();
     let mut check = |name: &String, span: Span| -> Result<(), ShaderDslError> {
-        if let Some((_, _)) = seen.iter().find(|(n, _)| n == name) {
+        if seen.iter().any(|(n, _)| n == name) {
             return Err(ShaderDslError::DuplicateDeclaration {
                 span,
                 name: name.clone(),
@@ -1608,10 +1610,20 @@ fn validate_program(program: &ShaderDslProgram) -> Result<(), ShaderDslError> {
         if let Some(rt) = &f.return_type {
             validate_type_exists(rt, f.span, program)?;
         }
-        validate_stmts(&f.body, program)?;
+        let mut ctx = ValidationContext::new(program);
+        for p in &f.params {
+            ctx.declare_local(p.name.clone(), p.span)?;
+        }
+        ctx.validate_stmts(&f.body)?;
     }
-    validate_stmts(&program.vertex, program)?;
-    validate_stmts(&program.fragment, program)?;
+    {
+        let mut ctx = ValidationContext::new(program);
+        ctx.validate_stmts(&program.vertex)?;
+    }
+    {
+        let mut ctx = ValidationContext::new(program);
+        ctx.validate_stmts(&program.fragment)?;
+    }
     if program.vertex.is_empty() && program.fragment.is_empty() && program.functions.is_empty() {
         return Err(ShaderDslError::InvalidConstruct {
             span: Span::new(1, 1, 0),
@@ -1637,61 +1649,288 @@ fn validate_type_exists(
     Ok(())
 }
 
-fn validate_stmts(stmts: &[Stmt], program: &ShaderDslProgram) -> Result<(), ShaderDslError> {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let {
-                ty, value, span, ..
-            } => {
-                validate_type_exists(ty, *span, program)?;
-                if let Some(v) = value {
-                    validate_expr(v)?;
-                }
-            }
-            Stmt::Assign { target, value, .. } => {
-                validate_expr(target)?;
-                validate_expr(value)?;
-            }
-            Stmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    validate_expr(v)?;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                validate_expr(cond)?;
-                validate_stmts(then_body, program)?;
-                validate_stmts(else_body, program)?;
-            }
-            Stmt::Expr { expr, .. } => validate_expr(expr)?,
-            Stmt::Block { body, .. } => validate_stmts(body, program)?,
-        }
-    }
-    Ok(())
+struct ValidationContext<'a> {
+    program: &'a ShaderDslProgram,
+    scopes: Vec<std::collections::BTreeSet<String>>,
+    globals: std::collections::BTreeSet<String>,
 }
 
-fn validate_expr(expr: &Expr) -> Result<(), ShaderDslError> {
-    match expr {
-        Expr::Number(text, span) => validate_number(text, *span),
-        Expr::Bool(_, _) | Expr::Ident(_, _) => Ok(()),
-        Expr::Unary { expr, .. } => validate_expr(expr),
-        Expr::Binary { left, right, .. } => {
-            validate_expr(left)?;
-            validate_expr(right)
+impl<'a> ValidationContext<'a> {
+    fn new(program: &'a ShaderDslProgram) -> Self {
+        let mut globals = std::collections::BTreeSet::new();
+        for d in &program.decls {
+            globals.insert(d.name.clone());
         }
-        Expr::Call { args, .. } => {
-            for a in args {
-                validate_expr(a)?;
-            }
-            Ok(())
+        // Common GLSL built-in variables that may be read or written.
+        for name in [
+            "gl_Position",
+            "gl_PointSize",
+            "gl_ClipVertex",
+            "gl_FragColor",
+            "gl_FragData",
+            "gl_FragCoord",
+            "gl_FrontFacing",
+            "gl_PointCoord",
+            "gl_VertexID",
+            "gl_InstanceID",
+            "gl_PrimitiveID",
+        ] {
+            globals.insert(name.to_owned());
         }
-        Expr::Member { object, .. } => validate_expr(object),
-        Expr::Paren(inner, _) => validate_expr(inner),
+        Self {
+            program,
+            scopes: vec![std::collections::BTreeSet::new()],
+            globals,
+        }
     }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(std::collections::BTreeSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn is_variable(&self, name: &str) -> bool {
+        if self.globals.contains(name) {
+            return true;
+        }
+        self.scopes.iter().any(|s| s.contains(name))
+    }
+
+    fn declare_local(&mut self, name: String, span: Span) -> Result<(), ShaderDslError> {
+        let top = self
+            .scopes
+            .last_mut()
+            .ok_or_else(|| ShaderDslError::InvalidConstruct {
+                span,
+                message: "invalid validation scope".to_owned(),
+            })?;
+        if top.contains(&name) {
+            return Err(ShaderDslError::DuplicateDeclaration { span, name });
+        }
+        top.insert(name);
+        Ok(())
+    }
+
+    fn validate_stmts(&mut self, stmts: &[Stmt]) -> Result<(), ShaderDslError> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let {
+                    ty,
+                    name,
+                    value,
+                    span,
+                } => {
+                    validate_type_exists(ty, *span, self.program)?;
+                    if let Some(v) = value {
+                        self.validate_expr(v)?;
+                    }
+                    self.declare_local(name.clone(), *span)?;
+                }
+                Stmt::Assign {
+                    target,
+                    value,
+                    span,
+                } => {
+                    self.validate_assign_target(target, *span)?;
+                    self.validate_expr(value)?;
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        self.validate_expr(v)?;
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.validate_expr(cond)?;
+                    self.push_scope();
+                    self.validate_stmts(then_body)?;
+                    self.pop_scope();
+                    self.push_scope();
+                    self.validate_stmts(else_body)?;
+                    self.pop_scope();
+                }
+                Stmt::Expr { expr, .. } => self.validate_expr(expr)?,
+                Stmt::Block { body, .. } => {
+                    self.push_scope();
+                    self.validate_stmts(body)?;
+                    self.pop_scope();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_assign_target(&mut self, expr: &Expr, span: Span) -> Result<(), ShaderDslError> {
+        match expr {
+            Expr::Ident(name, ispan) => {
+                if !self.is_variable(name) {
+                    return Err(ShaderDslError::UnknownIdentifier {
+                        span: *ispan,
+                        name: name.clone(),
+                    });
+                }
+                Ok(())
+            }
+            Expr::Member { object, .. } => self.validate_expr(object),
+            _ => Err(ShaderDslError::InvalidConstruct {
+                span,
+                message: "invalid assignment target".to_owned(),
+            }),
+        }
+    }
+
+    fn validate_expr(&mut self, expr: &Expr) -> Result<(), ShaderDslError> {
+        match expr {
+            Expr::Number(text, span) => validate_number(text, *span),
+            Expr::Bool(_, _) => Ok(()),
+            Expr::Ident(name, span) => {
+                if !self.is_variable(name) {
+                    return Err(ShaderDslError::UnknownIdentifier {
+                        span: *span,
+                        name: name.clone(),
+                    });
+                }
+                Ok(())
+            }
+            Expr::Unary { expr, .. } => self.validate_expr(expr),
+            Expr::Binary { left, right, .. } => {
+                self.validate_expr(left)?;
+                self.validate_expr(right)
+            }
+            Expr::Call { callee, args, span } => {
+                // Callee must be a known function/constructor or a builtin.
+                if !is_known_callee(callee, self.program) {
+                    return Err(ShaderDslError::UnknownIdentifier {
+                        span: *span,
+                        name: callee.clone(),
+                    });
+                }
+                for a in args {
+                    self.validate_expr(a)?;
+                }
+                Ok(())
+            }
+            Expr::Member { object, .. } => self.validate_expr(object),
+            Expr::Paren(inner, _) => self.validate_expr(inner),
+        }
+    }
+}
+
+fn is_builtin_function(name: &str) -> bool {
+    // A conservative allow-list of common GLSL built-in functions. Unknown
+    // identifiers used as values are still rejected; unknown callees are
+    // rejected unless present in this list or declared by the program.
+    matches!(
+        name,
+        "radians"
+            | "degrees"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "pow"
+            | "exp"
+            | "log"
+            | "exp2"
+            | "log2"
+            | "sqrt"
+            | "inversesqrt"
+            | "abs"
+            | "sign"
+            | "floor"
+            | "ceil"
+            | "fract"
+            | "mod"
+            | "min"
+            | "max"
+            | "clamp"
+            | "mix"
+            | "step"
+            | "smoothstep"
+            | "length"
+            | "distance"
+            | "dot"
+            | "cross"
+            | "normalize"
+            | "reflect"
+            | "refract"
+            | "faceforward"
+            | "matrixCompMult"
+            | "outerProduct"
+            | "transpose"
+            | "determinant"
+            | "inverse"
+            | "lessThan"
+            | "lessThanEqual"
+            | "greaterThan"
+            | "greaterThanEqual"
+            | "equal"
+            | "notEqual"
+            | "any"
+            | "all"
+            | "not"
+            | "texture2D"
+            | "texture2DLod"
+            | "textureCube"
+            | "texture"
+            | "textureLod"
+            | "textureGrad"
+            | "dFdx"
+            | "dFdy"
+            | "fwidth"
+            | "noise1"
+            | "noise2"
+            | "noise3"
+            | "noise4"
+    )
+}
+
+fn is_known_callee(name: &str, program: &ShaderDslProgram) -> bool {
+    if DslType::from_name(name).is_some() {
+        return true;
+    }
+    if program.structs.iter().any(|s| s.name == name) {
+        return true;
+    }
+    if program.functions.iter().any(|f| f.name == name) {
+        return true;
+    }
+    // Common GLSL type constructors not represented in DslType.
+    if matches!(
+        name,
+        "mat2"
+            | "mat2x2"
+            | "mat2x3"
+            | "mat2x4"
+            | "mat3x2"
+            | "mat3x4"
+            | "mat4x2"
+            | "mat4x3"
+            | "ivec2"
+            | "ivec3"
+            | "ivec4"
+            | "bvec2"
+            | "bvec3"
+            | "bvec4"
+            | "uint"
+            | "uvec2"
+            | "uvec3"
+            | "uvec4"
+    ) {
+        return true;
+    }
+    is_builtin_function(name)
 }
 fn emit_type(ty: &DslType) -> String {
     ty.glsl_name()
@@ -1912,8 +2151,18 @@ fn decl_used_in_stage(decl: &Decl, stage: Stage, program: &ShaderDslProgram) -> 
         DeclKind::Varying => {
             let mut ids = Vec::new();
             match stage {
-                Stage::Vertex => collect_idents_stmts(&program.vertex, &mut ids),
-                Stage::Fragment => collect_idents_stmts(&program.fragment, &mut ids),
+                Stage::Vertex => {
+                    collect_idents_stmts(&program.vertex, &mut ids);
+                    for f in &program.functions {
+                        collect_idents_stmts(&f.body, &mut ids);
+                    }
+                }
+                Stage::Fragment => {
+                    collect_idents_stmts(&program.fragment, &mut ids);
+                    for f in &program.functions {
+                        collect_idents_stmts(&f.body, &mut ids);
+                    }
+                }
             }
             ids.iter().any(|n| n == &decl.name)
         }
@@ -2005,20 +2254,6 @@ pub fn compile(source: &str, target: ShaderTarget) -> Result<CompiledShader, Sha
             limit: MAX_DSL_SOURCE_BYTES,
             actual: source.len(),
         });
-    }
-    for (offset, b) in source.bytes().enumerate() {
-        if b == 0 {
-            return Err(ShaderDslError::InvalidCharacter {
-                span: Span::new(1, 1, offset),
-                byte: b,
-            });
-        }
-        if b > 0x7F {
-            return Err(ShaderDslError::InvalidCharacter {
-                span: Span::new(1, 1, offset),
-                byte: b,
-            });
-        }
     }
     let tokens = Lexer::new(source).lex()?;
     if tokens.len() > MAX_DSL_TOKENS {
@@ -2159,5 +2394,45 @@ mod tests {
         );
         let err = compile_glsl120(&deep).unwrap_err();
         assert!(matches!(err, ShaderDslError::NestingTooDeep { .. }));
+    }
+
+    #[test]
+    fn rejects_unknown_identifier_in_expression() {
+        let err = compile_glsl120(
+            "vertex { gl_Position = vec4(missing); } fragment { gl_FragColor = vec4(0.0); }",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderDslError::UnknownIdentifier { name, .. } if name == "missing"
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_local_variable() {
+        let err = compile_glsl120("vertex { let float x = 1.0; let float x = 2.0; gl_Position = vec4(x); } fragment { gl_FragColor = vec4(0.0); }")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderDslError::DuplicateDeclaration { name, .. } if name == "x"
+        ));
+    }
+
+    #[test]
+    fn allows_forward_struct_reference() {
+        let src = "uniform Foo u; struct Foo { float x; } vertex { gl_Position = vec4(u.x); } fragment { gl_FragColor = vec4(u.x); }";
+        compile_glsl120(src).expect("forward struct reference should compile");
+    }
+
+    #[test]
+    fn enforces_if_branch_scope() {
+        let err = compile_glsl120(
+            "vertex { if (true) { let float x = 1.0; } gl_Position = vec4(x); } fragment { gl_FragColor = vec4(0.0); }",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderDslError::UnknownIdentifier { name, .. } if name == "x"
+        ));
     }
 }

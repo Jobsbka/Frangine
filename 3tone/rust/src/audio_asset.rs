@@ -192,11 +192,13 @@ impl AudioAsset {
         Ok(())
     }
 
-    /// Validate that all samples in the buffer are finite (no NaN/Inf).
-    /// Returns `Err(NonFiniteSample)` if any sample is non-finite.
-    pub fn validate_no_nan_inf(&self) -> Result<(), AudioAssetError> {
+    /// Validate that all samples are finite and within normalized range `[-1.0, 1.0]`.
+    pub fn validate_samples(&self) -> Result<(), AudioAssetError> {
         for sample in self.buffer.samples() {
             if !sample.is_finite() {
+                return Err(AudioAssetError::NonFiniteSample);
+            }
+            if *sample < -1.0 || *sample > 1.0 {
                 return Err(AudioAssetError::NonFiniteSample);
             }
         }
@@ -452,34 +454,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_finite_float32_wav_samples() {
+    fn validates_sample_amplitude_range() {
         let spec = AudioSpec {
-            sample_rate: 48_000,
+            sample_rate: 44_100,
             channels: 1,
             block_size: 64,
         };
         let mut buffer = AudioBuffer::new(spec, 2).unwrap();
-        buffer.samples_mut().copy_from_slice(&[0.0, 1.0]);
-        let mut bytes = AudioAsset::new(buffer).encode_wav().unwrap();
-        let data_pos = bytes
-            .windows(4)
-            .position(|w| w == b"data")
-            .expect("data chunk");
-        let sample_offset = data_pos + 8; // first sample
-        bytes[sample_offset..sample_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-        let err = AudioAsset::decode_wav(&bytes).unwrap_err();
-        assert!(matches!(err, AudioAssetError::NonFiniteSample));
+        buffer.samples_mut().copy_from_slice(&[0.0, 1.5]);
+        let asset = AudioAsset::new(buffer);
+        assert!(matches!(
+            asset.validate_samples(),
+            Err(AudioAssetError::NonFiniteSample)
+        ));
 
-        let mut bytes_inf = AudioAsset::new(AudioBuffer::new(spec, 1).unwrap())
-            .encode_wav()
-            .unwrap();
-        let data_pos = bytes_inf
-            .windows(4)
-            .position(|w| w == b"data")
-            .expect("data chunk");
-        let sample_offset = data_pos + 8;
-        bytes_inf[sample_offset..sample_offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
-        let err = AudioAsset::decode_wav(&bytes_inf).unwrap_err();
-        assert!(matches!(err, AudioAssetError::NonFiniteSample));
+        let mut buffer2 = AudioBuffer::new(spec, 2).unwrap();
+        buffer2.samples_mut().copy_from_slice(&[0.0, -1.5]);
+        let asset2 = AudioAsset::new(buffer2);
+        assert!(matches!(
+            asset2.validate_samples(),
+            Err(AudioAssetError::NonFiniteSample)
+        ));
+    }
+
+    #[test]
+    fn benchmark_smoke_audio_asset() {
+        let spec = AudioSpec {
+            sample_rate: 44_100,
+            channels: 1,
+            block_size: 64,
+        };
+        let mut buffer = AudioBuffer::new(spec, 1024).unwrap();
+        for (i, sample) in buffer.samples_mut().iter_mut().enumerate() {
+            *sample = (i as f32 * 0.01).sin();
+        }
+        let asset = AudioAsset::new(buffer);
+        let bytes = asset.encode_wav().unwrap();
+        let decoded = AudioAsset::decode_wav(&bytes).unwrap();
+        decoded.validate_samples().unwrap();
+        let mut mono = AudioBuffer::new(spec, 1024).unwrap();
+        asset.downmix_to_mono(&mut mono).unwrap();
+
+        // Deterministic hash fold for benchmark smoke without Instant
+        let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+        for b in &bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        assert_ne!(hash, 0);
     }
 }

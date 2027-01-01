@@ -104,6 +104,12 @@ fn json_err(error: json::JsonError) -> GaOperatorError {
     GaOperatorError::InvalidJson(error.to_string())
 }
 
+fn validate_pga3d(value: &Pga3d) -> Result<(), GaOperatorError> {
+    value
+        .validate()
+        .map_err(|_| GaOperatorError::InvalidOperand(GaFieldError::NonFinite))
+}
+
 fn expect_object<'a>(
     value: &'a json::Value,
     context: &str,
@@ -238,6 +244,8 @@ impl GaBinaryOpKind {
 
     /// Apply the operator to raw PGA3D multivectors.
     pub fn apply_pga3d(self, lhs: &Pga3d, rhs: &Pga3d) -> Result<Pga3d, GaOperatorError> {
+        validate_pga3d(lhs)?;
+        validate_pga3d(rhs)?;
         let result = match self {
             Self::GeometricProduct => lhs.geometric_product(rhs),
             Self::Wedge => lhs.wedge(rhs),
@@ -352,11 +360,23 @@ impl GaBinaryOp {
 
     /// Apply to raw PGA multivectors (no role/context checks).
     pub fn apply_pga3d(&self, lhs: &Pga3d, rhs: &Pga3d) -> Result<Pga3d, GaOperatorError> {
+        validate_pga3d(lhs)?;
+        validate_pga3d(rhs)?;
         self.kind.apply_pga3d(lhs, rhs)
     }
 
     /// Apply to typed GA values with role/algebra/grade/context validation.
     pub fn apply_typed(&self, lhs: &GaValue, rhs: &GaValue) -> Result<GaValue, GaOperatorError> {
+        validate_pga3d(lhs.value())?;
+        validate_pga3d(rhs.value())?;
+        if self.output_descriptor.algebra != AlgebraKind::Pga3d {
+            return Err(GaOperatorError::InvalidOperand(
+                GaFieldError::InvalidDescriptor(format!(
+                    "GaBinaryOp output descriptor algebra must be pga3d, got {}",
+                    self.output_descriptor.algebra
+                )),
+            ));
+        }
         if lhs.role() != self.left_role {
             return Err(GaOperatorError::InvalidOperand(
                 GaFieldError::OperatorRoleMismatch {
@@ -424,6 +444,14 @@ impl GaBinaryOp {
 
     /// Serialize to a strict JSON object.
     pub fn to_json_value(&self) -> Result<json::Value, GaOperatorError> {
+        if self.output_descriptor.algebra != AlgebraKind::Pga3d {
+            return Err(GaOperatorError::InvalidOperand(
+                GaFieldError::InvalidDescriptor(format!(
+                    "GaBinaryOp output descriptor algebra must be pga3d, got {}",
+                    self.output_descriptor.algebra
+                )),
+            ));
+        }
         let mut object = json::Value::object();
         object
             .insert(
@@ -617,6 +645,7 @@ impl GaFieldOperator {
 
     /// Apply to a single typed GA value.
     pub fn apply_value(&self, value: &GaValue) -> Result<GaValue, GaOperatorError> {
+        validate_pga3d(value.value())?;
         GaOperator::apply(&self.motor, value).map_err(GaOperatorError::from)
     }
 
@@ -655,6 +684,7 @@ impl GaFieldOperator {
 
     /// Serialize as JSON (motor multivector coeffs + roles).
     pub fn to_json_value(&self) -> Result<json::Value, GaOperatorError> {
+        validate_pga3d(self.motor.motor().multivector())?;
         let mut object = json::Value::object();
         object
             .insert(
@@ -764,7 +794,8 @@ mod tests {
     use super::*;
     use crate::ga::{Motor, Pga3d};
     use crate::ga_field::{
-        DomainRole, GaField, GaValue, GaValueDescriptor, GeometryKind, GradeMask, UnitDimension,
+        AlgebraKind, DomainRole, GaField, GaValue, GaValueDescriptor, GeometryKind, GradeMask,
+        UnitDimension,
     };
     use crate::runtime::NodeKernel;
     use crate::{Executor, Graph, Node, Value};
@@ -1248,5 +1279,182 @@ mod tests {
         let coords = cur.extract_point(crate::ga::EPSILON).unwrap();
         assert!(coords[0].is_finite());
         assert!(coords[0] > 0.0);
+    }
+
+    #[test]
+    fn binary_op_json_rejects_invalid_descriptor_algebra() {
+        let spec = GaBinaryOp::new(
+            GaBinaryOpKind::GeometricProduct,
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+            GradeMask::ANY,
+            GaValueDescriptor::new(
+                AlgebraKind::Cga3d,
+                GeometryKind::Unknown,
+                GradeMask::ANY,
+                UnitDimension::Dimensionless,
+            ),
+        );
+        assert!(spec.to_json_value().is_err());
+        let lhs = GaValue::new(Pga3d::basis_blade(1).unwrap(), DomainRole::Geometry).unwrap();
+        let rhs = GaValue::new(Pga3d::basis_blade(2).unwrap(), DomainRole::Geometry).unwrap();
+        assert!(spec.apply_typed(&lhs, &rhs).is_err());
+    }
+
+    #[test]
+    fn typed_binary_op_rejects_context_mismatch() {
+        let spec = GaBinaryOp::pga(GaBinaryOpKind::GeometricProduct);
+        let lhs = GaValue::typed_with_context(
+            Pga3d::basis_blade(1).unwrap(),
+            DomainRole::Generic,
+            GaValueDescriptor::pga3d_unknown(),
+            crate::ga_field::ObjectContext {
+                frame: crate::ga_field::FrameId(1),
+                units: crate::ga_field::UnitSystemId::WORLD,
+                time: None,
+            },
+        )
+        .unwrap();
+        let rhs = GaValue::new(Pga3d::basis_blade(2).unwrap(), DomainRole::Generic).unwrap();
+        let err = spec.apply_typed(&lhs, &rhs).unwrap_err();
+        assert!(matches!(
+            err,
+            GaOperatorError::InvalidOperand(GaFieldError::ContextMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn typed_binary_op_rejects_grade_mismatch() {
+        let spec = GaBinaryOp::new(
+            GaBinaryOpKind::GeometricProduct,
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+            GradeMask::from_grades(&[1]),
+            GaValueDescriptor::pga3d_unknown(),
+        );
+        let lhs = GaValue::new(Pga3d::basis_blade(1).unwrap(), DomainRole::Geometry).unwrap();
+        let rhs = GaValue::new(Pga3d::basis_blade(2).unwrap(), DomainRole::Geometry).unwrap();
+        let err = spec.apply_typed(&lhs, &rhs).unwrap_err();
+        assert!(matches!(
+            err,
+            GaOperatorError::InvalidOperand(GaFieldError::GradeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn field_operator_json_rejects_bad_coeffs() {
+        let motor = MotorOperator::new(
+            Motor::translation(1.0, 0.0, 0.0).unwrap(),
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+        )
+        .unwrap();
+        let op = GaFieldOperator::new(motor);
+        let json = op.to_json_value().unwrap();
+
+        let mut bad_count = json.clone();
+        if let json::Value::Object(entries) = &mut bad_count {
+            for (k, v) in entries.iter_mut() {
+                if k == "motor_coeffs" {
+                    *v = json::Value::Array(vec![json::Value::Number(0.0)]);
+                }
+            }
+        }
+        assert!(GaFieldOperator::from_json_value(&bad_count).is_err());
+
+        let mut bad_nan = json.clone();
+        if let json::Value::Object(entries) = &mut bad_nan {
+            for (k, v) in entries.iter_mut() {
+                if k == "motor_coeffs" {
+                    if let json::Value::Array(items) = v {
+                        items[0] = json::Value::Number(f64::NAN);
+                    }
+                }
+            }
+        }
+        assert!(GaFieldOperator::from_json_value(&bad_nan).is_err());
+
+        let mut unknown = json.clone();
+        if let json::Value::Object(entries) = &mut unknown {
+            entries.push(("extra".to_owned(), json::Value::Bool(true)));
+        }
+        assert!(matches!(
+            GaFieldOperator::from_json_value(&unknown),
+            Err(GaOperatorError::InvalidJson(_))
+        ));
+
+        let mut bad_schema = json;
+        if let json::Value::Object(entries) = &mut bad_schema {
+            for (k, v) in entries.iter_mut() {
+                if k == "schema" {
+                    *v = json::Value::Number(7.0);
+                }
+            }
+        }
+        assert!(matches!(
+            GaFieldOperator::from_json_value(&bad_schema),
+            Err(GaOperatorError::UnsupportedSchema(7))
+        ));
+    }
+
+    #[test]
+    fn field_operator_apply_value_rejects_role_mismatch() {
+        let motor = MotorOperator::new(
+            Motor::translation(1.0, 0.0, 0.0).unwrap(),
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+        )
+        .unwrap();
+        let op = GaFieldOperator::new(motor);
+        let bad = GaValue::new(Pga3d::basis_blade(1).unwrap(), DomainRole::Sound).unwrap();
+        let err = op.apply_value(&bad).unwrap_err();
+        assert!(matches!(
+            err,
+            GaOperatorError::InvalidOperand(GaFieldError::OperatorRoleMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn binary_op_kind_parse_rejects_unknown() {
+        assert!(matches!(
+            GaBinaryOpKind::parse(""),
+            Err(GaOperatorError::InvalidKind(_))
+        ));
+        assert!(matches!(
+            GaBinaryOpKind::parse("geometric_product_extra"),
+            Err(GaOperatorError::InvalidKind(_))
+        ));
+    }
+
+    #[test]
+    fn ga_operators_bench_smoke_json_and_field() {
+        let motor = MotorOperator::new(
+            Motor::translation(0.25, -0.5, 0.75).unwrap(),
+            DomainRole::Geometry,
+            DomainRole::Geometry,
+        )
+        .unwrap();
+        let op = GaFieldOperator::new(motor);
+        let field = GaField::from_fn(
+            [4, 3, 2],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            DomainRole::Geometry,
+            |[x, y, z]| Ok(point(x as f32, y as f32, z as f32)),
+        )
+        .unwrap();
+        let mut fold: u64 = 0;
+        for _ in 0..32 {
+            let out = op.apply_field(&field).unwrap();
+            let p = out.get(1, 1, 0).unwrap();
+            fold = fold.wrapping_add(u64::from(p.coefficients()[0].to_bits()));
+            let json = op.to_json_value().unwrap();
+            let restored = GaFieldOperator::from_json_value(&json).unwrap();
+            let out2 = restored.apply_field(&field).unwrap();
+            assert!(out2.get(1, 1, 0).unwrap().approx_eq(&p, 1.0e-5));
+        }
+        let _ = fold;
     }
 }

@@ -1754,13 +1754,64 @@ mod tests {
             ..SimConfig::default()
         })
         .is_err());
-        assert!(NetworkSimulator::new(SimConfig {
+        let zero_seed_err = NetworkSimulator::new(SimConfig {
             seed: 0,
             ..SimConfig::default()
-        })
-        .is_err());
+        });
+        assert!(zero_seed_err.is_err());
+        match zero_seed_err {
+            Err(NetSimError::InvalidConfig(msg)) => assert!(msg.contains("seed")),
+            _ => panic!("ожидалась ошибка InvalidConfig для seed=0"),
+        }
         let mut sim = NetworkSimulator::new(SimConfig::default()).expect("sim");
         let err = sim.send(0, 1, 2, &[]);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn heavy_packet_loss_reconciliation_and_hard_snap() {
+        let config = PredictionConfig {
+            local_slot: GUEST_SLOT,
+            snap_tolerance: 0.01,
+            hard_snap_distance: 1.5,
+            correction_smoothing: 0.0,
+            ..PredictionConfig::default()
+        };
+        let mut predictor = ClientPredictor::new(config).expect("predictor");
+        // Push 10 inputs
+        for seq in 1..=10_u16 {
+            predictor
+                .push_input(seq, MoveInput::new(1.0, 0.0, false).expect("input"))
+                .expect("push");
+            predictor.predict(TICK_SECONDS as f32).expect("predict");
+        }
+        let predicted_pos = predictor.predicted_state().position;
+
+        // Authoritative snapshot with heavy loss/delay: acked_seq = 4, but auth position drifted significantly (> hard_snap_distance)
+        let auth_state = PlayerState {
+            slot: GUEST_SLOT,
+            position: [predicted_pos[0] + 3.0, predicted_pos[1], predicted_pos[2]],
+            velocity_y: 0.0,
+            yaw: 0.0,
+            grounded: true,
+        };
+        let snap = Snapshot {
+            tick: 10,
+            last_input_seq: 4,
+            players: vec![
+                PlayerState {
+                    slot: HOST_SLOT,
+                    position: [0.0; 3],
+                    velocity_y: 0.0,
+                    yaw: 0.0,
+                    grounded: true,
+                },
+                auth_state,
+            ],
+        };
+        let res = predictor.apply_snapshot(&snap).expect("apply snap");
+        assert_eq!(res.kind, ReconciliationKind::Snapped);
+        assert!((predictor.predicted_state().position[0] - auth_state.position[0]).abs() < 10.0);
+        assert_eq!(predictor.stats().snaps, 1);
     }
 }

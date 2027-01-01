@@ -2,14 +2,18 @@
 //!
 //! The implementation uses a quadric error metric (QEM) edge-collapse strategy.
 //! Geometry is validated before simplification, every fallible operation returns
-//! [`LodError`], and no allocations occur in the hot comparison beyond the
-//! working buffers prepared by `LodBuilder::simplify`.
+//! [`LodError`], and the simplification work buffers are prepared by
+//! [`LodChain::simplify`].
 //!
-//! Skinning weights are not stored in [`MeshAsset`]; callers keep their own
-//! weight buffers and remap them with the returned vertex correspondence when
-//! needed. Normals and UVs are preserved by averaging collapsed endpoints.
+//! Normals and UVs are preserved by averaging collapsed endpoints. Skinning
+//! weights and materials are not represented by [`MeshAsset`], so this module
+//! cannot preserve or remap them implicitly; callers that own external
+//! skinning/material buffers must remap or reject the operation explicitly.
 
 use crate::assets::{MeshAsset, Vertex3};
+
+/// Maximum number of LOD levels accepted by [`LodChain`].
+pub const MAX_LOD_LEVELS: usize = 64;
 
 /// Typed errors returned by LOD construction and simplification.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,10 +49,17 @@ pub enum LodError {
         /// Offending threshold.
         value: f32,
     },
-    /// The LOD level set is empty, mismatched, or invalid.
+    /// The LOD level set is empty, mismatched, duplicated, or exceeds limits.
     InvalidLevels {
         /// Number of levels supplied.
         value: usize,
+    },
+    /// The mesh normals buffer length does not match vertex count.
+    InvalidNormals {
+        /// Number of vertices in the mesh.
+        vertex_count: usize,
+        /// Number of normals provided by the mesh.
+        normals_count: usize,
     },
     /// Simplification could not reach the requested target.
     SimplificationFailed {
@@ -60,21 +71,18 @@ pub enum LodError {
 impl std::fmt::Display for LodError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmptyMesh => f.write_str("mesh must contain vertices and triangles"),
+            Self::EmptyMesh => f.write_str("меш не содержит вершин или треугольников"),
             Self::NonFiniteVertex { vertex } => {
-                write!(f, "vertex {vertex} contains a non-finite component")
+                write!(f, "вершина {vertex} содержит не-конечный компонент")
             }
             Self::InvalidIndex {
                 index,
                 vertex_count,
             } => {
-                write!(
-                    f,
-                    "index {index} is out of range for {vertex_count} vertices"
-                )
+                write!(f, "индекс {index} вне диапазона для {vertex_count} вершин")
             }
             Self::DegenerateTriangle { triangle } => {
-                write!(f, "triangle {triangle} is degenerate")
+                write!(f, "треугольник {triangle} вырожден")
             }
             Self::InvalidTarget {
                 requested,
@@ -82,20 +90,29 @@ impl std::fmt::Display for LodError {
             } => {
                 write!(
                     f,
-                    "target vertex count {requested} must be in 1..{available}"
+                    "целевое число вершин {requested} должно быть в диапазоне 1..{available}"
                 )
             }
             Self::InvalidDistance { value } => {
                 write!(
                     f,
-                    "distance threshold {value} must be finite and non-negative"
+                    "порог дистанции {value} должен быть конечным и неотрицательным"
                 )
             }
             Self::InvalidLevels { value } => {
-                write!(f, "invalid LOD level set: {value} levels")
+                write!(f, "некорректный набор LOD-уровней: {value}")
+            }
+            Self::InvalidNormals {
+                vertex_count,
+                normals_count,
+            } => {
+                write!(
+                    f,
+                    "количество нормалей ({normals_count}) не совпадает с числом вершин ({vertex_count})"
+                )
             }
             Self::SimplificationFailed { reason } => {
-                write!(f, "LOD simplification failed: {reason}")
+                write!(f, "упрощение LOD не удалось: {reason}")
             }
         }
     }
@@ -176,14 +193,25 @@ impl LodChain {
         distances: Option<&[f32]>,
     ) -> Result<Self, LodError> {
         validate_mesh(mesh)?;
-        if targets.is_empty() {
-            return Err(LodError::InvalidLevels { value: 0 });
+        if targets.is_empty() || targets.len() > MAX_LOD_LEVELS {
+            return Err(LodError::InvalidLevels {
+                value: targets.len(),
+            });
         }
         for &target in targets {
             if target == 0 || target >= mesh.vertices.len() {
                 return Err(LodError::InvalidTarget {
                     requested: target,
                     available: mesh.vertices.len(),
+                });
+            }
+        }
+        {
+            let mut sorted_targets = targets.to_vec();
+            sorted_targets.sort_unstable();
+            if sorted_targets.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(LodError::InvalidLevels {
+                    value: targets.len(),
                 });
             }
         }
@@ -424,17 +452,54 @@ impl LodChain {
                 destination.push(source[index]);
             }
         }
-        if new_positions.is_empty() || state.triangles.is_empty() {
+        if new_positions.is_empty() {
             return Err(LodError::SimplificationFailed {
                 reason: "collapse removed all geometry",
             });
         }
+
         let mut new_indices = Vec::with_capacity(state.triangles.len() * 3);
         for triangle in &state.triangles {
-            new_indices.push(remap[triangle[0]] as u32);
-            new_indices.push(remap[triangle[1]] as u32);
-            new_indices.push(remap[triangle[2]] as u32);
+            let mapped = [remap[triangle[0]], remap[triangle[1]], remap[triangle[2]]];
+            if mapped.contains(&usize::MAX) {
+                return Err(LodError::SimplificationFailed {
+                    reason: "collapse produced invalid vertex mapping",
+                });
+            }
+            let a = u32::try_from(mapped[0]).map_err(|_| LodError::SimplificationFailed {
+                reason: "collapsed vertex index overflow",
+            })?;
+            let b = u32::try_from(mapped[1]).map_err(|_| LodError::SimplificationFailed {
+                reason: "collapsed vertex index overflow",
+            })?;
+            let c = u32::try_from(mapped[2]).map_err(|_| LodError::SimplificationFailed {
+                reason: "collapsed vertex index overflow",
+            })?;
+            let p0 = new_positions[mapped[0]];
+            let p1 = new_positions[mapped[1]];
+            let p2 = new_positions[mapped[2]];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let normal = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let area_squared =
+                normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+            if !area_squared.is_finite() || area_squared <= 1.0e-24 {
+                continue;
+            }
+            new_indices.push(a);
+            new_indices.push(b);
+            new_indices.push(c);
         }
+        if new_indices.is_empty() {
+            return Err(LodError::SimplificationFailed {
+                reason: "collapse removed all geometry",
+            });
+        }
+
         let mut vertices = Vec::with_capacity(new_positions.len());
         for index in 0..new_positions.len() {
             vertices.push(Vertex3 {
@@ -463,9 +528,11 @@ impl LodChain {
     }
 
     /// Select the level appropriate for `distance`.
+    ///
+    /// Returns `None` when the chain has no levels or when `distance` is not finite.
     #[must_use]
     pub fn select(&self, distance: f32) -> Option<&LodLevel> {
-        if self.levels.is_empty() {
+        if self.levels.is_empty() || !distance.is_finite() {
             return None;
         }
         let mut candidates = self
@@ -481,12 +548,15 @@ impl LodChain {
         }
     }
 
-    /// Mesh for `distance`, or the finest level when no threshold matches.
+    /// Mesh for `distance`.
+    ///
+    /// Non-finite distances and empty chains fall back to the base mesh.
     #[must_use]
     pub fn mesh_for_distance(&self, distance: f32) -> &MeshAsset {
+        if !distance.is_finite() {
+            return &self.base_mesh;
+        }
         if let Some(level) = self.select(distance) {
-            &level.mesh
-        } else if let Some(level) = self.levels.first() {
             &level.mesh
         } else {
             &self.base_mesh
@@ -517,45 +587,51 @@ fn validate_mesh(mesh: &MeshAsset) -> Result<(), LodError> {
         return Err(LodError::EmptyMesh);
     }
     if mesh.indices.len() % 3 != 0 {
-        let index = mesh.indices.first().copied().unwrap_or(0);
         return Err(LodError::InvalidIndex {
-            index,
+            index: mesh.indices.last().copied().unwrap_or(0),
             vertex_count: mesh.vertices.len(),
         });
     }
-    for (triangle_index, chunk) in mesh.indices.chunks_exact(3).enumerate() {
-        let a = chunk[0];
-        let b = chunk[1];
-        let c = chunk[2];
-        if a as usize >= mesh.vertices.len()
-            || b as usize >= mesh.vertices.len()
-            || c as usize >= mesh.vertices.len()
+
+    for (vertex_index, vertex) in mesh.vertices.iter().enumerate() {
+        if !vertex
+            .position
+            .iter()
+            .chain(vertex.uv.iter())
+            .all(|component| component.is_finite())
         {
-            return Err(LodError::InvalidIndex {
-                index: a.max(b).max(c),
-                vertex_count: mesh.vertices.len(),
+            return Err(LodError::NonFiniteVertex {
+                vertex: vertex_index,
             });
         }
-        for (vertex_index, vertex) in mesh.vertices.iter().enumerate() {
-            if !vertex
-                .position
-                .iter()
-                .all(|component| component.is_finite())
-                || !vertex.uv.iter().all(|component| component.is_finite())
-            {
+    }
+    if let Some(normals) = mesh.normals() {
+        if normals.len() != mesh.vertices.len() {
+            return Err(LodError::InvalidNormals {
+                vertex_count: mesh.vertices.len(),
+                normals_count: normals.len(),
+            });
+        }
+        for (vertex_index, normal) in normals.iter().enumerate() {
+            if !normal.iter().all(|component| component.is_finite()) {
                 return Err(LodError::NonFiniteVertex {
                     vertex: vertex_index,
                 });
             }
         }
-        if let Some(normals) = mesh.normals() {
-            for (vertex_index, normal) in normals.iter().enumerate() {
-                if !normal.iter().all(|component| component.is_finite()) {
-                    return Err(LodError::NonFiniteVertex {
-                        vertex: vertex_index,
-                    });
-                }
-            }
+    }
+
+    for (triangle_index, chunk) in mesh.indices.chunks_exact(3).enumerate() {
+        let a = chunk[0];
+        let b = chunk[1];
+        let c = chunk[2];
+        let vertex_count = mesh.vertices.len();
+        let max_index = a.max(b).max(c);
+        if max_index as usize >= vertex_count {
+            return Err(LodError::InvalidIndex {
+                index: max_index,
+                vertex_count,
+            });
         }
         let p0 = mesh.vertices[a as usize].position;
         let p1 = mesh.vertices[b as usize].position;
@@ -568,7 +644,7 @@ fn validate_mesh(mesh: &MeshAsset) -> Result<(), LodError> {
             e1[0] * e2[1] - e1[1] * e2[0],
         ];
         let area_squared = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
-        if area_squared <= 1.0e-24 {
+        if !area_squared.is_finite() || area_squared <= 1.0e-24 {
             return Err(LodError::DegenerateTriangle {
                 triangle: triangle_index,
             });
@@ -919,5 +995,92 @@ mod tests {
         };
         assert!(simplified.vertices.len() <= mesh.vertices.len() / 2 + 4);
         assert!(metrics.triangle_count <= mesh.indices.len() / 3);
+        let fold = simplified
+            .indices
+            .iter()
+            .fold(0_u64, |acc, value| acc.wrapping_add(u64::from(*value) + 1));
+        assert_ne!(fold, 0);
+    }
+
+    #[test]
+    fn duplicate_targets_are_rejected() {
+        let mesh = triangle_mesh();
+        let result = LodChain::with_distances(&mesh, &[3, 3], Some(&[1.0, 2.0]));
+        assert!(matches!(result, Err(LodError::InvalidLevels { value: 2 })));
+    }
+
+    #[test]
+    fn distance_count_mismatch_is_rejected() {
+        let mesh = triangle_mesh();
+        let result = LodChain::with_distances(&mesh, &[3], Some(&[1.0, 2.0]));
+        assert!(matches!(result, Err(LodError::InvalidLevels { value: 2 })));
+    }
+
+    #[test]
+    fn invalid_distance_is_rejected() {
+        let mesh = triangle_mesh();
+        let nan = LodChain::with_distances(&mesh, &[3], Some(&[f32::NAN]));
+        assert!(matches!(nan, Err(LodError::InvalidDistance { .. })));
+        let inf = LodChain::with_distances(&mesh, &[3], Some(&[f32::INFINITY]));
+        assert!(matches!(inf, Err(LodError::InvalidDistance { .. })));
+        let neg = LodChain::with_distances(&mesh, &[3], Some(&[-1.0]));
+        assert!(matches!(neg, Err(LodError::InvalidDistance { .. })));
+    }
+
+    #[test]
+    fn too_many_levels_are_rejected() {
+        let mesh = triangle_mesh();
+        let targets: Vec<usize> = (1..=65).collect();
+        let result = LodChain::new(&mesh, &targets);
+        assert!(matches!(result, Err(LodError::InvalidLevels { value: 65 })));
+    }
+
+    #[test]
+    fn non_finite_distance_selects_base_mesh() {
+        let mesh = triangle_mesh();
+        let chain = LodChain::with_distances(&mesh, &[3], Some(&[5.0]));
+        let Ok(chain) = chain else {
+            return;
+        };
+        assert!(chain.select(f32::NAN).is_none());
+        assert!(chain.select(f32::INFINITY).is_none());
+        let selected = chain.mesh_for_distance(f32::NAN);
+        assert_eq!(selected, &chain.base_mesh);
+    }
+
+    #[test]
+    fn simplify_preserves_uvs_and_finite_positions() {
+        let mesh = triangle_mesh();
+        let result = LodChain::simplify(&mesh, 3);
+        let Ok((simplified, _)) = result else {
+            return;
+        };
+        assert!(!simplified.vertices.is_empty());
+        for vertex in &simplified.vertices {
+            assert!(vertex.position.iter().all(|value| value.is_finite()));
+            assert!(vertex.uv.iter().all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
+    fn invalid_index_buffer_is_rejected() {
+        let mut mesh = triangle_mesh();
+        mesh.indices = vec![0, 1, 99];
+        let result = LodChain::simplify(&mesh, 3);
+        assert!(matches!(
+            result,
+            Err(LodError::InvalidIndex {
+                index: 99,
+                vertex_count: 4
+            })
+        ));
+    }
+
+    #[test]
+    fn malformed_triangle_buffer_is_rejected() {
+        let mut mesh = triangle_mesh();
+        mesh.indices = vec![0, 1];
+        let result = LodChain::simplify(&mesh, 3);
+        assert!(matches!(result, Err(LodError::InvalidIndex { .. })));
     }
 }

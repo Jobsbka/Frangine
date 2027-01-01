@@ -16,6 +16,12 @@
 //! - A widget rectangle must be finite, ordered (`max >= min`) and non-empty (positive width
 //!   and height). Non-finite values and overflowed sizes return [`UiError`] variants instead
 //!   of panicking.
+//! - Widget calls are atomic with respect to draw-list failures: the rectangle, the key, the
+//!   focus outline, the checkbox indicator and the remaining vertex/index/batch budget are
+//!   validated before the widget is registered; the slider fill/handle rectangles (which
+//!   depend on the updated value) are validated before the caller's slider value is written.
+//!   A rejected widget therefore appends no vertices, does not consume its id, and leaves
+//!   checkbox/slider values unchanged.
 //!
 //! # Identity and key hashing
 //! - [`Ui::push_id`] / [`Ui::pop_id`] / [`Ui::current_id`] expose the hierarchical
@@ -28,6 +34,11 @@
 //!   draw output is mutated.
 //! - At most `UiLimits::DEFAULT.max_widgets` widgets and [`MAX_ID_STACK_DEPTH`] nested id
 //!   scopes are allowed per frame; exceeding either returns [`UiError::LimitExceeded`].
+//! - Widget keys are limited to [`MAX_WIDGET_KEY_BYTES`] UTF-8 bytes and the stored per-frame
+//!   primary-pointer/key events to [`MAX_FRAME_EVENTS`]; exceeding either budget returns
+//!   [`UiError::LimitExceeded`] before any state is mutated. The frame-event budget counts
+//!   only events this module stores (primary pointer down/up and key-down); other events are
+//!   ignored and do not consume the budget.
 //!
 //! # Frame lifecycle
 //! ```ignore
@@ -42,7 +53,8 @@
 //! - `begin_frame` advances [`UiMemory`], clears the draw list while retaining buffer
 //!   capacity, resets the id stack and per-frame event lists, and stores the current input
 //!   snapshot. `end_frame` prunes memory, saves the frame's focus order for the next frame,
-//!   clears per-frame lists and deactivates the frame.
+//!   resets the id stack to [`UiId::ROOT`] (unbalanced scopes do not leak into the next
+//!   frame), clears per-frame lists and deactivates the frame.
 //!
 //! # Focus, keyboard and pointer conventions
 //! - Only the primary mouse pointer ([`PointerId::MOUSE`], [`PointerButton::Primary`]) is
@@ -69,6 +81,17 @@
 //!   captured pointer blocks hover/press/click on other widgets.
 //! - Disabled widgets have `hovered`, `pressed`, `clicked` and `changed` equal to `false`,
 //!   ignore pointer and keyboard input, reject focus, and draw with disabled theme tokens.
+//! - Hit testing is restricted to the visible viewport rectangle
+//!   `[0, 0) x [0, viewport)`: a pointer at or outside the viewport edges never hovers,
+//!   presses, or clicks a widget, even when the widget rectangle extends past the viewport.
+//!   Drawing is not clipped by this module; rectangles outside the viewport are still emitted
+//!   and left for the renderer/scissor to clip. A slider drag that was initiated inside the
+//!   viewport keeps tracking the captured pointer outside the widget rectangle (and outside
+//!   the viewport) until release, as documented for sliders.
+//! - Overlapping widgets: the first enabled widget submitted under the pointer in a frame
+//!   wins pointer capture; later overlapping widgets receive no hover/press while another
+//!   widget owns the capture, press, or drag. Without an active capture, overlapping widgets
+//!   may all report `hovered`.
 //! - When the window is unfocused (`UiInput::focused() == false`, including `FocusLost`),
 //!   hover, pointer capture, pressed state and active drags are cleared, and all pointer and
 //!   keyboard input in the frame is ignored. Logical keyboard focus is retained across window
@@ -92,13 +115,26 @@ use std::collections::BTreeSet;
 use std::ops::{BitOr, BitOrAssign};
 
 use crate::ui_core::{
-    Capture, Color, IdStack, KeyCode, Modifiers, PointerButton, PointerId, Rect, UiDrawList,
-    UiError, UiEvent, UiId, UiInput, UiLimitKind, UiLimits, UiMemory, UiShader, UiTheme,
-    UiVisualState, Vec2,
+    Capture, Color, IdStack, KeyCode, Modifiers, PointerButton, PointerId, Rect, UiBatch,
+    UiDrawList, UiError, UiEvent, UiId, UiInput, UiLimitKind, UiLimits, UiMemory, UiShader,
+    UiTheme, UiVisualState, Vec2,
 };
 
 /// Maximum supported nesting depth of the immediate-mode id stack, including the root.
 pub const MAX_ID_STACK_DEPTH: usize = 1024;
+
+/// Maximum widget key length in UTF-8 bytes.
+pub const MAX_WIDGET_KEY_BYTES: usize = 4096;
+
+/// Maximum number of stored primary-pointer/key-down events accepted in one frame.
+pub const MAX_FRAME_EVENTS: usize = 4096;
+
+/// Upper bound on quads a button may emit in one frame (body plus focus outline).
+const BUTTON_MAX_QUADS: usize = 5;
+/// Upper bound on quads a checkbox may emit in one frame (box, indicator, outline).
+const CHECKBOX_MAX_QUADS: usize = 6;
+/// Upper bound on quads a slider may emit in one frame (track, fill, handle, outline).
+const SLIDER_MAX_QUADS: usize = 7;
 
 const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
@@ -496,33 +532,31 @@ impl Ui {
     /// Clears the previous draw list while retaining its main batch capacity, resets the id
     /// stack to [`UiId::ROOT`], stores pointer/key state and applies `Tab` / `Shift+Tab`
     /// focus traversal over the previous frame's focus order.
-    pub fn begin_frame(&mut self, input: &UiInput) -> Result<(), UiError> {
-        if self.frame_active {
-            return Err(UiError::InvalidFrameState {
-                expected: "end_frame before begin_frame",
-                actual: "frame already active",
-            });
+    ///
+    /// If the input carries more than [`MAX_FRAME_EVENTS`] stored events, the call fails
+    /// before touching memory, the draw list, the focus order, or the frame state, so the
+    /// caller can retry `begin_frame` with a smaller input.
+    fn count_stored_frame_events(input: &UiInput) -> usize {
+        let mut stored_events = 0_usize;
+        for event in input.events() {
+            let stored = match event {
+                UiEvent::PointerDown {
+                    pointer, button, ..
+                }
+                | UiEvent::PointerUp {
+                    pointer, button, ..
+                } => *pointer == PointerId::MOUSE && *button == PointerButton::Primary,
+                UiEvent::KeyDown { .. } => true,
+                _ => false,
+            };
+            if stored {
+                stored_events = stored_events.saturating_add(1);
+            }
         }
-        let pixels_per_point = input.pixels_per_point();
-        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
-            return Err(UiError::InvalidRange {
-                context: "pixels_per_point",
-                value: pixels_per_point,
-            });
-        }
-        self.memory.begin_frame(input)?;
-        self.frame_active = true;
-        self.id_stack.reset();
-        self.reset_draw_list();
-        self.seen_widgets.clear();
-        self.focus_order.clear();
-        self.primary_events.clear();
-        self.key_downs.clear();
-        self.pixels_per_point = pixels_per_point;
-        self.viewport = input.viewport();
-        self.window_focused = input.focused();
-        self.memory.set_hovered(None);
+        stored_events
+    }
 
+    fn ingest_frame_input(&mut self, input: &UiInput) {
         if let Some(state) = input.pointer(PointerId::MOUSE) {
             self.pointer_pos = state.position;
             self.pointer_available = true;
@@ -560,6 +594,43 @@ impl Ui {
                 _ => {}
             }
         }
+    }
+
+    pub fn begin_frame(&mut self, input: &UiInput) -> Result<(), UiError> {
+        if self.frame_active {
+            return Err(UiError::InvalidFrameState {
+                expected: "end_frame before begin_frame",
+                actual: "frame already active",
+            });
+        }
+        let pixels_per_point = input.pixels_per_point();
+        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+            return Err(UiError::InvalidRange {
+                context: "pixels_per_point",
+                value: pixels_per_point,
+            });
+        }
+        let stored_events = Self::count_stored_frame_events(input);
+        if stored_events > MAX_FRAME_EVENTS {
+            return Err(UiError::LimitExceeded {
+                kind: UiLimitKind::Widgets,
+                requested: stored_events,
+                limit: MAX_FRAME_EVENTS,
+            });
+        }
+        self.memory.begin_frame(input)?;
+        self.frame_active = true;
+        self.id_stack.reset();
+        self.reset_draw_list();
+        self.seen_widgets.clear();
+        self.focus_order.clear();
+        self.primary_events.clear();
+        self.key_downs.clear();
+        self.pixels_per_point = pixels_per_point;
+        self.viewport = input.viewport();
+        self.window_focused = input.focused();
+        self.memory.set_hovered(None);
+        self.ingest_frame_input(input);
 
         if self.window_focused {
             let tab_directions: Vec<bool> = self
@@ -581,9 +652,9 @@ impl Ui {
 
     /// Finish the active frame.
     ///
-    /// Prunes memory, saves the current focus order for the next frame and clears per-frame
-    /// input state. Calling this without an active frame returns
-    /// [`UiError::InvalidFrameState`] and changes nothing.
+    /// Prunes memory, saves the current focus order for the next frame, resets the id stack
+    /// to [`UiId::ROOT`] and clears per-frame input state. Calling this without an active
+    /// frame returns [`UiError::InvalidFrameState`] and changes nothing.
     pub fn end_frame(&mut self) -> Result<(), UiError> {
         if !self.frame_active {
             return Err(UiError::InvalidFrameState {
@@ -614,6 +685,7 @@ impl Ui {
             }
         }
         self.memory.end_frame()?;
+        self.id_stack.reset();
         std::mem::swap(&mut self.previous_focus_order, &mut self.focus_order);
         self.focus_order.clear();
         self.primary_events.clear();
@@ -645,7 +717,8 @@ impl Ui {
         Ok(())
     }
 
-    /// Return the current id scope (the root outside active scopes and at frame start).
+    /// Return the current id scope (the root outside active scopes, at frame start, and
+    /// after `end_frame`).
     pub fn current_id(&self) -> Result<UiId, UiError> {
         self.id_stack.current()
     }
@@ -656,6 +729,10 @@ impl Ui {
     /// `theme.colors.accent` when focused. `enabled = false` disables input and uses the
     /// disabled token.
     pub fn button(&mut self, key: &str, rect: Rect, enabled: bool) -> Result<Response, UiError> {
+        self.ensure_frame_active()?;
+        Self::validate_widget_rect(rect)?;
+        Self::validate_key(key)?;
+        self.prepare_widget_draw(rect, BUTTON_MAX_QUADS)?;
         let id = self.begin_widget(key, rect, enabled)?;
         let interaction = self.standard_interaction(id, rect, enabled);
         let visual = UiVisualState::new(interaction.hovered(), interaction.pressed(), !enabled);
@@ -687,6 +764,12 @@ impl Ui {
         value: &mut bool,
         enabled: bool,
     ) -> Result<Response, UiError> {
+        self.ensure_frame_active()?;
+        Self::validate_widget_rect(rect)?;
+        Self::validate_key(key)?;
+        let inner = Self::checkbox_inner_rect(rect)?;
+        self.validate_physical_rect(inner)?;
+        self.prepare_widget_draw(rect, CHECKBOX_MAX_QUADS)?;
         let id = self.begin_widget(key, rect, enabled)?;
         let interaction = self.standard_interaction(id, rect, enabled);
         let mut changed = false;
@@ -698,11 +781,6 @@ impl Ui {
         let box_color = self.theme.colors.checkbox.get(visual);
         self.draw_rect_logical(rect, box_color)?;
         if *value {
-            let inset = rect.width().min(rect.height()) * CHECKBOX_INSET_FRACTION;
-            let inner = Rect::new(
-                Vec2::new(rect.min.x + inset, rect.min.y + inset),
-                Vec2::new(rect.max.x - inset, rect.max.y - inset),
-            )?;
             let indicator_color = if enabled {
                 self.theme.colors.accent
             } else {
@@ -742,6 +820,8 @@ impl Ui {
         self.ensure_frame_active()?;
         Self::validate_widget_rect(rect)?;
         let spec = SliderSpec::validate(*value, min, max)?;
+        Self::validate_key(key)?;
+        self.prepare_widget_draw(rect, SLIDER_MAX_QUADS)?;
         let id = self.begin_widget(key, rect, enabled)?;
         let original = *value;
         let mut current = original.clamp(spec.min, spec.max);
@@ -760,10 +840,17 @@ impl Ui {
             current = self.slider_keyboard_update(current, spec);
         }
 
+        let fill_rect = Self::slider_fill_rect(rect, spec, current)?;
+        if let Some(fill) = fill_rect {
+            self.validate_physical_rect(fill)?;
+        }
+        let handle_rect = Self::slider_handle_rect(rect, spec, current)?;
+        self.validate_physical_rect(handle_rect)?;
+
         *value = current;
         let changed = current != original;
         let visual = UiVisualState::new(hovered, dragging, !enabled);
-        self.draw_slider(rect, spec, current, visual, focused, enabled)?;
+        self.draw_slider(rect, fill_rect, handle_rect, visual, focused, enabled)?;
 
         let mut flags = ResponseFlags::NONE;
         if hovered {
@@ -803,7 +890,10 @@ impl Ui {
             };
             match event {
                 PrimaryPointerEvent::Down(position) => {
-                    if rect.contains(position) && self.pointer_available_for(id) {
+                    if rect.contains(position)
+                        && self.pointer_in_viewport(position)
+                        && self.pointer_available_for(id)
+                    {
                         self.active_drag = Some(ActiveDrag {
                             widget: id,
                             pointer: PointerId::MOUSE,
@@ -854,28 +944,25 @@ impl Ui {
         current
     }
 
-    fn draw_slider(
-        &mut self,
+    fn slider_fill_rect(
         rect: Rect,
         spec: SliderSpec,
         current: f32,
-        visual: UiVisualState,
-        focused: bool,
-        enabled: bool,
-    ) -> Result<(), UiError> {
-        let track_color = self.theme.colors.slider.track.get(visual);
-        self.draw_rect_logical(rect, track_color)?;
+    ) -> Result<Option<Rect>, UiError> {
         let normalized = spec.normalized(current);
         let fill_width = rect.width() * normalized;
         if fill_width > 0.0 {
-            let fill_rect = Rect::new(rect.min, Vec2::new(rect.min.x + fill_width, rect.max.y))?;
-            let fill_color = if enabled {
-                self.theme.colors.slider.fill
-            } else {
-                self.theme.colors.slider.thumb.disabled
-            };
-            self.draw_rect_logical(fill_rect, fill_color)?;
+            Ok(Some(Rect::new(
+                rect.min,
+                Vec2::new(rect.min.x + fill_width, rect.max.y),
+            )?))
+        } else {
+            Ok(None)
         }
+    }
+
+    fn slider_handle_rect(rect: Rect, spec: SliderSpec, current: f32) -> Result<Rect, UiError> {
+        let normalized = spec.normalized(current);
         let min_side = rect.width().min(rect.height());
         let handle_raw = min_side * SLIDER_HANDLE_FRACTION;
         let handle_width = if handle_raw.is_finite() && handle_raw > 0.0 {
@@ -886,10 +973,31 @@ impl Ui {
         let travel = (rect.width() - handle_width).max(0.0);
         let max_handle_x = (rect.max.x - handle_width).max(rect.min.x);
         let handle_x = (rect.min.x + travel * normalized).min(max_handle_x);
-        let handle_rect = Rect::new(
+        Rect::new(
             Vec2::new(handle_x, rect.min.y),
             Vec2::new(handle_x + handle_width, rect.max.y),
-        )?;
+        )
+    }
+
+    fn draw_slider(
+        &mut self,
+        rect: Rect,
+        fill_rect: Option<Rect>,
+        handle_rect: Rect,
+        visual: UiVisualState,
+        focused: bool,
+        enabled: bool,
+    ) -> Result<(), UiError> {
+        let track_color = self.theme.colors.slider.track.get(visual);
+        self.draw_rect_logical(rect, track_color)?;
+        if let Some(fill_rect) = fill_rect {
+            let fill_color = if enabled {
+                self.theme.colors.slider.fill
+            } else {
+                self.theme.colors.slider.thumb.disabled
+            };
+            self.draw_rect_logical(fill_rect, fill_color)?;
+        }
         let thumb_color = self.theme.colors.slider.thumb.get(visual);
         self.draw_rect_logical(handle_rect, thumb_color)?;
         if focused {
@@ -924,6 +1032,100 @@ impl Ui {
             });
         }
         Ok(())
+    }
+
+    fn validate_key(key: &str) -> Result<(), UiError> {
+        if key.len() > MAX_WIDGET_KEY_BYTES {
+            return Err(UiError::LimitExceeded {
+                kind: UiLimitKind::Widgets,
+                requested: key.len(),
+                limit: MAX_WIDGET_KEY_BYTES,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_physical_rect(&self, rect: Rect) -> Result<(), UiError> {
+        rect.to_physical(self.pixels_per_point)?;
+        Ok(())
+    }
+
+    fn focus_outline_rects(rect: Rect) -> Result<Option<[Rect; 4]>, UiError> {
+        let thickness = FOCUS_OUTLINE_THICKNESS
+            .min(rect.width() * 0.5)
+            .min(rect.height() * 0.5);
+        if !thickness.is_finite() || thickness <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some([
+            Rect::new(rect.min, Vec2::new(rect.max.x, rect.min.y + thickness))?,
+            Rect::new(Vec2::new(rect.min.x, rect.max.y - thickness), rect.max)?,
+            Rect::new(rect.min, Vec2::new(rect.min.x + thickness, rect.max.y))?,
+            Rect::new(Vec2::new(rect.max.x - thickness, rect.min.y), rect.max)?,
+        ]))
+    }
+
+    fn checkbox_inner_rect(rect: Rect) -> Result<Rect, UiError> {
+        let inset = rect.width().min(rect.height()) * CHECKBOX_INSET_FRACTION;
+        Rect::new(
+            Vec2::new(rect.min.x + inset, rect.min.y + inset),
+            Vec2::new(rect.max.x - inset, rect.max.y - inset),
+        )
+    }
+
+    fn prepare_widget_draw(&mut self, rect: Rect, max_quads: usize) -> Result<(), UiError> {
+        self.validate_physical_rect(rect)?;
+        if let Some(outline) = Self::focus_outline_rects(rect)? {
+            for part in outline {
+                self.validate_physical_rect(part)?;
+            }
+        }
+        self.ensure_draw_capacity(max_quads)
+    }
+
+    fn ensure_draw_capacity(&mut self, max_quads: usize) -> Result<(), UiError> {
+        let limits = UiLimits::DEFAULT;
+        let needed_vertices = max_quads.saturating_mul(4);
+        let needed_indices = max_quads.saturating_mul(6);
+        limits.check_total_vertices(
+            self.draw_list
+                .total_vertices()
+                .saturating_add(needed_vertices),
+        )?;
+        limits.check_total_indices(
+            self.draw_list
+                .total_indices()
+                .saturating_add(needed_indices),
+        )?;
+        let scissor = self.draw_list.current_clip();
+        let needs_fresh_batch = match self.draw_list.batches.last() {
+            None => false,
+            Some(batch) => {
+                batch.atlas_id != 0
+                    || batch.shader != UiShader::Rect
+                    || batch.scissor != scissor
+                    || batch.vertices.len().saturating_add(needed_vertices)
+                        > limits.max_vertices_per_batch
+                    || batch.indices.len().saturating_add(needed_indices)
+                        > limits.max_indices_per_batch
+            }
+        };
+        if needs_fresh_batch {
+            limits.check_batches(self.draw_list.batches.len().saturating_add(1))?;
+            self.draw_list
+                .batches
+                .push(UiBatch::new(0, UiShader::Rect, scissor));
+        }
+        Ok(())
+    }
+
+    fn pointer_in_viewport(&self, position: Vec2) -> bool {
+        self.viewport.x > 0.0
+            && self.viewport.y > 0.0
+            && position.x >= 0.0
+            && position.y >= 0.0
+            && position.x < self.viewport.x
+            && position.y < self.viewport.y
     }
 
     fn reset_draw_list(&mut self) {
@@ -971,6 +1173,7 @@ impl Ui {
     fn begin_widget(&mut self, key: &str, rect: Rect, enabled: bool) -> Result<UiId, UiError> {
         self.ensure_frame_active()?;
         Self::validate_widget_rect(rect)?;
+        Self::validate_key(key)?;
         let parent = self.current_id()?;
         let id = UiId::derive(parent, hash_key(key));
         if self.seen_widgets.contains(&id) {
@@ -1039,7 +1242,11 @@ impl Ui {
     }
 
     fn pointer_hovered(&self, id: UiId, rect: Rect) -> bool {
-        if !self.window_focused || !self.pointer_available || !rect.contains(self.pointer_pos) {
+        if !self.window_focused
+            || !self.pointer_available
+            || !self.pointer_in_viewport(self.pointer_pos)
+            || !rect.contains(self.pointer_pos)
+        {
             return false;
         }
         if let Some(capture) = self.memory.capture(PointerId::MOUSE) {
@@ -1110,7 +1317,10 @@ impl Ui {
                 };
                 match event {
                     PrimaryPointerEvent::Down(position) => {
-                        if rect.contains(position) && self.pointer_available_for(id) {
+                        if rect.contains(position)
+                            && self.pointer_in_viewport(position)
+                            && self.pointer_available_for(id)
+                        {
                             self.memory.set_pressed(Some(id));
                             self.memory.mark_captured(id, true);
                             self.memory.set_capture(Capture::new(
@@ -1124,7 +1334,7 @@ impl Ui {
                     }
                     PrimaryPointerEvent::Up(position) => {
                         if self.memory.is_pressed(id) {
-                            if rect.contains(position) {
+                            if rect.contains(position) && self.pointer_in_viewport(position) {
                                 interaction.set_clicked(true);
                             }
                             self.release_standard_press(id);
@@ -1155,20 +1365,13 @@ impl Ui {
     }
 
     fn draw_outline_logical(&mut self, rect: Rect, color: Color) -> Result<(), UiError> {
-        let thickness = FOCUS_OUTLINE_THICKNESS
-            .min(rect.width() * 0.5)
-            .min(rect.height() * 0.5);
-        if !thickness.is_finite() || thickness <= 0.0 {
+        let Some(parts) = Self::focus_outline_rects(rect)? else {
             return Ok(());
+        };
+        for part in parts {
+            self.draw_rect_logical(part, color)?;
         }
-        let top = Rect::new(rect.min, Vec2::new(rect.max.x, rect.min.y + thickness))?;
-        let bottom = Rect::new(Vec2::new(rect.min.x, rect.max.y - thickness), rect.max)?;
-        let left = Rect::new(rect.min, Vec2::new(rect.min.x + thickness, rect.max.y))?;
-        let right = Rect::new(Vec2::new(rect.max.x - thickness, rect.min.y), rect.max)?;
-        self.draw_rect_logical(top, color)?;
-        self.draw_rect_logical(bottom, color)?;
-        self.draw_rect_logical(left, color)?;
-        self.draw_rect_logical(right, color)
+        Ok(())
     }
 }
 
@@ -2482,5 +2685,448 @@ mod tests {
         let activated_ctrl = ui.button("a", rect, true).unwrap();
         assert!(activated_ctrl.clicked());
         ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn dpi_overflow_is_atomic_for_all_widgets() {
+        let overflow_scale = 1.0e38_f32;
+        let button_rect = rect(10.0, 10.0, 100.0, 30.0);
+        let mut ui = Ui::with_default_theme();
+        let overflow_move = UiInput::new(VIEWPORT, overflow_scale)
+            .unwrap()
+            .pointer_moved(PointerId::MOUSE, Vec2::new(20.0, 20.0))
+            .unwrap();
+        ui.begin_frame(&overflow_move).unwrap();
+        assert!(matches!(
+            ui.button("b", button_rect, true),
+            Err(UiError::NonFiniteValue {
+                context: "pixels_per_point scaling"
+            })
+        ));
+        assert_eq!(total_vertices(&ui), 0);
+        // The failed widget was not registered: the same key fails the same way.
+        assert!(matches!(
+            ui.button("b", button_rect, true),
+            Err(UiError::NonFiniteValue { .. })
+        ));
+        ui.end_frame().unwrap();
+        ui.begin_frame(&move_input(Vec2::new(20.0, 20.0))).unwrap();
+        let recovered = ui.button("b", button_rect, true).unwrap();
+        assert!(recovered.hovered());
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+
+        let mut ui = Ui::with_default_theme();
+        let box_rect = rect(10.0, 10.0, 20.0, 20.0);
+        let mut value = false;
+        let overflow_down = UiInput::new(VIEWPORT, overflow_scale)
+            .unwrap()
+            .pointer_down(
+                PointerId::MOUSE,
+                Vec2::new(15.0, 15.0),
+                PointerButton::Primary,
+                Modifiers::empty(),
+            )
+            .unwrap();
+        ui.begin_frame(&overflow_down).unwrap();
+        assert!(matches!(
+            ui.checkbox("cb", box_rect, &mut value, true),
+            Err(UiError::NonFiniteValue { .. })
+        ));
+        assert!(!value);
+        assert_eq!(ui.memory().pressed(), None);
+        assert_eq!(ui.memory().focused(), None);
+        assert_eq!(total_vertices(&ui), 0);
+        assert!(matches!(
+            ui.checkbox("cb", box_rect, &mut value, true),
+            Err(UiError::NonFiniteValue { .. })
+        ));
+        assert!(!value);
+        ui.end_frame().unwrap();
+        ui.begin_frame(&down_input(Vec2::new(15.0, 15.0))).unwrap();
+        let down = ui.checkbox("cb", box_rect, &mut value, true).unwrap();
+        assert!(down.pressed() && !value);
+        ui.end_frame().unwrap();
+        ui.begin_frame(&up_input(Vec2::new(15.0, 15.0))).unwrap();
+        let up = ui.checkbox("cb", box_rect, &mut value, true).unwrap();
+        assert!(up.clicked() && value);
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+
+        let mut ui = Ui::with_default_theme();
+        let slider_rect = rect(100.0, 100.0, 200.0, 20.0);
+        let mut slider_value = 50.0;
+        let overflow_slider_down = UiInput::new(VIEWPORT, overflow_scale)
+            .unwrap()
+            .pointer_down(
+                PointerId::MOUSE,
+                Vec2::new(150.0, 110.0),
+                PointerButton::Primary,
+                Modifiers::empty(),
+            )
+            .unwrap();
+        ui.begin_frame(&overflow_slider_down).unwrap();
+        assert!(matches!(
+            ui.slider("s", slider_rect, &mut slider_value, 0.0, 100.0, true),
+            Err(UiError::NonFiniteValue { .. })
+        ));
+        assert_eq!(slider_value, 50.0);
+        assert_eq!(ui.memory().pressed(), None);
+        assert!(ui.memory().capture(PointerId::MOUSE).is_none());
+        assert_eq!(total_vertices(&ui), 0);
+        assert!(matches!(
+            ui.slider("s", slider_rect, &mut slider_value, 0.0, 100.0, true),
+            Err(UiError::NonFiniteValue { .. })
+        ));
+        assert_eq!(slider_value, 50.0);
+        ui.end_frame().unwrap();
+        ui.begin_frame(&down_input(Vec2::new(150.0, 110.0)))
+            .unwrap();
+        let dragged = ui
+            .slider("s", slider_rect, &mut slider_value, 0.0, 100.0, true)
+            .unwrap();
+        assert!(dragged.pressed() && dragged.changed());
+        assert_eq!(slider_value, 25.0);
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn viewport_hit_test_ignores_pointer_outside_viewport() {
+        let mut ui = Ui::with_default_theme();
+        // The widget extends past the right edge of the 800x600 viewport.
+        let partial_rect = rect(700.0, 10.0, 200.0, 30.0);
+
+        ui.begin_frame(&move_input(Vec2::new(850.0, 20.0))).unwrap();
+        let outside = ui.button("b", partial_rect, true).unwrap();
+        assert!(!outside.hovered() && !outside.pressed() && !outside.clicked());
+        // Drawing is not clipped by this module; the quad is still emitted.
+        assert_eq!(total_vertices(&ui), 4);
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&down_input(Vec2::new(850.0, 20.0))).unwrap();
+        let down_outside = ui.button("b", partial_rect, true).unwrap();
+        assert!(!down_outside.pressed() && !down_outside.focused());
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&down_input(Vec2::new(750.0, 20.0))).unwrap();
+        let down_inside = ui.button("b", partial_rect, true).unwrap();
+        assert!(down_inside.hovered() && down_inside.pressed() && down_inside.focused());
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&up_input(Vec2::new(750.0, 20.0))).unwrap();
+        let clicked = ui.button("b", partial_rect, true).unwrap();
+        assert!(clicked.clicked());
+        ui.end_frame().unwrap();
+
+        // The exact right viewport edge is outside the half-open viewport rectangle.
+        ui.begin_frame(&move_input(Vec2::new(800.0, 20.0))).unwrap();
+        let edge = ui.button("b", partial_rect, true).unwrap();
+        assert!(!edge.hovered() && edge.focused());
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+
+        let slider_rect = rect(700.0, 100.0, 200.0, 20.0);
+        let mut value = 50.0;
+        ui.begin_frame(&down_input(Vec2::new(850.0, 110.0)))
+            .unwrap();
+        let slider_outside = ui
+            .slider("s", slider_rect, &mut value, 0.0, 100.0, true)
+            .unwrap();
+        assert!(!slider_outside.pressed() && !slider_outside.changed());
+        assert_eq!(value, 50.0);
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&down_input(Vec2::new(750.0, 110.0)))
+            .unwrap();
+        let slider_inside = ui
+            .slider("s", slider_rect, &mut value, 0.0, 100.0, true)
+            .unwrap();
+        assert!(slider_inside.pressed() && slider_inside.changed());
+        assert_eq!(value, 25.0);
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&up_input(Vec2::new(750.0, 110.0))).unwrap();
+        let released = ui
+            .slider("s", slider_rect, &mut value, 0.0, 100.0, true)
+            .unwrap();
+        assert!(!released.pressed());
+        assert_eq!(value, 25.0);
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn frame_event_limit_is_enforced_atomically() {
+        let mut ui = Ui::with_default_theme();
+        let rect_a = rect(0.0, 0.0, 50.0, 20.0);
+        let rect_b = rect(0.0, 30.0, 50.0, 20.0);
+        ui.begin_frame(&empty_input()).unwrap();
+        let _ = ui.button("a", rect_a, true).unwrap();
+        let _ = ui.button("b", rect_b, true).unwrap();
+        ui.end_frame().unwrap();
+
+        let mut overflow = base_input();
+        for _ in 0..=MAX_FRAME_EVENTS {
+            overflow = overflow
+                .key_down(KeyCode::Enter, Modifiers::empty())
+                .unwrap();
+        }
+        assert!(matches!(
+            ui.begin_frame(&overflow),
+            Err(UiError::LimitExceeded {
+                kind: UiLimitKind::Widgets,
+                requested,
+                limit,
+            }) if requested == MAX_FRAME_EVENTS + 1 && limit == MAX_FRAME_EVENTS
+        ));
+        assert!(!ui.frame_active());
+
+        // The previous frame's focus order survived the rejected begin_frame.
+        ui.begin_frame(&key_input(KeyCode::Tab, Modifiers::empty()))
+            .unwrap();
+        let a = ui.button("a", rect_a, true).unwrap();
+        let b = ui.button("b", rect_b, true).unwrap();
+        assert!(a.focused() && !b.focused());
+        ui.end_frame().unwrap();
+
+        // Exactly at the limit is accepted.
+        let mut exact_ui = Ui::with_default_theme();
+        let mut exact = base_input();
+        for _ in 0..MAX_FRAME_EVENTS {
+            exact = exact.key_down(KeyCode::Enter, Modifiers::empty()).unwrap();
+        }
+        exact_ui.begin_frame(&exact).unwrap();
+        let lone = exact_ui.button("only", rect_a, true).unwrap();
+        assert!(!lone.clicked());
+        exact_ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn widget_key_length_limit_and_unicode_keys() {
+        let mut ui = Ui::with_default_theme();
+        let first = rect(0.0, 0.0, 50.0, 20.0);
+        let second = rect(0.0, 30.0, 50.0, 20.0);
+        let third = rect(0.0, 60.0, 50.0, 20.0);
+        ui.begin_frame(&empty_input()).unwrap();
+
+        let max_key = "k".repeat(MAX_WIDGET_KEY_BYTES);
+        let _ = ui.button(&max_key, first, true).unwrap();
+        let too_long = "k".repeat(MAX_WIDGET_KEY_BYTES + 1);
+        assert!(matches!(
+            ui.button(&too_long, second, true),
+            Err(UiError::LimitExceeded {
+                kind: UiLimitKind::Widgets,
+                requested,
+                limit,
+            }) if requested == MAX_WIDGET_KEY_BYTES + 1 && limit == MAX_WIDGET_KEY_BYTES
+        ));
+        // The rejected key consumed neither the id nor draw budget.
+        let _ = ui.button("ok", second, true).unwrap();
+        assert_eq!(total_vertices(&ui), 8);
+
+        let cyrillic = ui.button("кнопка-играть", third, true).unwrap();
+        let long_cyrillic = "к".repeat(MAX_WIDGET_KEY_BYTES / 2 + 1);
+        assert!(matches!(
+            ui.button(&long_cyrillic, first, true),
+            Err(UiError::LimitExceeded {
+                kind: UiLimitKind::Widgets,
+                requested,
+                ..
+            }) if requested == long_cyrillic.len()
+        ));
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+
+        let mut fresh = Ui::with_default_theme();
+        fresh.begin_frame(&empty_input()).unwrap();
+        let repeated = fresh.button("кнопка-играть", third, true).unwrap();
+        assert_eq!(repeated.id, cyrillic.id);
+        let ascii = fresh.button("button", first, true).unwrap();
+        assert_ne!(ascii.id, cyrillic.id);
+        let empty = fresh.button("", second, true).unwrap();
+        assert!(matches!(
+            fresh.button("", first, true),
+            Err(UiError::DuplicateWidget(id)) if id == empty.id
+        ));
+        assert_valid(&fresh);
+        fresh.end_frame().unwrap();
+    }
+
+    #[test]
+    fn batch_rollover_and_widget_limit_boundary() {
+        let mut ui = Ui::with_default_theme();
+        let slider_rect = rect(10.0, 10.0, 200.0, 20.0);
+        let mut value = 50.0;
+        let max_widgets = UiLimits::DEFAULT.max_widgets;
+        ui.begin_frame(&move_input(Vec2::new(0.0, 0.0))).unwrap();
+        for index in 0..max_widgets {
+            let key = format!("s{index}");
+            let response = ui
+                .slider(&key, slider_rect, &mut value, 0.0, 100.0, true)
+                .unwrap();
+            assert!(!response.changed());
+        }
+        assert_eq!(value, 50.0);
+        // Track, fill and handle: 12 vertices per slider.
+        assert_eq!(total_vertices(&ui), max_widgets * 12);
+        // The per-batch vertex/index budgets forced a rollover batch.
+        assert!(ui.draw_list().batches.len() >= 2);
+        assert_valid(&ui);
+        assert!(matches!(
+            ui.slider("overflow", slider_rect, &mut value, 0.0, 100.0, true),
+            Err(UiError::LimitExceeded {
+                kind: UiLimitKind::Widgets,
+                requested,
+                limit,
+            }) if requested == max_widgets + 1 && limit == max_widgets
+        ));
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&empty_input()).unwrap();
+        let _ = ui.button("after", slider_rect, true).unwrap();
+        assert_eq!(total_vertices(&ui), 4);
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn end_frame_resets_unbalanced_id_stack() {
+        let button_rect = rect(0.0, 0.0, 40.0, 20.0);
+        let mut ui = Ui::with_default_theme();
+        ui.begin_frame(&empty_input()).unwrap();
+        ui.push_id(42).unwrap();
+        let scoped = ui.button("scoped", button_rect, true).unwrap();
+        // Intentionally unbalanced: no pop_id before end_frame.
+        ui.end_frame().unwrap();
+        assert_eq!(ui.current_id().unwrap(), UiId::ROOT);
+
+        let mut fresh = Ui::with_default_theme();
+        fresh.begin_frame(&empty_input()).unwrap();
+        let root_level = fresh.button("scoped", button_rect, true).unwrap();
+        fresh.end_frame().unwrap();
+        assert_ne!(scoped.id, root_level.id);
+
+        ui.begin_frame(&empty_input()).unwrap();
+        let again = ui.button("scoped", button_rect, true).unwrap();
+        assert_eq!(again.id, root_level.id);
+        ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn slider_extreme_ranges_stay_finite() {
+        let mut ui = Ui::with_default_theme();
+        let slider_rect = rect(100.0, 100.0, 200.0, 20.0);
+        let mut huge_value = 0.0;
+        ui.begin_frame(&move_input(Vec2::new(0.0, 0.0))).unwrap();
+        let huge_idle = ui
+            .slider("huge", slider_rect, &mut huge_value, -1.0e38, 1.0e38, true)
+            .unwrap();
+        assert!(!huge_idle.changed());
+        assert_eq!(huge_value, 0.0);
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+
+        ui.begin_frame(&down_input(Vec2::new(200.0, 110.0)))
+            .unwrap();
+        let huge_drag = ui
+            .slider("huge", slider_rect, &mut huge_value, -1.0e38, 1.0e38, true)
+            .unwrap();
+        assert!(huge_drag.pressed());
+        assert!(huge_value.is_finite() && huge_value.abs() < 1.0e30);
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+        ui.begin_frame(&up_input(Vec2::new(200.0, 110.0))).unwrap();
+        let _ = ui
+            .slider("huge", slider_rect, &mut huge_value, -1.0e38, 1.0e38, true)
+            .unwrap();
+        ui.end_frame().unwrap();
+
+        let tiny_max: f32 = 1.0e-42;
+        let mut tiny_value = 0.0;
+        ui.begin_frame(&empty_input()).unwrap();
+        let _ = ui
+            .slider("tiny", slider_rect, &mut tiny_value, 0.0, tiny_max, true)
+            .unwrap();
+        ui.end_frame().unwrap();
+        ui.begin_frame(&key_input(KeyCode::Tab, Modifiers::empty()))
+            .unwrap();
+        let tiny_focused = ui
+            .slider("tiny", slider_rect, &mut tiny_value, 0.0, tiny_max, true)
+            .unwrap();
+        assert!(tiny_focused.focused());
+        ui.end_frame().unwrap();
+        ui.begin_frame(&key_input(KeyCode::End, Modifiers::empty()))
+            .unwrap();
+        let tiny_end = ui
+            .slider("tiny", slider_rect, &mut tiny_value, 0.0, tiny_max, true)
+            .unwrap();
+        assert!(tiny_end.changed());
+        assert_eq!(tiny_value, tiny_max);
+        assert_valid(&ui);
+        ui.end_frame().unwrap();
+        ui.begin_frame(&key_input(KeyCode::ArrowRight, Modifiers::empty()))
+            .unwrap();
+        let tiny_step = ui
+            .slider("tiny", slider_rect, &mut tiny_value, 0.0, tiny_max, true)
+            .unwrap();
+        assert!(!tiny_step.changed());
+        assert_eq!(tiny_value, tiny_max);
+        ui.end_frame().unwrap();
+    }
+
+    #[test]
+    fn deterministic_benchmark_smoke_hash_fold() {
+        let scenario = || -> (u64, usize) {
+            let mut ui = Ui::with_default_theme();
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            let fold = |hash: &mut u64, value: u64| {
+                *hash ^= value;
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            for frame in 0..128_u32 {
+                ui.begin_frame(&move_input(Vec2::new(0.0, 0.0))).unwrap();
+                let button = ui
+                    .button("bench.button", rect(10.0, 10.0, 100.0, 30.0), true)
+                    .unwrap();
+                let mut checked = true;
+                let checkbox = ui
+                    .checkbox(
+                        "bench.checkbox",
+                        rect(10.0, 50.0, 20.0, 20.0),
+                        &mut checked,
+                        true,
+                    )
+                    .unwrap();
+                let mut value = 50.0;
+                let slider = ui
+                    .slider(
+                        "bench.slider",
+                        rect(50.0, 50.0, 200.0, 20.0),
+                        &mut value,
+                        0.0,
+                        100.0,
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(total_vertices(&ui), 24);
+                fold(&mut hash, button.id.get());
+                fold(&mut hash, u64::from(button.flags().bits()));
+                fold(&mut hash, checkbox.id.get());
+                fold(&mut hash, u64::from(checkbox.flags().bits()));
+                fold(&mut hash, slider.id.get());
+                fold(&mut hash, u64::from(slider.flags().bits()));
+                fold(&mut hash, u64::from(value.to_bits()));
+                fold(&mut hash, u64::from(frame));
+                assert_valid(&ui);
+                ui.end_frame().unwrap();
+            }
+            (hash, ui.draw_list().total_vertices())
+        };
+        let first = scenario();
+        let second = scenario();
+        assert_eq!(first, second);
+        assert_ne!(first.0, 0);
+        assert_eq!(first.1, 24);
     }
 }

@@ -387,163 +387,58 @@ pub enum ControllerError {
 }
 
 // The message table is deliberately exhaustive and kept in one place so the
-// whole error contract is visible together; splitting it would only scatter the
-// variants. Every arm is a plain format, so this is the only lint waived.
-#[allow(clippy::too_many_lines)]
+// whole error contract is visible together; splitting it would only scatter
+// the variants.
 impl fmt::Display for ControllerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyStates => f.write_str("animation controller requires at least one state"),
-            Self::TooManyStates { count } => write!(
-                f,
-                "animation controller has {count} states; maximum is {MAX_STATES}"
-            ),
-            Self::StateNameEmpty { state } => {
-                write!(f, "animation state {state} name must not be empty")
-            }
-            Self::StateNameTooLong { state, len } => write!(
-                f,
-                "animation state {state} name has {len} characters; maximum is {MAX_STATE_NAME_LEN}"
-            ),
-            Self::InvalidStateName { state } => {
-                write!(f, "animation state {state} name contains control characters")
-            }
-            Self::DuplicateStateName { state, original } => {
-                write!(f, "animation state {state} duplicates state {original} name")
-            }
-            Self::InvalidStateIndex { state } => {
-                write!(f, "animation state index {state} is out of range")
-            }
-            Self::InvalidStateClip { state, clip } => {
-                write!(f, "animation state {state} references missing clip {clip}")
-            }
-            Self::InvalidStateSpeed { state } => {
-                write!(f, "animation state {state} speed must be finite")
-            }
-            Self::EmptyBlendEntries { state } => {
-                write!(f, "animation state {state} 1D blend has no entries")
-            }
-            Self::TooManyBlendEntries { state, count } => write!(
-                f,
-                "animation state {state} 1D blend has {count} entries; maximum is {MAX_BLEND_ENTRIES}"
-            ),
-            Self::InvalidBlendThreshold { state, entry } => write!(
-                f,
-                "animation state {state} 1D blend entry {entry} has an invalid threshold"
-            ),
-            Self::TooManyTransitions { count } => write!(
-                f,
-                "animation controller has {count} transitions; maximum is {MAX_TRANSITIONS}"
-            ),
-            Self::InvalidTransitionState { index } => write!(
-                f,
-                "animation transition {index} references an invalid or identical state"
-            ),
-            Self::InvalidTransitionDuration { index } => write!(
-                f,
-                "animation transition {index} duration must be finite and non-negative"
-            ),
-            Self::InvalidCondition { index } => write!(
-                f,
-                "animation condition of element {index} has an invalid parameter or threshold"
-            ),
-            Self::TooManyLayers { count } => write!(
-                f,
-                "animation controller has {count} layers; maximum is {MAX_LAYERS}"
-            ),
-            Self::InvalidLayerClip { layer, clip } => {
-                write!(f, "animation layer {layer} references missing clip {clip}")
-            }
-            Self::InvalidLayerWeight { layer } => write!(
-                f,
-                "animation layer {layer} weight must be finite and inside 0..=1"
-            ),
-            Self::InvalidLayerSpeed { layer } => {
-                write!(f, "animation layer {layer} speed must be finite")
-            }
-            Self::MaskJoint { joint } => {
-                write!(f, "animation layer mask joint {joint} is out of range")
-            }
-            Self::TooManyMaskJoints { count } => write!(
-                f,
-                "animation layer mask has {count} joints; maximum is {MAX_JOINTS}"
-            ),
-            Self::MaskWeight { joint } => write!(
-                f,
-                "animation layer mask weight for joint {joint} must be finite and inside 0..=1"
-            ),
-            Self::TooManySockets { count } => write!(
-                f,
-                "animation controller has {count} sockets; maximum is {MAX_SOCKETS}"
-            ),
-            Self::SocketNameEmpty { socket } => {
-                write!(f, "animation socket {socket} name must not be empty")
-            }
-            Self::SocketNameTooLong { socket, len } => write!(
-                f,
-                "animation socket {socket} name has {len} characters; maximum is \
-                 {MAX_SOCKET_NAME_LEN}"
-            ),
-            Self::InvalidSocketName { socket } => {
-                write!(f, "animation socket {socket} name contains control characters")
-            }
-            Self::DuplicateSocketName { socket, original } => {
-                write!(f, "animation socket {socket} duplicates socket {original} name")
-            }
-            Self::InvalidSocketJoint { socket, joint } => {
-                write!(f, "animation socket {socket} references invalid joint {joint}")
-            }
-            Self::InvalidSocketTransform { socket } => {
-                write!(f, "animation socket {socket} local transform is not finite")
-            }
-            Self::InvalidRootJoint { joint } => {
-                write!(f, "animation root motion joint {joint} is out of range")
-            }
-            Self::InvalidEventCapacity { capacity } => write!(
-                f,
-                "animation event capacity {capacity} must be inside 1..={MAX_EVENT_BUFFER}"
-            ),
-            Self::MissingClip { clip } => {
-                write!(f, "animation controller clip {clip} is missing at runtime")
-            }
-            Self::InvalidLayerIndex { index } => {
-                write!(f, "animation controller layer index {index} is out of range")
-            }
-            Self::InvalidLayerSync { layer, group } => {
-                write!(f, "animation layer {layer} references invalid sync group {group}")
-            }
-            Self::InvalidSyncGroup { index, reason } => {
-                write!(f, "animation sync group {index} is invalid: {reason}")
-            }
-            Self::InvalidLayerPhaseOffset { layer } => {
-                write!(f, "animation layer {layer} phase offset must be finite and in 0..=1")
-            }
-            Self::InvalidNla { reason } => {
-                write!(f, "animation NLA configuration is invalid: {reason}")
-            }
-            Self::InvalidSocketIndex { index } => {
-                write!(f, "animation socket index {index} is out of range")
-            }
-            Self::BoolParamOutOfRange { param } => write!(
-                f,
-                "animation bool parameter {param} is out of range (limit {MAX_BOOL_PARAMS})"
-            ),
-            Self::FloatParamOutOfRange { param } => write!(
-                f,
-                "animation float parameter {param} is out of range (limit {MAX_FLOAT_PARAMS})"
-            ),
-            Self::TriggerParamOutOfRange { param } => write!(
-                f,
-                "animation trigger parameter {param} is out of range (limit {MAX_TRIGGER_PARAMS})"
-            ),
+            Self::TooManyStates { count } => write!(f, "animation controller has {count} states; maximum is {MAX_STATES}"),
+            Self::StateNameEmpty { state } => write!(f, "animation state {state} name must not be empty"),
+            Self::StateNameTooLong { state, len } => write!(f, "animation state {state} name has {len} characters; maximum is {MAX_STATE_NAME_LEN}"),
+            Self::InvalidStateName { state } => write!(f, "animation state {state} name contains control characters"),
+            Self::DuplicateStateName { state, original } => write!(f, "animation state {state} duplicates state {original} name"),
+            Self::InvalidStateIndex { state } => write!(f, "animation state index {state} is out of range"),
+            Self::InvalidStateClip { state, clip } => write!(f, "animation state {state} references missing clip {clip}"),
+            Self::InvalidStateSpeed { state } => write!(f, "animation state {state} speed must be finite"),
+            Self::EmptyBlendEntries { state } => write!(f, "animation state {state} 1D blend has no entries"),
+            Self::TooManyBlendEntries { state, count } => write!(f, "animation state {state} 1D blend has {count} entries; maximum is {MAX_BLEND_ENTRIES}"),
+            Self::InvalidBlendThreshold { state, entry } => write!(f, "animation state {state} 1D blend entry {entry} has an invalid threshold"),
+            Self::TooManyTransitions { count } => write!(f, "animation controller has {count} transitions; maximum is {MAX_TRANSITIONS}"),
+            Self::InvalidTransitionState { index } => write!(f, "animation transition {index} references an invalid or identical state"),
+            Self::InvalidTransitionDuration { index } => write!(f, "animation transition {index} duration must be finite and non-negative"),
+            Self::InvalidCondition { index } => write!(f, "animation condition of element {index} has an invalid parameter or threshold"),
+            Self::TooManyLayers { count } => write!(f, "animation controller has {count} layers; maximum is {MAX_LAYERS}"),
+            Self::InvalidLayerClip { layer, clip } => write!(f, "animation layer {layer} references missing clip {clip}"),
+            Self::InvalidLayerWeight { layer } => write!(f, "animation layer {layer} weight must be finite and inside 0..=1"),
+            Self::InvalidLayerSpeed { layer } => write!(f, "animation layer {layer} speed must be finite"),
+            Self::MaskJoint { joint } => write!(f, "animation layer mask joint {joint} is out of range"),
+            Self::TooManyMaskJoints { count } => write!(f, "animation layer mask has {count} joints; maximum is {MAX_JOINTS}"),
+            Self::MaskWeight { joint } => write!(f, "animation layer mask weight for joint {joint} must be finite and inside 0..=1"),
+            Self::TooManySockets { count } => write!(f, "animation controller has {count} sockets; maximum is {MAX_SOCKETS}"),
+            Self::SocketNameEmpty { socket } => write!(f, "animation socket {socket} name must not be empty"),
+            Self::SocketNameTooLong { socket, len } => write!(f, "animation socket {socket} name has {len} characters; maximum is {MAX_SOCKET_NAME_LEN}"),
+            Self::InvalidSocketName { socket } => write!(f, "animation socket {socket} name contains control characters"),
+            Self::DuplicateSocketName { socket, original } => write!(f, "animation socket {socket} duplicates socket {original} name"),
+            Self::InvalidSocketJoint { socket, joint } => write!(f, "animation socket {socket} references invalid joint {joint}"),
+            Self::InvalidSocketTransform { socket } => write!(f, "animation socket {socket} local transform is not finite"),
+            Self::InvalidRootJoint { joint } => write!(f, "animation root motion joint {joint} is out of range"),
+            Self::InvalidEventCapacity { capacity } => write!(f, "animation event capacity {capacity} must be inside 1..={MAX_EVENT_BUFFER}"),
+            Self::MissingClip { clip } => write!(f, "animation controller clip {clip} is missing at runtime"),
+            Self::InvalidLayerIndex { index } => write!(f, "animation controller layer index {index} is out of range"),
+            Self::InvalidLayerSync { layer, group } => write!(f, "animation layer {layer} references invalid sync group {group}"),
+            Self::InvalidSyncGroup { index, reason } => write!(f, "animation sync group {index} is invalid: {reason}"),
+            Self::InvalidLayerPhaseOffset { layer } => write!(f, "animation layer {layer} phase offset must be finite and in 0..=1"),
+            Self::InvalidNla { reason } => write!(f, "animation NLA configuration is invalid: {reason}"),
+            Self::InvalidSocketIndex { index } => write!(f, "animation socket index {index} is out of range"),
+            Self::BoolParamOutOfRange { param } => write!(f, "animation bool parameter {param} is out of range (limit {MAX_BOOL_PARAMS})"),
+            Self::FloatParamOutOfRange { param } => write!(f, "animation float parameter {param} is out of range (limit {MAX_FLOAT_PARAMS})"),
+            Self::TriggerParamOutOfRange { param } => write!(f, "animation trigger parameter {param} is out of range (limit {MAX_TRIGGER_PARAMS})"),
             Self::NonFiniteInput => f.write_str("animation controller input must be finite"),
-            Self::LengthMismatch { expected, actual } => write!(
-                f,
-                "animation controller length mismatch: expected {expected}, got {actual}"
-            ),
+            Self::LengthMismatch { expected, actual } => write!(f, "animation controller length mismatch: expected {expected}, got {actual}"),
             Self::Animation(error) => write!(f, "animation controller clip error: {error}"),
             Self::Skeleton(error) => write!(f, "animation controller skeleton error: {error}"),
-            Self::Ga(error) => write!(f, "animation controller geometric algebra error: {error}"),
+            Self::Ga(error) => write!(f, "animation controller geometric algebra error: {error}")
         }
     }
 }
@@ -975,6 +870,9 @@ impl LayerMask {
     }
 
     /// Set weights for a group of joints (bone group mask).
+    ///
+    /// All joint indices are validated before any weight is written, so a
+    /// rejected call leaves the mask unchanged.
     pub fn set_group(&mut self, joints: &[u16], weight: f32) -> Result<(), ControllerError> {
         if joints.len() > MAX_JOINTS {
             return Err(ControllerError::TooManyMaskJoints {
@@ -985,6 +883,11 @@ impl LayerMask {
             return Err(ControllerError::MaskWeight {
                 joint: joints.first().copied().unwrap_or(0),
             });
+        }
+        for joint in joints {
+            if usize::from(*joint) >= MAX_JOINTS {
+                return Err(ControllerError::MaskJoint { joint: *joint });
+            }
         }
         for joint in joints {
             self.set(*joint, weight)?;
@@ -1315,24 +1218,43 @@ impl NlaStrip {
         self
     }
 
-    fn validate(self, index: usize, clip_count: usize) -> Result<Self, ControllerError> {
-        let reason = if usize::from(self.clip) >= clip_count {
-            "strip clip index out of range"
-        } else if !self.start.is_finite() || self.start < 0.0 {
-            "strip start must be finite and >= 0"
-        } else if !self.duration.is_finite() || self.duration <= 0.0 {
-            "strip duration must be finite and > 0"
-        } else if !self.source_in.is_finite() || self.source_in < 0.0 {
-            "strip source_in must be finite and >= 0"
-        } else if !self.speed.is_finite() || self.speed <= 0.0 {
-            "strip speed must be finite and > 0"
-        } else if !self.weight.is_finite() || !(0.0..=1.0).contains(&self.weight) {
-            "strip weight must be finite and in 0..=1"
-        } else {
-            return Ok(self);
-        };
-        let _ = index;
-        Err(ControllerError::InvalidNla { reason })
+    fn validate(self, clip_count: usize) -> Result<Self, ControllerError> {
+        if usize::from(self.clip) >= clip_count {
+            return Err(ControllerError::InvalidNla {
+                reason: "strip clip index out of range",
+            });
+        }
+        if !self.start.is_finite() || self.start < 0.0 {
+            return Err(ControllerError::InvalidNla {
+                reason: "strip start must be finite and >= 0",
+            });
+        }
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return Err(ControllerError::InvalidNla {
+                reason: "strip duration must be finite and > 0",
+            });
+        }
+        if !(self.start + self.duration).is_finite() {
+            return Err(ControllerError::InvalidNla {
+                reason: "strip end must be finite",
+            });
+        }
+        if !self.source_in.is_finite() || self.source_in < 0.0 {
+            return Err(ControllerError::InvalidNla {
+                reason: "strip source_in must be finite and >= 0",
+            });
+        }
+        if !self.speed.is_finite() || self.speed <= 0.0 {
+            return Err(ControllerError::InvalidNla {
+                reason: "strip speed must be finite and > 0",
+            });
+        }
+        if !self.weight.is_finite() || !(0.0..=1.0).contains(&self.weight) {
+            return Err(ControllerError::InvalidNla {
+                reason: "strip weight must be finite and in 0..=1",
+            });
+        }
+        Ok(self)
     }
 
     fn end(self) -> f64 {
@@ -1411,8 +1333,8 @@ impl NlaTrack {
                 actual: pose.local().len(),
             });
         }
-        for (index, strip) in self.strips.iter().copied().enumerate() {
-            strip.validate(index, clips.len())?;
+        for strip in self.strips.iter().copied() {
+            strip.validate(clips.len())?;
         }
         pose.reset_to_rest(skeleton)?;
         let joint_count = skeleton.len();
@@ -1433,7 +1355,9 @@ impl NlaTrack {
                         reason: "strip clip index out of range",
                     })?;
             let local_t = strip.source_in + (time - strip.start) * strip.speed;
-            let local_t = if local_t.is_finite() { local_t } else { 0.0 };
+            if !local_t.is_finite() {
+                return Err(ControllerError::NonFiniteInput);
+            }
             tmp.reset_to_rest(skeleton)?;
             clip.sample_pose_stateless(local_t, strip.loop_mode, &mut tmp, skeleton)?;
             buffer_slice_mut(&mut strip_pose, joint_count)?.copy_from_slice(tmp.local());
@@ -1442,8 +1366,7 @@ impl NlaTrack {
                     for j in 0..joint_count {
                         let b = base[j];
                         let s = strip_pose[j];
-                        let m = b.nlerp(&s, strip.weight).unwrap_or(s);
-                        base[j] = m;
+                        base[j] = b.nlerp(&s, strip.weight)?;
                     }
                 }
                 NlaBlendMode::Blend => {
@@ -1451,7 +1374,7 @@ impl NlaTrack {
                         let b = base[j];
                         let s = strip_pose[j];
                         let w = strip.weight;
-                        base[j] = Motor::blend(&[(b, 1.0 - w), (s, w)]).unwrap_or(b);
+                        base[j] = Motor::blend(&[(b, 1.0 - w), (s, w)])?;
                     }
                 }
                 NlaBlendMode::Additive => {
@@ -1461,12 +1384,10 @@ impl NlaTrack {
                         let rest = skeleton
                             .joint(j)
                             .map_or_else(Motor::identity, |joint| joint.rest_local);
-                        let inv_rest = rest.inverse().unwrap_or_else(|_| Motor::identity());
-                        let delta = s.compose(&inv_rest).unwrap_or_else(|_| Motor::identity());
-                        let weighted = Motor::identity()
-                            .nlerp(&delta, strip.weight)
-                            .unwrap_or(delta);
-                        base[j] = b.compose(&weighted).unwrap_or(b);
+                        let inv_rest = rest.inverse()?;
+                        let delta = s.compose(&inv_rest)?;
+                        let weighted = Motor::identity().nlerp(&delta, strip.weight)?;
+                        base[j] = b.compose(&weighted)?;
                     }
                 }
             }
@@ -2353,8 +2274,8 @@ impl AnimationController {
         if usize::from(state) >= self.states.len() {
             return Err(ControllerError::InvalidStateIndex { state });
         }
-        self.fade = Fade::default();
         self.enter_state(state, clips, skeleton)?;
+        self.fade = Fade::default();
         // The displayed pose still belongs to the previous state until the next
         // update, so the root tracker must re-anchor instead of reporting a
         // cross-state delta.
@@ -2416,14 +2337,15 @@ impl AnimationController {
 
         if let Some((target, duration, interruptible)) = self.select_transition() {
             let from = self.current;
-            self.fade_from = base;
-            self.fade = Fade {
+            let fade = Fade {
                 active: duration > 0.0,
                 interruptible,
                 duration,
                 elapsed: 0.0,
             };
             self.enter_state(target, clips, skeleton)?;
+            self.fade_from = base;
+            self.fade = fade;
             self.transition_events
                 .push(ControllerTransitionEvent { from, to: target });
             // The displayed pose of this tick is the crossfade snapshot, not the
@@ -2727,10 +2649,7 @@ impl AnimationController {
                     .get(usize::from(sync.group))
                     .copied()
                     .unwrap_or(0.0);
-                let mut phase = (group_phase + sync.phase_offset).rem_euclid(1.0);
-                if !phase.is_finite() {
-                    phase = 0.0;
-                }
+                let phase = (group_phase + sync.phase_offset).rem_euclid(1.0);
                 let target = f64::from(duration as f32 * phase);
                 let slot = self.layer_players.get_mut(index).ok_or(
                     ControllerError::InvalidLayerIndex {
@@ -5234,5 +5153,64 @@ mod tests {
         assert!(ControllerError::TooManyStates { count: 99 }
             .to_string()
             .contains("99"));
+    }
+
+    #[test]
+    fn layer_mask_set_group_rejects_invalid_joint_without_mutation() {
+        let mut mask = LayerMask::none();
+        mask.set(0, 0.5).unwrap();
+        let before = mask.clone();
+        assert_eq!(
+            mask.set_group(&[0, MAX_JOINTS as u16], 1.0),
+            Err(ControllerError::MaskJoint {
+                joint: MAX_JOINTS as u16
+            })
+        );
+        assert_eq!(mask, before);
+    }
+
+    #[test]
+    fn nla_strip_with_overflowing_end_is_rejected() {
+        let clip = spin_clip("clip", 1, 0.0, 1.0);
+        let clips: Vec<&AnimationClip> = vec![&clip];
+        let skeleton = test_skeleton();
+        let strip = NlaStrip {
+            clip: 0,
+            source_in: 0.0,
+            start: 1.0e308,
+            duration: 1.0e308,
+            speed: 1.0,
+            weight: 1.0,
+            blend_mode: NlaBlendMode::Replace,
+            loop_mode: LoopMode::Clamp,
+        };
+        let track = NlaTrack::from_strips(vec![strip]).unwrap();
+        let mut pose = Pose::new(&skeleton);
+        assert!(track
+            .sample_pose(0.0, &clips, &skeleton, &mut pose)
+            .is_err());
+    }
+
+    #[test]
+    fn nla_strip_sampling_with_overflowing_local_time_is_rejected() {
+        let clip = spin_clip("clip", 1, 0.0, 1.0);
+        let clips: Vec<&AnimationClip> = vec![&clip];
+        let skeleton = test_skeleton();
+        let strip = NlaStrip {
+            clip: 0,
+            source_in: 0.0,
+            start: 0.0,
+            duration: 1.0e300,
+            speed: 1.0e308,
+            weight: 1.0,
+            blend_mode: NlaBlendMode::Replace,
+            loop_mode: LoopMode::Clamp,
+        };
+        let track = NlaTrack::from_strips(vec![strip]).unwrap();
+        let mut pose = Pose::new(&skeleton);
+        assert!(matches!(
+            track.sample_pose(1.0e10, &clips, &skeleton, &mut pose),
+            Err(ControllerError::NonFiniteInput)
+        ));
     }
 }

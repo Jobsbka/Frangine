@@ -8,12 +8,14 @@
 //! bounded transactional undo/redo [`CommandHistory`] for editor edits
 //! (graph, location, mesh/material preview, rigging).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use threetone::assets::TextureAsset;
+use threetone::environment_kit::{KitModuleId, SceneLayer, MAX_PARAMS_SCALE, MIN_PARAMS_SCALE};
+use threetone::ga::Motor;
 use threetone::json::{self, Value as JsonValue};
 use threetone::nodes::register_core_kernels;
 use threetone::profile::FrameProfiler;
@@ -34,7 +36,12 @@ use crate::command_history::{
 };
 use crate::lang::{self, Lang};
 use crate::location::{LocationParamField, LocationState};
-use crate::rigging::{Joint, RigError, RiggingState, Weight};
+use crate::rigging::{
+    Joint, RigError, RigPreview, RigPreviewError, RigPreviewSource, RiggingState, Weight,
+};
+use crate::viewport::{
+    self, Bounds3, GizmoAxis, GizmoFrame, LocalBoundsKey, LocalModuleInfo, ViewProjector,
+};
 
 /// Current project JSON schema version.
 pub const PROJECT_SCHEMA: u64 = 1;
@@ -78,11 +85,17 @@ pub enum Panel {
     Profiler,
     /// Environment kit / native location editor.
     Location,
+    /// Rigging panel: skeleton hierarchy, skin weights and skinning preview.
+    Rigging,
+    /// Scene hierarchy / outliner list.
+    Outliner,
+    /// Combined timeline/log view for the bottom dock.
+    TimelineLog,
 }
 
 impl Panel {
-    /// Panel order used by digit shortcuts 1..6, F6 and the View menu.
-    pub const ALL: [Self; 7] = [
+    /// Panel order used by digit shortcuts 1..6, F6/F7 and the view menu.
+    pub const ALL: [Self; 10] = [
         Self::Viewport,
         Self::NodeGraph,
         Self::Inspector,
@@ -90,6 +103,17 @@ impl Panel {
         Self::Content,
         Self::Profiler,
         Self::Location,
+        Self::Rigging,
+        Self::Outliner,
+        Self::TimelineLog,
+    ];
+
+    /// Panels docked in the collapsible bottom strip by default.
+    pub const BOTTOM_TABS: [Self; 4] = [
+        Self::Content,
+        Self::Console,
+        Self::Profiler,
+        Self::TimelineLog,
     ];
 
     /// Stable persisted dock panel id.
@@ -109,6 +133,9 @@ impl Panel {
             Self::Content => "editor.content",
             Self::Profiler => "editor.profiler",
             Self::Location => "editor.location",
+            Self::Rigging => "editor.rigging",
+            Self::Outliner => "editor.outliner",
+            Self::TimelineLog => "editor.timeline_log",
         }
     }
 
@@ -124,6 +151,9 @@ impl Panel {
             Self::Content => s.panel_content,
             Self::Profiler => s.panel_profiler,
             Self::Location => s.panel_location,
+            Self::Rigging => s.panel_rigging,
+            Self::Outliner => s.panel_outliner,
+            Self::TimelineLog => s.panel_timeline_log,
         }
     }
 
@@ -139,8 +169,468 @@ impl Panel {
             Self::Content => s.toggle_content,
             Self::Profiler => s.toggle_profiler,
             Self::Location => s.toggle_location,
+            Self::Rigging => s.toggle_rigging,
+            Self::Outliner => s.toggle_outliner,
+            Self::TimelineLog => s.toggle_timeline_log,
         }
     }
+
+    /// Workspace whose default layout owns this panel.
+    #[must_use]
+    pub const fn home_workspace(self) -> Workspace {
+        match self {
+            Self::NodeGraph => Workspace::Nodes,
+            Self::Location => Workspace::Location,
+            Self::Rigging => Workspace::Rigging,
+            Self::Viewport
+            | Self::Inspector
+            | Self::Console
+            | Self::Content
+            | Self::Profiler
+            | Self::Outliner
+            | Self::TimelineLog => Workspace::World,
+        }
+    }
+}
+
+/// Top-level editor workspace shown in the workbench switcher.
+///
+/// Workspaces are activity contexts (not just panel presets): each maps to a
+/// descriptor (activity context, document kind, host view, default panel and
+/// bottom-tool-dock policy). Adding Geometry/Materials/UI/Runtime later means
+/// adding a variant, descriptor and layout branch without rewriting the shell.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Workspace {
+    /// World workspace: Outliner + World Viewport + Inspector + bottom tools.
+    World,
+    /// Node graph workspace: Graph Canvas + Inspector + bottom console.
+    Nodes,
+    /// Location workspace: Scene Outliner + Viewport + Inspector/Location.
+    Location,
+    /// Rigging/animation workspace: skeleton Outliner + Viewport + Rigging.
+    Rigging,
+    /// Assets workspace: Asset Browser + Resource Inspector.
+    Assets,
+    /// Diagnostics workspace: Console + Profiler + diagnostic Inspector.
+    Diagnostics,
+}
+
+/// Activity context addressed by the Workspace Manager.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceContext {
+    /// World/scene editing.
+    World,
+    /// Node graph activity.
+    Graph,
+    /// Native location editing.
+    Location,
+    /// Rigging and animation.
+    Rigging,
+    /// Asset/library browsing.
+    Assets,
+    /// Diagnostics and profiling.
+    Diagnostics,
+}
+
+/// Document domain shown by the Document Manager for a workspace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocumentKind {
+    /// Project + sample world scene.
+    World,
+    /// Node graph document.
+    Graph,
+    /// Native location scene document.
+    LocationScene,
+    /// Rig document.
+    Rig,
+    /// Content library / asset.
+    ContentLibrary,
+    /// Diagnostics log/profile snapshots.
+    Diagnostics,
+}
+
+impl DocumentKind {
+    /// Stable document domain id used in diagnostics/search details.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::World => "world",
+            Self::Graph => "graph",
+            Self::LocationScene => "location_scene",
+            Self::Rig => "rig",
+            Self::ContentLibrary => "content_library",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+}
+
+/// Specialized central host view (Viewport/Canvas Host layer).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostViewKind {
+    /// World 3D viewport.
+    WorldViewport,
+    /// Node graph canvas.
+    GraphCanvas,
+    /// Native location 3D viewport.
+    LocationViewport,
+    /// Rigging/skinning preview viewport.
+    RiggingViewport,
+    /// Asset browser surface.
+    AssetBrowser,
+    /// Diagnostic console/profiler surface.
+    DiagnosticView,
+}
+
+/// Declarative descriptor for a workspace (extensible shell metadata).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkspaceDescriptor {
+    /// Activity context.
+    pub context: WorkspaceContext,
+    /// Document domain.
+    pub document: DocumentKind,
+    /// Specialized central host view.
+    pub host_view: HostViewKind,
+    /// Main panel focused when activated.
+    pub default_panel: Panel,
+    /// Whether the collapsible bottom tool dock is hosted.
+    pub bottom_tool_dock: bool,
+}
+
+impl Workspace {
+    /// All workspaces in deterministic switcher order.
+    pub const ALL: [Self; 6] = [
+        Self::World,
+        Self::Nodes,
+        Self::Location,
+        Self::Rigging,
+        Self::Assets,
+        Self::Diagnostics,
+    ];
+
+    /// Stable persisted workspace id.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::World => "world",
+            Self::Nodes => "nodes",
+            Self::Location => "location",
+            Self::Rigging => "rigging",
+            Self::Assets => "assets",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+
+    /// Parse a persisted workspace id with localized errors.
+    ///
+    /// Legacy projects using the old `"model"` id load into [`Workspace::World`].
+    pub fn parse_for(text: &str, lang: Lang) -> Result<Self, String> {
+        match text {
+            "world" | "model" => Ok(Self::World),
+            "nodes" => Ok(Self::Nodes),
+            "location" => Ok(Self::Location),
+            "rigging" => Ok(Self::Rigging),
+            "assets" => Ok(Self::Assets),
+            "diagnostics" => Ok(Self::Diagnostics),
+            other => Err(lang::msg_unknown_workspace(lang, other)),
+        }
+    }
+
+    /// Localized workspace label.
+    #[must_use]
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::World => s.ws_world,
+            Self::Nodes => s.ws_nodes,
+            Self::Location => s.ws_location,
+            Self::Rigging => s.ws_rigging,
+            Self::Assets => s.ws_assets,
+            Self::Diagnostics => s.ws_diagnostics,
+        }
+    }
+
+    /// Localized workspace activity tooltip.
+    #[must_use]
+    pub fn tooltip(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::World => s.ws_tip_world,
+            Self::Nodes => s.ws_tip_nodes,
+            Self::Location => s.ws_tip_location,
+            Self::Rigging => s.ws_tip_rigging,
+            Self::Assets => s.ws_tip_assets,
+            Self::Diagnostics => s.ws_tip_diagnostics,
+        }
+    }
+
+    /// Declarative shell metadata for this workspace.
+    #[must_use]
+    pub const fn descriptor(self) -> WorkspaceDescriptor {
+        match self {
+            Self::World => WorkspaceDescriptor {
+                context: WorkspaceContext::World,
+                document: DocumentKind::World,
+                host_view: HostViewKind::WorldViewport,
+                default_panel: Panel::Viewport,
+                bottom_tool_dock: true,
+            },
+            Self::Nodes => WorkspaceDescriptor {
+                context: WorkspaceContext::Graph,
+                document: DocumentKind::Graph,
+                host_view: HostViewKind::GraphCanvas,
+                default_panel: Panel::NodeGraph,
+                bottom_tool_dock: true,
+            },
+            Self::Location => WorkspaceDescriptor {
+                context: WorkspaceContext::Location,
+                document: DocumentKind::LocationScene,
+                host_view: HostViewKind::LocationViewport,
+                default_panel: Panel::Viewport,
+                bottom_tool_dock: false,
+            },
+            Self::Rigging => WorkspaceDescriptor {
+                context: WorkspaceContext::Rigging,
+                document: DocumentKind::Rig,
+                host_view: HostViewKind::RiggingViewport,
+                default_panel: Panel::Rigging,
+                bottom_tool_dock: false,
+            },
+            Self::Assets => WorkspaceDescriptor {
+                context: WorkspaceContext::Assets,
+                document: DocumentKind::ContentLibrary,
+                host_view: HostViewKind::AssetBrowser,
+                default_panel: Panel::Content,
+                bottom_tool_dock: false,
+            },
+            Self::Diagnostics => WorkspaceDescriptor {
+                context: WorkspaceContext::Diagnostics,
+                document: DocumentKind::Diagnostics,
+                host_view: HostViewKind::DiagnosticView,
+                default_panel: Panel::Console,
+                bottom_tool_dock: false,
+            },
+        }
+    }
+
+    /// Activity context (Workspace Manager layer).
+    #[must_use]
+    pub const fn context(self) -> WorkspaceContext {
+        self.descriptor().context
+    }
+
+    /// Document domain (Document Manager layer).
+    #[must_use]
+    pub const fn document_kind(self) -> DocumentKind {
+        self.descriptor().document
+    }
+
+    /// Specialized host view (Viewport/Canvas Host layer).
+    #[must_use]
+    pub const fn host_view(self) -> HostViewKind {
+        self.descriptor().host_view
+    }
+
+    /// Workspace slot index for layout/selection storage.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::World => 0,
+            Self::Nodes => 1,
+            Self::Location => 2,
+            Self::Rigging => 3,
+            Self::Assets => 4,
+            Self::Diagnostics => 5,
+        }
+    }
+
+    /// Whether the workspace hosts the collapsible bottom tab strip.
+    #[must_use]
+    pub const fn has_bottom_strip(self) -> bool {
+        self.descriptor().bottom_tool_dock
+    }
+
+    /// Main panel that receives focus when the workspace is activated.
+    #[must_use]
+    pub const fn default_panel(self) -> Panel {
+        self.descriptor().default_panel
+    }
+}
+
+/// Viewport manipulation tool selection (T-222 consumes this hook).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewportTool {
+    /// Selection tool.
+    Select,
+    /// Translate gizmo.
+    Move,
+    /// Rotate gizmo.
+    Rotate,
+    /// Scale gizmo.
+    Scale,
+}
+
+impl ViewportTool {
+    /// All tools in toolbar order.
+    pub const ALL: [Self; 4] = [Self::Select, Self::Move, Self::Rotate, Self::Scale];
+
+    /// Stable id.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Move => "move",
+            Self::Rotate => "rotate",
+            Self::Scale => "scale",
+        }
+    }
+
+    /// Localized tool label.
+    #[must_use]
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Select => s.viewport_tool_select,
+            Self::Move => s.viewport_tool_move,
+            Self::Rotate => s.viewport_tool_rotate,
+            Self::Scale => s.viewport_tool_scale,
+        }
+    }
+}
+
+/// Transform space for the future viewport gizmo (T-222 hook).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransformSpace {
+    /// Local object axes.
+    Local,
+    /// World axes.
+    World,
+}
+
+impl TransformSpace {
+    /// Toggle local/world.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Local => Self::World,
+            Self::World => Self::Local,
+        }
+    }
+
+    /// Localized label.
+    #[must_use]
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Local => s.viewport_space_local,
+            Self::World => s.viewport_space_world,
+        }
+    }
+}
+
+/// Selection context shared by the Outliner, Inspector and viewport overlay.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SceneSelection {
+    /// No scene object selected.
+    #[default]
+    None,
+    /// Active sandbox preview mesh object.
+    SandboxObject,
+    /// Sandbox preview camera.
+    SandboxCamera,
+    /// Sandbox scene light.
+    SandboxLight,
+    /// Object index in `location.scene.objects`.
+    LocationObject(usize),
+}
+
+/// Kind of a row returned by the contextual Outliner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutlinerEntryKind {
+    /// Non-selectable group header.
+    Group,
+    /// Sandbox preview mesh object.
+    SandboxObject,
+    /// Sandbox preview camera.
+    SandboxCamera,
+    /// Sandbox scene light.
+    SandboxLight,
+    /// Object index in the location scene.
+    LocationObject(usize),
+    /// Skeleton joint index.
+    SkeletonJoint(usize),
+    /// Graph node id.
+    GraphNode(EditorNodeId),
+}
+
+/// One rendered Outliner row (pure model description for UI and tests).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlinerEntry {
+    /// Selection/action payload.
+    pub kind: OutlinerEntryKind,
+    /// Primary row label (already localized/truncated by the UI as needed).
+    pub label: String,
+    /// Secondary detail text (module/material/camera info).
+    pub detail: String,
+    /// Indentation depth (0 = group header).
+    pub depth: u8,
+    /// Whether the row is selected.
+    pub selected: bool,
+    /// Whether the row is hidden.
+    pub hidden: bool,
+    /// Whether the object has a collider.
+    pub has_collider: bool,
+    /// Whether the object has a material override.
+    pub has_material: bool,
+    /// Whether the Visibility column toggles this row.
+    pub can_toggle_visibility: bool,
+}
+
+/// Transform summary shown by the contextual Inspector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObjectTransform {
+    /// Position in world/sandbox space.
+    pub position: [f32; 3],
+    /// Euler rotation in degrees.
+    pub rotation_deg: [f32; 3],
+    /// Scale multiplier per axis.
+    pub scale: [f32; 3],
+}
+
+/// Maximum number of global search results returned to the palette.
+pub const MAX_GLOBAL_SEARCH_RESULTS: usize = 10;
+
+/// Action executed when a global search result is activated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SearchAction {
+    /// Switch workspace.
+    SwitchWorkspace(Workspace),
+    /// Execute an editor command.
+    Command(EditorCommand),
+    /// Focus/open a panel.
+    FocusPanel(Panel),
+    /// Select a sandbox object/camera/light in the World workspace.
+    SelectSandbox(SceneSelection),
+    /// Select a native location object in the Location workspace.
+    SelectLocationObject(usize),
+    /// Select a graph node in the Nodes workspace.
+    SelectGraphNode(EditorNodeId),
+    /// Select a content asset in the Assets workspace.
+    SelectContent(usize),
+    /// Select a rigging joint in the Rigging workspace.
+    SelectSkeletonJoint(usize),
+}
+
+/// One global search result row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalSearchResult {
+    /// Localized category label.
+    pub category: &'static str,
+    /// Primary label (name / title).
+    pub label: String,
+    /// Secondary detail text.
+    pub detail: String,
+    /// Action to execute on activation.
+    pub action: SearchAction,
 }
 
 /// Height of the dock tab strip/title bar in logical pixels.
@@ -248,31 +738,93 @@ pub fn dock_style(mode: ThemeMode) -> DockStyle {
     }
 }
 
-/// Default starting dock layout: Viewport over Node Graph on the left,
-/// Inspector over Console with Content/Profiler tabs on the right.
-pub fn default_layout() -> DockLayout {
-    fn build() -> Result<DockLayout, DockError> {
+/// Build the default workbench layout for `workspace`.
+///
+/// Ratios are chosen so the center Viewport keeps at least 55% of the window
+/// width in the Model/Location workbenches at 1024x640 and 1280x800 while the
+/// Outliner stays narrow and the bottom strip is ~150-180 px tall at 1280x800.
+#[must_use]
+pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
+    fn build(workspace: Workspace) -> Result<DockLayout, DockError> {
         let mut layout = DockLayout::new();
+        let outliner = Panel::Outliner.id();
         let viewport = Panel::Viewport.id();
-        let node_graph = Panel::NodeGraph.id();
         let inspector = Panel::Inspector.id();
-        let console = Panel::Console.id();
+        let node_graph = Panel::NodeGraph.id();
         let content = Panel::Content.id();
+        let console = Panel::Console.id();
         let profiler = Panel::Profiler.id();
+        let timeline = Panel::TimelineLog.id();
         let location = Panel::Location.id();
-        layout.open_panel(viewport)?;
-        layout.split_leaf(viewport, SplitDir::Horizontal, 0.56, inspector)?;
-        layout.split_leaf(viewport, SplitDir::Vertical, 0.60, node_graph)?;
-        layout.split_leaf(inspector, SplitDir::Vertical, 0.42, console)?;
-        layout.split_leaf(console, SplitDir::Vertical, 0.44, profiler)?;
-        layout.open_panel(content)?;
-        layout.open_panel(location)?;
+        let rigging = Panel::Rigging.id();
+        match workspace {
+            Workspace::World => {
+                layout.open_panel(outliner)?;
+                layout.split_leaf(outliner, SplitDir::Vertical, 0.76, content)?;
+                layout.split_leaf(outliner, SplitDir::Horizontal, 0.18, viewport)?;
+                layout.split_leaf(viewport, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.focus_panel(content)?;
+                layout.open_panel(console)?;
+                layout.open_panel(profiler)?;
+                layout.open_panel(timeline)?;
+                layout.activate_tab(console)?;
+                layout.focus_panel(viewport)?;
+            }
+            Workspace::Nodes => {
+                layout.open_panel(node_graph)?;
+                layout.split_leaf(node_graph, SplitDir::Vertical, 0.76, content)?;
+                layout.split_leaf(node_graph, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.focus_panel(content)?;
+                layout.open_panel(console)?;
+                layout.open_panel(profiler)?;
+                layout.open_panel(timeline)?;
+                layout.activate_tab(console)?;
+                layout.focus_panel(node_graph)?;
+            }
+            Workspace::Location => {
+                layout.open_panel(outliner)?;
+                layout.split_leaf(outliner, SplitDir::Horizontal, 0.18, viewport)?;
+                layout.split_leaf(viewport, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.split_leaf(inspector, SplitDir::Vertical, 0.50, location)?;
+                layout.focus_panel(viewport)?;
+            }
+            Workspace::Rigging => {
+                layout.open_panel(outliner)?;
+                layout.split_leaf(outliner, SplitDir::Horizontal, 0.16, viewport)?;
+                layout.split_leaf(viewport, SplitDir::Horizontal, 0.60, rigging)?;
+                layout.focus_panel(rigging)?;
+            }
+            Workspace::Assets => {
+                layout.open_panel(content)?;
+                layout.split_leaf(content, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.focus_panel(content)?;
+            }
+            Workspace::Diagnostics => {
+                layout.open_panel(console)?;
+                layout.split_leaf(console, SplitDir::Horizontal, 0.68, inspector)?;
+                layout.split_leaf(console, SplitDir::Vertical, 0.62, profiler)?;
+                layout.focus_panel(console)?;
+            }
+        }
         Ok(layout)
     }
-    match build() {
-        Ok(layout) => layout,
-        Err(_) => DockLayout::new(),
+    build(workspace).unwrap_or_else(|_| DockLayout::new())
+}
+
+/// Build a clone of `layout` with the bottom strip panels closed.
+#[must_use]
+pub fn collapsed_bottom_layout(layout: &DockLayout, fallback_focus: Panel) -> DockLayout {
+    let mut collapsed = layout.clone();
+    for panel in Panel::BOTTOM_TABS {
+        if collapsed.is_open(panel.id()) {
+            let _ = collapsed.close_panel(panel.id());
+        }
     }
+    let focus_id = fallback_focus.id();
+    if collapsed.is_open(focus_id) || collapsed.open_panel(focus_id).is_ok() {
+        let _ = collapsed.focus_panel(focus_id);
+    }
+    collapsed
 }
 
 /// Map a dock panel id back to the editor panel enum.
@@ -1719,10 +2271,67 @@ pub enum EditorCommand {
 // Editor model
 // ---------------------------------------------------------------------------
 
+struct ViewportTransformDrag {
+    tool: ViewportTool,
+    axis: GizmoAxis,
+    object_index: usize,
+    space: TransformSpace,
+    start_cursor: Vec2,
+    start_transform: Motor,
+    start_scale: f32,
+    frame: GizmoFrame,
+    camera_forward: [f32; 3],
+    before: LocationSnapshot,
+}
+
 /// Complete headless editor state.
 pub struct EditorModel {
-    /// Docked panel layout and dock drag state.
+    /// Docked panel layout and dock drag state for the active workspace view.
     pub dock: DockUiState,
+    /// Active workbench workspace.
+    pub workspace: Workspace,
+    /// Stored full layout per workspace (indexed by [`Workspace`] order).
+    workspace_layouts: [DockLayout; 6],
+    /// Last fitted dock viewport size used to clamp layouts on resize.
+    layout_viewport: [f32; 2],
+    /// Per-workspace scene selection so switching workspaces preserves context.
+    workspace_selections: [SceneSelection; 6],
+    /// Whether the bottom tab strip is collapsed in the active workspace.
+    pub bottom_collapsed: bool,
+    /// Shared Outliner / Inspector / viewport-overlay scene selection.
+    pub selection: SceneSelection,
+    /// Active viewport manipulation tool (T-222 hook).
+    pub viewport_tool: ViewportTool,
+    /// Active transform space for the viewport gizmo (T-222 hook).
+    pub transform_space: TransformSpace,
+    /// Whether viewport snapping is enabled (T-222 hook).
+    pub snap_enabled: bool,
+    /// Viewport snap step in world units (T-222 hook).
+    pub snap_step: f32,
+    /// Whether the World workspace temporarily shows the sandbox preview.
+    world_sandbox: bool,
+    /// Cached local module bounds/anchor counts for deterministic picking.
+    object_bounds_cache: BTreeMap<LocalBoundsKey, LocalModuleInfo>,
+    /// Active viewport transform-gizmo drag transaction.
+    viewport_drag: Option<ViewportTransformDrag>,
+    /// Object currently hovered by the viewport cursor.
+    hovered_object: Option<usize>,
+    /// Last hover pick query key (scene revision, viewport rect, cursor).
+    hover_query: Option<(u64, Rect, Vec2)>,
+    /// Request the Outliner to scroll the selected row into view once.
+    reveal_selection: bool,
+    /// Outliner search query.
+    pub outliner_search: String,
+    /// Whether keyboard input is routed to the Outliner search field.
+    pub outliner_search_active: bool,
+    /// Optional Outliner layer filter.
+    pub outliner_layer_filter: Option<SceneLayer>,
+    /// Editor-side hidden object ids (rendering hook for T-222).
+    pub outliner_hidden: BTreeSet<String>,
+    /// Global project search query (Ctrl+F / Search palette).
+    pub global_search: String,
+    /// Whether keyboard input is routed to the global search palette.
+    pub global_search_active: bool,
     /// Active theme.
     pub theme: ThemeMode,
     /// Active UI locale (Russian by default).
@@ -1743,6 +2352,8 @@ pub struct EditorModel {
     pub location: LocationState,
     /// Rigging state for the editor.
     pub rigging: RiggingState,
+    /// Last built skinning preview (derived, not part of undo snapshots).
+    rig_preview: Option<RigPreview>,
     /// Last validation/run/auto execution result.
     pub last_result: Option<RunReport>,
     /// Monotonic editor frame counter.
@@ -1769,8 +2380,9 @@ impl EditorModel {
     #[must_use]
     pub fn new(project_path: PathBuf, content_dir: Option<&Path>) -> Self {
         let location_path = project_path.with_extension("location.native.json");
+        let workspace_layouts = Workspace::ALL.map(default_workspace_layout);
         let dock = match DockUiState::with_config_and_style(
-            default_layout(),
+            workspace_layouts[Workspace::World.index()].clone(),
             DockUiConfig::default(),
             dock_style(ThemeMode::Dark),
         ) {
@@ -1784,6 +2396,28 @@ impl EditorModel {
         );
         let mut model = Self {
             dock,
+            workspace: Workspace::World,
+            workspace_layouts,
+            layout_viewport: [1280.0, 748.0],
+            workspace_selections: [SceneSelection::None; 6],
+            bottom_collapsed: false,
+            selection: SceneSelection::None,
+            viewport_tool: ViewportTool::Select,
+            transform_space: TransformSpace::World,
+            snap_enabled: false,
+            snap_step: 0.25,
+            world_sandbox: false,
+            object_bounds_cache: BTreeMap::new(),
+            viewport_drag: None,
+            hovered_object: None,
+            hover_query: None,
+            reveal_selection: false,
+            outliner_search: String::new(),
+            outliner_search_active: false,
+            outliner_layer_filter: None,
+            outliner_hidden: BTreeSet::new(),
+            global_search: String::new(),
+            global_search_active: false,
             theme: ThemeMode::Dark,
             lang,
             graph: NodeEditor::new(),
@@ -1797,6 +2431,7 @@ impl EditorModel {
             content: ContentBrowser::new(),
             location: LocationState::new(location_path),
             rigging: RiggingState::new(),
+            rig_preview: None,
             last_result: None,
             frame: 0,
             sim_time: 0.0,
@@ -1805,11 +2440,17 @@ impl EditorModel {
             dirty: false,
             status: lang.s().status_ready.to_string(),
             palette_index: 0,
-            history: CommandHistory::new(),
+            history: CommandHistory::with_limit(crate::command_history::MAX_HISTORY_ENTRIES)
+                .unwrap_or_default(),
             last_auto_error: None,
             content_dir_display,
         };
         model.reset_sample_graph();
+        // Frame the editable World scene from a readable three-quarter overview.
+        model.viewport.yaw = 0.72;
+        model.viewport.pitch = 0.40;
+        model.viewport.distance = 18.5;
+        model.viewport.target = [0.0, 1.3, 0.0];
         if let Some(warning) = model.content.refresh(content_dir, lang) {
             model.log_warn(&warning);
         } else {
@@ -1834,6 +2475,1823 @@ impl EditorModel {
             self.graph
                 .node(id)
                 .map_or("?", threetone::ui_node_editor::EditorNode::title)
+        }
+    }
+
+    // -- Workspaces, layout and Outliner/Inspector model ---------------------
+
+    fn sync_current_layout(&mut self) {
+        if !self.bottom_collapsed {
+            self.workspace_layouts[self.workspace.index()] = self.dock.layout().clone();
+        }
+    }
+
+    fn effective_layout(&self, workspace: Workspace) -> &DockLayout {
+        if workspace == self.workspace && !self.bottom_collapsed {
+            self.dock.layout()
+        } else {
+            &self.workspace_layouts[workspace.index()]
+        }
+    }
+
+    /// Full stored layout for a workspace (even if currently collapsed).
+    #[must_use]
+    pub fn workspace_layout(&self, workspace: Workspace) -> &DockLayout {
+        self.effective_layout(workspace)
+    }
+
+    fn replace_dock_layout(&mut self, layout: DockLayout) -> Result<(), String> {
+        let state = DockUiState::with_config_and_style(
+            layout,
+            DockUiConfig::default(),
+            dock_style(self.theme),
+        )
+        .map_err(|error| error.to_string())?;
+        self.dock = state;
+        Ok(())
+    }
+
+    fn normalize_selection_for_workspace(&mut self, workspace: Workspace) {
+        match workspace {
+            Workspace::Location => {
+                let Some(scene) = self.location.scene() else {
+                    self.selection = SceneSelection::None;
+                    return;
+                };
+                if scene.objects.is_empty() {
+                    self.location.selected = 0;
+                    self.selection = SceneSelection::None;
+                    return;
+                }
+                let requested = match self.selection {
+                    SceneSelection::LocationObject(index) => index,
+                    _ => self.location.selected,
+                };
+                let index = requested.min(scene.objects.len() - 1);
+                self.location.selected = index;
+                self.selection = SceneSelection::LocationObject(index);
+            }
+            Workspace::World
+            | Workspace::Nodes
+            | Workspace::Rigging
+            | Workspace::Assets
+            | Workspace::Diagnostics => {
+                if let SceneSelection::LocationObject(index) = self.selection {
+                    match self.location.scene() {
+                        Some(scene) if index < scene.objects.len() => {
+                            self.location.selected = index;
+                        }
+                        _ => self.selection = SceneSelection::None,
+                    }
+                }
+            }
+        }
+        self.workspace_selections[workspace.index()] = self.selection;
+    }
+
+    /// Switch the active workspace, preserving each workspace's dock layout and
+    /// selection context (Workspace Manager + Document Manager contract).
+    ///
+    /// Returns `true` when the workspace changed.
+    pub fn switch_workspace(&mut self, workspace: Workspace) -> bool {
+        if self.workspace == workspace {
+            if workspace == Workspace::Location {
+                self.ensure_location_preview_active();
+            }
+            return false;
+        }
+        if self.dock.is_dragging() {
+            let _ = self.dock.cancel_drag();
+        }
+        self.discard_viewport_drag();
+        self.hovered_object = None;
+        self.hover_query = None;
+        self.cancel_graph_interaction();
+        self.sync_current_layout();
+        self.workspace_selections[self.workspace.index()] = self.selection;
+        let viewport = Rect::new(
+            Vec2::ZERO,
+            Vec2::new(
+                self.layout_viewport[0].max(1.0),
+                self.layout_viewport[1].max(1.0),
+            ),
+        )
+        .unwrap_or_default();
+        let mut layout = self.workspace_layouts[workspace.index()].clone();
+        clamp_workspace_layout(&mut layout, workspace, viewport);
+        if let Err(error) = self.replace_dock_layout(layout) {
+            let lang = self.lang;
+            let text = lang::msg_with_error(lang, lang.s().err_dock_reset, &error);
+            self.log_error(text.clone());
+            self.status = text;
+            return false;
+        }
+        self.workspace = workspace;
+        self.bottom_collapsed = false;
+        if workspace == Workspace::Location {
+            self.ensure_location_preview_active();
+        } else if self.location.active {
+            self.location.active = false;
+        }
+        self.selection = self.workspace_selections[workspace.index()];
+        self.normalize_selection_for_workspace(workspace);
+        self.global_search_active = false;
+        let lang = self.lang;
+        let label = workspace.label(lang);
+        self.log_info(lang::msg_workspace_switched(lang, label));
+        self.status = lang::msg_workspace_switched(lang, label);
+        true
+    }
+
+    fn ensure_location_preview_active(&mut self) {
+        if self.location.scene().is_none() {
+            let preset = self.location.preset;
+            let seed = self.location.seed;
+            let _ = self.location.regenerate(preset, seed);
+        }
+        if !self.location.active {
+            self.location.active = true;
+            self.location.revision = self.location.revision.wrapping_add(1).max(1);
+            // Frame the whole courtyard from a twilight three-quarter overview.
+            self.viewport.yaw = 0.72;
+            self.viewport.pitch = 0.40;
+            self.viewport.distance = 18.5;
+            self.viewport.target = [0.0, 1.3, 0.0];
+        }
+    }
+
+    /// Whether the 3D viewport currently renders the editable `NativeScene`.
+    ///
+    /// World defaults to the editable scene (with an explicit sandbox override),
+    /// Location always enables the auto-preview, and other workspaces keep their
+    /// sandbox/rigging previews unless the Location preview is explicitly on.
+    #[must_use]
+    pub fn scene_preview_visible(&self) -> bool {
+        if self.location.scene().is_none() {
+            return false;
+        }
+        if self.workspace == Workspace::World {
+            !self.world_sandbox
+        } else {
+            self.location.active
+        }
+    }
+
+    /// Toggle the viewport preview between the editable scene and sandbox.
+    pub fn toggle_preview_mode(&mut self) {
+        if self.workspace == Workspace::World {
+            self.world_sandbox = !self.world_sandbox;
+            self.discard_viewport_drag();
+            self.hovered_object = None;
+            self.hover_query = None;
+            let lang = self.lang;
+            let label = if self.world_sandbox {
+                lang.s().viewport_mode_sandbox
+            } else {
+                lang.s().viewport_mode_world
+            };
+            let text = lang::msg_viewport_mode_changed(lang, label);
+            self.status = text;
+            return;
+        }
+        self.discard_viewport_drag();
+        self.hovered_object = None;
+        self.hover_query = None;
+        self.location_toggle_active();
+    }
+
+    /// Clamp all stored layouts and the active dock layout to the current
+    /// workbench viewport size. Called on window resize and workspace switches
+    /// so panels never collapse to zero/negative sizes or leave the window.
+    pub fn fit_layouts_for_viewport(&mut self, viewport: Rect) {
+        if !viewport.width().is_finite()
+            || !viewport.height().is_finite()
+            || viewport.width() < 320.0
+            || viewport.height() < 240.0
+        {
+            return;
+        }
+        self.layout_viewport = [viewport.width(), viewport.height()];
+        let current = self.workspace;
+        if self.bottom_collapsed {
+            let mut full = self.workspace_layouts[current.index()].clone();
+            clamp_workspace_layout(&mut full, current, viewport);
+            self.workspace_layouts[current.index()] = full;
+            let mut layout = self.dock.layout().clone();
+            clamp_workspace_layout(&mut layout, current, viewport);
+            if &layout != self.dock.layout() {
+                let _ = self.replace_dock_layout(layout);
+            }
+        } else {
+            let mut layout = self.dock.layout().clone();
+            clamp_workspace_layout(&mut layout, current, viewport);
+            if &layout != self.dock.layout() {
+                let _ = self.replace_dock_layout(layout);
+            }
+            self.workspace_layouts[current.index()] = self.dock.layout().clone();
+        }
+        for workspace in Workspace::ALL {
+            if workspace == current && !self.bottom_collapsed {
+                continue;
+            }
+            let mut layout = self.workspace_layouts[workspace.index()].clone();
+            clamp_workspace_layout(&mut layout, workspace, viewport);
+            self.workspace_layouts[workspace.index()] = layout;
+        }
+    }
+
+    /// Reset all workspace layouts to their default workbench presets.
+    pub fn reset_layouts(&mut self) {
+        self.workspace_layouts = Workspace::ALL.map(default_workspace_layout);
+        self.bottom_collapsed = false;
+        let layout = self.workspace_layouts[self.workspace.index()].clone();
+        if let Err(error) = self.replace_dock_layout(layout) {
+            let lang = self.lang;
+            let text = lang::msg_with_error(lang, lang.s().err_dock_reset, &error);
+            self.log_error(text.clone());
+            self.status = text;
+            return;
+        }
+        let lang = self.lang;
+        let message = lang::msg_dock_layout_reset(lang);
+        self.log_info(&message);
+        self.status = message;
+    }
+
+    /// Whether the current workspace displays (or can expand) a bottom strip.
+    #[must_use]
+    pub fn has_bottom_strip_control(&self) -> bool {
+        self.bottom_collapsed
+            || Panel::BOTTOM_TABS
+                .iter()
+                .any(|panel| self.dock.layout().is_open(panel.id()))
+    }
+
+    /// Collapse or expand the bottom tab strip for the active workspace.
+    pub fn toggle_bottom_panel(&mut self) -> bool {
+        if !self.has_bottom_strip_control() {
+            return false;
+        }
+        let lang = self.lang;
+        if self.bottom_collapsed {
+            let layout = self.workspace_layouts[self.workspace.index()].clone();
+            if let Err(error) = self.replace_dock_layout(layout) {
+                let text = lang::msg_with_error(lang, lang.s().err_dock_reset, &error);
+                self.log_error(text.clone());
+                self.status = text;
+                return false;
+            }
+            self.bottom_collapsed = false;
+        } else {
+            self.sync_current_layout();
+            let layout = collapsed_bottom_layout(
+                &self.workspace_layouts[self.workspace.index()],
+                self.workspace.default_panel(),
+            );
+            if let Err(error) = self.replace_dock_layout(layout) {
+                let text = lang::msg_with_error(lang, lang.s().err_dock_reset, &error);
+                self.log_error(text.clone());
+                self.status = text;
+                return false;
+            }
+            self.bottom_collapsed = true;
+        }
+        let text = lang::msg_bottom_panel_state(lang, self.bottom_collapsed);
+        self.log_info(&text);
+        self.status = text;
+        true
+    }
+
+    /// Select a viewport tool (T-222 hook).
+    pub fn set_viewport_tool(&mut self, tool: ViewportTool) {
+        if self.viewport_tool == tool {
+            return;
+        }
+        self.viewport_tool = tool;
+        let lang = self.lang;
+        let text = lang::msg_viewport_tool_changed(lang, tool.label(lang));
+        self.log_info(&text);
+        self.status = text;
+    }
+
+    /// Toggle local/world transform space (T-222 hook).
+    pub fn toggle_transform_space(&mut self) {
+        self.transform_space = self.transform_space.toggled();
+        let lang = self.lang;
+        let text = lang::msg_viewport_space_changed(lang, self.transform_space.label(lang));
+        self.log_info(&text);
+        self.status = text;
+    }
+
+    /// Toggle grid snapping (T-222 hook).
+    pub fn toggle_snap(&mut self) {
+        self.snap_enabled = !self.snap_enabled;
+    }
+
+    /// Select a scene selection target, keeping `location.selected` in sync.
+    pub fn select_scene_selection(&mut self, selection: SceneSelection) -> bool {
+        let selected = match selection {
+            SceneSelection::None
+            | SceneSelection::SandboxObject
+            | SceneSelection::SandboxCamera
+            | SceneSelection::SandboxLight => true,
+            SceneSelection::LocationObject(index) => {
+                let Some(scene) = self.location.scene() else {
+                    return false;
+                };
+                if index >= scene.objects.len() {
+                    return false;
+                }
+                self.location.selected = index;
+                true
+            }
+        };
+        if selected {
+            if self.viewport_drag.is_some() && self.selection != selection {
+                self.discard_viewport_drag();
+            }
+            self.selection = selection;
+            self.workspace_selections[self.workspace.index()] = selection;
+        }
+        selected
+    }
+
+    /// Activate an Outliner row (selection / joint / graph node sync).
+    ///
+    /// Returns `true` only when the active selection actually changed, so UI
+    /// callers can log real selections without duplicating messages on repeat
+    /// clicks or layout/focus changes.
+    pub fn activate_outliner_entry(&mut self, kind: OutlinerEntryKind) -> bool {
+        match kind {
+            OutlinerEntryKind::Group => false,
+            OutlinerEntryKind::SandboxObject => {
+                let target = SceneSelection::SandboxObject;
+                let changed = self.selection != target;
+                self.select_scene_selection(target) && changed
+            }
+            OutlinerEntryKind::SandboxCamera => {
+                let target = SceneSelection::SandboxCamera;
+                let changed = self.selection != target;
+                self.select_scene_selection(target) && changed
+            }
+            OutlinerEntryKind::SandboxLight => {
+                let target = SceneSelection::SandboxLight;
+                let changed = self.selection != target;
+                self.select_scene_selection(target) && changed
+            }
+            OutlinerEntryKind::LocationObject(index) => {
+                let target = SceneSelection::LocationObject(index);
+                let changed = self.selection != target || self.location.selected != index;
+                self.select_scene_selection(target) && changed
+            }
+            OutlinerEntryKind::SkeletonJoint(index) => {
+                let changed = self.rigging.selected_joint != Some(index);
+                match self.rigging_select_joint(Some(index)) {
+                    Ok(()) => changed,
+                    Err(error) => {
+                        let lang = self.lang;
+                        let text = lang::msg_rigging_error(lang, &error.to_string());
+                        self.log_error(text.clone());
+                        self.status = text;
+                        false
+                    }
+                }
+            }
+            OutlinerEntryKind::GraphNode(id) => {
+                let changed = self.graph.selected_nodes().len() != 1
+                    || !self.graph.selected_nodes().contains(&id);
+                match self.graph.select_only_node(id) {
+                    Ok(()) => changed,
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+
+    /// Toggle the editor-side visibility flag of a location object.
+    pub fn toggle_outliner_visibility(&mut self, index: usize) -> bool {
+        let Some(object_id) = self
+            .location
+            .scene()
+            .and_then(|scene| scene.objects.get(index))
+            .map(|object| object.id.clone())
+        else {
+            return false;
+        };
+        let hidden = if self.outliner_hidden.remove(&object_id) {
+            false
+        } else {
+            self.outliner_hidden.insert(object_id.clone());
+            true
+        };
+        self.location.revision = self.location.revision.wrapping_add(1).max(1);
+        self.hover_query = None;
+        self.hovered_object = None;
+        let lang = self.lang;
+        let state = if hidden {
+            lang.s().viewport_no
+        } else {
+            lang.s().viewport_yes
+        };
+        let text = lang::msg_outliner_visibility(lang, &object_id, state);
+        self.log_info(&text);
+        self.status = text;
+        true
+    }
+
+    /// Cycle the Outliner layer filter through all layers and back to "all".
+    pub fn cycle_outliner_layer_filter(&mut self) {
+        self.outliner_layer_filter = match self.outliner_layer_filter {
+            None => Some(SceneLayer::ALL[0]),
+            Some(current) => {
+                let position = SceneLayer::ALL
+                    .iter()
+                    .position(|layer| *layer == current)
+                    .map_or(SceneLayer::ALL.len(), |index| index + 1);
+                SceneLayer::ALL.get(position).copied()
+            }
+        };
+    }
+
+    /// Clear Outliner search input and exit text-entry mode.
+    pub fn clear_outliner_search(&mut self) {
+        self.outliner_search.clear();
+        self.outliner_search_active = false;
+    }
+
+    fn outliner_matches(query: &str, fields: &[&str]) -> bool {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(&query))
+    }
+
+    fn module_display(module: KitModuleId, lang: Lang) -> &'static str {
+        match lang {
+            Lang::Ru => module.label_ru(),
+            Lang::En => module.id(),
+        }
+    }
+
+    fn layer_display(layer: SceneLayer, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match layer {
+            SceneLayer::Ground => s.layer_ground,
+            SceneLayer::Structures => s.layer_structures,
+            SceneLayer::Props => s.layer_props,
+            SceneLayer::Nature => s.layer_nature,
+            SceneLayer::Interactive => s.layer_interactive,
+            SceneLayer::Triggers => s.layer_triggers,
+            SceneLayer::Decor => s.layer_decor,
+        }
+    }
+
+    fn rigging_joint_depth(model: &EditorModel, index: usize) -> usize {
+        let mut depth = 0usize;
+        let mut current = model
+            .rigging
+            .skeleton
+            .joint(index)
+            .and_then(|joint| joint.parent);
+        while let Some(parent) = current {
+            depth = depth.saturating_add(1);
+            if depth >= 8 {
+                break;
+            }
+            current = model
+                .rigging
+                .skeleton
+                .joint(parent)
+                .and_then(|joint| joint.parent);
+        }
+        depth
+    }
+
+    /// Build the contextual Outliner rows for the active workspace.
+    #[must_use]
+    pub fn outliner_entries(&self, lang: Lang) -> Vec<OutlinerEntry> {
+        let s = lang.s();
+        let mut entries = Vec::new();
+        match self.workspace {
+            Workspace::World | Workspace::Nodes => {
+                let group_label = s.outliner_group_preview;
+                let mesh_name = self.viewport.mesh_shape.display_name(lang);
+                let object_label = format!("{}: {}", s.outliner_object, mesh_name);
+                let object_detail = format!(
+                    "{} · {} {}",
+                    self.viewport.texture_preview.display_name(lang),
+                    s.viewport_visible,
+                    if self.viewport.applied.visible {
+                        s.viewport_yes
+                    } else {
+                        s.viewport_no
+                    }
+                );
+                let camera_detail = format!(
+                    "yaw {:.0}° · pitch {:.0}° · {:.1}",
+                    self.viewport.yaw.to_degrees(),
+                    self.viewport.pitch.to_degrees(),
+                    self.viewport.distance
+                );
+                let light_detail = format!(
+                    "{} {:.2} · {} {:.2}",
+                    s.viewport_speed,
+                    self.viewport.applied.speed,
+                    s.port_brightness,
+                    self.viewport.applied.brightness
+                );
+                let rows: [(OutlinerEntryKind, &str, String); 3] = [
+                    (
+                        OutlinerEntryKind::SandboxObject,
+                        &object_label,
+                        object_detail,
+                    ),
+                    (
+                        OutlinerEntryKind::SandboxCamera,
+                        s.outliner_camera,
+                        camera_detail,
+                    ),
+                    (
+                        OutlinerEntryKind::SandboxLight,
+                        s.outliner_light,
+                        light_detail,
+                    ),
+                ];
+                let filtered: Vec<_> = rows
+                    .into_iter()
+                    .filter(|(_, label, detail)| {
+                        Self::outliner_matches(&self.outliner_search, &[label, detail])
+                    })
+                    .collect();
+                if !filtered.is_empty() {
+                    entries.push(OutlinerEntry {
+                        kind: OutlinerEntryKind::Group,
+                        label: group_label.to_string(),
+                        detail: format!("{}: {}", s.outliner_objects_count, filtered.len()),
+                        depth: 0,
+                        selected: false,
+                        hidden: false,
+                        has_collider: false,
+                        has_material: false,
+                        can_toggle_visibility: false,
+                    });
+                    for (kind, label, detail) in filtered {
+                        let selected = match kind {
+                            OutlinerEntryKind::SandboxObject => {
+                                self.selection == SceneSelection::SandboxObject
+                            }
+                            OutlinerEntryKind::SandboxCamera => {
+                                self.selection == SceneSelection::SandboxCamera
+                            }
+                            OutlinerEntryKind::SandboxLight => {
+                                self.selection == SceneSelection::SandboxLight
+                            }
+                            _ => false,
+                        };
+                        let hidden = match kind {
+                            OutlinerEntryKind::SandboxObject => !self.viewport.applied.visible,
+                            _ => false,
+                        };
+                        entries.push(OutlinerEntry {
+                            kind,
+                            label: label.to_string(),
+                            detail,
+                            depth: 1,
+                            selected,
+                            hidden,
+                            has_collider: false,
+                            has_material: true,
+                            can_toggle_visibility: false,
+                        });
+                    }
+                }
+                if self.workspace == Workspace::Nodes {
+                    let mut graph_items = Vec::new();
+                    for (id, data) in &self.node_data {
+                        let title = data.kind.title(lang);
+                        let label = format!("#{} {}", id.get(), title);
+                        let detail = data.kind.core_name().to_string();
+                        if Self::outliner_matches(&self.outliner_search, &[&label, &detail]) {
+                            graph_items.push((*id, label, detail));
+                        }
+                    }
+                    if !graph_items.is_empty() {
+                        entries.push(OutlinerEntry {
+                            kind: OutlinerEntryKind::Group,
+                            label: s.outliner_group_graph.to_string(),
+                            detail: format!("{}: {}", s.outliner_nodes_count, graph_items.len()),
+                            depth: 0,
+                            selected: false,
+                            hidden: false,
+                            has_collider: false,
+                            has_material: false,
+                            can_toggle_visibility: false,
+                        });
+                        for (id, label, detail) in graph_items {
+                            entries.push(OutlinerEntry {
+                                kind: OutlinerEntryKind::GraphNode(id),
+                                label,
+                                detail,
+                                depth: 1,
+                                selected: self.graph.selected_nodes().contains(&id),
+                                hidden: false,
+                                has_collider: false,
+                                has_material: false,
+                                can_toggle_visibility: false,
+                            });
+                        }
+                    }
+                }
+                if self.workspace == Workspace::World {
+                    self.append_location_outliner_entries(lang, &mut entries);
+                }
+            }
+            Workspace::Location => {
+                self.append_location_outliner_entries(lang, &mut entries);
+            }
+            Workspace::Assets | Workspace::Diagnostics => {}
+            Workspace::Rigging => {
+                let joint_count = self.rigging.skeleton.len();
+                let mut items = Vec::new();
+                for index in 0..joint_count {
+                    let Some(joint) = self.rigging.skeleton.joint(index) else {
+                        continue;
+                    };
+                    let label = format!("#{} {}", index, joint.name);
+                    let parent = joint
+                        .parent
+                        .map_or_else(|| s.rigging_root.to_string(), |parent| format!("#{parent}"));
+                    let detail = format!("{}: {}", s.rigging_parent, parent);
+                    if Self::outliner_matches(&self.outliner_search, &[&label, &detail]) {
+                        items.push((index, label, detail));
+                    }
+                }
+                if !items.is_empty() {
+                    entries.push(OutlinerEntry {
+                        kind: OutlinerEntryKind::Group,
+                        label: s.outliner_group_skeleton.to_string(),
+                        detail: format!("{}: {}", s.outliner_joints_count, items.len()),
+                        depth: 0,
+                        selected: false,
+                        hidden: false,
+                        has_collider: false,
+                        has_material: false,
+                        can_toggle_visibility: false,
+                    });
+                    for (index, label, detail) in items {
+                        let depth = (Self::rigging_joint_depth(self, index) + 1).min(8) as u8;
+                        entries.push(OutlinerEntry {
+                            kind: OutlinerEntryKind::SkeletonJoint(index),
+                            label,
+                            detail,
+                            depth,
+                            selected: self.rigging.selected_joint == Some(index),
+                            hidden: false,
+                            has_collider: false,
+                            has_material: false,
+                            can_toggle_visibility: false,
+                        });
+                    }
+                }
+            }
+        }
+        entries
+    }
+
+    fn append_location_outliner_entries(&self, lang: Lang, entries: &mut Vec<OutlinerEntry>) {
+        let s = lang.s();
+        let Some(scene) = self.location.scene() else {
+            return;
+        };
+        let filter_layer = self.outliner_layer_filter;
+        for layer in SceneLayer::ALL {
+            if filter_layer.is_some_and(|filtered| filtered != layer) {
+                continue;
+            }
+            let group_indices: Vec<usize> = scene
+                .objects
+                .iter()
+                .enumerate()
+                .filter(|(_, object)| object.layer == layer)
+                .filter(|(_, object)| {
+                    let module = Self::module_display(object.module, lang);
+                    let material = object
+                        .material
+                        .map_or("-", threetone::environment_kit::KitMaterial::id);
+                    Self::outliner_matches(
+                        &self.outliner_search,
+                        &[&object.id, module, layer.id(), material],
+                    )
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if group_indices.is_empty() {
+                continue;
+            }
+            if self.workspace == Workspace::World {
+                entries.push(OutlinerEntry {
+                    kind: OutlinerEntryKind::Group,
+                    label: s.outliner_group_location.to_string(),
+                    detail: format!("{}: {}", s.outliner_objects_count, scene.objects.len()),
+                    depth: 0,
+                    selected: false,
+                    hidden: false,
+                    has_collider: false,
+                    has_material: false,
+                    can_toggle_visibility: false,
+                });
+            }
+            entries.push(OutlinerEntry {
+                kind: OutlinerEntryKind::Group,
+                label: Self::layer_display(layer, lang).to_string(),
+                detail: format!("{}: {}", s.outliner_objects_count, group_indices.len()),
+                depth: 0,
+                selected: false,
+                hidden: false,
+                has_collider: false,
+                has_material: false,
+                can_toggle_visibility: false,
+            });
+            for index in group_indices {
+                let Some(object) = scene.objects.get(index) else {
+                    continue;
+                };
+                let module = Self::module_display(object.module, lang);
+                let material = object
+                    .material
+                    .map_or_else(|| "-".to_string(), |material| material.id().to_string());
+                let label = object.id.clone();
+                let detail = format!("{module} · {material}");
+                let selected = self.selection == SceneSelection::LocationObject(index);
+                entries.push(OutlinerEntry {
+                    kind: OutlinerEntryKind::LocationObject(index),
+                    label,
+                    detail,
+                    depth: 1,
+                    selected,
+                    hidden: self.outliner_hidden.contains(&object.id),
+                    has_collider: object.collider.is_some(),
+                    has_material: object.material.is_some(),
+                    can_toggle_visibility: true,
+                });
+            }
+        }
+    }
+
+    /// Index of the selected location object if valid.
+    #[must_use]
+    pub fn selected_location_index(&self) -> Option<usize> {
+        let SceneSelection::LocationObject(index) = self.selection else {
+            return None;
+        };
+        let scene = self.location.scene()?;
+        (index < scene.objects.len()).then_some(index)
+    }
+
+    /// Transform summary of a location object.
+    #[must_use]
+    pub fn location_object_transform(&self, index: usize) -> Option<ObjectTransform> {
+        let object = self.location.scene()?.objects.get(index)?;
+        let position = object.transform.apply_point([0.0, 0.0, 0.0]).ok()?;
+        let rotation_deg = quaternion_euler_degrees(object.transform.to_quaternion().ok()?);
+        let scale = object.params.scale;
+        let scale = if scale.is_finite() {
+            [scale, scale, scale]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        Some(ObjectTransform {
+            position,
+            rotation_deg,
+            scale,
+        })
+    }
+
+    /// Transform summary for the current sandbox/location selection.
+    #[must_use]
+    pub fn selection_transform(&self) -> Option<ObjectTransform> {
+        match self.selection {
+            SceneSelection::SandboxObject => {
+                let phase = if self.viewport.phase.is_finite() {
+                    self.viewport.phase
+                } else {
+                    0.0
+                };
+                let rotation = [0.0, phase.to_degrees(), 0.0];
+                let scale = match self.viewport.mesh_shape {
+                    MeshShape::Cube => [0.95, 0.95, 0.95],
+                    MeshShape::Sphere => [0.72, 0.72, 0.72],
+                    MeshShape::Quad => [1.5, 1.0, 0.9],
+                };
+                Some(ObjectTransform {
+                    position: [0.0, 0.85, 0.0],
+                    rotation_deg: rotation,
+                    scale,
+                })
+            }
+            SceneSelection::SandboxCamera => {
+                let eye = self.viewport.eye();
+                Some(ObjectTransform {
+                    position: eye,
+                    rotation_deg: [
+                        self.viewport.pitch.to_degrees(),
+                        self.viewport.yaw.to_degrees(),
+                        0.0,
+                    ],
+                    scale: [1.0, 1.0, 1.0],
+                })
+            }
+            SceneSelection::SandboxLight => Some(ObjectTransform {
+                position: [3.0, 4.0, 2.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            }),
+            SceneSelection::LocationObject(index) => self.location_object_transform(index),
+            SceneSelection::None => None,
+        }
+    }
+
+    /// Short localized title of the current selection.
+    #[must_use]
+    pub fn selection_title(&self, lang: Lang) -> Option<String> {
+        let s = lang.s();
+        match self.selection {
+            SceneSelection::None => None,
+            SceneSelection::SandboxObject => Some(format!(
+                "{}: {}",
+                s.inspector_sandbox_object,
+                self.viewport.mesh_shape.display_name(lang)
+            )),
+            SceneSelection::SandboxCamera => Some(s.inspector_sandbox_camera.to_string()),
+            SceneSelection::SandboxLight => Some(s.inspector_sandbox_light.to_string()),
+            SceneSelection::LocationObject(index) => self
+                .location
+                .scene()
+                .and_then(|scene| scene.objects.get(index))
+                .map(|object| object.id.clone()),
+        }
+    }
+
+    // -- Viewport direct manipulation (T-222) -------------------------------
+
+    /// World-space bounds of a scene object (cached local module bounds plus
+    /// current rigid transform and uniform `params.scale`).
+    pub fn object_world_bounds_by_index(&mut self, index: usize) -> Option<Bounds3> {
+        let Self {
+            location,
+            object_bounds_cache,
+            ..
+        } = self;
+        let scene = location.scene()?;
+        let object = scene.objects.get(index)?;
+        viewport::object_world_bounds(object_bounds_cache, object)
+    }
+
+    /// Number of anchors emitted by a scene object's generated module.
+    pub fn object_anchor_count(&mut self, index: usize) -> Option<usize> {
+        let Self {
+            location,
+            object_bounds_cache,
+            ..
+        } = self;
+        let scene = location.scene()?;
+        let object = scene.objects.get(index)?;
+        let info =
+            viewport::module_info_cached(object_bounds_cache, object.module, &object.params)?;
+        Some(info.anchors)
+    }
+
+    /// Whether an object is hidden in the editor Outliner.
+    #[must_use]
+    pub fn is_object_hidden(&self, index: usize) -> bool {
+        self.location
+            .scene()
+            .and_then(|scene| scene.objects.get(index))
+            .is_some_and(|object| self.outliner_hidden.contains(&object.id))
+    }
+
+    /// Object currently hovered by the viewport cursor.
+    #[must_use]
+    pub fn hovered_object(&self) -> Option<usize> {
+        self.hovered_object
+    }
+
+    /// Whether a gizmo drag transaction is active.
+    #[must_use]
+    pub fn viewport_drag_active(&self) -> bool {
+        self.viewport_drag.is_some()
+    }
+
+    /// Active gizmo drag handle (tool, axis, object index), if any.
+    #[must_use]
+    pub fn active_viewport_drag(&self) -> Option<(ViewportTool, GizmoAxis, usize)> {
+        self.viewport_drag
+            .as_ref()
+            .map(|drag| (drag.tool, drag.axis, drag.object_index))
+    }
+
+    /// Whether the Outliner should reveal the selection on the next draw.
+    pub fn take_reveal_selection(&mut self) -> bool {
+        std::mem::take(&mut self.reveal_selection)
+    }
+
+    /// Screen-space gizmo frame of the selected scene object, if any.
+    #[must_use]
+    pub fn selected_gizmo_frame(&self, rect: Rect) -> Option<GizmoFrame> {
+        if !self.scene_preview_visible() || self.viewport_tool == ViewportTool::Select {
+            return None;
+        }
+        let index = self.selected_location_index()?;
+        let scene = self.location.scene()?;
+        let object = scene.objects.get(index)?;
+        if self.outliner_hidden.contains(&object.id) {
+            return None;
+        }
+        let projector = ViewProjector::new(rect, &self.viewport)?;
+        viewport::build_gizmo_frame(
+            &projector,
+            &object.transform,
+            self.transform_space,
+            self.viewport_tool,
+        )
+    }
+
+    /// Pick the nearest visible scene object under `cursor`, if any.
+    pub fn pick_object_at(&mut self, rect: Rect, cursor: Vec2) -> Option<usize> {
+        if !self.scene_preview_visible() || !cursor.is_finite() || !rect.contains(cursor) {
+            return None;
+        }
+        let Self {
+            location,
+            object_bounds_cache,
+            outliner_hidden,
+            viewport,
+            ..
+        } = self;
+        let scene = location.scene()?;
+        let projector = ViewProjector::new(rect, viewport)?;
+        let ray = projector.ray(cursor)?;
+        let mut bounds = Vec::with_capacity(scene.objects.len());
+        for object in &scene.objects {
+            if outliner_hidden.contains(&object.id) {
+                bounds.push(None);
+            } else {
+                bounds.push(viewport::object_world_bounds(object_bounds_cache, object));
+            }
+        }
+        let (index, _) = viewport::pick_nearest_bounds(&ray, &bounds)?;
+        Some(index)
+    }
+
+    /// Update hover highlight for the current cursor position without logging.
+    pub fn update_viewport_hover(&mut self, rect: Option<Rect>, cursor: Vec2) {
+        if self.viewport_drag.is_some() {
+            self.hover_query = None;
+            return;
+        }
+        let Some(rect) = rect else {
+            self.hovered_object = None;
+            self.hover_query = None;
+            return;
+        };
+        if !cursor.is_finite() || !rect.contains(cursor) || !self.scene_preview_visible() {
+            self.hovered_object = None;
+            self.hover_query = None;
+            return;
+        }
+        let key = (self.location.revision, rect, cursor);
+        if self.hover_query == Some(key) {
+            return;
+        }
+        self.hover_query = Some(key);
+        self.hovered_object = self.pick_object_at(rect, cursor);
+    }
+
+    /// Handle an LMB press inside the viewport content rectangle.
+    ///
+    /// Returns `true` when the scene consumed the press (gizmo drag started or
+    /// selection changed/cleared); empty clicks clear the selection.
+    pub fn viewport_pointer_press(&mut self, rect: Rect, cursor: Vec2) -> bool {
+        if !cursor.is_finite() || !rect.contains(cursor) || !self.scene_preview_visible() {
+            return false;
+        }
+        if let Some(frame) = self.selected_gizmo_frame(rect) {
+            if let Some(axis) = viewport::hit_test_gizmo(&frame, self.viewport_tool, cursor) {
+                if let Some(index) = self.selected_location_index() {
+                    let object = self
+                        .location
+                        .scene()
+                        .and_then(|scene| scene.objects.get(index));
+                    if let Some(object) = object {
+                        let start_transform = object.transform;
+                        let start_scale = object.params.scale;
+                        let camera_forward = ViewProjector::new(rect, &self.viewport)
+                            .map_or([0.0, 0.0, -1.0], |projector| projector.forward);
+                        let before = self.location_snapshot();
+                        self.viewport_drag = Some(ViewportTransformDrag {
+                            tool: self.viewport_tool,
+                            axis,
+                            object_index: index,
+                            space: self.transform_space,
+                            start_cursor: cursor,
+                            start_transform,
+                            start_scale,
+                            frame,
+                            camera_forward,
+                            before,
+                        });
+                        self.hovered_object = Some(index);
+                        self.hover_query = None;
+                        self.status = self.lang.s().viewport_drag_hint.to_string();
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(index) = self.pick_object_at(rect, cursor) {
+            let target = SceneSelection::LocationObject(index);
+            let changed = self.selection != target || self.location.selected != index;
+            self.hovered_object = Some(index);
+            if changed {
+                self.select_scene_selection(target);
+                let id = self
+                    .location
+                    .scene()
+                    .and_then(|scene| scene.objects.get(index))
+                    .map_or_else(String::new, |object| object.id.clone());
+                let text = lang::msg_outliner_selected(self.lang, &id);
+                self.log_info(&text);
+                self.status = text;
+                self.reveal_selection = true;
+            }
+        } else {
+            if self.selection != SceneSelection::None {
+                self.selection = SceneSelection::None;
+                self.workspace_selections[self.workspace.index()] = SceneSelection::None;
+                let text = lang::msg_pick_cleared(self.lang);
+                self.log_info(&text);
+                self.status = text;
+            }
+            self.hovered_object = None;
+        }
+        self.hover_query = Some((self.location.revision, rect, cursor));
+        true
+    }
+
+    /// Update the active gizmo drag from cursor movement (live preview, no
+    /// history entries or preview uploads until release).
+    pub fn viewport_pointer_move(&mut self, cursor: Vec2, snap_hold: bool) {
+        if !cursor.is_finite() {
+            return;
+        }
+        let Some(drag) = self.viewport_drag.as_ref() else {
+            return;
+        };
+        let tool = drag.tool;
+        let axis = drag.axis;
+        let start_cursor = drag.start_cursor;
+        let start_transform = drag.start_transform;
+        let start_scale = drag.start_scale;
+        let space = drag.space;
+        let frame = drag.frame.clone();
+        let camera_forward = drag.camera_forward;
+        let object_index = drag.object_index;
+        let snap = self.snap_enabled || snap_hold;
+        let snap_step = if snap && self.snap_step.is_finite() && self.snap_step > 0.0 {
+            Some(self.snap_step)
+        } else {
+            None
+        };
+        let axis_world = frame.axes_world[axis.index()];
+        let Ok(start_pos) = start_transform.apply_point([0.0, 0.0, 0.0]) else {
+            return;
+        };
+        let cursor_delta = cursor - start_cursor;
+        let mut next_transform: Option<Motor> = None;
+        let mut next_scale: Option<f32> = None;
+        match tool {
+            ViewportTool::Select => return,
+            ViewportTool::Move => {
+                if let Some((screen_axis, screen_length)) = frame.axis_screen(axis) {
+                    if screen_length.is_finite() && screen_length > 1.0e-4 {
+                        let world_per_pixel = frame.axis_length_world / screen_length;
+                        let world_axis_index = if space == TransformSpace::World {
+                            Some(axis.index())
+                        } else {
+                            None
+                        };
+                        next_transform = viewport::drag_move_transform(
+                            &start_transform,
+                            start_pos,
+                            axis_world,
+                            world_axis_index,
+                            screen_axis,
+                            world_per_pixel,
+                            cursor_delta,
+                            snap_step,
+                        );
+                    }
+                }
+            }
+            ViewportTool::Rotate => {
+                let snap_angle = snap.then(|| viewport::ANGLE_SNAP_DEG.to_radians());
+                let angle = viewport::drag_rotate_angle(
+                    frame.origin,
+                    start_cursor,
+                    cursor,
+                    axis_world,
+                    camera_forward,
+                    snap_angle,
+                );
+                next_transform =
+                    viewport::rotate_about_pivot(&start_transform, start_pos, axis_world, angle);
+            }
+            ViewportTool::Scale => {
+                let scale_snap = snap.then_some(viewport::SCALE_SNAP_STEP);
+                next_scale = Some(viewport::drag_uniform_scale(
+                    start_scale,
+                    cursor_delta,
+                    scale_snap,
+                ));
+            }
+        }
+        let Some(scene) = self.location.scene.as_mut() else {
+            return;
+        };
+        let Some(object) = scene.objects.get_mut(object_index) else {
+            return;
+        };
+        match tool {
+            ViewportTool::Move | ViewportTool::Rotate => {
+                if let Some(transform) = next_transform {
+                    let finite = transform
+                        .coefficients()
+                        .iter()
+                        .all(|value| value.is_finite())
+                        && transform.apply_point([0.0, 0.0, 0.0]).is_ok();
+                    if finite {
+                        object.transform = transform;
+                        if object.validate().is_err() {
+                            object.transform = start_transform;
+                        }
+                    }
+                }
+            }
+            ViewportTool::Scale => {
+                if let Some(scale) = next_scale {
+                    let mut params = object.params.clone();
+                    params.scale = scale;
+                    if params.validate().is_ok() {
+                        object.params.scale = scale;
+                    }
+                }
+            }
+            ViewportTool::Select => {}
+        }
+    }
+
+    /// Finish the active gizmo drag, committing a single history entry when
+    /// the object actually changed. Returns `true` when an edit was committed.
+    pub fn viewport_pointer_release(&mut self, cursor: Vec2, snap_hold: bool) -> bool {
+        if self.viewport_drag.is_none() {
+            return false;
+        }
+        self.viewport_pointer_move(cursor, snap_hold);
+        let Some(drag) = self.viewport_drag.take() else {
+            return false;
+        };
+        let current = self
+            .location
+            .scene()
+            .and_then(|scene| scene.objects.get(drag.object_index));
+        let Some(object) = current else {
+            self.hover_query = None;
+            return false;
+        };
+        let object_id = object.id.clone();
+        let changed = (object.params.scale - drag.start_scale).abs() > 1.0e-6
+            || !object.transform.approx_eq(&drag.start_transform, 1.0e-5);
+        if !changed {
+            if let Some(object) = self
+                .location
+                .scene
+                .as_mut()
+                .and_then(|scene| scene.objects.get_mut(drag.object_index))
+            {
+                object.transform = drag.start_transform;
+                object.params.scale = drag.start_scale;
+            }
+            self.hover_query = None;
+            self.status = self.lang.s().status_ready.to_string();
+            return false;
+        }
+        self.location.revision = self.location.revision.wrapping_add(1).max(1);
+        let after = EditorSnapshot::Location(self.location_snapshot());
+        let committed = self.record_edit_or_log(
+            EditorEditKind::LocationTransform,
+            EditorSnapshot::Location(drag.before),
+            after,
+        );
+        self.hover_query = None;
+        if committed {
+            self.dirty = true;
+            let text = lang::msg_object_transformed(self.lang, &object_id);
+            self.log_info(&text);
+            self.status = text;
+        }
+        committed
+    }
+
+    fn restore_drag_state(&mut self, drag: &ViewportTransformDrag) {
+        if let Some(object) = self
+            .location
+            .scene
+            .as_mut()
+            .and_then(|scene| scene.objects.get_mut(drag.object_index))
+        {
+            object.transform = drag.start_transform;
+            object.params.scale = drag.start_scale;
+        }
+    }
+
+    fn discard_viewport_drag(&mut self) {
+        if let Some(drag) = self.viewport_drag.take() {
+            self.restore_drag_state(&drag);
+        }
+        self.hover_query = None;
+    }
+
+    /// Cancel the active gizmo drag (Esc) restoring the original transform/scale
+    /// without recording history or uploading a preview revision.
+    pub fn cancel_viewport_drag(&mut self) -> bool {
+        let Some(drag) = self.viewport_drag.take() else {
+            return false;
+        };
+        self.restore_drag_state(&drag);
+        self.hover_query = None;
+        let text = lang::msg_viewport_drag_cancelled(self.lang);
+        self.log_info(&text);
+        self.status = text;
+        true
+    }
+
+    /// Focus the camera on the selected object's world bounds (F key).
+    pub fn focus_selected(&mut self) {
+        let lang = self.lang;
+        if let Some(index) = self.selected_location_index() {
+            if let Some(bounds) = self.object_world_bounds_by_index(index) {
+                let center = bounds.center();
+                let half = bounds.half_extents();
+                let radius = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2])
+                    .sqrt()
+                    .max(0.5);
+                let tangent = (viewport::VIEWPORT_FOV_Y * 0.5).tan().max(0.05);
+                let distance = (radius / tangent * 1.4).clamp(1.5, 30.0);
+                if center.iter().all(|value| value.is_finite()) && distance.is_finite() {
+                    self.viewport.target = center;
+                    self.viewport.distance = distance;
+                }
+                let label = self
+                    .selection_title(lang)
+                    .unwrap_or_else(|| lang.s().viewport_no_selection.to_string());
+                let text = lang::msg_viewport_focus(lang, &label);
+                self.log_info(&text);
+                self.status = text;
+                return;
+            }
+        }
+        if self.selection == SceneSelection::SandboxObject {
+            self.viewport.target = [0.0, 0.85, 0.0];
+            self.viewport.distance = 5.6;
+            let label = self
+                .selection_title(lang)
+                .unwrap_or_else(|| lang.s().viewport_no_selection.to_string());
+            let text = lang::msg_viewport_focus(lang, &label);
+            self.log_info(&text);
+            self.status = text;
+            return;
+        }
+        let text = lang::msg_viewport_focus_none(lang);
+        self.log_warn(&text);
+        self.status = text;
+    }
+
+    /// Reset the camera (Home / Reset button), framing the editable scene when
+    /// it is visible.
+    pub fn reset_viewport_camera(&mut self) {
+        self.viewport.reset_camera();
+        if self.scene_preview_visible() {
+            self.viewport.yaw = 0.72;
+            self.viewport.pitch = 0.40;
+            self.viewport.distance = 18.5;
+            self.viewport.target = [0.0, 1.3, 0.0];
+        }
+        let text = lang::msg_viewport_camera_reset(self.lang);
+        self.log_info(&text);
+        self.status = text;
+    }
+
+    fn apply_selected_object_transform<F>(&mut self, build: F) -> Result<(), String>
+    where
+        F: FnOnce(&threetone::native_scene::NativeObject) -> Result<(Motor, f32), String>,
+    {
+        let lang = self.lang;
+        let Some(index) = self.selected_location_index() else {
+            return Err(lang::msg_no_object_selected(lang));
+        };
+        let before = EditorSnapshot::Location(self.location_snapshot());
+        let object_id = self
+            .location
+            .scene()
+            .and_then(|scene| scene.objects.get(index))
+            .map(|object| object.id.clone())
+            .ok_or_else(|| lang::msg_no_object_selected(lang))?;
+        let (new_transform, new_scale) = {
+            let scene = self
+                .location
+                .scene()
+                .ok_or_else(|| lang.s().location_no_scene.to_string())?;
+            let object = scene
+                .objects
+                .get(index)
+                .ok_or_else(|| lang::msg_no_object_selected(lang))?;
+            build(object)?
+        };
+        if !new_scale.is_finite() {
+            return Err(lang::msg_value_non_finite(lang));
+        }
+        if !(MIN_PARAMS_SCALE..=MAX_PARAMS_SCALE).contains(&new_scale) {
+            return Err(lang::msg_scale_range(
+                lang,
+                MIN_PARAMS_SCALE,
+                MAX_PARAMS_SCALE,
+                new_scale,
+            ));
+        }
+        if new_transform
+            .coefficients()
+            .iter()
+            .any(|value| !value.is_finite())
+            || new_transform.apply_point([0.0, 0.0, 0.0]).is_err()
+        {
+            return Err(lang::msg_transform_invalid(lang));
+        }
+        let (old_transform, old_params, changed) = {
+            let scene = self
+                .location
+                .scene
+                .as_mut()
+                .ok_or_else(|| lang.s().location_no_scene.to_string())?;
+            let object = scene
+                .objects
+                .get_mut(index)
+                .ok_or_else(|| lang::msg_no_object_selected(lang))?;
+            let old_transform = object.transform;
+            let old_params = object.params.clone();
+            let changed = (object.params.scale - new_scale).abs() > 1.0e-6
+                || !object.transform.approx_eq(&new_transform, 1.0e-6);
+            if changed {
+                object.transform = new_transform;
+                object.params.scale = new_scale;
+            }
+            (old_transform, old_params, changed)
+        };
+        if !changed {
+            return Ok(());
+        }
+        let invalid = {
+            let scene = self
+                .location
+                .scene()
+                .ok_or_else(|| lang.s().location_no_scene.to_string())?;
+            scene
+                .objects
+                .get(index)
+                .and_then(|object| object.validate().err())
+                .or_else(|| scene.validate().err())
+        };
+        if let Some(error) = invalid {
+            if let Some(object) = self
+                .location
+                .scene
+                .as_mut()
+                .and_then(|scene| scene.objects.get_mut(index))
+            {
+                object.transform = old_transform;
+                object.params = old_params;
+            }
+            return Err(format!("{}: {error}", lang::msg_transform_invalid(lang)));
+        }
+        self.location.revision = self.location.revision.wrapping_add(1).max(1);
+        let after = EditorSnapshot::Location(self.location_snapshot());
+        if !self.record_edit_or_log(EditorEditKind::LocationTransform, before, after) {
+            return Err(lang.s().err_history_operation.to_string());
+        }
+        self.dirty = true;
+        self.hover_query = None;
+        let text = lang::msg_object_transformed(lang, &object_id);
+        self.log_info(&text);
+        self.status = text;
+        Ok(())
+    }
+
+    /// Set one position component of the selected scene object (world space).
+    pub fn set_selected_object_position(&mut self, axis: usize, value: f32) -> Result<(), String> {
+        let lang = self.lang;
+        if axis >= 3 {
+            return Err(lang::msg_transform_invalid(lang));
+        }
+        if !value.is_finite() {
+            let text = lang::msg_value_non_finite(lang);
+            self.log_error(&text);
+            self.status.clone_from(&text);
+            return Err(text);
+        }
+        let result = self.apply_selected_object_transform(|object| {
+            let position = object
+                .transform
+                .apply_point([0.0, 0.0, 0.0])
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let quaternion = object
+                .transform
+                .to_quaternion()
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let mut next_position = position;
+            next_position[axis] = value;
+            let rotation = Motor::from_quaternion(quaternion)
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let translation =
+                Motor::translation(next_position[0], next_position[1], next_position[2])
+                    .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let transform = translation
+                .compose(&rotation)
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            Ok((transform, object.params.scale))
+        });
+        if let Err(error) = &result {
+            self.log_error(error);
+            self.status.clone_from(error);
+        }
+        result
+    }
+
+    /// Step one position component of the selected scene object by `delta`.
+    pub fn nudge_selected_object_position(
+        &mut self,
+        axis: usize,
+        delta: f32,
+    ) -> Result<(), String> {
+        let lang = self.lang;
+        if axis >= 3 || !delta.is_finite() {
+            return Err(lang::msg_value_non_finite(lang));
+        }
+        let Some(index) = self.selected_location_index() else {
+            return Err(lang::msg_no_object_selected(lang));
+        };
+        let Some(transform) = self.location_object_transform(index) else {
+            return Err(lang::msg_transform_invalid(lang));
+        };
+        let value = transform.position[axis] + delta;
+        if !value.is_finite() {
+            let text = lang::msg_value_non_finite(lang);
+            self.log_error(&text);
+            self.status.clone_from(&text);
+            return Err(text);
+        }
+        self.set_selected_object_position(axis, value)
+    }
+
+    /// Set one Euler rotation component (degrees, X/Y/Z) of the selected object.
+    pub fn set_selected_object_rotation_component(
+        &mut self,
+        axis: usize,
+        value_deg: f32,
+    ) -> Result<(), String> {
+        let lang = self.lang;
+        if axis >= 3 {
+            return Err(lang::msg_transform_invalid(lang));
+        }
+        if !value_deg.is_finite() {
+            let text = lang::msg_value_non_finite(lang);
+            self.log_error(&text);
+            self.status.clone_from(&text);
+            return Err(text);
+        }
+        let result = self.apply_selected_object_transform(|object| {
+            let position = object
+                .transform
+                .apply_point([0.0, 0.0, 0.0])
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let quaternion = object
+                .transform
+                .to_quaternion()
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let mut euler = quaternion_euler_degrees(quaternion);
+            euler[axis] = value_deg;
+            let next_quaternion = quaternion_from_euler_degrees(euler)
+                .ok_or_else(|| lang::msg_transform_invalid(lang))?;
+            let rotation = Motor::from_quaternion(next_quaternion)
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let translation = Motor::translation(position[0], position[1], position[2])
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            let transform = translation
+                .compose(&rotation)
+                .map_err(|_| lang::msg_transform_invalid(lang))?;
+            Ok((transform, object.params.scale))
+        });
+        if let Err(error) = &result {
+            self.log_error(error);
+            self.status.clone_from(error);
+        }
+        result
+    }
+
+    /// Step one Euler rotation component (degrees) of the selected object.
+    pub fn nudge_selected_object_rotation(
+        &mut self,
+        axis: usize,
+        delta_deg: f32,
+    ) -> Result<(), String> {
+        let lang = self.lang;
+        if axis >= 3 || !delta_deg.is_finite() {
+            return Err(lang::msg_value_non_finite(lang));
+        }
+        let Some(index) = self.selected_location_index() else {
+            return Err(lang::msg_no_object_selected(lang));
+        };
+        let Some(transform) = self.location_object_transform(index) else {
+            return Err(lang::msg_transform_invalid(lang));
+        };
+        let value = wrap_degrees(transform.rotation_deg[axis] + delta_deg);
+        self.set_selected_object_rotation_component(axis, value)
+    }
+
+    /// Set the uniform `KitParams.scale` of the selected object.
+    pub fn set_selected_object_scale(&mut self, value: f32) -> Result<(), String> {
+        let lang = self.lang;
+        if !value.is_finite() {
+            let text = lang::msg_value_non_finite(lang);
+            self.log_error(&text);
+            self.status.clone_from(&text);
+            return Err(text);
+        }
+        if !(MIN_PARAMS_SCALE..=MAX_PARAMS_SCALE).contains(&value) {
+            let text = lang::msg_scale_range(lang, MIN_PARAMS_SCALE, MAX_PARAMS_SCALE, value);
+            self.log_error(&text);
+            self.status.clone_from(&text);
+            return Err(text);
+        }
+        let result = self.apply_selected_object_transform(|object| Ok((object.transform, value)));
+        if let Err(error) = &result {
+            self.log_error(error);
+            self.status.clone_from(error);
+        }
+        result
+    }
+
+    /// Step the uniform scale of the selected object, clamped to kit limits.
+    pub fn nudge_selected_object_scale(&mut self, delta: f32) -> Result<(), String> {
+        let lang = self.lang;
+        if !delta.is_finite() {
+            return Err(lang::msg_value_non_finite(lang));
+        }
+        let Some(index) = self.selected_location_index() else {
+            return Err(lang::msg_no_object_selected(lang));
+        };
+        let Some(object) = self
+            .location
+            .scene()
+            .and_then(|scene| scene.objects.get(index))
+        else {
+            return Err(lang::msg_transform_invalid(lang));
+        };
+        let value = ((object.params.scale + delta).clamp(MIN_PARAMS_SCALE, MAX_PARAMS_SCALE)
+            * 1000.0)
+            .round()
+            / 1000.0;
+        self.set_selected_object_scale(value)
+    }
+
+    /// Run the global search palette query across workspaces, commands,
+    /// panels, content, graph nodes, scene objects and skeleton joints.
+    #[must_use]
+    pub fn global_search_results(&self, lang: Lang) -> Vec<GlobalSearchResult> {
+        let s = lang.s();
+        let query = self.global_search.as_str();
+        let mut results: Vec<GlobalSearchResult> = Vec::new();
+        for workspace in Workspace::ALL {
+            let label = workspace.label(lang).to_string();
+            let detail = format!(
+                "{} · {} · {}",
+                s.search_category_workspace,
+                workspace.id(),
+                workspace.document_kind().id()
+            );
+            push_search_result(
+                &mut results,
+                query,
+                s.search_category_workspace,
+                label,
+                detail,
+                SearchAction::SwitchWorkspace(workspace),
+            );
+        }
+        let commands: [(EditorCommand, &'static str); 9] = [
+            (EditorCommand::New, s.cmd_new),
+            (EditorCommand::Open, s.cmd_open),
+            (EditorCommand::Save, s.cmd_save),
+            (EditorCommand::Validate, s.cmd_validate),
+            (
+                EditorCommand::RunStop,
+                if self.viewport.running {
+                    s.cmd_stop
+                } else {
+                    s.cmd_run
+                },
+            ),
+            (
+                EditorCommand::Pause,
+                if self.viewport.paused {
+                    s.cmd_resume
+                } else {
+                    s.cmd_pause
+                },
+            ),
+            (EditorCommand::Step, s.cmd_step),
+            (EditorCommand::Theme, s.cmd_theme),
+            (EditorCommand::Quit, s.cmd_quit),
+        ];
+        for (command, label) in commands {
+            push_search_result(
+                &mut results,
+                query,
+                s.search_category_command,
+                label.to_string(),
+                format!("{} · {:?}", s.search_category_command, command),
+                SearchAction::Command(command),
+            );
+        }
+        for panel in Panel::ALL {
+            let label = panel.title(lang).to_string();
+            push_search_result(
+                &mut results,
+                query,
+                s.search_category_panel,
+                label,
+                format!("{} · {}", s.search_category_panel, panel.id().get()),
+                SearchAction::FocusPanel(panel),
+            );
+        }
+        for (index, item) in self.content.items.iter().enumerate() {
+            let detail = format!(
+                "{} · {}",
+                s.search_category_content,
+                item.kind.display_name(lang)
+            );
+            push_search_result(
+                &mut results,
+                query,
+                s.search_category_content,
+                item.name.clone(),
+                detail,
+                SearchAction::SelectContent(index),
+            );
+        }
+        for (id, data) in &self.node_data {
+            let label = format!("#{} {}", id.get(), data.kind.title(lang));
+            let detail = format!("{} · {}", s.search_category_node, data.kind.core_name());
+            push_search_result(
+                &mut results,
+                query,
+                s.search_category_node,
+                label,
+                detail,
+                SearchAction::SelectGraphNode(*id),
+            );
+        }
+        let object_label = format!(
+            "{}: {}",
+            s.outliner_object,
+            self.viewport.mesh_shape.display_name(lang)
+        );
+        push_search_result(
+            &mut results,
+            query,
+            s.search_category_scene,
+            object_label,
+            s.search_category_scene.to_string(),
+            SearchAction::SelectSandbox(SceneSelection::SandboxObject),
+        );
+        push_search_result(
+            &mut results,
+            query,
+            s.search_category_scene,
+            s.outliner_camera.to_string(),
+            s.search_category_scene.to_string(),
+            SearchAction::SelectSandbox(SceneSelection::SandboxCamera),
+        );
+        push_search_result(
+            &mut results,
+            query,
+            s.search_category_scene,
+            s.outliner_light.to_string(),
+            s.search_category_scene.to_string(),
+            SearchAction::SelectSandbox(SceneSelection::SandboxLight),
+        );
+        if let Some(scene) = self.location.scene() {
+            for (index, object) in scene.objects.iter().enumerate() {
+                let module = Self::module_display(object.module, lang);
+                let layer = Self::layer_display(object.layer, lang);
+                let material = object
+                    .material
+                    .map_or("-", threetone::environment_kit::KitMaterial::id);
+                let detail = format!(
+                    "{} · {module} · {layer} · {material}",
+                    s.search_category_scene
+                );
+                push_search_result(
+                    &mut results,
+                    query,
+                    s.search_category_scene,
+                    object.id.clone(),
+                    detail,
+                    SearchAction::SelectLocationObject(index),
+                );
+            }
+        }
+        for index in 0..self.rigging.skeleton.len() {
+            let Some(joint) = self.rigging.skeleton.joint(index) else {
+                continue;
+            };
+            let label = format!("#{index} {}", joint.name);
+            let detail = format!("{} · {}", s.search_category_joint, joint.name);
+            push_search_result(
+                &mut results,
+                query,
+                s.search_category_joint,
+                label,
+                detail,
+                SearchAction::SelectSkeletonJoint(index),
+            );
+        }
+        results
+    }
+
+    /// Execute a global search result action, switching workspace context as needed.
+    pub fn activate_search_action(&mut self, action: SearchAction) -> bool {
+        match action {
+            SearchAction::SwitchWorkspace(workspace) => {
+                if self.workspace == workspace {
+                    return true;
+                }
+                self.switch_workspace(workspace)
+            }
+            SearchAction::Command(command) => {
+                self.execute_command(command);
+                true
+            }
+            SearchAction::FocusPanel(panel) => {
+                self.focus_panel(panel);
+                true
+            }
+            SearchAction::SelectSandbox(selection) => {
+                if self.workspace != Workspace::World {
+                    self.switch_workspace(Workspace::World);
+                }
+                self.select_scene_selection(selection)
+            }
+            SearchAction::SelectLocationObject(index) => {
+                if self.workspace != Workspace::Location {
+                    self.switch_workspace(Workspace::Location);
+                }
+                self.select_scene_selection(SceneSelection::LocationObject(index))
+            }
+            SearchAction::SelectGraphNode(id) => {
+                if self.workspace != Workspace::Nodes {
+                    self.switch_workspace(Workspace::Nodes);
+                }
+                self.graph.select_only_node(id).is_ok()
+            }
+            SearchAction::SelectContent(index) => {
+                if self.workspace != Workspace::Assets {
+                    self.switch_workspace(Workspace::Assets);
+                }
+                if index < self.content.items.len() {
+                    self.select_content(Some(index));
+                    true
+                } else {
+                    false
+                }
+            }
+            SearchAction::SelectSkeletonJoint(index) => {
+                if self.workspace != Workspace::Rigging {
+                    self.switch_workspace(Workspace::Rigging);
+                }
+                self.rigging_select_joint(Some(index)).is_ok()
+            }
         }
     }
 
@@ -1941,7 +4399,6 @@ impl EditorModel {
         }
     }
 
-    #[allow(dead_code)] // Rigging snapshot API is exposed ahead of rigging panel wiring.
     fn rigging_snapshot(&self) -> RiggingState {
         self.rigging.clone()
     }
@@ -1985,6 +4442,11 @@ impl EditorModel {
             .clone_from(&snapshot.last_message);
         self.location.last_ok = snapshot.last_ok;
         self.location.revision = self.location.revision.wrapping_add(1).max(1);
+        self.viewport_drag = None;
+        self.hovered_object = None;
+        self.hover_query = None;
+        self.reveal_selection = false;
+        self.sync_location_selection_after_scene_change();
     }
 
     pub(crate) fn restore_viewport_snapshot(&mut self, snapshot: ViewportSnapshot) {
@@ -1994,6 +4456,7 @@ impl EditorModel {
 
     pub(crate) fn restore_rigging_snapshot(&mut self, snapshot: &RiggingState) {
         self.rigging.clone_from(snapshot);
+        self.rig_preview = None;
     }
 
     fn commit_edit(
@@ -2017,6 +4480,39 @@ impl EditorModel {
                 Err(error)
             }
         }
+    }
+
+    fn commit_edit_execute(
+        &mut self,
+        kind: EditorEditKind,
+        before: EditorSnapshot,
+        after: EditorSnapshot,
+    ) -> Result<CommandOutcome, HistoryError> {
+        let backup = before.clone();
+        let edit = EditorEdit::new(kind, before, after)?;
+        let mut history = std::mem::take(&mut self.history);
+        let result = history.execute(self, edit);
+        self.history = history;
+        if result.is_err() {
+            self.restore_snapshot(&backup);
+        }
+        result
+    }
+
+    /// Localized label of the operation that undo would revert next.
+    #[must_use]
+    pub fn next_undo_label(&self) -> Option<String> {
+        self.history
+            .next_undo_meta()
+            .map(|meta| self.history_meta_label(&meta))
+    }
+
+    /// Localized label of the operation that redo would re-apply next.
+    #[must_use]
+    pub fn next_redo_label(&self) -> Option<String> {
+        self.history
+            .next_redo_meta()
+            .map(|meta| self.history_meta_label(&meta))
     }
 
     fn report_history_record_error(&mut self, error: &HistoryError) {
@@ -2077,7 +4573,6 @@ impl EditorModel {
 
     /// Current nested edit-batch depth (`0` when no batch is open).
     #[must_use]
-    #[allow(dead_code)] // Public tooling API; batch gestures are exercised by tests.
     pub fn history_batch_depth(&self) -> usize {
         self.history.batch_depth()
     }
@@ -2102,6 +4597,9 @@ impl EditorModel {
     /// or the reverted entry could not be restored (state and stack position
     /// are preserved in that case).
     pub fn undo(&mut self) -> Result<CommandMeta, HistoryError> {
+        if self.viewport_drag.is_some() {
+            self.cancel_viewport_drag();
+        }
         let mut history = std::mem::take(&mut self.history);
         let result = history.undo(self);
         self.history = history;
@@ -2142,6 +4640,9 @@ impl EditorModel {
     /// Returns [`HistoryError`] when there is nothing to redo, a batch is open,
     /// or re-applying failed (the entry stays on the redo stack).
     pub fn redo(&mut self) -> Result<CommandMeta, HistoryError> {
+        if self.viewport_drag.is_some() {
+            self.cancel_viewport_drag();
+        }
         let mut history = std::mem::take(&mut self.history);
         let result = history.redo(self);
         self.history = history;
@@ -2181,7 +4682,6 @@ impl EditorModel {
     ///
     /// Returns [`HistoryError`] for invalid/empty labels, exceeded nesting depth
     /// or exhausted command ids.
-    #[allow(dead_code)] // Public tooling API; composite UI gestures call this later.
     pub fn begin_history_batch(&mut self, label: impl Into<String>) -> Result<(), HistoryError> {
         let result = self.history.begin_batch(label);
         if let Err(error) = &result {
@@ -2202,7 +4702,6 @@ impl EditorModel {
     ///
     /// Returns [`HistoryError`] when no batch is open, the outermost group is
     /// empty, or the committed entry could not be recorded.
-    #[allow(dead_code)] // Public tooling API; composite UI gestures call this later.
     pub fn end_history_batch(&mut self) -> Result<CommandOutcome, HistoryError> {
         let mut history = std::mem::take(&mut self.history);
         let result = history.end_batch(self);
@@ -2235,7 +4734,6 @@ impl EditorModel {
     /// # Errors
     ///
     /// Returns [`HistoryError`] when no batch is open or a revert fails.
-    #[allow(dead_code)] // Public tooling API; composite UI gestures call this later.
     pub fn cancel_history_batch(&mut self) -> Result<(), HistoryError> {
         let mut history = std::mem::take(&mut self.history);
         let result = history.cancel_batch(self);
@@ -2265,30 +4763,50 @@ impl EditorModel {
 
     /// Reset graph, layout, viewport, and theme to the sample project (New).
     pub fn new_project(&mut self) {
-        let layout = default_layout();
-        match DockUiState::with_config_and_style(
-            layout,
-            DockUiConfig::default(),
-            dock_style(ThemeMode::Dark),
-        ) {
-            Ok(state) => self.dock = state,
-            Err(error) => self.log_error(lang::msg_with_error(
+        self.theme = ThemeMode::Dark;
+        self.workspace_layouts = Workspace::ALL.map(default_workspace_layout);
+        self.workspace_selections = [SceneSelection::None; 6];
+        self.workspace = Workspace::World;
+        self.bottom_collapsed = false;
+        self.selection = SceneSelection::None;
+        self.global_search.clear();
+        self.global_search_active = false;
+        self.viewport_tool = ViewportTool::Select;
+        self.transform_space = TransformSpace::World;
+        self.snap_enabled = false;
+        self.snap_step = 0.25;
+        self.world_sandbox = false;
+        self.viewport_drag = None;
+        self.hovered_object = None;
+        self.hover_query = None;
+        self.reveal_selection = false;
+        self.outliner_search.clear();
+        self.outliner_search_active = false;
+        self.outliner_layer_filter = None;
+        self.outliner_hidden.clear();
+        let layout = self.workspace_layouts[Workspace::World.index()].clone();
+        if let Err(error) = self.replace_dock_layout(layout) {
+            self.log_error(lang::msg_with_error(
                 self.lang,
                 self.lang.s().err_dock_reset,
-                &error.to_string(),
-            )),
+                &error,
+            ));
         }
-        self.theme = ThemeMode::Dark;
         self.viewport = ViewportState {
             applied: AppliedScene::with_defaults(self.lang),
             ..ViewportState::default()
         };
+        self.viewport.yaw = 0.72;
+        self.viewport.pitch = 0.40;
+        self.viewport.distance = 18.5;
+        self.viewport.target = [0.0, 1.3, 0.0];
         self.reset_sample_graph();
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
         self.location =
             LocationState::new(self.project_path.with_extension("location.native.json"));
         self.rigging = RiggingState::new();
+        self.rig_preview = None;
         self.console.clear();
         self.history.clear();
         self.log_info(lang::msg_new_project(self.lang));
@@ -3284,27 +5802,43 @@ impl EditorModel {
         }
     }
 
-    /// Open/focus a panel by enum variant (opening it in the focused leaf if closed).
+    /// Open/focus a panel by enum variant.
+    ///
+    /// Panels that belong to another workspace switch to their workspace first;
+    /// otherwise the panel is focused, or opened in the focused leaf if closed.
     pub fn focus_panel(&mut self, panel: Panel) {
         let id = panel.id();
-        let layout = self.dock.layout_mut();
         let title = panel.title(self.lang);
+        if self.bottom_collapsed
+            && Panel::BOTTOM_TABS.contains(&panel)
+            && self.workspace.has_bottom_strip()
+        {
+            self.toggle_bottom_panel();
+        }
+        if !self.dock.layout().is_open(id) {
+            let home = panel.home_workspace();
+            if self.workspace != home {
+                self.switch_workspace(home);
+            }
+        }
+        let lang = self.lang;
+        let layout = self.dock.layout_mut();
         if layout.is_open(id) {
             if let Err(error) = layout.focus_panel(id) {
                 self.log_warn(lang::msg_panel_error(
-                    self.lang,
-                    self.lang.s().err_panel_focus,
+                    lang,
+                    lang.s().err_panel_focus,
                     title,
                     &error.to_string(),
                 ));
             }
         } else {
             match layout.open_panel(id) {
-                Ok(()) => self.log_info(lang::msg_opened_panel(self.lang, title)),
+                Ok(()) => self.log_info(lang::msg_opened_panel(lang, title)),
                 Err(error) => {
                     self.log_error(lang::msg_panel_error(
-                        self.lang,
-                        self.lang.s().err_panel_open,
+                        lang,
+                        lang.s().err_panel_open,
                         title,
                         &error.to_string(),
                     ));
@@ -3368,8 +5902,15 @@ impl EditorModel {
         }
     }
 
-    /// Apply held WASD/arrow navigation keys to the viewport camera.
+    /// Apply held A/D and arrow navigation keys to the viewport camera.
+    ///
+    /// W/E/R/Q are reserved for viewport tool shortcuts and do not move the
+    /// camera; vertical orbit is driven by RMB drag.
     pub fn apply_navigation_keys(&mut self, snapshot: &threetone::input::InputSnapshot, dt: f32) {
+        if self.outliner_search_active || self.global_search_active || self.viewport_drag.is_some()
+        {
+            return;
+        }
         let down = |code: i32| snapshot.keys_down.contains(&code);
         let step = if dt.is_finite() && dt > 0.0 {
             dt.min(0.1)
@@ -3377,7 +5918,6 @@ impl EditorModel {
             1.0 / 60.0
         };
         let mut yaw_delta = 0.0_f32;
-        let mut pitch_delta = 0.0_f32;
         let mut pan_x = 0.0_f32;
         let mut pan_y = 0.0_f32;
         if down(KEY_A) {
@@ -3385,12 +5925,6 @@ impl EditorModel {
         }
         if down(KEY_D) {
             yaw_delta += 1.0;
-        }
-        if down(KEY_W) {
-            pitch_delta += 1.0;
-        }
-        if down(KEY_S) {
-            pitch_delta -= 1.0;
         }
         if down(KEY_LEFT) {
             pan_x -= 1.0;
@@ -3405,12 +5939,77 @@ impl EditorModel {
             pan_y += 1.0;
         }
         let speed = step * 120.0;
-        if yaw_delta != 0.0 || pitch_delta != 0.0 {
-            self.viewport.orbit(yaw_delta * speed, -pitch_delta * speed);
+        if yaw_delta != 0.0 {
+            self.viewport.orbit(yaw_delta * speed, 0.0);
         }
         if pan_x != 0.0 || pan_y != 0.0 {
             self.viewport.pan(pan_x * speed, pan_y * speed);
         }
+    }
+
+    fn edit_search_text(
+        query: &mut String,
+        snapshot: &threetone::input::InputSnapshot,
+    ) -> (bool, bool) {
+        let mut consumed = false;
+        let mut escape = false;
+        for code in &snapshot.keys_pressed {
+            match *code {
+                256 => {
+                    escape = true;
+                    consumed = true;
+                }
+                259 => {
+                    query.pop();
+                    consumed = true;
+                }
+                32 => {
+                    if query.chars().count() < 48 {
+                        query.push(' ');
+                    }
+                    consumed = true;
+                }
+                48..=57 => {
+                    if query.chars().count() < 48 {
+                        let digit = char::from_u32(*code as u32).unwrap_or('0');
+                        query.push(digit);
+                    }
+                    consumed = true;
+                }
+                65..=90 => {
+                    if query.chars().count() < 48 {
+                        let letter =
+                            char::from_u32(*code as u32).map_or('a', |ch| ch.to_ascii_lowercase());
+                        query.push(letter);
+                    }
+                    consumed = true;
+                }
+                _ => {}
+            }
+        }
+        (consumed, escape)
+    }
+
+    fn handle_global_search_keys(&mut self, snapshot: &threetone::input::InputSnapshot) -> bool {
+        if !self.global_search_active {
+            return false;
+        }
+        let (consumed, escape) = Self::edit_search_text(&mut self.global_search, snapshot);
+        if escape {
+            self.global_search_active = false;
+        }
+        consumed
+    }
+
+    fn handle_outliner_search_keys(&mut self, snapshot: &threetone::input::InputSnapshot) -> bool {
+        if !self.outliner_search_active {
+            return false;
+        }
+        let (consumed, escape) = Self::edit_search_text(&mut self.outliner_search, snapshot);
+        if escape {
+            self.outliner_search_active = false;
+        }
+        consumed
     }
 
     /// Handle keyboard shortcuts from an input snapshot.
@@ -3424,14 +6023,25 @@ impl EditorModel {
             .iter()
             .any(|code| *code == KEY_SHIFT_LEFT || *code == KEY_SHIFT_RIGHT);
         let pressed = |code: i32| snapshot.keys_pressed.contains(&code);
+        if ctrl && pressed(KEY_F) {
+            self.global_search_active = !self.global_search_active;
+            if self.global_search_active {
+                self.global_search.clear();
+                self.outliner_search_active = false;
+            }
+            return;
+        }
         if ctrl && pressed(KEY_S) {
             self.execute_command(EditorCommand::Save);
+            return;
         }
         if ctrl && pressed(KEY_L) {
             self.execute_command(EditorCommand::Open);
+            return;
         }
         if ctrl && pressed(KEY_N) {
             self.execute_command(EditorCommand::New);
+            return;
         }
         if ctrl && pressed(KEY_Z) {
             if shift {
@@ -3439,9 +6049,37 @@ impl EditorModel {
             } else {
                 let _ = self.undo();
             }
+            return;
         }
         if ctrl && pressed(KEY_Y) {
             let _ = self.redo();
+            return;
+        }
+        if self.handle_global_search_keys(snapshot) {
+            return;
+        }
+        if self.handle_outliner_search_keys(snapshot) {
+            return;
+        }
+        if !ctrl && self.viewport_drag.is_none() {
+            if pressed(KEY_Q) {
+                self.set_viewport_tool(ViewportTool::Select);
+            }
+            if pressed(KEY_W) {
+                self.set_viewport_tool(ViewportTool::Move);
+            }
+            if pressed(KEY_E) {
+                self.set_viewport_tool(ViewportTool::Rotate);
+            }
+            if pressed(KEY_R) {
+                self.set_viewport_tool(ViewportTool::Scale);
+            }
+            if pressed(KEY_L) {
+                self.toggle_transform_space();
+            }
+        }
+        if pressed(KEY_F) && !self.viewport_drag_active() {
+            self.focus_selected();
         }
         if pressed(KEY_F5) {
             let label = self.lang.s().report_validate;
@@ -3474,12 +6112,16 @@ impl EditorModel {
                 self.location_toggle_active();
             }
         }
-        if pressed(KEY_HOME) {
-            self.viewport.reset_camera();
-            self.log_info(lang::msg_viewport_camera_reset(self.lang));
+        if pressed(KEY_F7) {
+            self.focus_panel(Panel::Rigging);
+        }
+        if pressed(KEY_HOME) && !self.viewport_drag_active() {
+            self.reset_viewport_camera();
         }
         if pressed(KEY_ESCAPE) {
-            if matches!(
+            if self.viewport_drag.is_some() {
+                self.cancel_viewport_drag();
+            } else if matches!(
                 self.graph_interaction,
                 GraphInteraction::NodeDrag { .. }
                     | GraphInteraction::Marquee
@@ -3492,6 +6134,8 @@ impl EditorModel {
                     let _ = self.dock.cancel_drag();
                 }
                 self.status = self.lang.s().status_cancelled.to_string();
+            } else if self.history_batch_depth() > 0 {
+                let _ = self.cancel_history_batch();
             } else {
                 self.execute_command(EditorCommand::Quit);
             }
@@ -3509,6 +6153,9 @@ impl EditorModel {
 
     /// Toggle the 3D viewport location preview (generates a default scene if needed).
     pub fn location_toggle_active(&mut self) {
+        self.discard_viewport_drag();
+        self.hovered_object = None;
+        self.hover_query = None;
         let was_active = self.location.active;
         self.location.toggle_active();
         if self.location.active && !was_active {
@@ -3528,6 +6175,9 @@ impl EditorModel {
 
     /// Regenerate the current preset/seed.
     pub fn location_generate(&mut self) {
+        self.discard_viewport_drag();
+        self.hovered_object = None;
+        self.hover_query = None;
         let preset = self.location.preset;
         let seed = self.location.seed;
         let before = EditorSnapshot::Location(self.location_snapshot());
@@ -3537,6 +6187,7 @@ impl EditorModel {
                 if !self.record_edit_or_log(EditorEditKind::LocationGenerate, before, after) {
                     return;
                 }
+                self.sync_location_selection_after_scene_change();
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3552,6 +6203,9 @@ impl EditorModel {
 
     /// Cycle to the next location preset and regenerate.
     pub fn location_cycle_preset(&mut self) {
+        self.discard_viewport_drag();
+        self.hovered_object = None;
+        self.hover_query = None;
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.cycle_preset() {
             Ok(()) => {
@@ -3559,6 +6213,7 @@ impl EditorModel {
                 if !self.record_edit_or_log(EditorEditKind::LocationPreset, before, after) {
                     return;
                 }
+                self.sync_location_selection_after_scene_change();
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3574,6 +6229,9 @@ impl EditorModel {
 
     /// Nudge the location generator seed and regenerate.
     pub fn location_nudge_seed(&mut self, delta: i64) {
+        self.discard_viewport_drag();
+        self.hovered_object = None;
+        self.hover_query = None;
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.nudge_seed(delta) {
             Ok(()) => {
@@ -3581,6 +6239,7 @@ impl EditorModel {
                 if !self.record_edit_or_log(EditorEditKind::LocationSeed, before, after) {
                     return;
                 }
+                self.sync_location_selection_after_scene_change();
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3593,9 +6252,32 @@ impl EditorModel {
         }
     }
 
+    fn sync_location_selection_after_scene_change(&mut self) {
+        let had_selection = matches!(self.selection, SceneSelection::LocationObject(_));
+        if !had_selection && self.workspace != Workspace::Location {
+            return;
+        }
+        match self.location.scene() {
+            Some(scene) if !scene.objects.is_empty() => {
+                let index = self.location.selected.min(scene.objects.len() - 1);
+                self.location.selected = index;
+                self.selection = SceneSelection::LocationObject(index);
+            }
+            _ => {
+                self.location.selected = 0;
+                if had_selection || self.workspace == Workspace::Location {
+                    self.selection = SceneSelection::None;
+                }
+            }
+        }
+        self.workspace_selections[self.workspace.index()] = self.selection;
+    }
+
     /// Select the previous/next object of the location.
     pub fn location_select_step(&mut self, delta: i32) {
+        self.discard_viewport_drag();
         self.location.select_step(delta);
+        self.sync_location_selection_after_scene_change();
         if let Some(object) = self.location.selected_object() {
             let id = object.id.clone();
             let module = object.module.label_ru();
@@ -3610,6 +6292,7 @@ impl EditorModel {
 
     /// Edit one parameter of the selected location object (transactional).
     pub fn location_adjust_selected(&mut self, field: LocationParamField, value: f32) {
+        self.discard_viewport_drag();
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.adjust_selected(field, value) {
             Ok(()) => {
@@ -3650,6 +6333,9 @@ impl EditorModel {
 
     /// Load the native location scene from its JSON path.
     pub fn location_load(&mut self) {
+        self.discard_viewport_drag();
+        self.hovered_object = None;
+        self.hover_query = None;
         let path = self.location.path.clone();
         let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.load_from(&path) {
@@ -3658,6 +6344,7 @@ impl EditorModel {
                 if !self.record_edit_or_log(EditorEditKind::LocationLoad, before, after) {
                     return;
                 }
+                self.sync_location_selection_after_scene_change();
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3672,6 +6359,149 @@ impl EditorModel {
 
     // -- Rigging actions ----------------------------------------------------
 
+    /// Last built skinning preview on engine `SkeletonAsset`/`MeshAsset`.
+    #[must_use]
+    pub fn rigging_preview(&self) -> Option<&RigPreview> {
+        self.rig_preview.as_ref()
+    }
+
+    fn rigging_batch_label(&self, ru: &'static str, en: &'static str) -> &'static str {
+        match self.lang {
+            Lang::Ru => ru,
+            Lang::En => en,
+        }
+    }
+
+    fn build_rig_preview(&self, source: &RigPreviewSource) -> Result<RigPreview, RigPreviewError> {
+        match source {
+            RigPreviewSource::Synthetic => RigPreview::build_synthetic(&self.rigging),
+            RigPreviewSource::Native(path) => RigPreview::load_native(path, &self.rigging),
+        }
+    }
+
+    fn report_rig_preview_error(&mut self, error: &RigPreviewError, clear_preview: bool) {
+        if clear_preview {
+            self.rig_preview = None;
+        }
+        let text = lang::msg_rigging_preview_error(self.lang, &error.to_string());
+        self.rigging.last_message = text.clone();
+        self.rigging.last_ok = false;
+        self.log_error(&text);
+        self.status = text;
+    }
+
+    fn accept_rig_preview(&mut self, preview: RigPreview, loaded_native: Option<&Path>) {
+        let text = match loaded_native {
+            Some(path) => {
+                let path_text = path.display().to_string();
+                lang::msg_rigging_preview_native_loaded(self.lang, &path_text, preview.checksum())
+            }
+            None => {
+                lang::msg_rigging_preview_ok(self.lang, preview.source_label(), preview.checksum())
+            }
+        };
+        self.rigging.last_message = text.clone();
+        self.rigging.last_ok = true;
+        self.rig_preview = Some(preview);
+        self.log_info(&text);
+        self.status = text;
+    }
+
+    /// Rebuild the skinning preview from the currently selected source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigPreviewError`] when the edited skeleton/weights or the
+    /// selected native asset cannot be converted/skinned; the preview is
+    /// cleared and the localized error is logged/statused.
+    pub fn rigging_preview_build(&mut self) -> Result<(), RigPreviewError> {
+        let source = self.rigging.preview_source.clone();
+        match self.build_rig_preview(&source) {
+            Ok(preview) => {
+                self.accept_rig_preview(preview, None);
+                Ok(())
+            }
+            Err(error) => {
+                self.report_rig_preview_error(&error, true);
+                Err(error)
+            }
+        }
+    }
+
+    /// Switch the preview to the deterministic synthetic skeleton/mesh and
+    /// rebuild it. On failure the previous source and preview stay untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigPreviewError`] when the synthetic skeleton/mesh cannot be
+    /// validated or skinned.
+    pub fn rigging_use_synthetic_preview(&mut self) -> Result<(), RigPreviewError> {
+        let source = RigPreviewSource::Synthetic;
+        match self.build_rig_preview(&source) {
+            Ok(preview) => {
+                self.rigging.preview_source = source;
+                self.accept_rig_preview(preview, None);
+                Ok(())
+            }
+            Err(error) => {
+                self.report_rig_preview_error(&error, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Load a real native asset into the preview. On failure the previous
+    /// preview source and built preview remain unchanged; the error is logged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigPreviewError`] for I/O, parse, missing-skin, skeleton,
+    /// mesh, or skinning failures.
+    pub fn rigging_load_native_preview(&mut self, path: &Path) -> Result<(), RigPreviewError> {
+        let source = RigPreviewSource::Native(path.to_path_buf());
+        match self.build_rig_preview(&source) {
+            Ok(preview) => {
+                self.rigging.preview_source = source;
+                self.accept_rig_preview(preview, Some(path));
+                Ok(())
+            }
+            Err(error) => {
+                self.report_rig_preview_error(&error, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Validate the skeleton and skin weights, logging a localized status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when validation fails.
+    pub fn rigging_validate(&mut self) -> Result<(), RigError> {
+        match self.rigging.validate() {
+            Ok(()) => {
+                let text = lang::msg_rigging_validate_ok(
+                    self.lang,
+                    self.rigging.skeleton.len(),
+                    self.rigging.preview_count(),
+                );
+                self.rigging.last_message = text.clone();
+                self.rigging.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+                Ok(())
+            }
+            Err(error) => {
+                let text = lang::msg_rigging_error(self.lang, &error.to_string());
+                self.rigging.last_message = text.clone();
+                self.rigging.last_ok = false;
+                self.log_error(&text);
+                self.status = text;
+                Err(error)
+            }
+        }
+    }
+
     /// Add a joint to the rigging skeleton and record it in the edit history.
     ///
     /// # Errors
@@ -3679,7 +6509,6 @@ impl EditorModel {
     /// Returns [`RigError`] when the joint or hierarchy is invalid, a rigging
     /// limit is exceeded, or the history entry cannot be recorded (the rigging
     /// state is restored on failure).
-    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
     pub fn rigging_add_joint(&mut self, joint: Joint) -> Result<usize, RigError> {
         let before = self.rigging_snapshot();
         let index = self.rigging.skeleton.add_joint(joint)?;
@@ -3692,7 +6521,105 @@ impl EditorModel {
             EditorSnapshot::Rigging(after),
         )
         .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        self.rig_preview = None;
         Ok(index)
+    }
+
+    /// Add a deterministic child joint under the selected joint (or the last
+    /// joint when nothing is selected).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when the generated joint or hierarchy is invalid,
+    /// a limit is exceeded, or the history entry cannot be recorded.
+    pub fn rigging_add_child_joint(&mut self) -> Result<usize, RigError> {
+        let existing = self.rigging.skeleton.len();
+        let parent = if existing == 0 {
+            None
+        } else {
+            let selected = self
+                .rigging
+                .selected_joint
+                .filter(|index| *index < existing)
+                .unwrap_or(existing - 1);
+            Some(selected)
+        };
+        let name = format!("joint_{existing}");
+        let translation = if parent.is_some() {
+            [0.0, 0.6, 0.0]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let joint = Joint::new(name, parent, translation, [0.0, 0.0, 0.0, 1.0])?;
+        self.rigging_add_joint(joint)
+    }
+
+    /// Add a deterministic chain of joints as one atomic batch edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when a joint cannot be added/recorded; all edits
+    /// from the batch are reverted on failure.
+    pub fn rigging_add_chain_batch(&mut self) -> Result<usize, RigError> {
+        const CHAIN_LEN: usize = 3;
+        let label = self.rigging_batch_label("цепочка суставов", "joint chain");
+        self.begin_history_batch(label)
+            .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        let result = (|| -> Result<usize, RigError> {
+            let existing = self.rigging.skeleton.len();
+            let mut parent = if existing == 0 {
+                None
+            } else {
+                Some(
+                    self.rigging
+                        .selected_joint
+                        .filter(|index| *index < existing)
+                        .unwrap_or(existing - 1),
+                )
+            };
+            let mut last_index = 0usize;
+            for _ in 0..CHAIN_LEN {
+                let next_index = self.rigging.skeleton.len();
+                let name = format!("joint_{next_index}");
+                let translation = if parent.is_some() {
+                    [0.0, 0.6, 0.0]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let joint = Joint::new(name, parent, translation, [0.0, 0.0, 0.0, 1.0])?;
+                let index = self.rigging_add_joint(joint)?;
+                last_index = index;
+                parent = Some(index);
+            }
+            Ok(last_index)
+        })();
+        match result {
+            Ok(last_index) => match self.end_history_batch() {
+                Ok(_) => {
+                    let _ = self.rigging_select_joint(Some(last_index));
+                    let text = lang::msg_rigging_chain_added(self.lang, CHAIN_LEN);
+                    self.rigging.last_message = text.clone();
+                    self.rigging.last_ok = true;
+                    self.log_info(&text);
+                    self.status = text;
+                    self.rig_preview = None;
+                    Ok(CHAIN_LEN)
+                }
+                Err(error) => {
+                    let _ = self.cancel_history_batch();
+                    Err(RigError::HistoryFailed(error.to_string()))
+                }
+            },
+            Err(error) => {
+                let cancel = self.cancel_history_batch();
+                if let Err(cancel_error) = cancel {
+                    return Err(RigError::HistoryFailed(format!(
+                        "{error}; отмена группы: {cancel_error}"
+                    )));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Assign validated skin weights to a vertex (transactional undoable edit).
@@ -3701,7 +6628,6 @@ impl EditorModel {
     ///
     /// Returns [`RigError`] for invalid influences/weights/limits or when the
     /// history entry cannot be recorded (state is restored on failure).
-    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
     pub fn rigging_assign_weights(
         &mut self,
         vertex: usize,
@@ -3717,7 +6643,111 @@ impl EditorModel {
             EditorSnapshot::Rigging(after),
         )
         .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        self.rig_preview = None;
         Ok(())
+    }
+
+    /// Paint the weight of `joint` on `vertex` toward `amount` and record it.
+    /// Returns `true` when the stored weights actually changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] for invalid joint/amount/limits or when the
+    /// history entry cannot be recorded (state is restored on failure).
+    pub fn rigging_paint_weight(
+        &mut self,
+        vertex: usize,
+        joint: usize,
+        amount: f32,
+    ) -> Result<bool, RigError> {
+        let before = self.rigging_snapshot();
+        self.rigging.paint_weights(vertex, joint, amount, true)?;
+        let after = self.rigging_snapshot();
+        if before.weights == after.weights {
+            self.rigging.last_message = before.last_message;
+            self.rigging.last_ok = before.last_ok;
+            return Ok(false);
+        }
+        self.commit_edit(
+            EditorEditKind::RiggingWeights,
+            EditorSnapshot::Rigging(before),
+            EditorSnapshot::Rigging(after),
+        )
+        .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        self.rig_preview = None;
+        Ok(true)
+    }
+
+    /// Assign deterministic rigid auto-weights to the first preview vertices as
+    /// one atomic batch edit. Returns the number of assigned vertices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when the skeleton is empty, a limit is exceeded, or
+    /// the batch cannot be committed; all edits are reverted on failure.
+    pub fn rigging_auto_weights_batch(&mut self) -> Result<usize, RigError> {
+        let joint_count = self.rigging.skeleton.len();
+        if joint_count == 0 {
+            return Err(RigError::InvalidHierarchy);
+        }
+        if self.rigging.max_influences == 0 {
+            return Err(RigError::InvalidValue {
+                context: "max_influences",
+            });
+        }
+        let mut pending: Vec<(usize, Weight)> = Vec::new();
+        for vertex in 0..16usize {
+            let joint = if joint_count > 1 {
+                (vertex / 4) % joint_count
+            } else {
+                0
+            };
+            let desired = [Weight { joint, value: 1.0 }];
+            let current_matches = self.rigging.weights.get(vertex).is_some_and(|entry| {
+                entry.influences().len() == 1
+                    && entry.influences()[0].joint == joint
+                    && (entry.influences()[0].value - 1.0).abs() < 1e-6
+            });
+            if !current_matches {
+                pending.push((vertex, desired[0]));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let label = self.rigging_batch_label("авто-веса", "auto weights");
+        self.begin_history_batch(label)
+            .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        let mut assigned = 0usize;
+        for (vertex, weight) in pending {
+            match self.rigging_assign_weights(vertex, vec![weight], false) {
+                Ok(()) => assigned += 1,
+                Err(error) => {
+                    let cancel = self.cancel_history_batch();
+                    if let Err(cancel_error) = cancel {
+                        return Err(RigError::HistoryFailed(format!(
+                            "{error}; отмена группы: {cancel_error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        match self.end_history_batch() {
+            Ok(_) => {
+                let text = lang::msg_rigging_auto_weights(self.lang, assigned);
+                self.rigging.last_message = text.clone();
+                self.rigging.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+                self.rig_preview = None;
+                Ok(assigned)
+            }
+            Err(error) => {
+                let _ = self.cancel_history_batch();
+                Err(RigError::HistoryFailed(error.to_string()))
+            }
+        }
     }
 
     /// Normalize all skin weights; returns `true` when weights actually changed.
@@ -3726,7 +6756,6 @@ impl EditorModel {
     ///
     /// Returns [`RigError`] when the history entry cannot be recorded (the
     /// rigging state is restored on failure).
-    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
     pub fn rigging_normalize_weights(&mut self) -> Result<bool, RigError> {
         let before = self.rigging_snapshot();
         self.rigging.normalize_all();
@@ -3742,6 +6771,118 @@ impl EditorModel {
             EditorSnapshot::Rigging(after),
         )
         .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        self.rig_preview = None;
+        Ok(true)
+    }
+
+    /// Change the maximum skin influence limit as an undoable edit.
+    /// Returns `true` when the limit changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] for limits outside `1..=MAX_INFLUENCES` or when the
+    /// history entry cannot be recorded.
+    pub fn rigging_set_max_influences(&mut self, limit: usize) -> Result<bool, RigError> {
+        if self.rigging.max_influences == limit {
+            self.rigging.set_max_influences(limit)?;
+            return Ok(false);
+        }
+        let before = self.rigging_snapshot();
+        self.rigging.set_max_influences(limit)?;
+        let after = self.rigging_snapshot();
+        self.commit_edit(
+            EditorEditKind::RiggingMaxInfluences,
+            EditorSnapshot::Rigging(before),
+            EditorSnapshot::Rigging(after),
+        )
+        .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        self.rig_preview = None;
+        Ok(true)
+    }
+
+    /// Toggle joint limits on the selected rigging joint as an undoable edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when no joint is selected or the history entry
+    /// cannot be recorded.
+    pub fn rigging_toggle_selected_limits(&mut self) -> Result<bool, RigError> {
+        let Some(index) = self.rigging.selected_joint else {
+            return Err(RigError::InvalidValue {
+                context: "selected_joint",
+            });
+        };
+        let before = self.rigging_snapshot();
+        let mut after_state = before.clone();
+        let current = after_state
+            .skeleton
+            .joint(index)
+            .ok_or(RigError::IndexOutOfRange {
+                index,
+                limit: after_state.skeleton.len(),
+            })?
+            .clone();
+        let enabled = !current.limits_enabled();
+        let mut limits = current.limits;
+        limits.enabled = enabled;
+        if enabled
+            && is_zero_vec3(limits.min_euler)
+            && is_zero_vec3(limits.max_euler)
+            && is_zero_vec3(limits.min_trans)
+            && is_zero_vec3(limits.max_trans)
+        {
+            limits.min_euler = [-90.0, -90.0, -90.0];
+            limits.max_euler = [90.0, 90.0, 90.0];
+            limits.min_trans = [-1.0, -1.0, -1.0];
+            limits.max_trans = [1.0, 1.0, 1.0];
+        }
+        let joint_count = after_state.skeleton.len();
+        let joint = after_state
+            .skeleton
+            .joint_mut(index)
+            .ok_or(RigError::IndexOutOfRange {
+                index,
+                limit: joint_count,
+            })?;
+        joint.set_limits(limits)?;
+        after_state.last_message = lang::msg_rigging_limits_toggled(self.lang, index, enabled);
+        after_state.last_ok = true;
+        self.commit_edit_execute(
+            EditorEditKind::RiggingLimits,
+            EditorSnapshot::Rigging(before),
+            EditorSnapshot::Rigging(after_state),
+        )
+        .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        self.rig_preview = None;
+        Ok(true)
+    }
+
+    /// Remove all stored weights from one vertex as an undoable edit.
+    /// Returns `true` when the vertex had weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when the history entry cannot be recorded (state is
+    /// restored on failure).
+    pub fn rigging_clear_vertex_weights(&mut self, vertex: usize) -> Result<bool, RigError> {
+        let before = self.rigging_snapshot();
+        let Some(_) = self.rigging.weights.remove(vertex) else {
+            return Ok(false);
+        };
+        self.rigging.last_message = if self.rigging.weights.is_empty() {
+            "риггинг: все веса очищены".to_owned()
+        } else {
+            format!("риггинг: веса вершины {vertex} очищены")
+        };
+        self.rigging.last_ok = true;
+        let after = self.rigging_snapshot();
+        self.commit_edit(
+            EditorEditKind::RiggingWeights,
+            EditorSnapshot::Rigging(before),
+            EditorSnapshot::Rigging(after),
+        )
+        .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        self.rig_preview = None;
         Ok(true)
     }
 
@@ -3751,9 +6892,25 @@ impl EditorModel {
     ///
     /// Returns [`RigError::IndexOutOfRange`] when the joint index is out of
     /// bounds.
-    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
     pub fn rigging_select_joint(&mut self, index: Option<usize>) -> Result<(), RigError> {
         self.rigging.select_joint(index)
+    }
+
+    /// Select a preview vertex for assign/paint operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError::IndexOutOfRange`] when the vertex index exceeds the
+    /// weighted-vertex limit.
+    pub fn rigging_select_vertex(&mut self, vertex: usize) -> Result<(), RigError> {
+        if vertex >= crate::rigging::MAX_WEIGHTED_VERTICES {
+            return Err(RigError::IndexOutOfRange {
+                index: vertex,
+                limit: crate::rigging::MAX_WEIGHTED_VERTICES,
+            });
+        }
+        self.rigging.vertex = vertex;
+        Ok(())
     }
 
     // -- Content actions ----------------------------------------------------
@@ -3881,26 +7038,20 @@ impl EditorModel {
                 lang::msg_sample_graph_from_example(lang)
             }
             BuiltinAsset::DockLayout => {
-                match DockUiState::with_config_and_style(
-                    default_layout(),
-                    DockUiConfig::default(),
-                    dock_style(self.theme),
-                ) {
-                    Ok(state) => self.dock = state,
-                    Err(error) => {
-                        let message = lang::msg_with_error(
-                            lang,
-                            lang.s().err_dock_preset,
-                            &error.to_string(),
-                        );
-                        self.log_error(&message);
-                        return ApplyOutcome {
-                            applied: false,
-                            message,
-                        };
-                    }
+                let workspace = self.workspace;
+                let layout = default_workspace_layout(workspace);
+                self.workspace_layouts = Workspace::ALL.map(default_workspace_layout);
+                self.bottom_collapsed = false;
+                if let Err(error) = self.replace_dock_layout(layout.clone()) {
+                    let message =
+                        lang::msg_with_error(lang, lang.s().err_dock_preset, error.as_str());
+                    self.log_error(&message);
+                    return ApplyOutcome {
+                        applied: false,
+                        message,
+                    };
                 }
-                self.dock.set_style(dock_style(self.theme));
+                self.workspace_layouts[workspace.index()] = layout;
                 lang::msg_dock_layout_reset(lang)
             }
         };
@@ -3981,12 +7132,33 @@ impl EditorModel {
             "theme",
             JsonValue::string(self.theme.as_str()),
         )?;
+        insert_json(
+            lang,
+            &mut root,
+            "workspace",
+            JsonValue::string(self.workspace.id()),
+        )?;
+        insert_json(
+            lang,
+            &mut root,
+            "bottom_collapsed",
+            JsonValue::Bool(self.bottom_collapsed),
+        )?;
         let dock = self
             .dock
             .layout()
             .to_json()
             .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
         insert_json(lang, &mut root, "dock", dock)?;
+        let mut workspaces = JsonValue::object();
+        for workspace in Workspace::ALL {
+            let layout = self.workspace_layout(workspace);
+            let value = layout
+                .to_json()
+                .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+            insert_json(lang, &mut workspaces, workspace.id(), value)?;
+        }
+        insert_json(lang, &mut root, "workspaces", workspaces)?;
         insert_json(lang, &mut root, "graph", self.graph_to_json()?)?;
         insert_json(lang, &mut root, "viewport", self.viewport_to_json()?)?;
         Ok(root)
@@ -4138,7 +7310,7 @@ impl EditorModel {
         check_keys_optional(
             root,
             &["schema", "theme", "dock", "graph", "viewport"],
-            &["language"],
+            &["language", "workspace", "bottom_collapsed", "workspaces"],
             "project",
             error_lang,
         )?;
@@ -4165,12 +7337,45 @@ impl EditorModel {
             )?,
             lang,
         )?;
+        let workspace = match root.get("workspace") {
+            Some(value) => {
+                let text = json_str(value, "project.workspace", lang)?;
+                Workspace::parse_for(text, lang)?
+            }
+            None => Workspace::World,
+        };
+        let bottom_collapsed = match root.get("bottom_collapsed") {
+            Some(value) => json_bool(value, "project.bottom_collapsed", lang)?,
+            None => false,
+        };
         let dock_value = require_field(root, "dock", "project", error_lang)?;
         let dock_layout = DockLayout::from_json(dock_value)
             .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
         dock_layout
             .validate()
             .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+        let mut workspace_layouts = Workspace::ALL.map(default_workspace_layout);
+        let mut active_in_map = false;
+        if let Some(value) = root.get("workspaces") {
+            let Some(entries) = value.as_object() else {
+                return Err(lang::msg_json_expected_object(lang, "project.workspaces"));
+            };
+            for (key, entry) in entries {
+                let parsed_workspace = Workspace::parse_for(key, lang)?;
+                let layout = DockLayout::from_json(entry)
+                    .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+                layout
+                    .validate()
+                    .map_err(|error| lang::msg_dock_layout_context(lang, &error.to_string()))?;
+                if parsed_workspace == workspace {
+                    active_in_map = true;
+                }
+                workspace_layouts[parsed_workspace.index()] = layout;
+            }
+        }
+        if !active_in_map {
+            workspace_layouts[workspace.index()] = dock_layout.clone();
+        }
         let (graph, node_data) =
             parse_graph(require_field(root, "graph", "project", error_lang)?, lang)?;
         let viewport = parse_viewport(
@@ -4187,6 +7392,9 @@ impl EditorModel {
             lang,
             theme,
             dock,
+            workspace,
+            workspace_layouts,
+            bottom_collapsed,
             graph,
             node_data,
             viewport,
@@ -4197,8 +7405,29 @@ impl EditorModel {
     pub fn apply_project(&mut self, loaded: LoadedProject) {
         self.lang = loaded.lang;
         self.theme = loaded.theme;
+        self.workspace = loaded.workspace;
+        self.workspace_layouts = loaded.workspace_layouts;
+        self.workspace_selections = [SceneSelection::None; 6];
+        self.bottom_collapsed = loaded.bottom_collapsed;
         self.dock = loaded.dock;
         self.dock.set_style(dock_style(self.theme));
+        self.selection = SceneSelection::None;
+        self.normalize_selection_for_workspace(self.workspace);
+        self.viewport_tool = ViewportTool::Select;
+        self.transform_space = TransformSpace::World;
+        self.snap_enabled = false;
+        self.snap_step = 0.25;
+        self.world_sandbox = false;
+        self.viewport_drag = None;
+        self.hovered_object = None;
+        self.hover_query = None;
+        self.reveal_selection = false;
+        self.outliner_search.clear();
+        self.outliner_search_active = false;
+        self.outliner_layer_filter = None;
+        self.outliner_hidden.clear();
+        self.global_search.clear();
+        self.global_search_active = false;
         self.graph = loaded.graph;
         self.node_data = loaded.node_data;
         self.viewport = loaded.viewport;
@@ -4209,6 +7438,7 @@ impl EditorModel {
         }
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
+        self.rig_preview = None;
         self.history.clear();
         self.status = self.lang.s().status_ready.to_string();
         self.console.clamp_scroll(0);
@@ -4257,6 +7487,12 @@ pub struct LoadedProject {
     pub theme: ThemeMode,
     /// Rebuilt dock state with theme style.
     pub dock: DockUiState,
+    /// Active workspace persisted in the project.
+    pub workspace: Workspace,
+    /// Full stored layout per workspace.
+    pub workspace_layouts: [DockLayout; 6],
+    /// Whether the bottom strip was collapsed when saved.
+    pub bottom_collapsed: bool,
     /// Rebuilt node editor.
     pub graph: NodeEditor,
     /// Rebuilt node metadata.
@@ -4278,6 +7514,9 @@ const KEY_N: i32 = 78;
 const KEY_Y: i32 = 89;
 const KEY_Z: i32 = 90;
 const KEY_W: i32 = 87;
+const KEY_Q: i32 = 81;
+const KEY_E: i32 = 69;
+const KEY_R: i32 = 82;
 const KEY_A: i32 = 65;
 const KEY_D: i32 = 68;
 const KEY_LEFT: i32 = 263;
@@ -4286,10 +7525,393 @@ const KEY_UP: i32 = 265;
 const KEY_DOWN: i32 = 264;
 const KEY_DELETE: i32 = 261;
 const KEY_HOME: i32 = 268;
+const KEY_F: i32 = 70;
 const KEY_F5: i32 = 294;
 const KEY_F6: i32 = 295;
+const KEY_F7: i32 = 296;
 const KEY_1: i32 = 49;
 const KEY_7: i32 = 55;
+
+const SPLIT_OUT_WORLD: [bool; 1] = [false];
+const SPLIT_ROOT: [bool; 0] = [];
+const SPLIT_SECOND_WORLD: [bool; 2] = [false, true];
+const SPLIT_SECOND_RIGHT: [bool; 1] = [true];
+const SPLIT_RIGHT_VERTICAL: [bool; 2] = [true, true];
+const SPLIT_CONSOLE_VERTICAL: [bool; 1] = [false];
+
+fn find_split_ratio(
+    layout: &DockLayout,
+    viewport: Rect,
+    dir: SplitDir,
+    candidates: &[&[bool]],
+) -> Option<(Vec<bool>, f32)> {
+    let handles = layout.splitter_handles(viewport).ok()?;
+    for candidate in candidates {
+        if let Some(handle) = handles
+            .iter()
+            .find(|handle| handle.dir == dir && handle.path.as_slice() == *candidate)
+        {
+            return Some((handle.path.clone(), handle.ratio));
+        }
+    }
+    None
+}
+
+fn set_layout_ratio(layout: &mut DockLayout, path: &[bool], ratio: f32) {
+    if !ratio.is_finite() {
+        return;
+    }
+    let clamped = ratio.clamp(0.1, 0.9);
+    let _ = layout.set_split_ratio(path, clamped);
+}
+
+fn clamp_floating_panels(layout: &mut DockLayout, viewport: Rect) {
+    let floating: Vec<(PanelId, Rect)> = layout
+        .floating()
+        .iter()
+        .map(|entry| (entry.panel, entry.rect))
+        .collect();
+    for (panel, rect) in floating {
+        let max_width = viewport.width().max(1.0);
+        let max_height = viewport.height().max(1.0);
+        let min_width = 120.0_f32.min(max_width);
+        let min_height = 100.0_f32.min(max_height);
+        let width = if rect.width().is_finite() {
+            rect.width().clamp(min_width, max_width)
+        } else {
+            min_width
+        };
+        let height = if rect.height().is_finite() {
+            rect.height().clamp(min_height, max_height)
+        } else {
+            min_height
+        };
+        let min_x = viewport.min.x;
+        let min_y = viewport.min.y;
+        let max_x = (viewport.max.x - width).max(min_x);
+        let max_y = (viewport.max.y - height).max(min_y);
+        let x = if rect.min.x.is_finite() {
+            rect.min.x.clamp(min_x, max_x)
+        } else {
+            min_x
+        };
+        let y = if rect.min.y.is_finite() {
+            rect.min.y.clamp(min_y, max_y)
+        } else {
+            min_y
+        };
+        if let Ok(clamped) = Rect::new(Vec2::new(x, y), Vec2::new(x + width, y + height)) {
+            let _ = layout.set_floating_rect(panel, clamped);
+        }
+    }
+}
+
+fn clamp_workspace_layout(layout: &mut DockLayout, workspace: Workspace, viewport: Rect) {
+    let width = viewport.width();
+    let height = viewport.height();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < 320.0
+        || height < 240.0
+        || layout.is_empty()
+    {
+        return;
+    }
+    clamp_floating_panels(layout, viewport);
+    let scale = (width / 1024.0).clamp(0.45, 1.0);
+    let scale_y = (height / 640.0).clamp(0.5, 1.0);
+    let wide_scale = |extra: f32| scale.max(1.0 + extra);
+
+    // Bottom tool dock height for World/Nodes (vertical root split).
+    if matches!(workspace, Workspace::World | Workspace::Nodes) {
+        if let Some((path, ratio)) =
+            find_split_ratio(layout, viewport, SplitDir::Vertical, &[&SPLIT_ROOT])
+        {
+            let bottom = (1.0 - ratio).clamp(0.0, 1.0) * height;
+            let min_bottom = 120.0_f32.min(height * 0.45);
+            let max_bottom = (height * 0.34)
+                .clamp(min_bottom, 190.0)
+                .min((height - 80.0).max(min_bottom));
+            let bottom = bottom.clamp(min_bottom, max_bottom);
+            let top_ratio = ((height - bottom) / height).clamp(0.1, 0.9);
+            set_layout_ratio(layout, &path, top_ratio);
+        }
+    }
+
+    match workspace {
+        Workspace::World | Workspace::Location | Workspace::Rigging => {
+            let out_candidates: [&[bool]; 2] = [&SPLIT_OUT_WORLD, &SPLIT_ROOT];
+            let second_candidates: [&[bool]; 2] = [&SPLIT_SECOND_WORLD, &SPLIT_SECOND_RIGHT];
+            let Some((out_path, r_out)) =
+                find_split_ratio(layout, viewport, SplitDir::Horizontal, &out_candidates)
+            else {
+                return;
+            };
+            let Some((second_path, r_second)) =
+                find_split_ratio(layout, viewport, SplitDir::Horizontal, &second_candidates)
+            else {
+                return;
+            };
+            let out_w = (r_out * width).clamp(1.0, width - 1.0);
+            let remaining = (width - out_w).max(1.0);
+            let center_w = (r_second * remaining).clamp(1.0, remaining - 1.0);
+            let side_w = (remaining - center_w).max(1.0);
+            let (min_out, max_out, min_side, max_side, min_center) =
+                if workspace == Workspace::Rigging {
+                    (
+                        180.0 * scale,
+                        230.0 * wide_scale(0.0),
+                        330.0 * scale,
+                        460.0 * wide_scale(0.0),
+                        width * 0.42,
+                    )
+                } else {
+                    (
+                        190.0 * scale,
+                        250.0 * wide_scale(0.0),
+                        250.0 * scale,
+                        330.0 * wide_scale(0.0),
+                        width * 0.55,
+                    )
+                };
+            let max_out_eff = max_out
+                .max(min_out)
+                .min((width * 0.35).max(min_out.min(width * 0.25)));
+            let mut out_w = out_w.clamp(min_out.min(width * 0.25), max_out_eff);
+            let min_side_eff = min_side.min(width * 0.4);
+            let max_side_eff = max_side
+                .max(min_side_eff)
+                .min((width * 0.45).max(min_side_eff));
+            let mut side_w = side_w.clamp(min_side_eff, max_side_eff);
+            let budget = (width - min_center).max(2.0);
+            if out_w + side_w > budget {
+                let over = out_w + side_w - budget;
+                let side_floor = min_side_eff.min(budget * 0.5);
+                let shrink_side = over.min((side_w - side_floor).max(0.0));
+                side_w -= shrink_side;
+                let remaining_over = (out_w + side_w - budget).max(0.0);
+                if remaining_over > 0.0 {
+                    out_w = (out_w - remaining_over).max((budget - side_w).max(1.0));
+                }
+            }
+            let center_w = (width - out_w - side_w).max(1.0);
+            let r1 = (out_w / width).clamp(0.1, 0.9);
+            let second_region = (width - out_w).max(1.0);
+            let r2 = (center_w / second_region).clamp(0.1, 0.9);
+            set_layout_ratio(layout, &out_path, r1);
+            set_layout_ratio(layout, &second_path, r2);
+
+            if workspace == Workspace::Location {
+                if let Some((path, ratio)) = find_split_ratio(
+                    layout,
+                    viewport,
+                    SplitDir::Vertical,
+                    &[&SPLIT_RIGHT_VERTICAL],
+                ) {
+                    let min_panel = 130.0_f32.min(height * 0.3);
+                    if height >= min_panel * 2.0 {
+                        let min_ratio = min_panel / height;
+                        let ratio = ratio.clamp(min_ratio, 1.0 - min_ratio);
+                        set_layout_ratio(layout, &path, ratio);
+                    }
+                }
+            }
+        }
+        Workspace::Nodes => {
+            let candidates: [&[bool]; 2] = [&SPLIT_OUT_WORLD, &SPLIT_ROOT];
+            if let Some((path, ratio)) =
+                find_split_ratio(layout, viewport, SplitDir::Horizontal, &candidates)
+            {
+                let side = ((1.0 - ratio).clamp(0.0, 1.0) * width).clamp(1.0, width - 1.0);
+                let min_side = 250.0 * scale;
+                let max_side = 330.0 * wide_scale((width - 1280.0).max(0.0) / 5000.0);
+                let min_main = width * 0.55;
+                let max_side_allowed = (width - min_main).max(min_side.min(width * 0.3));
+                let min_side_eff = min_side.min(max_side_allowed);
+                let max_side_eff = max_side.max(min_side_eff).min(max_side_allowed);
+                let side = side.clamp(min_side_eff, max_side_eff);
+                let r = ((width - side) / width).clamp(0.1, 0.9);
+                set_layout_ratio(layout, &path, r);
+            }
+        }
+        Workspace::Assets | Workspace::Diagnostics => {
+            if let Some((path, ratio)) =
+                find_split_ratio(layout, viewport, SplitDir::Horizontal, &[&SPLIT_ROOT])
+            {
+                let side = ((1.0 - ratio).clamp(0.0, 1.0) * width).clamp(1.0, width - 1.0);
+                let min_side = (if width < 1100.0 { 260.0 } else { 280.0 }) * scale.max(1.0 / 1.1);
+                let max_side = if width < 1100.0 { 300.0 } else { 330.0 }
+                    * wide_scale((width - 1280.0).max(0.0) / 6000.0);
+                let min_main = width * 0.60;
+                let max_side_allowed = (width - min_main).max(min_side.min(width * 0.3));
+                let min_side_eff = min_side.min(max_side_allowed);
+                let max_side_eff = max_side.max(min_side_eff).min(max_side_allowed);
+                let side = side.clamp(min_side_eff, max_side_eff);
+                let r = ((width - side) / width).clamp(0.1, 0.9);
+                set_layout_ratio(layout, &path, r);
+            }
+            if workspace == Workspace::Diagnostics {
+                if let Some((path, ratio)) = find_split_ratio(
+                    layout,
+                    viewport,
+                    SplitDir::Vertical,
+                    &[&SPLIT_CONSOLE_VERTICAL],
+                ) {
+                    let profiler = (1.0 - ratio).clamp(0.0, 1.0) * height;
+                    let min_profiler = (140.0 * scale_y).min(height * 0.35);
+                    let max_profiler = (height * 0.45).max(min_profiler);
+                    let profiler = profiler.clamp(min_profiler, max_profiler);
+                    let r = ((height - profiler) / height).clamp(0.1, 0.9);
+                    set_layout_ratio(layout, &path, r);
+                }
+            }
+        }
+    }
+}
+
+fn push_search_result(
+    results: &mut Vec<GlobalSearchResult>,
+    query: &str,
+    category: &'static str,
+    label: String,
+    detail: String,
+    action: SearchAction,
+) {
+    if results.len() >= MAX_GLOBAL_SEARCH_RESULTS {
+        return;
+    }
+    let query = query.trim().to_lowercase();
+    if !query.is_empty()
+        && !label.to_lowercase().contains(&query)
+        && !detail.to_lowercase().contains(&query)
+        && !action_search_text(action).contains(&query)
+    {
+        return;
+    }
+    results.push(GlobalSearchResult {
+        category,
+        label,
+        detail,
+        action,
+    });
+}
+
+fn action_search_text(action: SearchAction) -> String {
+    match action {
+        SearchAction::SwitchWorkspace(workspace) => workspace.id().to_string(),
+        SearchAction::Command(command) => format!("{command:?}").to_lowercase(),
+        SearchAction::FocusPanel(panel) => panel.persisted_name().to_string(),
+        SearchAction::SelectSandbox(selection) => format!("sandbox {selection:?}").to_lowercase(),
+        SearchAction::SelectLocationObject(index) => format!("location object {index}"),
+        SearchAction::SelectGraphNode(id) => format!("graph node {}", id.get()),
+        SearchAction::SelectContent(index) => format!("content asset {index}"),
+        SearchAction::SelectSkeletonJoint(index) => format!("rig joint {index}"),
+    }
+}
+
+/// Whether every component is exactly positive or negative zero.
+///
+/// This preserves IEEE `== 0.0` semantics (including `-0.0`) without triggering
+/// strict floating-point comparison lints on arrays.
+fn is_zero_vec3(values: [f32; 3]) -> bool {
+    values
+        .iter()
+        .all(|value| matches!(value.to_bits(), 0 | 0x8000_0000))
+}
+
+fn quaternion_euler_degrees(quaternion: threetone::math::Quaternion) -> [f32; 3] {
+    if !quaternion.is_finite() {
+        return [0.0, 0.0, 0.0];
+    }
+    let length = (quaternion.x * quaternion.x
+        + quaternion.y * quaternion.y
+        + quaternion.z * quaternion.z
+        + quaternion.w * quaternion.w)
+        .sqrt();
+    if !length.is_finite() || length <= f32::EPSILON {
+        return [0.0, 0.0, 0.0];
+    }
+    let x_axis = quaternion.x / length;
+    let y_axis = quaternion.y / length;
+    let z_axis = quaternion.z / length;
+    let w_axis = quaternion.w / length;
+    let sin_pitch = (2.0 * (w_axis * x_axis - y_axis * z_axis)).clamp(-1.0, 1.0);
+    let pitch = sin_pitch.asin();
+    let yaw = (2.0 * (w_axis * y_axis + x_axis * z_axis))
+        .atan2(1.0 - 2.0 * (x_axis * x_axis + y_axis * y_axis));
+    let roll = (2.0 * (w_axis * z_axis + x_axis * y_axis))
+        .atan2(1.0 - 2.0 * (x_axis * x_axis + z_axis * z_axis));
+    let out = [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()];
+    if out.iter().all(|value| value.is_finite()) {
+        out
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+fn wrap_degrees(mut degrees: f32) -> f32 {
+    if !degrees.is_finite() {
+        return 0.0;
+    }
+    degrees = (degrees + 180.0).rem_euclid(360.0) - 180.0;
+    if degrees <= -180.0 {
+        degrees += 360.0;
+    }
+    degrees
+}
+
+fn quaternion_from_euler_degrees(euler: [f32; 3]) -> Option<threetone::math::Quaternion> {
+    if euler.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let [pitch_deg, yaw_deg, roll_deg] = euler;
+    let (sp, cp) = (pitch_deg * 0.5).to_radians().sin_cos();
+    let (sy, cy) = (yaw_deg * 0.5).to_radians().sin_cos();
+    let (sr, cr) = (roll_deg * 0.5).to_radians().sin_cos();
+    // Rotor order matching `quaternion_euler_degrees`: qy * qx * qz.
+    let qx = threetone::math::Quaternion {
+        x: sp,
+        y: 0.0,
+        z: 0.0,
+        w: cp,
+    };
+    let qy = threetone::math::Quaternion {
+        x: 0.0,
+        y: sy,
+        z: 0.0,
+        w: cy,
+    };
+    let qz = threetone::math::Quaternion {
+        x: 0.0,
+        y: 0.0,
+        z: sr,
+        w: cr,
+    };
+    let q = quaternion_mul(qy, quaternion_mul(qx, qz));
+    let length = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+    if !length.is_finite() || length <= f32::EPSILON {
+        return None;
+    }
+    let out = threetone::math::Quaternion {
+        x: q.x / length,
+        y: q.y / length,
+        z: q.z / length,
+        w: q.w / length,
+    };
+    out.is_finite().then_some(out)
+}
+
+fn quaternion_mul(
+    a: threetone::math::Quaternion,
+    b: threetone::math::Quaternion,
+) -> threetone::math::Quaternion {
+    threetone::math::Quaternion {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
 
 fn insert_json(
     lang: Lang,
@@ -5387,9 +9009,10 @@ mod tests {
     #[test]
     fn dock_panel_switching_and_panel_hit_testing() {
         let mut model = model();
-        let viewport = Rect::new(Vec2::new(0.0, 36.0), Vec2::new(1280.0, 776.0)).unwrap();
+        let viewport = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1280.0, 778.0)).unwrap();
         let placements = model.dock.layout().layout(viewport).unwrap();
-        assert_eq!(placements.len(), 5);
+        // Model workbench: Outliner | Viewport | Inspector + bottom tab leaf.
+        assert_eq!(placements.len(), 4);
         let mut seen = Vec::new();
         for placement in &placements {
             let center = placement.rect.center();
@@ -5397,21 +9020,34 @@ mod tests {
                 seen.push(hit.panel);
             }
         }
+        assert!(seen.contains(&Panel::Outliner));
         assert!(seen.contains(&Panel::Viewport));
-        assert!(seen.contains(&Panel::NodeGraph));
         assert!(seen.contains(&Panel::Inspector));
+        assert!(!seen.contains(&Panel::NodeGraph));
+        for panel in Panel::BOTTOM_TABS {
+            assert!(model.dock.layout().is_open(panel.id()));
+        }
         // Tab bar click is not treated as content.
         let first = placements.first().unwrap();
         let tab_point = Vec2::new(first.rect.min.x + 5.0, first.rect.min.y + 4.0);
         assert!(panel_at_point(model.dock.layout(), viewport, tab_point).is_none());
-        // Close and reopen a panel; focus another panel.
+        // Close and reopen a panel; focus another panel in the same workspace.
         model.close_panel(Panel::Console);
         assert!(!model.dock.layout().is_open(Panel::Console.id()));
         model.focus_panel(Panel::Console);
         assert!(model.dock.layout().is_open(Panel::Console.id()));
+        // Panels living in another workspace switch workspaces first.
         model.focus_panel(Panel::NodeGraph);
+        assert_eq!(model.workspace, Workspace::Nodes);
         assert_eq!(model.dock.layout().focused(), Some(Panel::NodeGraph.id()));
-        // Dock pointer events: activate/close through DockUiState.
+        model.focus_panel(Panel::Location);
+        assert_eq!(model.workspace, Workspace::Location);
+        assert_eq!(model.dock.layout().focused(), Some(Panel::Location.id()));
+        model.focus_panel(Panel::Rigging);
+        assert_eq!(model.workspace, Workspace::Rigging);
+        assert_eq!(model.dock.layout().focused(), Some(Panel::Rigging.id()));
+        // Dock pointer events: activate through DockUiState in Model workspace.
+        assert!(model.switch_workspace(Workspace::World));
         let tab_rects = model.dock.tab_rects(viewport).unwrap();
         let viewport_tab = tab_rects
             .iter()
@@ -5429,6 +9065,845 @@ mod tests {
         assert_eq!(model.dock.layout().focused(), Some(Panel::Viewport.id()));
         assert!(before.is_some());
         assert!(model.dock.layout().validate().is_ok());
+    }
+
+    #[test]
+    fn workspace_layouts_are_three_column_workbench_and_preserve_state() {
+        let mut model = model();
+        let viewport = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1280.0, 778.0)).unwrap();
+        let placements = model.dock.layout().layout(viewport).unwrap();
+        assert_eq!(placements.len(), 4);
+        let leaf_rect = |panel: Panel| -> Rect {
+            placements
+                .iter()
+                .find(|placement| {
+                    panel_from_id(placement.panel) == Some(panel)
+                        || placement.tabs.contains(&panel.id())
+                })
+                .map(|placement| placement.rect)
+                .unwrap()
+        };
+        let outliner = leaf_rect(Panel::Outliner);
+        let viewport_leaf = leaf_rect(Panel::Viewport);
+        let inspector = leaf_rect(Panel::Inspector);
+        let bottom = leaf_rect(Panel::Content);
+        assert!(viewport_leaf.width() >= 1280.0 * 0.55);
+        assert!(viewport_leaf.width() > outliner.width() * 2.0);
+        assert!(viewport_leaf.width() > inspector.width());
+        assert!(outliner.max.x <= viewport_leaf.min.x + 0.01);
+        assert!(viewport_leaf.max.x <= inspector.min.x + 0.01);
+        assert!(viewport_leaf.max.y <= bottom.min.y + 0.01);
+        assert!(bottom.height() >= 140.0 && bottom.height() <= 220.0);
+        for panel in [Panel::NodeGraph, Panel::Location, Panel::Rigging] {
+            assert!(!model.dock.layout().is_open(panel.id()));
+        }
+        for panel in Panel::BOTTOM_TABS {
+            assert!(model.dock.layout().is_open(panel.id()));
+        }
+
+        // 1024x640 logical window: top bar 30 px, status bar 22 px.
+        let small = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1024.0, 618.0)).unwrap();
+        let placements_small = model.dock.layout().layout(small).unwrap();
+        let viewport_small = placements_small
+            .iter()
+            .find(|placement| panel_from_id(placement.panel) == Some(Panel::Viewport))
+            .map(|placement| placement.rect)
+            .unwrap();
+        assert!(viewport_small.width() >= 1024.0 * 0.55);
+        assert!(small.contains_rect(viewport_small));
+        let bottom_small = placements_small
+            .iter()
+            .find(|placement| placement.tabs.contains(&Panel::Content.id()))
+            .map(|placement| placement.rect)
+            .unwrap();
+        assert!(bottom_small.height() >= 110.0);
+        assert!(small.contains_rect(bottom_small));
+
+        // Nodes workspace: Node Graph + Inspector + bottom Console strip.
+        assert!(model.switch_workspace(Workspace::Nodes));
+        assert!(model.dock.layout().is_open(Panel::NodeGraph.id()));
+        assert!(model.dock.layout().is_open(Panel::Inspector.id()));
+        assert!(!model.dock.layout().is_open(Panel::Viewport.id()));
+        for panel in Panel::BOTTOM_TABS {
+            assert!(model.dock.layout().is_open(panel.id()));
+        }
+        assert_eq!(model.dock.layout().focused(), Some(Panel::NodeGraph.id()));
+
+        // Modifications in one workspace survive a switch away and back.
+        assert!(model.switch_workspace(Workspace::World));
+        model.close_panel(Panel::Profiler);
+        assert!(!model.dock.layout().is_open(Panel::Profiler.id()));
+        assert!(model.switch_workspace(Workspace::Nodes));
+        assert!(model.switch_workspace(Workspace::World));
+        assert!(!model.dock.layout().is_open(Panel::Profiler.id()));
+
+        // Location workspace: Outliner + Viewport + Inspector/Location.
+        assert!(model.switch_workspace(Workspace::Location));
+        assert!(model.dock.layout().is_open(Panel::Outliner.id()));
+        assert!(model.dock.layout().is_open(Panel::Viewport.id()));
+        assert!(model.dock.layout().is_open(Panel::Inspector.id()));
+        assert!(model.dock.layout().is_open(Panel::Location.id()));
+        for panel in Panel::BOTTOM_TABS {
+            assert!(!model.dock.layout().is_open(panel.id()));
+        }
+        assert!(!model.has_bottom_strip_control());
+        assert!(!model.toggle_bottom_panel());
+        assert!(matches!(model.selection, SceneSelection::LocationObject(_)));
+
+        // Rigging workspace: Outliner/skeleton + Viewport + Rigging.
+        assert!(model.switch_workspace(Workspace::Rigging));
+        assert!(model.dock.layout().is_open(Panel::Outliner.id()));
+        assert!(model.dock.layout().is_open(Panel::Viewport.id()));
+        assert!(model.dock.layout().is_open(Panel::Rigging.id()));
+
+        // Collapsible bottom strip in Model workspace.
+        assert!(model.switch_workspace(Workspace::World));
+        assert!(model.has_bottom_strip_control());
+        assert!(model.toggle_bottom_panel());
+        assert!(model.bottom_collapsed);
+        for panel in Panel::BOTTOM_TABS {
+            assert!(!model.dock.layout().is_open(panel.id()));
+        }
+        let collapsed_viewport = model
+            .dock
+            .layout()
+            .layout(viewport)
+            .unwrap()
+            .into_iter()
+            .find(|placement| panel_from_id(placement.panel) == Some(Panel::Viewport))
+            .map(|placement| placement.rect)
+            .unwrap();
+        assert!(collapsed_viewport.height() > viewport_leaf.height());
+        assert!(model.toggle_bottom_panel());
+        assert!(!model.bottom_collapsed);
+        assert!(!model.dock.layout().is_open(Panel::Profiler.id()));
+        for panel in [Panel::Content, Panel::Console, Panel::TimelineLog] {
+            assert!(model.dock.layout().is_open(panel.id()));
+        }
+        assert_eq!(model.dock.layout().focused(), Some(Panel::Viewport.id()));
+
+        // Focusing a bottom panel while collapsed expands the strip first.
+        assert!(model.toggle_bottom_panel());
+        model.focus_panel(Panel::Console);
+        assert!(!model.bottom_collapsed);
+        assert_eq!(model.dock.layout().focused(), Some(Panel::Console.id()));
+    }
+
+    #[test]
+    fn outliner_entries_are_contextual_grouped_filtered_and_synced() {
+        let mut model = model();
+        let rus = model.outliner_entries(Lang::Ru);
+        assert_eq!(
+            rus.first().map(|entry| entry.kind),
+            Some(OutlinerEntryKind::Group)
+        );
+        for kind in [
+            OutlinerEntryKind::SandboxObject,
+            OutlinerEntryKind::SandboxCamera,
+            OutlinerEntryKind::SandboxLight,
+        ] {
+            assert!(rus.iter().any(|entry| entry.kind == kind));
+        }
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::SandboxCamera));
+        assert_eq!(model.selection, SceneSelection::SandboxCamera);
+        let camera_entries = model.outliner_entries(Lang::Ru);
+        assert!(camera_entries
+            .iter()
+            .find(|entry| entry.kind == OutlinerEntryKind::SandboxCamera)
+            .is_some_and(|entry| entry.selected));
+        let camera_transform = model.selection_transform().unwrap();
+        assert!(camera_transform
+            .position
+            .iter()
+            .all(|value| value.is_finite()));
+        assert_eq!(camera_transform.position, model.viewport.eye());
+        assert!(model
+            .selection_title(Lang::Ru)
+            .is_some_and(|title| title.contains("Камера")));
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::SandboxObject));
+        let object_entries = model.outliner_entries(Lang::En);
+        assert!(object_entries
+            .iter()
+            .any(|entry| entry.kind == OutlinerEntryKind::SandboxObject && entry.selected));
+        let object_transform = model.selection_transform().unwrap();
+        assert!(object_transform
+            .position
+            .iter()
+            .all(|value| value.is_finite()));
+        assert!(object_transform.scale.iter().all(|value| *value > 0.0));
+
+        // Location workspace: NativeScene objects grouped by layers.
+        assert!(model.switch_workspace(Workspace::Location));
+        let scene_count = model.location.object_count();
+        assert!(scene_count >= 100);
+        let entries = model.outliner_entries(Lang::Ru);
+        let group_count = entries
+            .iter()
+            .filter(|entry| entry.kind == OutlinerEntryKind::Group)
+            .count();
+        let item_count = entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, OutlinerEntryKind::LocationObject(_)))
+            .count();
+        assert_eq!(item_count, scene_count);
+        assert!(group_count >= 2 && group_count <= SceneLayer::ALL.len());
+        let initial_selected = model.location.selected;
+        assert!(entries.iter().any(|entry| {
+            entry.kind == OutlinerEntryKind::LocationObject(initial_selected) && entry.selected
+        }));
+
+        // Layer filter cycles through all layers and back to "all".
+        for _ in 0..=SceneLayer::ALL.len() {
+            model.cycle_outliner_layer_filter();
+            let filtered = model.outliner_entries(Lang::Ru);
+            if let Some(layer) = model.outliner_layer_filter {
+                let scene = model.location.scene().unwrap();
+                for entry in filtered
+                    .iter()
+                    .filter(|entry| matches!(entry.kind, OutlinerEntryKind::LocationObject(_)))
+                {
+                    if let OutlinerEntryKind::LocationObject(index) = entry.kind {
+                        assert_eq!(scene.objects[index].layer, layer);
+                    }
+                }
+            }
+        }
+        assert!(model.outliner_layer_filter.is_none());
+        assert_eq!(
+            model
+                .outliner_entries(Lang::Ru)
+                .iter()
+                .filter(|entry| matches!(entry.kind, OutlinerEntryKind::LocationObject(_)))
+                .count(),
+            scene_count
+        );
+
+        // Text search filters by id/module/material and can return empty.
+        let target_id = model.location.scene().unwrap().objects[7].id.clone();
+        model.outliner_search = target_id.clone();
+        let found = model.outliner_entries(Lang::Ru);
+        assert!(found
+            .iter()
+            .any(|entry| entry.kind == OutlinerEntryKind::LocationObject(7)));
+        assert!(found
+            .iter()
+            .filter(|entry| matches!(entry.kind, OutlinerEntryKind::LocationObject(_)))
+            .all(|entry| entry.label == target_id));
+        model.outliner_search = "zzz_missing_object".to_string();
+        assert!(model.outliner_entries(Lang::Ru).is_empty());
+        model.outliner_search.clear();
+
+        // Selecting a row syncs location.selected and the shared selection.
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::LocationObject(5)));
+        assert_eq!(model.location.selected, 5);
+        assert_eq!(model.selection, SceneSelection::LocationObject(5));
+        let selected_entries = model.outliner_entries(Lang::Ru);
+        assert!(selected_entries
+            .iter()
+            .find(|entry| entry.kind == OutlinerEntryKind::LocationObject(5))
+            .is_some_and(|entry| entry.selected));
+        assert!(selected_entries
+            .iter()
+            .any(|entry| entry.has_material || entry.has_collider));
+        let transform = model.selection_transform().unwrap();
+        assert!(transform.position.iter().all(|value| value.is_finite()));
+        assert!(transform.rotation_deg.iter().all(|value| value.is_finite()));
+        let id_five_expected = model.location.scene().unwrap().objects[5].id.clone();
+        assert_eq!(
+            model.selection_title(Lang::Ru).as_deref(),
+            Some(id_five_expected.as_str())
+        );
+
+        // Step navigation and visibility toggles stay in sync with the Outliner.
+        model.location_select_step(1);
+        assert_eq!(model.location.selected, 6);
+        assert_eq!(model.selection, SceneSelection::LocationObject(6));
+        let id_five = model.location.scene().unwrap().objects[5].id.clone();
+        assert!(model.toggle_outliner_visibility(5));
+        assert!(model.outliner_hidden.contains(&id_five));
+        assert!(model
+            .outliner_entries(Lang::Ru)
+            .iter()
+            .find(|entry| entry.kind == OutlinerEntryKind::LocationObject(5))
+            .is_some_and(|entry| entry.hidden));
+        assert!(model.toggle_outliner_visibility(5));
+        assert!(!model.outliner_hidden.contains(&id_five));
+
+        // Typed search input (English locale) and navigation suppression.
+        model.set_language(Lang::En);
+        assert!(model.switch_workspace(Workspace::World));
+        model.clear_outliner_search();
+        model.outliner_search_active = true;
+        let typed = snapshot_with([
+            InputEvent::Key {
+                code: 67,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: 85,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: 66,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: 69,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        let yaw_before = model.viewport.yaw;
+        model.apply_navigation_keys(&typed, 1.0 / 60.0);
+        assert_eq!(model.viewport.yaw, yaw_before);
+        model.handle_shortcuts(&typed);
+        assert_eq!(model.outliner_search, "cube");
+        assert!(model.outliner_search_active);
+        assert!(model
+            .outliner_entries(Lang::En)
+            .iter()
+            .any(|entry| entry.kind == OutlinerEntryKind::SandboxObject));
+        let backspace = snapshot_with([InputEvent::Key {
+            code: 259,
+            state: ButtonState::Pressed,
+        }]);
+        model.handle_shortcuts(&backspace);
+        assert_eq!(model.outliner_search, "cub");
+        let escape = snapshot_with([InputEvent::Key {
+            code: 256,
+            state: ButtonState::Pressed,
+        }]);
+        model.handle_shortcuts(&escape);
+        assert!(!model.outliner_search_active);
+        assert!(!model.quit);
+        model.clear_outliner_search();
+
+        // Rigging workspace: skeleton hierarchy rows with joint selection sync.
+        assert!(model.switch_workspace(Workspace::Rigging));
+        let initial_joint_entries = model.outliner_entries(Lang::Ru);
+        let skeleton_group = initial_joint_entries
+            .iter()
+            .find(|entry| entry.kind == OutlinerEntryKind::Group)
+            .unwrap();
+        assert!(!skeleton_group.detail.contains("1 суставов"));
+        assert!(skeleton_group.detail.contains("суставов: 1"));
+        model.rigging_add_child_joint().unwrap();
+        let joint_count = model.rigging.skeleton.len();
+        let joint_entries = model.outliner_entries(Lang::En);
+        assert!(joint_entries
+            .iter()
+            .any(|entry| entry.kind == OutlinerEntryKind::Group));
+        assert_eq!(
+            joint_entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, OutlinerEntryKind::SkeletonJoint(_)))
+                .count(),
+            joint_count
+        );
+        assert!(!model.activate_outliner_entry(OutlinerEntryKind::SkeletonJoint(0)));
+        assert_eq!(model.rigging.selected_joint, Some(0));
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::SkeletonJoint(1)));
+        assert_eq!(model.rigging.selected_joint, Some(1));
+
+        // Nodes workspace: graph nodes list and selection sync.
+        assert!(model.switch_workspace(Workspace::Nodes));
+        let node_entries = model.outliner_entries(Lang::Ru);
+        let graph_items: Vec<OutlinerEntryKind> = node_entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, OutlinerEntryKind::GraphNode(_)))
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(graph_items.len(), model.node_data.len());
+        let first_node = *model.node_data.keys().next().unwrap();
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::GraphNode(first_node)));
+        assert!(model.graph.selected_nodes().contains(&first_node));
+        assert_eq!(model.selection, SceneSelection::None);
+    }
+
+    #[test]
+    fn workspace_descriptors_cover_real_contexts_and_extensible_hosts() {
+        use crate::model::{DocumentKind, HostViewKind, WorkspaceContext, WorkspaceDescriptor};
+        let expected: [(
+            Workspace,
+            WorkspaceContext,
+            DocumentKind,
+            HostViewKind,
+            Panel,
+            bool,
+        ); 6] = [
+            (
+                Workspace::World,
+                WorkspaceContext::World,
+                DocumentKind::World,
+                HostViewKind::WorldViewport,
+                Panel::Viewport,
+                true,
+            ),
+            (
+                Workspace::Nodes,
+                WorkspaceContext::Graph,
+                DocumentKind::Graph,
+                HostViewKind::GraphCanvas,
+                Panel::NodeGraph,
+                true,
+            ),
+            (
+                Workspace::Location,
+                WorkspaceContext::Location,
+                DocumentKind::LocationScene,
+                HostViewKind::LocationViewport,
+                Panel::Viewport,
+                false,
+            ),
+            (
+                Workspace::Rigging,
+                WorkspaceContext::Rigging,
+                DocumentKind::Rig,
+                HostViewKind::RiggingViewport,
+                Panel::Rigging,
+                false,
+            ),
+            (
+                Workspace::Assets,
+                WorkspaceContext::Assets,
+                DocumentKind::ContentLibrary,
+                HostViewKind::AssetBrowser,
+                Panel::Content,
+                false,
+            ),
+            (
+                Workspace::Diagnostics,
+                WorkspaceContext::Diagnostics,
+                DocumentKind::Diagnostics,
+                HostViewKind::DiagnosticView,
+                Panel::Console,
+                false,
+            ),
+        ];
+        assert_eq!(Workspace::ALL.len(), expected.len());
+        for (workspace, context, document, host, panel, bottom) in expected {
+            let descriptor: WorkspaceDescriptor = workspace.descriptor();
+            assert_eq!(descriptor.context, context);
+            assert_eq!(descriptor.document, document);
+            assert_eq!(descriptor.host_view, host);
+            assert_eq!(descriptor.default_panel, panel);
+            assert_eq!(descriptor.bottom_tool_dock, bottom);
+            assert_eq!(workspace.context(), context);
+            assert_eq!(workspace.document_kind(), document);
+            assert_eq!(workspace.host_view(), host);
+            assert!(!workspace.label(Lang::Ru).is_empty());
+            assert!(!workspace.label(Lang::En).is_empty());
+            assert!(!workspace.tooltip(Lang::Ru).is_empty());
+            assert!(!workspace.tooltip(Lang::En).is_empty());
+            assert_eq!(
+                Workspace::parse_for(workspace.id(), Lang::Ru).unwrap(),
+                workspace
+            );
+        }
+        assert_eq!(
+            Workspace::parse_for("model", Lang::Ru).unwrap(),
+            Workspace::World
+        );
+        assert_eq!(Workspace::World.label(Lang::Ru), "Мир");
+        assert_eq!(Workspace::Assets.label(Lang::Ru), "Ассеты");
+        assert_eq!(Workspace::Diagnostics.label(Lang::En), "Diagnostics");
+
+        let mut model = model();
+        let window = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1280.0, 778.0)).unwrap();
+        assert!(model.switch_workspace(Workspace::Assets));
+        assert_eq!(model.dock.layout().focused(), Some(Panel::Content.id()));
+        assert!(model.dock.layout().is_open(Panel::Content.id()));
+        assert!(model.dock.layout().is_open(Panel::Inspector.id()));
+        for panel in [Panel::Console, Panel::Profiler, Panel::TimelineLog] {
+            assert!(!model.dock.layout().is_open(panel.id()));
+        }
+        let assets = model.dock.layout().layout(window).unwrap();
+        let content_rect = assets
+            .iter()
+            .find(|placement| panel_from_id(placement.panel) == Some(Panel::Content))
+            .map(|placement| placement.rect)
+            .unwrap();
+        assert!(content_rect.width() >= 1280.0 * 0.65);
+
+        assert!(model.switch_workspace(Workspace::Diagnostics));
+        assert_eq!(model.dock.layout().focused(), Some(Panel::Console.id()));
+        assert!(model.dock.layout().is_open(Panel::Console.id()));
+        assert!(model.dock.layout().is_open(Panel::Profiler.id()));
+        assert!(model.dock.layout().is_open(Panel::Inspector.id()));
+        assert!(!model.dock.layout().is_open(Panel::Viewport.id()));
+    }
+
+    #[test]
+    fn workspace_switching_preserves_selection_context_and_global_search() {
+        let mut model = model();
+        // Select sandbox object in World.
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::SandboxObject));
+        assert_eq!(model.selection, SceneSelection::SandboxObject);
+        // Select content asset (persists across workspaces).
+        let cube_index = model
+            .content
+            .items
+            .iter()
+            .position(|item| item.builtin == Some(BuiltinAsset::CubeMesh))
+            .unwrap();
+        model.select_content(Some(cube_index));
+        // Location selection.
+        assert!(model.switch_workspace(Workspace::Location));
+        assert!(matches!(model.selection, SceneSelection::LocationObject(_)));
+        assert!(model.select_scene_selection(SceneSelection::LocationObject(5)));
+        assert_eq!(model.location.selected, 5);
+        // Nodes selection.
+        assert!(model.switch_workspace(Workspace::Nodes));
+        let node = *model.node_data.keys().next().unwrap();
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::GraphNode(node)));
+        assert!(model.graph.selected_nodes().contains(&node));
+        // Rigging joint selection.
+        assert!(model.switch_workspace(Workspace::Rigging));
+        let added_joint = model.rigging_add_child_joint().unwrap();
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::SkeletonJoint(added_joint)));
+        assert_eq!(model.rigging.selected_joint, Some(added_joint));
+        // Assets uses the persistent content selection.
+        assert!(model.switch_workspace(Workspace::Assets));
+        assert_eq!(model.content.selected, Some(cube_index));
+        // Returning restores each workspace's context.
+        assert!(model.switch_workspace(Workspace::World));
+        assert_eq!(model.selection, SceneSelection::SandboxObject);
+        assert!(model.switch_workspace(Workspace::Location));
+        assert_eq!(model.selection, SceneSelection::LocationObject(5));
+        assert_eq!(model.location.selected, 5);
+        assert!(model.switch_workspace(Workspace::Nodes));
+        assert!(model.graph.selected_nodes().contains(&node));
+        assert!(model.switch_workspace(Workspace::Rigging));
+        assert_eq!(model.rigging.selected_joint, Some(added_joint));
+
+        // Global search covers workspaces, commands, content, scene, nodes, joints.
+        model.set_language(Lang::En);
+        model.global_search.clear();
+        let all = model.global_search_results(Lang::En);
+        assert_eq!(all.len(), MAX_GLOBAL_SEARCH_RESULTS);
+        assert!(all
+            .iter()
+            .any(|result| result.action == SearchAction::SwitchWorkspace(Workspace::Assets)));
+        assert!(all
+            .iter()
+            .any(|result| result.action == SearchAction::Command(EditorCommand::Save)));
+        assert!(all
+            .iter()
+            .all(|result| !result.label.is_empty() && !result.category.is_empty()));
+
+        model.global_search = "Cube".to_string();
+        let cube_results = model.global_search_results(Lang::En);
+        let cube_action = cube_results
+            .iter()
+            .find(|result| result.action == SearchAction::SelectContent(cube_index))
+            .map(|result| result.action)
+            .unwrap();
+        assert!(model.activate_search_action(cube_action));
+        assert_eq!(model.workspace, Workspace::Assets);
+        assert_eq!(model.content.selected, Some(cube_index));
+
+        model.global_search = "camera".to_string();
+        let camera_results = model.global_search_results(Lang::En);
+        let camera_action = camera_results
+            .iter()
+            .find(|result| {
+                result.action == SearchAction::SelectSandbox(SceneSelection::SandboxCamera)
+            })
+            .map(|result| result.action)
+            .unwrap();
+        assert!(model.activate_search_action(camera_action));
+        assert_eq!(model.workspace, Workspace::World);
+        assert_eq!(model.selection, SceneSelection::SandboxCamera);
+
+        let object_id = model.location.scene().unwrap().objects[7].id.clone();
+        model.global_search = object_id.clone();
+        let location_results = model.global_search_results(Lang::Ru);
+        let location_action = location_results
+            .iter()
+            .find(|result| result.action == SearchAction::SelectLocationObject(7))
+            .map(|result| result.action)
+            .unwrap();
+        assert!(model.activate_search_action(location_action));
+        assert_eq!(model.workspace, Workspace::Location);
+        assert_eq!(model.selection, SceneSelection::LocationObject(7));
+        assert_eq!(model.location.selected, 7);
+
+        model.set_language(Lang::En);
+        model.global_search = "joint_".to_string();
+        let joint_results = model.global_search_results(Lang::En);
+        let joint_action = joint_results
+            .iter()
+            .find(|result| result.action == SearchAction::SelectSkeletonJoint(added_joint))
+            .map(|result| result.action)
+            .unwrap();
+        assert!(model.activate_search_action(joint_action));
+        assert_eq!(model.workspace, Workspace::Rigging);
+        assert_eq!(model.rigging.selected_joint, Some(added_joint));
+
+        model.global_search = "diagnostics".to_string();
+        let diag_results = model.global_search_results(Lang::En);
+        assert!(diag_results.iter().any(|result| {
+            result.action == SearchAction::SwitchWorkspace(Workspace::Diagnostics)
+        }));
+        model.global_search = "nothing_matches_this".to_string();
+        assert!(model.global_search_results(Lang::En).is_empty());
+
+        // Ctrl+F toggles the search palette; typing and Escape work.
+        model.global_search.clear();
+        let ctrl_f = snapshot_with([
+            InputEvent::Key {
+                code: KEY_CTRL_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: 70,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        model.handle_shortcuts(&ctrl_f);
+        assert!(model.global_search_active);
+        let typed = snapshot_with([
+            InputEvent::Key {
+                code: 67,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: 79,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: 78,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        let yaw_before = model.viewport.yaw;
+        model.apply_navigation_keys(&typed, 1.0 / 60.0);
+        assert_eq!(model.viewport.yaw, yaw_before);
+        model.handle_shortcuts(&typed);
+        assert_eq!(model.global_search, "con");
+        let escape = snapshot_with([InputEvent::Key {
+            code: KEY_ESCAPE,
+            state: ButtonState::Pressed,
+        }]);
+        model.handle_shortcuts(&escape);
+        assert!(!model.global_search_active);
+        assert!(!model.quit);
+    }
+
+    #[test]
+    fn resize_clamps_all_workspace_layouts_to_viewport_minimums() {
+        fn assert_positive_inside(layout: &DockLayout, viewport: Rect) {
+            let placements = layout.layout(viewport).unwrap();
+            assert!(!placements.is_empty());
+            for (index, placement) in placements.iter().enumerate() {
+                let rect = placement.rect;
+                assert!(rect.width() > 0.0 && rect.height() > 0.0);
+                assert!(
+                    viewport.contains_rect(rect),
+                    "{rect:?} outside {viewport:?}"
+                );
+                for other in placements.iter().skip(index + 1) {
+                    let overlap = rect.intersection(other.rect);
+                    assert!(
+                        overlap.map_or(true, |hit| { hit.width() <= 0.01 || hit.height() <= 0.01 })
+                    );
+                }
+            }
+        }
+        fn leaf_rect(layout: &DockLayout, viewport: Rect, panel: Panel) -> Rect {
+            layout
+                .layout(viewport)
+                .unwrap()
+                .into_iter()
+                .find(|placement| {
+                    panel_from_id(placement.panel) == Some(panel)
+                        || placement.tabs.contains(&panel.id())
+                })
+                .map(|placement| placement.rect)
+                .expect("panel leaf")
+        }
+        let mut model = model();
+        let large = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1280.0, 778.0)).unwrap();
+        model.fit_layouts_for_viewport(large);
+        for workspace in Workspace::ALL {
+            let _ = model.switch_workspace(workspace);
+            assert_eq!(model.workspace, workspace);
+            assert_positive_inside(model.dock.layout(), large);
+        }
+        // World/Location minima at 1280x800.
+        assert!(model.switch_workspace(Workspace::World));
+        let outliner = leaf_rect(model.dock.layout(), large, Panel::Outliner);
+        let viewport = leaf_rect(model.dock.layout(), large, Panel::Viewport);
+        let inspector = leaf_rect(model.dock.layout(), large, Panel::Inspector);
+        let bottom = leaf_rect(model.dock.layout(), large, Panel::Content);
+        assert!(outliner.width() >= 200.0 && outliner.width() <= 260.0);
+        assert!(inspector.width() >= 280.0 && inspector.width() <= 340.0);
+        assert!(viewport.width() >= 1280.0 * 0.55);
+        assert!(bottom.height() >= 150.0 && bottom.height() <= 200.0);
+
+        // Simulate live resize 1280x800 -> 1024x640 and verify all contexts.
+        let small = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1024.0, 618.0)).unwrap();
+        model.fit_layouts_for_viewport(small);
+        for workspace in Workspace::ALL {
+            let _ = model.switch_workspace(workspace);
+            assert_eq!(model.workspace, workspace);
+            let layout = model.dock.layout();
+            assert_positive_inside(layout, small);
+            match workspace {
+                Workspace::World | Workspace::Location => {
+                    let outliner = leaf_rect(layout, small, Panel::Outliner);
+                    let viewport = leaf_rect(layout, small, Panel::Viewport);
+                    let inspector = leaf_rect(layout, small, Panel::Inspector);
+                    assert!(outliner.width() >= 185.0, "outliner {}", outliner.width());
+                    assert!(
+                        viewport.width() >= 1024.0 * 0.55 - 0.01,
+                        "viewport {}",
+                        viewport.width()
+                    );
+                    assert!(
+                        inspector.width() >= 245.0 && inspector.width() <= 310.0,
+                        "inspector {}",
+                        inspector.width()
+                    );
+                    if workspace == Workspace::World {
+                        let bottom = leaf_rect(layout, small, Panel::Content);
+                        assert!(bottom.height() >= 120.0);
+                    } else {
+                        let location = leaf_rect(layout, small, Panel::Location);
+                        assert!(location.height() >= 120.0);
+                        assert!(inspector.height() >= 120.0);
+                    }
+                }
+                Workspace::Nodes => {
+                    let graph = leaf_rect(layout, small, Panel::NodeGraph);
+                    let inspector = leaf_rect(layout, small, Panel::Inspector);
+                    let bottom = leaf_rect(layout, small, Panel::Content);
+                    assert!(graph.width() >= 1024.0 * 0.55 - 0.01);
+                    assert!(inspector.width() >= 245.0 && inspector.width() <= 310.0);
+                    assert!(bottom.height() >= 120.0);
+                }
+                Workspace::Rigging => {
+                    let outliner = leaf_rect(layout, small, Panel::Outliner);
+                    let viewport = leaf_rect(layout, small, Panel::Viewport);
+                    let rigging = leaf_rect(layout, small, Panel::Rigging);
+                    assert!(outliner.width() >= 175.0);
+                    assert!(viewport.width() >= 440.0);
+                    assert!(rigging.width() >= 325.0);
+                }
+                Workspace::Assets => {
+                    let content = leaf_rect(layout, small, Panel::Content);
+                    let inspector = leaf_rect(layout, small, Panel::Inspector);
+                    assert!(content.width() >= 1024.0 * 0.60 - 0.01);
+                    assert!(inspector.width() >= 255.0 && inspector.width() <= 310.0);
+                }
+                Workspace::Diagnostics => {
+                    let console = leaf_rect(layout, small, Panel::Console);
+                    let profiler = leaf_rect(layout, small, Panel::Profiler);
+                    let inspector = leaf_rect(layout, small, Panel::Inspector);
+                    assert!(console.width() >= 1024.0 * 0.60 - 0.01);
+                    assert!(profiler.height() >= 130.0);
+                    assert!(inspector.width() >= 255.0 && inspector.width() <= 310.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn location_workspace_auto_preview_and_repeat_selection_are_consistent() {
+        let mut model = model();
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::SandboxObject));
+        // Repeated activation of the same entity is a no-op (no duplicate log).
+        assert!(!model.activate_outliner_entry(OutlinerEntryKind::SandboxObject));
+        assert!(!model.location.active);
+        assert!(model.switch_workspace(Workspace::Location));
+        assert!(model.location.active);
+        assert!(matches!(model.selection, SceneSelection::LocationObject(_)));
+        assert!(model.location.object_count() >= 100);
+        assert!(model.activate_outliner_entry(OutlinerEntryKind::LocationObject(5)));
+        assert_eq!(model.location.selected, 5);
+        assert!(!model.activate_outliner_entry(OutlinerEntryKind::LocationObject(5)));
+        assert!(model.switch_workspace(Workspace::World));
+        assert!(!model.location.active);
+        assert_eq!(model.selection, SceneSelection::SandboxObject);
+        assert!(model.switch_workspace(Workspace::Location));
+        assert!(model.location.active);
+        assert_eq!(model.selection, SceneSelection::LocationObject(5));
+        for workspace in [
+            Workspace::Nodes,
+            Workspace::Rigging,
+            Workspace::Assets,
+            Workspace::Diagnostics,
+        ] {
+            let _ = model.switch_workspace(workspace);
+            assert!(!model.location.active);
+        }
+        let _ = model.switch_workspace(Workspace::Location);
+        assert!(model.location.active);
+    }
+
+    #[test]
+    fn workspace_layouts_and_collapsed_flag_persist_in_project_json() {
+        let guard = TempDirGuard::new("workspaces");
+        let path = guard.path.join("рабочие_пространства.json");
+        let mut model = EditorModel::new(path.clone(), None);
+        assert!(model.switch_workspace(Workspace::Nodes));
+        model.close_panel(Panel::Profiler);
+        assert!(!model.dock.layout().is_open(Panel::Profiler.id()));
+        assert!(model.switch_workspace(Workspace::World));
+        assert!(model.toggle_bottom_panel());
+        assert!(model.bottom_collapsed);
+        let text = model.project_json_string().unwrap();
+        let parsed = json::parse(&text).unwrap();
+        let loaded = EditorModel::parse_project_json(&parsed).unwrap();
+        let mut loaded_model = EditorModel::new(guard.path.join("other.json"), None);
+        loaded_model.apply_project(loaded);
+        assert_eq!(loaded_model.workspace, Workspace::World);
+        assert!(loaded_model.bottom_collapsed);
+        assert_eq!(loaded_model.project_json_string().unwrap(), text);
+        assert_eq!(
+            loaded_model.dock.layout().to_json_str().unwrap(),
+            model.dock.layout().to_json_str().unwrap()
+        );
+        assert!(!loaded_model
+            .workspace_layout(Workspace::Nodes)
+            .is_open(Panel::Profiler.id()));
+        assert!(loaded_model.toggle_bottom_panel());
+        assert!(!loaded_model.bottom_collapsed);
+        for panel in Panel::BOTTOM_TABS {
+            assert!(loaded_model.dock.layout().is_open(panel.id()));
+        }
+        assert!(loaded_model
+            .workspace_layout(Workspace::World)
+            .is_open(Panel::Profiler.id()));
+
+        // Legacy projects without workspace fields load into the Model workspace.
+        let mut legacy = json::parse(&text).unwrap();
+        if let JsonValue::Object(entries) = &mut legacy {
+            entries.retain(|(key, _)| {
+                key != "workspace" && key != "workspaces" && key != "bottom_collapsed"
+            });
+        }
+        let legacy_loaded = EditorModel::parse_project_json(&legacy).unwrap();
+        assert_eq!(legacy_loaded.workspace, Workspace::World);
+        assert!(!legacy_loaded.bottom_collapsed);
+        assert_eq!(
+            legacy_loaded.dock.layout().to_json_str().unwrap(),
+            model.dock.layout().to_json_str().unwrap()
+        );
+
+        // Unknown workspace ids are rejected transactionally.
+        let mut invalid = json::parse(&text).unwrap();
+        if let JsonValue::Object(entries) = &mut invalid {
+            for (key, value) in entries.iter_mut() {
+                if key == "workspace" {
+                    *value = JsonValue::String("unknown".to_string());
+                }
+            }
+        }
+        let error = match EditorModel::parse_project_json(&invalid) {
+            Ok(_) => panic!("invalid workspace id must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("рабочее пространство") || error.contains("workspace"));
     }
 
     #[test]
@@ -6260,5 +10735,747 @@ mod tests {
         let depth = model.history_undo_depth();
         model.reset_node_params(EditorNodeId::new(999_999));
         assert_eq!(model.history_undo_depth(), depth);
+    }
+
+    #[test]
+    fn rigging_ui_actions_validate_and_undo_atomically() {
+        let mut model = model();
+        assert_eq!(model.rigging.skeleton.len(), 1);
+        let index = model.rigging_add_child_joint().unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(model.rigging.skeleton.joint(1).unwrap().parent, Some(0));
+        assert_eq!(model.history_undo_depth(), 1);
+        assert_eq!(model.rigging.last_message, "добавлен сустав #1");
+        let after_child = model.rigging.clone();
+
+        assert!(model.rigging_toggle_selected_limits().unwrap());
+        assert!(model.rigging.skeleton.joint(0).unwrap().limits_enabled());
+        assert_eq!(model.history_undo_depth(), 2);
+        assert!(model.rigging_toggle_selected_limits().unwrap());
+        assert!(!model.rigging.skeleton.joint(0).unwrap().limits_enabled());
+        assert_eq!(model.history_undo_depth(), 3);
+        model.undo().unwrap();
+        assert!(model.rigging.skeleton.joint(0).unwrap().limits_enabled());
+        model.redo().unwrap();
+        assert!(!model.rigging.skeleton.joint(0).unwrap().limits_enabled());
+
+        model.rigging_select_joint(Some(1)).unwrap();
+        assert_eq!(model.rigging.selected_joint, Some(1));
+        assert!(model.rigging_paint_weight(0, 1, 0.25).unwrap());
+        assert_eq!(model.history_undo_depth(), 4);
+        let weights = model.rigging.weights.get(0).unwrap();
+        let sum: f32 = weights.influences().iter().map(|entry| entry.value).sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        assert!(weights
+            .influences()
+            .iter()
+            .any(|entry| entry.joint == 1 && (entry.value - 0.25).abs() < 1e-5));
+        assert!(!model.rigging_paint_weight(0, 1, 0.25).unwrap());
+        assert_eq!(model.history_undo_depth(), 4);
+        assert!(model.rigging_paint_weight(0, 1, 0.0).is_err());
+        assert!(model.rigging_paint_weight(0, 99, 0.5).is_err());
+        assert!(model.rigging_paint_weight(0, 1, f32::NAN).is_err());
+        assert_eq!(model.history_undo_depth(), 4);
+
+        assert!(model.rigging_set_max_influences(2).unwrap());
+        assert_eq!(model.rigging.max_influences, 2);
+        assert_eq!(model.history_undo_depth(), 5);
+        assert!(!model.rigging_set_max_influences(2).unwrap());
+        assert_eq!(model.history_undo_depth(), 5);
+        assert!(model.rigging_set_max_influences(0).is_err());
+        assert!(model
+            .rigging_set_max_influences(crate::rigging::MAX_INFLUENCES + 1)
+            .is_err());
+        assert_eq!(model.rigging.max_influences, 2);
+        model.undo().unwrap();
+        assert_eq!(model.rigging.max_influences, crate::rigging::MAX_INFLUENCES);
+
+        model.rigging_select_vertex(32).unwrap();
+        assert_eq!(model.rigging.vertex, 32);
+        assert!(model
+            .rigging_select_vertex(crate::rigging::MAX_WEIGHTED_VERTICES)
+            .is_err());
+        assert_eq!(model.rigging.vertex, 32);
+
+        model.rigging_validate().unwrap();
+        assert!(model.rigging.last_ok);
+        assert!(model.rigging.last_message.contains("риггинг проверен"));
+        model.rigging_select_joint(None).unwrap();
+        assert!(matches!(
+            model.rigging_toggle_selected_limits(),
+            Err(RigError::InvalidValue {
+                context: "selected_joint"
+            })
+        ));
+        model.rigging.skeleton.joint_mut(0).unwrap().limits = {
+            let mut limits = threetone::skeleton::JointLimits::default();
+            limits.enabled = true;
+            limits.min_euler = [10.0, 0.0, 0.0];
+            limits.max_euler = [-10.0, 0.0, 0.0];
+            limits
+        };
+        assert!(model.rigging_validate().is_err());
+        assert!(!model.rigging.last_ok);
+        assert!(model.rigging.last_message.contains("ошибка риггинга"));
+        model.undo().unwrap();
+        model.undo().unwrap();
+        model.undo().unwrap();
+        model.undo().unwrap();
+        assert_eq!(model.rigging.preview_count(), 0);
+        assert_eq!(model.history_undo_depth(), 0);
+        assert_eq!(model.history_redo_depth(), 5);
+        model.redo().unwrap();
+        assert_eq!(model.rigging, after_child);
+    }
+
+    #[test]
+    fn rigging_chain_and_auto_weights_batches_are_atomic() {
+        let mut model = model();
+        let baseline = model.rigging.clone();
+        let added = model.rigging_add_chain_batch().unwrap();
+        assert_eq!(added, 3);
+        assert_eq!(model.rigging.skeleton.len(), 4);
+        assert_eq!(model.rigging.selected_joint, Some(3));
+        assert_eq!(model.history_undo_depth(), 1);
+        assert_eq!(model.history_batch_depth(), 0);
+        let meta = model.history().next_undo_meta().unwrap();
+        assert_eq!(meta.kind, "batch");
+        assert_eq!(meta.label, "цепочка суставов");
+        assert_eq!(meta.operations, 3);
+        model.undo().unwrap();
+        assert_eq!(model.rigging, baseline);
+        model.redo().unwrap();
+        assert_eq!(model.rigging.skeleton.len(), 4);
+
+        let mut auto = EditorModel::new(temp_path("auto_weights"), None);
+        assert_eq!(auto.rigging_auto_weights_batch().unwrap(), 16);
+        assert_eq!(auto.rigging.preview_count(), 16);
+        assert_eq!(auto.history_undo_depth(), 1);
+        assert_eq!(auto.history().next_undo_meta().unwrap().label, "авто-веса");
+        assert_eq!(auto.rigging_auto_weights_batch().unwrap(), 0);
+        assert_eq!(auto.history_undo_depth(), 1);
+        auto.undo().unwrap();
+        assert_eq!(auto.rigging.preview_count(), 0);
+        assert_eq!(auto.history_undo_depth(), 0);
+        auto.redo().unwrap();
+        assert_eq!(auto.rigging.preview_count(), 16);
+
+        // A failing chain inside a batch is rolled back completely.
+        let mut near_limit = EditorModel::new(temp_path("near_limit_rig"), None);
+        while near_limit.rigging.skeleton.len() < crate::rigging::MAX_JOINTS - 1 {
+            let index = near_limit.rigging.skeleton.len();
+            let parent = index.checked_sub(1);
+            near_limit
+                .rigging
+                .skeleton
+                .add_joint(
+                    Joint::new(
+                        format!("filler_{index}"),
+                        parent,
+                        [0.0, 0.1, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let before_failure = near_limit.rigging.clone();
+        let depth_before = near_limit.history_undo_depth();
+        let error = near_limit.rigging_add_chain_batch().unwrap_err();
+        assert!(matches!(error, RigError::LimitExceeded { .. }));
+        assert_eq!(
+            near_limit.rigging.skeleton.len(),
+            crate::rigging::MAX_JOINTS - 1
+        );
+        assert_eq!(near_limit.rigging, before_failure);
+        assert_eq!(near_limit.history_undo_depth(), depth_before);
+        assert_eq!(near_limit.history_batch_depth(), 0);
+
+        // Esc cancels an open batch instead of quitting.
+        let mut manual = EditorModel::new(temp_path("manual_rig_batch"), None);
+        let before_batch = manual.rigging.clone();
+        manual.begin_history_batch("ручная группа").unwrap();
+        manual.rigging_add_child_joint().unwrap();
+        assert_eq!(manual.history_batch_depth(), 1);
+        let escape = snapshot_with([InputEvent::Key {
+            code: KEY_ESCAPE,
+            state: ButtonState::Pressed,
+        }]);
+        manual.handle_shortcuts(&escape);
+        assert!(!manual.quit);
+        assert_eq!(manual.history_batch_depth(), 0);
+        assert_eq!(manual.rigging, before_batch);
+        assert_eq!(manual.history_undo_depth(), 0);
+        assert!(manual
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("группа изменений отменена")));
+    }
+
+    #[test]
+    fn rigging_preview_synthetic_native_and_error_paths() {
+        let mut model = model();
+        assert!(model.rigging_preview().is_none());
+        model.rigging_preview_build().unwrap();
+        let first = model.rigging_preview().unwrap().clone();
+        assert_eq!(first.base_vertices(), 40);
+        assert_eq!(first.triangle_count(), 64);
+        assert!(first.max_displacement() > 0.01);
+        assert!(model.rigging.last_ok);
+        assert!(model.rigging.last_message.contains("превью скиннинга"));
+        model.rigging_preview_build().unwrap();
+        assert_eq!(
+            model.rigging_preview().unwrap().checksum(),
+            first.checksum()
+        );
+
+        model.rigging_add_child_joint().unwrap();
+        assert!(model.rigging_preview().is_none());
+        model.rigging_preview_build().unwrap();
+        let preview = model.rigging_preview().unwrap().clone();
+        assert_eq!(preview.skeleton().len(), 2);
+        assert!(preview.max_displacement() > 0.01);
+
+        // Failed native load keeps source and preview unchanged.
+        let source_before = model.rigging.preview_source.clone();
+        let checksum_before = preview.checksum();
+        let missing = temp_path("missing_rig_native");
+        let error = model.rigging_load_native_preview(&missing).unwrap_err();
+        assert!(matches!(error, RigPreviewError::Io(_)));
+        assert_eq!(model.rigging.preview_source, source_before);
+        assert_eq!(model.rigging_preview().unwrap().checksum(), checksum_before);
+        assert!(!model.rigging.last_ok);
+        assert!(model.rigging.last_message.contains("ошибка превью"));
+
+        let corrupt = temp_path("corrupt_rig_native");
+        fs::write(&corrupt, "{not json").unwrap();
+        let error = model.rigging_load_native_preview(&corrupt).unwrap_err();
+        assert!(matches!(error, RigPreviewError::Parse(_)));
+        assert_eq!(model.rigging.preview_source, source_before);
+        let _ = fs::remove_file(&corrupt);
+
+        // Build a small real native asset and load it through the model.
+        let mesh = threetone::assets::MeshAsset::new(
+            vec![
+                threetone::assets::Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                threetone::assets::Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                threetone::assets::Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap();
+        let skeleton = threetone::skeleton::SkeletonAsset::from_rest_pose(vec![
+            threetone::skeleton::RestJoint {
+                name: "root".to_string(),
+                parent: None,
+                rest_local: threetone::ga::Motor::translation(0.0, 0.0, 0.0).unwrap(),
+                deform: true,
+                socket: false,
+                limits: threetone::skeleton::JointLimits::default(),
+            },
+        ])
+        .unwrap();
+        let weights = vec![threetone::skinning::SkinWeights::rigid(0); mesh.vertices.len()];
+        let mut asset =
+            threetone::native_asset::NativeAsset::new("rig_model", "rig model").unwrap();
+        asset.mesh = Some(threetone::native_asset::NativeMesh::from_mesh(&mesh, "mesh").unwrap());
+        asset.skeleton = Some(
+            threetone::native_asset::NativeSkeleton::from_skeleton(&skeleton, "skeleton").unwrap(),
+        );
+        asset.skin = Some(
+            threetone::native_asset::NativeSkin::new(
+                "skin",
+                "mesh",
+                "skeleton",
+                threetone::native_asset::NativeSkinningMode::Lbs,
+                weights,
+            )
+            .unwrap(),
+        );
+        let native_path = temp_path("rig_model_native");
+        fs::write(&native_path, asset.to_json_str().unwrap()).unwrap();
+        model.rigging_select_joint(Some(0)).unwrap();
+        model.rigging_load_native_preview(&native_path).unwrap();
+        let loaded = model.rigging_preview().unwrap().clone();
+        assert_eq!(loaded.base_vertices(), 3);
+        assert_eq!(loaded.triangle_count(), 1);
+        assert_eq!(loaded.weighted_vertices(), 3);
+        assert!(loaded.source_label().contains("rig model"));
+        assert!(matches!(
+            model.rigging.preview_source,
+            RigPreviewSource::Native(_)
+        ));
+        assert!(model.rigging.last_ok);
+        model.rigging_use_synthetic_preview().unwrap();
+        assert!(matches!(
+            model.rigging.preview_source,
+            RigPreviewSource::Synthetic
+        ));
+        assert_eq!(model.rigging_preview().unwrap().base_vertices(), 40);
+        let _ = fs::remove_file(&native_path);
+
+        // Empty skeleton errors are typed and clear a stale preview build.
+        model.rigging.skeleton = crate::rigging::Skeleton::new();
+        let error = model.rigging_preview_build().unwrap_err();
+        assert!(matches!(error, RigPreviewError::Skeleton(_)));
+        assert!(model.rigging_preview().is_none());
+        assert!(!model.rigging.last_ok);
+        let _ = fs::remove_file(&missing);
+    }
+
+    fn synthetic_object(
+        id: &str,
+        position: [f32; 3],
+        scale: f32,
+    ) -> threetone::native_scene::NativeObject {
+        use threetone::environment_kit::KitParams;
+        threetone::native_scene::NativeObject {
+            id: id.to_string(),
+            module: KitModuleId::ArdenCrate,
+            material: None,
+            transform: Motor::translation(position[0], position[1], position[2]).unwrap(),
+            layer: SceneLayer::Props,
+            collider: None,
+            params: KitParams {
+                seed: 7,
+                scale,
+                variant: 0,
+                moss: 0.0,
+                glow: 1.0,
+            },
+        }
+    }
+
+    fn synthetic_scene(
+        objects: Vec<threetone::native_scene::NativeObject>,
+    ) -> threetone::native_scene::NativeScene {
+        let scene = threetone::native_scene::NativeScene {
+            name: "Synthetic yard".to_string(),
+            seed: 1,
+            materials: Vec::new(),
+            objects,
+            lights: Vec::new(),
+            particles: Vec::new(),
+            terrain: None,
+            sky: None,
+            lighting: None,
+            waters: Vec::new(),
+            dynamics: Vec::new(),
+        };
+        assert!(scene.validate().is_ok());
+        scene
+    }
+
+    fn viewport_rect_for_tests() -> Rect {
+        Rect::new(Vec2::new(0.0, 0.0), Vec2::new(900.0, 650.0)).unwrap()
+    }
+
+    fn straight_camera(model: &mut EditorModel, distance: f32) {
+        model.viewport.yaw = 0.0;
+        model.viewport.pitch = 0.0;
+        model.viewport.distance = distance;
+        model.viewport.target = [0.0, 0.0, 0.0];
+    }
+
+    fn install_synthetic_scene(
+        model: &mut EditorModel,
+        scene: threetone::native_scene::NativeScene,
+    ) {
+        model.location.scene = Some(scene);
+        model.location.selected = 0;
+        model.location.revision = model.location.revision.wrapping_add(1).max(1);
+        model.hovered_object = None;
+        model.hover_query = None;
+    }
+
+    #[test]
+    fn viewport_picking_selects_nearest_and_syncs_outliner_inspector() {
+        let mut model = model();
+        install_synthetic_scene(
+            &mut model,
+            synthetic_scene(vec![
+                synthetic_object("near_crate", [0.0, 0.0, 2.0], 1.0),
+                synthetic_object("far_crate", [0.0, 0.0, -2.0], 1.0),
+            ]),
+        );
+        straight_camera(&mut model, 10.0);
+        let rect = viewport_rect_for_tests();
+        let center = rect.center();
+        assert_eq!(model.pick_object_at(rect, center), Some(0));
+        assert!(model.viewport_pointer_press(rect, center));
+        assert_eq!(model.selection, SceneSelection::LocationObject(0));
+        assert_eq!(model.location.selected, 0);
+        assert_eq!(model.selected_location_index(), Some(0));
+        assert_eq!(model.hovered_object(), Some(0));
+        let entries = model.outliner_entries(Lang::Ru);
+        assert!(entries
+            .iter()
+            .any(|entry| { entry.kind == OutlinerEntryKind::LocationObject(0) && entry.selected }));
+        let transform = model.selection_transform().unwrap();
+        assert!((transform.position[2] - 2.0).abs() < 1.0e-4);
+        let title = model.selection_title(Lang::Ru).unwrap();
+        assert!(title.contains("near_crate"));
+
+        // Repeated click on the same object does not log selection spam.
+        let logs_before = model
+            .console
+            .entries()
+            .filter(|entry| entry.text.contains("выбрано:"))
+            .count();
+        assert!(model.viewport_pointer_press(rect, center));
+        let logs_after = model
+            .console
+            .entries()
+            .filter(|entry| entry.text.contains("выбрано:"))
+            .count();
+        assert_eq!(logs_after, logs_before);
+
+        // Empty viewport click clears selection and Outliner highlighting.
+        let empty = Vec2::new(12.0, 12.0);
+        assert!(model.pick_object_at(rect, empty).is_none());
+        assert!(model.viewport_pointer_press(rect, empty));
+        assert_eq!(model.selection, SceneSelection::None);
+        assert_eq!(model.selected_location_index(), None);
+        assert!(model
+            .outliner_entries(Lang::Ru)
+            .iter()
+            .filter(|entry| matches!(entry.kind, OutlinerEntryKind::LocationObject(_)))
+            .all(|entry| !entry.selected));
+
+        // Hover updates without selecting or logging.
+        let before_logs = model.console.len();
+        model.update_viewport_hover(Some(rect), center);
+        assert_eq!(model.hovered_object(), Some(0));
+        assert_eq!(model.selection, SceneSelection::None);
+        assert_eq!(model.console.len(), before_logs);
+        model.update_viewport_hover(None, center);
+        assert_eq!(model.hovered_object(), None);
+        // Hidden objects are skipped by picking.
+        assert!(model.toggle_outliner_visibility(0));
+        assert_eq!(model.pick_object_at(rect, center), Some(1));
+    }
+
+    #[test]
+    fn viewport_gizmo_move_drag_snap_commit_cancel_undo_redo() {
+        let mut model = model();
+        install_synthetic_scene(
+            &mut model,
+            synthetic_scene(vec![synthetic_object("crate", [0.0, 0.0, 0.0], 1.0)]),
+        );
+        straight_camera(&mut model, 6.0);
+        assert!(model.select_scene_selection(SceneSelection::LocationObject(0)));
+        let rect = viewport_rect_for_tests();
+        model.set_viewport_tool(ViewportTool::Move);
+        model.snap_enabled = true;
+        let frame = model.selected_gizmo_frame(rect).unwrap();
+        let tip = frame.axis_tips[GizmoAxis::X.index()];
+        assert_eq!(
+            crate::viewport::hit_test_gizmo(&frame, ViewportTool::Move, tip),
+            Some(GizmoAxis::X)
+        );
+        let (screen_axis, _) = frame.axis_screen(GizmoAxis::X).unwrap();
+        assert!(model.viewport_pointer_press(rect, tip));
+        assert!(model.viewport_drag_active());
+        assert_eq!(
+            model.active_viewport_drag(),
+            Some((ViewportTool::Move, GizmoAxis::X, 0))
+        );
+        let revision_before = model.location.revision;
+        let depth_before = model.history_undo_depth();
+        model.viewport_pointer_move(tip + screen_axis * 100.0, false);
+        let live = model.selection_transform().unwrap().position;
+        assert!(live[0] > 0.0, "live preview must move the object");
+        assert_eq!(model.location.revision, revision_before);
+        assert_eq!(model.history_undo_depth(), depth_before);
+        model.viewport_pointer_move(tip + screen_axis * 140.0, true);
+        assert_eq!(model.history_undo_depth(), depth_before);
+        assert!(model.viewport_pointer_release(tip + screen_axis * 140.0, true));
+        assert_eq!(model.history_undo_depth(), depth_before + 1);
+        assert!(model.location.revision > revision_before);
+        let moved = model.selection_transform().unwrap().position;
+        assert!(moved[0] > 0.0);
+        assert!((moved[0] / 0.25 - (moved[0] / 0.25).round()).abs() < 1.0e-4);
+        assert!(moved[1].abs() < 1.0e-5 && moved[2].abs() < 1.0e-5);
+        assert!(model
+            .outliner_entries(Lang::Ru)
+            .iter()
+            .any(|entry| { entry.kind == OutlinerEntryKind::LocationObject(0) && entry.selected }));
+
+        // Ctrl+Z restores the transform and Ctrl+Y re-applies it.
+        let ctrl_z = snapshot_with([
+            InputEvent::Key {
+                code: KEY_CTRL_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: KEY_Z,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        model.handle_shortcuts(&ctrl_z);
+        assert_eq!(model.history_undo_depth(), depth_before);
+        let undone = model.selection_transform().unwrap().position;
+        assert!(undone[0].abs() < 1.0e-5);
+        let ctrl_y = snapshot_with([
+            InputEvent::Key {
+                code: KEY_CTRL_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: KEY_Y,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        model.handle_shortcuts(&ctrl_y);
+        assert_eq!(model.history_undo_depth(), depth_before + 1);
+        let redone = model.selection_transform().unwrap().position;
+        assert!((redone[0] - moved[0]).abs() < 1.0e-4);
+        assert_eq!(model.selected_location_index(), Some(0));
+
+        // Escape cancels an active drag transactionally.
+        let frame = model.selected_gizmo_frame(rect).unwrap();
+        let tip = frame.axis_tips[GizmoAxis::X.index()];
+        let (screen_axis, _) = frame.axis_screen(GizmoAxis::X).unwrap();
+        let transform_before = model.location.scene().unwrap().objects[0].transform;
+        let revision_before_cancel = model.location.revision;
+        assert!(model.viewport_pointer_press(rect, tip));
+        model.viewport_pointer_move(tip + screen_axis * 80.0, false);
+        assert!(model
+            .selection_transform()
+            .unwrap()
+            .position
+            .iter()
+            .zip(transform_before.apply_point([0.0, 0.0, 0.0]).unwrap())
+            .any(|(left, right)| (*left - right).abs() > 1.0e-4));
+        let escape = snapshot_with([InputEvent::Key {
+            code: KEY_ESCAPE,
+            state: ButtonState::Pressed,
+        }]);
+        model.handle_shortcuts(&escape);
+        assert!(!model.quit);
+        assert!(!model.viewport_drag_active());
+        assert!(model.location.scene().unwrap().objects[0]
+            .transform
+            .approx_eq(&transform_before, 1.0e-6));
+        assert_eq!(model.history_undo_depth(), depth_before + 1);
+        assert_eq!(model.location.revision, revision_before_cancel);
+        assert!(model.status.contains("отменена"));
+    }
+
+    #[test]
+    fn viewport_gizmo_rotate_and_uniform_scale_snap_and_limits() {
+        let mut model = model();
+        install_synthetic_scene(
+            &mut model,
+            synthetic_scene(vec![synthetic_object("crate", [0.0, 0.0, 0.0], 1.0)]),
+        );
+        straight_camera(&mut model, 6.0);
+        assert!(model.select_scene_selection(SceneSelection::LocationObject(0)));
+        let rect = viewport_rect_for_tests();
+        model.set_viewport_tool(ViewportTool::Rotate);
+        model.snap_enabled = false;
+        let frame = model.selected_gizmo_frame(rect).unwrap();
+        let ring_point = frame.rings[GizmoAxis::Z.index()]
+            .iter()
+            .copied()
+            .find(|point| {
+                crate::viewport::hit_test_gizmo(&frame, ViewportTool::Rotate, *point)
+                    == Some(GizmoAxis::Z)
+            });
+        let ring_point = ring_point.expect("Z rotation ring must be hittable");
+        assert!(model.viewport_pointer_press(rect, ring_point));
+        let offset = ring_point - frame.origin;
+        let rotated_cursor = frame.origin + Vec2::new(offset.y, -offset.x);
+        // Ctrl-hold snapping is independent of the Snap toggle.
+        model.viewport_pointer_move(rotated_cursor, true);
+        assert_eq!(model.history_undo_depth(), 0);
+        assert!(model.viewport_pointer_release(rotated_cursor, true));
+        assert_eq!(model.history_undo_depth(), 1);
+        let rotated_x = model.location.scene().unwrap().objects[0]
+            .transform
+            .apply_point([1.0, 0.0, 0.0])
+            .unwrap();
+        let angle = rotated_x[1].atan2(rotated_x[0]).to_degrees();
+        let snapped = (angle / 15.0).round() * 15.0;
+        assert!(
+            (angle - snapped).abs() < 0.05,
+            "angle {angle} not 15deg-snapped"
+        );
+        assert!(angle.abs() > 15.0);
+        model.undo().unwrap();
+        assert!(model.location.scene().unwrap().objects[0]
+            .transform
+            .approx_eq(&Motor::identity(), 1.0e-5));
+
+        model.set_viewport_tool(ViewportTool::Scale);
+        model.snap_enabled = true;
+        let depth_before_scale = model.history_undo_depth();
+        let frame = model.selected_gizmo_frame(rect).unwrap();
+        let tip = frame.axis_tips[GizmoAxis::X.index()];
+        assert!(model.viewport_pointer_press(rect, tip));
+        model.viewport_pointer_move(tip + Vec2::new(140.0, 0.0), false);
+        // No history entry until release, even after multiple moves.
+        model.viewport_pointer_move(tip + Vec2::new(150.0, 0.0), false);
+        assert_eq!(model.history_undo_depth(), depth_before_scale);
+        assert!(model.viewport_pointer_release(tip + Vec2::new(150.0, 0.0), false));
+        assert_eq!(model.history_undo_depth(), depth_before_scale + 1);
+        let object = model.location.scene().unwrap().objects[0].clone();
+        assert!((object.params.scale - 2.9).abs() < 0.11);
+        let residue = (object.params.scale / 0.05 - (object.params.scale / 0.05).round()).abs();
+        assert!(
+            residue < 1.0e-3,
+            "scale {} not snapped",
+            object.params.scale
+        );
+        assert!(object.transform.approx_eq(&Motor::identity(), 1.0e-5));
+        model.undo().unwrap();
+        assert!((model.location.scene().unwrap().objects[0].params.scale - 1.0).abs() < 1.0e-6);
+        assert!(model.history_redo_depth() >= 1);
+    }
+
+    #[test]
+    fn object_transform_fields_validate_sync_and_undo_redo() {
+        let mut model = model();
+        install_synthetic_scene(
+            &mut model,
+            synthetic_scene(vec![synthetic_object("crate", [0.0, 0.0, 0.0], 1.0)]),
+        );
+        assert!(model.select_scene_selection(SceneSelection::LocationObject(0)));
+        model.set_selected_object_position(0, 1.5).unwrap();
+        assert!((model.selection_transform().unwrap().position[0] - 1.5).abs() < 1.0e-4);
+        assert_eq!(model.history_undo_depth(), 1);
+        model.nudge_selected_object_position(1, 0.25).unwrap();
+        assert!((model.selection_transform().unwrap().position[1] - 0.25).abs() < 1.0e-4);
+        model
+            .set_selected_object_rotation_component(0, 30.0)
+            .unwrap();
+        let rotation = model.selection_transform().unwrap().rotation_deg;
+        assert!((rotation[0] - 30.0).abs() < 0.2, "rotation {rotation:?}");
+        model.nudge_selected_object_rotation(1, 15.0).unwrap();
+        let rotation = model.selection_transform().unwrap().rotation_deg;
+        assert!((rotation[1] - 15.0).abs() < 0.2, "rotation {rotation:?}");
+        model.set_selected_object_scale(1.5).unwrap();
+        let transform = model.selection_transform().unwrap();
+        assert!((transform.scale[0] - 1.5).abs() < 1.0e-4);
+        assert!((transform.scale[1] - 1.5).abs() < 1.0e-4);
+        assert!((transform.scale[2] - 1.5).abs() < 1.0e-4);
+        model.nudge_selected_object_scale(0.05).unwrap();
+        assert!((model.selection_transform().unwrap().scale[0] - 1.55).abs() < 1.0e-4);
+        let depth = model.history_undo_depth();
+        let revision = model.location.revision;
+        let before = model.location.scene().unwrap().clone();
+        for error in [
+            model.set_selected_object_scale(f32::NAN),
+            model.set_selected_object_scale(f32::INFINITY),
+            model.set_selected_object_scale(100.0),
+            model.set_selected_object_position(0, f32::NAN),
+            model.set_selected_object_rotation_component(1, f32::INFINITY),
+        ] {
+            let message = error.expect_err("invalid transform value must be rejected");
+            assert!(
+                message.contains("Масштаб")
+                    || message.contains("масштаб")
+                    || message.contains("конечным")
+                    || message.contains("значение"),
+                "unexpected error: {message}"
+            );
+        }
+        assert_eq!(model.location.revision, revision);
+        assert_eq!(model.history_undo_depth(), depth);
+        assert_eq!(model.location.scene().unwrap(), &before);
+        // Nudge clamps to the schema scale range instead of exceeding it.
+        model.set_selected_object_scale(7.99).unwrap();
+        model.nudge_selected_object_scale(1.0).unwrap();
+        assert!((model.selection_transform().unwrap().scale[0] - 8.0).abs() < 1.0e-4);
+        model.set_selected_object_scale(0.21).unwrap();
+        model.nudge_selected_object_scale(-1.0).unwrap();
+        assert!((model.selection_transform().unwrap().scale[0] - 0.2).abs() < 1.0e-4);
+
+        // Outliner and Inspector share the selected object and its edit state.
+        let entries = model.outliner_entries(Lang::Ru);
+        let row = entries
+            .iter()
+            .find(|entry| entry.kind == OutlinerEntryKind::LocationObject(0))
+            .unwrap();
+        assert!(row.selected);
+        assert_eq!(model.selected_location_index(), Some(0));
+        let title = model.selection_title(Lang::Ru).unwrap();
+        assert_eq!(title, "crate");
+
+        // Undo/redo restores transform fields and keeps the selection in sync.
+        let scale_before = model.selection_transform().unwrap().scale[0];
+        model.undo().unwrap();
+        assert!((model.selection_transform().unwrap().scale[0] - 0.21).abs() < 1.0e-4);
+        model.undo().unwrap();
+        assert!((model.selection_transform().unwrap().scale[0] - 8.0).abs() < 1.0e-4);
+        model.redo().unwrap();
+        model.redo().unwrap();
+        assert!((model.selection_transform().unwrap().scale[0] - scale_before).abs() < 1.0e-4);
+        assert_eq!(model.selected_location_index(), Some(0));
+        assert!(model
+            .outliner_entries(Lang::Ru)
+            .iter()
+            .any(|entry| entry.kind == OutlinerEntryKind::LocationObject(0) && entry.selected));
+
+        // Euler/quaternion helpers are inverse for regular rotations.
+        for euler in [[30.0_f32, 45.0, 60.0], [-20.0, 10.0, 75.0], [0.0, 0.0, 0.0]] {
+            let quaternion = quaternion_from_euler_degrees(euler).unwrap();
+            let round_trip = quaternion_euler_degrees(quaternion);
+            for axis in 0..3 {
+                assert!(
+                    (wrap_degrees(round_trip[axis] - euler[axis])).abs() < 0.2,
+                    "euler {euler:?} round trip {round_trip:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modified_transform_save_load_round_trip_and_atomic_invalid_save() {
+        let path = temp_path("location_transform");
+        let mut model = model();
+        model.location.path = path.clone();
+        assert!(model.select_scene_selection(SceneSelection::LocationObject(0)));
+        let object_id = model.location.scene().unwrap().objects[0].id.clone();
+        model.set_selected_object_position(0, 1.25).unwrap();
+        model
+            .set_selected_object_rotation_component(1, 30.0)
+            .unwrap();
+        model.set_selected_object_scale(1.5).unwrap();
+        let expected_transform = model.location.scene().unwrap().objects[0].transform;
+        let expected_scale = model.location.scene().unwrap().objects[0].params.scale;
+        model.location_save();
+        assert!(path.exists());
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains(&object_id));
+        assert!(
+            threetone::native_scene::NativeScene::from_json_str(&saved_text).is_ok(),
+            "saved location must be a valid NativeScene"
+        );
+
+        // Mutate state and load the saved file back.
+        model.set_selected_object_position(0, -2.0).unwrap();
+        model.location_load();
+        let object = &model.location.scene().unwrap().objects[0];
+        assert!((object.transform.apply_point([0.0, 0.0, 0.0]).unwrap()[0] - 1.25).abs() < 1.0e-4);
+        assert!((object.params.scale - expected_scale).abs() < 1.0e-6);
+        assert!(object.transform.approx_eq(&expected_transform, 1.0e-4));
+
+        // Saving over an existing file replaces it atomically with valid JSON.
+        model.set_selected_object_position(0, 2.5).unwrap();
+        model.location_save();
+        let overwritten = fs::read_to_string(&path).unwrap();
+        assert!(threetone::native_scene::NativeScene::from_json_str(&overwritten).is_ok());
+        assert!(overwritten.contains(&object_id));
+
+        // Invalid scenes are rejected before touching the destination file.
+        fs::write(&path, "keep-existing").unwrap();
+        if let Some(scene) = model.location.scene.as_mut() {
+            scene.objects[0].params.scale = f32::NAN;
+        }
+        let error = model.location.save_to(&path).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep-existing");
+        let _ = fs::remove_file(&path);
     }
 }

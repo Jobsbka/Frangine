@@ -75,7 +75,6 @@ macro_rules! define_strings {
 
 define_strings! {
     // Window / toolbar / panels.
-    win_title: ("3Tone Редактор", "3Tone Editor"),
     panel_viewport: ("Вьюпорт", "Viewport"),
     panel_node_graph: ("Граф узлов", "Node Graph"),
     panel_inspector: ("Инспектор", "Inspector"),
@@ -83,6 +82,9 @@ define_strings! {
     panel_content: ("Ресурсы", "Content"),
     panel_profiler: ("Профайлер", "Profiler"),
     panel_location: ("Локация", "Location"),
+    panel_rigging: ("Риггинг", "Rigging"),
+    panel_outliner: ("Сцена", "Outliner"),
+    panel_timeline_log: ("Таймлайн-Лог", "Timeline-Log"),
     panel_fallback: ("панель", "panel"),
     toggle_viewport: ("Вид", "View"),
     toggle_node_graph: ("Граф", "Graph"),
@@ -91,9 +93,44 @@ define_strings! {
     toggle_content: ("Рес", "Cont"),
     toggle_profiler: ("Проф", "Prof"),
     toggle_location: ("Лок", "Loc"),
+    toggle_rigging: ("Риг", "Rig"),
+    toggle_outliner: ("Сцена", "Scene"),
+    toggle_timeline_log: ("Лог", "Log"),
+    ws_world: ("Мир", "World"),
+    ws_nodes: ("Узлы", "Nodes"),
+    ws_location: ("Локация", "Location"),
+    ws_rigging: ("Риггинг", "Rigging"),
+    ws_assets: ("Ассеты", "Assets"),
+    ws_diagnostics: ("Диагностика", "Diagnostics"),
+    ws_tip_world: ("Сцена, иерархия и Transform", "Scene, hierarchy and transform"),
+    ws_tip_nodes: ("Граф узлов и параметры", "Node graph and parameters"),
+    ws_tip_location: ("NativeScene и окружение", "NativeScene and environment"),
+    ws_tip_rigging: ("Риггинг и анимация", "Rigging and animation"),
+    ws_tip_assets: ("Браузер ресурсов и инспектор", "Asset browser and inspector"),
+    ws_tip_diagnostics: ("Консоль, профайлер и ошибки", "Console, profiler and errors"),
+    tb_project: ("Проект", "Project"),
+    tb_search: ("Поиск", "Search"),
+    tb_commands: ("Команды", "Commands"),
+    menu_reset_layout: ("Сбросить раскладку", "Reset layout"),
+    search_placeholder: ("Поиск по проекту…", "Search project…"),
+    search_no_results: ("Ничего не найдено", "No matches"),
+    search_header: ("Результаты поиска", "Search results"),
+    search_category_workspace: ("Пространство", "Workspace"),
+    search_category_command: ("Команда", "Command"),
+    search_category_panel: ("Панель", "Panel"),
+    search_category_scene: ("Сцена", "Scene"),
+    search_category_node: ("Узел", "Node"),
+    search_category_content: ("Ресурс", "Content"),
+    search_category_joint: ("Сустав", "Joint"),
+    tooltip_project: ("Проект: файл и основные действия", "Project: file and primary actions"),
+    tooltip_run: ("Запуск / стоп графа (F5)", "Run / stop graph (F5)"),
+    tooltip_search: ("Поиск по проекту (Ctrl+F)", "Search project (Ctrl+F)"),
+    tooltip_commands: ("Команды и панели", "Commands and panels"),
     cmd_new: ("Создать", "New"),
     cmd_open: ("Открыть", "Open"),
     cmd_save: ("Сохранить", "Save"),
+    cmd_undo: ("Отменить", "Undo"),
+    cmd_redo: ("Повторить", "Redo"),
     cmd_validate: ("Проверить", "Validate"),
     cmd_run: ("Запуск", "Run"),
     cmd_stop: ("Стоп", "Stop"),
@@ -102,6 +139,13 @@ define_strings! {
     cmd_step: ("Шаг", "Step"),
     cmd_theme: ("Тема", "Theme"),
     cmd_quit: ("Выход", "Quit"),
+    tooltip_save: ("Сохранить проект (Ctrl+S)", "Save project (Ctrl+S)"),
+    tooltip_undo: ("Отменить (Ctrl+Z)", "Undo (Ctrl+Z)"),
+    tooltip_redo: ("Повторить (Ctrl+Y)", "Redo (Ctrl+Y)"),
+    tooltip_lang: ("Переключить язык RU/EN", "Switch language RU/EN"),
+    menu_panels: ("Панели", "Panels"),
+    bottom_collapse_tip: ("Свернуть нижнюю панель", "Collapse bottom panel"),
+    bottom_expand_tip: ("Развернуть нижнюю панель", "Expand bottom panel"),
     lang_button_ru: ("Язык: РУС", "Lang: RUS"),
     lang_button_en: ("Язык: ENG", "Lang: ENG"),
     theme_dark: ("Тёмная", "Dark"),
@@ -243,13 +287,44 @@ define_strings! {
 
     // Viewport overlay.
     viewport_unavailable: ("3D-вьюпорт недоступен", "3D Viewport unavailable"),
-    viewport_header: (
-        "3D-вьюпорт · освещение GL · рендерер",
-        "3D Viewport · lit GL · Renderer"
+    viewport_camera_short: (
+        "ЛКМ выбор · ПКМ орбита · Shift+ПКМ/СКМ панорама · колесо · F фокус · Home сброс",
+        "LMB select · RMB orbit · Shift+RMB/MMB pan · wheel · F focus · Home reset"
     ),
-    viewport_controls: (
-        "ЛКМ орбита · ПКМ/СКМ панорама · колесо масштаб · WASD/стрелки",
-        "LMB orbit · RMB/MMB pan · wheel zoom · WASD/arrows"
+    viewport_scene: ("Сцена", "Scene"),
+    viewport_mode_sandbox: ("Песочница", "Sandbox"),
+    viewport_mode_location: ("Локация", "Location"),
+    viewport_mode_world: ("Мир", "World"),
+    viewport_tool_select: ("Выбор", "Select"),
+    viewport_tool_move: ("Переместить", "Move"),
+    viewport_tool_rotate: ("Повернуть", "Rotate"),
+    viewport_tool_scale: ("Масштаб", "Scale"),
+    viewport_space_local: ("Локально", "Local"),
+    viewport_space_world: ("Мир", "World"),
+    viewport_snap: ("Привязка", "Snap"),
+    viewport_reset_camera: ("Сброс", "Reset"),
+    viewport_tooltip_tool: (
+        "Инструмент: Q выбор, W переместить, E повернуть, R масштаб",
+        "Tool: Q select, W move, E rotate, R scale"
+    ),
+    viewport_tooltip_space: (
+        "Система координат (L — переключить)",
+        "Transform space (L toggles)"
+    ),
+    viewport_tooltip_snap: (
+        "Привязка к сетке (шаг 0.25; Ctrl — удерживать)",
+        "Snap to grid (0.25 step; hold Ctrl)"
+    ),
+    viewport_tooltip_reset: ("Сбросить камеру (Home)", "Reset camera (Home)"),
+    viewport_no_selection: ("нет выбора", "no selection"),
+    viewport_uniform_scale_note: (
+        "Масштаб равномерный: NativeScene хранит rigid Motor + KitParams.scale",
+        "Scale is uniform: NativeScene stores a rigid Motor + KitParams.scale"
+    ),
+    viewport_uniform_short: ("равномерный", "uniform"),
+    viewport_drag_hint: (
+        "перетащите ось/кольцо; Esc — отмена",
+        "drag an axis/ring; Esc cancels"
     ),
     viewport_mesh: ("сетка", "mesh"),
     viewport_tex: ("текстура", "tex"),
@@ -258,12 +333,6 @@ define_strings! {
     viewport_phase: ("фаза", "phase"),
     viewport_yes: ("да", "yes"),
     viewport_no: ("нет", "no"),
-    playback_running: ("воспроизведение: выполняется", "playback: running"),
-    playback_paused: (
-        "воспроизведение: пауза (шаг сдвигает)",
-        "playback: paused (step advances)"
-    ),
-    playback_stopped: ("воспроизведение: остановлено", "playback: stopped"),
     location_title: ("Локация / Environment kit", "Location / Environment kit"),
     location_toggle_on: ("Показать локацию", "Show location"),
     location_toggle_off: ("Скрыть локацию", "Hide location"),
@@ -287,8 +356,58 @@ define_strings! {
     location_layer: ("слой", "layer"),
     location_no_scene: ("локация не сгенерирована", "location not generated"),
 
+    // Rigging panel (skeleton, weights, preview, batch controls).
+    rigging_title: ("Риггинг: скелет и веса", "Rigging: skeleton and weights"),
+    rigging_add_joint: ("+ Сустав", "+ Joint"),
+    rigging_add_chain: ("Цепочка", "Chain"),
+    rigging_validate: ("Проверить", "Validate"),
+    rigging_synthetic: ("Синтетика", "Synthetic"),
+    rigging_native: ("Native", "Native"),
+    rigging_skeleton: ("Скелет", "Skeleton"),
+    rigging_joints: ("суставов", "joints"),
+    rigging_selected_joint: ("Сустав", "Joint"),
+    rigging_parent: ("родитель", "parent"),
+    rigging_root: ("корень", "root"),
+    rigging_rest: ("rest", "rest"),
+    rigging_bind: ("bind", "bind"),
+    rigging_limits: ("лимиты", "limits"),
+    rigging_limits_on: ("вкл", "on"),
+    rigging_limits_off: ("выкл", "off"),
+    rigging_weights: ("Веса скиннинга", "Skin weights"),
+    rigging_vertex: ("вершина", "vertex"),
+    rigging_assign: ("Назначить", "Assign"),
+    rigging_paint: ("Покрасить", "Paint"),
+    rigging_normalize: ("Нормализовать", "Normalize"),
+    rigging_clear_weights: ("Очистить", "Clear"),
+    rigging_max_influences: ("макс. влияний", "max influences"),
+    rigging_auto_weights: ("Авто-веса", "Auto weights"),
+    rigging_brush: ("вес", "weight"),
+    rigging_paint_strength: ("кисть", "brush"),
+    rigging_preview: ("Превью скиннинга", "Skinning preview"),
+    rigging_preview_build: ("Собрать превью", "Build preview"),
+    rigging_preview_source: ("источник", "source"),
+    rigging_preview_vertices: ("вершин", "vertices"),
+    rigging_preview_triangles: ("треуг.", "tris"),
+    rigging_preview_weighted: ("вершин с весами", "weighted vertices"),
+    rigging_preview_displacement: ("смещение", "displacement"),
+    rigging_preview_checksum: ("хеш", "hash"),
+    rigging_preview_disabled: ("превью не собрано", "preview not built"),
+    rigging_pose_joint: ("сустав позы", "pose joint"),
+    rigging_weight_records: ("записей", "records"),
+    rigging_undo: ("Отменить", "Undo"),
+    rigging_redo: ("Повторить", "Redo"),
+    rigging_batch_start: ("Начать группу", "Begin group"),
+    rigging_batch_end: ("Завершить группу", "End group"),
+    rigging_batch_cancel: ("Отменить группу", "Cancel group"),
+    rigging_batch_active: ("группа открыта", "group open"),
+    rigging_batch_idle: ("группа закрыта", "group closed"),
+    rigging_batch_label: ("группа риггинга", "rigging group"),
+    rigging_no_joint: ("сустав не выбран", "no joint selected"),
+    rigging_vertex_prev: ("<", "<"),
+    rigging_vertex_next: (">", ">"),
+    rigging_limits_toggle: ("Лимиты", "Limits"),
+
     // Node graph and inspector.
-    minimap: ("МИНИКАРТА", "MINIMAP"),
     graph_add_prefix: ("+ Добавить", "+ Add"),
     graph_auto_layout: ("Авто-раскладка", "Auto Layout"),
     graph_reset: ("Сбросить граф", "Reset Graph"),
@@ -319,21 +438,97 @@ define_strings! {
     inspector_source_file: ("источник", "source"),
     inspector_content_apply: ("Применить", "Apply / Preview"),
     inspector_content_refresh: ("Обновить", "Refresh"),
-    inspector_help: (
-        "Выберите узел или связь в «Графе узлов» либо элемент в «Ресурсах». \
-Инструменты: Создать/Открыть/Сохранить, Проверить, Запуск/Стоп, Пауза, Шаг, Тема, Выход. \
-Клавиши: Ctrl+S сохранить, Ctrl+L загрузить, Ctrl+N новый, F5 проверить и запустить, \
-Пробел пауза, Delete удалить выбранное, Tab/1..6 фокус панелей, 7 тема, Esc отмена/выход. \
-Граф: ЛКМ выбор/перетаскивание, рамка на пустом месте, тянуть выходной порт ко входному, \
-ПКМ/СКМ панорама, колесо масштаб. Вьюпорт: ЛКМ орбита, ПКМ/СКМ панорама, колесо масштаб, WASD/стрелки.",
-        "Select a node or link in the Node Graph, or an item in Content. \
-Toolbar: New/Open/Save, Validate, Run/Stop, Pause, Step, Theme, Quit. \
-Keys: Ctrl+S save, Ctrl+L load, Ctrl+N new, F5 validate+run, Space pause, \
-Delete remove selection, Tab/1..6 focus panels, 7 theme, Esc cancel/quit. \
-Graph: LMB select/drag, marquee on empty canvas, drag output port to input port, \
-RMB/MMB pan, wheel zoom. Viewport: LMB orbit, RMB/MMB pan, wheel zoom, WASD/arrows."
-    ),
     inspector_project_file: ("файл проекта", "project file"),
+    inspector_selection: ("Выбранный объект", "Selected object"),
+    inspector_scene_summary: ("Сводка сцены", "Scene summary"),
+    inspector_project_summary: ("Проект", "Project"),
+    inspector_transform: ("Трансформация", "Transform"),
+    inspector_rotation: ("поворот", "rotation"),
+    inspector_scale: ("масштаб", "scale"),
+    inspector_anchors: ("якоря", "anchors"),
+    inspector_layer: ("слой", "layer"),
+    inspector_module: ("модуль", "module"),
+    inspector_material: ("материал", "material"),
+    inspector_collider: ("коллайдер", "collider"),
+    inspector_visible: ("видимость", "visibility"),
+    inspector_no_selection_hint: (
+        "Выберите объект в «Сцене» или во вьюпорте",
+        "Select an object in the Outliner or viewport"
+    ),
+    inspector_workspace: ("Рабочее пространство", "Workspace"),
+    inspector_language: ("Язык", "Language"),
+    inspector_theme: ("Тема", "Theme"),
+    inspector_history: ("История", "History"),
+    inspector_graph: ("Граф", "Graph"),
+    inspector_scene_data: ("Сцена", "Scene"),
+    inspector_nodes_count: ("узлов", "nodes"),
+    inspector_links_count: ("связей", "links"),
+    inspector_objects_count: ("объектов", "objects"),
+    inspector_materials_count: ("материалов", "materials"),
+    inspector_lights_count: ("светильников", "lights"),
+    inspector_particles_count: ("частиц", "particles"),
+    inspector_no_graph_selection: (
+        "Узел или связь не выбраны",
+        "No node or link selected"
+    ),
+    inspector_object_type: ("тип", "type"),
+    inspector_summary: ("Сводка", "Summary"),
+    inspector_selected_joint: ("Выбранный сустав", "Selected joint"),
+    inspector_preview: ("Превью скиннинга", "Skinning preview"),
+    inspector_preview_not_built: ("не собрано", "not built"),
+    inspector_preview_built: ("собрано", "built"),
+    inspector_weight_records: ("записей весов", "weight records"),
+    inspector_sandbox_object: ("Объект превью", "Preview object"),
+    inspector_sandbox_camera: ("Камера превью", "Preview camera"),
+    inspector_sandbox_light: ("Свет сцены", "Scene light"),
+    inspector_type_camera: ("камера", "camera"),
+    inspector_type_light: ("свет", "light"),
+    inspector_type_object: ("объект", "object"),
+    inspector_asset_summary: ("Ресурс", "Asset"),
+    inspector_asset_none: ("Ресурс не выбран", "No asset selected"),
+    inspector_asset_type: ("тип", "type"),
+    inspector_diagnostics: ("Диагностика", "Diagnostics"),
+    inspector_diag_errors: ("ошибок", "errors"),
+    inspector_diag_warnings: ("предупреждений", "warnings"),
+    inspector_diag_profiler: ("профайлер", "profiler"),
+    inspector_diag_no_frames: ("кадров ещё нет", "no frames yet"),
+    inspector_selected_joint_data: ("Данные сустава", "Joint data"),
+    inspector_joint_parent: ("родитель", "parent"),
+    inspector_joint_rest: ("rest", "rest"),
+    inspector_joint_limits: ("лимиты", "limits"),
+    inspector_joint_weighted: ("вершин с весами", "weighted vertices"),
+
+    // Outliner.
+    outliner_search_hint: ("Поиск…", "Search…"),
+    outliner_search_active: (
+        "Ввод поиска (Esc — выход)",
+        "Search input (Esc to exit)"
+    ),
+    outliner_layer_all: ("Все слои", "All layers"),
+    outliner_filter_prefix: ("Слой", "Layer"),
+    outliner_no_matches: ("Ничего не найдено", "No matches"),
+    outliner_objects_count: ("объектов", "objects"),
+    outliner_group_preview: ("Песочница", "Sandbox"),
+    outliner_group_location: ("Локация", "Location"),
+    outliner_group_skeleton: ("Скелет", "Skeleton"),
+    outliner_group_graph: ("Узлы графа", "Graph nodes"),
+    outliner_object: ("Объект", "Object"),
+    outliner_camera: ("Камера", "Camera"),
+    outliner_light: ("Свет", "Light"),
+    outliner_joints_count: ("суставов", "joints"),
+    outliner_nodes_count: ("узлов", "nodes"),
+    outliner_visibility_tip: ("Показать/скрыть объект", "Show/hide object"),
+    layer_ground: ("Земля", "Ground"),
+    layer_structures: ("Строения", "Structures"),
+    layer_props: ("Реквизит", "Props"),
+    layer_nature: ("Природа", "Nature"),
+    layer_interactive: ("Интерактив", "Interactive"),
+    layer_triggers: ("Триггеры", "Triggers"),
+    layer_decor: ("Декор", "Decor"),
+    status_sel_object: ("выбр: объект", "sel: object"),
+    status_sel_camera: ("выбр: камера", "sel: camera"),
+    status_sel_light: ("выбр: свет", "sel: light"),
+    status_sel_joint: ("выбр: сустав", "sel: joint"),
 
     // Console, content browser, profiler, status bar.
     console_title: ("Консоль", "Console"),
@@ -1034,6 +1229,80 @@ msg_fn!(msg_dock_layout_reset(lang) => {
     ru: "раскладка восстановлена по умолчанию",
     en: "dock layout reset to DefaultDockLayout"
 });
+msg_fn!(msg_workspace_switched(lang, name: &str) => {
+    ru: "рабочее пространство: {}",
+    en: "workspace: {}"
+});
+msg_fn!(msg_unknown_workspace(lang, text: &str) => {
+    ru: "неизвестное рабочее пространство '{}'",
+    en: "unknown workspace '{}'"
+});
+/// Localized message for bottom strip collapse/expand.
+#[must_use]
+pub fn msg_bottom_panel_state(lang: Lang, collapsed: bool) -> String {
+    match (lang, collapsed) {
+        (Lang::Ru, true) => "нижняя панель свёрнута".to_string(),
+        (Lang::Ru, false) => "нижняя панель развёрнута".to_string(),
+        (Lang::En, true) => "bottom panel collapsed".to_string(),
+        (Lang::En, false) => "bottom panel expanded".to_string(),
+    }
+}
+msg_fn!(msg_viewport_tool_changed(lang, tool: &str) => {
+    ru: "инструмент вьюпорта: {}",
+    en: "viewport tool: {}"
+});
+msg_fn!(msg_viewport_space_changed(lang, space: &str) => {
+    ru: "система координат: {}",
+    en: "transform space: {}"
+});
+msg_fn!(msg_outliner_selected(lang, label: &str) => {
+    ru: "выбрано: {}",
+    en: "selected: {}"
+});
+msg_fn!(msg_outliner_visibility(lang, label: &str, state: &str) => {
+    ru: "{}: {}",
+    en: "{}: {}"
+});
+msg_fn!(msg_pick_cleared(lang) => {
+    ru: "выбор снят",
+    en: "selection cleared"
+});
+msg_fn!(msg_object_transformed(lang, id: &str) => {
+    ru: "объект изменён: {}",
+    en: "object edited: {}"
+});
+msg_fn!(msg_viewport_drag_cancelled(lang) => {
+    ru: "трансформация отменена (Esc)",
+    en: "transform cancelled (Esc)"
+});
+msg_fn!(msg_viewport_focus(lang, label: &str) => {
+    ru: "камера наведена на {}",
+    en: "camera focused on {}"
+});
+msg_fn!(msg_viewport_focus_none(lang) => {
+    ru: "нечего фокусировать: объект не выбран",
+    en: "nothing to focus: no object selected"
+});
+msg_fn!(msg_value_non_finite(lang) => {
+    ru: "значение должно быть конечным (не NaN/Inf)",
+    en: "value must be finite (not NaN/Inf)"
+});
+msg_fn!(msg_scale_range(lang, min: f32, max: f32, value: f32) => {
+    ru: "масштаб должен быть в {:.1}..={:.1}, получено {:.2}",
+    en: "scale must be in {:.1}..={:.1}, got {:.2}"
+});
+msg_fn!(msg_transform_invalid(lang) => {
+    ru: "некорректная трансформация объекта",
+    en: "invalid object transform"
+});
+msg_fn!(msg_no_object_selected(lang) => {
+    ru: "объект не выбран",
+    en: "no object selected"
+});
+msg_fn!(msg_viewport_mode_changed(lang, mode: &str) => {
+    ru: "режим вьюпорта: {}",
+    en: "viewport mode: {}"
+});
 
 // Command history / undo-redo messages.
 msg_fn!(msg_history_undone(lang, id: u64, label: &str) => {
@@ -1056,15 +1325,64 @@ msg_fn!(msg_history_error(lang, action: &str, error: &str) => {
     ru: "{}: {}",
     en: "{}: {}"
 });
-// Batch messages are used by the editor tooling batch API (wired to tests
-// ahead of composite UI gestures).
-msg_fn!(#[allow(dead_code)] msg_history_batch_committed(lang, id: u64, ops: usize) => {
+// Batch messages are used by composite editor UI gestures.
+msg_fn!(msg_history_batch_committed(lang, id: u64, ops: usize) => {
     ru: "группа изменений #{} зафиксирована (операций: {})",
     en: "edit group #{} committed ({} operation(s))"
 });
-msg_fn!(#[allow(dead_code)] msg_history_batch_cancelled(lang) => {
+msg_fn!(msg_history_batch_cancelled(lang) => {
     ru: "группа изменений отменена",
     en: "edit group cancelled"
+});
+
+// Rigging messages.
+msg_fn!(msg_rigging_error(lang, error: &str) => {
+    ru: "ошибка риггинга: {}",
+    en: "rigging error: {}"
+});
+msg_fn!(msg_rigging_validate_ok(lang, joints: usize, weighted: usize) => {
+    ru: "риггинг проверен · суставов: {}, вершин с весами: {}",
+    en: "rigging validated · joints: {}, weighted vertices: {}"
+});
+msg_fn!(msg_rigging_chain_added(lang, count: usize) => {
+    ru: "добавлена цепочка суставов: {}",
+    en: "added joint chain: {}"
+});
+msg_fn!(msg_rigging_weights_assigned(lang, vertex: usize) => {
+    ru: "назначены веса вершины {}",
+    en: "assigned weights for vertex {}"
+});
+msg_fn!(msg_rigging_weights_painted(lang, vertex: usize, joint: usize) => {
+    ru: "покрашена вершина {} (сустав {})",
+    en: "painted vertex {} (joint {})"
+});
+msg_fn!(msg_rigging_normalized(lang, changed: bool) => {
+    ru: "веса нормализованы: {}",
+    en: "weights normalized: {}"
+});
+msg_fn!(msg_rigging_auto_weights(lang, count: usize) => {
+    ru: "авто-веса назначены · вершин: {}",
+    en: "auto weights assigned · vertices: {}"
+});
+msg_fn!(msg_rigging_weights_cleared(lang, vertex: usize) => {
+    ru: "веса вершины {} очищены",
+    en: "weights cleared for vertex {}"
+});
+msg_fn!(msg_rigging_limits_toggled(lang, joint: usize, enabled: bool) => {
+    ru: "лимиты сустава #{}: {}",
+    en: "joint #{} limits: {}"
+});
+msg_fn!(msg_rigging_preview_ok(lang, source: &str, checksum: u64) => {
+    ru: "превью скиннинга собрано: {} (хеш {:016x})",
+    en: "skinning preview built: {} (hash {:016x})"
+});
+msg_fn!(msg_rigging_preview_native_loaded(lang, path: &str, checksum: u64) => {
+    ru: "native-ассет загружен: {} (хеш {:016x})",
+    en: "native asset loaded: {} (hash {:016x})"
+});
+msg_fn!(msg_rigging_preview_error(lang, error: &str) => {
+    ru: "ошибка превью скиннинга: {}",
+    en: "skinning preview error: {}"
 });
 
 // Scene diagnostics.

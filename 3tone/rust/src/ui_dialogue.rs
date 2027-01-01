@@ -4566,6 +4566,68 @@ mod tests {
         assert!(panel.selected_choice().is_some());
     }
 
+    #[test]
+    fn dialogue_ui_benchmark_smoke_hash_fold() {
+        let font = test_font();
+        let mut expected: Option<u64> = None;
+        let mut fold: u64 = 0;
+        for _ in 0..64 {
+            let mut panel = DialogueUi::new(DialogueUiConfig::default()).unwrap();
+            let mut ui = Ui::with_default_theme();
+            let mut session = choice_session();
+            let first =
+                run_frame(&mut panel, &mut ui, &input(), vp(), &font, &mut session).unwrap();
+            let second = run_frame(
+                &mut panel,
+                &mut ui,
+                &key_input(KeyCode::ArrowDown),
+                vp(),
+                &font,
+                &mut session,
+            )
+            .unwrap();
+            let list = ui.draw_list().clone();
+            list.validate().unwrap();
+            assert!(text_vertices(&list) > 0);
+
+            let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+            acc ^= u64::from(first.consumed_input);
+            acc = acc.wrapping_mul(1_099_511_628_211);
+            acc ^= u64::from(second.consumed_input);
+            acc = acc.wrapping_mul(1_099_511_628_211);
+            acc ^= panel.layout_rebuilds();
+            acc = acc.wrapping_mul(1_099_511_628_211);
+            for batch in &list.batches {
+                acc ^= batch.vertices.len() as u64;
+                acc = acc.wrapping_mul(1_099_511_628_211);
+                acc ^= batch.indices.len() as u64;
+                acc = acc.wrapping_mul(1_099_511_628_211);
+                for vertex in &batch.vertices {
+                    acc ^= u64::from(vertex.pos.x.to_bits());
+                    acc = acc.wrapping_mul(1_099_511_628_211);
+                    acc ^= u64::from(vertex.pos.y.to_bits());
+                    acc = acc.wrapping_mul(1_099_511_628_211);
+                }
+            }
+
+            let wrapped = wrap_text(&font, "AAAA VVVV AAAA VVVV", 18.0, 120.0, 4).unwrap();
+            for line in &wrapped.lines {
+                acc ^= line.len() as u64;
+                acc = acc.wrapping_mul(1_099_511_628_211);
+            }
+            acc ^= u64::from(wrapped.truncated);
+            acc = acc.wrapping_mul(1_099_511_628_211);
+
+            match expected {
+                Some(previous) => assert_eq!(previous, acc),
+                None => expected = Some(acc),
+            }
+            fold = fold.wrapping_add(acc).rotate_left(7) ^ acc;
+        }
+        assert!(expected.is_some());
+        assert_ne!(fold, 0);
+    }
+
     fn load_system_font() -> Option<Font> {
         for path in [
             "C:/Windows/Fonts/segoeui.ttf",

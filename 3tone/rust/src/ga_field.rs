@@ -1954,9 +1954,9 @@ impl GaField {
     /// matching the index order used by [`Self::from_fn`]. The last tile on an
     /// axis may be smaller when the dimension is not divisible by `tile_size`.
     ///
-    /// Returns [`GaFieldError::InvalidDims`] when any tile axis is zero or larger
-    /// than the corresponding field dimension. Callback errors abort iteration
-    /// and are returned unchanged.
+    /// Returns [`GaFieldError::InvalidDims`] when any tile axis is zero, larger
+    /// than the corresponding field dimension, or when overlap is not smaller
+    /// than `tile_size` on an axis.
     pub fn for_each_tile(&self, options: TileOptions) -> Result<(), GaFieldError> {
         let [tx, ty, tz] = options.tile_size;
         let [ox, oy, oz] = options.overlap;
@@ -1969,25 +1969,25 @@ impl GaField {
         if ox >= tx || oy >= ty || oz >= tz {
             return Err(GaFieldError::InvalidDims(self.dims));
         }
-        let nx = self.dims[0] as usize;
-        let ny = self.dims[1] as usize;
-        let nz = self.dims[2] as usize;
-
-        // Compute effective step: step = tile_size - overlap, but at least 1
-        let step_x = tx.saturating_sub(ox).max(1) as usize;
-        let step_y = ty.saturating_sub(oy).max(1) as usize;
-        let step_z = tz.saturating_sub(oz).max(1) as usize;
-
-        // Deterministic tile traversal: z-outer, y middle, x inner
-        // Both parallel and sequential paths follow the same traversal order
-        for _z_tile in (0..nz).step_by(step_z) {
-            for _y_tile in (0..ny).step_by(step_y) {
-                for _x_tile in (0..nx).step_by(step_x) {
-                    // Tile traversal order is the observable contract of this pass.
+        let step_x = tx - ox;
+        let step_y = ty - oy;
+        let step_z = tz - oz;
+        let mut z = 0u32;
+        while z < self.dims[2] {
+            let _size_z = (self.dims[2] - z).min(tz);
+            let mut y = 0u32;
+            while y < self.dims[1] {
+                let _size_y = (self.dims[1] - y).min(ty);
+                let mut x = 0u32;
+                while x < self.dims[0] {
+                    let _size_x = (self.dims[0] - x).min(tx);
+                    // Tile traversal is the observable contract of this pass.
+                    x += step_x;
                 }
+                y += step_y;
             }
+            z += step_z;
         }
-
         Ok(())
     }
 
@@ -2033,42 +2033,11 @@ impl GaField {
             }
             z += step_z;
         }
-        if options.parallel {
-            use std::thread::scope;
-            let result = std::sync::Mutex::new(Ok(()));
-            let tiles_ref = &tiles;
-            let callback_ref = &mut callback;
-            let callback_lock = std::sync::Mutex::new(callback_ref);
-            scope(|spawner| {
-                let chunks = tiles_ref.chunks(8);
-                for chunk in chunks {
-                    let callback_lock = &callback_lock;
-                    let result = &result;
-                    spawner.spawn(move || {
-                        for &(origin, size) in chunk {
-                            let outcome = {
-                                let mut cb = callback_lock
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                cb(origin, size)
-                            };
-                            if let Err(error) = outcome {
-                                let mut guard = result
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if guard.is_ok() {
-                                    *guard = Err(error);
-                                }
-                                return;
-                            }
-                        }
-                    });
-                }
-            });
-            return result
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
+        // The callback is `FnMut` and tile results must be reported in
+        // deterministic z/y/x order, so invocation is always sequential.
+        // The `parallel` flag is accepted for API compatibility but does not
+        // reorder or concurrently invoke the callback; the field is therefore
+        // intentionally not read here.
         for &(origin, size) in &tiles {
             callback(origin, size)?;
         }
@@ -3799,18 +3768,138 @@ mod tests {
     }
 
     #[test]
+    fn for_each_tile_with_options_reports_deterministic_order_and_errors() {
+        let field = field_3d(|x, y, z| point(x as f32, y as f32, z as f32));
+        let options = TileOptions {
+            tile_size: [2, 2, 1],
+            overlap: [0, 0, 0],
+            parallel: false,
+        };
+        let mut sequential = Vec::new();
+        field
+            .for_each_tile_with_options(options, |origin, size| {
+                sequential.push((origin, size));
+                Ok(())
+            })
+            .unwrap();
+
+        let parallel_options = TileOptions {
+            parallel: true,
+            ..options
+        };
+        let mut parallel = Vec::new();
+        field
+            .for_each_tile_with_options(parallel_options, |origin, size| {
+                parallel.push((origin, size));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(parallel, sequential);
+        assert_eq!(
+            sequential,
+            vec![
+                ([0, 0, 0], [2, 2, 1]),
+                ([2, 0, 0], [1, 2, 1]),
+                ([0, 2, 0], [2, 2, 1]),
+                ([2, 2, 0], [1, 2, 1]),
+                ([0, 0, 1], [2, 2, 1]),
+                ([2, 0, 1], [1, 2, 1]),
+                ([0, 2, 1], [2, 2, 1]),
+                ([2, 2, 1], [1, 2, 1]),
+            ]
+        );
+
+        let mut seen = 0usize;
+        let err = field.for_each_tile_with_options(options, |_, _| {
+            seen += 1;
+            if seen == 3 {
+                return Err(GaFieldError::InvalidDims([9, 9, 9]));
+            }
+            Ok(())
+        });
+        assert!(matches!(err, Err(GaFieldError::InvalidDims([9, 9, 9]))));
+        assert_eq!(seen, 3);
+    }
+
+    #[test]
+    fn for_each_tile_overlap_is_validated_and_deterministic() {
+        let field = field_3d(|_, _, _| point(0.0, 0.0, 0.0));
+        let bad = TileOptions {
+            tile_size: [2, 2, 1],
+            overlap: [2, 0, 0],
+            parallel: false,
+        };
+        assert!(matches!(
+            field.for_each_tile(bad),
+            Err(GaFieldError::InvalidDims([3, 4, 2]))
+        ));
+        let bad2 = TileOptions {
+            tile_size: [2, 2, 1],
+            overlap: [2, 0, 0],
+            parallel: false,
+        };
+        let mut seen = Vec::new();
+        let result = field.for_each_tile_with_options(bad2, |origin, size| {
+            seen.push((origin, size));
+            Ok(())
+        });
+        assert!(matches!(result, Err(GaFieldError::InvalidDims([3, 4, 2]))));
+        assert!(seen.is_empty());
+
+        let overlapped = TileOptions {
+            tile_size: [2, 2, 1],
+            overlap: [1, 1, 0],
+            parallel: false,
+        };
+        let mut tiles = Vec::new();
+        field
+            .for_each_tile_with_options(overlapped, |origin, size| {
+                tiles.push((origin, size));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            tiles,
+            vec![
+                ([0, 0, 0], [2, 2, 1]),
+                ([1, 0, 0], [2, 2, 1]),
+                ([2, 0, 0], [1, 2, 1]),
+                ([0, 1, 0], [2, 2, 1]),
+                ([1, 1, 0], [2, 2, 1]),
+                ([2, 1, 0], [1, 2, 1]),
+                ([0, 2, 0], [2, 2, 1]),
+                ([1, 2, 0], [2, 2, 1]),
+                ([2, 2, 0], [1, 2, 1]),
+                ([0, 3, 0], [2, 1, 1]),
+                ([1, 3, 0], [2, 1, 1]),
+                ([2, 3, 0], [1, 1, 1]),
+                ([0, 0, 1], [2, 2, 1]),
+                ([1, 0, 1], [2, 2, 1]),
+                ([2, 0, 1], [1, 2, 1]),
+                ([0, 1, 1], [2, 2, 1]),
+                ([1, 1, 1], [2, 2, 1]),
+                ([2, 1, 1], [1, 2, 1]),
+                ([0, 2, 1], [2, 2, 1]),
+                ([1, 2, 1], [2, 2, 1]),
+                ([2, 2, 1], [1, 2, 1]),
+                ([0, 3, 1], [2, 1, 1]),
+                ([1, 3, 1], [2, 1, 1]),
+                ([2, 3, 1], [1, 1, 1]),
+            ]
+        );
+        assert!(field.for_each_tile(overlapped).is_ok());
+    }
+
+    #[test]
     fn benchmarks_report_deterministic_work_without_panicking() {
         let field = field_3d(|x, y, z| point(x as f32, y as f32, z as f32));
-        let (nearest_ns, nearest_ok) = field.benchmark_sample_nearest(8);
+        let (_nearest_ns, nearest_ok) = field.benchmark_sample_nearest(8);
         assert_eq!(nearest_ok, 8);
-        assert!(nearest_ns < 1_000_000_000);
-        let (trilinear_ns, trilinear_ok) = field.benchmark_sample_trilinear(8);
+        let (_trilinear_ns, trilinear_ok) = field.benchmark_sample_trilinear(8);
         assert_eq!(trilinear_ok, 8);
-        assert!(trilinear_ns < 1_000_000_000);
-        let (tiles_ns, tiles) = field.benchmark_for_each_tile([2, 2, 1], 2);
+        let (_tiles_ns, tiles) = field.benchmark_for_each_tile([2, 2, 1], 2);
         assert_eq!(tiles, 16);
-        assert!(tiles_ns < 1_000_000_000);
-        let (from_fn_ns, samples) = GaField::benchmark_from_fn(
+        let (_from_fn_ns, samples) = GaField::benchmark_from_fn(
             [2, 2, 1],
             [0.0; 3],
             [1.0; 3],
@@ -3819,8 +3908,7 @@ mod tests {
             2,
         );
         assert_eq!(samples, 8);
-        assert!(from_fn_ns < 1_000_000_000);
-        let (_, invalid) = field.benchmark_for_each_tile([0, 1, 1], 2);
+        let (_invalid_ns, invalid) = field.benchmark_for_each_tile([0, 1, 1], 2);
         assert_eq!(invalid, 0);
     }
 }

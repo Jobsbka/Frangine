@@ -2747,27 +2747,283 @@ mod tests {
 
     #[test]
     fn hud_anim_benchmark_smoke_deterministic() {
+        fn fold_bits(acc: u64, value: f32) -> u64 {
+            let bits = u64::from(value.to_bits());
+            acc.wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(bits ^ (bits.rotate_left(17)))
+        }
+
         let (_tree, ids) = tree_with_nodes(64);
         let mut a = HudAnimator::new();
         let mut b = HudAnimator::new();
-        for (i, node) in ids.iter().copied().enumerate() {
-            let target = i as f32;
+        for (index, node) in ids.iter().copied().enumerate() {
+            let target = index as f32;
             a.tween(node, HudProperty::OffsetX, target, 0.5, Easing::Linear)
                 .unwrap();
             b.tween(node, HudProperty::OffsetX, target, 0.5, Easing::Linear)
                 .unwrap();
         }
-        let t0 = std::time::Instant::now();
-        a.update(0.5).unwrap();
-        b.update(0.5).unwrap();
-        let dt = t0.elapsed();
-        for (i, node) in ids.iter().copied().enumerate() {
-            assert_eq!(a.motion(node), b.motion(node));
-            assert_close(a.motion(node).offset[0], i as f32, 0.001);
+        let mut fold_a = 0u64;
+        let mut fold_b = 0u64;
+        for _ in 0..64 {
+            a.update(1.0 / 128.0).unwrap();
+            b.update(1.0 / 128.0).unwrap();
+            for node in &ids {
+                let ma = a.motion(*node);
+                let mb = b.motion(*node);
+                assert_eq!(ma, mb);
+                fold_a = fold_bits(fold_a, ma.offset[0]);
+                fold_b = fold_bits(fold_b, mb.offset[0]);
+                fold_a = fold_bits(fold_a, ma.opacity);
+                fold_b = fold_bits(fold_b, mb.opacity);
+                fold_a = fold_bits(fold_a, ma.scale);
+                fold_b = fold_bits(fold_b, mb.scale);
+            }
+        }
+        for (index, node) in ids.iter().copied().enumerate() {
+            assert_close(a.motion(node).offset[0], index as f32, 0.001);
         }
         assert_eq!(a.active_count(), 0);
         assert_eq!(b.active_count(), 0);
-        assert!(dt.as_secs() < 5, "hud anim smoke too slow: {dt:?}");
+        assert_eq!(fold_a, fold_b);
+        assert_ne!(fold_a, 0);
+    }
+
+    #[test]
+    fn binder_apply_validates_unknown_node_even_when_key_missing() {
+        let (mut tree, nodes) = tree_with_nodes(1);
+        let known = nodes[0];
+        let (_other_tree, other_ids) = tree_with_nodes(2);
+        let missing = other_ids[1];
+        let mut data = HudData::new();
+        data.set_text("present", "ok").unwrap();
+
+        let mut binder = HudBinder::new();
+        binder.bind(known, "present", HudBindingKind::Text).unwrap();
+        binder
+            .bind(missing, "absent", HudBindingKind::Text)
+            .unwrap();
+        let before = tree.node(known).unwrap().text().map(str::to_owned);
+        let err = binder.apply(&mut tree, &data).unwrap_err();
+        assert_eq!(err, HudAnimError::UnknownNode(missing));
+        assert_eq!(tree.node(known).unwrap().text(), before.as_deref());
+    }
+
+    #[test]
+    fn binder_bind_rejects_invalid_key_and_missing_node_reports_unknown() {
+        let (mut tree, ids) = tree_with_nodes(1);
+        let node = ids[0];
+        let mut binder = HudBinder::new();
+        assert_eq!(
+            binder.bind(node, "", HudBindingKind::Text),
+            Err(HudAnimError::InvalidParameter {
+                context: "empty data key"
+            })
+        );
+        let long_key = "k".repeat(MAX_DATA_KEY_BYTES + 1);
+        assert_eq!(
+            binder.bind(node, &long_key, HudBindingKind::Text),
+            Err(HudAnimError::DataKeyTooLong {
+                len: MAX_DATA_KEY_BYTES + 1,
+                limit: MAX_DATA_KEY_BYTES,
+            })
+        );
+        assert_eq!(binder.len(), 0);
+
+        let (_other_tree, other_ids) = tree_with_nodes(2);
+        let missing = other_ids[1];
+        binder
+            .bind(missing, "missing", HudBindingKind::Visible)
+            .unwrap();
+        let mut data = HudData::new();
+        data.set_bool("missing", true).unwrap();
+        assert_eq!(
+            binder.apply(&mut tree, &data),
+            Err(HudAnimError::UnknownNode(missing))
+        );
+    }
+
+    #[test]
+    fn animator_limits_cover_sequence_and_spring_node_capacity() {
+        let (_, nodes) = tree_with_nodes(MAX_ANIMATED_NODES + 1);
+        let mut animator = HudAnimator::new();
+        for node in &nodes[..MAX_ANIMATED_NODES] {
+            animator
+                .spring(*node, HudProperty::Scale, 2.0, 100.0, 10.0)
+                .unwrap();
+        }
+        assert_eq!(animator.active_count(), MAX_ANIMATED_NODES);
+        assert_eq!(
+            animator.sequence(
+                nodes[MAX_ANIMATED_NODES],
+                HudProperty::Opacity,
+                &[(0.5, 1.0, Easing::Linear)]
+            ),
+            Err(HudAnimError::TooManyAnimations {
+                count: MAX_ANIMATED_NODES + 1,
+                limit: MAX_ANIMATED_NODES,
+            })
+        );
+        assert_eq!(
+            animator.spring(
+                nodes[MAX_ANIMATED_NODES],
+                HudProperty::OffsetX,
+                1.0,
+                100.0,
+                10.0
+            ),
+            Err(HudAnimError::TooManyAnimations {
+                count: MAX_ANIMATED_NODES + 1,
+                limit: MAX_ANIMATED_NODES,
+            })
+        );
+        animator
+            .sequence(
+                nodes[0],
+                HudProperty::OffsetX,
+                &[(1.0, 0.0, Easing::Step), (2.0, 1.0, Easing::Linear)],
+            )
+            .unwrap();
+        assert_eq!(animator.motion(nodes[0]).offset[0], 1.0);
+        assert_eq!(animator.active_count(), MAX_ANIMATED_NODES + 1);
+    }
+
+    #[test]
+    fn sequence_zero_duration_middle_step_applies_when_reached() {
+        let node = single_node();
+        let mut animator = HudAnimator::new();
+        animator
+            .sequence(
+                node,
+                HudProperty::OffsetX,
+                &[
+                    (10.0, 1.0, Easing::Linear),
+                    (20.0, 0.0, Easing::Step),
+                    (30.0, 1.0, Easing::Linear),
+                ],
+            )
+            .unwrap();
+        animator.update(0.5).unwrap();
+        animator.update(0.5).unwrap();
+        // First segment completed at boundary; next update applies the zero-duration
+        // middle step and then advances into the following segment with remaining dt.
+        animator.update(0.1).unwrap();
+        assert_close(animator.motion(node).offset[0], 21.0, 1e-4);
+        assert_eq!(animator.active_count(), 1);
+        animator.update(0.4).unwrap();
+        assert_close(animator.motion(node).offset[0], 25.0, 1e-4);
+        animator.update(0.5).unwrap();
+        assert_eq!(animator.motion(node).offset[0], 30.0);
+        assert_eq!(animator.active_count(), 0);
+    }
+
+    #[test]
+    fn motion_rect_and_apply_motion_reject_non_finite_rect() {
+        let node = single_node();
+        let placement = HudPlacement {
+            node,
+            rect: Rect::from_pos_size(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0)).unwrap(),
+            text: None,
+            style: HudStyle::default(),
+            z: 0,
+        };
+        let motion = HudMotion::default();
+        let bad_rect = Rect {
+            min: Vec2::new(f32::NAN, 0.0),
+            max: Vec2::new(1.0, 1.0),
+        };
+        assert!(matches!(
+            motion_rect(bad_rect, &motion),
+            Err(HudAnimError::Ui(UiError::NonFiniteValue { .. }))
+        ));
+        let bad_placement = HudPlacement {
+            rect: bad_rect,
+            ..placement
+        };
+        assert!(matches!(
+            apply_motion(&bad_placement, &motion),
+            Err(HudAnimError::Ui(UiError::NonFiniteValue { .. }))
+        ));
+    }
+
+    #[test]
+    fn hud_data_set_replaces_existing_and_clear_property_unknown_node_is_noop() {
+        let mut data = HudData::new();
+        data.set("k", HudValue::Bool(true)).unwrap();
+        assert_eq!(data.get("k"), Some(&HudValue::Bool(true)));
+        data.set("k", HudValue::Number(3.0)).unwrap();
+        assert_eq!(data.get("k"), Some(&HudValue::Number(3.0)));
+        assert_eq!(data.len(), 1);
+        data.set_number("k", 4.0).unwrap();
+        assert_eq!(data.get("k"), Some(&HudValue::Number(4.0)));
+        data.set_text("k", "txt").unwrap();
+        assert_eq!(data.get("k"), Some(&HudValue::Text("txt".to_owned())));
+        data.set_bool("k", false).unwrap();
+        assert_eq!(data.get("k"), Some(&HudValue::Bool(false)));
+        assert_eq!(data.len(), 1);
+
+        let mut animator = HudAnimator::new();
+        let (_other_tree, other_ids) = tree_with_nodes(1);
+        let missing = other_ids[0];
+        animator.clear_property(missing, HudProperty::Opacity);
+        animator.reset_node(missing);
+        assert_eq!(animator.motion(missing), HudMotion::default());
+        assert_eq!(animator.active_count(), 0);
+    }
+
+    #[test]
+    fn duration_and_delta_boundaries_are_enforced() {
+        let node = single_node();
+        let mut animator = HudAnimator::new();
+        assert_eq!(
+            animator.tween(node, HudProperty::Opacity, 0.0, -0.001, Easing::Linear),
+            Err(HudAnimError::InvalidDuration { value: -0.001 })
+        );
+        assert_eq!(
+            animator.tween(
+                node,
+                HudProperty::Opacity,
+                0.0,
+                MAX_DURATION_SECONDS + 1.0,
+                Easing::Linear
+            ),
+            Err(HudAnimError::InvalidDuration {
+                value: MAX_DURATION_SECONDS + 1.0
+            })
+        );
+        assert!(matches!(
+            animator.tween(
+                node,
+                HudProperty::Opacity,
+                0.0,
+                f32::INFINITY,
+                Easing::Linear
+            ),
+            Err(HudAnimError::InvalidDuration { .. })
+        ));
+
+        animator
+            .tween(
+                node,
+                HudProperty::Opacity,
+                0.0,
+                MAX_DURATION_SECONDS,
+                Easing::Linear,
+            )
+            .unwrap();
+        assert_eq!(animator.active_count(), 1);
+        assert_eq!(animator.update(-0.0), Ok(()));
+        assert_eq!(
+            animator.update(-0.001),
+            Err(HudAnimError::InvalidDeltaTime { value: -0.001 })
+        );
+        assert_eq!(
+            animator.update(MAX_DELTA_TIME + 0.001),
+            Err(HudAnimError::InvalidDeltaTime {
+                value: MAX_DELTA_TIME + 0.001
+            })
+        );
+        assert_eq!(animator.active_count(), 1);
     }
 
     #[test]

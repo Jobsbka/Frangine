@@ -38,11 +38,6 @@
 //! stacks, any pending batch and id allocation so a fresh history session always
 //! starts at id `1`.
 
-// The editor is a binary crate: this tooling module exposes the generic
-// execute/batch/meta API ahead of panel wiring, and unit tests exercise every
-// helper including the ahead-of-UI batch paths.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
@@ -808,6 +803,8 @@ pub enum EditorEditKind {
     LocationSeed,
     /// Adjust the selected location object parameter.
     LocationAdjust,
+    /// Transform or uniformly scale a location object (gizmo/inspector).
+    LocationTransform,
     /// Load a location scene from JSON.
     LocationLoad,
     /// Add a joint to the rigging skeleton.
@@ -816,6 +813,10 @@ pub enum EditorEditKind {
     RiggingWeights,
     /// Normalize all skin weights.
     RiggingNormalize,
+    /// Change the maximum influences limit.
+    RiggingMaxInfluences,
+    /// Toggle/edit joint limits.
+    RiggingLimits,
 }
 
 impl EditorEditKind {
@@ -836,10 +837,13 @@ impl EditorEditKind {
             Self::LocationPreset => "location.preset",
             Self::LocationSeed => "location.seed",
             Self::LocationAdjust => "location.adjust",
+            Self::LocationTransform => "location.transform",
             Self::LocationLoad => "location.load",
             Self::RiggingAddJoint => "rigging.add_joint",
             Self::RiggingWeights => "rigging.weights",
             Self::RiggingNormalize => "rigging.normalize",
+            Self::RiggingMaxInfluences => "rigging.max_influences",
+            Self::RiggingLimits => "rigging.limits",
         }
     }
 
@@ -860,10 +864,13 @@ impl EditorEditKind {
             "location.preset" => Some(Self::LocationPreset),
             "location.seed" => Some(Self::LocationSeed),
             "location.adjust" => Some(Self::LocationAdjust),
+            "location.transform" => Some(Self::LocationTransform),
             "location.load" => Some(Self::LocationLoad),
             "rigging.add_joint" => Some(Self::RiggingAddJoint),
             "rigging.weights" => Some(Self::RiggingWeights),
             "rigging.normalize" => Some(Self::RiggingNormalize),
+            "rigging.max_influences" => Some(Self::RiggingMaxInfluences),
+            "rigging.limits" => Some(Self::RiggingLimits),
             _ => None,
         }
     }
@@ -885,10 +892,13 @@ impl EditorEditKind {
             Self::LocationPreset => "смена пресета локации",
             Self::LocationSeed => "изменение seed локации",
             Self::LocationAdjust => "параметр объекта локации",
+            Self::LocationTransform => "трансформация объекта локации",
             Self::LocationLoad => "загрузка локации",
             Self::RiggingAddJoint => "добавление сустава",
             Self::RiggingWeights => "назначение весов",
             Self::RiggingNormalize => "нормализация весов",
+            Self::RiggingMaxInfluences => "лимит влияний",
+            Self::RiggingLimits => "лимиты сустава",
         }
     }
 
@@ -909,10 +919,13 @@ impl EditorEditKind {
             Self::LocationPreset => "cycle location preset",
             Self::LocationSeed => "nudge location seed",
             Self::LocationAdjust => "adjust location object",
+            Self::LocationTransform => "transform location object",
             Self::LocationLoad => "load location",
             Self::RiggingAddJoint => "add joint",
             Self::RiggingWeights => "assign weights",
             Self::RiggingNormalize => "normalize weights",
+            Self::RiggingMaxInfluences => "max influences",
+            Self::RiggingLimits => "joint limits",
         }
     }
 }

@@ -36,6 +36,8 @@ pub struct LocationPreviewFrame<'a> {
     pub scene: &'a NativeScene,
     pub revision: u64,
     pub time: f32,
+    /// Editor-side hidden object ids (kept out of rendering and picking).
+    pub hidden: &'a BTreeSet<String>,
 }
 
 struct LocationBatch {
@@ -58,6 +60,7 @@ struct LocationParticles {
 /// Owned GPU resources and lighting state for the location preview.
 pub struct LocationViewport {
     uploaded_revision: u64,
+    uploaded_hidden: Vec<String>,
     loaded: bool,
     handles: Vec<ResourceHandle>,
     batches: Vec<LocationBatch>,
@@ -79,6 +82,7 @@ impl LocationViewport {
     pub fn new() -> Self {
         Self {
             uploaded_revision: 0,
+            uploaded_hidden: Vec::new(),
             loaded: false,
             handles: Vec::new(),
             batches: Vec::new(),
@@ -97,6 +101,7 @@ impl LocationViewport {
         self.sky_batches = 0;
         self.dynamics.clear();
         self.particles = None;
+        self.uploaded_hidden.clear();
         self.loaded = false;
     }
 
@@ -110,7 +115,7 @@ impl LocationViewport {
         projection: &Mat4,
         commands: &mut Vec<DrawCommand>,
     ) -> Result<(), String> {
-        self.ensure_uploaded(renderer, frame.scene, frame.revision)?;
+        self.ensure_uploaded(renderer, frame.scene, frame.revision, frame.hidden)?;
         let _ = (view, projection);
         if self.sky_batches > 0 {
             // Sky dome/moon are authored as soft sky surfaces; render with a gentle
@@ -196,15 +201,19 @@ impl LocationViewport {
         renderer: &mut dyn Renderer,
         scene: &NativeScene,
         revision: u64,
+        hidden: &BTreeSet<String>,
     ) -> Result<(), String> {
-        if self.loaded && self.uploaded_revision == revision {
+        if self.loaded && self.uploaded_revision == revision && self.hidden_matches(hidden) {
             return Ok(());
         }
         self.release_handles(renderer);
         let kit = scene
             .build_kit()
             .map_err(|error| format!("сборка environment kit: {error}"))?;
-        let dynamic_ids = scene.dynamic_object_ids();
+        let mut dynamic_ids = scene.dynamic_object_ids();
+        for id in hidden {
+            dynamic_ids.insert(id.clone());
+        }
         let merged = kit
             .merged_batches_excluding(&dynamic_ids)
             .map_err(|error| format!("слияние батчей локации: {error}"))?;
@@ -379,6 +388,9 @@ impl LocationViewport {
                         dynamic.id, dynamic.object_id
                     )
                 })?;
+            if hidden.contains(&object.id) {
+                continue;
+            }
             for batch in &object.module.batches {
                 let material = upload_material(
                     renderer,
@@ -451,14 +463,25 @@ impl LocationViewport {
         self.particles = particles;
         self.lighting = lighting;
         self.uploaded_revision = revision;
+        self.uploaded_hidden = hidden.iter().cloned().collect();
         self.loaded = true;
         Ok(())
+    }
+
+    fn hidden_matches(&self, hidden: &BTreeSet<String>) -> bool {
+        self.uploaded_hidden.len() == hidden.len()
+            && self
+                .uploaded_hidden
+                .iter()
+                .zip(hidden.iter())
+                .all(|(left, right)| left == right)
     }
 
     /// Release location preview resources.
     pub fn release(&mut self, renderer: &mut dyn Renderer) {
         self.release_handles(renderer);
         self.uploaded_revision = 0;
+        self.uploaded_hidden.clear();
     }
 }
 

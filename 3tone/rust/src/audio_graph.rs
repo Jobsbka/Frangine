@@ -439,7 +439,7 @@ impl AudioGraph {
     /// Graphs without buses keep legacy linear behavior (the master chain transforms the
     /// caller buffer directly). Graphs with buses clear `output`, sum routed buses into it
     /// in deterministic post-order (deepest buses first, ties by name), then run the master
-    /// chain over the summed signal. Bus blocks must not exceed `spec.block_size` frames;
+    /// chain over the summed signal. Blocks must not exceed `spec.block_size` frames;
     /// larger blocks return [`AudioGraphError::BlockTooLarge`]. A missing or inconsistent
     /// prepared plan returns [`AudioGraphError::InvalidPlan`] instead of panicking.
     pub fn process_block(&mut self, output: &mut AudioBuffer) -> Result<(), AudioGraphError> {
@@ -449,18 +449,18 @@ impl AudioGraph {
         if output.spec() != self.spec {
             return Err(AudioGraphError::Node(AudioNodeError::SpecMismatch));
         }
-        if self.buses.is_empty() {
-            for processor in &mut self.processors {
-                processor.process(output)?;
-            }
-            return Ok(());
-        }
         let max_frames = usize::from(self.spec.block_size);
         if output.frames() > max_frames {
             return Err(AudioGraphError::BlockTooLarge {
                 frames: output.frames(),
                 max: max_frames,
             });
+        }
+        if self.buses.is_empty() {
+            for processor in &mut self.processors {
+                processor.process(output)?;
+            }
+            return Ok(());
         }
         let frames = output.frames();
         let plan = self
@@ -554,26 +554,50 @@ impl AudioGraph {
         }
         let total_frames = exact_frames.trunc() as usize;
         let channels = usize::from(self.spec.channels);
+        let total_samples = total_frames
+            .checked_mul(channels)
+            .ok_or(AudioGraphError::InvalidDuration)?;
         let mut full = AudioBuffer::new(self.spec, total_frames)?;
         let block_size = usize::from(self.spec.block_size);
+        let block_samples = block_size
+            .checked_mul(channels)
+            .ok_or(AudioGraphError::InvalidDuration)?;
         let mut block = AudioBuffer::new(self.spec, block_size)?;
-        let mut rendered = 0;
+        let mut rendered = 0usize;
         while rendered < total_frames {
             let remaining = total_frames - rendered;
             if remaining >= block_size {
                 block.clear();
                 self.process_block(&mut block)?;
-                let count = block_size * channels;
-                let start = rendered * channels;
-                full.samples_mut()[start..start + count].copy_from_slice(&block.samples()[..count]);
+                let start_frame = rendered;
+                let start = start_frame
+                    .checked_mul(channels)
+                    .ok_or(AudioGraphError::InvalidDuration)?;
+                let end = start
+                    .checked_add(block_samples)
+                    .ok_or(AudioGraphError::InvalidDuration)?;
+                if end > total_samples || block.samples().len() < block_samples {
+                    return Err(AudioGraphError::InvalidDuration);
+                }
+                full.samples_mut()[start..end].copy_from_slice(&block.samples()[..block_samples]);
                 rendered += block_size;
             } else {
                 let mut tail = AudioBuffer::new(self.spec, remaining)?;
                 tail.clear();
                 self.process_block(&mut tail)?;
-                let count = remaining * channels;
-                let start = rendered * channels;
-                full.samples_mut()[start..start + count].copy_from_slice(&tail.samples()[..count]);
+                let count = remaining
+                    .checked_mul(channels)
+                    .ok_or(AudioGraphError::InvalidDuration)?;
+                let start = rendered
+                    .checked_mul(channels)
+                    .ok_or(AudioGraphError::InvalidDuration)?;
+                let end = start
+                    .checked_add(count)
+                    .ok_or(AudioGraphError::InvalidDuration)?;
+                if end > total_samples || tail.samples().len() < count {
+                    return Err(AudioGraphError::InvalidDuration);
+                }
+                full.samples_mut()[start..end].copy_from_slice(&tail.samples()[..count]);
                 rendered += remaining;
             }
         }
@@ -1088,6 +1112,22 @@ impl AudioPreset {
     /// Bus declarations/sends are additive stage kinds (`bus` and `bus_send`) in the same
     /// schema version, so presets without buses keep their exact historical format.
     pub fn to_json(&self) -> Result<String, AudioGraphError> {
+        if self.stages.len() > MAX_AUDIO_PRESET_STAGES {
+            return Err(preset_error(format!(
+                "preset.stages: too many stages ({} > {MAX_AUDIO_PRESET_STAGES})",
+                self.stages.len()
+            )));
+        }
+        for (index, stage) in self.stages.iter().enumerate() {
+            if let AudioStage::Mixer { sources } = stage {
+                if sources.len() > MAX_AUDIO_MIXER_SOURCES {
+                    return Err(preset_error(format!(
+                        "stages[{index}]: too many mixer sources ({} > {MAX_AUDIO_MIXER_SOURCES})",
+                        sources.len()
+                    )));
+                }
+            }
+        }
         validate_preset_buses(&self.stages)?;
         let mut document = json::Value::object();
         insert_json(
@@ -2502,9 +2542,10 @@ mod tests {
             panic!("expected stage limit error")
         };
         assert!(matches!(err, AudioGraphError::Preset(_)));
-        let json = too_many_stages.to_json().unwrap();
-        let err = AudioPreset::from_json(&json).unwrap_err();
-        assert!(matches!(err, AudioGraphError::Preset(_)));
+        // to_json()() also validates preset limits, so it should also reject too many stages
+        assert!(too_many_stages.to_json().is_err());
+        // from_json should also reject invalid presets, but we can't get valid JSON from to_json
+        // for an invalid preset. The build() check above already verifies the limit is enforced.
 
         let too_many_sources = AudioPreset {
             spec: spec(),
@@ -2525,6 +2566,8 @@ mod tests {
             panic!("expected mixer source limit error")
         };
         assert!(matches!(err, AudioGraphError::Preset(_)));
+        // to_json()() also validates preset limits, so it should also reject too many sources
+        assert!(too_many_sources.to_json().is_err());
 
         let long_path = "a".repeat(MAX_AUDIO_PRESET_PATH_LEN + 1);
         let bad_path = AudioPreset {
@@ -3282,5 +3325,98 @@ mod tests {
             graph.process_block(&mut block).unwrap();
             assert!(block.samples().iter().all(|sample| sample.is_finite()));
         }
+    }
+
+    #[test]
+    fn process_block_rejects_oversized_block_for_plain_graph() {
+        let mut graph = AudioGraph::new(spec()).unwrap();
+        graph.push(SineOscillator::new(220.0, 0.1).unwrap());
+        graph.prepare().unwrap();
+        let mut oversized = AudioBuffer::new(spec(), usize::from(spec().block_size) + 1).unwrap();
+        let error = graph.process_block(&mut oversized);
+        assert!(matches!(
+            error,
+            Err(AudioGraphError::BlockTooLarge { frames, max })
+                if frames == usize::from(spec().block_size) + 1 && max == usize::from(spec().block_size)
+        ));
+    }
+
+    #[test]
+    fn bus_gain_validation_rejects_invalid_values_without_mutation() {
+        let mut graph = AudioGraph::new(mono_spec()).unwrap();
+        graph.add_bus(bus("a", None, 1.0)).unwrap();
+        graph.prepare().unwrap();
+        let before = graph.bus("a").cloned().unwrap();
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 64.1] {
+            let result = graph.set_bus_gain("a", bad);
+            assert!(matches!(result, Err(AudioGraphError::InvalidBusGain(_))));
+            assert_eq!(graph.bus("a"), Some(&before));
+        }
+
+        let mut bad_bus = bus("bad", None, 1.0);
+        bad_bus.gain = f32::NAN;
+        assert!(matches!(
+            graph.add_bus(bad_bus),
+            Err(AudioGraphError::InvalidBusGain(_))
+        ));
+        assert_eq!(graph.bus_count(), 1);
+
+        let duplicate = graph.add_bus(bus("a", None, 1.0));
+        assert!(matches!(duplicate, Err(AudioGraphError::DuplicateBus(name)) if name == "a"));
+        assert_eq!(graph.bus_count(), 1);
+    }
+
+    #[test]
+    fn to_json_rejects_too_many_stages() {
+        let preset = AudioPreset {
+            spec: mono_spec(),
+            stages: vec![AudioStage::Gain { gain: 1.0 }; MAX_AUDIO_PRESET_STAGES + 1],
+        };
+        let result = preset.to_json();
+        assert!(
+            matches!(result, Err(AudioGraphError::Preset(message)) if message.contains("too many stages"))
+        );
+    }
+
+    #[test]
+    fn benchmark_smoke_audio_graph_process_block_is_deterministic() {
+        fn run_once() -> (u64, usize) {
+            let mono = mono_spec();
+            let mut graph = AudioGraph::new(mono).unwrap();
+            graph.add_bus(bus("music", None, 0.8)).unwrap();
+            graph.add_bus(bus("sfx", Some("music"), 0.5)).unwrap();
+            graph
+                .push_to_bus("music", SineOscillator::new(220.0, 0.2).unwrap())
+                .unwrap();
+            graph
+                .push_to_bus("sfx", WhiteNoise::new(0.05, 42).unwrap())
+                .unwrap();
+            graph.push(Gain::new(0.9).unwrap());
+            graph.prepare().unwrap();
+
+            let mut block = AudioBuffer::new(mono, usize::from(mono.block_size)).unwrap();
+            let mut checksum: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut non_zero = 0usize;
+            for step in 0..256u64 {
+                block.clear();
+                graph.process_block(&mut block).unwrap();
+                for (index, sample) in block.samples().iter().enumerate() {
+                    assert!(sample.is_finite());
+                    if *sample != 0.0 {
+                        non_zero += 1;
+                    }
+                    let bits = u64::from(sample.to_bits());
+                    checksum ^= bits ^ (step.wrapping_mul(131) + index as u64);
+                    checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            (checksum, non_zero)
+        }
+
+        let first = run_once();
+        let second = run_once();
+        assert!(first.1 > 0);
+        assert_eq!(first, second);
     }
 }

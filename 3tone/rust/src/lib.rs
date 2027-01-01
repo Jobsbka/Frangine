@@ -54,6 +54,9 @@ pub mod font;
 pub mod ga;
 pub mod ga_acoustics;
 pub mod ga_animation;
+pub mod ga_backend;
+pub mod ga_backend_aliases;
+pub mod ga_clifford;
 pub mod ga_field;
 pub mod ga_ik;
 pub mod ga_lighting;
@@ -83,6 +86,7 @@ pub mod net;
 /// Deterministic network simulation helpers (interpolation, prediction, rollback data).
 pub mod net_sim;
 pub mod nodes;
+pub mod ogon;
 pub mod pack;
 pub mod particles;
 pub mod physics;

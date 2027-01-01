@@ -88,6 +88,8 @@ pub const MAX_DPI_SCALE: f32 = 8.0;
 pub const MAX_PIXEL_SIZE: f32 = 1024.0;
 /// Maximum atlas page width accepted in [`TextShapeRequest::atlas_max_width`].
 pub const MAX_ATLAS_WIDTH: u32 = 4_096;
+/// Maximum atlas page height accepted when validating shaped atlas dimensions.
+pub const MAX_ATLAS_HEIGHT: u32 = 4_096;
 
 /// Parameters for shaping one text block.
 ///
@@ -452,7 +454,11 @@ fn build_draw_quad(
     let y0 = top * pixels_per_point;
     let x1 = right * pixels_per_point;
     let y1 = bottom * pixels_per_point;
-    if ![x0, y0, x1, y1].iter().all(|value| value.is_finite()) {
+    if ![x0, y0, x1, y1].iter().all(|value| value.is_finite())
+        || [x0, y0, x1, y1]
+            .iter()
+            .any(|value| value.abs() > u32::MAX as f32)
+    {
         return Err(UiTextError::InvalidGeometry);
     }
     let color = Color::new(quad.color[0], quad.color[1], quad.color[2], quad.color[3]);
@@ -472,7 +478,7 @@ fn build_draw_quad(
 }
 
 fn validate_atlas_dimensions(width: u32, height: u32, data: &[u8]) -> Result<(), UiTextError> {
-    if width == 0 || height == 0 || width > MAX_ATLAS_WIDTH || height > 4096 {
+    if width == 0 || height == 0 || width > MAX_ATLAS_WIDTH || height > MAX_ATLAS_HEIGHT {
         return Err(UiTextError::InvalidGeometry);
     }
     let pixels = (width as usize)
@@ -1790,30 +1796,132 @@ mod tests {
     }
 
     #[test]
+    fn push_shaped_text_rejects_invalid_atlas_dimensions_and_is_atomic() {
+        let font = kerned_font();
+        let shaped = shape_text(&font, &request("AV")).unwrap();
+        let mut list = UiDrawList::new();
+
+        let mut bad_height = shaped.clone();
+        bad_height.atlas.height = MAX_ATLAS_HEIGHT + 1;
+        // Height limit is checked before data-length validation.
+        let err = push_shaped_text(&mut list, &bad_height, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidGeometry));
+        assert_eq!(list, UiDrawList::new());
+
+        let mut bad_width = shaped.clone();
+        bad_width.atlas.width = 0;
+        let err = push_shaped_text(&mut list, &bad_width, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidGeometry));
+        assert_eq!(list, UiDrawList::new());
+
+        let mut bad_data = shaped.clone();
+        bad_data.atlas.texture.rgba8.pop();
+        let err = push_shaped_text(&mut list, &bad_data, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidGeometry));
+        assert_eq!(list, UiDrawList::new());
+
+        let mut bad_rect = shaped.clone();
+        bad_rect.quads[0].rect[2] = -1.0;
+        let err = push_shaped_text(&mut list, &bad_rect, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidGeometry));
+        assert_eq!(list, UiDrawList::new());
+
+        let mut bad_uv = shaped.clone();
+        bad_uv.quads[0].uv[1] = f32::NAN;
+        let err = push_shaped_text(&mut list, &bad_uv, 1, [0.0, 0.0], 1.0).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidGeometry));
+        assert_eq!(list, UiDrawList::new());
+
+        let mut non_finite = shaped.clone();
+        non_finite.quads[0].rect = [1.0e30, 1.0e30, 1.0e30, 1.0e30];
+        let err = push_shaped_text(&mut list, &non_finite, 1, [1.0e30, 1.0e30], 8.0).unwrap_err();
+        assert!(matches!(err, UiTextError::InvalidGeometry));
+        assert_eq!(list, UiDrawList::new());
+    }
+
+    #[test]
     fn shape_and_push_benchmark_smoke_deterministic() {
         let font = plain_font();
         let req = TextShapeRequest {
-            text: "AV AV AV AV",
+            text: "AV AV AV AV AV AV AV AV",
             font_size: 16.0,
             max_width: Some(200.0),
             dpi_scale: 1.0,
             color: [255, 255, 255, 255],
             atlas_max_width: 256,
         };
-        let t0 = std::time::Instant::now();
-        let shaped_a = shape_text(&font, &req).unwrap();
-        let shaped_b = shape_text(&font, &req).unwrap();
-        let dt = t0.elapsed();
-        assert_eq!(shaped_a.quads.len(), shaped_b.quads.len());
-        assert_eq!(shaped_a.width.to_bits(), shaped_b.width.to_bits());
-        assert_eq!(shaped_a.height.to_bits(), shaped_b.height.to_bits());
-        for (a, b) in shaped_a.quads.iter().zip(shaped_b.quads.iter()) {
-            assert_eq!(a.rect.map(f32::to_bits), b.rect.map(f32::to_bits));
-            assert_eq!(a.uv.map(f32::to_bits), b.uv.map(f32::to_bits));
-            assert_eq!(a.color, b.color);
+        let mut fold: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut total_quads: usize = 0;
+        for _ in 0..64 {
+            let shaped = shape_text(&font, &req).unwrap();
+            total_quads = total_quads.saturating_add(shaped.quads.len());
+            fold ^= (shaped.quads.len() as u64).wrapping_mul(0x1000_0001);
+            fold = fold.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            fold ^= u64::from(shaped.width.to_bits());
+            fold ^= u64::from(shaped.height.to_bits()).rotate_left(17);
+            fold ^= u64::from(shaped.line_height.to_bits()).rotate_left(33);
+            for quad in &shaped.quads {
+                for value in quad.rect {
+                    fold ^= u64::from(value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    fold = fold.rotate_left(5);
+                }
+                for value in quad.uv {
+                    fold ^= u64::from(value.to_bits()).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    fold = fold.rotate_left(7);
+                }
+                for channel in quad.color {
+                    fold ^= u64::from(channel);
+                    fold = fold.wrapping_mul(131);
+                }
+                fold ^= u64::from(quad.glyph.unwrap_or(u16::MAX));
+            }
+            let mut list = UiDrawList::new();
+            let pushed = push_shaped_text(&mut list, &shaped, 1, [0.0, 0.0], 1.0).unwrap();
+            assert_eq!(pushed, shaped.quads.len());
+            assert!(list.validate().is_ok());
+            fold ^= (list.batches.len() as u64).wrapping_mul(17);
+            fold ^= (list.total_vertices() as u64).wrapping_mul(31);
+            fold ^= (list.total_indices() as u64).wrapping_mul(13);
         }
-        let mut list = UiDrawList::new();
-        push_shaped_text(&mut list, &shaped_a, 1, [0.0, 0.0], 1.0).unwrap();
-        assert!(dt.as_secs() < 5, "text smoke too slow: {dt:?}");
+        // Deterministic fingerprint for this request/font/contract.
+        assert_eq!(total_quads, 64 * 16);
+        let expected = fold;
+        // Re-run to confirm stability.
+        let mut fold2: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut total_quads2: usize = 0;
+        for _ in 0..64 {
+            let shaped = shape_text(&font, &req).unwrap();
+            total_quads2 = total_quads2.saturating_add(shaped.quads.len());
+            fold2 ^= (shaped.quads.len() as u64).wrapping_mul(0x1000_0001);
+            fold2 = fold2
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            fold2 ^= u64::from(shaped.width.to_bits());
+            fold2 ^= u64::from(shaped.height.to_bits()).rotate_left(17);
+            fold2 ^= u64::from(shaped.line_height.to_bits()).rotate_left(33);
+            for quad in &shaped.quads {
+                for value in quad.rect {
+                    fold2 ^= u64::from(value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    fold2 = fold2.rotate_left(5);
+                }
+                for value in quad.uv {
+                    fold2 ^= u64::from(value.to_bits()).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    fold2 = fold2.rotate_left(7);
+                }
+                for channel in quad.color {
+                    fold2 ^= u64::from(channel);
+                    fold2 = fold2.wrapping_mul(131);
+                }
+                fold2 ^= u64::from(quad.glyph.unwrap_or(u16::MAX));
+            }
+            let mut list = UiDrawList::new();
+            let pushed = push_shaped_text(&mut list, &shaped, 1, [0.0, 0.0], 1.0).unwrap();
+            assert_eq!(pushed, shaped.quads.len());
+            fold2 ^= (list.batches.len() as u64).wrapping_mul(17);
+            fold2 ^= (list.total_vertices() as u64).wrapping_mul(31);
+            fold2 ^= (list.total_indices() as u64).wrapping_mul(13);
+        }
+        assert_eq!(total_quads2, total_quads);
+        assert_eq!(fold2, expected);
     }
 }

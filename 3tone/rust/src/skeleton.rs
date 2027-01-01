@@ -1015,6 +1015,66 @@ mod tests {
         }
     }
 
+    /// Deterministic fold of evaluated world motors into a hash. Pure arithmetic
+    /// on bit patterns: no clocks, no heap, no hash maps, bit-for-bit stable for
+    /// identical inputs. Used by the benchmark-smoke test below.
+    #[must_use]
+    fn fold_world_hash(pose: &Pose) -> u64 {
+        let mut hash: u64 = 0x_cbf2_9ce4_8422_2325;
+        for motor in pose.world() {
+            for &coeff in motor.coefficients() {
+                hash ^= u64::from(coeff.to_bits());
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    /// Runs `steps` forward-kinematics evaluations over animated locals and
+    /// folds every intermediate world pose into one hash.
+    #[must_use]
+    fn animated_fk_hash(skeleton: &SkeletonAsset, steps: u32) -> u64 {
+        let mut pose = Pose::new(skeleton);
+        let mut hash = 0u64;
+        for step in 0..steps {
+            let time = step as f32 * 0.01;
+            let root = transform(
+                [0.0, 1.0, 0.0],
+                time * 0.3,
+                [time.sin() * 0.1, 0.0, time.cos() * 0.1],
+            );
+            let mid = transform([0.0, 0.0, 1.0], time * 0.7, [0.5, time.sin() * 0.2, 0.0]);
+            let end = transform([1.0, 0.0, 0.0], -time * 0.5, [0.0, 1.0, time.cos() * 0.2]);
+            pose.set_local(0, root).unwrap();
+            pose.set_local(1, mid).unwrap();
+            pose.set_local(2, end).unwrap();
+            pose.update_world(skeleton).unwrap();
+            hash ^= fold_world_hash(&pose).wrapping_add(u64::from(step));
+        }
+        hash
+    }
+
+    #[test]
+    fn fk_update_world_is_deterministic_and_finite_benchmark_smoke() {
+        let skeleton = sample_skeleton();
+        let first_hash = animated_fk_hash(&skeleton, 1_000);
+        let repeated_hash = animated_fk_hash(&skeleton, 1_000);
+        assert_eq!(repeated_hash, first_hash);
+
+        let mut probe = Pose::new(&skeleton);
+        for step in 0..100u32 {
+            let time = step as f32 * 0.01;
+            probe
+                .set_local(0, transform([0.0, 1.0, 0.0], time * 0.3, [0.0, 0.0, 0.0]))
+                .unwrap();
+            probe.update_world(&skeleton).unwrap();
+            assert!(probe
+                .world()
+                .iter()
+                .all(|motor| motor.multivector().is_finite()));
+        }
+    }
+
     #[test]
     fn rejects_invalid_sizes() {
         assert_eq!(

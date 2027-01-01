@@ -193,6 +193,12 @@ impl MorphTarget {
     ) -> Result<Self, MorphError> {
         let name = name.into();
         validate_name(&name)?;
+        if position_deltas.is_empty() || position_deltas.len() > MAX_MORPH_VERTICES {
+            return Err(MorphError::TooManyVertices {
+                count: position_deltas.len(),
+                max: MAX_MORPH_VERTICES,
+            });
+        }
         ensure_finite_slice(&position_deltas, "position_delta")?;
         if let Some(v) = &normal_deltas {
             ensure_finite_slice(v, "normal_delta")?;
@@ -232,6 +238,15 @@ impl MorphTarget {
     ) -> Result<Self, MorphError> {
         let name = name.into();
         validate_name(&name)?;
+        if vertex_count == 0 || vertex_count > MAX_MORPH_VERTICES {
+            return Err(MorphError::TooManyVertices {
+                count: vertex_count,
+                max: MAX_MORPH_VERTICES,
+            });
+        }
+        if indices.is_empty() {
+            return Err(MorphError::InvalidFormat);
+        }
         if indices.len() != position_deltas.len() {
             return Err(MorphError::VertexCountMismatch {
                 expected: indices.len(),
@@ -706,6 +721,9 @@ pub struct MorphInstance {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     tangents: Vec<[f32; 3]>,
+    scratch_positions: Vec<[f32; 3]>,
+    scratch_normals: Vec<[f32; 3]>,
+    scratch_tangents: Vec<[f32; 3]>,
     active_vertices: usize,
     normals_len: usize,
     tangents_len: usize,
@@ -714,11 +732,15 @@ pub struct MorphInstance {
 impl MorphInstance {
     /// Create a zeroed instance with output buffers sized for the asset.
     pub fn new(asset: &MorphAsset) -> Self {
+        let vcount = asset.vertex_count();
         Self {
             weights: MorphWeights::zeros(asset.target_count()),
-            positions: vec![[0.0; 3]; asset.vertex_count()],
-            normals: vec![[0.0; 3]; asset.vertex_count()],
-            tangents: vec![[0.0; 3]; asset.vertex_count()],
+            positions: vec![[0.0; 3]; vcount],
+            normals: vec![[0.0; 3]; vcount],
+            tangents: vec![[0.0; 3]; vcount],
+            scratch_positions: vec![[0.0; 3]; vcount],
+            scratch_normals: vec![[0.0; 3]; vcount],
+            scratch_tangents: vec![[0.0; 3]; vcount],
             active_vertices: 0,
             normals_len: 0,
             tangents_len: 0,
@@ -772,65 +794,82 @@ impl MorphInstance {
         self.validate_apply_inputs(asset, mesh, base_tangents)?;
         let mesh_normals = mesh.normals();
         let vcount = asset.vertex_count();
-        let mut out_pos = vec![[0.0f32; 3]; vcount];
-        let mut out_nrm = if mesh_normals.is_some() {
-            Some(vec![[0.0f32; 3]; vcount])
-        } else {
-            None
-        };
-        let mut out_tan = if base_tangents.is_some() {
-            Some(vec![[0.0f32; 3]; vcount])
-        } else {
-            None
-        };
+        if self.scratch_positions.len() < vcount
+            || self.scratch_normals.len() < vcount
+            || self.scratch_tangents.len() < vcount
+        {
+            return Err(MorphError::VertexCountMismatch {
+                expected: vcount,
+                actual: self.scratch_positions.len(),
+            });
+        }
+
+        let out_pos = &mut self.scratch_positions[..vcount];
+        let use_nrm = mesh_normals.is_some();
+        let use_tan = base_tangents.is_some();
+
         for i in 0..vcount {
             out_pos[i] = mesh.vertices[i].position;
-            if let Some(ref mut on) = out_nrm {
+            if use_nrm {
                 if let Some(n) = mesh_normals {
-                    on[i] = n[i];
+                    self.scratch_normals[i] = n[i];
                 }
             }
-            if let Some(ref mut ot) = out_tan {
+            if use_tan {
                 if let Some(t) = base_tangents {
-                    ot[i] = t[i];
+                    self.scratch_tangents[i] = t[i];
                 }
             }
         }
+
         for (ti, target) in asset.targets().iter().enumerate() {
             let w = self.weights.as_slice()[ti];
             if w.abs() <= WEIGHT_EPS {
                 continue;
             }
-            apply_target(target, w, &mut out_pos, out_nrm.as_mut(), out_tan.as_mut())?;
+            let nrm_slice = if use_nrm {
+                Some(&mut self.scratch_normals)
+            } else {
+                None
+            };
+            let tan_slice = if use_tan {
+                Some(&mut self.scratch_tangents)
+            } else {
+                None
+            };
+            apply_target(target, w, out_pos, nrm_slice, tan_slice)?;
         }
+
         // Normalize normals/tangents if present (deterministic).
-        if let Some(ref mut on) = out_nrm {
-            for (i, n) in on.iter_mut().enumerate() {
-                *n = normalize3_or_error(*n, "morphed_normal", i)?;
-            }
-        }
-        if let Some(ref mut ot) = out_tan {
+        if use_nrm {
             for i in 0..vcount {
-                let t = ot[i];
-                let nn = out_nrm.as_ref().map(|n| n[i]);
-                let t2 = match nn {
-                    Some(n) => orthonormalize(t, n),
-                    None => t,
-                };
-                ot[i] = normalize3_or_error(t2, "morphed_tangent", i)?;
+                self.scratch_normals[i] =
+                    normalize3_or_error(self.scratch_normals[i], "morphed_normal", i)?;
             }
         }
+        if use_tan {
+            for i in 0..vcount {
+                let t = self.scratch_tangents[i];
+                let t2 = if use_nrm {
+                    orthonormalize(t, self.scratch_normals[i])
+                } else {
+                    t
+                };
+                self.scratch_tangents[i] = normalize3_or_error(t2, "morphed_tangent", i)?;
+            }
+        }
+
         // Commit.
-        self.positions[..vcount].copy_from_slice(&out_pos);
+        self.positions[..vcount].copy_from_slice(&self.scratch_positions[..vcount]);
         self.active_vertices = vcount;
-        if let Some(on) = out_nrm {
-            self.normals[..vcount].copy_from_slice(&on);
+        if use_nrm {
+            self.normals[..vcount].copy_from_slice(&self.scratch_normals[..vcount]);
             self.normals_len = vcount;
         } else {
             self.normals_len = 0;
         }
-        if let Some(ot) = out_tan {
-            self.tangents[..vcount].copy_from_slice(&ot);
+        if use_tan {
+            self.tangents[..vcount].copy_from_slice(&self.scratch_tangents[..vcount]);
             self.tangents_len = vcount;
         } else {
             self.tangents_len = 0;
@@ -1089,6 +1128,127 @@ mod tests {
         let oob =
             MorphTarget::sparse("ok", vec![2], vec![[0.0, 0.0, 0.0]], None, None, 2).unwrap_err();
         assert!(matches!(oob, MorphError::InvalidIndex { .. }));
+    }
+
+    #[test]
+    fn rejects_nan_inf_and_empty_sparse() {
+        let nan = MorphTarget::dense("d", vec![[f32::NAN, 0.0, 0.0]], None, None).unwrap_err();
+        assert!(matches!(nan, MorphError::NonFinite("position_delta")));
+        let inf = MorphTarget::dense("d", vec![[f32::INFINITY, 0.0, 0.0]], None, None).unwrap_err();
+        assert!(matches!(inf, MorphError::NonFinite("position_delta")));
+        let empty = MorphTarget::sparse("s", vec![], vec![], None, None, 2).unwrap_err();
+        assert!(matches!(empty, MorphError::InvalidFormat));
+        let bad_norm = MorphTarget::dense(
+            "d",
+            vec![[0.0, 0.0, 0.0]],
+            Some(vec![[f32::NAN, 0.0, 0.0]]),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(bad_norm, MorphError::NonFinite("normal_delta")));
+    }
+
+    #[test]
+    fn from_json_rejects_invalid_cases() {
+        let bad_version = crate::json::parse(
+            r#"{"format":"3tone.morph","version":2,"vertex_count":1,"targets":[{"name":"d","mode":"dense","position_deltas":[[0,0,0]]}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            MorphAsset::from_json(&bad_version).unwrap_err(),
+            MorphError::InvalidFormat
+        ));
+        let bad_format = crate::json::parse(
+            r#"{"format":"x","version":1,"vertex_count":1,"targets":[{"name":"d","mode":"dense","position_deltas":[[0,0,0]]}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            MorphAsset::from_json(&bad_format).unwrap_err(),
+            MorphError::InvalidFormat
+        ));
+        let missing = crate::json::parse(r#"{"format":"3tone.morph","version":1}"#).unwrap();
+        assert!(matches!(
+            MorphAsset::from_json(&missing).unwrap_err(),
+            MorphError::MissingField("vertex_count")
+        ));
+    }
+
+    #[test]
+    fn apply_is_transactional_on_error() {
+        let target =
+            MorphTarget::dense("d", vec![[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]], None, None).unwrap();
+        let asset = MorphAsset::new(2, vec![target]).unwrap();
+        let mut inst = MorphInstance::new(&asset);
+        let mut mesh = MeshAsset::new(
+            vec![
+                Vertex3::new([1.0, 2.0, 3.0], [0.0, 0.0]),
+                Vertex3::new([4.0, 5.0, 6.0], [0.0, 0.0]),
+            ],
+            vec![0, 1, 0],
+        )
+        .unwrap();
+        // no normals/tangents: apply works
+        inst.set_weights(MorphWeights::new(vec![1.0]).unwrap())
+            .unwrap();
+        inst.apply_to_mesh(&asset, &mesh, None).unwrap();
+        let before = inst.positions().to_vec();
+        // corrupt mesh by using mismatched tangent length to force error
+        let err = inst
+            .apply_to_mesh(&asset, &mesh, Some(&[[0.0, 0.0, 1.0]]))
+            .unwrap_err();
+        assert!(matches!(err, MorphError::VertexCountMismatch { .. }));
+        assert_eq!(inst.positions(), before.as_slice());
+        // also keep mesh usable
+        let _ = &mut mesh;
+    }
+
+    #[test]
+    fn benchmark_smoke_deterministic_fold() {
+        let verts = 256usize;
+        let mut deltas = Vec::with_capacity(verts);
+        for i in 0..verts {
+            let f = i as f32 * 0.001;
+            deltas.push([f, -f * 0.5, f * 0.25]);
+        }
+        let target = MorphTarget::dense("bench", deltas, None, None).unwrap();
+        let asset = MorphAsset::new(verts, vec![target]).unwrap();
+        let mut mesh_vertices = Vec::with_capacity(verts);
+        for i in 0..verts {
+            mesh_vertices.push(Vertex3::new([i as f32, 0.0, 1.0], [0.0, 0.0]));
+        }
+        let mut indices = Vec::with_capacity((verts - 2) * 3);
+        for i in 0..(verts.saturating_sub(2)) {
+            indices.extend_from_slice(&[0u32, (i as u32) + 1, (i as u32) + 2]);
+        }
+        let mesh = MeshAsset::new(mesh_vertices, indices).unwrap();
+
+        let run = |asset: &MorphAsset, mesh: &MeshAsset| -> (u64, [f32; 3], [f32; 3]) {
+            let mut inst = MorphInstance::new(asset);
+            inst.set_weights(MorphWeights::new(vec![0.75]).unwrap())
+                .unwrap();
+            let mut fold = 0u64;
+            for _ in 0..64 {
+                inst.apply_to_mesh(asset, mesh, None).unwrap();
+                for p in inst.positions() {
+                    fold = fold.wrapping_add(u64::from(p[0].to_bits()));
+                    fold = fold
+                        .wrapping_mul(1_000_003)
+                        .wrapping_add(u64::from(p[1].to_bits()));
+                    fold = fold
+                        .wrapping_mul(1_000_003)
+                        .wrapping_add(u64::from(p[2].to_bits()));
+                }
+            }
+            let first = inst.positions()[0];
+            let last = inst.positions()[verts - 1];
+            (fold, first, last)
+        };
+
+        let a = run(&asset, &mesh);
+        let b = run(&asset, &mesh);
+        assert_eq!(a, b);
+        assert_eq!(a.1[0], 0.0);
+        assert!((a.2[0] - (255.0 + 0.255 * 0.75)).abs() < 1e-4);
     }
 }
 #[test]

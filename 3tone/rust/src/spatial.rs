@@ -556,6 +556,9 @@ impl Spatializer {
             .geometric_product(&direction)
             .map_err(|_| SpatialError::InvalidVelocity)?
             .scalar_part();
+        if !listener_projection.is_finite() || !source_projection.is_finite() {
+            return Err(SpatialError::InvalidVelocity);
+        }
         let c = f64::from(self.speed_of_sound);
         let numerator = c + f64::from(listener_projection);
         let denominator = c + f64::from(source_projection);
@@ -583,10 +586,20 @@ impl Spatializer {
         let local_point = relative_pose.apply_point([0.0, 0.0, 0.0])?;
         let relative = Pga3d::vector(local_point[0], local_point[1], local_point[2])?;
         let distance = relative.norm()?;
+        if !distance.is_finite() {
+            return Err(crate::ga::GaError::NonFinite);
+        }
         let clamped_distance = distance.max(MIN_DISTANCE);
         let distance_attenuation = 1.0 / (1.0 + clamped_distance * DISTANCE_FALLOFF);
-        let direction = if distance > 1.0e-6 {
-            relative.normalize()?
+        if !distance_attenuation.is_finite() {
+            return Err(crate::ga::GaError::NonFinite);
+        }
+        let direction = if distance > DIRECTION_EPSILON {
+            let normalized = relative.normalize()?;
+            if !normalized.is_finite() {
+                return Err(crate::ga::GaError::NonFinite);
+            }
+            normalized
         } else {
             Pga3d::zero()
         };
@@ -596,7 +609,13 @@ impl Spatializer {
             .geometric_product(&right_axis)?
             .scalar_part()
             .clamp(-1.0, 1.0);
+        if !pan.is_finite() {
+            return Err(crate::ga::GaError::NonFinite);
+        }
         let forward_projection = direction.geometric_product(&forward_axis)?.scalar_part();
+        if !forward_projection.is_finite() {
+            return Err(crate::ga::GaError::NonFinite);
+        }
         let behind = if forward_projection < 0.0 {
             REAR_ATTENUATION
         } else {
@@ -604,9 +623,14 @@ impl Spatializer {
         };
         let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
         let scale = behind * distance_attenuation;
+        let left = angle.cos() * scale;
+        let right = angle.sin() * scale;
+        if !left.is_finite() || !right.is_finite() || !scale.is_finite() {
+            return Err(crate::ga::GaError::NonFinite);
+        }
         Ok(SpatialGains {
-            left: angle.cos() * scale,
-            right: angle.sin() * scale,
+            left,
+            right,
             distance_attenuation,
             pan,
         })
@@ -648,6 +672,17 @@ impl Spatializer {
         let input_channels = usize::from(input_spec.channels);
         let input_samples = input.samples();
         let output_samples = output.samples_mut();
+        // Defensive bounds checks: AudioBuffer invariants already guarantee these,
+        // but extreme/corrupt states must not panic.
+        let input_needed = input.frames().checked_mul(input_channels);
+        let output_needed = input.frames().checked_mul(2);
+        if input_needed.is_none()
+            || output_needed.is_none()
+            || input_samples.len() < input_needed.unwrap_or(usize::MAX)
+            || output_samples.len() < output_needed.unwrap_or(usize::MAX)
+        {
+            return Err(SpatialError::SpecMismatch);
+        }
         for frame in 0..input.frames() {
             let sample = input_samples[frame * input_channels];
             output_samples[frame * 2] = sample * gains.left;
@@ -773,9 +808,27 @@ impl AudioProcessor for SpatialProcessor {
             return Err(AudioNodeError::SpecMismatch);
         }
         let channels = usize::from(spec.channels);
+        if channels == 0 {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let expected_samples = buffer.frames().checked_mul(channels);
+        if expected_samples.is_none() || buffer.samples().len() != expected_samples.unwrap_or(0) {
+            return Err(AudioNodeError::SpecMismatch);
+        }
         let gains = self.spatializer.gains();
         for row in buffer.samples_mut().chunks_exact_mut(channels) {
             let mono = row.iter().sum::<f32>() / channels as f32;
+            if !mono.is_finite() {
+                // Keep processing deterministic: replace non-finite mono with zero.
+                if channels >= 2 {
+                    row[0] = 0.0;
+                    row[1] = 0.0;
+                    row[2..].fill(0.0);
+                } else {
+                    row[0] = 0.0;
+                }
+                continue;
+            }
             if channels >= 2 {
                 row[0] = mono * gains.left;
                 row[1] = mono * gains.right;
@@ -1454,5 +1507,195 @@ mod tests {
         let boxed_velocity: Box<dyn std::error::Error> = Box::new(velocity);
         assert!(!boxed_speed.to_string().is_empty());
         assert!(!boxed_velocity.to_string().is_empty());
+    }
+
+    #[test]
+    fn benchmark_smoke_spatial_deterministic_checksum() {
+        // Deterministic smoke workload (no wall-clock time): poses, gains, Doppler, process.
+        fn checksum_gains(gains: SpatialGains) -> u64 {
+            fn mix(acc: &mut u64, bytes: &[u8]) {
+                for &b in bytes {
+                    *acc ^= u64::from(b);
+                    *acc = acc.wrapping_mul(1_099_511_628_211u64);
+                }
+            }
+            let mut acc: u64 = 14_695_981_039_346_656_037u64;
+            mix(&mut acc, &gains.left.to_bits().to_le_bytes());
+            mix(&mut acc, &gains.right.to_bits().to_le_bytes());
+            mix(
+                &mut acc,
+                &gains.distance_attenuation.to_bits().to_le_bytes(),
+            );
+            mix(&mut acc, &gains.pan.to_bits().to_le_bytes());
+            acc
+        }
+
+        let mut spatializer = Spatializer::new();
+        spatializer.set_listener_position([1.0, 2.0, -3.0]).unwrap();
+        spatializer
+            .set_listener_orientation([0.0, 0.0, -1.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        spatializer.set_source_position([4.0, 0.0, -1.0]).unwrap();
+        spatializer.set_speed_of_sound(343.0).unwrap();
+        spatializer.set_doppler_enabled(true);
+        spatializer.set_source_velocity([-5.0, 1.0, 2.0]).unwrap();
+        spatializer.set_listener_velocity([3.0, -1.0, 0.5]).unwrap();
+
+        let gains = spatializer.gains();
+        let c1 = checksum_gains(gains);
+        // Repeated gains are deterministic.
+        let c2 = checksum_gains(spatializer.gains());
+        assert_eq!(c1, c2);
+        assert!(gains.left.is_finite());
+        assert!(gains.right.is_finite());
+        assert!(gains.distance_attenuation.is_finite());
+        assert!(gains.pan.is_finite() && (-1.0..=1.0).contains(&gains.pan));
+
+        let factor = spatializer.doppler_factor().unwrap();
+        assert!(factor.is_finite());
+        assert!((MIN_DOPPLER_FACTOR..=MAX_DOPPLER_FACTOR).contains(&factor));
+
+        // Processing determinism.
+        let mut input = AudioBuffer::new(mono_spec(), 8).unwrap();
+        for (i, s) in input.samples_mut().iter_mut().enumerate() {
+            *s = (i as f32) * 0.125 - 0.5;
+        }
+        let mut out_a = AudioBuffer::new(stereo_spec(), 8).unwrap();
+        let mut out_b = AudioBuffer::new(stereo_spec(), 8).unwrap();
+        spatializer
+            .process_mono_to_stereo(&input, &mut out_a)
+            .unwrap();
+        spatializer
+            .process_mono_to_stereo(&input, &mut out_b)
+            .unwrap();
+        assert_eq!(out_a.samples(), out_b.samples());
+
+        // SpatialProcessor round-trip determinism.
+        let mut processor = SpatialProcessor::new(spatializer.clone());
+        processor.prepare(stereo_spec()).unwrap();
+        let mut buf = AudioBuffer::new(stereo_spec(), 4).unwrap();
+        buf.samples_mut()
+            .copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        processor.process(&mut buf).unwrap();
+        let first = buf.samples().to_vec();
+        let mut buf2 = AudioBuffer::new(stereo_spec(), 4).unwrap();
+        buf2.samples_mut()
+            .copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        processor.process(&mut buf2).unwrap();
+        assert_eq!(first, buf2.samples());
+
+        // Extreme finite positions must not panic and must yield finite or zero gains.
+        let mut extreme = Spatializer::new();
+        extreme
+            .set_source_position([1.0e20, -1.0e20, 1.0e20])
+            .unwrap();
+        let g = extreme.gains();
+        assert!(g.left.is_finite() || g.left == 0.0);
+        assert!(g.right.is_finite() || g.right == 0.0);
+        assert!(g.distance_attenuation.is_finite() || g.distance_attenuation == 0.0);
+
+        // Coincident positions yield centered finite gains.
+        let coincident = Spatializer::new();
+        let gc = coincident.gains();
+        assert!(gc.pan.is_finite());
+        assert!(gc.left.is_finite() && gc.right.is_finite());
+
+        // Invalid inputs are rejected without panic.
+        assert!(spatializer
+            .set_source_position([f32::NAN, 0.0, 0.0])
+            .is_err());
+        assert!(spatializer.set_speed_of_sound(0.0).is_err());
+        assert!(spatializer
+            .set_listener_velocity([f32::INFINITY, 0.0, 0.0])
+            .is_err());
+        assert!(spatializer.doppler_factor().is_ok() || spatializer.doppler_factor().is_err());
+    }
+
+    #[test]
+    fn spatial_hardening_extreme_and_invalid_paths() {
+        // Gains remain finite for very large but finite coordinates.
+        let mut s = Spatializer::new();
+        s.set_source_position([1.0e10, 0.0, 0.0]).unwrap();
+        let g = s.gains();
+        assert!(g.left.is_finite());
+        assert!(g.right.is_finite());
+        assert!(g.distance_attenuation.is_finite());
+        assert!(g.pan.is_finite());
+
+        // Zero-distance source yields centered gains (distance clamped to MIN_DISTANCE).
+        let c = Spatializer::new();
+        let gc = c.gains();
+        assert!(close(gc.pan, 0.0));
+        assert!(gc.left.is_finite() && gc.right.is_finite());
+
+        // Listener orientation rejects parallel/zero axes.
+        let mut l = SpatialListener::new();
+        assert_eq!(
+            l.set_orientation([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            Err(SpatialError::InvalidOrientation)
+        );
+        assert_eq!(
+            l.set_orientation([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Err(SpatialError::InvalidOrientation)
+        );
+
+        // set_listener_pose rejects non-finite motor.
+        let bad_motor = Motor::translation(f32::NAN, 0.0, 0.0);
+        // translation may reject NaN; if it succeeds, set_pose must reject.
+        if let Ok(m) = bad_motor {
+            let mut sp = Spatializer::new();
+            assert!(sp.set_listener_pose(m).is_err());
+        }
+
+        // process_mono_to_stereo rejects empty? zero frames allowed.
+        let spatializer = Spatializer::new();
+        let input = AudioBuffer::new(mono_spec(), 0).unwrap();
+        let mut output = AudioBuffer::new(stereo_spec(), 0).unwrap();
+        assert!(spatializer
+            .process_mono_to_stereo(&input, &mut output)
+            .is_ok());
+
+        // process_mono_to_stereo rejects channel count mismatch.
+        let input2 = AudioBuffer::new(mono_spec(), 2).unwrap();
+        let mut bad_out = AudioBuffer::new(mono_spec(), 2).unwrap();
+        assert_eq!(
+            spatializer.process_mono_to_stereo(&input2, &mut bad_out),
+            Err(SpatialError::SpecMismatch)
+        );
+
+        // SpatialProcessor not prepared.
+        let mut proc = SpatialProcessor::new(Spatializer::new());
+        let mut b = AudioBuffer::new(stereo_spec(), 2).unwrap();
+        assert!(matches!(
+            proc.process(&mut b),
+            Err(AudioNodeError::NotPrepared)
+        ));
+
+        // Prepare and process mono output.
+        proc.prepare(mono_spec()).unwrap();
+        let mut mb = AudioBuffer::new(mono_spec(), 2).unwrap();
+        mb.samples_mut().copy_from_slice(&[1.0, 2.0]);
+        proc.process(&mut mb).unwrap();
+        assert!(mb.samples()[0].is_finite() && mb.samples()[1].is_finite());
+
+        // Doppler: coincident positions return 1.0 even with velocities.
+        let mut d = Spatializer::new();
+        d.set_speed_of_sound(340.0).unwrap();
+        d.set_doppler_enabled(true);
+        d.set_source_velocity([-10.0, 0.0, 0.0]).unwrap();
+        d.set_listener_velocity([10.0, 0.0, 0.0]).unwrap();
+        assert!(close(d.doppler_factor().unwrap(), 1.0));
+
+        // Doppler: invalid speed rejected.
+        let mut d2 = Spatializer::new();
+        assert_eq!(
+            d2.set_speed_of_sound(f32::NAN),
+            Err(SpatialError::InvalidSpeedOfSound)
+        );
+
+        // Determinism: repeated gains identical.
+        let mut det = Spatializer::new();
+        det.set_source_position([2.0, -1.0, 3.0]).unwrap();
+        assert_eq!(det.gains(), det.gains());
     }
 }

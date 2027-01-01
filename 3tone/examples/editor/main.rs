@@ -13,12 +13,19 @@
 //!   panel toggles) and a status bar (FPS, frame ms, selection, graph zoom,
 //!   project status).
 //! - Dockable panels through `ui_dock`/`ui_dock_ui`: Viewport, Node Graph,
-//!   Inspector, Console, Content, Profiler. Tabs activate on click, drag tabs to
-//!   move or float them, drag splitters to resize, close with the tab `x`, reopen
-//!   through the toolbar panel toggles or keys `1..6`.
-//! - Real 3D Viewport rendered through the engine renderer (procedural meshes,
-//!   lit material + texture, perspective camera, scissored viewport region) with
-//!   orbit/pan/zoom controls and live parameters from the node graph.
+//!   Inspector, Console, Content, Profiler, Location, Rigging. Tabs activate on
+//!   click, drag tabs to move or float them, drag splitters to resize, close with
+//!   the tab `x`, reopen through the toolbar panel toggles or keys `1..6`/`F6`/`F7`.
+//! - Rigging panel: skeleton hierarchy, joint rest/bind/limits, assign/paint/
+//!   normalize/max influences, validation, atomic batch gestures and a skinning
+//!   preview built on real engine `SkeletonAsset`/`MeshAsset` (synthetic or
+//!   native-asset source), rendered in the 3D viewport. Undo/redo/batch/cancel
+//!   use the shared bounded `CommandHistory` (Ctrl+Z/Ctrl+Y/Ctrl+Shift+Z).
+//! - Real 3D Viewport rendered through the engine renderer (editable native
+//!   location scene in World/Location plus sandbox fallback, perspective
+//!   camera, scissored viewport region) with grid/axes, camera ray picking,
+//!   hover/selection overlay, Move/Rotate/Scale gizmos with snapping,
+//!   Local/Global space, undoable transforms and orbit/pan/zoom controls.
 //! - Real node graph on `ui_node_editor::NodeEditor`: 8 typed nodes / 6 links
 //!   executed through the engine `Graph`/`Executor`/`Value` runtime (`Gain`,
 //!   `ConstantFloat`, `ConstantVec3`, `CheckerTexture`, `NoiseTexture` kernels
@@ -37,13 +44,20 @@
 //!   `Ctrl+Z` undo, `Ctrl+Y`/`Ctrl+Shift+Z` redo, `F5`
 //!   validate + run, `Space` pause/resume, `Delete` delete selected graph
 //!   element, `Tab`/`Shift+Tab` cycle open panels, `1..6` focus panels
-//!   (Viewport, Graph, Inspector, Console, Content, Profiler), `7` toggle theme,
-//!   `Esc` cancel active drag or quit, `WASD`/arrows move the viewport camera.
+//!   (Viewport, Graph, Inspector, Console, Content, Profiler), `F6` Location,
+//!   `F7` Rigging, `7` toggle theme, `Esc` cancel active drag/open batch or
+//!   quit, `A`/`D` and arrows rotate/pan the viewport camera; `Q`/`W`/`E`/`R`
+//!   select the viewport tool, `L` toggles Local/Global, `F` focuses the
+//!   selected object and `Home` resets the camera.
 //! - Node Graph: LMB select/drag node, LMB empty canvas marquee, drag output
 //!   port to input port to connect (type mismatches log errors), RMB/MMB pan,
 //!   wheel zoom around cursor. Buttons add palette nodes, auto-layout, or reset
 //!   the sample graph.
-//! - Viewport: LMB orbit, RMB/MMB pan, wheel zoom.
+//! - Viewport: LMB selects scene objects / drags the active gizmo (empty click
+//!   clears the selection, Esc cancels a drag), RMB orbits, MMB or Shift+RMB
+//!   pans, wheel zooms, Ctrl or the Snap toggle snaps moves (0.25 m), rotations
+//!   (15 deg) and uniform scale (0.05); the selection and edits stay synced
+//!   with the Outliner and contextual Inspector.
 //! - Dock: click tab to activate, drag tab to move/float, drag splitter to
 //!   resize, click `x` to close; reopen from toolbar toggles.
 //!
@@ -79,6 +93,7 @@ mod model;
 mod rigging;
 mod scene;
 mod text;
+mod viewport;
 
 use std::time::Instant;
 

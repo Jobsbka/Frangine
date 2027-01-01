@@ -6030,4 +6030,195 @@ mod tests {
         assert!(text.contains("\"island\""), "unexpected message: {text}");
         assert!(error.source().is_none());
     }
+
+    #[test]
+    fn json_rejects_non_finite_and_out_of_range_numbers() {
+        let nan_cases = [
+            r#"{"version":1,"start":"s","nodes":[{"id":"s","speaker":"S","lines":["L"],"on_enter":[{"type":"set_var","name":"v","value":NaN}]}]}"#,
+            r#"{"version":1,"start":"s","nodes":[{"id":"s","speaker":"S","lines":["L"],"on_enter":[{"type":"set_var","name":"v","value":Infinity}]}]}"#,
+            r#"{"version":1,"start":"s","nodes":[{"id":"s","speaker":"S","lines":["L"],"on_enter":[{"type":"set_var","name":"v","value":-Infinity}]}]}"#,
+        ];
+        for doc in nan_cases {
+            let err = parse_err(doc);
+            assert!(
+                matches!(err, DialogueError::InvalidJson(_) | DialogueError::Json(_)),
+                "unexpected error for non-finite token: {err:?}"
+            );
+        }
+
+        let overflow_i64 = graph_json(
+            r#"{"id":"start","speaker":"S","lines":["L"],"on_enter":[{"type":"set_var","name":"v","value":9007199254740992}]}"#,
+        );
+        assert!(matches!(
+            parse_err(&overflow_i64),
+            DialogueError::InvalidEffect(_)
+        ));
+
+        let negative_overflow_i64 = graph_json(
+            r#"{"id":"start","speaker":"S","lines":["L"],"on_enter":[{"type":"set_var","name":"v","value":-9007199254740992}]}"#,
+        );
+        assert!(matches!(
+            parse_err(&negative_overflow_i64),
+            DialogueError::InvalidEffect(_)
+        ));
+
+        let float_value = graph_json(
+            r#"{"id":"start","speaker":"S","lines":["L"],"on_enter":[{"type":"set_var","name":"v","value":1.5}]}"#,
+        );
+        assert!(matches!(
+            parse_err(&float_value),
+            DialogueError::InvalidEffect(_)
+        ));
+
+        let bad_u32 = graph_json(
+            r#"{"id":"start","speaker":"S","lines":["L"],"on_enter":[{"type":"give_item","name":"i","count":4294967296}]}"#,
+        );
+        assert!(matches!(
+            parse_err(&bad_u32),
+            DialogueError::InvalidEffect(_)
+        ));
+
+        let bad_condition = graph_json(
+            r#"{"id":"start","speaker":"S","lines":["L"],"choices":[{"text":"x","next":null,"condition":{"type":"var_compare","name":"v","op":"==","value":1.25}}]}"#,
+        );
+        assert!(matches!(
+            parse_err(&bad_condition),
+            DialogueError::InvalidCondition(_)
+        ));
+    }
+
+    #[test]
+    fn graph_validation_rejects_limits_duplicates_and_bad_refs() {
+        let duplicate = graph_json(
+            r#"
+            {"id":"start","speaker":"S","lines":["A"]},
+            {"id":"start","speaker":"S","lines":["B"]}
+            "#,
+        );
+        assert!(matches!(
+            parse_err(&duplicate),
+            DialogueError::DuplicateNode(id) if id == "start"
+        ));
+
+        let unknown_next =
+            graph_json(r#"{"id":"start","speaker":"S","lines":["A"],"next":"missing"}"#);
+        assert!(matches!(
+            parse_err(&unknown_next),
+            DialogueError::UnknownNext { node, next } if node == "start" && next == "missing"
+        ));
+
+        let unknown_choice_next = graph_json(
+            r#"{"id":"start","speaker":"S","lines":["A"],"choices":[{"text":"x","next":"missing"}]}"#,
+        );
+        assert!(matches!(
+            parse_err(&unknown_choice_next),
+            DialogueError::UnknownNext { node, next } if node == "start" && next == "missing"
+        ));
+
+        let too_many_lines = {
+            let mut node = make_node("start");
+            node.lines = (0..=MAX_DIALOGUE_LINES)
+                .map(|index| format!("line {index}"))
+                .collect();
+            let mut graph = base_graph();
+            graph.nodes = vec![node];
+            graph
+        };
+        assert!(matches!(
+            too_many_lines.validate(),
+            Err(DialogueError::TooManyLines { node, count, limit })
+                if node == "start" && count == MAX_DIALOGUE_LINES + 1 && limit == MAX_DIALOGUE_LINES
+        ));
+
+        let too_many_choices = {
+            let mut node = make_node("start");
+            node.choices = (0..=MAX_DIALOGUE_CHOICES)
+                .map(|index| DialogueChoice {
+                    text: format!("c{index}"),
+                    next: None,
+                    condition: None,
+                    effects: Vec::new(),
+                })
+                .collect();
+            let mut graph = base_graph();
+            graph.nodes = vec![node];
+            graph
+        };
+        assert!(matches!(
+            too_many_choices.validate(),
+            Err(DialogueError::TooManyChoices { node, count, limit })
+                if node == "start" && count == MAX_DIALOGUE_CHOICES + 1 && limit == MAX_DIALOGUE_CHOICES
+        ));
+
+        let too_many_effects = {
+            let mut node = make_node("start");
+            node.on_enter = (0..=MAX_DIALOGUE_EFFECTS)
+                .map(|index| DialogueEffect::SetFlag {
+                    name: format!("f{index}"),
+                    value: true,
+                })
+                .collect();
+            let mut graph = base_graph();
+            graph.nodes = vec![node];
+            graph
+        };
+        assert!(matches!(
+            too_many_effects.validate(),
+            Err(DialogueError::TooManyEffects { context, count, limit })
+                if context == "on_enter of node 'start'"
+                    && count == MAX_DIALOGUE_EFFECTS + 1
+                    && limit == MAX_DIALOGUE_EFFECTS
+        ));
+
+        let bad_name = graph_json(r#"{"id":"bad\nname","speaker":"S","lines":["A"]}"#);
+        assert!(matches!(
+            parse_err(&bad_name),
+            DialogueError::InvalidNodeId(id) if id == "bad\nname"
+        ));
+
+        let bad_text = graph_json(r#"{"id":"start","speaker":"S","lines":[""]}"#);
+        assert!(matches!(
+            parse_err(&bad_text),
+            DialogueError::InvalidText(_)
+        ));
+
+        let mut deep = DialogueCondition::Flag {
+            name: "f".to_owned(),
+            value: Some(true),
+        };
+        for _ in 1..MAX_DIALOGUE_CONDITION_DEPTH {
+            deep = DialogueCondition::Not(Box::new(deep));
+        }
+        assert!(deep.evaluate(&DialogueState::new()).is_ok());
+        let too_deep = DialogueCondition::Not(Box::new(deep));
+        assert!(matches!(
+            too_deep.evaluate(&DialogueState::new()),
+            Err(DialogueError::ConditionTooDeep { depth, limit })
+                if depth == MAX_DIALOGUE_CONDITION_DEPTH + 1 && limit == MAX_DIALOGUE_CONDITION_DEPTH
+        ));
+    }
+
+    #[test]
+    fn dialogue_parse_benchmark_smoke() {
+        let json = SAMPLE_JSON;
+        let mut checksum: u64 = 0;
+        for _ in 0..128 {
+            let graph = DialogueGraph::from_json(json).expect("sample graph parses");
+            let serialized = graph.to_json().expect("sample graph serializes");
+            let reparsed =
+                DialogueGraph::from_json(&serialized).expect("serialized graph reparses");
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(graph.nodes.len() as u64);
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(reparsed.nodes.len() as u64);
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(serialized.len() as u64);
+            assert_eq!(reparsed, graph);
+        }
+        // Deterministic checksum for 128 parse/serialize round-trips of SAMPLE_JSON.
+        assert!(checksum > 0);
+    }
 }
