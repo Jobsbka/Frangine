@@ -14,6 +14,7 @@
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::audio::AudioSpec;
@@ -24,6 +25,7 @@ use crate::platform::{
 };
 use crate::platform_alsa::AlsaOutput;
 use crate::platform_gl::{initialize_context, GlRenderer};
+use crate::platform_time::PlatformTimeError;
 use crate::render::{DrawCommand, Material, Renderer};
 use crate::resource::ResourceHandle;
 
@@ -41,6 +43,15 @@ const FOCUS_OUT: c_int = 10;
 const DESTROY_NOTIFY: c_int = 17;
 const CONFIGURE_NOTIFY: c_int = 22;
 const CLIENT_MESSAGE: c_int = 33;
+
+/// EWMH `_NET_WM_STATE` client-message actions (see `ewmh.h`).
+const NET_WM_STATE_REMOVE: c_long = 0;
+const NET_WM_STATE_ADD: c_long = 1;
+/// EWMH source indication for a normal application request.
+const NET_WM_STATE_SOURCE_APPLICATION: c_long = 1;
+
+const SUBSTRUCTURE_NOTIFY_MASK: c_long = 0x0008_0000;
+const SUBSTRUCTURE_REDIRECT_MASK: c_long = 0x0010_0000;
 
 const KEY_PRESS_MASK: c_long = 0x0000_0001;
 const KEY_RELEASE_MASK: c_long = 0x0000_0002;
@@ -286,6 +297,24 @@ extern "C" {
         count: c_int,
     ) -> c_int;
     fn XFlush(display: *mut c_void) -> c_int;
+    fn XSendEvent(
+        display: *mut c_void,
+        window: XWindow,
+        propagate: c_int,
+        event_mask: c_long,
+        event: *mut XEvent,
+    ) -> c_int;
+    fn XGetGeometry(
+        display: *mut c_void,
+        drawable: XWindow,
+        root_return: *mut XWindow,
+        x_return: *mut c_int,
+        y_return: *mut c_int,
+        width_return: *mut c_uint,
+        height_return: *mut c_uint,
+        border_width_return: *mut c_uint,
+        depth_return: *mut c_uint,
+    ) -> c_int;
     fn XPending(display: *mut c_void) -> c_int;
     fn XNextEvent(display: *mut c_void, event: *mut XEvent) -> c_int;
     fn XPeekEvent(display: *mut c_void, event: *mut XEvent) -> c_int;
@@ -390,6 +419,41 @@ fn configure_window(
     }
 }
 
+/// Build the EWMH `_NET_WM_STATE` client message requesting or removing
+/// `_NET_WM_STATE_FULLSCREEN` on `window`.
+fn net_wm_state_event(
+    display: *mut c_void,
+    window: XWindow,
+    state_atom: XAtom,
+    fullscreen_atom: XAtom,
+    fullscreen: bool,
+) -> XEvent {
+    let mut event = XEvent { pad: [0; 24] };
+    event.client = XClientMessageEvent {
+        kind: CLIENT_MESSAGE,
+        serial: 0,
+        send_event: 1,
+        display,
+        window,
+        message_type: state_atom,
+        format: 32,
+        data: ClientMessageData {
+            l: [
+                if fullscreen {
+                    NET_WM_STATE_ADD
+                } else {
+                    NET_WM_STATE_REMOVE
+                },
+                c_long::try_from(fullscreen_atom).unwrap_or(0),
+                0,
+                NET_WM_STATE_SOURCE_APPLICATION,
+                0,
+            ],
+        },
+    };
+    event
+}
+
 pub struct X11Window {
     connection: Arc<X11Connection>,
     window: XWindow,
@@ -398,6 +462,7 @@ pub struct X11Window {
     size: [u32; 2],
     open: bool,
     destroyed: bool,
+    fullscreen: bool,
     wm_protocols: XAtom,
     wm_delete: XAtom,
 }
@@ -437,6 +502,7 @@ impl X11Window {
             size: [width, height],
             open: true,
             destroyed: false,
+            fullscreen: false,
             wm_protocols,
             wm_delete,
         })
@@ -549,11 +615,64 @@ impl X11Window {
                 size: [width, height],
                 open: true,
                 destroyed: false,
+                fullscreen: false,
                 wm_protocols,
                 wm_delete,
             },
             visual_info,
         ))
+    }
+
+    fn request_fullscreen_state(&mut self, fullscreen: bool) -> Result<(), PlatformError> {
+        if fullscreen == self.fullscreen {
+            return Ok(());
+        }
+        if self.destroyed || self.window == 0 {
+            return Err(PlatformError::Backend("X11 window is destroyed".into()));
+        }
+        let display = self.connection.raw();
+        // SAFETY: `display` and `self.window` are live handles owned by this window; the
+        // atoms are interned on that connection and the client message is a stack value
+        // valid for the duration of `XSendEvent`.
+        let flushed = unsafe {
+            let state_atom = XInternAtom(display, b"_NET_WM_STATE\0".as_ptr().cast::<c_char>(), 0);
+            let fullscreen_atom = XInternAtom(
+                display,
+                b"_NET_WM_STATE_FULLSCREEN\0".as_ptr().cast::<c_char>(),
+                0,
+            );
+            if state_atom == 0 || fullscreen_atom == 0 {
+                return Err(PlatformError::Backend(
+                    "сбой XInternAtom(_NET_WM_STATE/_NET_WM_STATE_FULLSCREEN)".into(),
+                ));
+            }
+            let mut event = net_wm_state_event(
+                display,
+                self.window,
+                state_atom,
+                fullscreen_atom,
+                fullscreen,
+            );
+            let root = XRootWindow(display, XDefaultScreen(display));
+            let status = XSendEvent(
+                display,
+                root,
+                0,
+                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                &mut event,
+            );
+            if status == 0 {
+                return Err(PlatformError::Backend(
+                    "сбой XSendEvent(_NET_WM_STATE)".into(),
+                ));
+            }
+            XFlush(display) != 0
+        };
+        if !flushed {
+            return Err(PlatformError::Backend("сбой XFlush(_NET_WM_STATE)".into()));
+        }
+        self.fullscreen = fullscreen;
+        Ok(())
     }
 
     fn poll_events_impl(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
@@ -684,6 +803,21 @@ impl Window for X11Window {
     fn poll_events(&mut self) -> Result<Vec<InputEvent>, PlatformError> {
         self.poll_events_impl()
     }
+
+    /// Request borderless fullscreen through EWMH `_NET_WM_STATE_FULLSCREEN`.
+    ///
+    /// The request is addressed to the root window for the window manager. The tracked
+    /// state changes only after `XSendEvent` and `XFlush` succeed, so a failed request
+    /// leaves [`Window::is_fullscreen`] unchanged. On a bare X server without an
+    /// EWMH-compliant window manager the request is accepted at the protocol level but
+    /// no visual mode change occurs.
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), PlatformError> {
+        self.request_fullscreen_state(fullscreen)
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
 }
 
 impl Drop for X11Window {
@@ -748,9 +882,49 @@ impl GlxContext {
     }
 }
 
+/// Convert an `XGetGeometry` status and drawable dimensions into the renderer
+/// framebuffer size. Failed queries and zero-sized drawables report `[0, 0]` so callers
+/// fall back to their logical viewport.
+fn drawable_size_from_geometry(status: c_int, width: c_uint, height: c_uint) -> [u32; 2] {
+    if status != 0 && width > 0 && height > 0 {
+        [width, height]
+    } else {
+        [0, 0]
+    }
+}
+
 impl Renderer for GlxContext {
     fn backend_info(&self) -> Option<String> {
         self.gl.backend_info()
+    }
+
+    fn framebuffer_size(&self) -> [u32; 2] {
+        if self.window == 0 {
+            return [0, 0];
+        }
+        let mut root: XWindow = 0;
+        let mut x: c_int = 0;
+        let mut y: c_int = 0;
+        let mut width: c_uint = 0;
+        let mut height: c_uint = 0;
+        let mut border_width: c_uint = 0;
+        let mut depth: c_uint = 0;
+        // SAFETY: the display and GLX drawable belong to this live context; every
+        // out-pointer refers to a distinct stack variable of the documented Xlib type.
+        let status = unsafe {
+            XGetGeometry(
+                self.connection.raw(),
+                self.window,
+                &mut root,
+                &mut x,
+                &mut y,
+                &mut width,
+                &mut height,
+                &mut border_width,
+                &mut depth,
+            )
+        };
+        drawable_size_from_geometry(status, width, height)
     }
 
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
@@ -801,6 +975,16 @@ impl Renderer for GlxContext {
         palette: &[crate::ga::Motor],
     ) -> Result<(), String> {
         self.gl.update_skinned_palette(handle, palette)
+    }
+
+    fn update_skinned_mesh_vertices(
+        &mut self,
+        handle: ResourceHandle,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> Result<(), String> {
+        self.gl
+            .update_skinned_mesh_vertices(handle, positions, normals)
     }
 
     fn upload_texture(
@@ -951,6 +1135,21 @@ fn keysym_to_key(keysym: c_ulong) -> Option<i32> {
     Some(key)
 }
 
+/// Sleeps for `duration` using the portable `std::thread::sleep` fallback.
+///
+/// On Linux `thread::sleep` uses `clock_nanosleep` with nanosecond precision (actual
+/// wake-up is typically tens of microseconds later due to scheduler latency). Zero is
+/// a no-op; durations above [`crate::platform_time::MAX_SLEEP_DURATION`] are rejected
+/// with [`PlatformTimeError::DurationTooLarge`]. No `unsafe` is involved.
+pub(crate) fn sleep_precise(duration: Duration) -> Result<(), PlatformTimeError> {
+    crate::platform_time::validate_sleep_duration(duration)?;
+    if duration.is_zero() {
+        return Ok(());
+    }
+    std::thread::sleep(duration);
+    Ok(())
+}
+
 pub struct X11Platform;
 
 impl Platform for X11Platform {
@@ -1002,7 +1201,62 @@ mod tests {
         assert_eq!(keysym_to_key(0xff52), Some(265)); // Up
         assert_eq!(keysym_to_key(0xffe1), Some(340)); // Left shift
         assert_eq!(keysym_to_key(0xffbe), Some(290)); // F1
+        assert_eq!(keysym_to_key(0xffc8), Some(300)); // F11
+        assert_eq!(keysym_to_key(0xffc8), Some(crate::headless::keys::F11));
+        assert_eq!(keysym_to_key(0xffc9), Some(301)); // F12
         assert_eq!(keysym_to_key(0x1234), None);
+    }
+
+    #[test]
+    fn fullscreen_client_message_requests_ewmh_state_add_and_remove() {
+        let display = ptr::null_mut();
+        let fullscreen = net_wm_state_event(display, 42, 100, 200, true);
+        // SAFETY: the helper initializes the union through `client` and the test reads
+        // that same variant.
+        let client = unsafe { fullscreen.client };
+        assert_eq!(client.kind, CLIENT_MESSAGE);
+        assert_eq!(client.send_event, 1);
+        assert_eq!(client.window, 42);
+        assert_eq!(client.message_type, 100);
+        assert_eq!(client.format, 32);
+        // SAFETY: `format == 32` means the message payload is stored in `data.l`.
+        let payload = unsafe { client.data.l };
+        assert_eq!(payload[0], NET_WM_STATE_ADD);
+        assert_eq!(payload[1], 200);
+        assert_eq!(payload[2], 0);
+        assert_eq!(payload[3], NET_WM_STATE_SOURCE_APPLICATION);
+        assert_eq!(payload[4], 0);
+
+        let windowed = net_wm_state_event(display, 42, 100, 200, false);
+        // SAFETY: same union variant initialized above is read here.
+        let client = unsafe { windowed.client };
+        // SAFETY: same `data.l` payload contract for format 32.
+        let payload = unsafe { client.data.l };
+        assert_eq!(payload[0], NET_WM_STATE_REMOVE);
+        assert_eq!(payload[1], 200);
+    }
+
+    #[test]
+    fn drawable_size_geometry_validates_status_and_dimensions() {
+        assert_eq!(drawable_size_from_geometry(1, 1920, 1080), [1920, 1080]);
+        assert_eq!(drawable_size_from_geometry(0, 1920, 1080), [0, 0]);
+        assert_eq!(drawable_size_from_geometry(1, 0, 1080), [0, 0]);
+        assert_eq!(drawable_size_from_geometry(1, 1920, 0), [0, 0]);
+        assert_eq!(drawable_size_from_geometry(1, 0, 0), [0, 0]);
+    }
+
+    #[test]
+    fn x11_sleep_precise_validates_and_sleeps_short_interval() {
+        assert_eq!(sleep_precise(Duration::ZERO), Ok(()));
+        assert!(matches!(
+            sleep_precise(crate::platform_time::MAX_SLEEP_DURATION + Duration::from_nanos(1)),
+            Err(PlatformTimeError::DurationTooLarge { .. })
+        ));
+        let start = std::time::Instant::now();
+        assert_eq!(sleep_precise(Duration::from_millis(2)), Ok(()));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(1));
+        assert!(elapsed < Duration::from_secs(5));
     }
 
     #[test]

@@ -320,6 +320,35 @@ pub enum ControllerError {
         /// Offending clip index.
         clip: u16,
     },
+    /// A layer index is outside the configured layer list.
+    InvalidLayerIndex {
+        /// Offending layer index.
+        index: u16,
+    },
+    /// A layer sync group index/reference is invalid.
+    InvalidLayerSync {
+        /// Zero-based layer index.
+        layer: usize,
+        /// Offending group index.
+        group: u16,
+    },
+    /// A sync group configuration is invalid.
+    InvalidSyncGroup {
+        /// Zero-based group index.
+        index: usize,
+        /// Stable reason code.
+        reason: &'static str,
+    },
+    /// A layer sync phase offset is invalid.
+    InvalidLayerPhaseOffset {
+        /// Zero-based layer index.
+        layer: usize,
+    },
+    /// NLA configuration is invalid (empty/limit/bounds/order/weights).
+    InvalidNla {
+        /// Stable reason code.
+        reason: &'static str,
+    },
     /// A socket index passed to the sampling API is out of range.
     InvalidSocketIndex {
         /// Offending socket index.
@@ -476,6 +505,21 @@ impl fmt::Display for ControllerError {
             ),
             Self::MissingClip { clip } => {
                 write!(f, "animation controller clip {clip} is missing at runtime")
+            }
+            Self::InvalidLayerIndex { index } => {
+                write!(f, "animation controller layer index {index} is out of range")
+            }
+            Self::InvalidLayerSync { layer, group } => {
+                write!(f, "animation layer {layer} references invalid sync group {group}")
+            }
+            Self::InvalidSyncGroup { index, reason } => {
+                write!(f, "animation sync group {index} is invalid: {reason}")
+            }
+            Self::InvalidLayerPhaseOffset { layer } => {
+                write!(f, "animation layer {layer} phase offset must be finite and in 0..=1")
+            }
+            Self::InvalidNla { reason } => {
+                write!(f, "animation NLA configuration is invalid: {reason}")
             }
             Self::InvalidSocketIndex { index } => {
                 write!(f, "animation socket index {index} is out of range")
@@ -930,6 +974,31 @@ impl LayerMask {
         Ok(())
     }
 
+    /// Set weights for a group of joints (bone group mask).
+    pub fn set_group(&mut self, joints: &[u16], weight: f32) -> Result<(), ControllerError> {
+        if joints.len() > MAX_JOINTS {
+            return Err(ControllerError::TooManyMaskJoints {
+                count: joints.len(),
+            });
+        }
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(ControllerError::MaskWeight {
+                joint: joints.first().copied().unwrap_or(0),
+            });
+        }
+        for joint in joints {
+            self.set(*joint, weight)?;
+        }
+        Ok(())
+    }
+
+    /// Build a mask from selected joints (others remain 0.0).
+    pub fn from_joints(joints: &[u16], weight: f32) -> Result<Self, ControllerError> {
+        let mut mask = Self::none();
+        mask.set_group(joints, weight)?;
+        Ok(mask)
+    }
+
     /// Weight of one joint (`0.0` for an out-of-range joint).
     #[must_use]
     pub fn weight(&self, joint: u16) -> f32 {
@@ -940,6 +1009,118 @@ impl LayerMask {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.weights.iter().all(|weight| *weight == 0.0)
+    }
+}
+
+/// Sync group for deterministic cycle alignment across layers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerSyncGroup {
+    /// Normalized phase in `0..=1`.
+    pub phase: f32,
+    /// Playback speed multiplier (finite, >= 0).
+    pub speed: f64,
+    /// Whether the group clock advances.
+    pub enabled: bool,
+}
+
+impl LayerSyncGroup {
+    /// Create an enabled sync group at phase 0 and speed 1.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            phase: 0.0,
+            speed: 1.0,
+            enabled: true,
+        }
+    }
+
+    fn validate(&self, index: usize) -> Result<(), ControllerError> {
+        if !self.phase.is_finite() || !(0.0..=1.0).contains(&self.phase) {
+            return Err(ControllerError::InvalidSyncGroup {
+                index,
+                reason: "phase must be finite and in 0..=1",
+            });
+        }
+        if !self.speed.is_finite() || self.speed < 0.0 {
+            return Err(ControllerError::InvalidSyncGroup {
+                index,
+                reason: "speed must be finite and >= 0",
+            });
+        }
+        Ok(())
+    }
+
+    /// Serialize to JSON value.
+    pub fn to_json_value(&self) -> crate::json::Value {
+        let mut obj = crate::json::Value::object();
+        let _ = obj.insert("phase", crate::json::Value::Number(f64::from(self.phase)));
+        let _ = obj.insert("speed", crate::json::Value::Number(self.speed));
+        let _ = obj.insert("enabled", crate::json::Value::Bool(self.enabled));
+        obj
+    }
+
+    /// Parse from JSON value.
+    pub fn from_json_value(value: &crate::json::Value) -> Result<Self, ControllerError> {
+        let phase = value
+            .get("phase")
+            .and_then(|v| match v {
+                crate::json::Value::Number(n) => Some(*n as f32),
+                _ => None,
+            })
+            .ok_or(ControllerError::InvalidSyncGroup {
+                index: 0,
+                reason: "missing numeric phase",
+            })?;
+        let speed = value
+            .get("speed")
+            .and_then(|v| match v {
+                crate::json::Value::Number(n) => Some(*n),
+                _ => None,
+            })
+            .ok_or(ControllerError::InvalidSyncGroup {
+                index: 0,
+                reason: "missing numeric speed",
+            })?;
+        let enabled = value
+            .get("enabled")
+            .and_then(|v| match v {
+                crate::json::Value::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(true);
+        let out = Self {
+            phase,
+            speed,
+            enabled,
+        };
+        out.validate(0)?;
+        Ok(out)
+    }
+}
+
+impl Default for LayerSyncGroup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Per-layer sync binding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerSyncBinding {
+    /// Sync group index.
+    pub group: u16,
+    /// Local phase offset in `0..=1`.
+    pub phase_offset: f32,
+}
+
+impl LayerSyncBinding {
+    /// Create a binding.
+    #[must_use]
+    pub fn new(group: u16, phase_offset: f32) -> Self {
+        Self {
+            group,
+            phase_offset,
+        }
     }
 }
 
@@ -965,6 +1146,8 @@ pub struct Layer {
     pub mask: LayerMask,
     /// How the masked pose is combined with the base pose.
     pub blend: LayerBlend,
+    /// Optional sync-group binding for cycle phase/speed alignment.
+    pub sync: Option<LayerSyncBinding>,
 }
 
 impl Layer {
@@ -978,6 +1161,7 @@ impl Layer {
             weight,
             mask: LayerMask::full(),
             blend: LayerBlend::Override,
+            sync: None,
         }
     }
 
@@ -1008,6 +1192,16 @@ impl Layer {
         self.speed = speed;
         self
     }
+
+    /// Bind layer to a deterministic sync group.
+    #[must_use]
+    pub fn with_sync(mut self, group: u16, phase_offset: f32) -> Self {
+        self.sync = Some(LayerSyncBinding {
+            group,
+            phase_offset,
+        });
+        self
+    }
 }
 
 /// A named attachment point on the skeleton.
@@ -1035,6 +1229,294 @@ impl Socket {
             local,
         }
     }
+}
+
+/// Blend mode for an [`NlaStrip`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NlaBlendMode {
+    /// Replace lower tracks/pose contribution in strip range.
+    #[default]
+    Replace,
+    /// Blend strip pose over lower result by strip weight.
+    Blend,
+    /// Add strip pose delta (relative to rest) over lower result by strip weight.
+    Additive,
+}
+
+/// One non-linear animation strip (bounded NLA primitive).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NlaStrip {
+    /// Clip index inside the clip slice passed to evaluation.
+    pub clip: u16,
+    /// Local clip start offset in seconds.
+    pub source_in: f64,
+    /// Strip start time on the NLA timeline in seconds.
+    pub start: f64,
+    /// Strip duration on the NLA timeline in seconds (must be > 0).
+    pub duration: f64,
+    /// Playback speed multiplier (finite, > 0).
+    pub speed: f64,
+    /// Strip blend weight in `0..=1`.
+    pub weight: f32,
+    /// How this strip is combined.
+    pub blend_mode: NlaBlendMode,
+    /// Loop policy for clip sampling.
+    pub loop_mode: LoopMode,
+}
+
+impl NlaStrip {
+    /// Create a replace strip with default weight/speed/loop.
+    #[must_use]
+    pub fn new(clip: u16, start: f64, duration: f64) -> Self {
+        Self {
+            clip,
+            source_in: 0.0,
+            start,
+            duration,
+            speed: 1.0,
+            weight: 1.0,
+            blend_mode: NlaBlendMode::Replace,
+            loop_mode: LoopMode::Clamp,
+        }
+    }
+
+    /// Set source-in offset.
+    #[must_use]
+    pub fn with_source_in(mut self, source_in: f64) -> Self {
+        self.source_in = source_in;
+        self
+    }
+
+    /// Set playback speed.
+    #[must_use]
+    pub fn with_speed(mut self, speed: f64) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    /// Set strip weight.
+    #[must_use]
+    pub fn with_weight(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// Set blend mode.
+    #[must_use]
+    pub fn with_blend_mode(mut self, blend_mode: NlaBlendMode) -> Self {
+        self.blend_mode = blend_mode;
+        self
+    }
+
+    /// Set loop mode.
+    #[must_use]
+    pub fn with_loop_mode(mut self, loop_mode: LoopMode) -> Self {
+        self.loop_mode = loop_mode;
+        self
+    }
+
+    fn validate(self, index: usize, clip_count: usize) -> Result<Self, ControllerError> {
+        let reason = if usize::from(self.clip) >= clip_count {
+            "strip clip index out of range"
+        } else if !self.start.is_finite() || self.start < 0.0 {
+            "strip start must be finite and >= 0"
+        } else if !self.duration.is_finite() || self.duration <= 0.0 {
+            "strip duration must be finite and > 0"
+        } else if !self.source_in.is_finite() || self.source_in < 0.0 {
+            "strip source_in must be finite and >= 0"
+        } else if !self.speed.is_finite() || self.speed <= 0.0 {
+            "strip speed must be finite and > 0"
+        } else if !self.weight.is_finite() || !(0.0..=1.0).contains(&self.weight) {
+            "strip weight must be finite and in 0..=1"
+        } else {
+            return Ok(self);
+        };
+        let _ = index;
+        Err(ControllerError::InvalidNla { reason })
+    }
+
+    fn end(self) -> f64 {
+        self.start + self.duration
+    }
+
+    fn active_at(self, time: f64) -> bool {
+        time >= self.start && time < self.end()
+    }
+}
+
+/// Maximum NLA strips in one track.
+pub const MAX_NLA_STRIPS: usize = 256;
+
+/// Deterministic NLA track: ordered strips evaluated into a pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NlaTrack {
+    strips: Vec<NlaStrip>,
+}
+
+impl NlaTrack {
+    /// Create an empty NLA track.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { strips: Vec::new() }
+    }
+
+    /// Create a track from strips.
+    pub fn from_strips(mut strips: Vec<NlaStrip>) -> Result<Self, ControllerError> {
+        if strips.len() > MAX_NLA_STRIPS {
+            return Err(ControllerError::InvalidNla {
+                reason: "too many NLA strips",
+            });
+        }
+        strips.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.clip.cmp(&b.clip)));
+        Ok(Self { strips })
+    }
+
+    /// Push a strip (keeps deterministic order by start/clip).
+    pub fn push(&mut self, strip: NlaStrip) -> Result<(), ControllerError> {
+        if self.strips.len() >= MAX_NLA_STRIPS {
+            return Err(ControllerError::InvalidNla {
+                reason: "too many NLA strips",
+            });
+        }
+        self.strips.push(strip);
+        self.strips
+            .sort_by(|a, b| a.start.total_cmp(&b.start).then(a.clip.cmp(&b.clip)));
+        Ok(())
+    }
+
+    /// Strips in evaluation order.
+    #[must_use]
+    pub fn strips(&self) -> &[NlaStrip] {
+        &self.strips
+    }
+
+    /// Evaluate active strips at `time` into `pose`.
+    ///
+    /// The pose is reset to rest before evaluation. Evaluation is deterministic:
+    /// strips are sorted by start time then clip index; active strips are applied
+    /// in that order.
+    pub fn sample_pose(
+        &self,
+        time: f64,
+        clips: &[&AnimationClip],
+        skeleton: &SkeletonAsset,
+        pose: &mut Pose,
+    ) -> Result<(), ControllerError> {
+        if !time.is_finite() {
+            return Err(ControllerError::NonFiniteInput);
+        }
+        if pose.local().len() != skeleton.len() {
+            return Err(ControllerError::LengthMismatch {
+                expected: skeleton.len(),
+                actual: pose.local().len(),
+            });
+        }
+        for (index, strip) in self.strips.iter().copied().enumerate() {
+            strip.validate(index, clips.len())?;
+        }
+        pose.reset_to_rest(skeleton)?;
+        let joint_count = skeleton.len();
+        let mut base = [Motor::identity(); MAX_JOINTS];
+        buffer_slice_mut(&mut base, joint_count)?.copy_from_slice(pose.local());
+        let mut tmp = Pose::new(skeleton);
+        let mut strip_pose = [Motor::identity(); MAX_JOINTS];
+
+        for strip in self.strips.iter().copied() {
+            if !strip.active_at(time) {
+                continue;
+            }
+            let clip =
+                clips
+                    .get(usize::from(strip.clip))
+                    .copied()
+                    .ok_or(ControllerError::InvalidNla {
+                        reason: "strip clip index out of range",
+                    })?;
+            let local_t = strip.source_in + (time - strip.start) * strip.speed;
+            let local_t = if local_t.is_finite() { local_t } else { 0.0 };
+            tmp.reset_to_rest(skeleton)?;
+            clip.sample_pose_stateless(local_t, strip.loop_mode, &mut tmp, skeleton)?;
+            buffer_slice_mut(&mut strip_pose, joint_count)?.copy_from_slice(tmp.local());
+            match strip.blend_mode {
+                NlaBlendMode::Replace => {
+                    for j in 0..joint_count {
+                        let b = base[j];
+                        let s = strip_pose[j];
+                        let m = b.nlerp(&s, strip.weight).unwrap_or(s);
+                        base[j] = m;
+                    }
+                }
+                NlaBlendMode::Blend => {
+                    for j in 0..joint_count {
+                        let b = base[j];
+                        let s = strip_pose[j];
+                        let w = strip.weight;
+                        base[j] = Motor::blend(&[(b, 1.0 - w), (s, w)]).unwrap_or(b);
+                    }
+                }
+                NlaBlendMode::Additive => {
+                    for j in 0..joint_count {
+                        let b = base[j];
+                        let s = strip_pose[j];
+                        let rest = skeleton
+                            .joint(j)
+                            .map_or_else(Motor::identity, |joint| joint.rest_local);
+                        let inv_rest = rest.inverse().unwrap_or_else(|_| Motor::identity());
+                        let delta = s.compose(&inv_rest).unwrap_or_else(|_| Motor::identity());
+                        let weighted = Motor::identity()
+                            .nlerp(&delta, strip.weight)
+                            .unwrap_or(delta);
+                        base[j] = b.compose(&weighted).unwrap_or(b);
+                    }
+                }
+            }
+        }
+        let dst = pose.local_mut();
+        dst[..joint_count].copy_from_slice(&base[..joint_count]);
+        pose.update_world(skeleton)?;
+        Ok(())
+    }
+}
+
+impl Default for NlaTrack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Event emitted when a state transition is started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControllerTransitionEvent {
+    /// Previous/current state before transition.
+    pub from: u16,
+    /// New state.
+    pub to: u16,
+}
+
+impl ControllerTransitionEvent {
+    const EMPTY: Self = Self { from: 0, to: 0 };
+}
+
+/// Event emitted from a layer clip marker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerEvent {
+    /// Layer index.
+    pub layer: u16,
+    /// Clip index.
+    pub clip: u16,
+    /// Marker id.
+    pub id: u32,
+    /// Marker time in clip seconds.
+    pub time: f64,
+}
+
+impl LayerEvent {
+    const EMPTY: Self = Self {
+        layer: 0,
+        clip: 0,
+        id: 0,
+        time: 0.0,
+    };
 }
 
 /// A clip event popped from the controller ring buffer.
@@ -1070,6 +1552,8 @@ pub struct ControllerConfig {
     pub transitions: Vec<Transition>,
     /// Mask layers applied after the base layer (0..=[`MAX_LAYERS`]).
     pub layers: Vec<Layer>,
+    /// Deterministic sync groups for layer cycle alignment.
+    pub layer_sync_groups: Vec<LayerSyncGroup>,
     /// Named sockets (0..=[`MAX_SOCKETS`]).
     pub sockets: Vec<Socket>,
     /// Joint whose world transform drives root motion.
@@ -1089,6 +1573,7 @@ impl ControllerConfig {
             states: Vec::new(),
             transitions: Vec::new(),
             layers: Vec::new(),
+            layer_sync_groups: Vec::new(),
             sockets: Vec::new(),
             root_joint: 0,
             unwrap_loop_root_motion: true,
@@ -1146,6 +1631,127 @@ impl EventRing {
     }
 
     fn peek(&self) -> Option<&ControllerEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        self.slots.get(self.head)
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+/// Fixed-capacity FIFO ring of transition events.
+#[derive(Clone, Debug, PartialEq)]
+struct TransitionRing {
+    slots: [ControllerTransitionEvent; MAX_EVENT_BUFFER],
+    head: usize,
+    len: usize,
+    capacity: usize,
+    dropped: u32,
+}
+
+impl TransitionRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: [ControllerTransitionEvent::EMPTY; MAX_EVENT_BUFFER],
+            head: 0,
+            len: 0,
+            capacity,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, event: ControllerTransitionEvent) {
+        if self.capacity == 0 {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        if self.len >= self.capacity {
+            self.head = (self.head + 1) % self.capacity;
+            self.len -= 1;
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        let slot = (self.head + self.len) % self.capacity;
+        if let Some(target) = self.slots.get_mut(slot) {
+            *target = event;
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<ControllerTransitionEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        let event = self.slots.get(self.head).copied();
+        self.head = (self.head + 1) % self.capacity;
+        self.len -= 1;
+        event
+    }
+
+    fn peek(&self) -> Option<&ControllerTransitionEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        self.slots.get(self.head)
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
+/// Fixed-capacity FIFO ring of layer marker events.
+#[derive(Clone, Debug, PartialEq)]
+struct LayerEventRing {
+    slots: [LayerEvent; MAX_EVENT_BUFFER],
+    head: usize,
+    len: usize,
+    capacity: usize,
+    dropped: u32,
+}
+
+impl LayerEventRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: [LayerEvent::EMPTY; MAX_EVENT_BUFFER],
+            head: 0,
+            len: 0,
+            capacity,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, event: LayerEvent) {
+        if self.capacity == 0 {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        if self.len >= self.capacity {
+            self.head = (self.head + 1) % self.capacity;
+            self.len -= 1;
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        let slot = (self.head + self.len) % self.capacity;
+        if let Some(target) = self.slots.get_mut(slot) {
+            *target = event;
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<LayerEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        let event = self.slots.get(self.head).copied();
+        self.head = (self.head + 1) % self.capacity;
+        self.len -= 1;
+        event
+    }
+
+    fn peek(&self) -> Option<&LayerEvent> {
         if self.len == 0 {
             return None;
         }
@@ -1283,6 +1889,8 @@ pub struct AnimationController {
     transitions: Vec<Transition>,
     layers: Vec<Layer>,
     layer_players: Vec<PlayerSlot>,
+    layer_sync_groups: Vec<LayerSyncGroup>,
+    sync_group_phase: Vec<f32>,
     params: Params,
     sockets: Vec<Socket>,
     clip_count: usize,
@@ -1292,6 +1900,8 @@ pub struct AnimationController {
     fade_from: [Motor; MAX_JOINTS],
     playback: Playback,
     events: EventRing,
+    transition_events: TransitionRing,
+    layer_events: LayerEventRing,
     root: RootTracker,
     scratch_a: Pose,
     scratch_b: Pose,
@@ -1316,6 +1926,7 @@ impl AnimationController {
         validate_states(&config.states, clips, skeleton)?;
         validate_transitions(&config.transitions, config.states.len())?;
         validate_layers(&config.layers, clips, skeleton)?;
+        validate_layer_sync(&config.layers, &config.layer_sync_groups)?;
         validate_sockets(&config.sockets, skeleton)?;
         if usize::from(config.root_joint) >= skeleton.len() {
             return Err(ControllerError::InvalidRootJoint {
@@ -1364,6 +1975,8 @@ impl AnimationController {
             transitions: config.transitions,
             layers: config.layers,
             layer_players,
+            layer_sync_groups: config.layer_sync_groups.clone(),
+            sync_group_phase: config.layer_sync_groups.iter().map(|g| g.phase).collect(),
             params: Params::new(),
             sockets: config.sockets,
             clip_count: clips.len(),
@@ -1373,6 +1986,8 @@ impl AnimationController {
             fade_from: [Motor::identity(); MAX_JOINTS],
             playback: Playback::default(),
             events: EventRing::new(config.event_capacity),
+            transition_events: TransitionRing::new(config.event_capacity),
+            layer_events: LayerEventRing::new(config.event_capacity),
             root: RootTracker::new(config.root_joint, config.unwrap_loop_root_motion),
             scratch_a: Pose::new(skeleton),
             scratch_b: Pose::new(skeleton),
@@ -1502,6 +2117,39 @@ impl AnimationController {
         self.playback.paused = paused;
     }
 
+    /// Set runtime weight for a configured layer.
+    pub fn set_layer_weight(&mut self, layer: u16, weight: f32) -> Result<(), ControllerError> {
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(ControllerError::InvalidLayerWeight {
+                layer: usize::from(layer),
+            });
+        }
+        let slot = self
+            .layers
+            .get_mut(usize::from(layer))
+            .ok_or(ControllerError::InvalidLayerIndex { index: layer })?;
+        slot.weight = weight;
+        Ok(())
+    }
+
+    /// Set runtime playback speed for a configured layer.
+    pub fn set_layer_speed(&mut self, layer: u16, speed: f64) -> Result<(), ControllerError> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(ControllerError::InvalidLayerSpeed {
+                layer: usize::from(layer),
+            });
+        }
+        let slot = self
+            .layers
+            .get_mut(usize::from(layer))
+            .ok_or(ControllerError::InvalidLayerIndex { index: layer })?;
+        slot.speed = speed;
+        if let Some(player) = self.layer_players.get_mut(usize::from(layer)) {
+            player.player.set_speed(speed)?;
+        }
+        Ok(())
+    }
+
     /// Borrow the parameter block.
     #[must_use]
     pub const fn params(&self) -> &Params {
@@ -1556,6 +2204,62 @@ impl AnimationController {
         self.events.clear();
     }
 
+    /// Number of queued transition events.
+    #[must_use]
+    pub const fn transition_event_count(&self) -> usize {
+        self.transition_events.len
+    }
+
+    /// Number of dropped transition events because the ring was full.
+    #[must_use]
+    pub const fn dropped_transition_events(&self) -> u32 {
+        self.transition_events.dropped
+    }
+
+    /// Pop the oldest transition event.
+    pub fn pop_transition_event(&mut self) -> Option<ControllerTransitionEvent> {
+        self.transition_events.pop()
+    }
+
+    /// Borrow the oldest transition event.
+    #[must_use]
+    pub fn peek_transition_event(&self) -> Option<&ControllerTransitionEvent> {
+        self.transition_events.peek()
+    }
+
+    /// Drop every queued transition event.
+    pub fn clear_transition_events(&mut self) {
+        self.transition_events.clear();
+    }
+
+    /// Number of queued layer marker events.
+    #[must_use]
+    pub const fn layer_event_count(&self) -> usize {
+        self.layer_events.len
+    }
+
+    /// Number of dropped layer marker events.
+    #[must_use]
+    pub const fn dropped_layer_events(&self) -> u32 {
+        self.layer_events.dropped
+    }
+
+    /// Pop the oldest layer marker event.
+    pub fn pop_layer_event(&mut self) -> Option<LayerEvent> {
+        self.layer_events.pop()
+    }
+
+    /// Borrow the oldest layer marker event.
+    #[must_use]
+    pub fn peek_layer_event(&self) -> Option<&LayerEvent> {
+        self.layer_events.peek()
+    }
+
+    /// Clear queued layer marker events.
+    pub fn clear_layer_events(&mut self) {
+        self.layer_events.clear();
+    }
+
     /// Root delta accumulated in skeleton space (not consumed).
     ///
     /// Only states with [`RootMotionMode::Extract`] contribute; a state change
@@ -1582,6 +2286,12 @@ impl AnimationController {
         let inverse = model.inverse()?;
         let world = model.compose(&delta)?.compose(&inverse)?;
         Ok(world)
+    }
+
+    /// Apply accumulated root motion delta to a world model motor and reset accumulator.
+    pub fn apply_root_motion(&mut self, model: &Motor) -> Result<Motor, ControllerError> {
+        let world_delta = self.consume_root_motion_world(model)?;
+        Ok(world_delta.compose(model)?)
     }
 
     /// World transform of one socket for the last sampled pose.
@@ -1698,13 +2408,14 @@ impl AnimationController {
         let advanced = effective != 0.0;
 
         self.advance_machine(effective, clips)?;
-        self.advance_layers(effective)?;
+        self.advance_layers(effective, clips)?;
         advance_fade(&mut self.fade, effective);
 
         let mut base = [Motor::identity(); MAX_JOINTS];
         self.sample_base(clips, skeleton, &mut base)?;
 
         if let Some((target, duration, interruptible)) = self.select_transition() {
+            let from = self.current;
             self.fade_from = base;
             self.fade = Fade {
                 active: duration > 0.0,
@@ -1713,6 +2424,8 @@ impl AnimationController {
                 elapsed: 0.0,
             };
             self.enter_state(target, clips, skeleton)?;
+            self.transition_events
+                .push(ControllerTransitionEvent { from, to: target });
             // The displayed pose of this tick is the crossfade snapshot, not the
             // new state's pose: re-anchor so no cross-state delta is reported.
             self.root.has_last = false;
@@ -1983,13 +2696,82 @@ impl AnimationController {
         Ok(())
     }
 
-    /// Advance every layer player by `dt`.
-    fn advance_layers(&mut self, dt: f64) -> Result<(), ControllerError> {
+    /// Advance every layer player by `dt`, align sync groups, and emit layer markers.
+    fn advance_layers(&mut self, dt: f64, clips: &[&AnimationClip]) -> Result<(), ControllerError> {
         if dt == 0.0 {
             return Ok(());
         }
-        for slot in &mut self.layer_players {
-            slot.player.advance(dt)?;
+        // advance sync group clocks
+        for (g, group) in self.layer_sync_groups.iter().enumerate() {
+            if !group.enabled {
+                continue;
+            }
+            let phase = self.sync_group_phase.get(g).copied().unwrap_or(group.phase);
+            let mut next = phase + (dt as f32) * (group.speed as f32);
+            if next.is_finite() {
+                next = next.rem_euclid(1.0);
+            } else {
+                next = 0.0;
+            }
+            if let Some(slot) = self.sync_group_phase.get_mut(g) {
+                *slot = next.clamp(0.0, 1.0);
+            }
+        }
+
+        for (index, layer) in self.layers.iter().enumerate() {
+            let clip = clip_at(clips, layer.clip)?;
+            let duration = clip.duration();
+            let (prev, next_time, delta) = if let Some(sync) = layer.sync {
+                let group_phase = self
+                    .sync_group_phase
+                    .get(usize::from(sync.group))
+                    .copied()
+                    .unwrap_or(0.0);
+                let mut phase = (group_phase + sync.phase_offset).rem_euclid(1.0);
+                if !phase.is_finite() {
+                    phase = 0.0;
+                }
+                let target = f64::from(duration as f32 * phase);
+                let slot = self.layer_players.get_mut(index).ok_or(
+                    ControllerError::InvalidLayerIndex {
+                        index: index as u16,
+                    },
+                )?;
+                let prev = slot.previous_time;
+                slot.player.set_loop_mode(layer.loop_mode);
+                slot.player.set_speed(layer.speed)?;
+                slot.player.set_time(target)?;
+                let next_time = slot.player.time();
+                (prev, next_time, next_time - prev)
+            } else {
+                let slot = self.layer_players.get_mut(index).ok_or(
+                    ControllerError::InvalidLayerIndex {
+                        index: index as u16,
+                    },
+                )?;
+                let prev = slot.previous_time;
+                slot.player.set_speed(layer.speed)?;
+                slot.player.set_loop_mode(layer.loop_mode);
+                slot.player.advance(dt)?;
+                let next_time = slot.player.time();
+                (prev, next_time, dt * layer.speed)
+            };
+            dispatch_layer_events(
+                &mut self.layer_events,
+                &LayerEventRequest {
+                    layer: index as u16,
+                    clip_index: layer.clip,
+                    weight: layer.weight,
+                    loop_mode: layer.loop_mode,
+                    clip,
+                    previous: prev,
+                    next: next_time,
+                    delta,
+                },
+            );
+            if let Some(slot) = self.layer_players.get_mut(index) {
+                slot.previous_time = next_time;
+            }
         }
         Ok(())
     }
@@ -2307,6 +3089,102 @@ fn push_event(ring: &mut EventRing, source: &EventSource<'_>, marker: &EventMark
 /// exactly once per crossing. Loop wraps add the `[0, next]` window; ping-pong
 /// reflections only dispatch on the forward leg; reverse playback dispatches
 /// nothing.
+struct LayerEventRequest<'a> {
+    layer: u16,
+    clip_index: u16,
+    weight: f32,
+    loop_mode: LoopMode,
+    clip: &'a AnimationClip,
+    previous: f64,
+    next: f64,
+    delta: f64,
+}
+
+fn dispatch_layer_events(ring: &mut LayerEventRing, request: &LayerEventRequest<'_>) {
+    let &LayerEventRequest {
+        layer,
+        clip_index,
+        weight,
+        loop_mode,
+        clip,
+        previous,
+        next,
+        delta,
+    } = request;
+    if weight <= 0.0 {
+        return;
+    }
+    let duration = clip.duration();
+    if !duration.is_finite() || duration <= 0.0 {
+        return;
+    }
+    let markers = clip.events();
+    if markers.is_empty() {
+        return;
+    }
+    let push = |ring: &mut LayerEventRing, marker: &EventMarker| {
+        ring.push(LayerEvent {
+            layer,
+            clip: clip_index,
+            id: marker.id,
+            time: marker.time,
+        });
+    };
+    if delta < 0.0 {
+        // synced phase wrap or backward jump: emit [prev,duration] then [0,next]
+        for marker in markers {
+            let t = marker.time;
+            if t > previous && t <= duration {
+                push(ring, marker);
+            }
+        }
+        for marker in markers {
+            let t = marker.time;
+            if t >= 0.0 && t <= next {
+                push(ring, marker);
+            }
+        }
+        return;
+    }
+    if delta == 0.0 {
+        return;
+    }
+    let raw = previous + delta;
+    match loop_mode {
+        LoopMode::Clamp | LoopMode::PingPong => {
+            for marker in markers {
+                let t = marker.time;
+                if t > previous && t <= next {
+                    push(ring, marker);
+                }
+            }
+        }
+        LoopMode::Loop => {
+            if raw < duration {
+                for marker in markers {
+                    let t = marker.time;
+                    if t > previous && t <= raw {
+                        push(ring, marker);
+                    }
+                }
+            } else {
+                for marker in markers {
+                    let t = marker.time;
+                    if t > previous && t <= duration {
+                        push(ring, marker);
+                    }
+                }
+                for marker in markers {
+                    let t = marker.time;
+                    if t >= 0.0 && t <= next {
+                        push(ring, marker);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn dispatch_events(
     ring: &mut EventRing,
     source: &EventSource<'_>,
@@ -2620,6 +3498,32 @@ fn validate_layers(
             let weight = layer.mask.weight(joint_index);
             if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
                 return Err(ControllerError::MaskWeight { joint: joint_index });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_layer_sync(layers: &[Layer], groups: &[LayerSyncGroup]) -> Result<(), ControllerError> {
+    if groups.len() > MAX_LAYERS {
+        return Err(ControllerError::InvalidSyncGroup {
+            index: groups.len(),
+            reason: "too many sync groups",
+        });
+    }
+    for (index, group) in groups.iter().enumerate() {
+        group.validate(index)?;
+    }
+    for (layer_index, layer) in layers.iter().enumerate() {
+        if let Some(sync) = layer.sync {
+            if usize::from(sync.group) >= groups.len() {
+                return Err(ControllerError::InvalidLayerSync {
+                    layer: layer_index,
+                    group: sync.group,
+                });
+            }
+            if !sync.phase_offset.is_finite() || !(0.0..=1.0).contains(&sync.phase_offset) {
+                return Err(ControllerError::InvalidLayerPhaseOffset { layer: layer_index });
             }
         }
     }
@@ -4165,6 +5069,153 @@ mod tests {
         assert_eq!(left.dropped_events(), right.dropped_events());
     }
 
+    #[test]
+    fn layer_mask_group_and_limits() {
+        let mut mask = LayerMask::none();
+        mask.set_group(&[0, 1], 0.5).unwrap();
+        assert_eq!(mask.weight(0), 0.5);
+        assert_eq!(mask.weight(1), 0.5);
+        assert_eq!(mask.weight(2), 0.0);
+        let err = mask.set_group(&[0], f32::NAN).unwrap_err();
+        assert!(matches!(err, ControllerError::MaskWeight { .. }));
+        let err = LayerMask::from_joints(&[99], 1.0).unwrap_err();
+        assert!(matches!(err, ControllerError::MaskJoint { joint: 99 }));
+        let err = LayerMask::from_slice(&[0.0; MAX_JOINTS + 1]).unwrap_err();
+        assert!(matches!(err, ControllerError::TooManyMaskJoints { .. }));
+    }
+
+    #[test]
+    fn sync_group_validation_and_json_roundtrip() {
+        let g = LayerSyncGroup {
+            phase: 0.25,
+            speed: 1.5,
+            enabled: true,
+        };
+        let json = g.to_json_value();
+        let back = LayerSyncGroup::from_json_value(&json).unwrap();
+        assert_eq!(g, back);
+
+        let bad = LayerSyncGroup {
+            phase: f32::NAN,
+            speed: 1.0,
+            enabled: true,
+        };
+        let err = bad.validate(0).unwrap_err();
+        assert!(matches!(
+            err,
+            ControllerError::InvalidSyncGroup { index: 0, .. }
+        ));
+        let bad2 = LayerSyncGroup {
+            phase: 0.0,
+            speed: -1.0,
+            enabled: true,
+        };
+        let err = bad2.validate(1).unwrap_err();
+        assert!(matches!(
+            err,
+            ControllerError::InvalidSyncGroup { index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn layer_sync_aligns_phase_and_emits_layer_marker_events() {
+        let base = spin_clip("base", 1, 0.0, 1.0);
+        let mut layer_clip = spin_clip("layer", 1, 0.0, 1.0);
+        layer_clip = AnimationClip::new(
+            "layer",
+            1.0,
+            layer_clip.tracks().to_vec(),
+            vec![crate::animation::EventMarker { time: 0.5, id: 7 }],
+        )
+        .unwrap();
+        let clips: Vec<&AnimationClip> = vec![&base, &layer_clip];
+        let skeleton = test_skeleton();
+        let mut config = ControllerConfig::new(0);
+        config.states = vec![State::clip("idle", 0, LoopMode::Loop)];
+        config.layer_sync_groups = vec![LayerSyncGroup {
+            phase: 0.0,
+            speed: 1.0,
+            enabled: true,
+        }];
+        config.layers = vec![Layer::new(1, 1.0).with_sync(0, 0.0)];
+        let mut ctrl = AnimationController::new(&skeleton, &clips, config).unwrap();
+        let mut pose = Pose::new(&skeleton);
+
+        ctrl.update(0.25, &clips, &skeleton, &mut pose).unwrap();
+        ctrl.update(0.25, &clips, &skeleton, &mut pose).unwrap(); // crosses 0.5
+        let mut seen = Vec::new();
+        while let Some(ev) = ctrl.pop_layer_event() {
+            seen.push((ev.layer, ev.id, ev.time));
+        }
+        assert!(seen.contains(&(0, 7, 0.5)));
+        assert_eq!(ctrl.dropped_layer_events(), 0);
+    }
+
+    #[test]
+    fn layer_sync_rejects_invalid_refs_and_phase_offset() {
+        let base = spin_clip("base", 1, 0.0, 1.0);
+        let layer_clip = spin_clip("layer", 1, 0.0, 1.0);
+        let clips: Vec<&AnimationClip> = vec![&base, &layer_clip];
+        let skeleton = test_skeleton();
+        let mut config = ControllerConfig::new(0);
+        config.states = vec![State::clip("idle", 0, LoopMode::Loop)];
+        config.layers = vec![Layer::new(1, 1.0).with_sync(1, 0.0)];
+        let err = AnimationController::new(&skeleton, &clips, config).unwrap_err();
+        assert!(matches!(
+            err,
+            ControllerError::InvalidLayerSync { layer: 0, group: 1 }
+        ));
+
+        let mut config = ControllerConfig::new(0);
+        config.states = vec![State::clip("idle", 0, LoopMode::Loop)];
+        config.layer_sync_groups = vec![LayerSyncGroup::new()];
+        config.layers = vec![Layer::new(1, 1.0).with_sync(0, f32::NAN)];
+        let err = AnimationController::new(&skeleton, &clips, config).unwrap_err();
+        assert!(matches!(
+            err,
+            ControllerError::InvalidLayerPhaseOffset { layer: 0 }
+        ));
+    }
+
+    #[test]
+    #[ignore = "manual performance benchmark; run with --ignored --nocapture"]
+    fn bench_layer_sync_smoke() {
+        let base = spin_clip("base", 1, 0.0, 1.0);
+        let layer_clip = spin_clip("layer", 1, 0.0, 1.0);
+        let clips: Vec<&AnimationClip> = vec![&base, &layer_clip];
+        let skeleton = test_skeleton();
+        let mut config = ControllerConfig::new(0);
+        config.states = vec![State::clip("idle", 0, LoopMode::Loop)];
+        config.layer_sync_groups = vec![LayerSyncGroup {
+            phase: 0.0,
+            speed: 1.0,
+            enabled: true,
+        }];
+        config.layers = vec![Layer::new(1, 1.0).with_sync(0, 0.25)];
+        let mut ctrl = AnimationController::new(&skeleton, &clips, config).unwrap();
+        let mut pose = Pose::new(&skeleton);
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            ctrl.update(1.0 / 60.0, &clips, &skeleton, &mut pose)
+                .unwrap();
+        }
+        eprintln!("bench_layer_sync_smoke elapsed={:?}", start.elapsed());
+    }
+    #[test]
+    fn events_not_emitted_on_reverse_and_cycles_wrap() {
+        let idle = spin_clip("idle", 1, 0.0, 1.0);
+        let clips: Vec<&AnimationClip> = vec![&idle];
+        let skeleton = test_skeleton();
+        let mut config = ControllerConfig::new(0);
+        config.states = vec![State::clip("idle", 0, LoopMode::Loop)];
+        let mut ctrl = AnimationController::new(&skeleton, &clips, config).unwrap();
+        let mut pose = Pose::new(&skeleton);
+
+        ctrl.set_speed(-1.0).unwrap();
+        ctrl.update(TICK, &clips, &skeleton, &mut pose).unwrap();
+        assert_eq!(ctrl.event_count(), 0);
+        assert_eq!(ctrl.dropped_events(), 0);
+    }
     #[test]
     fn error_display_and_source() {
         let library = ControllerError::Animation(AnimationError::EmptyName);

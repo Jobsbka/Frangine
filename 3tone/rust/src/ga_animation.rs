@@ -30,7 +30,10 @@
 //! `keys[i].pose.slerp(&keys[i + 1].pose, eased)` using the existing decoupled
 //! [`Motor::slerp`]: shortest-arc rotor slerp for rotation plus linear
 //! interpolation of the world-space translation, reconstructed as
-//! `translation(t) * rotation(q)`. The result is checked to be finite.
+//! `translation(t) * rotation(q)`. This is intentionally **not** an `SE(3)`
+//! screw geodesic; GA-native alternatives are [`Motor::nlerp`] (DQS blend) and
+//! [`Motor::sclerp`] (screw log/exp, constant speed) when a caller needs them.
+//! The result is checked to be finite.
 //!
 //! [`Easing::Step`] evaluates to `0` for every `u < 1` and `1` at `u == 1`, so
 //! a segment holds its start pose until the next key, which is returned
@@ -148,6 +151,16 @@ impl Easing {
             _ => Err(AnimError::InvalidEasing),
         }
     }
+}
+
+/// Interpolation mode for motor track sampling.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MotorInterpolation {
+    /// Spherical linear interpolation (default, shortest-arc).
+    #[default]
+    Slerp,
+    /// Normalized linear interpolation (deterministic, cheaper).
+    Nlerp,
 }
 
 /// One keyframe of a [`MotorTrack`].
@@ -291,6 +304,19 @@ impl MotorTrack {
     /// Behaves exactly like [`Self::sample`] except the segment easing is
     /// `easing` instead of the track easing; the track is not mutated.
     pub fn sample_with(&self, time: f32, easing: Easing) -> Result<Motor, AnimError> {
+        self.sample_with_interp(time, easing, MotorInterpolation::Slerp)
+    }
+
+    /// Sample the track at `time` with caller-supplied easing and interpolation mode.
+    ///
+    /// `MotorInterpolation::Slerp` preserves existing behavior; `Nlerp` uses
+    /// deterministic normalized linear motor interpolation.
+    pub fn sample_with_interp(
+        &self,
+        time: f32,
+        easing: Easing,
+        interp: MotorInterpolation,
+    ) -> Result<Motor, AnimError> {
         if !time.is_finite() {
             return Err(AnimError::InvalidTime);
         }
@@ -329,17 +355,17 @@ impl MotorTrack {
         }
         let normalized = normalized.clamp(0.0, 1.0);
         let eased = easing.apply(normalized as f32)?;
-        let pose = start
-            .pose
-            .slerp(&end.pose, eased)
-            .map_err(AnimError::from)?;
+        let pose = match interp {
+            MotorInterpolation::Slerp => start.pose.slerp(&end.pose, eased),
+            MotorInterpolation::Nlerp => start.pose.nlerp(&end.pose, eased),
+        }
+        .map_err(AnimError::from)?;
         pose.multivector()
             .validate()
             .map_err(|_| AnimError::NumericOverflow)?;
         Ok(pose)
     }
 }
-
 /// Typed errors returned by GA animation operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnimError {
@@ -1016,5 +1042,58 @@ mod tests {
             pose_error.source().map(ToString::to_string),
             Some("motor is degenerate".to_owned())
         );
+    }
+
+    #[test]
+    fn sample_with_interp_nlerp_is_deterministic_and_valid() {
+        let track = MotorTrack::new(
+            vec![
+                key(0.0, translation(0.0, 0.0, 0.0)),
+                key(1.0, translation(2.0, 0.0, 0.0)),
+            ],
+            Easing::Linear,
+        )
+        .expect("track");
+        let a = track
+            .sample_with_interp(0.25, Easing::Linear, MotorInterpolation::Nlerp)
+            .expect("nlerp a");
+        let b = track
+            .sample_with_interp(0.25, Easing::Linear, MotorInterpolation::Nlerp)
+            .expect("nlerp b");
+        let pa = a.apply_point([0.0, 0.0, 0.0]).expect("point a");
+        let pb = b.apply_point([0.0, 0.0, 0.0]).expect("point b");
+        assert_point_close(pa, [0.5, 0.0, 0.0], 1e-4);
+        assert_point_close(pb, [0.5, 0.0, 0.0], 1e-4);
+        assert_point_close(pa, pb, 0.0);
+    }
+
+    #[test]
+    fn sample_rejects_nan_inf_time_and_invalid_interp_inputs() {
+        let track = MotorTrack::new(vec![key(0.0, identity())], Easing::Linear).expect("track");
+        assert_eq!(track.sample(f32::NAN), Err(AnimError::InvalidTime));
+        assert_eq!(track.sample(f32::INFINITY), Err(AnimError::InvalidTime));
+        assert_eq!(
+            track.sample_with_interp(f32::NEG_INFINITY, Easing::Linear, MotorInterpolation::Slerp),
+            Err(AnimError::InvalidTime)
+        );
+    }
+
+    #[test]
+    fn ga_animation_bench_smoke_deterministic() {
+        let mut keys = Vec::new();
+        for i in 0..64u32 {
+            let t = i as f32 * 0.1;
+            keys.push(key(t, translation(t, 0.0, 0.0)));
+        }
+        let track = MotorTrack::new(keys, Easing::EaseInOutQuad).expect("track");
+        let mut acc = 0.0f32;
+        for i in 0..256u32 {
+            let t = i as f32 * 0.025;
+            let p = track.sample(t).expect("sample");
+            let pt = p.apply_point([0.0, 0.0, 0.0]).expect("point");
+            acc += pt[0];
+        }
+        assert!(acc.is_finite());
+        assert!(acc > 0.0);
     }
 }

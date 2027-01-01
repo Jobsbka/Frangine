@@ -13,17 +13,25 @@ pub const FRAME_HISTORY_CAPACITY: usize = 240;
 /// Timing for one completed game-loop iteration, in seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameSample {
+    /// Monotonic frame sequence number.
     pub frame: u64,
+    /// Frame delta time in seconds.
     pub delta_seconds: f32,
+    /// Time spent polling input in seconds.
     pub input_seconds: f32,
+    /// Time spent updating the application in seconds.
     pub update_seconds: f32,
+    /// Time spent recording render commands in seconds.
     pub render_seconds: f32,
+    /// Time spent presenting the frame in seconds.
     pub present_seconds: f32,
+    /// Total frame time in seconds.
     pub total_seconds: f32,
 }
 
 impl FrameSample {
     #[must_use]
+    /// Return total frame time in milliseconds.
     pub fn total_milliseconds(&self) -> f32 {
         self.total_seconds * 1_000.0
     }
@@ -32,23 +40,29 @@ impl FrameSample {
 /// Aggregate timing for one phase over the retained history.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PhaseStats {
+    /// Average phase time in seconds.
     pub average_seconds: f32,
+    /// Maximum phase time in seconds.
     pub max_seconds: f32,
+    /// Minimum phase time in seconds.
     pub min_seconds: f32,
 }
 
 impl PhaseStats {
     #[must_use]
+    /// Return average phase time in milliseconds.
     pub fn average_milliseconds(&self) -> f32 {
         self.average_seconds * 1_000.0
     }
 
     #[must_use]
+    /// Return maximum phase time in milliseconds.
     pub fn max_milliseconds(&self) -> f32 {
         self.max_seconds * 1_000.0
     }
 
     #[must_use]
+    /// Return minimum phase time in milliseconds.
     pub fn min_milliseconds(&self) -> f32 {
         self.min_seconds * 1_000.0
     }
@@ -57,11 +71,17 @@ impl PhaseStats {
 /// Summary over every sample currently retained by the profiler.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ProfileSummary {
+    /// Number of retained frame samples.
     pub samples: usize,
+    /// Aggregate total-frame timing.
     pub total: PhaseStats,
+    /// Aggregate input-phase timing.
     pub input: PhaseStats,
+    /// Aggregate update-phase timing.
     pub update: PhaseStats,
+    /// Aggregate render-phase timing.
     pub render: PhaseStats,
+    /// Aggregate present-phase timing.
     pub present: PhaseStats,
 }
 
@@ -113,6 +133,7 @@ impl Default for FrameProfiler {
 
 impl FrameProfiler {
     #[must_use]
+    /// Create an empty profiler with frame numbering starting at one.
     pub fn new() -> Self {
         Self {
             samples: [FrameSample::default(); FRAME_HISTORY_CAPACITY],
@@ -158,16 +179,19 @@ impl FrameProfiler {
     }
 
     #[must_use]
+    /// Number of retained frame samples.
     pub fn len(&self) -> usize {
         self.len
     }
 
     #[must_use]
+    /// Whether no frame samples are retained.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[must_use]
+    /// Return the most recently recorded frame sample, if any.
     pub fn latest(&self) -> Option<FrameSample> {
         if self.len == 0 {
             None
@@ -193,6 +217,7 @@ impl FrameProfiler {
     }
 
     #[must_use]
+    /// Compute aggregate statistics over retained samples.
     pub fn summary(&self) -> ProfileSummary {
         let mut total = PhaseAccumulator::default();
         let mut input = PhaseAccumulator::default();
@@ -220,14 +245,19 @@ impl FrameProfiler {
 /// Snapshot of the audio worker's callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AudioStats {
+    /// Total audio callbacks recorded.
     pub callbacks: u64,
+    /// Total rendered audio frames.
     pub rendered_frames: u64,
+    /// Total nanoseconds spent inside callbacks.
     pub total_callback_nanos: u64,
+    /// Maximum nanoseconds spent in one callback.
     pub max_callback_nanos: u64,
 }
 
 impl AudioStats {
     #[must_use]
+    /// Return maximum callback time in milliseconds.
     pub fn max_callback_milliseconds(&self) -> f64 {
         self.max_callback_nanos as f64 / 1_000_000.0
     }
@@ -259,6 +289,7 @@ pub struct AudioStatsCell {
 
 impl AudioStatsCell {
     #[must_use]
+    /// Create a zeroed stats cell.
     pub fn new() -> Self {
         Self::default()
     }
@@ -278,6 +309,7 @@ impl AudioStatsCell {
     }
 
     #[must_use]
+    /// Take a consistent-enough lock-free snapshot of callback counters.
     pub fn snapshot(&self) -> AudioStats {
         AudioStats {
             callbacks: self.shared.callbacks.load(Ordering::Relaxed),

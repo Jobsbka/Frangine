@@ -379,6 +379,427 @@ fn convert_indices(indices: &[u32], reverse_winding: bool) -> Result<Vec<u32>, A
     Ok(out)
 }
 
+/// Maximum accepted OBJ source size in bytes.
+pub const MAX_OBJ_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum accepted OBJ source lines.
+pub const MAX_OBJ_LINES: usize = 250_000;
+/// Maximum accepted OBJ face records.
+pub const MAX_OBJ_FACES: usize = 100_000;
+/// Maximum accepted OBJ vertex/uv/normal records each.
+pub const MAX_OBJ_ATTRIBUTES: usize = 100_000;
+
+/// Limits for strict OBJ import.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjImportLimits {
+    /// Maximum source text size in bytes.
+    pub max_bytes: usize,
+    /// Maximum number of lines.
+    pub max_lines: usize,
+    /// Maximum position records.
+    pub max_positions: usize,
+    /// Maximum UV records.
+    pub max_uvs: usize,
+    /// Maximum normal records.
+    pub max_normals: usize,
+    /// Maximum face records.
+    pub max_faces: usize,
+    /// Maximum produced indices.
+    pub max_indices: usize,
+}
+
+impl ObjImportLimits {
+    /// Conservative default limits.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            max_bytes: MAX_OBJ_BYTES,
+            max_lines: MAX_OBJ_LINES,
+            max_positions: MAX_MESH_VERTICES,
+            max_uvs: MAX_MESH_VERTICES,
+            max_normals: MAX_MESH_VERTICES,
+            max_faces: MAX_OBJ_FACES,
+            max_indices: MAX_MESH_INDICES,
+        }
+    }
+}
+
+impl Default for ObjImportLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Typed errors for strict OBJ import.
+#[derive(Debug)]
+pub enum ObjImportError {
+    /// Input exceeded configured size/count limits.
+    LimitExceeded(&'static str),
+    /// Line/syntax/semantic OBJ format error.
+    InvalidFormat {
+        /// One-based source line number.
+        line: usize,
+        /// Static description of the format error.
+        message: &'static str,
+    },
+    /// Numeric value is NaN/Inf or out of range.
+    InvalidNumber {
+        /// One-based source line number.
+        line: usize,
+    },
+    /// OBJ index is invalid (zero or out of range).
+    InvalidIndex {
+        /// One-based source line number.
+        line: usize,
+    },
+    /// A face is degenerate.
+    DegenerateFace {
+        /// One-based source line number.
+        line: usize,
+    },
+    /// Mesh/options conversion or asset construction error.
+    Asset(AssetError),
+}
+
+impl fmt::Display for ObjImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LimitExceeded(what) => write!(f, "превышен лимит OBJ-импорта: {what}"),
+            Self::InvalidFormat { line, message } => {
+                write!(f, "некорректный OBJ в строке {line}: {message}")
+            }
+            Self::InvalidNumber { line } => {
+                write!(f, "некорректное число (NaN/Inf/формат) в строке {line}")
+            }
+            Self::InvalidIndex { line } => write!(f, "некорректный индекс OBJ в строке {line}"),
+            Self::DegenerateFace { line } => write!(f, "вырожденная грань OBJ в строке {line}"),
+            Self::Asset(error) => write!(f, "ошибка данных меша: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ObjImportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Asset(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<AssetError> for ObjImportError {
+    fn from(value: AssetError) -> Self {
+        Self::Asset(value)
+    }
+}
+
+impl From<MeshImportError> for ObjImportError {
+    fn from(value: MeshImportError) -> Self {
+        Self::Asset(AssetError::MeshImport(value))
+    }
+}
+
+fn parse_obj_float(token: &str, line: usize) -> Result<f32, ObjImportError> {
+    let value: f32 = token
+        .parse()
+        .map_err(|_| ObjImportError::InvalidNumber { line })?;
+    if !value.is_finite() {
+        return Err(ObjImportError::InvalidNumber { line });
+    }
+    Ok(value)
+}
+
+fn parse_obj_index_token(token: &str, count: usize, line: usize) -> Result<usize, ObjImportError> {
+    if token.is_empty() || count == 0 {
+        return Err(ObjImportError::InvalidIndex { line });
+    }
+    let raw: i64 = token
+        .parse()
+        .map_err(|_| ObjImportError::InvalidIndex { line })?;
+    if raw == 0 {
+        return Err(ObjImportError::InvalidIndex { line });
+    }
+    let resolved = if raw > 0 {
+        usize::try_from(raw - 1).map_err(|_| ObjImportError::InvalidIndex { line })?
+    } else {
+        let abs = usize::try_from(
+            raw.checked_abs()
+                .ok_or(ObjImportError::InvalidIndex { line })?,
+        )
+        .map_err(|_| ObjImportError::InvalidIndex { line })?;
+        if abs > count {
+            return Err(ObjImportError::InvalidIndex { line });
+        }
+        count - abs
+    };
+    if resolved >= count {
+        return Err(ObjImportError::InvalidIndex { line });
+    }
+    Ok(resolved)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ObjFaceRef {
+    position: usize,
+    uv: Option<usize>,
+    normal: Option<usize>,
+}
+
+fn parse_obj_face_ref(
+    token: &str,
+    position_count: usize,
+    uv_count: usize,
+    normal_count: usize,
+    line: usize,
+) -> Result<ObjFaceRef, ObjImportError> {
+    let mut parts = token.split('/');
+    let p = parts.next().ok_or(ObjImportError::InvalidFormat {
+        line,
+        message: "пустая ссылка вершины",
+    })?;
+    let position = parse_obj_index_token(p, position_count, line)?;
+    let uv = match parts.next() {
+        None | Some("") => None,
+        Some(value) => Some(parse_obj_index_token(value, uv_count, line)?),
+    };
+    let normal = match parts.next() {
+        None | Some("") => None,
+        Some(value) => Some(parse_obj_index_token(value, normal_count, line)?),
+    };
+    if parts.next().is_some() {
+        return Err(ObjImportError::InvalidFormat {
+            line,
+            message: "слишком много компонентов в ссылке грани",
+        });
+    }
+    Ok(ObjFaceRef {
+        position,
+        uv,
+        normal,
+    })
+}
+
+#[derive(Default)]
+struct ObjImportState {
+    positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    normals: Vec<[f32; 3]>,
+    vertices: Vec<Vertex3>,
+    out_normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    saw_normal: bool,
+    saw_face: bool,
+    line_count: usize,
+}
+
+impl ObjImportState {
+    fn parse_tag(
+        &mut self,
+        tag: &str,
+        parts: std::str::SplitWhitespace<'_>,
+        line_no: usize,
+        limits: &ObjImportLimits,
+    ) -> Result<(), ObjImportError> {
+        match tag {
+            "v" => {
+                let coords: Vec<f32> = parts
+                    .map(|t| parse_obj_float(t, line_no))
+                    .collect::<Result<_, _>>()?;
+                if coords.len() < 3 {
+                    return Err(ObjImportError::InvalidFormat {
+                        line: line_no,
+                        message: "позиция v должна иметь 3 компонента",
+                    });
+                }
+                if self.positions.len() >= limits.max_positions {
+                    return Err(ObjImportError::LimitExceeded("число вершин"));
+                }
+                self.positions.push([coords[0], coords[1], coords[2]]);
+            }
+            "vt" => {
+                let coords: Vec<f32> = parts
+                    .map(|t| parse_obj_float(t, line_no))
+                    .collect::<Result<_, _>>()?;
+                if coords.len() < 2 {
+                    return Err(ObjImportError::InvalidFormat {
+                        line: line_no,
+                        message: "UV vt должна иметь 2 компонента",
+                    });
+                }
+                if self.uvs.len() >= limits.max_uvs {
+                    return Err(ObjImportError::LimitExceeded("число UV"));
+                }
+                self.uvs.push([coords[0], coords[1]]);
+            }
+            "vn" => {
+                let coords: Vec<f32> = parts
+                    .map(|t| parse_obj_float(t, line_no))
+                    .collect::<Result<_, _>>()?;
+                if coords.len() < 3 {
+                    return Err(ObjImportError::InvalidFormat {
+                        line: line_no,
+                        message: "нормаль vn должна иметь 3 компонента",
+                    });
+                }
+                if self.normals.len() >= limits.max_normals {
+                    return Err(ObjImportError::LimitExceeded("число нормалей"));
+                }
+                let n = [coords[0], coords[1], coords[2]];
+                // Reject NaN/Inf already done; reject degenerate normals.
+                let len = (f64::from(n[0]) * f64::from(n[0])
+                    + f64::from(n[1]) * f64::from(n[1])
+                    + f64::from(n[2]) * f64::from(n[2]))
+                .sqrt();
+                if !len.is_finite() || len <= f64::from(GA_EPSILON) {
+                    return Err(ObjImportError::InvalidFormat {
+                        line: line_no,
+                        message: "вырожденная нормаль",
+                    });
+                }
+                self.normals.push(n);
+            }
+            "f" => self.parse_face(parts, line_no, limits)?,
+            // Tags such as "o", "g", "s", "mtllib", "usemtl", "l" and unknown
+            // tags are ignored for OBJ compatibility (deterministic).
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn parse_face(
+        &mut self,
+        parts: std::str::SplitWhitespace<'_>,
+        line_no: usize,
+        limits: &ObjImportLimits,
+    ) -> Result<(), ObjImportError> {
+        self.saw_face = true;
+        if self.positions.is_empty() {
+            return Err(ObjImportError::InvalidFormat {
+                line: line_no,
+                message: "грань до объявления вершин",
+            });
+        }
+        let refs: Vec<ObjFaceRef> = parts
+            .map(|t| {
+                parse_obj_face_ref(
+                    t,
+                    self.positions.len(),
+                    self.uvs.len(),
+                    self.normals.len(),
+                    line_no,
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        if refs.len() < 3 {
+            return Err(ObjImportError::InvalidFormat {
+                line: line_no,
+                message: "грань должна иметь минимум 3 вершины",
+            });
+        }
+        // fan triangulation
+        for tri in 1..(refs.len() - 1) {
+            let tri_refs = [refs[0], refs[tri], refs[tri + 1]];
+            let mut tri_indices = [0u32; 3];
+            for (slot, r) in tri_refs.iter().enumerate() {
+                let uv = r.uv.map_or([0.0, 0.0], |i| self.uvs[i]);
+                let pos = self.positions[r.position];
+                let normal = r.normal.map(|i| self.normals[i]);
+                if normal.is_some() {
+                    self.saw_normal = true;
+                }
+                if self.vertices.len() >= MAX_MESH_VERTICES {
+                    return Err(ObjImportError::LimitExceeded("число выходных вершин"));
+                }
+                let idx = u32::try_from(self.vertices.len())
+                    .map_err(|_| ObjImportError::LimitExceeded("число выходных вершин"))?;
+                self.vertices.push(Vertex3::new(pos, uv));
+                if let Some(n) = normal {
+                    // keep out_normals aligned with vertices
+                    if self.out_normals.len() != self.vertices.len() - 1 {
+                        // fill missing normals if mixed; reject inconsistency
+                        return Err(ObjImportError::InvalidFormat {
+                            line: line_no,
+                            message: "несогласованное использование нормалей",
+                        });
+                    }
+                    self.out_normals.push(n);
+                } else if self.saw_normal {
+                    return Err(ObjImportError::InvalidFormat {
+                        line: line_no,
+                        message: "несогласованное использование нормалей",
+                    });
+                }
+                tri_indices[slot] = idx;
+            }
+            // reject degenerate triangle (all same position index in source)
+            if tri_refs[0].position == tri_refs[1].position
+                || tri_refs[1].position == tri_refs[2].position
+                || tri_refs[0].position == tri_refs[2].position
+            {
+                return Err(ObjImportError::DegenerateFace { line: line_no });
+            }
+            if self.indices.len() + 3 > limits.max_indices {
+                return Err(ObjImportError::LimitExceeded("число индексов"));
+            }
+            self.indices.extend_from_slice(&tri_indices);
+        }
+        Ok(())
+    }
+}
+
+/// Strict deterministic OBJ import with limits, validation and coordinate conversion.
+pub fn import_obj_strict(
+    text: &str,
+    options: MeshImportOptions,
+    limits: ObjImportLimits,
+) -> Result<MeshAsset, ObjImportError> {
+    options.validate()?;
+    if text.len() > limits.max_bytes {
+        return Err(ObjImportError::LimitExceeded("размер исходника"));
+    }
+    let mut state = ObjImportState::default();
+    for (line_index, raw_line) in text.lines().enumerate() {
+        state.line_count += 1;
+        if state.line_count > limits.max_lines {
+            return Err(ObjImportError::LimitExceeded("число строк"));
+        }
+        let line_no = line_index + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else { continue };
+        state.parse_tag(tag, parts, line_no, &limits)?;
+        if state.saw_face && (state.indices.len() / 3) > limits.max_faces {
+            return Err(ObjImportError::LimitExceeded("число граней"));
+        }
+    }
+
+    if !state.saw_face || state.vertices.is_empty() || state.indices.is_empty() {
+        return Err(ObjImportError::InvalidFormat {
+            line: state.line_count.max(1),
+            message: "OBJ не содержит валидных граней",
+        });
+    }
+    if state.vertices.len() > MAX_MESH_VERTICES || state.indices.len() > MAX_MESH_INDICES {
+        return Err(ObjImportError::LimitExceeded("лимит меша"));
+    }
+
+    let mut mesh = MeshAsset::new(state.vertices, state.indices).map_err(ObjImportError::Asset)?;
+    if state.saw_normal {
+        if state.out_normals.len() != mesh.vertices.len() {
+            return Err(ObjImportError::InvalidFormat {
+                line: state.line_count.max(1),
+                message: "несогласованное число нормалей",
+            });
+        }
+        mesh = mesh
+            .with_normals(state.out_normals)
+            .map_err(ObjImportError::Asset)?;
+    }
+    convert_mesh(&mesh, options).map_err(ObjImportError::Asset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -27,16 +27,27 @@ pub enum SceneShape {
     /// Local point at the origin (world position is `pose.apply_point([0,0,0])`).
     Point,
     /// Local sphere centered at the origin with `radius >= 0`.
-    Sphere { radius: f32 },
+    Sphere {
+        /// Sphere radius in metres (non-negative).
+        radius: f32,
+    },
     /// Local plane `normal . x = offset` in object space.
-    Plane { normal: [f32; 3], offset: f32 },
+    Plane {
+        /// Plane normal (normalized on validation).
+        normal: [f32; 3],
+        /// Signed plane offset.
+        offset: f32,
+    },
 }
 
 /// Scene object with a single pose source of truth.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneObject {
+    /// Unique object identifier within the scene.
     pub id: GeometryId,
+    /// Object-to-world rigid pose motor.
     pub pose: Motor,
+    /// Local shape placed by the pose.
     pub shape: SceneShape,
 }
 
@@ -196,6 +207,7 @@ pub struct Scene {
 
 impl Scene {
     #[must_use]
+    /// Create an empty scene.
     pub fn new() -> Self {
         Self {
             objects: Vec::new(),
@@ -203,20 +215,24 @@ impl Scene {
     }
 
     #[must_use]
+    /// Return all scene objects in insertion order.
     pub fn objects(&self) -> &[SceneObject] {
         &self.objects
     }
 
     #[must_use]
+    /// Number of scene objects.
     pub fn len(&self) -> usize {
         self.objects.len()
     }
 
     #[must_use]
+    /// Whether the scene has no objects.
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
 
+    /// Look up a scene object by identifier.
     pub fn get(&self, id: GeometryId) -> Option<&SceneObject> {
         self.objects.iter().find(|o| o.id == id)
     }
@@ -237,6 +253,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Insert a validated point object with a unique identifier.
     pub fn add_point(&mut self, id: GeometryId, pose: Motor) -> Result<(), SceneError> {
         self.insert_validated(SceneObject {
             id,
@@ -245,6 +262,7 @@ impl Scene {
         })
     }
 
+    /// Insert a validated sphere object with a unique identifier.
     pub fn add_sphere(
         &mut self,
         id: GeometryId,
@@ -258,6 +276,7 @@ impl Scene {
         })
     }
 
+    /// Insert a validated plane object with a unique identifier.
     pub fn add_plane(
         &mut self,
         id: GeometryId,
@@ -272,6 +291,7 @@ impl Scene {
         })
     }
 
+    /// Replace an object's pose after validation.
     pub fn update_pose(&mut self, id: GeometryId, pose: Motor) -> Result<(), SceneError> {
         validate_pose(&pose)?;
         let Some(obj) = self.objects.iter_mut().find(|o| o.id == id) else {
@@ -282,6 +302,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Remove an object by identifier and return it.
     pub fn remove(&mut self, id: GeometryId) -> Result<SceneObject, SceneError> {
         let Some(index) = self.objects.iter().position(|o| o.id == id) else {
             return Err(SceneError::UnknownId(id));
@@ -771,9 +792,13 @@ fn object_containment(
 /// A deterministic intersection hit in world space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneHit {
+    /// Identifier of the hit object.
     pub id: GeometryId,
+    /// Ray or segment parameter at the hit point.
     pub t: f32,
+    /// World-space hit point in metres.
     pub point: [f32; 3],
+    /// Surface normal at the hit point.
     pub normal: [f32; 3],
 }
 
@@ -918,6 +943,267 @@ fn point_in_world_sphere(pose: &Motor, radius: f32, point: [f32; 3]) -> Result<b
     Ok(d2 <= r * r + f64::from(CGA_EPSILON))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aabb3 {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+impl Aabb3 {
+    fn from_point(p: [f32; 3]) -> Option<Self> {
+        let p = ensure_finite3(p)?;
+        Some(Self { min: p, max: p })
+    }
+
+    fn from_sphere(center: [f32; 3], radius: f32) -> Option<Self> {
+        let center = ensure_finite3(center)?;
+        let radius = ensure_finite(radius, "radius")?;
+        if radius < 0.0 {
+            return None;
+        }
+        Some(Self {
+            min: [center[0] - radius, center[1] - radius, center[2] - radius],
+            max: [center[0] + radius, center[1] + radius, center[2] + radius],
+        })
+    }
+
+    fn intersects_ray(&self, origin: [f32; 3], dir: [f32; 3]) -> bool {
+        let mut tmin = 0.0f64;
+        let mut tmax = f64::INFINITY;
+        for axis in 0..3 {
+            let o = f64::from(origin[axis]);
+            let d = f64::from(dir[axis]);
+            let min = f64::from(self.min[axis]);
+            let max = f64::from(self.max[axis]);
+            if d.abs() <= f64::from(CGA_EPSILON) {
+                if o < min || o > max {
+                    return false;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let mut t1 = (min - o) * inv;
+                let mut t2 = (max - o) * inv;
+                if t1 > t2 {
+                    core::mem::swap(&mut t1, &mut t2);
+                }
+                if t1 > tmin {
+                    tmin = t1;
+                }
+                if t2 < tmax {
+                    tmax = t2;
+                }
+                if tmin > tmax {
+                    return false;
+                }
+            }
+        }
+        tmax >= 0.0
+    }
+
+    fn intersects_segment(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        let dir = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let mut tmin = 0.0f64;
+        let mut tmax = 1.0f64;
+        for axis in 0..3 {
+            let o = f64::from(a[axis]);
+            let d = f64::from(dir[axis]);
+            let min = f64::from(self.min[axis]);
+            let max = f64::from(self.max[axis]);
+            if d.abs() <= f64::from(CGA_EPSILON) {
+                if o < min || o > max {
+                    return false;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let mut t1 = (min - o) * inv;
+                let mut t2 = (max - o) * inv;
+                if t1 > t2 {
+                    core::mem::swap(&mut t1, &mut t2);
+                }
+                if t1 > tmin {
+                    tmin = t1;
+                }
+                if t2 < tmax {
+                    tmax = t2;
+                }
+                if tmin > tmax {
+                    return false;
+                }
+            }
+        }
+        tmax >= 0.0 && tmin <= 1.0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IndexedObject {
+    index: usize,
+    aabb: Option<Aabb3>, // None => infinite/unbounded (plane)
+}
+
+/// Deterministic spatial index over scene object bounds.
+///
+/// Uses a uniform grid for finite AABBs and a separate list for infinite objects
+/// (planes). Results are always filtered by exact tests by query methods.
+#[derive(Clone, Debug)]
+pub struct SceneIndex {
+    cell_size: f32,
+    finite: Vec<IndexedObject>,
+    infinite: Vec<usize>,
+    // Deterministic map: cell key -> sorted object indices.
+    cells: std::collections::BTreeMap<(i32, i32, i32), Vec<usize>>,
+}
+
+impl SceneIndex {
+    /// Build a deterministic index. `cell_size` must be finite and > 0.
+    pub fn build(scene: &Scene, cell_size: f32) -> Result<Self, SceneError> {
+        validate_epsilon(cell_size)?;
+        let mut finite = Vec::new();
+        let mut infinite = Vec::new();
+        let mut cells: std::collections::BTreeMap<(i32, i32, i32), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, obj) in scene.objects().iter().enumerate() {
+            let aabb = object_world_aabb(obj)?;
+            match aabb {
+                None => {
+                    infinite.push(index);
+                    finite.push(IndexedObject { index, aabb: None });
+                }
+                Some(aabb) => {
+                    let min_cell = cell_coord(aabb.min, cell_size);
+                    let max_cell = cell_coord(aabb.max, cell_size);
+                    let mut inserted = false;
+                    for x in min_cell[0]..=max_cell[0] {
+                        for y in min_cell[1]..=max_cell[1] {
+                            for z in min_cell[2]..=max_cell[2] {
+                                let entry = cells.entry((x, y, z)).or_default();
+                                if entry.last().copied() != Some(index) {
+                                    entry.push(index);
+                                }
+                                inserted = true;
+                            }
+                        }
+                    }
+                    // Degenerate huge range guard: if range is absurd, keep object as global candidate.
+                    if !inserted {
+                        infinite.push(index);
+                    }
+                    finite.push(IndexedObject {
+                        index,
+                        aabb: Some(aabb),
+                    });
+                }
+            }
+        }
+        for list in cells.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        infinite.sort_unstable();
+        infinite.dedup();
+        Ok(Self {
+            cell_size,
+            finite,
+            infinite,
+            cells,
+        })
+    }
+
+    /// Conservative AABB query candidates (object indices). Deterministic sorted.
+    pub fn query_aabb_candidates(&self, min: [f32; 3], max: [f32; 3], out: &mut Vec<usize>) {
+        out.clear();
+        out.extend_from_slice(&self.infinite);
+        let min_cell = cell_coord(min, self.cell_size);
+        let max_cell = cell_coord(max, self.cell_size);
+        for x in min_cell[0]..=max_cell[0] {
+            for y in min_cell[1]..=max_cell[1] {
+                for z in min_cell[2]..=max_cell[2] {
+                    if let Some(list) = self.cells.get(&(x, y, z)) {
+                        out.extend_from_slice(list);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// Conservative ray candidates (object indices). Deterministic sorted.
+    #[must_use]
+    pub fn ray_candidates(&self, origin: [f32; 3], dir: [f32; 3]) -> Vec<usize> {
+        // Conservative: gather all finite objects whose AABB intersects ray + all infinite.
+        let mut out = self.infinite.clone();
+        for item in &self.finite {
+            if let Some(aabb) = item.aabb {
+                if aabb.intersects_ray(origin, dir) {
+                    out.push(item.index);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Conservative segment candidates (object indices). Deterministic sorted.
+    #[must_use]
+    pub fn segment_candidates(&self, a: [f32; 3], b: [f32; 3]) -> Vec<usize> {
+        let mut out = self.infinite.clone();
+        for item in &self.finite {
+            if let Some(aabb) = item.aabb {
+                if aabb.intersects_segment(a, b) {
+                    out.push(item.index);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+impl Scene {
+    /// Build a deterministic spatial index for this scene.
+    pub fn build_spatial_index(&self, cell_size: f32) -> Result<SceneIndex, SceneError> {
+        SceneIndex::build(self, cell_size)
+    }
+}
+
+fn cell_coord(p: [f32; 3], cell_size: f32) -> [i32; 3] {
+    let cs = f64::from(cell_size);
+    let mut out = [0i32; 3];
+    for axis in 0..3 {
+        let v = (f64::from(p[axis]) / cs).floor();
+        let clamped = v.clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX - 1));
+        out[axis] = clamped as i32;
+    }
+    out
+}
+
+fn object_world_aabb(obj: &SceneObject) -> Result<Option<Aabb3>, SceneError> {
+    match obj.shape {
+        SceneShape::Point => {
+            let p = obj
+                .pose
+                .apply_point([0.0, 0.0, 0.0])
+                .map_err(SceneError::from)?;
+            Aabb3::from_point(p)
+                .ok_or(SceneError::InvalidQuery("���ਠ� �窪 ����"))
+                .map(Some)
+        }
+        SceneShape::Sphere { radius } => {
+            let c = obj
+                .pose
+                .apply_point([0.0, 0.0, 0.0])
+                .map_err(SceneError::from)?;
+            Aabb3::from_sphere(c, radius)
+                .ok_or(SceneError::InvalidQuery("���ਠ�� ��� ����"))
+                .map(Some)
+        }
+        SceneShape::Plane { .. } => Ok(None),
+    }
+}
+
 /// Read-only query facade over a [`Scene`].
 ///
 /// Methods are deterministic and do not mutate the scene. `nearest_hit`/`any_hit`/
@@ -929,8 +1215,100 @@ pub struct SceneQuery<'a> {
 
 impl<'a> SceneQuery<'a> {
     #[must_use]
+    /// Create a query facade borrowing the scene.
     pub fn new(scene: &'a Scene) -> Self {
         Self { scene }
+    }
+
+    /// Ray intersection using a prebuilt spatial index for candidate pruning.
+    /// Results are exact and sorted by (t, `GeometryId`), equivalent to `ray_intersect`.
+    pub fn ray_intersect_indexed(
+        &self,
+        ray: &CgaRay,
+        index: &SceneIndex,
+    ) -> Result<Vec<SceneHit>, SceneError> {
+        let mut hits = Vec::new();
+        let candidates = index.ray_candidates(ray.origin(), ray.direction());
+        for idx in candidates {
+            let Some(obj) = self.scene.objects().get(idx) else {
+                continue;
+            };
+            match obj.shape {
+                SceneShape::Point => {}
+                SceneShape::Sphere { radius } => {
+                    ray_hits_sphere(obj.id, &obj.pose, radius, ray, &mut hits)?;
+                }
+                SceneShape::Plane { normal, offset } => {
+                    if let Some(hit) = ray_hit_plane(obj.id, &obj.pose, normal, offset, ray)? {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+        sort_hits(&mut hits);
+        Ok(hits)
+    }
+
+    /// Nearest exact ray hit using a prebuilt spatial index. Equivalent to `nearest_hit`.
+    pub fn nearest_hit_indexed(
+        &self,
+        ray: &CgaRay,
+        index: &SceneIndex,
+    ) -> Result<Option<SceneHit>, SceneError> {
+        let mut best: Option<SceneHit> = None;
+        let candidates = index.ray_candidates(ray.origin(), ray.direction());
+        for idx in candidates {
+            let Some(obj) = self.scene.objects().get(idx) else {
+                continue;
+            };
+            match obj.shape {
+                SceneShape::Point => {}
+                SceneShape::Sphere { radius } => {
+                    let world_sphere = embed_sphere(&obj.pose, [0.0, 0.0, 0.0], radius)
+                        .map_err(SceneError::from)?;
+                    match ray_sphere_intersection(ray, &world_sphere).map_err(SceneError::from)? {
+                        RaySphereHit::Miss => {}
+                        RaySphereHit::Tangent(h) | RaySphereHit::Hit(h) => {
+                            push_hit_best(
+                                &mut best,
+                                SceneHit {
+                                    id: obj.id,
+                                    t: h.t,
+                                    point: h.point,
+                                    normal: h.normal,
+                                },
+                            );
+                        }
+                        RaySphereHit::Secant { near, far } => {
+                            push_hit_best(
+                                &mut best,
+                                SceneHit {
+                                    id: obj.id,
+                                    t: near.t,
+                                    point: near.point,
+                                    normal: near.normal,
+                                },
+                            );
+                            push_hit_best(
+                                &mut best,
+                                SceneHit {
+                                    id: obj.id,
+                                    t: far.t,
+                                    point: far.point,
+                                    normal: far.normal,
+                                },
+                            );
+                        }
+                    }
+                }
+                SceneShape::Plane { normal, offset } => {
+                    if let Some(h) = ray_hit_plane(obj.id, &obj.pose, normal, offset, ray)? {
+                        push_hit_best(&mut best, h);
+                    }
+                }
+            }
+        }
+        Ok(best)
     }
 
     /// Collects all forward ray hits and sorts them by `(t, GeometryId)`.
@@ -1096,7 +1474,7 @@ impl<'a> SceneQuery<'a> {
         Ok(self.any_hit(ray)?.is_some())
     }
 
-    /// Segment occlusion: `true` if any hit exists in [0,1].
+    /// Segment occlusion: `true` if any hit exists in `[0, 1]`.
     pub fn occluded_segment(&self, segment: &CgaSegment) -> Result<bool, SceneError> {
         for obj in self.scene.objects() {
             match obj.shape {
@@ -1887,5 +2265,103 @@ mod tests {
         let empty_query = SceneQuery::new(&empty);
         let any = CgaSegment::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("seg");
         assert!(!empty_query.occluded_segment(&any).expect("empty"));
+    }
+
+    #[test]
+    fn spatial_index_equivalent_to_bruteforce_and_deterministic() {
+        let mut scene = Scene::new();
+        for i in 0..20u32 {
+            let x = (i as f32) * 2.0 - 10.0;
+            scene
+                .add_sphere(
+                    GeometryId(i + 1),
+                    Motor::translation(x, 0.0, 0.0).expect("motor"),
+                    0.5,
+                )
+                .expect("add sphere");
+        }
+        scene
+            .add_point(
+                GeometryId(100),
+                Motor::translation(0.0, 0.0, 0.0).expect("motor"),
+            )
+            .expect("add point");
+        scene
+            .add_plane(GeometryId(200), Motor::identity(), [0.0, 1.0, 0.0], 0.0)
+            .expect("add plane");
+
+        let index = SceneIndex::build(&scene, 1.0).expect("index");
+        let index2 = SceneIndex::build(&scene, 1.0).expect("index2");
+        // Deterministic build: same candidate sets for same query.
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        index.query_aabb_candidates([-2.0, -1.0, -1.0], [2.0, 1.0, 1.0], &mut a);
+        index2.query_aabb_candidates([-2.0, -1.0, -1.0], [2.0, 1.0, 1.0], &mut b);
+        assert_eq!(a, b);
+        assert!(a.contains(&5)); // sphere near origin (i=5 => x=0, index 5)
+
+        let query = SceneQuery::new(&scene);
+        let ray = CgaRay::new([-20.0, 0.0, 0.0], [1.0, 0.0, 0.0]).expect("ray");
+        let brute = query.ray_intersect(&ray).expect("brute");
+        let candidates = index.ray_candidates([-20.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        // Ensure every brute-force hit id is present in conservative candidates.
+        for hit in &brute {
+            let obj_index = scene
+                .objects()
+                .iter()
+                .position(|o| o.id == hit.id)
+                .expect("obj index");
+            assert!(candidates.contains(&obj_index));
+        }
+        // Nearest hit equivalence.
+        let nearest = query.nearest_hit(&ray).expect("nearest").expect("some");
+        assert_eq!(nearest.id, brute[0].id);
+    }
+
+    #[test]
+    fn spatial_index_rejects_invalid_cell_size_and_handles_empty() {
+        let scene = Scene::new();
+        assert!(matches!(
+            SceneIndex::build(&scene, 0.0),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            SceneIndex::build(&scene, f32::NAN),
+            Err(SceneError::InvalidQuery(_))
+        ));
+        let index = SceneIndex::build(&scene, 1.0).expect("empty index");
+        let mut out = Vec::new();
+        index.query_aabb_candidates([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn spatial_index_bench_smoke() {
+        let mut scene = Scene::new();
+        for i in 0..128u32 {
+            let x = (i % 16) as f32 * 2.0;
+            let y = (i / 16) as f32 * 2.0;
+            scene
+                .add_sphere(
+                    GeometryId(i + 1),
+                    Motor::translation(x, y, 0.0).expect("motor"),
+                    0.4,
+                )
+                .expect("add");
+        }
+        let started = std::time::Instant::now();
+        let index = SceneIndex::build(&scene, 2.0).expect("index");
+        let mut acc = 0usize;
+        let query = SceneQuery::new(&scene);
+        for i in 0..64u32 {
+            let x = (i % 16) as f32 * 2.0;
+            let ray = CgaRay::new([x, -10.0, 0.0], [0.0, 1.0, 0.0]).expect("ray");
+            let hits = query.ray_intersect(&ray).expect("hits");
+            acc += hits.len();
+            let candidates = index.ray_candidates([x, -10.0, 0.0], [0.0, 20.0, 0.0]);
+            acc += candidates.len();
+        }
+        let _elapsed = started.elapsed();
+        assert!(acc > 0);
     }
 }

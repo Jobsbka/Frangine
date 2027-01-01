@@ -159,7 +159,7 @@ pub struct RestJoint {
 }
 
 /// Typed errors returned by skeleton and pose operations.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SkeletonError {
     /// A skeleton must contain at least one joint.
     EmptySkeleton,
@@ -318,8 +318,8 @@ impl From<GaError> for SkeletonError {
 /// - limits are valid;
 /// - `rest_local`, `bind_world`, and `inv_bind` are finite unit motors;
 /// - `bind_world` agrees with forward kinematics of `rest_local` within
-///   [`BIND_TOLERANCE`];
-/// - `bind_world * inv_bind` is within [`BIND_TOLERANCE`] of the identity.
+///   `BIND_TOLERANCE`;
+/// - `bind_world * inv_bind` is within `BIND_TOLERANCE` of the identity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkeletonAsset {
     joints: Vec<Joint>,

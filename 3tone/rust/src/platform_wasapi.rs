@@ -193,6 +193,7 @@ pub struct WasapiOutput {
 }
 
 impl WasapiOutput {
+    /// Validate the audio format and wrap a processor for WASAPI output.
     pub fn new(spec: AudioSpec, processor: Box<dyn AudioProcessor>) -> Result<Self, PlatformError> {
         let spec = spec
             .validate()

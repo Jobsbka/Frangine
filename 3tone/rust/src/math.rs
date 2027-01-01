@@ -23,36 +23,45 @@ use std::ops::{Add, Mul, Sub};
 /// use GA points, directions, and planes from [`crate::ga`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vector3 {
+    /// X component.
     pub x: f32,
+    /// Y component.
     pub y: f32,
+    /// Z component.
     pub z: f32,
 }
 impl Vector3 {
+    /// Zero vector `(0, 0, 0)`.
     pub const ZERO: Self = Self {
         x: 0.0,
         y: 0.0,
         z: 0.0,
     };
+    /// Unit X vector `(1, 0, 0)`.
     pub const X: Self = Self {
         x: 1.0,
         y: 0.0,
         z: 0.0,
     };
+    /// Unit Y vector `(0, 1, 0)`.
     pub const Y: Self = Self {
         x: 0.0,
         y: 1.0,
         z: 0.0,
     };
+    /// Unit Z vector `(0, 0, 1)`.
     pub const Z: Self = Self {
         x: 0.0,
         y: 0.0,
         z: 1.0,
     };
     #[must_use]
+    /// Return the dot product with another vector.
     pub fn dot(self, rhs: Self) -> f32 {
         self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
     }
     #[must_use]
+    /// Return the right-handed cross product with another vector.
     pub fn cross(self, rhs: Self) -> Self {
         Self {
             x: self.y * rhs.z - self.z * rhs.y,
@@ -61,13 +70,16 @@ impl Vector3 {
         }
     }
     #[must_use]
+    /// Return the squared Euclidean length.
     pub fn length_squared(self) -> f32 {
         self.dot(self)
     }
     #[must_use]
+    /// Return the Euclidean length.
     pub fn length(self) -> f32 {
         self.length_squared().sqrt()
     }
+    /// Normalize the vector, rejecting zero or non-finite length.
     pub fn normalized(self) -> Result<Self, MathError> {
         let length = self.length();
         if !length.is_finite() || length <= f32::EPSILON {
@@ -76,12 +88,22 @@ impl Vector3 {
         Ok(self * (1.0 / length))
     }
     #[must_use]
+    /// Linearly interpolate toward another vector by `t`.
     pub fn lerp(self, rhs: Self, t: f32) -> Self {
         self * (1.0 - t) + rhs * t
     }
     #[must_use]
+    /// Whether all components are finite.
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
+    /// Validate finite components and normalize the vector.
+    pub fn checked_normalized(self) -> Result<Self, MathError> {
+        if !self.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        self.normalized()
     }
 }
 impl Add for Vector3 {
@@ -121,9 +143,13 @@ impl Mul<f32> for Vector3 {
 /// `Motor::from_quaternion`); internal rotations should use GA motors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quaternion {
+    /// X quaternion component.
     pub x: f32,
+    /// Y quaternion component.
     pub y: f32,
+    /// Z quaternion component.
     pub z: f32,
+    /// Scalar W quaternion component.
     pub w: f32,
 }
 impl Default for Quaternion {
@@ -132,42 +158,64 @@ impl Default for Quaternion {
     }
 }
 impl Quaternion {
+    /// Identity rotation quaternion `(0, 0, 0, 1)`.
     pub const IDENTITY: Self = Self {
         x: 0.0,
         y: 0.0,
         z: 0.0,
         w: 1.0,
     };
+    #[must_use]
+    /// Whether all components are finite.
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+    }
+
+    /// Create a rotation quaternion from a finite axis and angle in radians.
     pub fn from_axis_angle(axis: Vector3, angle: f32) -> Result<Self, MathError> {
-        if !angle.is_finite() {
+        if !axis.is_finite() || !angle.is_finite() {
             return Err(MathError::NonFinite);
         }
         let axis = axis.normalized()?;
         let half = angle * 0.5;
         let (sin, cos) = half.sin_cos();
-        Ok(Self {
+        let out = Self {
             x: axis.x * sin,
             y: axis.y * sin,
             z: axis.z * sin,
             w: cos,
-        })
+        };
+        if !out.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        Ok(out)
     }
     #[must_use]
+    /// Return the quaternion dot product.
     pub fn dot(self, rhs: Self) -> f32 {
         self.x * rhs.x + self.y * rhs.y + self.z * rhs.z + self.w * rhs.w
     }
+    /// Normalize the quaternion, rejecting zero or non-finite length.
     pub fn normalized(self) -> Result<Self, MathError> {
+        if !self.is_finite() {
+            return Err(MathError::NonFinite);
+        }
         let length = self.dot(self).sqrt();
         if !length.is_finite() || length <= f32::EPSILON {
             return Err(MathError::DegenerateQuaternion);
         }
-        Ok(Self {
+        let out = Self {
             x: self.x / length,
             y: self.y / length,
             z: self.z / length,
             w: self.w / length,
-        })
+        };
+        if !out.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        Ok(out)
     }
+    /// Spherically interpolate toward another quaternion by `t`.
     pub fn slerp(self, other: Self, t: f32) -> Result<Self, MathError> {
         if !t.is_finite() {
             return Err(MathError::NonFinite);
@@ -219,6 +267,19 @@ impl Quaternion {
         let t = qv.cross(vector) * 2.0;
         vector + t * self.w + qv.cross(t)
     }
+
+    /// Checked rotation: validates finite inputs and unit quaternion.
+    pub fn rotate_checked(self, vector: Vector3) -> Result<Vector3, MathError> {
+        if !self.is_finite() || !vector.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        let q = self.normalized()?;
+        let out = q.rotate(vector);
+        if !out.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        Ok(out)
+    }
 }
 
 /// Boundary/compatibility column-major 4x4 matrix (`ADR-011`, T-043).
@@ -235,10 +296,18 @@ impl Default for Matrix4 {
     }
 }
 impl Matrix4 {
+    /// Column-major 4x4 identity matrix.
     pub const IDENTITY: Self = Self([
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]);
     #[must_use]
+    /// Whether all matrix entries are finite.
+    pub fn is_finite(self) -> bool {
+        self.0.iter().all(|v| v.is_finite())
+    }
+
+    #[must_use]
+    /// Create a translation matrix.
     pub fn translation(v: Vector3) -> Self {
         let mut m = Self::IDENTITY;
         m.0[12] = v.x;
@@ -246,7 +315,17 @@ impl Matrix4 {
         m.0[14] = v.z;
         m
     }
+
+    /// Validate finite translation components and create a translation matrix.
+    pub fn try_translation(v: Vector3) -> Result<Self, MathError> {
+        if !v.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        Ok(Self::translation(v))
+    }
+
     #[must_use]
+    /// Create a non-uniform scale matrix.
     pub fn scale(v: Vector3) -> Self {
         let mut m = Self::IDENTITY;
         m.0[0] = v.x;
@@ -254,13 +333,23 @@ impl Matrix4 {
         m.0[10] = v.z;
         m
     }
+
+    /// Validate finite scale components and create a scale matrix.
+    pub fn try_scale(v: Vector3) -> Result<Self, MathError> {
+        if !v.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        Ok(Self::scale(v))
+    }
+
+    /// Build a rotation matrix from a quaternion after normalization.
     pub fn from_quaternion(q: Quaternion) -> Result<Self, MathError> {
         let q = q.normalized()?;
         let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z);
         let (xx, xy, xz) = (q.x * x2, q.x * y2, q.x * z2);
         let (yy, yz, zz) = (q.y * y2, q.y * z2, q.z * z2);
         let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2);
-        Ok(Self([
+        let out = Self([
             1.0 - (yy + zz),
             xy + wz,
             xz - wy,
@@ -277,9 +366,14 @@ impl Matrix4 {
             0.0,
             0.0,
             1.0,
-        ]))
+        ]);
+        if !out.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        Ok(out)
     }
     #[must_use]
+    /// Transform a point with perspective divide when `w` is not 0 or 1.
     pub fn transform_point(self, p: Vector3) -> Vector3 {
         let x = self.0[0] * p.x + self.0[4] * p.y + self.0[8] * p.z + self.0[12];
         let y = self.0[1] * p.x + self.0[5] * p.y + self.0[9] * p.z + self.0[13];
@@ -294,6 +388,18 @@ impl Matrix4 {
         } else {
             Vector3 { x, y, z }
         }
+    }
+
+    /// Validate finite inputs and output and transform a point.
+    pub fn transform_point_checked(self, p: Vector3) -> Result<Vector3, MathError> {
+        if !self.is_finite() || !p.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        let out = self.transform_point(p);
+        if !out.is_finite() {
+            return Err(MathError::NonFinite);
+        }
+        Ok(out)
     }
 }
 impl Mul for Matrix4 {
@@ -313,9 +419,13 @@ impl Mul for Matrix4 {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Errors produced by boundary math helpers.
 pub enum MathError {
+    /// Vector has zero or non-finite length.
     DegenerateVector,
+    /// Quaternion has zero or non-finite length.
     DegenerateQuaternion,
+    /// Input or result contains NaN or infinity.
     NonFinite,
 }
 impl fmt::Display for MathError {
@@ -428,5 +538,176 @@ mod tests {
             Quaternion::IDENTITY.slerp(Quaternion::IDENTITY, f32::INFINITY),
             Err(MathError::NonFinite)
         );
+    }
+
+    #[test]
+    fn checked_validation_rejects_nan_inf_and_degenerate_cases() {
+        assert_eq!(
+            Vector3 {
+                x: f32::NAN,
+                y: 0.0,
+                z: 1.0,
+            }
+            .checked_normalized(),
+            Err(MathError::NonFinite)
+        );
+        assert_eq!(
+            Quaternion {
+                x: f32::INFINITY,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            }
+            .normalized(),
+            Err(MathError::NonFinite)
+        );
+        assert_eq!(
+            Quaternion::from_axis_angle(
+                Vector3 {
+                    x: f32::NAN,
+                    y: 0.0,
+                    z: 1.0,
+                },
+                1.0,
+            ),
+            Err(MathError::NonFinite)
+        );
+        assert_eq!(
+            Matrix4::try_translation(Vector3 {
+                x: 0.0,
+                y: f32::INFINITY,
+                z: 0.0,
+            }),
+            Err(MathError::NonFinite)
+        );
+        assert_eq!(
+            Matrix4::try_scale(Vector3 {
+                x: 1.0,
+                y: f32::NAN,
+                z: 1.0,
+            }),
+            Err(MathError::NonFinite)
+        );
+        let m = Matrix4::translation(Vector3 {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        });
+        assert_eq!(
+            m.transform_point_checked(Vector3 {
+                x: f32::NAN,
+                y: 0.0,
+                z: 0.0,
+            }),
+            Err(MathError::NonFinite)
+        );
+        assert_eq!(
+            Quaternion::IDENTITY.rotate_checked(Vector3 {
+                x: 1.0,
+                y: f32::INFINITY,
+                z: 0.0,
+            }),
+            Err(MathError::NonFinite)
+        );
+    }
+
+    #[test]
+    fn matrix_quaternion_equivalence_with_ga_motor_round_trip() {
+        use crate::ga::Motor;
+
+        let axis = Vector3 {
+            x: 1.0,
+            y: 2.0,
+            z: -0.5,
+        };
+        let angle = 0.75_f32;
+        let q = Quaternion::from_axis_angle(axis, angle).expect("quat");
+        let m = Matrix4::from_quaternion(q).expect("matrix");
+        let motor = Motor::from_quaternion(q).expect("motor");
+        let motor_from_matrix = Motor::from_matrix(m.0).expect("motor from matrix");
+
+        // Round-trip quaternion parity.
+        let q_back = motor.to_quaternion().expect("quat back");
+        let dot = q.dot(q_back).abs();
+        assert!((dot - 1.0).abs() <= 1e-5);
+
+        // Matrix parity (Motor::to_matrix is canonical).
+        let m_back = motor.to_matrix().expect("matrix back");
+        for (a, b) in m.0.iter().zip(m_back.iter()) {
+            assert!((*a - *b).abs() <= 1e-4);
+        }
+        let m_back2 = motor_from_matrix.to_matrix().expect("matrix back2");
+        for (a, b) in m.0.iter().zip(m_back2.iter()) {
+            assert!((*a - *b).abs() <= 1e-4);
+        }
+
+        // Point transform parity.
+        let p = Vector3 {
+            x: 3.0,
+            y: -2.0,
+            z: 0.5,
+        };
+        let p_math = m.transform_point(p);
+        let p_ga = motor.apply_point([p.x, p.y, p.z]).expect("apply point");
+        assert!((p_math.x - p_ga[0]).abs() <= 1e-4);
+        assert!((p_math.y - p_ga[1]).abs() <= 1e-4);
+        assert!((p_math.z - p_ga[2]).abs() <= 1e-4);
+
+        // Direction/rotation parity.
+        let d = Vector3 {
+            x: 0.25,
+            y: -1.0,
+            z: 2.0,
+        };
+        let d_math = q.rotate(d);
+        let d_ga = motor
+            .transform_direction([d.x, d.y, d.z])
+            .expect("transform direction");
+        assert!((d_math.x - d_ga[0]).abs() <= 1e-4);
+        assert!((d_math.y - d_ga[1]).abs() <= 1e-4);
+        assert!((d_math.z - d_ga[2]).abs() <= 1e-4);
+
+        // Translation composition parity (Matrix4 translation * rotation).
+        let t = Vector3 {
+            x: 10.0,
+            y: -3.0,
+            z: 4.0,
+        };
+        let combined = Matrix4::translation(t) * m;
+        let motor_t = Motor::translation(t.x, t.y, t.z).expect("motor t");
+        let motor_combined = motor_t.compose(&motor).expect("compose");
+        let p2_math = combined.transform_point(p);
+        let p2_ga = motor_combined
+            .apply_point([p.x, p.y, p.z])
+            .expect("apply point2");
+        assert!((p2_math.x - p2_ga[0]).abs() <= 1e-4);
+        assert!((p2_math.y - p2_ga[1]).abs() <= 1e-4);
+        assert!((p2_math.z - p2_ga[2]).abs() <= 1e-4);
+    }
+
+    #[test]
+    fn math_bench_smoke_deterministic() {
+        let q = Quaternion::from_axis_angle(
+            Vector3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            0.01,
+        )
+        .expect("quat");
+        let m = Matrix4::from_quaternion(q).expect("matrix");
+        let mut p = Vector3 {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        for _ in 0..1024 {
+            p = m.transform_point(p);
+            p = q.rotate(p);
+        }
+        assert!(p.is_finite());
+        // Deterministic checksum-like bound.
+        assert!(p.length() > 0.0);
     }
 }

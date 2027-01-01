@@ -20,17 +20,20 @@ use std::ptr;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::Motor;
+use crate::material::{resolve_material_bindings, MaterialBindings, MaterialDesc, MaterialValue};
 use crate::particles::ParticleInstance;
 use crate::render::{
     fill_particle_vertices, identity, motor_to_palette_matrix, normalize_direction,
-    skinned_max_joint_used, validate_particle_batch_capacity, validate_skinned_mesh, DrawCommand,
-    Mat4, Material, RenderLighting, Renderer, MAX_RENDER_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS,
-    PARTICLE_VERTEX_FLOATS, PARTICLE_VERTICES_PER_INSTANCE,
+    skinned_max_joint_used, update_skinned_mesh_vertex_buffers, validate_particle_batch_capacity,
+    validate_skinned_mesh, DrawCommand, Mat4, Material, RenderLighting, Renderer,
+    MAX_RENDER_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS, PARTICLE_VERTEX_FLOATS,
+    PARTICLE_VERTICES_PER_INSTANCE,
 };
 use crate::resource::ResourceHandle;
 use crate::shader::{
     particle_billboard_shader, standard_material_shader, standard_material_shader_lit,
-    standard_material_shader_skinned_lit, ShaderProgram, SKINNED_MAX_JOINTS,
+    standard_material_shader_skinned_dq_lit, standard_material_shader_skinned_lit, ShaderCacheKey,
+    ShaderProgram, SkinnedShaderGlslVersion, SKINNED_MAX_JOINTS,
 };
 use crate::skinning::SkinWeights;
 use crate::ui_core::{ClipRect, Color, UiBatch, UiDrawList, UiShader, UiVertex};
@@ -415,6 +418,8 @@ struct GlShaderProgram {
     a_uv: c_int,
     a_normal: c_int,
     u_bone: c_int,
+    u_bone_real: c_int,
+    u_bone_dual: c_int,
     a_joints: c_int,
     a_weights: c_int,
 }
@@ -468,6 +473,9 @@ struct ShaderState {
     skinned_untextured: Option<GlShaderProgram>,
     skinned_textured: Option<GlShaderProgram>,
     skinned_error: Option<String>,
+    skinned_dq_untextured: Option<GlShaderProgram>,
+    skinned_dq_textured: Option<GlShaderProgram>,
+    skinned_dq_error: Option<String>,
     particle_untextured: Option<GlParticleShaderProgram>,
     particle_textured: Option<GlParticleShaderProgram>,
 }
@@ -713,12 +721,53 @@ fn build_planar_reflection_program_report(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShadingMode {
+    Unlit,
+    Lit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SkinningMode {
+    None,
+    Matrix,
+    DualQuaternion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ShaderVariantFlags {
+    textured: bool,
+    shading: ShadingMode,
+    skinning: SkinningMode,
+}
+
 fn build_shader_program_report(
     api: &ShaderApi,
     source: &ShaderProgram,
     textured: bool,
     lit: bool,
     skinned: bool,
+) -> Result<GlShaderProgram, String> {
+    let flags = ShaderVariantFlags {
+        textured,
+        shading: if lit {
+            ShadingMode::Lit
+        } else {
+            ShadingMode::Unlit
+        },
+        skinning: if skinned {
+            SkinningMode::Matrix
+        } else {
+            SkinningMode::None
+        },
+    };
+    build_shader_program_report_inner(api, source, flags)
+}
+
+fn build_shader_program_report_inner(
+    api: &ShaderApi,
+    source: &ShaderProgram,
+    flags: ShaderVariantFlags,
 ) -> Result<GlShaderProgram, String> {
     let vertex = compile_shader_stage_report(api, GL_VERTEX_SHADER, &source.vertex)?;
     let fragment = match compile_shader_stage_report(api, GL_FRAGMENT_SHADER, &source.fragment) {
@@ -764,7 +813,35 @@ fn build_shader_program_report(
                 format!("GLSL program '{}' link failed: {message}", source.name)
             });
         }
-        resolve_shader_locations(api, program, &source.name, textured, lit, skinned)
+        resolve_shader_locations(api, program, &source.name, flags)
+    }
+}
+
+fn query_skinning_locations(
+    api: &ShaderApi,
+    program: u32,
+    flags: ShaderVariantFlags,
+) -> (c_int, c_int, c_int, c_int, c_int) {
+    // SAFETY: `program` was linked in the current context; the queries neither mutate nor
+    // delete GL objects and the name pointers are NUL-terminated literals.
+    unsafe {
+        match flags.skinning {
+            SkinningMode::Matrix => (
+                (api.get_uniform_location)(program, b"u_bone\0".as_ptr().cast()),
+                -1,
+                -1,
+                (api.get_attrib_location)(program, b"a_joints\0".as_ptr().cast()),
+                (api.get_attrib_location)(program, b"a_weights\0".as_ptr().cast()),
+            ),
+            SkinningMode::DualQuaternion => (
+                -1,
+                (api.get_uniform_location)(program, b"u_bone_real\0".as_ptr().cast()),
+                (api.get_uniform_location)(program, b"u_bone_dual\0".as_ptr().cast()),
+                (api.get_attrib_location)(program, b"a_joints\0".as_ptr().cast()),
+                (api.get_attrib_location)(program, b"a_weights\0".as_ptr().cast()),
+            ),
+            SkinningMode::None => (-1, -1, -1, -1, -1),
+        }
     }
 }
 
@@ -776,9 +853,7 @@ fn resolve_shader_locations(
     api: &ShaderApi,
     program: u32,
     source_name: &str,
-    textured: bool,
-    lit: bool,
-    skinned: bool,
+    flags: ShaderVariantFlags,
 ) -> Result<GlShaderProgram, String> {
     // SAFETY: `program` was linked in the current context; the queries neither mutate nor
     // delete GL objects and the name pointers are NUL-terminated literals.
@@ -787,7 +862,7 @@ fn resolve_shader_locations(
         let u_view = (api.get_uniform_location)(program, b"u_view\0".as_ptr().cast());
         let u_model = (api.get_uniform_location)(program, b"u_model\0".as_ptr().cast());
         let u_albedo = (api.get_uniform_location)(program, b"u_albedo\0".as_ptr().cast());
-        let (u_texture, u_use_texture) = if textured {
+        let (u_texture, u_use_texture) = if flags.textured {
             (
                 (api.get_uniform_location)(program, b"u_texture\0".as_ptr().cast()),
                 (api.get_uniform_location)(program, b"u_use_texture\0".as_ptr().cast()),
@@ -803,7 +878,7 @@ fn resolve_shader_locations(
             u_point_color,
             u_point_light_count,
             a_normal,
-        ) = if lit {
+        ) = if matches!(flags.shading, ShadingMode::Lit) {
             (
                 (api.get_uniform_location)(program, b"u_light_dir\0".as_ptr().cast()),
                 (api.get_uniform_location)(program, b"u_light_color\0".as_ptr().cast()),
@@ -816,15 +891,8 @@ fn resolve_shader_locations(
         } else {
             (-1, -1, -1, -1, -1, -1, -1)
         };
-        let (u_bone, a_joints, a_weights) = if skinned {
-            (
-                (api.get_uniform_location)(program, b"u_bone\0".as_ptr().cast()),
-                (api.get_attrib_location)(program, b"a_joints\0".as_ptr().cast()),
-                (api.get_attrib_location)(program, b"a_weights\0".as_ptr().cast()),
-            )
-        } else {
-            (-1, -1, -1)
-        };
+        let (u_bone, u_bone_real, u_bone_dual, a_joints, a_weights) =
+            query_skinning_locations(api, program, flags);
         let a_position = (api.get_attrib_location)(program, b"a_position\0".as_ptr().cast());
         let a_uv = (api.get_attrib_location)(program, b"a_uv\0".as_ptr().cast());
         let valid = u_projection >= 0
@@ -832,8 +900,8 @@ fn resolve_shader_locations(
             && u_model >= 0
             && u_albedo >= 0
             && a_position >= 0
-            && (!textured || (u_texture >= 0 && u_use_texture >= 0 && a_uv >= 0))
-            && (!lit
+            && (!flags.textured || (u_texture >= 0 && u_use_texture >= 0 && a_uv >= 0))
+            && (matches!(flags.shading, ShadingMode::Unlit)
                 || (u_light_dir >= 0
                     && u_light_color >= 0
                     && u_ambient >= 0
@@ -841,7 +909,12 @@ fn resolve_shader_locations(
                     && u_point_color >= 0
                     && u_point_light_count >= 0
                     && a_normal >= 0))
-            && (!skinned || (u_bone >= 0 && a_joints >= 0 && a_weights >= 0));
+            && (matches!(
+                flags.skinning,
+                SkinningMode::None | SkinningMode::DualQuaternion
+            ) || (u_bone >= 0 && a_joints >= 0 && a_weights >= 0))
+            && (!matches!(flags.skinning, SkinningMode::DualQuaternion)
+                || (u_bone_real >= 0 && u_bone_dual >= 0 && a_joints >= 0 && a_weights >= 0));
         if !valid {
             (api.delete_program)(program);
             return Err(format!(
@@ -866,9 +939,561 @@ fn resolve_shader_locations(
             a_uv,
             a_normal,
             u_bone,
+            u_bone_real,
+            u_bone_dual,
             a_joints,
             a_weights,
         })
+    }
+}
+
+/// Maximum number of compiled custom shader programs kept in the renderer cache.
+pub const MAX_CACHED_PROGRAMS: usize = 64;
+
+/// Counters describing the custom shader program cache.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ShaderCacheStats {
+    /// Cache lookups that reused an already compiled program.
+    pub hits: u64,
+    /// Cache lookups that required compiling a new program.
+    pub misses: u64,
+    /// Programs evicted to stay within [`MAX_CACHED_PROGRAMS`].
+    pub evictions: u64,
+    /// Programs currently held in the cache.
+    pub live: usize,
+}
+
+/// Result of a successful [`GlRenderer::reload_custom_shader`] call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReloadOutcome {
+    /// The supplied source is already active for this shader name; nothing changed.
+    Unchanged,
+    /// A different source was compiled and installed; the previous program was released.
+    Reloaded,
+}
+
+/// A compiled custom shader program with uniform locations resolved from its reflection.
+struct CustomShaderProgram {
+    /// GL program handle.
+    program: u32,
+    /// Source name.
+    name: String,
+    /// Uniform name -> location; a missing name or a negative location means the
+    /// uniform is not active in the program. Missing uniforms are cached as `-1`.
+    uniform_locations: BTreeMap<String, c_int>,
+}
+
+/// A cached compiled custom program with its deterministic LRU timestamp.
+struct CachedCustomProgram {
+    program: CustomShaderProgram,
+    last_used: u64,
+}
+
+/// Insertion plan computed before compiling a program so failed compiles do not mutate
+/// cache state and capacity eviction is deterministic.
+#[derive(Default)]
+struct CustomCachePlan {
+    /// Entry replaced by the incoming source when its program becomes unreferenced.
+    replaced_key: Option<ShaderCacheKey>,
+    /// Least-recently-used unreferenced entries to evict for capacity.
+    evicted_keys: Vec<ShaderCacheKey>,
+}
+
+/// Pure cache and reference state for custom shader programs and materials.
+///
+/// This state machine never calls GL directly. Operations return the GL program
+/// handles that must be deleted by the renderer, which keeps every deletion explicit
+/// and makes the cache, eviction, reload, and drop cleanup testable without a GL
+/// context.
+struct CustomShaderState {
+    limit: usize,
+    entries: BTreeMap<ShaderCacheKey, CachedCustomProgram>,
+    shader_names: BTreeMap<String, ShaderCacheKey>,
+    material_names: BTreeMap<ResourceHandle, String>,
+    stats: ShaderCacheStats,
+    tick: u64,
+}
+
+impl CustomShaderState {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: BTreeMap::new(),
+            shader_names: BTreeMap::new(),
+            material_names: BTreeMap::new(),
+            stats: ShaderCacheStats::default(),
+            tick: 0,
+        }
+    }
+
+    fn stats(&self) -> ShaderCacheStats {
+        let mut stats = self.stats;
+        stats.live = self.entries.len();
+        stats
+    }
+
+    fn contains_shader(&self, name: &str) -> bool {
+        self.shader_names.contains_key(name)
+    }
+
+    fn shader_key(&self, name: &str) -> Option<ShaderCacheKey> {
+        self.shader_names.get(name).copied()
+    }
+
+    fn refresh_live(&mut self) {
+        self.stats.live = self.entries.len();
+    }
+
+    fn touch(&mut self, key: ShaderCacheKey) {
+        self.tick = self.tick.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = self.tick;
+        }
+    }
+
+    fn lookup(&mut self, key: ShaderCacheKey) -> bool {
+        if self.entries.contains_key(&key) {
+            self.stats.hits = self.stats.hits.saturating_add(1);
+            self.touch(key);
+            true
+        } else {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            false
+        }
+    }
+
+    fn key_used_by_other_name(&self, key: ShaderCacheKey, excluded_name: Option<&str>) -> bool {
+        self.shader_names.iter().any(|(name, mapped)| {
+            *mapped == key && excluded_name.map_or(true, |excluded| name != excluded)
+        })
+    }
+
+    fn plan_insertion(
+        &self,
+        incoming: ShaderCacheKey,
+        replaced_name: Option<(&str, ShaderCacheKey)>,
+    ) -> Result<CustomCachePlan, String> {
+        if self.entries.contains_key(&incoming) {
+            return Ok(CustomCachePlan::default());
+        }
+        if self.limit == 0 {
+            return Err("custom shader program cache limit is zero".to_string());
+        }
+        let replaced_freed = match replaced_name {
+            Some((name, old_key)) => !self.key_used_by_other_name(old_key, Some(name)),
+            None => false,
+        };
+        let replaced_key = match (replaced_name, replaced_freed) {
+            (Some((_, old_key)), true) => Some(old_key),
+            _ => None,
+        };
+        let base_len = self
+            .entries
+            .len()
+            .saturating_sub(usize::from(replaced_freed));
+        let needed = (base_len + 1).saturating_sub(self.limit);
+        let excluded_name = replaced_name.map(|(name, _)| name);
+        let mut candidates: Vec<(u64, ShaderCacheKey)> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| {
+                if replaced_key == Some(**key) {
+                    return false;
+                }
+                !self.key_used_by_other_name(**key, excluded_name)
+            })
+            .map(|(key, entry)| (entry.last_used, *key))
+            .collect();
+        candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        if candidates.len() < needed {
+            return Err(format!(
+                "custom shader program cache is full: {needed} slot(s) required but no \
+                 unreferenced programs can be evicted (limit {})",
+                self.limit
+            ));
+        }
+        Ok(CustomCachePlan {
+            replaced_key,
+            evicted_keys: candidates
+                .into_iter()
+                .take(needed)
+                .map(|(_, key)| key)
+                .collect(),
+        })
+    }
+
+    fn register_program(
+        &mut self,
+        name: &str,
+        key: ShaderCacheKey,
+        program: CustomShaderProgram,
+        plan: CustomCachePlan,
+    ) -> Vec<u32> {
+        let mut deletes = Vec::new();
+        if let Some(replaced_key) = plan.replaced_key {
+            if let Some(entry) = self.entries.remove(&replaced_key) {
+                deletes.push(entry.program.program);
+            }
+        }
+        for evicted_key in plan.evicted_keys {
+            if let Some(entry) = self.entries.remove(&evicted_key) {
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+                deletes.push(entry.program.program);
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        let last_used = self.tick;
+        if let Some(previous) = self
+            .entries
+            .insert(key, CachedCustomProgram { program, last_used })
+        {
+            // Defensive: never leak a program if an entry already existed under `key`.
+            deletes.push(previous.program.program);
+        }
+        self.shader_names.insert(name.to_owned(), key);
+        self.refresh_live();
+        deletes
+    }
+
+    fn remap_existing(&mut self, name: &str, new_key: ShaderCacheKey) -> Vec<u32> {
+        let previous_key = self.shader_names.insert(name.to_owned(), new_key);
+        self.touch(new_key);
+        let mut deletes = Vec::new();
+        if let Some(old_key) = previous_key {
+            if old_key != new_key && !self.key_used_by_other_name(old_key, None) {
+                if let Some(entry) = self.entries.remove(&old_key) {
+                    deletes.push(entry.program.program);
+                }
+            }
+        }
+        self.refresh_live();
+        deletes
+    }
+
+    fn load_named<F>(
+        &mut self,
+        name: &str,
+        key: ShaderCacheKey,
+        compile: F,
+    ) -> Result<Vec<u32>, String>
+    where
+        F: FnOnce() -> Result<CustomShaderProgram, String>,
+    {
+        if self.shader_names.contains_key(name) {
+            return Err(format!("custom shader '{name}' is already loaded"));
+        }
+        if self.lookup(key) {
+            self.shader_names.insert(name.to_owned(), key);
+            self.refresh_live();
+            return Ok(Vec::new());
+        }
+        let plan = self.plan_insertion(key, None)?;
+        let program = compile()?;
+        Ok(self.register_program(name, key, program, plan))
+    }
+
+    fn reload_named<F>(
+        &mut self,
+        name: &str,
+        new_key: ShaderCacheKey,
+        compile: F,
+    ) -> Result<(ReloadOutcome, Vec<u32>), String>
+    where
+        F: FnOnce() -> Result<CustomShaderProgram, String>,
+    {
+        let Some(&old_key) = self.shader_names.get(name) else {
+            return Err(format!("custom shader '{name}' is not loaded"));
+        };
+        if old_key == new_key {
+            return Ok((ReloadOutcome::Unchanged, Vec::new()));
+        }
+        if self.lookup(new_key) {
+            let deletes = self.remap_existing(name, new_key);
+            return Ok((ReloadOutcome::Reloaded, deletes));
+        }
+        let plan = self.plan_insertion(new_key, Some((name, old_key)))?;
+        let program = compile()?;
+        let deletes = self.register_program(name, new_key, program, plan);
+        Ok((ReloadOutcome::Reloaded, deletes))
+    }
+
+    fn upload_material<C, I, A>(
+        &mut self,
+        handle: ResourceHandle,
+        name: &str,
+        key: Option<ShaderCacheKey>,
+        compile: C,
+        install: I,
+        abort_new: A,
+    ) -> Result<Vec<u32>, String>
+    where
+        C: FnOnce() -> Result<CustomShaderProgram, String>,
+        I: FnOnce(&CustomShaderProgram) -> Result<(), String>,
+        A: FnOnce(u32),
+    {
+        if self.material_names.contains_key(&handle) {
+            return Err("material handle is already uploaded".to_string());
+        }
+        if let Some(existing_key) = self.shader_names.get(name).copied() {
+            let result = match self.entries.get(&existing_key) {
+                Some(entry) => install(&entry.program),
+                None => Err(format!("custom shader '{name}' is not loaded")),
+            };
+            result?;
+            self.material_names.insert(handle, name.to_owned());
+            self.refresh_live();
+            return Ok(Vec::new());
+        }
+        let Some(key) = key else {
+            return Err(format!("custom shader '{name}' is missing a cache key"));
+        };
+        if self.lookup(key) {
+            let result = match self.entries.get(&key) {
+                Some(entry) => install(&entry.program),
+                None => Err(format!("custom shader '{name}' is not loaded")),
+            };
+            result?;
+            self.shader_names.insert(name.to_owned(), key);
+            self.material_names.insert(handle, name.to_owned());
+            self.refresh_live();
+            return Ok(Vec::new());
+        }
+        let plan = self.plan_insertion(key, None)?;
+        let program = compile()?;
+        if let Err(error) = install(&program) {
+            abort_new(program.program);
+            return Err(error);
+        }
+        let deletes = self.register_program(name, key, program, plan);
+        self.material_names.insert(handle, name.to_owned());
+        Ok(deletes)
+    }
+
+    /// Return all GL program handles for deletion and clear every custom shader and
+    /// custom material reference. Used by drop/release-all cleanup.
+    fn clear(&mut self) -> Vec<u32> {
+        let handles: Vec<u32> = self
+            .entries
+            .values()
+            .map(|entry| entry.program.program)
+            .collect();
+        self.entries.clear();
+        self.shader_names.clear();
+        self.material_names.clear();
+        self.tick = 0;
+        self.stats = ShaderCacheStats::default();
+        handles
+    }
+}
+
+/// The GL uniform setter action for a material parameter value.
+enum CustomUniformAction {
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+    Int(i32),
+    Bool(bool),
+    Mat4([f32; 16]),
+}
+
+/// Map a [`MaterialValue`] to the uniform setter action for custom shader programs.
+///
+/// Kinds without a matching shader API entry point (`Float`, `Mat3`) are rejected,
+/// which keeps the install plan limited to the supported subset.
+fn custom_uniform_action(value: &MaterialValue) -> Result<CustomUniformAction, String> {
+    match value {
+        MaterialValue::Vec2(value) => Ok(CustomUniformAction::Vec2(*value)),
+        MaterialValue::Vec3(value) => Ok(CustomUniformAction::Vec3(*value)),
+        MaterialValue::Vec4(value) => Ok(CustomUniformAction::Vec4(*value)),
+        MaterialValue::Int(value) => Ok(CustomUniformAction::Int(*value)),
+        MaterialValue::Bool(value) => Ok(CustomUniformAction::Bool(*value)),
+        MaterialValue::Mat4(value) => Ok(CustomUniformAction::Mat4(*value)),
+        MaterialValue::Float(_) | MaterialValue::Mat3(_) => Err(format!(
+            "custom shader cannot install {} parameter",
+            value.kind()
+        )),
+    }
+}
+
+/// Validate a [`MaterialBindings`] plan against a compiled custom program.
+///
+/// Every bound uniform must have a location, must accept its value kind, and every
+/// texture binding must have a sampler location and a texture id for its slot.
+fn validate_custom_program_bindings(
+    program: &CustomShaderProgram,
+    bindings: &MaterialBindings,
+    texture_slot_ids: &BTreeMap<String, u32>,
+) -> Result<(), String> {
+    for binding in &bindings.uniforms {
+        let Some(&location) = program.uniform_locations.get(&binding.name) else {
+            return Err(format!(
+                "custom shader '{}' has no uniform '{}'",
+                program.name, binding.name
+            ));
+        };
+        if location < 0 {
+            return Err(format!(
+                "custom shader '{}' uniform '{}' has no location",
+                program.name, binding.name
+            ));
+        }
+        custom_uniform_action(&binding.value)?;
+    }
+    for binding in &bindings.textures {
+        let Some(&location) = program.uniform_locations.get(&binding.sampler) else {
+            return Err(format!(
+                "custom shader '{}' has no sampler uniform '{}'",
+                program.name, binding.sampler
+            ));
+        };
+        if location < 0 {
+            return Err(format!(
+                "custom shader '{}' sampler uniform '{}' has no location",
+                program.name, binding.sampler
+            ));
+        }
+        if !texture_slot_ids.contains_key(&binding.slot) {
+            return Err(format!("texture slot '{}' is not uploaded", binding.slot));
+        }
+    }
+    Ok(())
+}
+
+/// Compile an arbitrary `ShaderProgram` source and resolve every uniform location
+/// from the program's reflection.
+fn build_custom_shader_program(
+    api: &ShaderApi,
+    source: &ShaderProgram,
+) -> Result<CustomShaderProgram, String> {
+    let reflection = source
+        .reflect()
+        .map_err(|error| format!("custom shader '{}' is invalid: {error}", source.name))?;
+    let vertex = compile_shader_stage_report(api, GL_VERTEX_SHADER, &source.vertex)?;
+    let fragment = match compile_shader_stage_report(api, GL_FRAGMENT_SHADER, &source.fragment) {
+        Ok(fragment) => fragment,
+        Err(error) => {
+            // SAFETY: `vertex` was created in the current context.
+            unsafe {
+                (api.delete_shader)(vertex);
+            }
+            return Err(error);
+        }
+    };
+    // SAFETY: shader and program objects were created in the current context; every
+    // created object is deleted on both success and failure paths.
+    unsafe {
+        let program = (api.create_program)();
+        if program == 0 {
+            (api.delete_shader)(vertex);
+            (api.delete_shader)(fragment);
+            return Err("glCreateProgram returned 0".into());
+        }
+        (api.attach_shader)(program, vertex);
+        (api.attach_shader)(program, fragment);
+        (api.link_program)(program);
+        (api.delete_shader)(vertex);
+        (api.delete_shader)(fragment);
+        let mut status: c_int = 0;
+        (api.get_program_iv)(program, GL_LINK_STATUS, &mut status);
+        if status == 0 {
+            let mut log = [0_u8; 512];
+            let mut log_length: c_int = 0;
+            (api.get_program_info_log)(
+                program,
+                c_int::try_from(log.len()).unwrap_or(c_int::MAX),
+                &mut log_length,
+                log.as_mut_ptr().cast::<c_char>(),
+            );
+            let message = shader_log_message(&log, log_length);
+            (api.delete_program)(program);
+            return Err(if message.is_empty() {
+                format!("GLSL program '{}' link failed", source.name)
+            } else {
+                format!("GLSL program '{}' link failed: {message}", source.name)
+            });
+        }
+        let mut uniform_locations = BTreeMap::new();
+        for uniform in &reflection.uniform_types {
+            let mut name = uniform.name.as_bytes().to_vec();
+            name.push(0);
+            let location = (api.get_uniform_location)(program, name.as_ptr().cast());
+            uniform_locations.insert(uniform.name.clone(), location);
+        }
+        Ok(CustomShaderProgram {
+            program,
+            name: source.name.clone(),
+            uniform_locations,
+        })
+    }
+}
+
+/// Install a validated [`MaterialBindings`] plan onto a custom shader program.
+///
+/// The caller must have validated the plan with [`validate_custom_program_bindings`].
+/// This function makes the program current and then installs every uniform value
+/// and texture binding. Texture bindings bind the texture to the currently active
+/// texture unit and point the sampler uniform at unit 0.
+/// The owning GL context must be current on this thread.
+unsafe fn install_custom_material(
+    api: &ShaderApi,
+    program: &CustomShaderProgram,
+    bindings: &MaterialBindings,
+    texture_slot_ids: &BTreeMap<String, u32>,
+) -> Result<(), String> {
+    (api.use_program)(program.program);
+    for binding in &bindings.uniforms {
+        // Validated by `validate_custom_program_bindings`: the uniform exists with
+        // a nonnegative location and its value kind is installable.
+        let location = program.uniform_locations[&binding.name];
+        match custom_uniform_action(&binding.value)? {
+            CustomUniformAction::Vec2(values) => {
+                (api.uniform_2f)(location, values[0], values[1]);
+            }
+            CustomUniformAction::Vec3(values) => {
+                (api.uniform_3f)(location, values[0], values[1], values[2]);
+            }
+            CustomUniformAction::Vec4(values) => {
+                (api.uniform_4f)(location, values[0], values[1], values[2], values[3]);
+            }
+            CustomUniformAction::Int(value) => {
+                (api.uniform_1i)(location, value);
+            }
+            CustomUniformAction::Bool(value) => {
+                (api.uniform_1i)(location, i32::from(value));
+            }
+            CustomUniformAction::Mat4(values) => {
+                // `MaterialValue::Mat4` is row-major; `glUniformMatrix4fv` with
+                // `transpose = 1` uploads it correctly.
+                (api.uniform_matrix_4fv)(location, 1, 1, values.as_ptr());
+            }
+        }
+    }
+    for binding in &bindings.textures {
+        // Validated by `validate_custom_program_bindings`: the sampler exists with
+        // a nonnegative location and the slot has a texture id.
+        let location = program.uniform_locations[&binding.sampler];
+        let texture_id = texture_slot_ids[&binding.slot];
+        glBindTexture(GL_TEXTURE_2D, texture_id);
+        (api.uniform_1i)(location, 0);
+    }
+    Ok(())
+}
+
+/// Delete GL programs that were removed from the custom shader cache.
+///
+/// Each handle must belong to the current context and be removed from cache state
+/// exactly once. `glUseProgram(0)` detaches any program before deletion.
+fn delete_custom_programs(api: &ShaderApi, programs: &[u32]) {
+    if programs.is_empty() {
+        return;
+    }
+    // SAFETY: every handle belongs to the current context and was removed from the
+    // cache exactly once, so it is deleted here exactly once.
+    unsafe {
+        for &program in programs {
+            (api.use_program)(0);
+            (api.delete_program)(program);
+        }
     }
 }
 
@@ -889,6 +1514,96 @@ struct SkinnedPrograms {
     untextured: Option<GlShaderProgram>,
     textured: Option<GlShaderProgram>,
     error: Option<String>,
+}
+
+fn try_skinned_dq_program(
+    api: &ShaderApi,
+    textured: bool,
+    flags: ShaderVariantFlags,
+) -> Result<GlShaderProgram, String> {
+    let mut errors = String::new();
+    for version in [
+        SkinnedShaderGlslVersion::Glsl120,
+        SkinnedShaderGlslVersion::Glsl330,
+    ] {
+        let source = standard_material_shader_skinned_dq_lit(textured, version);
+        match build_shader_program_report_inner(api, &source, flags) {
+            Ok(program) => return Ok(program),
+            Err(error) => {
+                if !errors.is_empty() {
+                    errors.push_str("; ");
+                }
+                errors.push_str(&error);
+            }
+        }
+    }
+    Err(if errors.is_empty() {
+        if textured {
+            "skinned DQ textured shader compilation failed".to_string()
+        } else {
+            "skinned DQ shader compilation failed".to_string()
+        }
+    } else {
+        errors
+    })
+}
+
+fn load_skinned_dq_programs(api: &ShaderApi, available_components: c_int) -> SkinnedPrograms {
+    // DQ palette: 2 vec4 uniforms per joint = 8 components/joint.
+    let required_components = c_int::try_from(
+        SKINNED_MAX_JOINTS
+            .saturating_mul(8)
+            .saturating_add(SKINNED_UNIFORM_RESERVED_COMPONENTS),
+    )
+    .unwrap_or(c_int::MAX);
+    if available_components < required_components {
+        return SkinnedPrograms {
+            untextured: None,
+            textured: None,
+            error: Some(format!(
+                "skinned DQ shader pipeline requires {required_components} vertex uniform \
+                 components for a {SKINNED_MAX_JOINTS}-joint DQ palette but \
+                 GL_MAX_VERTEX_UNIFORM_COMPONENTS is {available_components}"
+            )),
+        };
+    }
+    let untextured_flags = ShaderVariantFlags {
+        textured: false,
+        shading: ShadingMode::Lit,
+        skinning: SkinningMode::DualQuaternion,
+    };
+    let untextured_program = match try_skinned_dq_program(api, false, untextured_flags) {
+        Ok(program) => program,
+        Err(error) => {
+            return SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            }
+        }
+    };
+    let textured_flags = ShaderVariantFlags {
+        textured: true,
+        shading: ShadingMode::Lit,
+        skinning: SkinningMode::DualQuaternion,
+    };
+    match try_skinned_dq_program(api, true, textured_flags) {
+        Ok(textured) => SkinnedPrograms {
+            untextured: Some(untextured_program),
+            textured: Some(textured),
+            error: None,
+        },
+        Err(error) => {
+            unsafe {
+                (api.delete_program)(untextured_program.program);
+            }
+            SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            }
+        }
+    }
 }
 
 fn load_skinned_programs(api: &ShaderApi, available_components: c_int) -> SkinnedPrograms {
@@ -1004,6 +1719,7 @@ impl ShaderState {
         )
         .ok();
         let skinned = load_skinned_programs(&api, vertex_uniform_component_limit());
+        let skinned_dq = load_skinned_dq_programs(&api, vertex_uniform_component_limit());
         let particle_untextured =
             build_particle_shader_program_report(&api, &particle_billboard_shader(false), false)
                 .ok();
@@ -1018,6 +1734,9 @@ impl ShaderState {
             skinned_untextured: skinned.untextured,
             skinned_textured: skinned.textured,
             skinned_error: skinned.error,
+            skinned_dq_untextured: skinned_dq.untextured,
+            skinned_dq_textured: skinned_dq.textured,
+            skinned_dq_error: skinned_dq.error,
             particle_untextured,
             particle_textured,
         })
@@ -1041,6 +1760,12 @@ impl ShaderState {
                 (self.api.delete_program)(program.program);
             }
             if let Some(program) = self.skinned_textured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.skinned_dq_untextured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.skinned_dq_textured.as_ref() {
                 (self.api.delete_program)(program.program);
             }
             if let Some(program) = self.particle_untextured.as_ref() {
@@ -1345,6 +2070,76 @@ struct GlScissor {
 /// viewport exactly like the software reference renderer in `crate::ui_render`.
 /// Returns `None` when the effective rectangle is empty or cannot be represented
 /// in OpenGL's signed integer coordinates.
+/// Scaled variant: UI vertices are authored in logical viewport coordinates (for example
+/// 1920x1080 HUD space) but drawn into a physical framebuffer (for example 2560x1440
+/// fullscreen). Clip rectangles must be scaled to physical pixels before glScissor.
+///
+/// Returns `None` for zero logical/physical dimensions, empty or non-finite rectangles,
+/// rectangles completely outside the framebuffer, or coordinates that do not fit the
+/// signed 32-bit range of `glScissor`.
+fn ui_scissor_rect_scaled(
+    clip: ClipRect,
+    logical: [u32; 2],
+    physical: [u32; 2],
+) -> Option<GlScissor> {
+    if logical[0] == 0 || logical[1] == 0 || physical[0] == 0 || physical[1] == 0 {
+        return None;
+    }
+    let rect = clip.rect();
+    if !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+        || rect.max.x <= rect.min.x
+        || rect.max.y <= rect.min.y
+    {
+        return None;
+    }
+    let width = f64::from(physical[0]);
+    let height = f64::from(physical[1]);
+    let logical_width = f64::from(logical[0]);
+    let logical_height = f64::from(logical[1]);
+    // Multiply before dividing so integer-ratio scaling (1920->2560) stays exact in
+    // f64 instead of rounding through a precomputed repeating-binary scale factor.
+    let x0 = (f64::from(rect.min.x) * width / logical_width)
+        .floor()
+        .clamp(0.0, width);
+    let x1 = (f64::from(rect.max.x) * width / logical_width)
+        .ceil()
+        .clamp(0.0, width);
+    let y0 = (f64::from(rect.min.y) * height / logical_height)
+        .floor()
+        .clamp(0.0, height);
+    let y1 = (f64::from(rect.max.y) * height / logical_height)
+        .ceil()
+        .clamp(0.0, height);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let x0 = x0 as u32;
+    let x1 = x1 as u32;
+    let y1 = y1 as u32;
+    let flipped_y = physical[1].checked_sub(y1)?;
+    Some(GlScissor {
+        x: i32::try_from(x0).ok()?,
+        y: i32::try_from(flipped_y).ok()?,
+        width: i32::try_from(x1.checked_sub(x0)?).ok()?,
+        height: i32::try_from(y1.checked_sub(y0 as u32)?).ok()?,
+    })
+}
+/// Physical framebuffer viewport used for UI scaling and scissor clipping.
+///
+/// Before `begin_frame` records a real framebuffer size the renderer viewport stays
+/// `[0, 0]`, in which case the logical UI viewport is used unchanged (scale 1:1).
+fn ui_physical_viewport(renderer_viewport: [u32; 2], logical_viewport: [u32; 2]) -> [u32; 2] {
+    if renderer_viewport[0] != 0 && renderer_viewport[1] != 0 {
+        renderer_viewport
+    } else {
+        logical_viewport
+    }
+}
+
+#[cfg(test)]
 fn ui_scissor_rect(clip: ClipRect, viewport: [u32; 2]) -> Option<GlScissor> {
     if viewport[0] == 0 || viewport[1] == 0 {
         return None;
@@ -1599,20 +2394,30 @@ fn ui_atlas_texture(
     Ok(id)
 }
 
-fn draw_ui_batch(
-    batch: &UiBatch,
-    atlases: &BTreeMap<u32, TextureAsset>,
+struct UiBatchDrawContext<'a> {
+    atlases: &'a BTreeMap<u32, TextureAsset>,
     viewport: [u32; 2],
+    physical_viewport: [u32; 2],
     api: ShaderApi,
     program: UiShaderProgram,
+}
+
+fn draw_ui_batch(
+    batch: &UiBatch,
+    context: &UiBatchDrawContext<'_>,
     cleanup: &mut UiDrawCleanup,
     atlas_textures: &mut BTreeMap<u32, u32>,
 ) -> Result<(), String> {
+    let atlases = context.atlases;
+    let viewport = context.viewport;
+    let physical_viewport = context.physical_viewport;
+    let api = context.api;
+    let program = context.program;
     if !ui_batch_has_draw(batch) {
         return Ok(());
     }
     let scissor = match batch.scissor {
-        Some(clip) => match ui_scissor_rect(clip, viewport) {
+        Some(clip) => match ui_scissor_rect_scaled(clip, viewport, physical_viewport) {
             Some(rect) => Some(rect),
             None => return Ok(()),
         },
@@ -1693,6 +2498,7 @@ fn render_ui_batches(
     list: &UiDrawList,
     atlases: &BTreeMap<u32, TextureAsset>,
     viewport: [u32; 2],
+    physical_viewport: [u32; 2],
     api: ShaderApi,
     program: UiShaderProgram,
 ) -> Result<(), String> {
@@ -1717,16 +2523,15 @@ fn render_ui_batches(
         (api.enable_vertex_attrib_array)(program.a_color as u32);
     }
     let mut atlas_textures = BTreeMap::new();
+    let context = UiBatchDrawContext {
+        atlases,
+        viewport,
+        physical_viewport,
+        api,
+        program,
+    };
     for batch in &list.batches {
-        draw_ui_batch(
-            batch,
-            atlases,
-            viewport,
-            api,
-            program,
-            &mut cleanup,
-            &mut atlas_textures,
-        )?;
+        draw_ui_batch(batch, &context, &mut cleanup, &mut atlas_textures)?;
     }
     Ok(())
 }
@@ -1748,9 +2553,14 @@ struct SkinnedMeshData {
 }
 
 /// Column-major joint palette matrices (`16 * joint_count` floats) and fixed joint count.
+///
+/// Also stores a packed dual-quaternion palette (`real/dual` vec4 per joint) so the
+/// renderer can use the DQ GPU path when available and fall back to matrix skinning.
 #[derive(Debug)]
 struct PaletteData {
     matrices: Vec<f32>,
+    dq_real: Vec<f32>,
+    dq_dual: Vec<f32>,
     joint_count: usize,
 }
 
@@ -1869,6 +2679,70 @@ fn write_palette_matrices(palette: &[Motor], out: &mut [f32]) -> Result<(), Stri
     Ok(())
 }
 
+fn palette_motor_to_dq(palette: &[Motor]) -> Result<(Vec<f32>, Vec<f32>), String> {
+    if palette.is_empty() || palette.len() > SKINNED_MAX_JOINTS {
+        return Err(format!(
+            "skinned palette joint count {} must be in 1..={SKINNED_MAX_JOINTS}",
+            palette.len()
+        ));
+    }
+    let mut real = Vec::with_capacity(palette.len().saturating_mul(4));
+    let mut dual = Vec::with_capacity(palette.len().saturating_mul(4));
+    for (index, motor) in palette.iter().enumerate() {
+        let packed = crate::skinning::pack_motor_dual_quaternion(motor).map_err(|error| {
+            format!("skinned palette joint {index} cannot be packed as DQ: {error}")
+        })?;
+        real.extend_from_slice(&packed.real);
+        dual.extend_from_slice(&packed.dual);
+    }
+    Ok((real, dual))
+}
+
+fn write_palette_dq(
+    palette: &[Motor],
+    out_real: &mut [f32],
+    out_dual: &mut [f32],
+) -> Result<(), String> {
+    if palette.is_empty() || palette.len() > SKINNED_MAX_JOINTS {
+        return Err(format!(
+            "skinned palette joint count {} must be in 1..={SKINNED_MAX_JOINTS}",
+            palette.len()
+        ));
+    }
+    let expected = palette
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| "skinned DQ palette float count overflows usize".to_string())?;
+    if out_real.len() != expected || out_dual.len() != expected {
+        return Err(format!(
+            "skinned DQ palette buffers hold {}/{} floats but {} joints require {expected}",
+            out_real.len(),
+            out_dual.len(),
+            palette.len()
+        ));
+    }
+    let mut staged_real = [0.0_f32; SKINNED_MAX_JOINTS * 4];
+    let mut staged_dual = [0.0_f32; SKINNED_MAX_JOINTS * 4];
+    for (index, motor) in palette.iter().enumerate() {
+        let packed = crate::skinning::pack_motor_dual_quaternion(motor).map_err(|error| {
+            format!("skinned palette joint {index} cannot be packed as DQ: {error}")
+        })?;
+        let start = index.saturating_mul(4);
+        let end = start + 4;
+        staged_real
+            .get_mut(start..end)
+            .ok_or_else(|| "skinned DQ palette joint index exceeds staging buffer".to_string())?
+            .copy_from_slice(&packed.real);
+        staged_dual
+            .get_mut(start..end)
+            .ok_or_else(|| "skinned DQ palette joint index exceeds staging buffer".to_string())?
+            .copy_from_slice(&packed.dual);
+    }
+    out_real.copy_from_slice(&staged_real[..expected]);
+    out_dual.copy_from_slice(&staged_dual[..expected]);
+    Ok(())
+}
+
 /// Packed point-light uniforms for the GLSL 120 lit/skinned programs.
 ///
 /// `positions[i]` is `[x, y, z, range]` and `colors[i]` is `[r, g, b, 1.0]` for
@@ -1933,6 +2807,7 @@ pub struct GlRenderer {
     bound_target: Option<ResourceHandle>,
     fbo: Option<FboApi>,
     shaders: Option<ShaderState>,
+    custom_shaders: CustomShaderState,
     backend_info: String,
     ui_shader: UiShaderState,
     reflection_program: Option<GlPlanarReflectionProgram>,
@@ -1949,6 +2824,7 @@ impl Default for GlRenderer {
 }
 
 impl GlRenderer {
+    /// Create a GL renderer for the current context with deterministic shader fallback state.
     pub fn new() -> Self {
         // The platform adapters make the context current before constructing the renderer.
         let (shaders, shader_status) = match ShaderState::load_report() {
@@ -1984,7 +2860,9 @@ impl GlRenderer {
             glGetError();
         }
         Self {
-            viewport: [1, 1],
+            // `[0, 0]` means no frame has established a physical framebuffer size yet;
+            // callers fall back to their logical viewport until `begin_frame` runs.
+            viewport: [0, 0],
             meshes: BTreeMap::new(),
             skinned_meshes: BTreeMap::new(),
             palettes: BTreeMap::new(),
@@ -1995,6 +2873,7 @@ impl GlRenderer {
             bound_target: None,
             fbo,
             shaders,
+            custom_shaders: CustomShaderState::new(MAX_CACHED_PROGRAMS),
             backend_info,
             ui_shader: UiShaderState::Unloaded,
             reflection_program: None,
@@ -2244,6 +3123,134 @@ impl GlRenderer {
         Err(format!("unknown texture/render target handle {handle:?}"))
     }
 
+    /// Return cache counters for custom shader programs.
+    pub fn custom_shader_cache_stats(&self) -> ShaderCacheStats {
+        self.custom_shaders.stats()
+    }
+
+    /// Load a custom `ShaderProgram` source into the renderer.
+    ///
+    /// The program is compiled and linked, and its uniform locations are resolved
+    /// from the program's reflection. Programs are cached by source key and reused
+    /// across names/materials. Loading fails without partial mutation when the GL
+    /// shader pipeline is unavailable, the source is invalid, the source name is
+    /// already loaded, or the cache is full of referenced programs.
+    pub fn load_custom_shader(&mut self, source: ShaderProgram) -> Result<(), String> {
+        if self.shaders.is_none() {
+            return Err("custom shaders require the GL shader pipeline".to_string());
+        }
+        if self.custom_shaders.contains_shader(&source.name) {
+            return Err(format!("custom shader '{}' is already loaded", source.name));
+        }
+        let api = match &self.shaders {
+            Some(state) => state.api,
+            None => return Err("custom shaders require the GL shader pipeline".to_string()),
+        };
+        let key = source
+            .cache_key()
+            .map_err(|error| format!("custom shader '{}' is invalid: {error}", source.name))?;
+        let deletes = self.custom_shaders.load_named(&source.name, key, || {
+            build_custom_shader_program(&api, &source)
+        })?;
+        delete_custom_programs(&api, &deletes);
+        Ok(())
+    }
+
+    /// Hot-reload a previously loaded custom shader source by name.
+    ///
+    /// If the source key is unchanged this is an idempotent no-op returning
+    /// [`ReloadOutcome::Unchanged`]. Otherwise the new program is compiled and
+    /// linked before any state changes; a compile/link error leaves the previous
+    /// program loaded and working and returns a typed error. On success the name
+    /// points at the new program and the previous program is deleted with
+    /// `glDeleteProgram` once no other loaded shader name references it.
+    pub fn reload_custom_shader(&mut self, source: ShaderProgram) -> Result<ReloadOutcome, String> {
+        if self.shaders.is_none() {
+            return Err("custom shaders require the GL shader pipeline".to_string());
+        }
+        if !self.custom_shaders.contains_shader(&source.name) {
+            return Err(format!("custom shader '{}' is not loaded", source.name));
+        }
+        let api = match &self.shaders {
+            Some(state) => state.api,
+            None => return Err("custom shaders require the GL shader pipeline".to_string()),
+        };
+        let key = source
+            .cache_key()
+            .map_err(|error| format!("custom shader '{}' is invalid: {error}", source.name))?;
+        let (outcome, deletes) = self.custom_shaders.reload_named(&source.name, key, || {
+            build_custom_shader_program(&api, &source)
+        })?;
+        delete_custom_programs(&api, &deletes);
+        Ok(outcome)
+    }
+
+    /// Upload a [`MaterialDesc`] bound to a custom shader source.
+    ///
+    /// The source is validated and reflected, the material is resolved into a
+    /// [`MaterialBindings`] plan via [`resolve_material_bindings`], the custom
+    /// program is loaded or reused from the cache, the plan is validated against
+    /// the compiled program (uniform locations, supported value kinds, texture
+    /// slots) and then installed. The handle is recorded only after validation
+    /// and installation succeed; failures release any newly compiled program and
+    /// leave no partially loaded shader or material behind. When the GL shader
+    /// pipeline is unavailable, this returns an error and the caller must fall
+    /// back to the standard `Material` path.
+    pub fn upload_custom_material(
+        &mut self,
+        handle: ResourceHandle,
+        source: ShaderProgram,
+        material: MaterialDesc,
+        texture_slot_ids: &BTreeMap<String, u32>,
+    ) -> Result<(), String> {
+        if self.shaders.is_none() {
+            return Err("custom materials require the GL shader pipeline".to_string());
+        }
+        if self.custom_shaders.material_names.contains_key(&handle) {
+            return Err("material handle is already uploaded".to_string());
+        }
+        // Validate the source and resolve the material against its reflection.
+        let reflection = source
+            .reflect()
+            .map_err(|error| format!("custom shader '{}' is invalid: {error}", source.name))?;
+        let bindings =
+            resolve_material_bindings(&reflection, &material).map_err(|error| error.to_string())?;
+        let api = match &self.shaders {
+            Some(state) => state.api,
+            None => return Err("custom materials require the GL shader pipeline".to_string()),
+        };
+        let key =
+            if self.custom_shaders.shader_key(&source.name).is_some() {
+                None
+            } else {
+                Some(source.cache_key().map_err(|error| {
+                    format!("custom shader '{}' is invalid: {error}", source.name)
+                })?)
+            };
+        let deletes = self.custom_shaders.upload_material(
+            handle,
+            &source.name,
+            key,
+            || build_custom_shader_program(&api, &source),
+            |program| {
+                validate_custom_program_bindings(program, &bindings, texture_slot_ids)?;
+                // SAFETY: the plan was validated and the GL context is current on
+                // this thread.
+                unsafe { install_custom_material(&api, program, &bindings, texture_slot_ids) }
+            },
+            |program_id| {
+                // SAFETY: the freshly compiled program was never stored or shared, and
+                // the GL context is current on this thread.
+                unsafe {
+                    (api.use_program)(0);
+                    (api.delete_program)(program_id);
+                }
+            },
+        )?;
+        delete_custom_programs(&api, &deletes);
+        Ok(())
+    }
+
     fn bind_default_target(&mut self) {
         if let Some(fbo) = self.fbo {
             // SAFETY: the owning platform context is current on this thread.
@@ -2309,6 +3316,7 @@ impl GlRenderer {
 
     /// Delete remaining GPU objects while the owning context is still current.
     pub fn delete_textures_for_drop(&mut self) {
+        let shader_api = self.shaders.as_ref().map(|state| state.api);
         if let Some(shaders) = self.shaders.take() {
             shaders.destroy();
         }
@@ -2332,6 +3340,19 @@ impl GlRenderer {
             }
         }
         self.reflection_program_error = None;
+        let custom_programs = self.custom_shaders.clear();
+        if !custom_programs.is_empty() {
+            if let Some(api) = shader_api.or_else(ShaderApi::load) {
+                // SAFETY: every custom program handle belongs to the current context
+                // and is removed from the cache before deletion, so it is deleted once.
+                unsafe {
+                    for program in custom_programs {
+                        (api.use_program)(0);
+                        (api.delete_program)(program);
+                    }
+                }
+            }
+        }
         if let Some(fbo) = self.fbo {
             // SAFETY: the current context owns these objects; unbind before deletion.
             unsafe {
@@ -2367,14 +3388,22 @@ impl Renderer for GlRenderer {
         Some(self.backend_info.clone())
     }
 
+    fn framebuffer_size(&self) -> [u32; 2] {
+        self.viewport
+    }
+
     fn begin_frame(&mut self, viewport: [u32; 2]) -> Result<(), String> {
         if viewport[0] == 0 || viewport[1] == 0 {
             return Err("viewport dimensions must be nonzero".into());
+        }
+        if c_int::try_from(viewport[0]).is_err() || c_int::try_from(viewport[1]).is_err() {
+            return Err("viewport dimensions are too large".into());
         }
         self.viewport = viewport;
         self.bind_default_target();
         // SAFETY: the owning platform context is current for this thread.
         unsafe {
+            glDisable(GL_SCISSOR_TEST);
             glViewport(0, 0, viewport[0] as c_int, viewport[1] as c_int);
             glMatrixMode(GL_PROJECTION);
             glLoadMatrixf(self.projection.as_ptr());
@@ -2567,15 +3596,31 @@ impl Renderer for GlRenderer {
                             .shaders
                             .as_ref()
                             .ok_or_else(|| "shader pipeline is unavailable".to_string())?;
-                        let program = if texture.is_some() {
+                        let dq_program = if texture.is_some() {
+                            shaders.skinned_dq_textured.as_ref()
+                        } else {
+                            shaders.skinned_dq_untextured.as_ref()
+                        };
+                        let matrix_program = if texture.is_some() {
                             shaders.skinned_textured.as_ref()
                         } else {
                             shaders.skinned_untextured.as_ref()
                         };
-                        let Some(program) = program else {
-                            return Err(shaders.skinned_error.clone().unwrap_or_else(|| {
-                                "skinned shader programs are unavailable".to_string()
-                            }));
+                        let (program, use_dq) = if let Some(program) = dq_program {
+                            (program, true)
+                        } else if let Some(program) = matrix_program {
+                            (program, false)
+                        } else {
+                            let dq_err = shaders.skinned_dq_error.clone();
+                            let matrix_err = shaders.skinned_error.clone();
+                            return Err(match (dq_err, matrix_err) {
+                                (Some(dq), Some(matrix)) => format!(
+                                    "skinned shader programs are unavailable (DQ: {dq}; matrix: {matrix})"
+                                ),
+                                (Some(dq), None) => dq,
+                                (None, Some(matrix)) => matrix,
+                                (None, None) => "skinned shader programs are unavailable".to_string(),
+                            });
                         };
                         let api = &shaders.api;
                         let draw_count = c_int::try_from(count)
@@ -2590,12 +3635,25 @@ impl Renderer for GlRenderer {
                             texture,
                             true,
                         );
-                        (api.uniform_matrix_4fv)(
-                            program.u_bone,
-                            joint_count,
-                            0,
-                            palette_data.matrices.as_ptr(),
-                        );
+                        if use_dq {
+                            (api.uniform_4fv)(
+                                program.u_bone_real,
+                                joint_count,
+                                palette_data.dq_real.as_ptr(),
+                            );
+                            (api.uniform_4fv)(
+                                program.u_bone_dual,
+                                joint_count,
+                                palette_data.dq_dual.as_ptr(),
+                            );
+                        } else {
+                            (api.uniform_matrix_4fv)(
+                                program.u_bone,
+                                joint_count,
+                                0,
+                                palette_data.matrices.as_ptr(),
+                            );
+                        }
                         let position_location = program.a_position as u32;
                         let normal_location = program.a_normal as u32;
                         let joints_location = program.a_joints as u32;
@@ -3040,7 +4098,8 @@ impl Renderer for GlRenderer {
             return Ok(());
         }
         let (api, program) = self.ensure_ui_shader()?;
-        render_ui_batches(list, atlases, viewport, api, program)
+        let physical = ui_physical_viewport(self.viewport, viewport);
+        render_ui_batches(list, atlases, viewport, physical, api, program)
     }
 
     fn upload_mesh(&mut self, handle: ResourceHandle, mesh: &MeshAsset) -> Result<(), String> {
@@ -3085,10 +4144,13 @@ impl Renderer for GlRenderer {
         }
         let joint_count = palette.len();
         let matrices = palette_motor_to_matrices(palette)?;
+        let (dq_real, dq_dual) = palette_motor_to_dq(palette)?;
         self.palettes.insert(
             handle,
             PaletteData {
                 matrices,
+                dq_real,
+                dq_dual,
                 joint_count,
             },
         );
@@ -3111,7 +4173,28 @@ impl Renderer for GlRenderer {
                 data.joint_count
             ));
         }
-        write_palette_matrices(palette, &mut data.matrices)
+        write_palette_matrices(palette, &mut data.matrices)?;
+        write_palette_dq(palette, &mut data.dq_real, &mut data.dq_dual)
+    }
+
+    fn update_skinned_mesh_vertices(
+        &mut self,
+        handle: ResourceHandle,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> Result<(), String> {
+        let data = self
+            .skinned_meshes
+            .get_mut(&handle)
+            .ok_or_else(|| format!("unknown skinned mesh handle {handle:?}"))?;
+        let vertex_count = data.positions.len() / 3;
+        update_skinned_mesh_vertex_buffers(
+            vertex_count,
+            &mut data.positions,
+            &mut data.normals,
+            positions,
+            normals,
+        )
     }
 
     fn upload_texture(
@@ -3148,6 +4231,8 @@ impl Renderer for GlRenderer {
                 return Err("glGenTextures failed".into());
             }
             glBindTexture(GL_TEXTURE_2D, id);
+            // Deterministic nearest-neighbour sampling matches the software/headless
+            // renderer and the baseline texture contract.
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glTexImage2D(
@@ -3326,6 +4411,9 @@ impl Renderer for GlRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::material::{MaterialBindings, MaterialTextureBinding, MaterialUniformBinding};
+    use crate::resource::ResourceArena;
+    use crate::shader::ShaderUniformKind;
     use crate::ui_core::{Rect, Vec2};
 
     fn clip(x0: f32, y0: f32, x1: f32, y1: f32) -> ClipRect {
@@ -3407,6 +4495,138 @@ mod tests {
         );
         assert_eq!(ui_scissor_rect(clip(0.0, 0.0, 4.0, 4.0), [0, 4]), None);
         assert_eq!(ui_scissor_rect(clip(0.0, 0.0, 4.0, 4.0), [4, 0]), None);
+    }
+
+    #[test]
+    fn scaled_scissor_maps_logical_1080p_to_physical_1440p() {
+        let logical = [1920, 1080];
+        let physical = [2560, 1440];
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(0.0, 0.0, 1920.0, 1080.0), logical, physical),
+            Some(GlScissor {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            })
+        );
+        // Top-left quadrant maps to top-left physical quadrant (OpenGL y is flipped).
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(0.0, 0.0, 960.0, 540.0), logical, physical),
+            Some(GlScissor {
+                x: 0,
+                y: 720,
+                width: 1280,
+                height: 720,
+            })
+        );
+        // Bottom-right quadrant maps to the bottom-right physical quadrant.
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(960.0, 540.0, 1920.0, 1080.0), logical, physical),
+            Some(GlScissor {
+                x: 1280,
+                y: 0,
+                width: 1280,
+                height: 720,
+            })
+        );
+        // Non-integer scale rounds outward (1..2 of 3 -> 1.66..3.33 -> 1..4 physical).
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(1.0, 1.0, 2.0, 2.0), [3, 3], [5, 5]),
+            Some(GlScissor {
+                x: 1,
+                y: 1,
+                width: 3,
+                height: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn scaled_scissor_clips_to_framebuffer_and_skips_outside_rectangles() {
+        let logical = [1920, 1080];
+        let physical = [2560, 1440];
+        // Oversized clip clamps to the whole physical framebuffer.
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(-100.0, -100.0, 2000.0, 1200.0), logical, physical),
+            Some(GlScissor {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            })
+        );
+        // Partially visible clip clamps right/bottom edges.
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(1000.0, 500.0, 2000.0, 1200.0), logical, physical),
+            Some(GlScissor {
+                x: 1333,
+                y: 0,
+                width: 1227,
+                height: 774,
+            })
+        );
+        // Fully outside or empty clips are skipped.
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(2000.0, 1200.0, 2100.0, 1300.0), logical, physical),
+            None
+        );
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(10.0, 10.0, 10.0, 20.0), logical, physical),
+            None
+        );
+    }
+
+    #[test]
+    fn scaled_scissor_handles_zero_huge_and_unrepresentable_values() {
+        let full = clip(0.0, 0.0, 4.0, 4.0);
+        // Zero logical or physical dimensions disable scaled drawing.
+        assert_eq!(ui_scissor_rect_scaled(full, [0, 4], [8, 8]), None);
+        assert_eq!(ui_scissor_rect_scaled(full, [4, 0], [8, 8]), None);
+        assert_eq!(ui_scissor_rect_scaled(full, [4, 4], [0, 8]), None);
+        assert_eq!(ui_scissor_rect_scaled(full, [4, 4], [8, 0]), None);
+        assert_eq!(ui_scissor_rect_scaled(full, [0, 0], [0, 0]), None);
+
+        // Huge finite clip rectangles saturate to the framebuffer.
+        let huge = clip(-f32::MAX, -f32::MAX, f32::MAX, f32::MAX);
+        assert_eq!(
+            ui_scissor_rect_scaled(huge, [1920, 1080], [2560, 1440]),
+            Some(GlScissor {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            })
+        );
+        // Huge physical targets that fit OpenGL's signed coordinates still clip cleanly.
+        assert_eq!(
+            ui_scissor_rect_scaled(
+                clip(0.0, 0.0, 1.0, 1.0),
+                [1, 1],
+                [2_000_000_000, 1_000_000_000]
+            ),
+            Some(GlScissor {
+                x: 0,
+                y: 0,
+                width: 2_000_000_000,
+                height: 1_000_000_000,
+            })
+        );
+        // Coordinates beyond i32::MAX cannot be passed to glScissor.
+        assert_eq!(
+            ui_scissor_rect_scaled(clip(0.0, 0.0, 1.0, 1.0), [1, 1], [u32::MAX, u32::MAX]),
+            None
+        );
+    }
+
+    #[test]
+    fn physical_viewport_falls_back_to_logical_until_frame_begins() {
+        assert_eq!(ui_physical_viewport([0, 0], [1920, 1080]), [1920, 1080]);
+        assert_eq!(ui_physical_viewport([0, 1440], [1920, 1080]), [1920, 1080]);
+        assert_eq!(
+            ui_physical_viewport([2560, 1440], [1920, 1080]),
+            [2560, 1440]
+        );
     }
 
     #[test]
@@ -3623,6 +4843,43 @@ mod tests {
     }
 
     #[test]
+    fn dq_palette_packing_is_deterministic_and_transactional() {
+        let valid = [
+            Motor::identity(),
+            Motor::translation(1.0, 2.0, 3.0).unwrap(),
+            Motor::rotation([0.0, 1.0, 0.0], 0.5).unwrap(),
+        ];
+        let (real, dual) = palette_motor_to_dq(&valid).unwrap();
+        assert_eq!(real.len(), valid.len() * 4);
+        assert_eq!(dual.len(), valid.len() * 4);
+        // Identity motor packs to (0,0,0,1),(0,0,0,0).
+        assert!((real[3] - 1.0).abs() < 1e-5);
+        assert!(real[0].abs() < 1e-5 && real[1].abs() < 1e-5 && real[2].abs() < 1e-5);
+        assert!(dual.iter().take(4).all(|v| v.abs() < 1e-4));
+
+        let mut out_real = vec![0.0_f32; valid.len() * 4];
+        let mut out_dual = vec![0.0_f32; valid.len() * 4];
+        write_palette_dq(&valid, &mut out_real, &mut out_dual).unwrap();
+        assert_eq!(out_real, real);
+        assert_eq!(out_dual, dual);
+
+        let before_real = out_real.clone();
+        let before_dual = out_dual.clone();
+        let huge = huge_translation_motor();
+        assert!(write_palette_dq(
+            &[Motor::identity(), huge, Motor::identity()],
+            &mut out_real,
+            &mut out_dual
+        )
+        .is_err());
+        assert_eq!(out_real, before_real);
+        assert_eq!(out_dual, before_dual);
+        assert!(write_palette_dq(&valid[..2], &mut out_real, &mut out_dual).is_err());
+        assert_eq!(out_real, before_real);
+        assert!(palette_motor_to_dq(&[]).is_err());
+    }
+
+    #[test]
     fn skinned_mesh_data_builds_flat_attributes_and_zeros_unused_slots() {
         let mesh = skinned_mesh(true);
         let weights = [
@@ -3734,5 +4991,656 @@ mod tests {
         let packed = pack_lighting(&lighting);
         assert_eq!(packed.point_light_count, MAX_RENDER_POINT_LIGHTS as c_int);
         assert_eq!(&packed.point_positions[0..4], &[9.0, 9.0, 9.0, 2.0]);
+    }
+
+    #[test]
+    fn custom_uniform_action_supports_typed_values_and_rejects_unsupported_kinds() {
+        assert!(matches!(
+            custom_uniform_action(&MaterialValue::vec2([0.0; 2]).unwrap()),
+            Ok(CustomUniformAction::Vec2(_))
+        ));
+        assert!(matches!(
+            custom_uniform_action(&MaterialValue::vec3([0.0; 3]).unwrap()),
+            Ok(CustomUniformAction::Vec3(_))
+        ));
+        assert!(matches!(
+            custom_uniform_action(&MaterialValue::vec4([0.0; 4]).unwrap()),
+            Ok(CustomUniformAction::Vec4(_))
+        ));
+        assert!(matches!(
+            custom_uniform_action(&MaterialValue::int(3)),
+            Ok(CustomUniformAction::Int(3))
+        ));
+        assert!(matches!(
+            custom_uniform_action(&MaterialValue::boolean(true)),
+            Ok(CustomUniformAction::Bool(true))
+        ));
+        assert!(matches!(
+            custom_uniform_action(&MaterialValue::mat4([0.0; 16]).unwrap()),
+            Ok(CustomUniformAction::Mat4(_))
+        ));
+        // `Float` and `Mat3` have no matching shader API entry point.
+        assert!(custom_uniform_action(&MaterialValue::float(1.0).unwrap()).is_err());
+        assert!(custom_uniform_action(&MaterialValue::mat3([0.0; 9]).unwrap()).is_err());
+    }
+
+    fn custom_program_with_locations() -> CustomShaderProgram {
+        CustomShaderProgram {
+            program: 1,
+            name: "custom".to_owned(),
+            uniform_locations: BTreeMap::new(),
+        }
+    }
+
+    fn custom_bindings(
+        uniforms: Vec<MaterialUniformBinding>,
+        textures: Vec<MaterialTextureBinding>,
+    ) -> MaterialBindings {
+        MaterialBindings { uniforms, textures }
+    }
+
+    #[test]
+    fn validate_custom_program_bindings_requires_locations_kinds_and_slots() {
+        let mut program = custom_program_with_locations();
+        program.uniform_locations.insert("u_albedo".to_owned(), 5);
+        program.uniform_locations.insert("u_texture".to_owned(), 3);
+
+        let bindings = custom_bindings(
+            vec![MaterialUniformBinding {
+                name: "u_albedo".to_owned(),
+                kind: ShaderUniformKind::Vec4,
+                value: MaterialValue::vec4([1.0; 4]).unwrap(),
+            }],
+            vec![MaterialTextureBinding {
+                sampler: "u_texture".to_owned(),
+                slot: "checker".to_owned(),
+            }],
+        );
+        // Missing texture slot.
+        let texture_slot_ids = BTreeMap::new();
+        assert!(validate_custom_program_bindings(&program, &bindings, &texture_slot_ids).is_err());
+
+        // A complete plan validates.
+        let mut texture_slot_ids = BTreeMap::new();
+        texture_slot_ids.insert("checker".to_owned(), 9);
+        assert!(validate_custom_program_bindings(&program, &bindings, &texture_slot_ids).is_ok());
+
+        // An unknown uniform name is rejected.
+        let bindings = custom_bindings(
+            vec![MaterialUniformBinding {
+                name: "u_missing".to_owned(),
+                kind: ShaderUniformKind::Vec4,
+                value: MaterialValue::vec4([1.0; 4]).unwrap(),
+            }],
+            Vec::new(),
+        );
+        assert!(validate_custom_program_bindings(&program, &bindings, &BTreeMap::new()).is_err());
+
+        // A negative location is rejected.
+        let mut program = custom_program_with_locations();
+        program.uniform_locations.insert("u_albedo".to_owned(), -1);
+        let bindings = custom_bindings(
+            vec![MaterialUniformBinding {
+                name: "u_albedo".to_owned(),
+                kind: ShaderUniformKind::Vec4,
+                value: MaterialValue::vec4([1.0; 4]).unwrap(),
+            }],
+            Vec::new(),
+        );
+        assert!(validate_custom_program_bindings(&program, &bindings, &BTreeMap::new()).is_err());
+
+        // A `Float` value has no install action.
+        let bindings = custom_bindings(
+            vec![MaterialUniformBinding {
+                name: "u_albedo".to_owned(),
+                kind: ShaderUniformKind::Float,
+                value: MaterialValue::float(1.0).unwrap(),
+            }],
+            Vec::new(),
+        );
+        assert!(validate_custom_program_bindings(&program, &bindings, &BTreeMap::new()).is_err());
+
+        // A texture binding whose sampler has no location is rejected.
+        let bindings = custom_bindings(
+            Vec::new(),
+            vec![MaterialTextureBinding {
+                sampler: "u_missing".to_owned(),
+                slot: "checker".to_owned(),
+            }],
+        );
+        assert!(validate_custom_program_bindings(&program, &bindings, &BTreeMap::new()).is_err());
+    }
+
+    fn cache_test_source(name: &str, tag: &str) -> ShaderProgram {
+        ShaderProgram::new(
+            name,
+            format!("#version 120\n// {tag}\nvoid main() {{}}"),
+            format!("#version 120\n// {tag}\nvoid main() {{}}"),
+        )
+    }
+
+    fn cache_test_key(source: &ShaderProgram) -> ShaderCacheKey {
+        source
+            .cache_key()
+            .expect("test shader source must be valid")
+    }
+
+    fn cache_test_program(id: u32, name: &str) -> CustomShaderProgram {
+        let mut uniform_locations = BTreeMap::new();
+        uniform_locations.insert("u_tint".to_owned(), 3);
+        // Missing/inactive uniforms are cached as -1.
+        uniform_locations.insert("u_inactive".to_owned(), -1);
+        CustomShaderProgram {
+            program: id,
+            name: name.to_owned(),
+            uniform_locations,
+        }
+    }
+
+    fn cache_test_handle(arena: &mut ResourceArena<()>) -> ResourceHandle {
+        arena.insert(()).expect("test resource handle")
+    }
+
+    #[test]
+    fn custom_shader_cache_reuses_programs_across_names_and_caches_locations() {
+        let mut state = CustomShaderState::new(4);
+        let source_a = cache_test_source("a", "shared");
+        let source_b = cache_test_source("b", "shared");
+        let key_a = cache_test_key(&source_a);
+        let key_b = cache_test_key(&source_b);
+        assert_eq!(key_a, key_b, "name must not affect the cache key");
+
+        let mut compiles = 0_u32;
+        let deletes = state
+            .load_named("a", key_a, || {
+                compiles += 1;
+                Ok(cache_test_program(10, "a"))
+            })
+            .expect("first load must compile");
+        assert!(deletes.is_empty());
+        assert_eq!(compiles, 1);
+        assert_eq!(
+            state.stats(),
+            ShaderCacheStats {
+                hits: 0,
+                misses: 1,
+                evictions: 0,
+                live: 1,
+            }
+        );
+
+        let deletes = state
+            .load_named("b", key_b, || {
+                compiles += 1;
+                Ok(cache_test_program(11, "b"))
+            })
+            .expect("same source under another name must reuse cache");
+        assert!(deletes.is_empty());
+        assert_eq!(compiles, 1, "repeated source must not compile again");
+        assert_eq!(state.shader_key("a"), Some(key_a));
+        assert_eq!(state.shader_key("b"), Some(key_b));
+        assert_eq!(
+            state.stats(),
+            ShaderCacheStats {
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+                live: 1,
+            }
+        );
+        let entry = state.entries.get(&key_a).expect("cached entry");
+        assert_eq!(entry.program.program, 10);
+        assert_eq!(entry.program.uniform_locations.get("u_tint"), Some(&3));
+        assert_eq!(entry.program.uniform_locations.get("u_inactive"), Some(&-1));
+
+        // Loading the same name again preserves the existing contract error.
+        let error = state
+            .load_named("a", key_a, || Ok(cache_test_program(12, "a")))
+            .expect_err("duplicate name must be rejected");
+        assert!(error.contains("already loaded"));
+        assert_eq!(compiles, 1);
+        assert!(state.material_names.is_empty());
+    }
+
+    #[test]
+    fn custom_shader_cache_evicts_lru_unreferenced_programs_deterministically() {
+        let mut state = CustomShaderState::new(2);
+        let keys = [
+            cache_test_key(&cache_test_source("p1", "one")),
+            cache_test_key(&cache_test_source("p2", "two")),
+            cache_test_key(&cache_test_source("p3", "three")),
+        ];
+        // Unreferenced entries model programs retained without a live shader name.
+        state.entries.insert(
+            keys[0],
+            CachedCustomProgram {
+                program: cache_test_program(11, "p1"),
+                last_used: 5,
+            },
+        );
+        state.entries.insert(
+            keys[1],
+            CachedCustomProgram {
+                program: cache_test_program(12, "p2"),
+                last_used: 2,
+            },
+        );
+        state.refresh_live();
+
+        // Planning must not mutate state, and eviction picks the LRU entry (p2).
+        let plan = state
+            .plan_insertion(keys[2], None)
+            .expect("one unreferenced entry can be evicted");
+        assert_eq!(plan.replaced_key, None);
+        assert_eq!(plan.evicted_keys, vec![keys[1]]);
+        assert_eq!(state.entries.len(), 2);
+        assert_eq!(state.stats().evictions, 0);
+
+        let deletes = state.register_program("p3", keys[2], cache_test_program(13, "p3"), plan);
+        assert_eq!(deletes, vec![12], "evicted program must be deleted");
+        assert!(state.entries.contains_key(&keys[0]));
+        assert!(!state.entries.contains_key(&keys[1]));
+        assert!(state.entries.contains_key(&keys[2]));
+        assert_eq!(
+            state.stats(),
+            ShaderCacheStats {
+                hits: 0,
+                misses: 0,
+                evictions: 1,
+                live: 2,
+            }
+        );
+
+        // Deterministic tie-break: equal timestamps evict the smaller key first.
+        let mut tied = CustomShaderState::new(2);
+        tied.entries.insert(
+            keys[1],
+            CachedCustomProgram {
+                program: cache_test_program(21, "p2"),
+                last_used: 7,
+            },
+        );
+        tied.entries.insert(
+            keys[0],
+            CachedCustomProgram {
+                program: cache_test_program(20, "p1"),
+                last_used: 7,
+            },
+        );
+        let plan = tied
+            .plan_insertion(keys[2], None)
+            .expect("tie plan must succeed");
+        let smaller = keys[0].min(keys[1]);
+        assert_eq!(plan.evicted_keys, vec![smaller]);
+    }
+
+    #[test]
+    fn custom_shader_cache_rejects_eviction_of_referenced_programs() {
+        let mut state = CustomShaderState::new(2);
+        let source_a = cache_test_source("a", "first");
+        let source_b = cache_test_source("b", "second");
+        let source_c = cache_test_source("c", "third");
+        let key_a = cache_test_key(&source_a);
+        let key_b = cache_test_key(&source_b);
+        let key_c = cache_test_key(&source_c);
+        state
+            .load_named("a", key_a, || Ok(cache_test_program(1, "a")))
+            .expect("load a");
+        state
+            .load_named("b", key_b, || Ok(cache_test_program(2, "b")))
+            .expect("load b");
+
+        let mut compiles = 0_u32;
+        let error = state
+            .load_named("c", key_c, || {
+                compiles += 1;
+                Ok(cache_test_program(3, "c"))
+            })
+            .expect_err("all cached programs are referenced");
+        assert!(error.contains("cache is full"));
+        assert_eq!(compiles, 0, "capacity error must precede compilation");
+        assert_eq!(state.entries.len(), 2);
+        assert_eq!(state.shader_key("a"), Some(key_a));
+        assert_eq!(state.shader_key("b"), Some(key_b));
+        assert_eq!(state.shader_key("c"), None);
+        assert_eq!(state.stats().live, 2);
+        assert_eq!(state.stats().evictions, 0);
+    }
+
+    #[test]
+    fn custom_shader_reload_success_failure_and_idempotent_noop() {
+        let mut state = CustomShaderState::new(2);
+        let source_v1 = cache_test_source("main", "v1");
+        let source_v2 = cache_test_source("main", "v2");
+        let key_v1 = cache_test_key(&source_v1);
+        let key_v2 = cache_test_key(&source_v2);
+        assert_ne!(key_v1, key_v2);
+
+        state
+            .load_named("main", key_v1, || Ok(cache_test_program(1, "main")))
+            .expect("initial load");
+        let stats_after_load = state.stats();
+
+        // Same source: idempotent no-op, no compile, no deletion, no stat changes.
+        let mut unchanged_compiles = 0_u32;
+        let (outcome, deletes) = state
+            .reload_named("main", key_v1, || {
+                unchanged_compiles += 1;
+                Ok(cache_test_program(9, "main"))
+            })
+            .expect("identical source reload");
+        assert_eq!(outcome, ReloadOutcome::Unchanged);
+        assert!(deletes.is_empty());
+        assert_eq!(unchanged_compiles, 0);
+        assert_eq!(state.stats(), stats_after_load);
+        assert_eq!(
+            state
+                .entries
+                .get(&key_v1)
+                .map(|entry| entry.program.program),
+            Some(1)
+        );
+
+        // Failed compile: transactional rollback, old program remains active.
+        let error = state
+            .reload_named("main", key_v2, || Err("link failed".to_string()))
+            .expect_err("compile failure must be returned");
+        assert_eq!(error, "link failed");
+        assert_eq!(state.shader_key("main"), Some(key_v1));
+        assert_eq!(
+            state
+                .entries
+                .get(&key_v1)
+                .map(|entry| entry.program.program),
+            Some(1)
+        );
+        assert!(!state.entries.contains_key(&key_v2));
+        assert_eq!(state.stats().live, 1);
+
+        // Successful reload: new program installed, old handle returned for deletion.
+        let (outcome, deletes) = state
+            .reload_named("main", key_v2, || Ok(cache_test_program(2, "main")))
+            .expect("reload v2");
+        assert_eq!(outcome, ReloadOutcome::Reloaded);
+        assert_eq!(deletes, vec![1]);
+        assert_eq!(state.shader_key("main"), Some(key_v2));
+        assert!(!state.entries.contains_key(&key_v1));
+        assert_eq!(
+            state
+                .entries
+                .get(&key_v2)
+                .map(|entry| entry.program.program),
+            Some(2)
+        );
+        assert_eq!(
+            state.stats(),
+            ShaderCacheStats {
+                hits: 0,
+                misses: 3,
+                evictions: 0,
+                live: 1,
+            }
+        );
+
+        // Reloading an unknown name is an explicit error without mutation.
+        let error = state
+            .reload_named("missing", key_v1, || Ok(cache_test_program(3, "missing")))
+            .expect_err("unknown shader must be rejected");
+        assert!(error.contains("not loaded"));
+        assert_eq!(
+            state.stats(),
+            ShaderCacheStats {
+                hits: 0,
+                misses: 3,
+                evictions: 0,
+                live: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn custom_shader_reload_keeps_shared_program_until_last_reference_moves() {
+        let mut state = CustomShaderState::new(3);
+        let source_shared = cache_test_source("shared", "same");
+        let source_new = cache_test_source("shared", "new");
+        let key_shared = cache_test_key(&source_shared);
+        let key_new = cache_test_key(&source_new);
+
+        state
+            .load_named("a", key_shared, || Ok(cache_test_program(7, "a")))
+            .expect("load a");
+        let deletes = state
+            .load_named("b", key_shared, || Ok(cache_test_program(8, "b")))
+            .expect("load b reuses shared program");
+        assert!(deletes.is_empty());
+
+        // Reloading "a" leaves the shared old program alive for "b".
+        let (outcome, deletes) = state
+            .reload_named("a", key_new, || Ok(cache_test_program(9, "a")))
+            .expect("reload a");
+        assert_eq!(outcome, ReloadOutcome::Reloaded);
+        assert!(deletes.is_empty());
+        assert_eq!(state.shader_key("b"), Some(key_shared));
+        assert_eq!(
+            state
+                .entries
+                .get(&key_shared)
+                .map(|entry| entry.program.program),
+            Some(7)
+        );
+
+        // Moving "b" to the cached new source releases the old shared program.
+        let (outcome, deletes) = state
+            .reload_named("b", key_new, || Ok(cache_test_program(10, "b")))
+            .expect("reload b to cached source");
+        assert_eq!(outcome, ReloadOutcome::Reloaded);
+        assert_eq!(deletes, vec![7]);
+        assert!(!state.entries.contains_key(&key_shared));
+        assert_eq!(
+            state
+                .entries
+                .get(&key_new)
+                .map(|entry| entry.program.program),
+            Some(9)
+        );
+        assert_eq!(state.stats().live, 1);
+    }
+
+    #[test]
+    fn custom_shader_upload_material_rolls_back_on_compile_and_install_failure() {
+        let mut arena = ResourceArena::new();
+        let handle = cache_test_handle(&mut arena);
+        let source = cache_test_source("mat", "alpha");
+        let key = cache_test_key(&source);
+        let mut state = CustomShaderState::new(2);
+
+        // Compile succeeds, install fails: the fresh program is aborted and no state leaks.
+        let mut aborted = None;
+        let error = state
+            .upload_material(
+                handle,
+                "mat",
+                Some(key),
+                || Ok(cache_test_program(55, "mat")),
+                |_| Err("binding rejected".to_string()),
+                |program_id| aborted = Some(program_id),
+            )
+            .expect_err("install failure must be returned");
+        assert_eq!(error, "binding rejected");
+        assert_eq!(aborted, Some(55));
+        assert!(state.entries.is_empty());
+        assert!(state.shader_names.is_empty());
+        assert!(state.material_names.is_empty());
+        assert_eq!(state.stats().live, 0);
+
+        // Compile failure: no program created and no state mutation.
+        let mut abort_called = false;
+        let error = state
+            .upload_material(
+                handle,
+                "mat",
+                Some(key),
+                || Err("compile failed".to_string()),
+                |_| Ok(()),
+                |_| abort_called = true,
+            )
+            .expect_err("compile failure must be returned");
+        assert_eq!(error, "compile failed");
+        assert!(!abort_called);
+        assert!(state.entries.is_empty());
+        assert!(state.material_names.is_empty());
+    }
+
+    #[test]
+    fn custom_shader_upload_material_reuses_program_by_name_and_cache_key() {
+        let mut arena = ResourceArena::new();
+        let handle_first = cache_test_handle(&mut arena);
+        let handle_second = cache_test_handle(&mut arena);
+        let handle_third = cache_test_handle(&mut arena);
+        let source = cache_test_source("mat", "alpha");
+        let key = cache_test_key(&source);
+        let mut state = CustomShaderState::new(2);
+
+        // Successful upload caches the shader and records the material.
+        let misses_before = state.stats().misses;
+        let deletes = state
+            .upload_material(
+                handle_first,
+                "mat",
+                Some(key),
+                || Ok(cache_test_program(66, "mat")),
+                |program| {
+                    assert_eq!(program.program, 66);
+                    Ok(())
+                },
+                |_| panic!("successful upload must not abort"),
+            )
+            .expect("upload must succeed");
+        assert!(deletes.is_empty());
+        assert_eq!(state.stats().live, 1);
+        assert_eq!(state.stats().misses, misses_before + 1);
+        assert_eq!(
+            state.material_names.get(&handle_first).map(String::as_str),
+            Some("mat")
+        );
+
+        // Second material with the same shader name reuses the compiled program.
+        let mut compiles = 0_u32;
+        let deletes = state
+            .upload_material(
+                handle_second,
+                "mat",
+                None,
+                || {
+                    compiles += 1;
+                    Ok(cache_test_program(77, "mat"))
+                },
+                |program| {
+                    assert_eq!(program.program, 66);
+                    Ok(())
+                },
+                |_| panic!("reuse must not abort"),
+            )
+            .expect("second material upload");
+        assert!(deletes.is_empty());
+        assert_eq!(compiles, 0);
+        assert_eq!(state.material_names.len(), 2);
+        assert_eq!(state.stats().live, 1);
+
+        // A different shader name with identical source hits the program cache.
+        let mut hit_compiles = 0_u32;
+        let deletes = state
+            .upload_material(
+                handle_third,
+                "mat_copy",
+                Some(key),
+                || {
+                    hit_compiles += 1;
+                    Ok(cache_test_program(88, "mat_copy"))
+                },
+                |program| {
+                    assert_eq!(program.program, 66);
+                    Ok(())
+                },
+                |_| panic!("cache hit must not abort"),
+            )
+            .expect("material with shared source");
+        assert!(deletes.is_empty());
+        assert_eq!(hit_compiles, 0);
+        assert_eq!(state.stats().hits, 1);
+        assert_eq!(state.shader_key("mat_copy"), Some(key));
+    }
+
+    #[test]
+    fn custom_shader_upload_material_rejects_duplicate_handle() {
+        let mut arena = ResourceArena::new();
+        let handle = cache_test_handle(&mut arena);
+        let source = cache_test_source("mat", "alpha");
+        let key = cache_test_key(&source);
+        let mut state = CustomShaderState::new(2);
+        state
+            .upload_material(
+                handle,
+                "mat",
+                Some(key),
+                || Ok(cache_test_program(66, "mat")),
+                |_| Ok(()),
+                |_| panic!("successful upload must not abort"),
+            )
+            .expect("initial upload must succeed");
+
+        // Duplicate handle is rejected before install or compile.
+        let mut install_called = false;
+        let error = state
+            .upload_material(
+                handle,
+                "mat",
+                None,
+                || Ok(cache_test_program(99, "mat")),
+                |_| {
+                    install_called = true;
+                    Ok(())
+                },
+                |_| panic!("duplicate handle must not compile"),
+            )
+            .expect_err("duplicate material handle must be rejected");
+        assert!(error.contains("already uploaded"));
+        assert!(!install_called);
+    }
+
+    #[test]
+    fn custom_shader_clear_deletes_all_programs_and_clears_materials() {
+        let mut arena = ResourceArena::new();
+        let handle = cache_test_handle(&mut arena);
+        let mut state = CustomShaderState::new(4);
+        let key_a = cache_test_key(&cache_test_source("a", "one"));
+        let key_b = cache_test_key(&cache_test_source("b", "two"));
+
+        state
+            .load_named("a", key_a, || Ok(cache_test_program(41, "a")))
+            .expect("load a");
+        state
+            .load_named("b", key_b, || Ok(cache_test_program(42, "b")))
+            .expect("load b");
+        state.material_names.insert(handle, "a".to_owned());
+        assert_eq!(state.stats().live, 2);
+
+        let mut handles = state.clear();
+        handles.sort_unstable();
+        assert_eq!(handles, vec![41, 42]);
+        assert!(state.entries.is_empty());
+        assert!(state.shader_names.is_empty());
+        assert!(state.material_names.is_empty());
+        assert_eq!(
+            state.stats(),
+            ShaderCacheStats {
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                live: 0,
+            }
+        );
+        // Clearing twice (shutdown + drop) must not return stale handles.
+        assert!(state.clear().is_empty());
     }
 }

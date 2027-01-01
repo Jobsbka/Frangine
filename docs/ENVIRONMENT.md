@@ -48,24 +48,59 @@
   компилироваться под ПК / Mobile / Console (см. `docs/ARCHITECTURE.md`,
   T-067). WSL не запускался в этой смене.
 
+## Стенд 3 — временная рабочая машина (зафиксировано 31.12.2026)
+
+Временно работаем на новой машине `DESKTOP-LLVS6C9` (стенд 3, помимо основной
+машины/системы дизайнера из раздела выше). Её тоже поддерживаем и учитываем
+при сборке/проверках; основной опорной машиной остаётся предыдущая
+(Windows 11 Home 26100, RTX 3060 12 GiB, i5-12490F).
+
+| Компонент | Значение |
+| --- | --- |
+| ОС | Майкрософт Windows 11 Pro, x64, версия `10.0.22631` (23H2, UBR `7376`), установлена 06.08.2026 |
+| Материнская плата | MSI PRO B760M-P DDR4 (MS-7E02) |
+| BIOS | American Megatrends International `1.F0` (04.08.2025) |
+| CPU | 13th Gen Intel Core i3-13100F, 4 ядра / 8 потоков, 3.4 GHz |
+| RAM | 15.8 GiB (16 GiB DDR4) |
+| GPU | Intel Arc B580 Graphics (12 GiB; WMI `AdapterRAM` показывает 2 GiB из-за 32-битного поля; драйвер 32.0.101.8132, 19.09.2025) |
+| Дисплей | 2560×1440, единственный primary (`\\.\DISPLAY1`) |
+| Диски | C: ~476 GB free ~59.4 GB; D: ~223.6 GB free ~222 GB |
+| Ввод/автоматизация | Windows desktop; Edge управляется через `screen.ps1` (PowerShell + user32, скриншоты с маркером курсора/координатами, проверка окна под точкой клика); `pyautogui`/`screen-control` не установлены |
+| Rust | default `stable-x86_64-pc-windows-gnu` = rustc 1.98.0 (2026-08-18, LLVM 22.1.8); также установлены `stable-x86_64-pc-windows-msvc` 1.98.0, `1.70.0-x86_64-pc-windows-gnu` и `1.70.0-x86_64-pc-windows-msvc` (31.12.2026); рабочий линкер — GNU (x86_64-pc-windows-gnu), target по умолчанию только он |
+| MSVC | каталог VS 2022 Community присутствует, но `link.exe` (C++ build tools/Windows SDK) не установлен — MSVC-сборки на стенде 3 сейчас не линкуются (`linker link.exe not found`); для гейтов использовать GNU toolchain |
+| WSL | не установлен (`wsl --version`/дистрибутивы отсутствуют); Linux-тесты через WSL на этой машине пока недоступны |
+| Пользователь/пути | `DESKTOP-LLVS6C9\Алексей`; ключи/конфиг OpenCode в `C:\Users\Алексей\.config\opencode\` (вне репозитория) |
+
+Замечание для гейтов: установлены `1.70.0-x86_64-pc-windows-gnu` (MSRV,
+рабочий линкер) и `1.70.0-x86_64-pc-windows-msvc` (без линкера); для MSRV-гейта
+использовать `cargo +1.70.0-x86_64-pc-windows-gnu check --all-targets`.
+Лёгкие локальные проверки и примеры запускаются на default GNU 1.98.0;
+MSVC-сборка появится после установки C++ build tools/Windows SDK.
+Из-за кириллического пути профиля (`C:\Users\Алексей`) `ld` иногда не находит
+`rustlib`/`self-contained` при `cargo test`; рабочий обход — ASCII-short path:
+`RUSTFLAGS='--sysroot C:\Users\CD86~1\.rustup\toolchains\stable-x86_64-pc-windows-gnu'`
+и `CARGO_TARGET_DIR` на ASCII-пути (например `D:\Frangine\3tone\target`).
+Проверено 31.12.2026: `cargo test --lib pack::`/`ga_field::` и др. с этим
+обходом линкуются и запускаются.
+
 ## Модели/интеграторы для субагентов и исследований
 
 - **Платные OpenCode-субагенты:** одновременно не более 1 (обычно
   `deepseek/deepseek-flash` — копия владельца).
 - **Бесплатные OpenCode-субагенты:** лимит **на модель**, не общий на
-  аккаунт (проверено 30.12.2026 15:40–15:44):
-  - `opencode/deepseek-v4.1-flash-free` — `Free usage limit reached`
-    (исчерпан);
-  - `opencode/flint-v1.1-free` — **работает** (пинг `OK`; на нём запущены
-    T-064 и T-062d-finish параллельно);
+  аккаунт. После обновления OpenCode API-ключа 31.12.2026 14:52 проверено:
+  - работают: `opencode/deepseek-v4.1-flash-free`,
+    `opencode/flint-v1.1-free`, `opencode/iceman-free`,
+    `opencode/hy4-flash-free`, `opencode/mimo-v2.6-flash-free`,
+    `opencode/nemotron-3.5-lightning-free`, `opencode/crux-alpha-free`
+    (иногда с ретраями из-за перегрузки/ECONNRESET);
   - `opencode/muse-ember-1.1-free` — `This model is not available in your
     country` (региональная блокировка);
-  - `opencode/hy4-flash-free` — `Free usage limit reached`;
-  - `opencode/iceman-free` — **работает** (пинг `OK`, проверено 16:22);
-  - `opencode/flint-v1.1-free` — после двух долгих задач также упёрся в
-    лимит; переключаться между `iceman-free`/`flint-v1.1-free` и OpenRouter;
-  - ещё бесплатные: `nemotron-3.5-super-vl-free`, `mimo-v2.6-flash-free`,
-    `nemotron-3.5-lightning-free`, `big-pickle` (проверять при необходимости).
+  - `opencode/nemotron-3.5-super-vl-free` — таймауты/ECONNRESET при пинге,
+    перепроверять при необходимости; `opencode/big-pickle` — проверять при
+    необходимости;
+  - при исчерпании дневного лимита модели переключаться на следующую или на
+    Cheapseek; распределять задачи по непересекающимся файлам/задачам.
   - **OpenRouter free (VPN NL):** `openrouter/recursive/flint-v1.1:free`
     пинг `OK`; `openrouter/google/gemma-4-31b-it:free` — используется для
     T-064; `openrouter/z-ai/glm-5.3:free` — `Provider returned error`.
@@ -208,6 +243,74 @@
   результат забирается/ревьюится/интегрируется владельцем вручную, ветка
   может отставать от локального main), DeepSeek web, ChatGPT web — не
   считаются за OpenCode-субагентов и могут работать параллельно.
+- **Cheapseek (подключён 31.12.2026, новая машина):** аккаунт
+  `zorguskimp@gmail.com` зарегистрирован 31.12.2026 14:14; OpenAI-compatible
+  API `https://cheapseek.ru/v1`; бесплатные contributor-модели
+  `cheapseek/iceman-contributor-free` и `cheapseek/beam-contributor`
+  (обе проверены прямым API и через OpenCode-субагентов, пинг `OK`; ключ
+  сохранён вне репозитория `~/.config/opencode/cheapseek-key.txt`, провайдер
+  `cheapseek` добавлен в `~/.config/opencode/opencode.jsonc`). На бесплатном
+  тарифе доступ ограничен по User-Agent/IP; при необходимости использовать
+  `X-Cheapseek-Device-Id`. В каталоге также платные модели (`deepseek-v4.1-flash`,
+  `muse-ember-1.1`, `hy4-flash`, `mimo-v2.6-flash`, `longcat-2.5`,
+  `glm-5.3-flash`, `qwen3.8-flash`) — они не бесплатные, без явного решения
+  владельца не подключать. Ключи/секреты — только в
+  `~/.config/opencode/`, не в репозитории.
+- **OpenCode API key (обновлён 31.12.2026 на стенде 3):** старый ключ из
+  `auth.json` (29.08.2026) истёк (`This API key has expired`). Через Edge
+  (`opencode.ai/console`, Google-аккаунт `zorguskimp@gmail.com`) выпущен новый
+  ключ `3tone-stand3` (срок 90 дней, право вызывать модели), сохранён в
+  `~/.config/opencode/opencode-key.txt` и импортирован в хранилище
+  credentials (`opencode auth import`, `opencode auth export` показывает
+  активный ключ `oc_sk_6c8f...`); старый ключ удалён. После обновления
+  `opencode/iceman-free` снова отвечает `OK` (проверено 31.12.2026 14:52).
+  Перепроверка дневных лимитов после обновления ключа (31.12.2026 14:52):
+  - работают: `opencode/deepseek-v4.1-flash-free`, `opencode/flint-v1.1-free`,
+    `opencode/iceman-free`, `opencode/hy4-flash-free`,
+    `opencode/mimo-v2.6-flash-free`, `opencode/nemotron-3.5-lightning-free`,
+    `opencode/crux-alpha-free` (с ретраями из-за перегрузки/ECONNRESET);
+  - `opencode/muse-ember-1.1-free` — `This model is not available in your
+    country` (региональная блокировка, не использовать);
+  - `opencode/nemotron-3.5-super-vl-free` — в пинге не завершился (retry/
+    ECONNRESET), перепроверить позже при необходимости.
+  Дополнительно через харнесс 31.12 запущены бесплатные субагенты на реальные
+  задачи: `opencode/deepseek-v4.1-flash-free` (T-103 3PAK+LZ),
+  `opencode/flint-v1.1-free` (T-104 MaterialDesc GL),
+  `opencode/hy4-flash-free` (T-105 FBX perf),
+  `opencode/mimo-v2.6-flash-free` (T-106 Motor nlerp/sclerp),
+  `opencode/nemotron-3.5-lightning-free` (T-107 GA field tiles),
+  `opencode/iceman-free` (T-108 IK), `opencode/crux-alpha-free` (T-109
+  execution timeouts), плюс `cheapseek/beam-contributor` (T-102B) и
+  `cheapseek/iceman-contributor-free` (T-102C).
+- **DeepSeek API (обновлён 31.12.2026 на стенде 3):** в Edge на
+  `platform.deepseek.com/api_keys` создан новый ключ, сохранён вне
+  репозитория в `~/.config/opencode/deepseek-key.txt`; провайдер `deepseek`
+  добавлен в `~/.config/opencode/opencode.jsonc` (`settings.apiKey` из файла).
+  `deepseek/deepseek-flash` проверен через OpenCode: `OK`. Платный слот — не
+  более 1 одновременного субагента.
+- **Mistral AI (ключ получен 31.12.2026 от владельца, API пока не активен):**
+  ключ `mstrl_...` сохранён вне репозитория в
+  `~/.config/opencode/mistral-key.txt`, провайдер `mistral` добавлен в
+  `opencode.jsonc` (OpenAI-compatible, baseURL `https://api.mistral.ai/v1`,
+  модели `mistral-small-latest`, `mistral-medium-latest`,
+  `ministral-3b-latest`, `codestral-latest`). `GET /v1/models` с ключом
+  отвечает `200` (большой каталог), но `POST /v1/chat/completions` для
+  `mistral-small-latest` возвращает `402 billing_no_api_budget_configured`
+  («You need a subscription to access this API»). Нужно активировать
+  бесплатный план/Experiment в консоли Mistral (или дождаться выделения
+  бесплатного бюджета); после активации проверить пинг через харнесс. До этого
+  Mistral не считать рабочим бесплатным исполнителем. Консоль
+  `console.mistral.ai` с RU IP без VPN грузится крайне медленно/пустой
+  (редирект на `v2.auth.mistral.ai/login`).
+- **opencode.ai/browse:** установка `irm https://opencode.ai/browse/install.ps1 | iex`
+  31.12.2026 упала по таймауту скачивания `browse-0.5.4.tgz` с `anoma.ly`
+  (23 КБ из 5.36 МБ за 90 с); расширение/onboarding-вкладка в Edge появились,
+  бинарник `~/.local/bin/browse.exe` не установлен — повторить позже/через VPN.
+- **Другие бесплатные интеграторы (OpenRouter/Groq/Z.AI/Gemini):** на старой
+  машине были подключены, но на стенде 3 их ключи/конфиги ещё не перенесены
+  (файлов ключей в `~/.config/opencode/` нет); при необходимости
+  переподключить/проверить лимиты отдельно. Приоритет на стенде 3:
+  `cheapseek/*` + `deepseek/deepseek-flash` + обновлённые `opencode/*-free`.
 - Если найдутся другие интеграторы с бесплатным API/моделями — можно
   подключать, фиксируя здесь.
 

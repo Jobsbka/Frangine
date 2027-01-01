@@ -3,9 +3,13 @@
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Audio stream format description.
 pub struct AudioSpec {
+    /// Sample rate in hertz (nonzero).
     pub sample_rate: u32,
+    /// Interleaved channel count (nonzero).
     pub channels: u16,
+    /// Maximum frames per processing block (nonzero).
     pub block_size: u16,
 }
 
@@ -20,6 +24,7 @@ impl Default for AudioSpec {
 }
 
 impl AudioSpec {
+    /// Validate that sample rate, channel count, and block size are nonzero.
     pub fn validate(self) -> Result<Self, AudioError> {
         if self.sample_rate == 0 {
             return Err(AudioError::InvalidSampleRate);
@@ -35,12 +40,19 @@ impl AudioSpec {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Errors produced by audio buffer operations.
 pub enum AudioError {
+    /// Sample rate is zero.
     InvalidSampleRate,
+    /// Channel count is zero.
     InvalidChannelCount,
+    /// Block size is zero.
     InvalidBlockSize,
+    /// Channel index is out of range.
     InvalidChannel,
+    /// Frame index is out of range.
     InvalidFrame,
+    /// Buffer size calculation overflowed.
     SizeOverflow,
 }
 impl fmt::Display for AudioError {
@@ -68,6 +80,7 @@ pub struct AudioBuffer {
 }
 
 impl AudioBuffer {
+    /// Allocate a zeroed interleaved buffer for the given spec and frame count.
     pub fn new(spec: AudioSpec, frames: usize) -> Result<Self, AudioError> {
         let spec = spec.validate()?;
         let count = frames
@@ -81,29 +94,36 @@ impl AudioBuffer {
     }
 
     #[must_use]
+    /// Return the buffer audio format.
     pub const fn spec(&self) -> AudioSpec {
         self.spec
     }
     #[must_use]
+    /// Return the number of frames.
     pub const fn frames(&self) -> usize {
         self.frames
     }
     #[must_use]
+    /// Return interleaved samples shared as `frames * channels`.
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
+    /// Return interleaved samples mutably.
     pub fn samples_mut(&mut self) -> &mut [f32] {
         &mut self.samples
     }
+    /// Zero all samples while keeping the frame count.
     pub fn clear(&mut self) {
         self.samples.fill(0.0);
     }
 
+    /// Read one channel sample by channel and frame index.
     pub fn channel_sample(&self, channel: u16, frame: usize) -> Result<f32, AudioError> {
         let index = self.index(channel, frame)?;
         Ok(self.samples[index])
     }
 
+    /// Write one channel sample by channel and frame index.
     pub fn set_channel_sample(
         &mut self,
         channel: u16,
@@ -115,6 +135,7 @@ impl AudioBuffer {
         Ok(())
     }
 
+    /// Resize the buffer to a new frame count, optionally preserving samples.
     pub fn resize(&mut self, frames: usize, preserve: bool) -> Result<(), AudioError> {
         let len = frames
             .checked_mul(usize::from(self.spec.channels))
@@ -150,6 +171,7 @@ impl AudioBuffer {
         Ok(())
     }
 
+    /// Replace the format, clearing samples when the format changes.
     pub fn set_spec(&mut self, spec: AudioSpec) -> Result<(), AudioError> {
         let spec = spec.validate()?;
         if spec != self.spec {
@@ -177,26 +199,37 @@ impl AudioBuffer {
 /// Backend contract: implementations may wrap `miniaudio`, `CoreAudio`, `WASAPI`, or another API.
 /// The [`AudioCallback::render`] method must not allocate, block on locks, or panic on the audio callback thread.
 pub trait AudioCallback: Send + 'static {
+    /// Render one block of audio into the output buffer.
     fn render(&mut self, output: &mut AudioBuffer);
 }
 
+/// Audio output device contract.
 pub trait AudioDevice: Send {
+    /// Return the device audio format.
     fn spec(&self) -> AudioSpec;
+    /// Start the device playback stream.
     fn start(&mut self) -> Result<(), String>;
+    /// Stop the device playback stream.
     fn stop(&mut self) -> Result<(), String>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Description of an enumerated audio output device.
 pub struct AudioDeviceInfo {
+    /// Stable device identifier.
     pub id: String,
+    /// Human-readable device name.
     pub name: String,
+    /// Whether this is the default output device.
     pub is_default: bool,
 }
 
 /// Host integration point for device APIs. Device enumeration is kept off the callback
 /// path; platform implementations own native handles and translate native errors.
 pub trait AudioBackend: Send + Sync {
+    /// Enumerate available audio output devices.
     fn enumerate_output_devices(&self) -> Result<Vec<AudioDeviceInfo>, String>;
+    /// Open an output device matching the preferred id or default and requested format.
     fn open_output(
         &self,
         preferred: Option<&str>,

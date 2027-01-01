@@ -121,6 +121,11 @@ define_strings! {
     status_load_failed: ("ошибка загрузки", "load failed"),
     status_3d_unavailable: ("3D-вьюпорт недоступен", "3D viewport unavailable"),
     status_ui_unavailable: ("UI недоступен", "UI unavailable"),
+    status_history_undo: ("отмена", "undo"),
+    status_history_redo: ("повтор", "redo"),
+    err_history_undo: ("ошибка отмены действия", "undo failed"),
+    err_history_redo: ("ошибка повтора действия", "redo failed"),
+    err_history_operation: ("ошибка записи в историю команд", "history record failed"),
     default_summary: ("ещё не выполнялось", "not executed yet"),
     content_dir_none: ("(нет)", "(none)"),
     default_project_name: ("project.json", "project.json"),
@@ -1028,6 +1033,38 @@ msg_fn!(msg_sample_graph_from_example(lang) => {
 msg_fn!(msg_dock_layout_reset(lang) => {
     ru: "раскладка восстановлена по умолчанию",
     en: "dock layout reset to DefaultDockLayout"
+});
+
+// Command history / undo-redo messages.
+msg_fn!(msg_history_undone(lang, id: u64, label: &str) => {
+    ru: "отменено действие #{}: {}",
+    en: "undone action #{}: {}"
+});
+msg_fn!(msg_history_redone(lang, id: u64, label: &str) => {
+    ru: "повторено действие #{}: {}",
+    en: "redone action #{}: {}"
+});
+msg_fn!(msg_history_nothing_undo(lang) => {
+    ru: "нечего отменить",
+    en: "nothing to undo"
+});
+msg_fn!(msg_history_nothing_redo(lang) => {
+    ru: "нечего повторить",
+    en: "nothing to redo"
+});
+msg_fn!(msg_history_error(lang, action: &str, error: &str) => {
+    ru: "{}: {}",
+    en: "{}: {}"
+});
+// Batch messages are used by the editor tooling batch API (wired to tests
+// ahead of composite UI gestures).
+msg_fn!(#[allow(dead_code)] msg_history_batch_committed(lang, id: u64, ops: usize) => {
+    ru: "группа изменений #{} зафиксирована (операций: {})",
+    en: "edit group #{} committed ({} operation(s))"
+});
+msg_fn!(#[allow(dead_code)] msg_history_batch_cancelled(lang) => {
+    ru: "группа изменений отменена",
+    en: "edit group cancelled"
 });
 
 // Scene diagnostics.

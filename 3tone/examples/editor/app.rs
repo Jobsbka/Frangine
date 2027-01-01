@@ -21,7 +21,7 @@ use threetone::ui_node_editor::{EditorNodeId, LinkId, PortDirection};
 
 use crate::lang::{self, Lang};
 use crate::location::LocationParamField;
-use crate::location_scene::LocationPreviewFrame;
+use crate::location_scene::{scene_entity_summary, LocationPreviewFrame};
 use crate::model::{
     fill_sparkline, human_bytes, leaf_content_rect, panel_at_point, panel_from_id, ui_theme,
     ContentKind, EditorCommand, EditorModel, GraphInteraction, Panel, ParamControl, ParamValue,
@@ -2541,21 +2541,25 @@ fn draw_location_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Stri
     )? {
         model.location_adjust_selected(LocationParamField::Variant, 1.0);
     }
-    let summary = format!(
-        "{} {} · {} {} · {}",
-        model.location.object_count(),
-        s.location_objects,
-        model
-            .location
-            .scene()
-            .map_or(0, |scene| scene.materials.len()),
-        s.location_materials,
-        if model.location.active {
-            s.location_active_tag
-        } else {
+    let summary = match model.location.scene() {
+        Some(scene) => format!(
+            "{} · {}",
+            if model.location.active {
+                s.location_active_tag
+            } else {
+                s.location_inactive_tag
+            },
+            scene_entity_summary(scene)
+        ),
+        None => format!(
+            "{} {} · {} {} · {}",
+            model.location.object_count(),
+            s.location_objects,
+            0,
+            s.location_materials,
             s.location_inactive_tag
-        }
-    );
+        ),
+    };
     draw_text(ui, text, ppp, &summary, var_x2 + 30.0, y + 4.0, 10.0, muted)?;
     y += button_h + 4.0;
 
@@ -3165,6 +3169,31 @@ fn draw_status_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
         )?;
         x += approx_text_width(&zoom_label, 11.0) + 14.0;
 
+        let history_label = format!(
+            "{} {}/{} · {} {}",
+            s.status_history_undo,
+            model.history_undo_depth(),
+            model.history().max_entries(),
+            s.status_history_redo,
+            model.history_redo_depth()
+        );
+        let history_color = if model.history_can_undo() || model.history_can_redo() {
+            theme.colors.text
+        } else {
+            theme.colors.text_muted
+        };
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &history_label,
+            x,
+            text_y,
+            11.0,
+            history_color,
+        )?;
+        x += approx_text_width(&history_label, 11.0) + 14.0;
+
         if let Some(notice) = model
             .console
             .entries()
@@ -3540,6 +3569,68 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_z_and_ctrl_y_undo_redo_through_the_app_input_loop() {
+        const KEY_Z: i32 = 90;
+        const KEY_Y: i32 = 89;
+        let mut app = new_app();
+        let before = app.model.graph.node_count();
+        // Empty history: Ctrl+Z is a explicit no-op with a localized warning.
+        update_with(
+            &mut app,
+            [
+                InputEvent::Key {
+                    code: KEY_CTRL_LEFT,
+                    state: ButtonState::Pressed,
+                },
+                InputEvent::Key {
+                    code: KEY_Z,
+                    state: ButtonState::Pressed,
+                },
+            ],
+            0.016,
+        );
+        assert_eq!(app.model.graph.node_count(), before);
+        assert!(app.ui.draw_list().validate().is_ok());
+
+        assert!(app.model.add_node(crate::model::NodeKind::Gain).is_some());
+        assert_eq!(app.model.graph.node_count(), before + 1);
+        update_with(
+            &mut app,
+            [
+                InputEvent::Key {
+                    code: KEY_CTRL_LEFT,
+                    state: ButtonState::Pressed,
+                },
+                InputEvent::Key {
+                    code: KEY_Z,
+                    state: ButtonState::Pressed,
+                },
+            ],
+            0.016,
+        );
+        assert_eq!(app.model.graph.node_count(), before);
+        assert_eq!(app.model.history_redo_depth(), 1);
+        update_with(
+            &mut app,
+            [
+                InputEvent::Key {
+                    code: KEY_CTRL_LEFT,
+                    state: ButtonState::Pressed,
+                },
+                InputEvent::Key {
+                    code: KEY_Y,
+                    state: ButtonState::Pressed,
+                },
+            ],
+            0.016,
+        );
+        assert_eq!(app.model.graph.node_count(), before + 1);
+        assert_eq!(app.model.history_undo_depth(), 1);
+        assert!(!app.ui.draw_list().is_empty());
+        assert!(app.ui.draw_list().validate().is_ok());
+    }
+
+    #[test]
     fn content_dir_resolution_and_project_path_are_absolute_or_existing() {
         let path = default_project_path();
         assert!(path.file_name().is_some());
@@ -3675,17 +3766,36 @@ mod tests {
 
         let mut renderer = LocationRenderer::new();
         app.render(&mut renderer);
-        assert!(renderer.meshes > 0, "location meshes should upload");
-        assert!(renderer.materials > 0);
-        assert!(renderer.textures > 0);
-        assert!(renderer
+        assert!(renderer.meshes >= 20, "location meshes should upload");
+        assert!(renderer.materials >= 15);
+        assert!(renderer.textures >= 12);
+        let draw_count = renderer
             .commands
             .iter()
-            .any(|command| matches!(command, threetone::render::DrawCommand::SetLighting(_))));
-        assert!(renderer
+            .filter(|command| matches!(command, threetone::render::DrawCommand::DrawIndexed { .. }))
+            .count();
+        assert!(draw_count >= 20, "draws: {draw_count}");
+        let lightning_count = renderer
             .commands
             .iter()
-            .any(|command| matches!(command, threetone::render::DrawCommand::DrawIndexed { .. })));
+            .filter(|command| matches!(command, threetone::render::DrawCommand::SetLighting(_)))
+            .count();
+        assert!(lightning_count >= 2, "sky + scene lighting");
+        let lighting = renderer
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                threetone::render::DrawCommand::SetLighting(lighting) => Some(*lighting),
+                _ => None,
+            });
+        let lighting = lighting.expect("location lighting");
+        // ARTBOOK dusk: warm readable ambient and warm directional light.
+        assert!(lighting.ambient[0] >= 0.3);
+        assert!(lighting.ambient[0] >= lighting.ambient[2]);
+        assert!(lighting.direction_color[0] > lighting.direction_color[1]);
+        assert!(lighting.direction_color[1] > lighting.direction_color[2]);
+        assert!(lighting.direction_color[0] > 0.5 && lighting.direction_color[0] < 0.8);
         // No scene failure should be logged for a supported renderer.
         assert!(!app
             .model

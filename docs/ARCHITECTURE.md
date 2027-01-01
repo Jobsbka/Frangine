@@ -64,6 +64,45 @@ L1 Platform        platform.rs (контракты: Window/GraphicsContext/Audio
 L0 Core            std только; типы ошибок, контракты, детерминизм
 ```
 
+Дополнения 31.12.2026 (движок/редактор/системы; DEMO-004 снято):
+`plugin.rs` (реестр расширений/манифесты), `dsl.rs` (скриптовый слой графов),
+`shader_dsl.rs` (GLSL DSL/компилятор 120/330), `lod.rs` (QEM LOD),
+`morph.rs` (morph targets CPU+GPU), `ga_ik.rs`/`ga_operators.rs` (IK/GA-граф),
+`cga.rs`/`cga_deform.rs` (CGA3D линии/зоны/триггеры/коллайдеры/деформации),
+`ga_scene.rs`/`ga_animation.rs`/`ga_lighting.rs`/`ga_acoustics.rs`,
+`collision3d.rs`, `character_controller.rs`, `iso_world.rs`, `dialogue.rs`,
+`net.rs`/`net_sim.rs`/`platform_net.rs` (NET-001..004), `skinning.rs`/`skeleton.rs`/
+`animation.rs`/`animation_controller.rs` (скиннинг/morph/NLA/retarget),
+`environment_kit.rs` (ENV-001 artbook kit, только как движковый инструмент),
+`examples/editor/rigging.rs` (редактор). План и DoD —
+`docs/ENGINE_PRODUCTION_ROADMAP.md`; бэклог — `docs/tasks/T-111-parallel-engine-batch.md`.
+
+Ключевые контракты новых модулей (31.12):
+- `plugin.rs`: `PluginManifest` (имя/версия/зависимости/точки расширения,
+  strict JSON schema v1), `PluginRegistry` (детерминированный порядок
+  загрузки, циклы/дубли/версии → typed `PluginError`), безопасные handlers
+  без динамической загрузки кода.
+- `dsl.rs`: лексер/парсер команд `create/connect/set/run/output` поверх
+  `NodeFactory`/`Executor`, лимиты токенов/команд/глубины, `DslError` с
+  позициями и русскими подсказками.
+- `shader_dsl.rs`: AST/парсер GLSL-подобного DSL, генерация валидного GLSL
+  120/330, `ShaderDslError` с `Span`, лимиты исходника/токенов/вложенности.
+- `lod.rs`: QEM-симплификация `MeshAsset` с `LodError`/`LodChain`/метриками;
+  `morph.rs`: `MorphAsset` (dense/sparse), веса в `MorphInstance`, morph до
+  skinning (CPU reference + GPU upload path/fallback), strict JSON v1.
+- `ga_ik.rs`: swing-twist, aim/two-bone/spring/override поверх `Motor`;
+  `ga_operators.rs`: GA-операторы графа (GeometricProduct/Wedge/LeftContraction/
+  Sandwich/Meet/Join, `MotorOperator` над `GaField`), JSON v1/executor-тесты.
+- `ga_scene.rs`: детерминированный spatial index (`SceneIndex`) и indexed
+  ray/nearest запросы с эквивалентностью brute-force; `cga.rs`: линии/знаки/
+  зоны слышимости/триггеры/коллайдеры/детерминированные бенчмарки.
+- `net.rs`/`net_sim.rs`: host-authoritative репликация мира/механизмов/событий/
+  coop-действий, resync/desync, лобби/роли, детерминированный симулятор сети.
+- `animation.rs`/`animation_controller.rs`: NLA/слои/sync/события/root motion/
+  retarget/compression; `dialogue.rs`: циклы легальны, недостижимость —
+  диагностика `unreachable_nodes()`/opt-in `validate_reachability()`.
+- `editor/rigging.rs`: headless-скелет/веса/превью скиннинга для UI редактора.
+
 ### 2.1 Ядро графа (`lib.rs`, `runtime.rs`, `types.rs`, `factory.rs`, `nodes.rs`)
 
 - `Graph`: стабильные `NodeId`, узлы с объявленными типами входов/выходов и

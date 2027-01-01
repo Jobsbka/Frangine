@@ -6,7 +6,7 @@
 //! and are never part of the split tree.
 //!
 //! # Tree invariants
-//! - The root is either empty (`None`) or a non-empty [`Node`].
+//! - The root is either empty (`None`) or a non-empty `Node`.
 //! - Every leaf has at least one tab, at most [`MAX_TABS_PER_LEAF`] tabs, and a
 //!   valid `active` index into its `tabs` vector.
 //! - Every leaf or split is non-empty; a split always has exactly two children.

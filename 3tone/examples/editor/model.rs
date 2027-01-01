@@ -3,8 +3,10 @@
 //! The model owns the dock layout, the node-graph document (using
 //! [`threetone::ui_node_editor::NodeEditor`] for geometry/selection/interaction),
 //! node parameters, console log, content browser, viewport camera/animation state,
-//! project persistence (own [`threetone::json`] schema), and graph validation/run
-//! through the real engine [`Graph`]/[`Executor`]/[`Value`] runtime.
+//! project persistence (own [`threetone::json`] schema), graph validation/run
+//! through the real engine [`Graph`]/[`Executor`]/[`Value`] runtime, and a
+//! bounded transactional undo/redo [`CommandHistory`] for editor edits
+//! (graph, location, mesh/material preview, rigging).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::TAU;
@@ -26,8 +28,13 @@ use threetone::ui_node_editor::{
 };
 use threetone::{Connection, Graph, Node, NodeId};
 
+use crate::command_history::{
+    CommandHistory, CommandMeta, CommandOutcome, EditorEdit, EditorEditKind, EditorHistory,
+    EditorSnapshot, GraphSnapshot, HistoryError, LocationSnapshot, ViewportSnapshot,
+};
 use crate::lang::{self, Lang};
 use crate::location::{LocationParamField, LocationState};
+use crate::rigging::{Joint, RigError, RiggingState, Weight};
 
 /// Current project JSON schema version.
 pub const PROJECT_SCHEMA: u64 = 1;
@@ -1734,6 +1741,8 @@ pub struct EditorModel {
     pub content: ContentBrowser,
     /// Environment kit / native location editor state.
     pub location: LocationState,
+    /// Rigging state for the editor.
+    pub rigging: RiggingState,
     /// Last validation/run/auto execution result.
     pub last_result: Option<RunReport>,
     /// Monotonic editor frame counter.
@@ -1750,6 +1759,7 @@ pub struct EditorModel {
     pub status: String,
     /// Index into [`NodeKind::ALL`] used by the palette Add button.
     pub palette_index: usize,
+    history: EditorHistory,
     last_auto_error: Option<String>,
     content_dir_display: String,
 }
@@ -1786,6 +1796,7 @@ impl EditorModel {
             },
             content: ContentBrowser::new(),
             location: LocationState::new(location_path),
+            rigging: RiggingState::new(),
             last_result: None,
             frame: 0,
             sim_time: 0.0,
@@ -1794,6 +1805,7 @@ impl EditorModel {
             dirty: false,
             status: lang.s().status_ready.to_string(),
             palette_index: 0,
+            history: CommandHistory::new(),
             last_auto_error: None,
             content_dir_display,
         };
@@ -1898,6 +1910,357 @@ impl EditorModel {
         self.viewport.advance(step);
     }
 
+    // -- Command history ----------------------------------------------------
+
+    fn graph_snapshot(&self) -> GraphSnapshot {
+        GraphSnapshot {
+            graph: self.graph.clone(),
+            node_data: self.node_data.clone(),
+            palette_index: self.palette_index,
+            viewport_applied: self.viewport.applied.clone(),
+            last_result: self.last_result.clone(),
+        }
+    }
+
+    fn location_snapshot(&self) -> LocationSnapshot {
+        LocationSnapshot {
+            scene: self.location.scene.clone(),
+            preset: self.location.preset,
+            seed: self.location.seed,
+            selected: self.location.selected,
+            path: self.location.path.clone(),
+            last_message: self.location.last_message.clone(),
+            last_ok: self.location.last_ok,
+        }
+    }
+
+    fn viewport_snapshot(&self) -> ViewportSnapshot {
+        ViewportSnapshot {
+            mesh_shape: self.viewport.mesh_shape,
+            texture_preview: self.viewport.texture_preview,
+        }
+    }
+
+    #[allow(dead_code)] // Rigging snapshot API is exposed ahead of rigging panel wiring.
+    fn rigging_snapshot(&self) -> RiggingState {
+        self.rigging.clone()
+    }
+
+    fn commit_viewport_edit(&mut self, kind: EditorEditKind, before: ViewportSnapshot) -> bool {
+        let after = self.viewport_snapshot();
+        self.record_edit_or_log(
+            kind,
+            EditorSnapshot::Viewport(before),
+            EditorSnapshot::Viewport(after),
+        )
+    }
+
+    fn restore_snapshot(&mut self, snapshot: &EditorSnapshot) {
+        match snapshot {
+            EditorSnapshot::Graph(snapshot) => self.restore_graph_snapshot(snapshot),
+            EditorSnapshot::Location(snapshot) => self.restore_location_snapshot(snapshot),
+            EditorSnapshot::Viewport(snapshot) => self.restore_viewport_snapshot(*snapshot),
+            EditorSnapshot::Rigging(snapshot) => self.restore_rigging_snapshot(snapshot),
+        }
+    }
+
+    pub(crate) fn restore_graph_snapshot(&mut self, snapshot: &GraphSnapshot) {
+        self.graph.clone_from(&snapshot.graph);
+        self.node_data.clone_from(&snapshot.node_data);
+        self.palette_index = snapshot.palette_index;
+        self.viewport.applied.clone_from(&snapshot.viewport_applied);
+        self.last_result.clone_from(&snapshot.last_result);
+        self.graph_interaction = GraphInteraction::None;
+        self.last_auto_error = None;
+    }
+
+    pub(crate) fn restore_location_snapshot(&mut self, snapshot: &LocationSnapshot) {
+        self.location.scene.clone_from(&snapshot.scene);
+        self.location.preset = snapshot.preset;
+        self.location.seed = snapshot.seed;
+        self.location.selected = snapshot.selected;
+        self.location.path.clone_from(&snapshot.path);
+        self.location
+            .last_message
+            .clone_from(&snapshot.last_message);
+        self.location.last_ok = snapshot.last_ok;
+        self.location.revision = self.location.revision.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn restore_viewport_snapshot(&mut self, snapshot: ViewportSnapshot) {
+        self.viewport.mesh_shape = snapshot.mesh_shape;
+        self.viewport.texture_preview = snapshot.texture_preview;
+    }
+
+    pub(crate) fn restore_rigging_snapshot(&mut self, snapshot: &RiggingState) {
+        self.rigging.clone_from(snapshot);
+    }
+
+    fn commit_edit(
+        &mut self,
+        kind: EditorEditKind,
+        before: EditorSnapshot,
+        after: EditorSnapshot,
+    ) -> Result<CommandOutcome, HistoryError> {
+        let backup = before.clone();
+        let edit = match EditorEdit::new(kind, before, after) {
+            Ok(edit) => edit,
+            Err(error) => {
+                self.restore_snapshot(&backup);
+                return Err(error);
+            }
+        };
+        match self.history.record_applied(edit) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                self.restore_snapshot(&backup);
+                Err(error)
+            }
+        }
+    }
+
+    fn report_history_record_error(&mut self, error: &HistoryError) {
+        let text = lang::msg_history_error(
+            self.lang,
+            self.lang.s().err_history_operation,
+            &error.to_string(),
+        );
+        self.log_error(text.clone());
+        self.status = text;
+    }
+
+    fn record_edit_or_log(
+        &mut self,
+        kind: EditorEditKind,
+        before: EditorSnapshot,
+        after: EditorSnapshot,
+    ) -> bool {
+        match self.commit_edit(kind, before, after) {
+            Ok(_) => true,
+            Err(error) => {
+                self.report_history_record_error(&error);
+                false
+            }
+        }
+    }
+
+    fn history_meta_label(&self, meta: &CommandMeta) -> String {
+        if meta.kind == "batch" {
+            return meta.label.clone();
+        }
+        if let Some(kind) = EditorEditKind::from_kind_str(&meta.kind) {
+            return match self.lang {
+                Lang::Ru => kind.label_ru().to_string(),
+                Lang::En => kind.label_en().to_string(),
+            };
+        }
+        meta.label.clone()
+    }
+
+    /// Bounded undo/redo history owned by the editor model.
+    #[must_use]
+    pub fn history(&self) -> &EditorHistory {
+        &self.history
+    }
+
+    /// Number of committed undo entries.
+    #[must_use]
+    pub fn history_undo_depth(&self) -> usize {
+        self.history.undo_depth()
+    }
+
+    /// Number of committed redo entries.
+    #[must_use]
+    pub fn history_redo_depth(&self) -> usize {
+        self.history.redo_depth()
+    }
+
+    /// Current nested edit-batch depth (`0` when no batch is open).
+    #[must_use]
+    #[allow(dead_code)] // Public tooling API; batch gestures are exercised by tests.
+    pub fn history_batch_depth(&self) -> usize {
+        self.history.batch_depth()
+    }
+
+    /// Whether an undo entry is currently available.
+    #[must_use]
+    pub fn history_can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Whether a redo entry is currently available.
+    #[must_use]
+    pub fn history_can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Undo the most recent editor edit, logging a localized status line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError`] when there is nothing to undo, a batch is open,
+    /// or the reverted entry could not be restored (state and stack position
+    /// are preserved in that case).
+    pub fn undo(&mut self) -> Result<CommandMeta, HistoryError> {
+        let mut history = std::mem::take(&mut self.history);
+        let result = history.undo(self);
+        self.history = history;
+        match result {
+            Ok(meta) => {
+                let label = self.history_meta_label(&meta);
+                let text = lang::msg_history_undone(self.lang, meta.id.get(), &label);
+                self.dirty = true;
+                self.log_info(&text);
+                self.status = text;
+                Ok(meta)
+            }
+            Err(error) => {
+                let text = if matches!(&error, HistoryError::NothingToUndo) {
+                    lang::msg_history_nothing_undo(self.lang)
+                } else {
+                    lang::msg_history_error(
+                        self.lang,
+                        self.lang.s().err_history_undo,
+                        &error.to_string(),
+                    )
+                };
+                if matches!(&error, HistoryError::NothingToUndo) {
+                    self.log_warn(&text);
+                } else {
+                    self.log_error(&text);
+                }
+                self.status = text;
+                Err(error)
+            }
+        }
+    }
+
+    /// Re-apply the most recently undone editor edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError`] when there is nothing to redo, a batch is open,
+    /// or re-applying failed (the entry stays on the redo stack).
+    pub fn redo(&mut self) -> Result<CommandMeta, HistoryError> {
+        let mut history = std::mem::take(&mut self.history);
+        let result = history.redo(self);
+        self.history = history;
+        match result {
+            Ok(meta) => {
+                let label = self.history_meta_label(&meta);
+                let text = lang::msg_history_redone(self.lang, meta.id.get(), &label);
+                self.dirty = true;
+                self.log_info(&text);
+                self.status = text;
+                Ok(meta)
+            }
+            Err(error) => {
+                let text = if matches!(&error, HistoryError::NothingToRedo) {
+                    lang::msg_history_nothing_redo(self.lang)
+                } else {
+                    lang::msg_history_error(
+                        self.lang,
+                        self.lang.s().err_history_redo,
+                        &error.to_string(),
+                    )
+                };
+                if matches!(&error, HistoryError::NothingToRedo) {
+                    self.log_warn(&text);
+                } else {
+                    self.log_error(&text);
+                }
+                self.status = text;
+                Err(error)
+            }
+        }
+    }
+
+    /// Begin (or nest) a batch that groups subsequent edits into one undo entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError`] for invalid/empty labels, exceeded nesting depth
+    /// or exhausted command ids.
+    #[allow(dead_code)] // Public tooling API; composite UI gestures call this later.
+    pub fn begin_history_batch(&mut self, label: impl Into<String>) -> Result<(), HistoryError> {
+        let result = self.history.begin_batch(label);
+        if let Err(error) = &result {
+            let text = lang::msg_history_error(
+                self.lang,
+                self.lang.s().err_history_operation,
+                &error.to_string(),
+            );
+            self.log_error(text.clone());
+            self.status = text;
+        }
+        result
+    }
+
+    /// Close one batch nesting level; the outermost close commits one entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError`] when no batch is open, the outermost group is
+    /// empty, or the committed entry could not be recorded.
+    #[allow(dead_code)] // Public tooling API; composite UI gestures call this later.
+    pub fn end_history_batch(&mut self) -> Result<CommandOutcome, HistoryError> {
+        let mut history = std::mem::take(&mut self.history);
+        let result = history.end_batch(self);
+        self.history = history;
+        match result {
+            Ok(CommandOutcome::Recorded(meta)) => {
+                let text =
+                    lang::msg_history_batch_committed(self.lang, meta.id.get(), meta.operations);
+                self.dirty = true;
+                self.log_info(&text);
+                self.status = text;
+                Ok(CommandOutcome::Recorded(meta))
+            }
+            Ok(grouped) => Ok(grouped),
+            Err(error) => {
+                let text = lang::msg_history_error(
+                    self.lang,
+                    self.lang.s().err_history_operation,
+                    &error.to_string(),
+                );
+                self.log_error(&text);
+                self.status = text;
+                Err(error)
+            }
+        }
+    }
+
+    /// Cancel the open batch and revert all pending edits in reverse order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError`] when no batch is open or a revert fails.
+    #[allow(dead_code)] // Public tooling API; composite UI gestures call this later.
+    pub fn cancel_history_batch(&mut self) -> Result<(), HistoryError> {
+        let mut history = std::mem::take(&mut self.history);
+        let result = history.cancel_batch(self);
+        self.history = history;
+        match result {
+            Ok(()) => {
+                let text = lang::msg_history_batch_cancelled(self.lang);
+                self.dirty = true;
+                self.log_warn(&text);
+                self.status = text;
+                Ok(())
+            }
+            Err(error) => {
+                let text = lang::msg_history_error(
+                    self.lang,
+                    self.lang.s().err_history_operation,
+                    &error.to_string(),
+                );
+                self.log_error(&text);
+                self.status = text;
+                Err(error)
+            }
+        }
+    }
+
     // -- Project lifecycle --------------------------------------------------
 
     /// Reset graph, layout, viewport, and theme to the sample project (New).
@@ -1925,7 +2288,9 @@ impl EditorModel {
         self.last_auto_error = None;
         self.location =
             LocationState::new(self.project_path.with_extension("location.native.json"));
+        self.rigging = RiggingState::new();
         self.console.clear();
+        self.history.clear();
         self.log_info(lang::msg_new_project(self.lang));
         self.dirty = false;
         self.status = self.lang.s().status_new_project.to_string();
@@ -1933,10 +2298,14 @@ impl EditorModel {
 
     /// Reset the graph to the built-in sample project (Reset Graph button).
     pub fn reset_graph_to_sample(&mut self) {
+        let before = EditorSnapshot::Graph(self.graph_snapshot());
         self.reset_sample_graph();
         self.graph_interaction = GraphInteraction::None;
-        self.log_info(lang::msg_sample_graph_reset(self.lang));
         self.dirty = true;
+        let after = EditorSnapshot::Graph(self.graph_snapshot());
+        if self.record_edit_or_log(EditorEditKind::GraphResetSample, before, after) {
+            self.log_info(lang::msg_sample_graph_reset(self.lang));
+        }
     }
 
     fn reset_sample_graph(&mut self) {
@@ -2069,6 +2438,7 @@ impl EditorModel {
 
     /// Add a node of `kind` at the first free deterministic grid slot.
     pub fn add_node(&mut self, kind: NodeKind) -> Option<EditorNodeId> {
+        let before = EditorSnapshot::Graph(self.graph_snapshot());
         let position = self.free_node_position();
         let spec = NodeSpec::new(
             kind.title(self.lang),
@@ -2094,13 +2464,17 @@ impl EditorModel {
                     ));
                 }
                 self.graph_interaction = GraphInteraction::None;
+                self.dirty = true;
+                self.sync_runtime_silent();
+                let after = EditorSnapshot::Graph(self.graph_snapshot());
+                if !self.record_edit_or_log(EditorEditKind::GraphAddNode, before, after) {
+                    return None;
+                }
                 self.log_info(lang::msg_added_node(
                     self.lang,
                     id.get(),
                     kind.title(self.lang),
                 ));
-                self.dirty = true;
-                self.sync_runtime_silent();
                 Some(id)
             }
             Err(error) => {
@@ -2167,6 +2541,7 @@ impl EditorModel {
 
     /// Delete all selected links and nodes (Delete key / inspector button).
     pub fn delete_selection(&mut self) -> usize {
+        let before = EditorSnapshot::Graph(self.graph_snapshot());
         let links: Vec<LinkId> = self.graph.selected_links().iter().copied().collect();
         let nodes: Vec<EditorNodeId> = self.graph.selected_nodes().iter().copied().collect();
         let mut removed = 0_usize;
@@ -2209,6 +2584,10 @@ impl EditorModel {
         if removed > 0 {
             self.dirty = true;
             self.sync_runtime_silent();
+            let after = EditorSnapshot::Graph(self.graph_snapshot());
+            if !self.record_edit_or_log(EditorEditKind::GraphDeleteSelection, before, after) {
+                return 0;
+            }
         }
         removed
     }
@@ -2219,12 +2598,16 @@ impl EditorModel {
             self.log_warn(lang::msg_reset_node_metadata_missing(self.lang));
             return;
         };
+        let before = EditorSnapshot::Graph(self.graph_snapshot());
         if let Some(data) = self.node_data.get_mut(&node) {
             data.params = kind.default_params();
         }
-        self.log_info(lang::msg_reset_node_params(self.lang, node.get()));
         self.dirty = true;
         self.sync_runtime_silent();
+        let after = EditorSnapshot::Graph(self.graph_snapshot());
+        if self.record_edit_or_log(EditorEditKind::GraphResetParams, before, after) {
+            self.log_info(lang::msg_reset_node_params(self.lang, node.get()));
+        }
     }
 
     /// Set one node parameter after validating the value type/bounds.
@@ -2243,6 +2626,7 @@ impl EditorModel {
             .param_spec(name)
             .ok_or_else(|| lang::msg_node_no_parameter(self.lang, node.get(), name))?;
         validate_param(spec, &value, self.lang)?;
+        let before = EditorSnapshot::Graph(self.graph_snapshot());
         let data = self
             .node_data
             .get_mut(&node)
@@ -2250,11 +2634,21 @@ impl EditorModel {
         data.params.insert(name.to_string(), value);
         self.dirty = true;
         self.sync_runtime_silent();
+        let after = EditorSnapshot::Graph(self.graph_snapshot());
+        self.commit_edit(EditorEditKind::GraphSetParam, before, after)
+            .map_err(|error| {
+                lang::msg_history_error(
+                    self.lang,
+                    self.lang.s().err_history_operation,
+                    &error.to_string(),
+                )
+            })?;
         Ok(())
     }
 
     /// Deterministic column/row auto-layout of all graph nodes.
     pub fn auto_layout(&mut self) {
+        let before = EditorSnapshot::Graph(self.graph_snapshot());
         let mut columns: BTreeMap<usize, Vec<EditorNodeId>> = BTreeMap::new();
         for node in self.graph.nodes() {
             let column = self
@@ -2276,11 +2670,15 @@ impl EditorModel {
         if let Ok(camera) = EditorCamera::new([10.0, 40.0], 0.62) {
             *self.graph.camera_mut() = camera;
         }
+        self.dirty = true;
+        let after = EditorSnapshot::Graph(self.graph_snapshot());
+        if !self.record_edit_or_log(EditorEditKind::GraphAutoLayout, before, after) {
+            return;
+        }
         self.log_info(lang::msg_auto_layout_applied(self.lang));
         if failed > 0 {
             self.log_warn(lang::msg_auto_layout_skipped(self.lang, failed));
         }
-        self.dirty = true;
     }
 
     // -- Graph pointer interactions ----------------------------------------
@@ -3021,6 +3419,10 @@ impl EditorModel {
             .keys_down
             .iter()
             .any(|code| *code == KEY_CTRL_LEFT || *code == KEY_CTRL_RIGHT);
+        let shift = snapshot
+            .keys_down
+            .iter()
+            .any(|code| *code == KEY_SHIFT_LEFT || *code == KEY_SHIFT_RIGHT);
         let pressed = |code: i32| snapshot.keys_pressed.contains(&code);
         if ctrl && pressed(KEY_S) {
             self.execute_command(EditorCommand::Save);
@@ -3030,6 +3432,16 @@ impl EditorModel {
         }
         if ctrl && pressed(KEY_N) {
             self.execute_command(EditorCommand::New);
+        }
+        if ctrl && pressed(KEY_Z) {
+            if shift {
+                let _ = self.redo();
+            } else {
+                let _ = self.undo();
+            }
+        }
+        if ctrl && pressed(KEY_Y) {
+            let _ = self.redo();
         }
         if pressed(KEY_F5) {
             let label = self.lang.s().report_validate;
@@ -3046,11 +3458,7 @@ impl EditorModel {
             let _ = self.delete_selection();
         }
         if pressed(KEY_TAB) {
-            let reverse = snapshot
-                .keys_down
-                .iter()
-                .any(|code| *code == KEY_SHIFT_LEFT || *code == KEY_SHIFT_RIGHT);
-            self.cycle_panel(reverse);
+            self.cycle_panel(shift);
         }
         for (index, panel) in Panel::ALL.into_iter().take(6).enumerate() {
             if pressed(KEY_1 + index as i32) {
@@ -3122,8 +3530,13 @@ impl EditorModel {
     pub fn location_generate(&mut self) {
         let preset = self.location.preset;
         let seed = self.location.seed;
+        let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.regenerate(preset, seed) {
             Ok(()) => {
+                let after = EditorSnapshot::Location(self.location_snapshot());
+                if !self.record_edit_or_log(EditorEditKind::LocationGenerate, before, after) {
+                    return;
+                }
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3139,8 +3552,13 @@ impl EditorModel {
 
     /// Cycle to the next location preset and regenerate.
     pub fn location_cycle_preset(&mut self) {
+        let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.cycle_preset() {
             Ok(()) => {
+                let after = EditorSnapshot::Location(self.location_snapshot());
+                if !self.record_edit_or_log(EditorEditKind::LocationPreset, before, after) {
+                    return;
+                }
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3156,8 +3574,13 @@ impl EditorModel {
 
     /// Nudge the location generator seed and regenerate.
     pub fn location_nudge_seed(&mut self, delta: i64) {
+        let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.nudge_seed(delta) {
             Ok(()) => {
+                let after = EditorSnapshot::Location(self.location_snapshot());
+                if !self.record_edit_or_log(EditorEditKind::LocationSeed, before, after) {
+                    return;
+                }
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3187,8 +3610,13 @@ impl EditorModel {
 
     /// Edit one parameter of the selected location object (transactional).
     pub fn location_adjust_selected(&mut self, field: LocationParamField, value: f32) {
+        let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.adjust_selected(field, value) {
             Ok(()) => {
+                let after = EditorSnapshot::Location(self.location_snapshot());
+                if !self.record_edit_or_log(EditorEditKind::LocationAdjust, before, after) {
+                    return;
+                }
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3223,8 +3651,13 @@ impl EditorModel {
     /// Load the native location scene from its JSON path.
     pub fn location_load(&mut self) {
         let path = self.location.path.clone();
+        let before = EditorSnapshot::Location(self.location_snapshot());
         match self.location.load_from(&path) {
             Ok(()) => {
+                let after = EditorSnapshot::Location(self.location_snapshot());
+                if !self.record_edit_or_log(EditorEditKind::LocationLoad, before, after) {
+                    return;
+                }
                 let text = self.location.last_message.clone();
                 self.log_info(&text);
                 self.status = text;
@@ -3235,6 +3668,92 @@ impl EditorModel {
                 self.status = text;
             }
         }
+    }
+
+    // -- Rigging actions ----------------------------------------------------
+
+    /// Add a joint to the rigging skeleton and record it in the edit history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when the joint or hierarchy is invalid, a rigging
+    /// limit is exceeded, or the history entry cannot be recorded (the rigging
+    /// state is restored on failure).
+    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
+    pub fn rigging_add_joint(&mut self, joint: Joint) -> Result<usize, RigError> {
+        let before = self.rigging_snapshot();
+        let index = self.rigging.skeleton.add_joint(joint)?;
+        self.rigging.last_message = format!("добавлен сустав #{index}");
+        self.rigging.last_ok = true;
+        let after = self.rigging_snapshot();
+        self.commit_edit(
+            EditorEditKind::RiggingAddJoint,
+            EditorSnapshot::Rigging(before),
+            EditorSnapshot::Rigging(after),
+        )
+        .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        Ok(index)
+    }
+
+    /// Assign validated skin weights to a vertex (transactional undoable edit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] for invalid influences/weights/limits or when the
+    /// history entry cannot be recorded (state is restored on failure).
+    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
+    pub fn rigging_assign_weights(
+        &mut self,
+        vertex: usize,
+        influences: Vec<Weight>,
+        normalize: bool,
+    ) -> Result<(), RigError> {
+        let before = self.rigging_snapshot();
+        self.rigging.assign_weights(vertex, influences, normalize)?;
+        let after = self.rigging_snapshot();
+        self.commit_edit(
+            EditorEditKind::RiggingWeights,
+            EditorSnapshot::Rigging(before),
+            EditorSnapshot::Rigging(after),
+        )
+        .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Normalize all skin weights; returns `true` when weights actually changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError`] when the history entry cannot be recorded (the
+    /// rigging state is restored on failure).
+    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
+    pub fn rigging_normalize_weights(&mut self) -> Result<bool, RigError> {
+        let before = self.rigging_snapshot();
+        self.rigging.normalize_all();
+        let after = self.rigging_snapshot();
+        if before.weights == after.weights {
+            self.rigging.last_message = before.last_message;
+            self.rigging.last_ok = before.last_ok;
+            return Ok(false);
+        }
+        self.commit_edit(
+            EditorEditKind::RiggingNormalize,
+            EditorSnapshot::Rigging(before),
+            EditorSnapshot::Rigging(after),
+        )
+        .map_err(|error| RigError::HistoryFailed(error.to_string()))?;
+        Ok(true)
+    }
+
+    /// Select a rigging joint by index (view selection; not an undoable edit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RigError::IndexOutOfRange`] when the joint index is out of
+    /// bounds.
+    #[allow(dead_code)] // Rigging panel wiring follows; API is covered by tests.
+    pub fn rigging_select_joint(&mut self, index: Option<usize>) -> Result<(), RigError> {
+        self.rigging.select_joint(index)
     }
 
     // -- Content actions ----------------------------------------------------
@@ -3283,31 +3802,82 @@ impl EditorModel {
         };
         let message = match builtin {
             BuiltinAsset::CubeMesh => {
+                let before = self.viewport_snapshot();
                 self.viewport.mesh_shape = MeshShape::Cube;
+                if !self.commit_viewport_edit(EditorEditKind::ViewportMesh, before) {
+                    return ApplyOutcome {
+                        applied: false,
+                        message: lang.s().err_history_operation.to_string(),
+                    };
+                }
                 lang::msg_mesh_shape_changed(lang, MeshShape::Cube.display_name(lang))
             }
             BuiltinAsset::SphereMesh => {
+                let before = self.viewport_snapshot();
                 self.viewport.mesh_shape = MeshShape::Sphere;
+                if !self.commit_viewport_edit(EditorEditKind::ViewportMesh, before) {
+                    return ApplyOutcome {
+                        applied: false,
+                        message: lang.s().err_history_operation.to_string(),
+                    };
+                }
                 lang::msg_mesh_shape_changed(lang, MeshShape::Sphere.display_name(lang))
             }
             BuiltinAsset::QuadMesh => {
+                let before = self.viewport_snapshot();
                 self.viewport.mesh_shape = MeshShape::Quad;
+                if !self.commit_viewport_edit(EditorEditKind::ViewportMesh, before) {
+                    return ApplyOutcome {
+                        applied: false,
+                        message: lang.s().err_history_operation.to_string(),
+                    };
+                }
                 lang::msg_mesh_shape_changed(lang, MeshShape::Quad.display_name(lang))
             }
             BuiltinAsset::CheckerTexture => {
+                let before = self.viewport_snapshot();
                 self.viewport.texture_preview = TexturePreview::Checker;
+                if !self.commit_viewport_edit(EditorEditKind::ViewportTexture, before) {
+                    return ApplyOutcome {
+                        applied: false,
+                        message: lang.s().err_history_operation.to_string(),
+                    };
+                }
                 lang::msg_texture_preview_changed(lang, TexturePreview::Checker.display_name(lang))
             }
             BuiltinAsset::NoiseTexture => {
+                let before = self.viewport_snapshot();
                 self.viewport.texture_preview = TexturePreview::Noise;
+                if !self.commit_viewport_edit(EditorEditKind::ViewportTexture, before) {
+                    return ApplyOutcome {
+                        applied: false,
+                        message: lang.s().err_history_operation.to_string(),
+                    };
+                }
                 lang::msg_texture_preview_changed(lang, TexturePreview::Noise.display_name(lang))
             }
             BuiltinAsset::Material => {
+                let before = self.viewport_snapshot();
                 self.viewport.texture_preview = TexturePreview::Graph;
+                if !self.commit_viewport_edit(EditorEditKind::ViewportMaterial, before) {
+                    return ApplyOutcome {
+                        applied: false,
+                        message: lang.s().err_history_operation.to_string(),
+                    };
+                }
                 lang::msg_material_preview_changed(lang)
             }
             BuiltinAsset::ExampleGraph => {
+                let before = EditorSnapshot::Graph(self.graph_snapshot());
                 self.reset_sample_graph();
+                self.graph_interaction = GraphInteraction::None;
+                let after = EditorSnapshot::Graph(self.graph_snapshot());
+                if !self.record_edit_or_log(EditorEditKind::GraphResetSample, before, after) {
+                    return ApplyOutcome {
+                        applied: false,
+                        message: lang.s().err_history_operation.to_string(),
+                    };
+                }
                 lang::msg_sample_graph_from_example(lang)
             }
             BuiltinAsset::DockLayout => {
@@ -3639,6 +4209,7 @@ impl EditorModel {
         }
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
+        self.history.clear();
         self.status = self.lang.s().status_ready.to_string();
         self.console.clamp_scroll(0);
         self.sync_runtime_silent();
@@ -3704,6 +4275,8 @@ const KEY_SPACE: i32 = 32;
 const KEY_S: i32 = 83;
 const KEY_L: i32 = 76;
 const KEY_N: i32 = 78;
+const KEY_Y: i32 = 89;
+const KEY_Z: i32 = 90;
 const KEY_W: i32 = 87;
 const KEY_A: i32 = 65;
 const KEY_D: i32 = 68;
@@ -5229,5 +5802,463 @@ mod tests {
         assert!(warning.contains("папка ресурсов не задана"));
         let warning_en = browser.refresh(None, Lang::En).unwrap();
         assert!(warning_en.contains("built-in assets only"));
+    }
+
+    #[test]
+    fn history_graph_edits_undo_redo_and_invalid_edits_are_not_recorded() {
+        let mut model = model();
+        let baseline = model.project_json_string().unwrap();
+        assert_eq!(model.history_undo_depth(), 0);
+        assert!(!model.history_can_undo());
+        assert!(!model.history_can_redo());
+
+        let added = model.add_node(NodeKind::Gain).unwrap();
+        assert!(model.graph.node(added).is_ok());
+        let after_add = model.project_json_string().unwrap();
+        assert_ne!(after_add, baseline);
+        assert_eq!(model.history_undo_depth(), 1);
+        assert!(model.history_can_undo());
+        let add_meta = model.history().next_undo_meta().unwrap();
+        assert_eq!(add_meta.kind, "graph.add_node");
+        assert_eq!(add_meta.id.get(), 1);
+
+        let speed = model
+            .node_data
+            .iter()
+            .find(|(_, data)| data.kind == NodeKind::ConstantFloat)
+            .map(|(id, _)| *id)
+            .unwrap();
+        let before_bad = model.project_json_string().unwrap();
+        assert!(model
+            .set_node_param(speed, "value", ParamValue::Number(99.0))
+            .is_err());
+        assert!(model
+            .set_node_param(speed, "missing", ParamValue::Number(1.0))
+            .is_err());
+        assert_eq!(model.history_undo_depth(), 1);
+        assert_eq!(model.project_json_string().unwrap(), before_bad);
+
+        model
+            .set_node_param(speed, "value", ParamValue::Number(0.25))
+            .unwrap();
+        let after_param = model.project_json_string().unwrap();
+        assert_eq!(model.history_undo_depth(), 2);
+
+        let undone = model.undo().unwrap();
+        assert_eq!(undone.kind, "graph.set_param");
+        assert_eq!(model.project_json_string().unwrap(), after_add);
+        let undone = model.undo().unwrap();
+        assert_eq!(undone.id.get(), 1);
+        assert_eq!(model.project_json_string().unwrap(), baseline);
+        assert_eq!(model.history_undo_depth(), 0);
+        assert_eq!(model.history_redo_depth(), 2);
+        assert_eq!(model.undo().unwrap_err(), HistoryError::NothingToUndo);
+        assert_eq!(model.project_json_string().unwrap(), baseline);
+
+        model.redo().unwrap();
+        assert_eq!(model.project_json_string().unwrap(), after_add);
+        let redone = model.redo().unwrap();
+        assert_eq!(redone.id.get(), 2);
+        assert_eq!(model.project_json_string().unwrap(), after_param);
+        assert_eq!(model.redo().unwrap_err(), HistoryError::NothingToRedo);
+
+        // A new edit after undo invalidates the redo stack deterministically.
+        model.undo().unwrap();
+        let meta = model.add_node(NodeKind::CheckerTexture).unwrap();
+        assert!(model.graph.node(meta).is_ok());
+        assert_eq!(model.history_redo_depth(), 0);
+        assert!(!model.history_can_redo());
+        assert!(model.console.entries().any(|entry| {
+            entry.text.contains("отменено действие") || entry.text.contains("повторено действие")
+        }));
+
+        // Delete/reset/layout edits undo and redo atomically too.
+        let mut fresh = EditorModel::new(temp_path("fresh_history"), None);
+        let fresh_baseline = fresh.project_json_string().unwrap();
+        let extra = fresh.add_node(NodeKind::NoiseTexture).unwrap();
+        fresh.graph.select_only_node(extra).unwrap();
+        assert_eq!(fresh.delete_selection(), 1);
+        assert!(fresh.graph.node(extra).is_err());
+        fresh.undo().unwrap();
+        assert!(fresh.graph.node(extra).is_ok());
+        fresh.undo().unwrap();
+        assert_eq!(fresh.project_json_string().unwrap(), fresh_baseline);
+        let positions: Vec<[f32; 2]> = fresh.graph.nodes().map(|node| node.position()).collect();
+        fresh.auto_layout();
+        let laid_out: Vec<[f32; 2]> = fresh.graph.nodes().map(|node| node.position()).collect();
+        assert_ne!(positions, laid_out);
+        fresh.undo().unwrap();
+        let restored: Vec<[f32; 2]> = fresh.graph.nodes().map(|node| node.position()).collect();
+        assert_eq!(restored, positions);
+        // Reset params is undoable.
+        let node = fresh
+            .node_data
+            .iter()
+            .find(|(_, data)| data.kind == NodeKind::ConstantFloat)
+            .map(|(id, _)| *id)
+            .unwrap();
+        fresh
+            .set_node_param(node, "value", ParamValue::Number(0.3))
+            .unwrap();
+        fresh.reset_node_params(node);
+        assert!((fresh.viewport.applied.speed - 1.0).abs() < 1e-9);
+        fresh.undo().unwrap();
+        assert!((fresh.viewport.applied.speed - 0.3).abs() < 1e-9);
+        fresh.undo().unwrap();
+        assert!((fresh.viewport.applied.speed - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn history_location_scene_edits_undo_redo_and_reject_invalid_values() {
+        let mut model = model();
+        let baseline_scene = model.location.scene.clone().unwrap();
+        let baseline_json = baseline_scene.to_json_pretty().unwrap();
+        let initial_preset = model.location.preset;
+        let initial_seed = model.location.seed;
+
+        model.location_adjust_selected(LocationParamField::Scale, 1.25);
+        assert_eq!(model.history_undo_depth(), 1);
+        assert!((model.location.selected_object().unwrap().params.scale - 1.25).abs() < 1e-6);
+        let after_adjust = model.location.scene.clone().unwrap();
+        model.undo().unwrap();
+        assert_eq!(model.location.scene.as_ref().unwrap(), &baseline_scene);
+        assert_eq!(
+            model.location.scene().unwrap().to_json_pretty().unwrap(),
+            baseline_json
+        );
+        model.redo().unwrap();
+        assert_eq!(model.location.scene.as_ref().unwrap(), &after_adjust);
+
+        let depth = model.history_undo_depth();
+        model.location_adjust_selected(LocationParamField::Scale, 100.0);
+        model.location_adjust_selected(LocationParamField::Moss, f32::NAN);
+        assert_eq!(model.history_undo_depth(), depth);
+        assert_eq!(model.location.scene.as_ref().unwrap(), &after_adjust);
+
+        model.location_cycle_preset();
+        assert_ne!(model.location.preset, initial_preset);
+        assert_eq!(model.history_undo_depth(), depth + 1);
+        model.undo().unwrap();
+        assert_eq!(model.location.preset, initial_preset);
+        assert_eq!(model.location.scene.as_ref().unwrap(), &after_adjust);
+
+        model.location_nudge_seed(7);
+        assert_ne!(model.location.seed, initial_seed);
+        model.undo().unwrap();
+        assert_eq!(model.location.seed, initial_seed);
+        assert_eq!(model.location.scene.as_ref().unwrap(), &after_adjust);
+
+        model.location_generate();
+        assert_eq!(model.history_undo_depth(), depth + 1);
+        model.undo().unwrap();
+        assert_eq!(model.location.scene.as_ref().unwrap(), &after_adjust);
+    }
+
+    #[test]
+    fn history_mesh_and_material_content_edits_undo_redo() {
+        let mut model = model();
+        let before_mesh = model.viewport.mesh_shape;
+        let before_texture = model.viewport.texture_preview;
+        let sphere = model
+            .content
+            .items
+            .iter()
+            .position(|item| item.builtin == Some(BuiltinAsset::SphereMesh))
+            .unwrap();
+        model.select_content(Some(sphere));
+        let outcome = model.apply_selected_content();
+        assert!(outcome.applied);
+        assert_eq!(model.viewport.mesh_shape, MeshShape::Sphere);
+        assert_eq!(model.history_undo_depth(), 1);
+        model.undo().unwrap();
+        assert_eq!(model.viewport.mesh_shape, before_mesh);
+        model.redo().unwrap();
+        assert_eq!(model.viewport.mesh_shape, MeshShape::Sphere);
+
+        let noise = model
+            .content
+            .items
+            .iter()
+            .position(|item| item.builtin == Some(BuiltinAsset::NoiseTexture))
+            .unwrap();
+        model.select_content(Some(noise));
+        assert!(model.apply_selected_content().applied);
+        assert_eq!(model.viewport.texture_preview, TexturePreview::Noise);
+        model.undo().unwrap();
+        assert_eq!(model.viewport.texture_preview, before_texture);
+
+        let material = model
+            .content
+            .items
+            .iter()
+            .position(|item| item.builtin == Some(BuiltinAsset::Material))
+            .unwrap();
+        model.select_content(Some(material));
+        assert!(model.apply_selected_content().applied);
+        assert_eq!(model.viewport.texture_preview, TexturePreview::Graph);
+        assert_eq!(model.history_undo_depth(), 2);
+        model.undo().unwrap();
+        assert_eq!(model.viewport.texture_preview, before_texture);
+    }
+
+    #[test]
+    fn history_rigging_joint_weights_undo_redo_and_validation() {
+        let mut model = model();
+        let initial_joints = model.rigging.skeleton.len();
+        let joint = Joint::new(
+            "arm".to_string(),
+            Some(0),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap();
+        let index = model.rigging_add_joint(joint).unwrap();
+        assert_eq!(index, initial_joints);
+        assert_eq!(model.rigging.skeleton.len(), initial_joints + 1);
+        assert_eq!(model.history_undo_depth(), 1);
+
+        let invalid = Joint::new(
+            "bad".to_string(),
+            Some(999),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap();
+        assert!(model.rigging_add_joint(invalid).is_err());
+        assert_eq!(model.history_undo_depth(), 1);
+
+        let weight = Weight {
+            joint: 0,
+            value: 1.0,
+        };
+        model
+            .rigging_assign_weights(0, vec![weight], false)
+            .unwrap();
+        assert_eq!(model.rigging.preview_count(), 1);
+        assert_eq!(model.history_undo_depth(), 2);
+
+        let too_many = vec![weight; model.rigging.max_influences + 1];
+        assert!(model.rigging_assign_weights(1, too_many, true).is_err());
+        assert_eq!(model.history_undo_depth(), 2);
+        assert_eq!(model.rigging.preview_count(), 1);
+        assert!(!model.rigging_normalize_weights().unwrap());
+        assert_eq!(model.history_undo_depth(), 2);
+
+        model.undo().unwrap();
+        assert_eq!(model.rigging.preview_count(), 0);
+        model.undo().unwrap();
+        assert_eq!(model.rigging.skeleton.len(), initial_joints);
+        model.redo().unwrap();
+        assert_eq!(model.rigging.skeleton.len(), initial_joints + 1);
+        model.rigging_select_joint(Some(1)).unwrap();
+        assert_eq!(model.rigging.selected_joint, Some(1));
+        assert!(model.rigging_select_joint(Some(99)).is_err());
+    }
+
+    #[test]
+    fn history_batch_groups_real_editor_edits_atomically() {
+        let mut model = model();
+        let baseline_graph = model.project_json_string().unwrap();
+        let baseline_scale = model.location.selected_object().unwrap().params.scale;
+        let baseline_mesh = model.viewport.mesh_shape;
+
+        model.begin_history_batch("правка сцены").unwrap();
+        assert_eq!(model.history_batch_depth(), 1);
+        let added = model.add_node(NodeKind::Gain).unwrap();
+        model.location_adjust_selected(LocationParamField::Scale, 1.5);
+        let sphere = model
+            .content
+            .items
+            .iter()
+            .position(|item| item.builtin == Some(BuiltinAsset::SphereMesh))
+            .unwrap();
+        model.select_content(Some(sphere));
+        assert!(model.apply_selected_content().applied);
+        assert_eq!(model.history_undo_depth(), 0);
+        let committed = model.end_history_batch().unwrap();
+        let CommandOutcome::Recorded(meta) = committed else {
+            panic!("expected committed batch");
+        };
+        assert_eq!(meta.kind, "batch");
+        assert_eq!(meta.label, "правка сцены");
+        assert_eq!(meta.operations, 3);
+        assert_eq!(model.history_undo_depth(), 1);
+        assert_eq!(model.history_batch_depth(), 0);
+        assert!(model.graph.node(added).is_ok());
+        assert!((model.location.selected_object().unwrap().params.scale - 1.5).abs() < 1e-6);
+        assert_eq!(model.viewport.mesh_shape, MeshShape::Sphere);
+
+        model.undo().unwrap();
+        assert_eq!(model.project_json_string().unwrap(), baseline_graph);
+        assert_eq!(model.viewport.mesh_shape, baseline_mesh);
+        assert!(
+            (model.location.selected_object().unwrap().params.scale - baseline_scale).abs() < 1e-6
+        );
+        assert!(model.graph.node(added).is_err());
+        model.redo().unwrap();
+        assert!(model.graph.node(added).is_ok());
+        assert_eq!(model.viewport.mesh_shape, MeshShape::Sphere);
+
+        // Nested groups accumulate into one atomic entry.
+        let depth_before = model.history_undo_depth();
+        let graph_before = model.project_json_string().unwrap();
+        model.begin_history_batch("внешняя").unwrap();
+        model.begin_history_batch("вложенная").unwrap();
+        let nested = model.add_node(NodeKind::CheckerTexture).unwrap();
+        let inner = model.end_history_batch().unwrap();
+        assert!(matches!(
+            inner,
+            CommandOutcome::Grouped {
+                pending_ops: 1,
+                depth: 1
+            }
+        ));
+        model.location_nudge_seed(3);
+        assert!(matches!(
+            model.end_history_batch().unwrap(),
+            CommandOutcome::Recorded(_)
+        ));
+        assert_eq!(model.history_undo_depth(), depth_before + 1);
+        assert!(matches!(
+            model.end_history_batch().unwrap_err(),
+            HistoryError::NoOpenBatch
+        ));
+        model.undo().unwrap();
+        assert_eq!(model.project_json_string().unwrap(), graph_before);
+        assert!(model.graph.node(nested).is_err());
+    }
+
+    #[test]
+    fn history_empty_and_cancelled_batches_validate_state_and_limits() {
+        let mut model = model();
+        let baseline_graph = model.project_json_string().unwrap();
+        let baseline_scale = model.location.selected_object().unwrap().params.scale;
+        model.begin_history_batch("пусто").unwrap();
+        assert_eq!(
+            model.end_history_batch().unwrap_err(),
+            HistoryError::EmptyBatch
+        );
+        assert_eq!(model.history_undo_depth(), 0);
+        assert!(model.begin_history_batch(" ").is_err());
+
+        model.begin_history_batch("отмена").unwrap();
+        model.add_node(NodeKind::Gain).unwrap();
+        model.location_adjust_selected(LocationParamField::Scale, 1.75);
+        assert_ne!(model.project_json_string().unwrap(), baseline_graph);
+        model.cancel_history_batch().unwrap();
+        assert_eq!(model.project_json_string().unwrap(), baseline_graph);
+        assert!(
+            (model.location.selected_object().unwrap().params.scale - baseline_scale).abs() < 1e-6
+        );
+        assert_eq!(model.history_undo_depth(), 0);
+        assert_eq!(model.history_batch_depth(), 0);
+
+        // Bounded model history evicts oldest entries deterministically.
+        let mut bounded = EditorModel::new(temp_path("bounded_history"), None);
+        bounded.history = CommandHistory::with_limit(2).unwrap();
+        for builtin in [
+            BuiltinAsset::SphereMesh,
+            BuiltinAsset::QuadMesh,
+            BuiltinAsset::CubeMesh,
+        ] {
+            let index = bounded
+                .content
+                .items
+                .iter()
+                .position(|item| item.builtin == Some(builtin))
+                .unwrap();
+            bounded.select_content(Some(index));
+            assert!(bounded.apply_selected_content().applied);
+        }
+        assert_eq!(bounded.history_undo_depth(), 2);
+        bounded.undo().unwrap();
+        assert_eq!(bounded.viewport.mesh_shape, MeshShape::Quad);
+        bounded.undo().unwrap();
+        assert_eq!(bounded.viewport.mesh_shape, MeshShape::Sphere);
+        assert_eq!(bounded.undo().unwrap_err(), HistoryError::NothingToUndo);
+    }
+
+    #[test]
+    fn history_shortcuts_ctrl_z_ctrl_y_ctrl_shift_z_and_project_lifecycle() {
+        let mut model = model();
+        let baseline = model.project_json_string().unwrap();
+        let _ = model.add_node(NodeKind::Gain).unwrap();
+        let after_add = model.project_json_string().unwrap();
+        let ctrl_z = snapshot_with([
+            InputEvent::Key {
+                code: KEY_CTRL_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: KEY_Z,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        model.handle_shortcuts(&ctrl_z);
+        assert_eq!(model.project_json_string().unwrap(), baseline);
+        let ctrl_y = snapshot_with([
+            InputEvent::Key {
+                code: KEY_CTRL_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: KEY_Y,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        model.handle_shortcuts(&ctrl_y);
+        assert_eq!(model.project_json_string().unwrap(), after_add);
+        model.handle_shortcuts(&ctrl_z);
+        assert_eq!(model.project_json_string().unwrap(), baseline);
+        let ctrl_shift_z = snapshot_with([
+            InputEvent::Key {
+                code: KEY_CTRL_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: KEY_SHIFT_LEFT,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::Key {
+                code: KEY_Z,
+                state: ButtonState::Pressed,
+            },
+        ]);
+        model.handle_shortcuts(&ctrl_shift_z);
+        assert_eq!(model.project_json_string().unwrap(), after_add);
+
+        model.new_project();
+        assert_eq!(model.history_undo_depth(), 0);
+        assert_eq!(model.history_redo_depth(), 0);
+        assert!(!model.history_can_undo());
+        assert!(!model.history_can_redo());
+        assert!(!model.history().can_undo());
+        assert!(!model.history().can_redo());
+        assert_eq!(model.undo().unwrap_err(), HistoryError::NothingToUndo);
+        assert_eq!(model.redo().unwrap_err(), HistoryError::NothingToRedo);
+        assert_eq!(
+            model.history().max_entries(),
+            crate::command_history::MAX_HISTORY_ENTRIES
+        );
+        assert!(model
+            .console
+            .entries()
+            .any(|entry| entry.text.contains("нечего отменить")));
+
+        let path = temp_path("history_clear");
+        let mut project = EditorModel::new(path.clone(), None);
+        let _ = project.add_node(NodeKind::Gain).unwrap();
+        project.save_to_path(&path).unwrap();
+        project.load_from_path(&path).unwrap();
+        assert_eq!(project.history_undo_depth(), 0);
+        assert_eq!(project.history_redo_depth(), 0);
+        assert!(project.undo().is_err());
+        let _ = fs::remove_file(&path);
+
+        // Failed reset of missing node metadata neither mutates state nor history.
+        let mut model = EditorModel::new(temp_path("missing_reset_history"), None);
+        let depth = model.history_undo_depth();
+        model.reset_node_params(EditorNodeId::new(999_999));
+        assert_eq!(model.history_undo_depth(), depth);
     }
 }

@@ -735,12 +735,14 @@ pub fn register_core_kernels(executor: &mut Executor<'_>) {
     register_core_kernels_with_types(executor, TypeRegistry::default());
 }
 
+/// Register core kernels using an explicit type conversion registry.
 pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters: TypeRegistry) {
     executor.register_kind("Convert", ConversionKernel { converters });
     executor.register_kind("ConstantInt", ConstantKernel);
     executor.register_kind("ConstantFloat", ConstantKernel);
     executor.register_kind("ConstantVec3", ConstantKernel);
     executor.register_kind("ConstantQuaternion", ConstantKernel);
+    executor.register_kind("ConstantText", ConstantKernel);
     executor.register_kind("Add", |inputs: &[Value]| {
         if inputs.len() != 2 {
             return Err("Add expects exactly two inputs".into());
@@ -765,6 +767,10 @@ pub fn register_core_kernels_with_types(executor: &mut Executor<'_>, converters:
     executor.register_kind("CheckerTexture", CheckerTextureKernel);
     executor.register_kind("NoiseTexture", NoiseTextureKernel);
     executor.register_kind("TextTexture", TextTextureKernel::new());
+    executor.register_kind("Material", MaterialKernel);
+    executor.register_kind("Camera", CameraKernel);
+    executor.register_kind("Scene", SceneKernel);
+    executor.register_kind("RenderToTexture", RenderToTextureKernel);
     register_vector_kernels(executor);
     register_quaternion_kernels(executor);
     register_pga_kernels(executor);
@@ -872,6 +878,427 @@ fn register_pga_kernels(executor: &mut Executor<'_>) {
     executor.register_kind("GaValueFromPga3d", GaValueFromPga3dKernel);
     executor.register_kind("GaValueToPga3d", GaValueToPga3dKernel);
     executor.register_kind("GaFieldRole", GaFieldRoleKernel);
+}
+
+fn node_text_param(node: &Node, name: &str, default: &str) -> Result<String, String> {
+    match node.parameter(name) {
+        None => Ok(default.to_owned()),
+        Some(Value::Text(value)) => Ok(value.clone()),
+        Some(other) => Err(format!(
+            "parameter '{}' must be text, got {}",
+            name,
+            other.type_name()
+        )),
+    }
+}
+
+fn node_number_param(node: &Node, name: &str, default: f64) -> Result<f64, String> {
+    let value = match node.parameter(name) {
+        None => default,
+        Some(Value::Number(value)) => *value,
+        Some(Value::Integer(value)) => *value as f64,
+        Some(other) => {
+            return Err(format!(
+                "parameter '{}' must be number, got {}",
+                name,
+                other.type_name()
+            ))
+        }
+    };
+    if !value.is_finite() {
+        return Err(format!("parameter '{name}' must be finite"));
+    }
+    Ok(value)
+}
+
+fn node_vec3_param(node: &Node, name: &str, default: [f32; 3]) -> Result<[f32; 3], String> {
+    match node.parameter(name) {
+        None => Ok(default),
+        Some(Value::Vector3(values)) => {
+            for value in values {
+                if !value.is_finite() {
+                    return Err(format!("parameter '{name}' must contain finite values"));
+                }
+            }
+            Ok(*values)
+        }
+        Some(other) => Err(format!(
+            "parameter '{}' must be vec3, got {}",
+            name,
+            other.type_name()
+        )),
+    }
+}
+
+fn node_bool_param(node: &Node, name: &str, default: bool) -> Result<bool, String> {
+    match node.parameter(name) {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(format!(
+            "parameter '{}' must be boolean, got {}",
+            name,
+            other.type_name()
+        )),
+    }
+}
+
+fn json_escape_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_to_string(value: &crate::json::Value) -> Result<String, String> {
+    crate::json::to_string(value).map_err(|error| error.to_string())
+}
+
+fn normalize_json_text(label: &str, text: &str) -> Result<String, String> {
+    let value = crate::json::parse(text).map_err(|error| format!("{label}: {error}"))?;
+    json_to_string(&value).map_err(|error| format!("{label}: {error}"))
+}
+
+fn validate_material_json(label: &str, text: &str) -> Result<String, String> {
+    let value = crate::json::parse(text).map_err(|error| format!("{label}: {error}"))?;
+    let _object = value
+        .as_object()
+        .ok_or_else(|| format!("{label}: expected JSON object"))?;
+    let schema = value
+        .get("schema")
+        .and_then(crate::json::Value::as_u64)
+        .ok_or_else(|| format!("{label}: schema must be integer"))?;
+    if schema != 1 {
+        return Err(format!("{label}: unsupported schema {schema}"));
+    }
+    let name = value
+        .get("name")
+        .and_then(crate::json::Value::as_str)
+        .ok_or_else(|| format!("{label}: name must be string"))?;
+    if name.trim().is_empty() {
+        return Err(format!("{label}: name must not be empty"));
+    }
+    let params_ok = value
+        .get("parameters")
+        .and_then(crate::json::Value::as_object)
+        .is_some();
+    if !params_ok {
+        return Err(format!("{label}: parameters must be object"));
+    }
+    let textures_ok = value
+        .get("textures")
+        .and_then(crate::json::Value::as_object)
+        .is_some();
+    if !textures_ok {
+        return Err(format!("{label}: textures must be object"));
+    }
+    json_to_string(&value).map_err(|error| format!("{label}: {error}"))
+}
+
+fn validate_scene_json(label: &str, text: &str) -> Result<String, String> {
+    let value = crate::json::parse(text).map_err(|error| format!("{label}: {error}"))?;
+    let _object = value
+        .as_object()
+        .ok_or_else(|| format!("{label}: expected JSON object"))?;
+    let schema = value
+        .get("schema")
+        .and_then(crate::json::Value::as_u64)
+        .ok_or_else(|| format!("{label}: schema must be integer"))?;
+    if schema != 1 {
+        return Err(format!("{label}: unsupported schema {schema}"));
+    }
+    let name = value
+        .get("name")
+        .and_then(crate::json::Value::as_str)
+        .ok_or_else(|| format!("{label}: name must be string"))?;
+    if name.trim().is_empty() {
+        return Err(format!("{label}: name must not be empty"));
+    }
+    for key in ["objects", "lights"] {
+        let arr = value
+            .get(key)
+            .and_then(crate::json::Value::as_array)
+            .ok_or_else(|| format!("{label}: {key} must be array"))?;
+        if arr.len() > 10_000 {
+            return Err(format!("{label}: {key} exceeds limit"));
+        }
+    }
+    let camera = value
+        .get("camera")
+        .and_then(crate::json::Value::as_str)
+        .ok_or_else(|| format!("{label}: camera must be string"))?;
+    if camera.trim().is_empty() {
+        return Err(format!("{label}: camera must not be empty"));
+    }
+    json_to_string(&value).map_err(|error| format!("{label}: {error}"))
+}
+
+struct MaterialKernel;
+impl NodeKernel for MaterialKernel {
+    fn evaluate(&self, _inputs: &[Value]) -> Result<Vec<Value>, String> {
+        Err("Material kernel requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let name = node_text_param(node, "name", "default")?;
+        if name.trim().is_empty() {
+            return Err("Material: name must not be empty".into());
+        }
+        let base_color = node_vec3_param(node, "baseColor", [1.0, 1.0, 1.0])?;
+        for channel in base_color {
+            if !(0.0..=1.0).contains(&channel) {
+                return Err("Material: baseColor channels must be in 0..=1".into());
+            }
+        }
+        let roughness = node_number_param(node, "roughness", 0.5)? as f32;
+        let metallic = node_number_param(node, "metallic", 0.0)? as f32;
+        if !(0.0..=1.0).contains(&roughness) || !(0.0..=1.0).contains(&metallic) {
+            return Err("Material: roughness/metallic must be in 0..=1".into());
+        }
+        let double_sided = node_bool_param(node, "doubleSided", false)?;
+        let base_texture = node_text_param(node, "baseColorTexture", "")?;
+
+        let mut parameters = String::from("{");
+        if let Some(input) = inputs.first() {
+            let text = match input {
+                Value::Text(t) => t.clone(),
+                other => {
+                    return Err(format!(
+                        "Material input 0 must be text JSON, got {}",
+                        other.type_name()
+                    ))
+                }
+            };
+            let value =
+                crate::json::parse(&text).map_err(|e| format!("Material parameters: {e}"))?;
+            let object = value
+                .as_object()
+                .ok_or_else(|| "Material parameters: expected JSON object".to_owned())?;
+            parameters = json_to_string(&crate::json::Value::Object(object.to_vec()))
+                .map_err(|e| format!("Material parameters: {e}"))?;
+        }
+        let _ = parameters;
+
+        let material_json = format!(
+            "{{\"schema\":1,\"name\":{},\"baseColor\":[{:.6},{:.6},{:.6}],\"roughness\":{:.6},\"metallic\":{:.6},\"doubleSided\":{},\"parameters\":{},\"textures\":{{\"baseColor\":{}}}}}",
+            json_escape_string(name.trim()),
+            base_color[0],
+            base_color[1],
+            base_color[2],
+            roughness,
+            metallic,
+            if double_sided { "true" } else { "false" },
+            if inputs.is_empty() { "{}".to_owned() } else {
+                match &inputs[0] {
+                    Value::Text(t) => normalize_json_text("Material parameters", t)?,
+                    _ => "{}".to_owned(),
+                }
+            },
+            json_escape_string(base_texture.trim())
+        );
+        let normalized = validate_material_json("Material", &material_json)?;
+        Ok(vec![Value::Text(normalized)])
+    }
+}
+
+struct CameraKernel;
+impl NodeKernel for CameraKernel {
+    fn evaluate(&self, _inputs: &[Value]) -> Result<Vec<Value>, String> {
+        Err("Camera kernel requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, _inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let position = node_vec3_param(node, "position", [0.0, 0.0, 5.0])?;
+        let target = node_vec3_param(node, "target", [0.0, 0.0, 0.0])?;
+        let up = node_vec3_param(node, "up", [0.0, 1.0, 0.0])?;
+        let fov_y_radians =
+            node_number_param(node, "fovYRadians", std::f64::consts::FRAC_PI_4)? as f32;
+        let aspect = node_number_param(node, "aspect", 16.0 / 9.0)? as f32;
+        let near = node_number_param(node, "near", 0.1)? as f32;
+        let far = node_number_param(node, "far", 100.0)? as f32;
+        if !fov_y_radians.is_finite()
+            || fov_y_radians <= 0.0
+            || fov_y_radians >= std::f32::consts::PI
+        {
+            return Err("Camera: fovYRadians must be in (0, pi)".into());
+        }
+        if !aspect.is_finite() || aspect <= 0.0 {
+            return Err("Camera: aspect must be > 0".into());
+        }
+        if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+            return Err("Camera: near/far must be finite and 0 < near < far".into());
+        }
+        let mut camera = crate::render::Camera::default();
+        camera
+            .set_perspective(fov_y_radians, aspect, near, far)
+            .map_err(|error| format!("Camera: {error:?}"))?;
+        camera
+            .look_at(position, target, up)
+            .map_err(|error| format!("Camera: {error:?}"))?;
+        Ok(vec![
+            Value::Matrix4(*camera.view()),
+            Value::Matrix4(*camera.projection()),
+        ])
+    }
+}
+
+struct SceneKernel;
+impl NodeKernel for SceneKernel {
+    fn evaluate(&self, _inputs: &[Value]) -> Result<Vec<Value>, String> {
+        Err("Scene kernel requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let name = node_text_param(node, "name", "default")?;
+        if name.trim().is_empty() {
+            return Err("Scene: name must not be empty".into());
+        }
+        let camera = node_text_param(node, "camera", "default")?;
+        if camera.trim().is_empty() {
+            return Err("Scene: camera must not be empty".into());
+        }
+        let objects = node_text_param(node, "objectsJson", "[]")?;
+        let lights = node_text_param(node, "lightsJson", "[]")?;
+        let objects_value =
+            crate::json::parse(&objects).map_err(|e| format!("Scene objects: {e}"))?;
+        let lights_value = crate::json::parse(&lights).map_err(|e| format!("Scene lights: {e}"))?;
+        let objects_arr = objects_value
+            .as_array()
+            .ok_or_else(|| "Scene: objectsJson must be a JSON array".to_owned())?;
+        let lights_arr = lights_value
+            .as_array()
+            .ok_or_else(|| "Scene: lightsJson must be a JSON array".to_owned())?;
+        if objects_arr.len() > 10_000 || lights_arr.len() > 1024 {
+            return Err("Scene: objects/lights exceed limits".into());
+        }
+
+        let camera_input = if let Some(input) = inputs.first() {
+            Some(match input {
+                Value::Text(text) => normalize_json_text("Scene camera input", text)?,
+                other => {
+                    return Err(format!(
+                        "Scene input 0 must be text JSON, got {}",
+                        other.type_name()
+                    ))
+                }
+            })
+        } else {
+            None
+        };
+        let camera_name = camera_input
+            .as_deref()
+            .and_then(|text| crate::json::parse(text).ok())
+            .and_then(|value| {
+                value
+                    .get("name")
+                    .and_then(crate::json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| camera.trim().to_owned());
+
+        let scene_json = format!(
+            "{{\"schema\":1,\"name\":{},\"objects\":{},\"lights\":{},\"camera\":{}}}",
+            json_escape_string(name.trim()),
+            json_to_string(&objects_value).map_err(|e| format!("Scene objects: {e}"))?,
+            json_to_string(&lights_value).map_err(|e| format!("Scene lights: {e}"))?,
+            json_escape_string(&camera_name)
+        );
+        let normalized = validate_scene_json("Scene", &scene_json)?;
+        Ok(vec![Value::Text(normalized)])
+    }
+}
+
+struct RenderToTextureKernel;
+impl NodeKernel for RenderToTextureKernel {
+    fn evaluate(&self, _inputs: &[Value]) -> Result<Vec<Value>, String> {
+        Err("RenderToTexture kernel requires node parameters".into())
+    }
+    fn evaluate_node(&self, node: &Node, inputs: &[Value]) -> Result<Vec<Value>, String> {
+        let width = match inputs.first() {
+            Some(Value::Integer(w)) => *w,
+            Some(other) => {
+                return Err(format!(
+                    "RenderToTexture input 0 must be integer, got {}",
+                    other.type_name()
+                ))
+            }
+            None => {
+                return Err(
+                    "RenderToTexture expects at least width and height integer inputs".into(),
+                )
+            }
+        };
+        let height = match inputs.get(1) {
+            Some(Value::Integer(h)) => *h,
+            Some(other) => {
+                return Err(format!(
+                    "RenderToTexture input 1 must be integer, got {}",
+                    other.type_name()
+                ))
+            }
+            None => {
+                return Err(
+                    "RenderToTexture expects at least width and height integer inputs".into(),
+                )
+            }
+        };
+        if !(1..=16384).contains(&width) {
+            return Err(format!(
+                "RenderToTexture width {width} is out of range [1, 16384]"
+            ));
+        }
+        if !(1..=16384).contains(&height) {
+            return Err(format!(
+                "RenderToTexture height {height} is out of range [1, 16384]"
+            ));
+        }
+
+        let scene_text = match inputs.get(2) {
+            Some(Value::Text(t)) => validate_scene_json("RenderToTexture scene", t)?,
+            Some(other) => {
+                return Err(format!(
+                    "RenderToTexture input 2 must be text (scene), got {}",
+                    other.type_name()
+                ))
+            }
+            None => node_text_param(
+                node,
+                "sceneJson",
+                r#"{"schema":1,"name":"default","objects":[],"lights":[],"camera":"default"}"#,
+            )
+            .and_then(|t| validate_scene_json("RenderToTexture scene", &t))?,
+        };
+        let camera_text = match inputs.get(3) {
+            Some(Value::Text(t)) => normalize_json_text("RenderToTexture camera", t)?,
+            Some(Value::Matrix4(_)) => {
+                // Matrix input is accepted as already-resolved camera payload marker.
+                "{\"schema\":1,\"type\":\"matrix4\"}".to_owned()
+            }
+            Some(other) => {
+                return Err(format!(
+                    "RenderToTexture input 3 must be text (camera) or matrix4, got {}",
+                    other.type_name()
+                ))
+            }
+            None => node_text_param(node, "cameraJson", r#"{"schema":1,"name":"default"}"#)
+                .and_then(|t| normalize_json_text("RenderToTexture camera", &t))?,
+        };
+
+        // No GPU/render context is available in the node executor. Be honest.
+        Err(format!(
+            "RenderToTexture: GPU context unavailable (validated width={width}, height={height}, scene={scene_text}, camera={camera_text})"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -2268,5 +2695,269 @@ mod tests {
             assert_eq!(outputs[&role_node], vec![Value::Text(role.as_str().into())]);
             assert_eq!(executor.run_parallel(2).unwrap(), outputs);
         }
+    }
+
+    fn material_camera_scene_fixture() -> (Graph, NodeId, NodeId, NodeId) {
+        let mut graph = Graph::new();
+        let mat_id = graph
+            .add_node(Node::new(
+                "Material",
+                vec!["text".into()],
+                vec!["text".into()],
+            ))
+            .unwrap();
+        let cam_id = graph
+            .add_node(Node::new(
+                "Camera",
+                vec![],
+                vec!["matrix4".into(), "matrix4".into()],
+            ))
+            .unwrap();
+        let scene_id = graph
+            .add_node(Node::new("Scene", vec!["text".into()], vec!["text".into()]))
+            .unwrap();
+
+        let mat_params = add_constant(&mut graph, "ConstantText", "text", Value::Text("{}".into()));
+        let scene_camera = add_constant(
+            &mut graph,
+            "ConstantText",
+            "text",
+            Value::Text("{\"schema\":1,\"name\":\"main\"}".into()),
+        );
+        graph
+            .connect(Connection {
+                source: mat_params,
+                source_port: 0,
+                destination: mat_id,
+                destination_port: 0,
+            })
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: scene_camera,
+                source_port: 0,
+                destination: scene_id,
+                destination_port: 0,
+            })
+            .unwrap();
+
+        graph
+            .node_mut(mat_id)
+            .unwrap()
+            .set_parameter("name".to_owned(), Value::Text("stone".into()));
+        graph
+            .node_mut(mat_id)
+            .unwrap()
+            .set_parameter("roughness".to_owned(), Value::Number(0.25));
+        graph
+            .node_mut(cam_id)
+            .unwrap()
+            .set_parameter("position".to_owned(), Value::Vector3([0.0, 2.0, 5.0]));
+        graph
+            .node_mut(cam_id)
+            .unwrap()
+            .set_parameter("target".to_owned(), Value::Vector3([0.0, 0.0, 0.0]));
+        graph.node_mut(cam_id).unwrap().set_parameter(
+            "fovYRadians".to_owned(),
+            Value::Number(std::f64::consts::FRAC_PI_4),
+        );
+        graph
+            .node_mut(scene_id)
+            .unwrap()
+            .set_parameter("name".to_owned(), Value::Text("demo".into()));
+        graph
+            .node_mut(scene_id)
+            .unwrap()
+            .set_parameter("objectsJson".to_owned(), Value::Text("[]".into()));
+        graph
+            .node_mut(scene_id)
+            .unwrap()
+            .set_parameter("lightsJson".to_owned(), Value::Text("[]".into()));
+        (graph, mat_id, cam_id, scene_id)
+    }
+
+    #[test]
+    fn material_camera_scene_kernels_validate_and_are_deterministic() {
+        let (graph, mat_id, cam_id, scene_id) = material_camera_scene_fixture();
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let out1 = executor.run().unwrap();
+        let out2 = executor.run().unwrap();
+        assert_eq!(out1, out2);
+
+        let mat = match &out1[&mat_id][0] {
+            Value::Text(t) => t.clone(),
+            other => panic!("{}", other.type_name()),
+        };
+        let mat_json = crate::json::parse(&mat).unwrap();
+        assert_eq!(
+            mat_json.get("schema").and_then(crate::json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(mat_json.get("name").and_then(|v| v.as_str()), Some("stone"));
+
+        match (&out1[&cam_id][0], &out1[&cam_id][1]) {
+            (Value::Matrix4(view), Value::Matrix4(proj)) => {
+                assert!(view.iter().all(|v| v.is_finite()));
+                assert!(proj.iter().all(|v| v.is_finite()));
+                assert_ne!(*view, [0.0; 16]);
+                assert_ne!(*proj, [0.0; 16]);
+            }
+            _ => panic!("camera outputs"),
+        }
+
+        let scene = match &out1[&scene_id][0] {
+            Value::Text(t) => t.clone(),
+            other => panic!("{}", other.type_name()),
+        };
+        let scene_json = crate::json::parse(&scene).unwrap();
+        assert_eq!(
+            scene_json
+                .get("schema")
+                .and_then(crate::json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            scene_json.get("name").and_then(|v| v.as_str()),
+            Some("demo")
+        );
+        assert_eq!(
+            scene_json.get("camera").and_then(|v| v.as_str()),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn render_to_texture_validates_and_returns_honest_gpu_error() {
+        let mut graph = Graph::new();
+        let rtt_id = graph
+            .add_node(Node::new(
+                "RenderToTexture",
+                vec![
+                    "integer".into(),
+                    "integer".into(),
+                    "text".into(),
+                    "text".into(),
+                ],
+                vec!["text".into()],
+            ))
+            .unwrap();
+        let w = add_constant(&mut graph, "ConstantInt", "integer", Value::Integer(64));
+        let h = add_constant(&mut graph, "ConstantInt", "integer", Value::Integer(32));
+        let scene = add_constant(
+            &mut graph,
+            "ConstantText",
+            "text",
+            Value::Text(
+                "{\"schema\":1,\"name\":\"s\",\"objects\":[],\"lights\":[],\"camera\":\"c\"}"
+                    .into(),
+            ),
+        );
+        let cam = add_constant(
+            &mut graph,
+            "ConstantText",
+            "text",
+            Value::Text("{\"schema\":1,\"name\":\"cam\"}".into()),
+        );
+        graph
+            .connect(Connection {
+                source: w,
+                source_port: 0,
+                destination: rtt_id,
+                destination_port: 0,
+            })
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: h,
+                source_port: 0,
+                destination: rtt_id,
+                destination_port: 1,
+            })
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: scene,
+                source_port: 0,
+                destination: rtt_id,
+                destination_port: 2,
+            })
+            .unwrap();
+        graph
+            .connect(Connection {
+                source: cam,
+                source_port: 0,
+                destination: rtt_id,
+                destination_port: 3,
+            })
+            .unwrap();
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let err = executor.run().unwrap_err().to_string();
+        assert!(err.contains("GPU context unavailable"));
+        assert!(err.contains("validated width=64"));
+    }
+
+    fn render_to_texture_fixture(
+        width: i64,
+        height: i64,
+        scene_text: &str,
+        camera_text: &str,
+    ) -> Graph {
+        let mut graph = Graph::new();
+        let rtt_id = graph
+            .add_node(Node::new(
+                "RenderToTexture",
+                vec![
+                    "integer".into(),
+                    "integer".into(),
+                    "text".into(),
+                    "text".into(),
+                ],
+                vec!["text".into()],
+            ))
+            .unwrap();
+        let w = add_constant(&mut graph, "ConstantInt", "integer", Value::Integer(width));
+        let h = add_constant(&mut graph, "ConstantInt", "integer", Value::Integer(height));
+        let scene = add_constant(
+            &mut graph,
+            "ConstantText",
+            "text",
+            Value::Text(scene_text.into()),
+        );
+        let cam = add_constant(
+            &mut graph,
+            "ConstantText",
+            "text",
+            Value::Text(camera_text.into()),
+        );
+        for (source, destination_port) in [(w, 0), (h, 1), (scene, 2), (cam, 3)] {
+            graph
+                .connect(Connection {
+                    source,
+                    source_port: 0,
+                    destination: rtt_id,
+                    destination_port,
+                })
+                .unwrap();
+        }
+        graph
+    }
+
+    #[test]
+    fn render_to_texture_rejects_invalid_bounds_and_bad_inputs() {
+        let scene = "{\"schema\":1,\"name\":\"s\",\"objects\":[],\"lights\":[],\"camera\":\"c\"}";
+        let camera = "{\"schema\":1}";
+        let graph = render_to_texture_fixture(0, 16, scene, camera);
+        let mut executor = Executor::new(&graph);
+        register_core_kernels(&mut executor);
+        let err = executor.run().unwrap_err().to_string();
+        assert!(err.contains("out of range"));
+
+        let graph2 = render_to_texture_fixture(16385, 16, scene, camera);
+        let mut executor2 = Executor::new(&graph2);
+        register_core_kernels(&mut executor2);
+        let err2 = executor2.run().unwrap_err().to_string();
+        assert!(err2.contains("out of range"));
     }
 }

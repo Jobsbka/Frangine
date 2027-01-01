@@ -15,12 +15,19 @@ use crate::assets::TextureAsset;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PNG_CHUNKS: usize = 16_384;
+const MAX_PNG_PLTE_BYTES: usize = 256 * 3;
 
 #[derive(Debug)]
+/// Errors produced by image decoding and loading.
 pub enum ImageError {
+    /// Filesystem I/O error.
     Io(std::io::Error),
+    /// Image data or header is invalid.
     InvalidFormat,
+    /// Image format or variant is unsupported.
     UnsupportedFormat,
+    /// Image exceeds dimension or size limits.
     LimitExceeded,
 }
 impl fmt::Display for ImageError {
@@ -96,6 +103,7 @@ fn validate_dimensions(width: u32, height: u32) -> Result<usize, ImageError> {
 // PNG
 // ---------------------------------------------------------------------------
 
+/// Decode strict 8-bit non-interlaced PNG data into an RGBA8 texture.
 pub fn decode_png(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(ImageError::LimitExceeded);
@@ -161,8 +169,13 @@ fn parse_png_chunks(bytes: &[u8]) -> Result<PngState, ImageError> {
         return Err(ImageError::InvalidFormat);
     }
     let mut state = PngState::default();
-    let mut offset = 8;
+    let mut offset = 8usize;
+    let mut chunk_count = 0usize;
     while offset < bytes.len() && !state.saw_iend {
+        chunk_count += 1;
+        if chunk_count > MAX_PNG_CHUNKS {
+            return Err(ImageError::LimitExceeded);
+        }
         if offset.checked_add(12).map_or(true, |end| end > bytes.len()) {
             return Err(ImageError::InvalidFormat);
         }
@@ -171,6 +184,9 @@ fn parse_png_chunks(bytes: &[u8]) -> Result<PngState, ImageError> {
                 .try_into()
                 .map_err(|_| ImageError::InvalidFormat)?,
         ) as usize;
+        if length > MAX_INPUT_BYTES {
+            return Err(ImageError::LimitExceeded);
+        }
         let data_start = offset + 8;
         let data_end = data_start
             .checked_add(length)
@@ -181,6 +197,10 @@ fn parse_png_chunks(bytes: &[u8]) -> Result<PngState, ImageError> {
         {
             return Err(ImageError::InvalidFormat);
         }
+        let kind = &bytes[offset + 4..offset + 8];
+        if chunk_count == 1 && kind != b"IHDR" {
+            return Err(ImageError::InvalidFormat);
+        }
         let stored_crc = u32::from_be_bytes(
             bytes[data_end..data_end + 4]
                 .try_into()
@@ -189,14 +209,13 @@ fn parse_png_chunks(bytes: &[u8]) -> Result<PngState, ImageError> {
         if stored_crc != crc32(&bytes[offset + 4..data_end]) {
             return Err(ImageError::InvalidFormat);
         }
-        parse_png_chunk(
-            &bytes[offset + 4..offset + 8],
-            &bytes[data_start..data_end],
-            &mut state,
-        )?;
+        parse_png_chunk(kind, &bytes[data_start..data_end], &mut state)?;
         offset = data_end + 4;
     }
     if !state.saw_iend {
+        return Err(ImageError::InvalidFormat);
+    }
+    if offset != bytes.len() {
         return Err(ImageError::InvalidFormat);
     }
     Ok(state)
@@ -211,7 +230,13 @@ fn parse_png_chunk(kind: &[u8], data: &[u8], state: &mut PngState) -> Result<(),
             state.header = Some(parse_png_ihdr(data)?);
         }
         b"PLTE" => {
-            if state.palette.is_some() || data.is_empty() || data.len() % 3 != 0 || data.len() > 768
+            if state.header.is_none()
+                || state.palette.is_some()
+                || !state.idat.is_empty()
+                || state.saw_iend
+                || data.is_empty()
+                || data.len() % 3 != 0
+                || data.len() > MAX_PNG_PLTE_BYTES
             {
                 return Err(ImageError::InvalidFormat);
             }
@@ -222,14 +247,41 @@ fn parse_png_chunk(kind: &[u8], data: &[u8], state: &mut PngState) -> Result<(),
             );
         }
         b"tRNS" => {
-            if data.len() > 256 {
+            let header = state.header.as_ref().ok_or(ImageError::InvalidFormat)?;
+            if !state.transparency.is_empty() || !state.idat.is_empty() || state.saw_iend {
                 return Err(ImageError::InvalidFormat);
             }
-            state.transparency = data.to_vec();
+            match header.color_type {
+                0 => {
+                    if data.len() != 2 {
+                        return Err(ImageError::InvalidFormat);
+                    }
+                    state.transparency = data.to_vec();
+                }
+                2 => {
+                    if data.len() != 6 {
+                        return Err(ImageError::InvalidFormat);
+                    }
+                    state.transparency = data.to_vec();
+                }
+                3 => {
+                    let palette_len = state.palette.as_ref().map_or(0usize, Vec::len);
+                    if data.is_empty() || data.len() > palette_len {
+                        return Err(ImageError::InvalidFormat);
+                    }
+                    state.transparency = data.to_vec();
+                }
+                _ => return Err(ImageError::InvalidFormat),
+            }
         }
         b"IDAT" => {
-            if state.header.is_none() {
+            if state.header.is_none() || state.saw_iend {
                 return Err(ImageError::InvalidFormat);
+            }
+            if let Some(header) = state.header.as_ref() {
+                if header.color_type == 3 && state.palette.is_none() {
+                    return Err(ImageError::InvalidFormat);
+                }
             }
             if state
                 .idat
@@ -242,12 +294,24 @@ fn parse_png_chunk(kind: &[u8], data: &[u8], state: &mut PngState) -> Result<(),
             state.idat.extend_from_slice(data);
         }
         b"IEND" => {
-            if !data.is_empty() {
+            if state.header.is_none() || !data.is_empty() {
                 return Err(ImageError::InvalidFormat);
+            }
+            if let Some(header) = state.header.as_ref() {
+                if header.color_type == 3 && state.palette.is_none() {
+                    return Err(ImageError::InvalidFormat);
+                }
             }
             state.saw_iend = true;
         }
-        _ => {}
+        _ => {
+            if kind.len() == 4 {
+                let is_critical = kind[0] & 32 == 0;
+                if is_critical {
+                    return Err(ImageError::UnsupportedFormat);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -896,10 +960,249 @@ fn zlib_store(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Encode an RGBA8 texture as an 8-bit grayscale PNG (color type 0).
+/// Fails if any pixel is not grayscale opaque (R==G==B, A==255).
+pub fn encode_png_gray8(texture: &TextureAsset) -> Result<Vec<u8>, ImageError> {
+    encode_png_gray(texture, 8)
+}
+
+/// Encode an RGBA8 texture as a grayscale PNG (color type 0, bit depth 1/2/4/8).
+/// Fails if any pixel is not grayscale opaque or cannot be represented by bit depth.
+pub fn encode_png_gray(texture: &TextureAsset, bit_depth: u8) -> Result<Vec<u8>, ImageError> {
+    validate_texture_for_png(texture)?;
+    if !matches!(bit_depth, 1 | 2 | 4 | 8) {
+        return Err(ImageError::UnsupportedFormat);
+    }
+    let width = texture.width as usize;
+    let height = texture.height as usize;
+    let maxv = (1u16 << bit_depth) - 1;
+    let pixels_per_byte = (8 / bit_depth as usize).max(1);
+    let row_bytes = width / pixels_per_byte + usize::from(width % pixels_per_byte != 0);
+    let mut raw = Vec::with_capacity(height * (row_bytes + 1));
+    for y in 0..height {
+        raw.push(0);
+        let mut packed: u8 = 0;
+        let mut bits_in: u8 = 0;
+        let row = &texture.rgba8[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width {
+            let p = &row[x * 4..x * 4 + 4];
+            if p[0] != p[1] || p[1] != p[2] || p[3] != 255 {
+                return Err(ImageError::UnsupportedFormat);
+            }
+            let value = scale_to_bit_depth(p[0], bit_depth, maxv)?;
+            if bit_depth == 8 {
+                raw.push(value as u8);
+            } else {
+                let shift = 8 - bits_in - bit_depth;
+                packed |= ((value as u8) & ((1u8 << bit_depth) - 1)) << shift;
+                bits_in += bit_depth;
+                if bits_in == 8 {
+                    raw.push(packed);
+                    packed = 0;
+                    bits_in = 0;
+                }
+            }
+        }
+        if bit_depth != 8 && bits_in != 0 {
+            raw.push(packed);
+        }
+    }
+    build_png_from_raw(
+        texture.width,
+        texture.height,
+        0,
+        bit_depth,
+        None,
+        None,
+        &raw,
+    )
+}
+
+/// Encode an RGBA8 texture as 8-bit grayscale+alpha PNG (color type 4).
+pub fn encode_png_gray_alpha8(texture: &TextureAsset) -> Result<Vec<u8>, ImageError> {
+    validate_texture_for_png(texture)?;
+    let width = texture.width as usize;
+    let height = texture.height as usize;
+    let mut raw = Vec::with_capacity(height * (width * 2 + 1));
+    for y in 0..height {
+        raw.push(0);
+        let row = &texture.rgba8[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width {
+            let p = &row[x * 4..x * 4 + 4];
+            if p[0] != p[1] || p[1] != p[2] {
+                return Err(ImageError::UnsupportedFormat);
+            }
+            raw.push(p[0]);
+            raw.push(p[3]);
+        }
+    }
+    build_png_from_raw(texture.width, texture.height, 4, 8, None, None, &raw)
+}
+
+/// Encode an RGBA8 texture as 8-bit RGB PNG (color type 2). Fails if alpha is not fully opaque.
+pub fn encode_png_rgb8(texture: &TextureAsset) -> Result<Vec<u8>, ImageError> {
+    validate_texture_for_png(texture)?;
+    let width = texture.width as usize;
+    let height = texture.height as usize;
+    let mut raw = Vec::with_capacity(height * (width * 3 + 1));
+    for y in 0..height {
+        raw.push(0);
+        let row = &texture.rgba8[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width {
+            let p = &row[x * 4..x * 4 + 4];
+            if p[3] != 255 {
+                return Err(ImageError::UnsupportedFormat);
+            }
+            raw.push(p[0]);
+            raw.push(p[1]);
+            raw.push(p[2]);
+        }
+    }
+    build_png_from_raw(texture.width, texture.height, 2, 8, None, None, &raw)
+}
+
+/// Encode an RGBA8 texture as indexed PNG (color type 3, bit depth 1/2/4/8).
+/// Palette is built from exact colors present in the image; fails if too many colors.
+pub fn encode_png_indexed(texture: &TextureAsset, bit_depth: u8) -> Result<Vec<u8>, ImageError> {
+    validate_texture_for_png(texture)?;
+    if !matches!(bit_depth, 1 | 2 | 4 | 8) {
+        return Err(ImageError::UnsupportedFormat);
+    }
+    let max_colors = 1usize << bit_depth;
+    let mut palette: Vec<[u8; 4]> = Vec::new();
+    for px in texture.rgba8.chunks_exact(4) {
+        let color = [px[0], px[1], px[2], px[3]];
+        if !palette.contains(&color) {
+            if palette.len() >= max_colors {
+                return Err(ImageError::UnsupportedFormat);
+            }
+            palette.push(color);
+        }
+    }
+    if palette.is_empty() {
+        palette.push([0, 0, 0, 0]);
+    }
+    let mut plte = Vec::with_capacity(palette.len() * 3);
+    let mut trns: Vec<u8> = Vec::with_capacity(palette.len());
+    let mut has_alpha = false;
+    for c in &palette {
+        plte.extend_from_slice(&[c[0], c[1], c[2]]);
+        trns.push(c[3]);
+        if c[3] != 255 {
+            has_alpha = true;
+        }
+    }
+    while has_alpha && trns.last() == Some(&255) {
+        trns.pop();
+    }
+    if !has_alpha {
+        trns.clear();
+    }
+    if plte.len() > MAX_PNG_PLTE_BYTES {
+        return Err(ImageError::InvalidFormat);
+    }
+
+    let width = texture.width as usize;
+    let height = texture.height as usize;
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0);
+        let mut packed: u8 = 0;
+        let mut bits_in: u8 = 0;
+        let row = &texture.rgba8[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width {
+            let p = &row[x * 4..x * 4 + 4];
+            let idx = palette
+                .iter()
+                .position(|c| c == &[p[0], p[1], p[2], p[3]])
+                .ok_or(ImageError::UnsupportedFormat)? as u8;
+            if bit_depth == 8 {
+                raw.push(idx);
+            } else {
+                let shift = 8 - bits_in - bit_depth;
+                packed |= (idx & ((1u8 << bit_depth) - 1)) << shift;
+                bits_in += bit_depth;
+                if bits_in == 8 {
+                    raw.push(packed);
+                    packed = 0;
+                    bits_in = 0;
+                }
+            }
+        }
+        if bit_depth != 8 && bits_in != 0 {
+            raw.push(packed);
+        }
+    }
+    let trns_opt = if trns.is_empty() {
+        None
+    } else {
+        Some(trns.as_slice())
+    };
+    build_png_from_raw(
+        texture.width,
+        texture.height,
+        3,
+        bit_depth,
+        Some(&plte),
+        trns_opt,
+        &raw,
+    )
+}
+
+fn validate_texture_for_png(texture: &TextureAsset) -> Result<(), ImageError> {
+    let width_usize = texture.width as usize;
+    let height_usize = texture.height as usize;
+    let expected = width_usize
+        .checked_mul(height_usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(ImageError::LimitExceeded)?;
+    if expected != texture.rgba8.len() || expected > MAX_DECODED_BYTES {
+        return Err(ImageError::LimitExceeded);
+    }
+    Ok(())
+}
+
+fn scale_to_bit_depth(value: u8, bit_depth: u8, maxv: u16) -> Result<u16, ImageError> {
+    let scaled = (u16::from(value) * maxv + 127) / 255;
+    let back = scale_gray(scaled, bit_depth);
+    if back != value {
+        return Err(ImageError::UnsupportedFormat);
+    }
+    Ok(scaled)
+}
+
+fn build_png_from_raw(
+    width: u32,
+    height: u32,
+    color_type: u8,
+    bit_depth: u8,
+    palette: Option<&[u8]>,
+    trns: Option<&[u8]>,
+    raw: &[u8],
+) -> Result<Vec<u8>, ImageError> {
+    let compressed = zlib_store(raw);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+    append_png_chunk(&mut out, *b"IHDR", &ihdr);
+    if let Some(p) = palette {
+        append_png_chunk(&mut out, *b"PLTE", p);
+    }
+    if let Some(t) = trns {
+        append_png_chunk(&mut out, *b"tRNS", t);
+    }
+    append_png_chunk(&mut out, *b"IDAT", &compressed);
+    append_png_chunk(&mut out, *b"IEND", &[]);
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // BMP
 // ---------------------------------------------------------------------------
 
+/// Decode BMP data into an RGBA8 texture.
 pub fn decode_bmp(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
     if bytes.len() < 26 || !bytes.starts_with(b"BM") {
         return Err(ImageError::InvalidFormat);
@@ -993,6 +1296,7 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
 // TGA
 // ---------------------------------------------------------------------------
 
+/// Decode TGA data into an RGBA8 texture.
 pub fn decode_tga(bytes: &[u8]) -> Result<TextureAsset, ImageError> {
     if bytes.len() < 18 {
         return Err(ImageError::InvalidFormat);
@@ -1559,5 +1863,279 @@ mod tests {
             manager.load_texture_image(&path),
             Err(crate::assets::AssetError::Io(_) | crate::assets::AssetError::Image(_))
         ));
+    }
+
+    #[test]
+    fn decodes_png_low_bitdepth_and_palette_cases() {
+        // 1-bit grayscale: pixels 1,0 => white,black
+        let gray1 = build_png(2, 1, 0, 1, 0, None, None, &[0, 0b1000_0000]);
+        assert_eq!(
+            decode_png(&gray1).unwrap().rgba8,
+            vec![255, 255, 255, 255, 0, 0, 0, 255]
+        );
+
+        // 2-bit grayscale: values 0,1,2,3
+        let gray2 = build_png(4, 1, 0, 2, 0, None, None, &[0, 0b00_01_10_11]);
+        assert_eq!(
+            decode_png(&gray2).unwrap().rgba8,
+            vec![0, 0, 0, 255, 85, 85, 85, 255, 170, 170, 170, 255, 255, 255, 255, 255]
+        );
+
+        // 4-bit indexed palette with tRNS
+        let palette = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let indexed4 = build_png(2, 1, 3, 4, 0, Some(&palette), Some(&[128, 255]), &[0, 0x01]);
+        assert_eq!(
+            decode_png(&indexed4).unwrap().rgba8,
+            vec![255, 0, 0, 128, 0, 255, 0, 255]
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_corrupted_and_invalid_png_inputs() {
+        let png = build_png(1, 1, 6, 8, 0, None, None, &[1, 2, 3, 4]);
+        // truncated
+        assert!(matches!(
+            decode_png(&png[..png.len() - 2]),
+            Err(ImageError::InvalidFormat)
+        ));
+        // bad CRC
+        let mut bad_crc = png.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xFF;
+        assert!(matches!(
+            decode_png(&bad_crc),
+            Err(ImageError::InvalidFormat)
+        ));
+        // missing IEND
+        let mut no_iend = Vec::new();
+        no_iend.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_chunk(
+            &mut no_iend,
+            *b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        let idat = zlib_stored(&[0, 1, 2, 3, 4]);
+        png_chunk(&mut no_iend, *b"IDAT", &idat);
+        assert!(matches!(
+            decode_png(&no_iend),
+            Err(ImageError::InvalidFormat)
+        ));
+
+        // indexed with out-of-range palette index
+        let palette = vec![0, 0, 0];
+        let bad_index = build_png(1, 1, 3, 8, 0, Some(&palette), None, &[1]);
+        assert!(matches!(
+            decode_png(&bad_index),
+            Err(ImageError::InvalidFormat)
+        ));
+
+        // invalid tRNS length for RGB
+        let mut bad_trns = Vec::new();
+        bad_trns.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_chunk(
+            &mut bad_trns,
+            *b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0],
+        );
+        png_chunk(&mut bad_trns, *b"tRNS", &[0, 0]);
+        png_chunk(&mut bad_trns, *b"IDAT", &zlib_stored(&[0, 1, 2, 3]));
+        png_chunk(&mut bad_trns, *b"IEND", &[]);
+        assert!(matches!(
+            decode_png(&bad_trns),
+            Err(ImageError::InvalidFormat)
+        ));
+    }
+
+    #[test]
+    fn enforces_png_bmp_tga_boundaries_and_invalid_inputs() {
+        // zero dimension
+        let zero = build_png(0, 1, 6, 8, 0, None, None, &[]);
+        assert!(matches!(decode_png(&zero), Err(ImageError::InvalidFormat)));
+
+        // oversize dimension
+        let over = build_png(MAX_IMAGE_DIMENSION + 1, 1, 6, 8, 0, None, None, &[]);
+        assert!(matches!(decode_png(&over), Err(ImageError::LimitExceeded)));
+
+        // corrupted BMP
+        let mut bmp = build_bmp24(1, 1, true, &[&[[1, 2, 3]]]);
+        bmp[0] = b'X';
+        assert!(matches!(decode_bmp(&bmp), Err(ImageError::InvalidFormat)));
+
+        // truncated TGA
+        let mut tga = vec![0_u8; 18];
+        tga[2] = 2;
+        tga[12] = 1;
+        tga[14] = 1;
+        tga[16] = 24;
+        tga[17] = 0x20;
+        tga.extend_from_slice(&[1, 2]); // truncated pixel
+        assert!(matches!(decode_tga(&tga), Err(ImageError::InvalidFormat)));
+
+        // invalid TGA color map / type
+        let mut bad_tga = vec![0_u8; 18];
+        bad_tga[1] = 1;
+        bad_tga[2] = 2;
+        bad_tga[12] = 1;
+        bad_tga[14] = 1;
+        bad_tga[16] = 24;
+        assert!(matches!(
+            decode_tga(&bad_tga),
+            Err(ImageError::UnsupportedFormat)
+        ));
+    }
+
+    #[test]
+    fn decode_benchmark_smoke_is_deterministic() {
+        let png = build_png(
+            2,
+            2,
+            6,
+            8,
+            0,
+            None,
+            None,
+            &[
+                0, 10, 20, 30, 255, 40, 50, 60, 255, 0, 70, 80, 90, 255, 100, 110, 120, 255,
+            ],
+        );
+        let expected = decode_png(&png).unwrap();
+        for _ in 0..64 {
+            let got = decode_png(&png).unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn png_round_trip_rgba_rgb_gray_grayalpha_indexed() {
+        let rgba = TextureAsset::new(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+            ],
+        )
+        .unwrap();
+        let enc = encode_png(&rgba).unwrap();
+        let dec = decode_png(&enc).unwrap();
+        assert_eq!(dec, rgba);
+
+        let rgb = TextureAsset::new(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+        let enc = encode_png_rgb8(&rgb).unwrap();
+        let dec = decode_png(&enc).unwrap();
+        assert_eq!(dec.rgba8, rgb.rgba8);
+
+        let gray = TextureAsset::new(
+            2,
+            2,
+            vec![
+                0, 0, 0, 255, 85, 85, 85, 255, 170, 170, 170, 255, 255, 255, 255, 255,
+            ],
+        )
+        .unwrap();
+        let enc = encode_png_gray8(&gray).unwrap();
+        let dec = decode_png(&enc).unwrap();
+        assert_eq!(dec.rgba8, gray.rgba8);
+
+        let ga = TextureAsset::new(2, 1, vec![10, 10, 10, 20, 200, 200, 200, 255]).unwrap();
+        let enc = encode_png_gray_alpha8(&ga).unwrap();
+        let dec = decode_png(&enc).unwrap();
+        assert_eq!(dec.rgba8, ga.rgba8);
+
+        let idx = TextureAsset::new(
+            4,
+            1,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 0, 0, 255,
+            ],
+        )
+        .unwrap();
+        let enc = encode_png_indexed(&idx, 8).unwrap();
+        let dec = decode_png(&enc).unwrap();
+        assert_eq!(dec.rgba8, idx.rgba8);
+    }
+
+    #[test]
+    fn png_round_trip_low_bit_depth_gray_and_indexed() {
+        let gray1 = TextureAsset::new(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
+        let dec = decode_png(&encode_png_gray(&gray1, 1).unwrap()).unwrap();
+        assert_eq!(dec.rgba8, gray1.rgba8);
+
+        let gray2 = TextureAsset::new(
+            4,
+            1,
+            vec![
+                0, 0, 0, 255, 85, 85, 85, 255, 170, 170, 170, 255, 255, 255, 255, 255,
+            ],
+        )
+        .unwrap();
+        let dec = decode_png(&encode_png_gray(&gray2, 2).unwrap()).unwrap();
+        assert_eq!(dec.rgba8, gray2.rgba8);
+
+        let gray4 = TextureAsset::new(2, 1, vec![17, 17, 17, 255, 238, 238, 238, 255]).unwrap();
+        let dec = decode_png(&encode_png_gray(&gray4, 4).unwrap()).unwrap();
+        assert_eq!(dec.rgba8, gray4.rgba8);
+
+        let idx1 = TextureAsset::new(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+        let dec = decode_png(&encode_png_indexed(&idx1, 1).unwrap()).unwrap();
+        assert_eq!(dec.rgba8, idx1.rgba8);
+
+        let idx4 = TextureAsset::new(
+            4,
+            1,
+            vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 128],
+        )
+        .unwrap();
+        let enc = encode_png_indexed(&idx4, 4).unwrap();
+        let dec = decode_png(&enc).unwrap();
+        assert_eq!(dec.rgba8, idx4.rgba8);
+    }
+
+    #[test]
+    fn png_encode_rejects_invalid_inputs() {
+        let rgba = TextureAsset::new(1, 1, vec![1, 2, 3, 4]).unwrap();
+        assert!(matches!(
+            encode_png_gray(&rgba, 3),
+            Err(ImageError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            encode_png_indexed(&rgba, 3),
+            Err(ImageError::UnsupportedFormat)
+        ));
+
+        let not_gray = TextureAsset::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        assert!(matches!(
+            encode_png_gray8(&not_gray),
+            Err(ImageError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            encode_png_gray_alpha8(&not_gray),
+            Err(ImageError::UnsupportedFormat)
+        ));
+
+        let not_opaque = TextureAsset::new(1, 1, vec![1, 1, 1, 128]).unwrap();
+        assert!(matches!(
+            encode_png_rgb8(&not_opaque),
+            Err(ImageError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            encode_png_gray8(&not_opaque),
+            Err(ImageError::UnsupportedFormat)
+        ));
+
+        // too many colors for 1-bit indexed
+        let many = TextureAsset::new(3, 1, vec![1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255]).unwrap();
+        assert!(matches!(
+            encode_png_indexed(&many, 1),
+            Err(ImageError::UnsupportedFormat)
+        ));
+    }
+
+    #[test]
+    fn png_encode_benchmark_smoke_deterministic() {
+        let tex = TextureAsset::new(16, 16, [7, 8, 9, 255].repeat(256)).unwrap();
+        let a = encode_png(&tex).unwrap();
+        let b = encode_png(&tex).unwrap();
+        assert_eq!(a, b);
+        let _ = decode_png(&a).unwrap();
     }
 }

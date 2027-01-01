@@ -564,7 +564,28 @@ impl TileMap {
                 height: self.height,
             });
         }
-        Ok((y as usize) * self.width + (x as usize))
+        let y_usize = usize::try_from(y).map_err(|_| IsoError::TileOutOfBounds {
+            x,
+            y,
+            width: self.width,
+            height: self.height,
+        })?;
+        let x_usize = usize::try_from(x).map_err(|_| IsoError::TileOutOfBounds {
+            x,
+            y,
+            width: self.width,
+            height: self.height,
+        })?;
+        let row = y_usize
+            .checked_mul(self.width)
+            .ok_or(IsoError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            })?;
+        row.checked_add(x_usize).ok_or(IsoError::InvalidDimensions {
+            width: self.width,
+            height: self.height,
+        })
     }
 
     /// Get the tile at `(x, y)`, or `None` if out of bounds.
@@ -3109,5 +3130,44 @@ mod tests {
         let mut world = make_world(&[".....", ".....", ".....", ".....", "....."]);
         let actor = add_player(&mut world, 0, 0);
         assert!(world.interact(actor).expect("interact").is_none());
+    }
+
+    #[test]
+    fn iso_world_validation_limits_and_bench_smoke() {
+        assert!(matches!(
+            TileMap::new(0, 1, Tile::Floor, 1.0),
+            Err(IsoError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            TileMap::from_rows(&[], 1.0),
+            Err(IsoError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            TileMap::new(1, 1, Tile::Floor, f32::NAN),
+            Err(IsoError::InvalidTileSize(_))
+        ));
+
+        let map = open_map(&[".#", ".."]);
+        assert_eq!(map.get(-1, 0), None);
+        assert_eq!(map.get(2, 0), None);
+        assert!(matches!(
+            map.grid_to_world(2, 0),
+            Err(IsoError::TileOutOfBounds { .. })
+        ));
+
+        let p1 = find_path(&map, (0, 0), (1, 1)).expect("path");
+        let p2 = find_path(&map, (0, 0), (1, 1)).expect("path");
+        assert_eq!(p1, p2);
+        assert!(matches!(
+            find_path_with_limit(&map, (0, 0), (1, 1), 0),
+            Err(IsoError::PathLimitExceeded { .. })
+        ));
+
+        let mut last = 0usize;
+        for _ in 0..128 {
+            let p = find_path(&map, (0, 0), (1, 1)).expect("path");
+            last = p.len();
+        }
+        assert_eq!(last, 3);
     }
 }

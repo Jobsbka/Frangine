@@ -166,6 +166,7 @@ fn translation_matrix(x: f32, y: f32, z: f32, context: &str) -> Result<Mat4, Str
     motor_matrix(&motor, context)
 }
 
+#[allow(clippy::large_types_passed_by_value)] // DrawCommand is moved into CommandBuffer without cloning.
 fn push_command(commands: &mut CommandBuffer, command: DrawCommand) -> Result<(), String> {
     commands.push(command).map_err(|error| error.to_string())
 }

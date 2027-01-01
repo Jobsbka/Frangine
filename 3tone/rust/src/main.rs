@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use threetone::animation::LoopMode;
+use threetone::asset_lint;
 use threetone::assets::MeshAsset;
 use threetone::audio::AudioSpec;
 use threetone::audio_graph::AudioPreset;
@@ -24,13 +25,28 @@ use threetone::render::{DrawCommand, Renderer};
 use threetone::resource::ResourceArena;
 use threetone::{nodes::register_core_kernels, Executor, Graph};
 
+/// Outcome of a CLI command that completed without usage/IO errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CliExit {
+    /// Command succeeded; process exits with code 0.
+    Success,
+    /// Lint/validation errors were found and reported; process exits with code 1.
+    LintErrors,
+}
+
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("3Tone: {message}");
-            ExitCode::FAILURE
-        }
+    let result = run(&env::args().skip(1).collect::<Vec<_>>());
+    if let Err(message) = &result {
+        eprintln!("3Tone: {message}");
+    }
+    ExitCode::from(exit_code_for(&result))
+}
+
+fn exit_code_for(result: &Result<CliExit, String>) -> u8 {
+    match result {
+        Ok(CliExit::Success) => 0,
+        Ok(CliExit::LintErrors) => 1,
+        Err(_) => 2,
     }
 }
 
@@ -44,6 +60,8 @@ fn help_text() -> String {
   --help, -h                                     показать эту справку
   --version                                      показать версию
   validate-graph <file.json>                     проверить граф узлов
+  validate-scene <file.native.json> [--json]     проверить native-сцену (отчёт в stdout)
+  lint-native <asset.json> [--json]              проверить native-ассет (mesh/skeleton/skin/animation)
   run-graph <file.json>                          выполнить граф узлов
   native-smoke <frames>                          запустить окно и звук на заданном числе кадров
   native-smoke-no-audio <frames>                 то же без звука
@@ -59,21 +77,25 @@ fn help_text() -> String {
   pack <out.3pak> [name=path ...]                упаковать ассеты в .3pak
   inspect-pack <pack.3pak>                       показать содержимое .3pak
   unpack <pack.3pak> <dir>                       распаковать .3pak в каталог
+  bake <config.json> <output.3pak> [--report <report.json>]
+                          детерминированная упаковка native/OBJ/texture/graph/blob в 3PAK + JSON-отчёт
   render-audio <preset.json> <out.wav> <seconds> отрендерить аудиопресет в WAV
-  validate-audio-preset <preset.json>            проверить аудиопресет",
+  validate-audio-preset <preset.json>            проверить аудиопресет
+
+Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта; 2 — ошибка использования или ввода-вывода.",
         env!("CARGO_PKG_VERSION")
     )
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[String]) -> Result<CliExit, String> {
     match args {
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{}", help_text());
-            Ok(())
+            Ok(CliExit::Success)
         }
         [flag] if flag == "--version" => {
             println!("threetone {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            Ok(CliExit::Success)
         }
         [command, path] if command == "validate-graph" => {
             let graph = load_graph(path)?;
@@ -82,7 +104,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 graph.nodes().count(),
                 graph.connections().count()
             );
-            Ok(())
+            Ok(CliExit::Success)
+        }
+        [command, rest @ ..] if command == "validate-scene" || command == "lint-native" => {
+            run_lint_command(command, rest)
         }
         [command, path] if command == "run-graph" => {
             let graph = load_graph(path)?;
@@ -91,56 +116,123 @@ fn run(args: &[String]) -> Result<(), String> {
             for (id, outputs) in executor.run().map_err(|error| error.to_string())? {
                 println!("узел {}: {outputs:?}", id.get());
             }
-            Ok(())
+            Ok(CliExit::Success)
         }
         [command, frames] if command == "native-smoke" => {
             let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Native, false)
+            run_smoke(&platform(), frames, SmokeAudio::Native, false).map(|()| CliExit::Success)
         }
         [command, frames] if command == "native-smoke-no-audio" => {
             let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Disabled, false)
+            run_smoke(&platform(), frames, SmokeAudio::Disabled, false).map(|()| CliExit::Success)
         }
         [command, frames] if command == "native-profile" => {
             let frames = parse_frames(frames)?;
-            run_smoke(&platform(), frames, SmokeAudio::Native, true)
+            run_smoke(&platform(), frames, SmokeAudio::Native, true).map(|()| CliExit::Success)
         }
         [command, frames] if command == "headless-smoke" => {
             let frames = parse_frames(frames)?;
             let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Native, false)
+            run_smoke(&platform, frames, SmokeAudio::Native, false).map(|()| CliExit::Success)
         }
         [command, frames] if command == "headless-smoke-no-audio" => {
             let frames = parse_frames(frames)?;
             let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Disabled, false)
+            run_smoke(&platform, frames, SmokeAudio::Disabled, false).map(|()| CliExit::Success)
         }
         [command, frames] if command == "headless-profile" => {
             let frames = parse_frames(frames)?;
             let platform = HeadlessPlatform::new(frames)?;
-            run_smoke(&platform, frames, SmokeAudio::Disabled, true)
+            run_smoke(&platform, frames, SmokeAudio::Disabled, true).map(|()| CliExit::Success)
         }
-        [command] if command == "native-render-check" => run_render_check(&platform()),
+        [command] if command == "native-render-check" => {
+            run_render_check(&platform()).map(|()| CliExit::Success)
+        }
         [command, input, output] if command == "import-texture" => {
-            run_import_texture(input, output)
+            run_import_texture(input, output).map(|()| CliExit::Success)
         }
-        [command, input, output] if command == "import-mesh" => run_import_mesh(input, output),
-        [command, input, output] if command == "import-fbx" => run_import_fbx(input, output),
+        [command, input, output] if command == "import-mesh" => {
+            run_import_mesh(input, output).map(|()| CliExit::Success)
+        }
+        [command, input, output] if command == "import-fbx" => {
+            run_import_fbx(input, output).map(|()| CliExit::Success)
+        }
         [command, input, output] if command == "export-texture" => {
-            run_export_texture(input, output)
+            run_export_texture(input, output).map(|()| CliExit::Success)
         }
-        [command, output, entries @ ..] if command == "pack" => run_pack(output, entries),
-        [command, path] if command == "inspect-pack" => run_inspect_pack(path),
-        [command, pack, directory] if command == "unpack" => run_unpack(pack, directory),
+        [command, config, output] if command == "bake" => {
+            run_bake(config, output, None).map(|()| CliExit::Success)
+        }
+        [command, config, output, flag, report] if command == "bake" && flag == "--report" => {
+            run_bake(config, output, Some(report.as_str())).map(|()| CliExit::Success)
+        }
+        [command, output, entries @ ..] if command == "pack" => {
+            run_pack(output, entries).map(|()| CliExit::Success)
+        }
+        [command, path] if command == "inspect-pack" => {
+            run_inspect_pack(path).map(|()| CliExit::Success)
+        }
+        [command, pack, directory] if command == "unpack" => {
+            run_unpack(pack, directory).map(|()| CliExit::Success)
+        }
         [command, preset, output, duration] if command == "render-audio" => {
-            run_render_audio(preset, output, duration)
+            run_render_audio(preset, output, duration).map(|()| CliExit::Success)
         }
-        [command, path] if command == "validate-audio-preset" => run_validate_audio_preset(path),
+        [command, path] if command == "validate-audio-preset" => {
+            run_validate_audio_preset(path).map(|()| CliExit::Success)
+        }
         _ => Err(format!(
             "неизвестная команда или неверные аргументы\n\n{}",
             help_text()
         )),
     }
+}
+
+fn run_lint_command(command: &str, rest: &[String]) -> Result<CliExit, String> {
+    match (command, rest) {
+        ("validate-scene", [path]) => run_validate_scene(path, false),
+        ("validate-scene", [path, flag]) if flag == "--json" => run_validate_scene(path, true),
+        ("lint-native", [path]) => run_lint_native(path, false),
+        ("lint-native", [path, flag]) if flag == "--json" => run_lint_native(path, true),
+        _ => Err(format!(
+            "неизвестная команда или неверные аргументы\n\n{}",
+            help_text()
+        )),
+    }
+}
+
+fn run_validate_scene(path: &str, as_json: bool) -> Result<CliExit, String> {
+    let report = asset_lint::lint_scene_file(Path::new(path))
+        .map_err(|error| format!("не удалось проверить сцену {path}: {error}"))?;
+    emit_lint_report(&report, as_json)?;
+    Ok(if report.ok {
+        CliExit::Success
+    } else {
+        CliExit::LintErrors
+    })
+}
+
+fn run_lint_native(path: &str, as_json: bool) -> Result<CliExit, String> {
+    let report = asset_lint::lint_native_file(Path::new(path))
+        .map_err(|error| format!("не удалось проверить native-ассет {path}: {error}"))?;
+    emit_lint_report(&report, as_json)?;
+    Ok(if report.ok {
+        CliExit::Success
+    } else {
+        CliExit::LintErrors
+    })
+}
+
+fn emit_lint_report(report: &asset_lint::Report, as_json: bool) -> Result<(), String> {
+    if as_json {
+        let text = report
+            .to_json_string()
+            .map_err(|error| format!("не удалось сформировать JSON-отчёт проверки: {error}"))?;
+        println!("{text}");
+    } else {
+        println!("{}", report.human_summary());
+    }
+    Ok(())
 }
 
 fn run_import_texture(input: &str, output: &str) -> Result<(), String> {
@@ -485,6 +577,24 @@ fn run_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     Ok(())
 }
 
+fn run_bake(config: &str, output: &str, report_path: Option<&str>) -> Result<(), String> {
+    let report = threetone::baking::bake_pack_from_config(Path::new(config), Path::new(output))
+        .map_err(|error| format!("ошибка bake: {error}"))?;
+    let json = report
+        .to_json_string()
+        .map_err(|error| format!("ошибка формирования отчёта bake: {error}"))?;
+    if let Some(path) = report_path {
+        fs::write(path, &json)
+            .map_err(|error| format!("не удалось записать отчёт bake {path}: {error}"))?;
+    }
+    println!(
+        "Bake готов: {} записей, {} байт -> {}",
+        report.entry_count, report.total_logical_bytes, report.output_pack
+    );
+    println!("{json}");
+    Ok(())
+}
+
 fn run_pack(output: &str, entries: &[String]) -> Result<(), String> {
     let mut writer = PackWriter::new();
     for entry in entries {
@@ -658,6 +768,8 @@ mod tests {
             "-h",
             "--version",
             "validate-graph",
+            "validate-scene",
+            "lint-native",
             "run-graph",
             "native-smoke",
             "native-smoke-no-audio",
@@ -865,5 +977,183 @@ mod tests {
         let _ = fs::remove_file(&tga_path);
         let _ = fs::remove_file(&obj_path);
         let _ = fs::remove_file(&pack_path);
+    }
+
+    #[test]
+    fn bakes_config_to_pack_with_report_and_validates_errors() {
+        let tga_path = temp_path("bake.tga");
+        let obj_path = temp_path("bake.obj");
+        let native_path = temp_path("bake.3nasset");
+        let graph_path = temp_path("bake.graph.json");
+        let config_path = temp_path("bake.config.json");
+        let pack_path = temp_path("bake.out.3pak");
+        let report_path = temp_path("bake.report.json");
+        fs::write(&tga_path, tiny_tga()).unwrap();
+        fs::write(&obj_path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+
+        let mesh = MeshAsset::from_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let native =
+            threetone::native_asset::NativeAsset::from_mesh(&mesh, "demo", "Demo").unwrap();
+        let native_json = threetone::json::to_string(&native.to_json_value().unwrap()).unwrap();
+        fs::write(&native_path, native_json).unwrap();
+
+        let mut graph = Graph::new();
+        let _ = graph
+            .add_node(threetone::Node::new(
+                "ProceduralTexture",
+                vec![],
+                vec!["texture".into()],
+            ))
+            .unwrap();
+        let graph_json = graph.to_json().unwrap();
+        fs::write(&graph_path, graph_json).unwrap();
+        let config = format!(
+            "{{\n  \"version\": 1,\n  \"entries\": [\n    {{\"name\": \"tex/one\", \"kind\": \"texture\", \"source\": \"{}\"}},\n    {{\"name\": \"mesh/tri\", \"kind\": \"mesh\", \"source\": \"{}\"}},\n    {{\"name\": \"native/demo\", \"kind\": \"native\", \"source\": \"{}\"}},\n    {{\"name\": \"graph/main\", \"kind\": \"graph\", \"source\": \"{}\"}}\n  ]\n}}\n",
+            tga_path.replace('\\', "/"),
+            obj_path.replace('\\', "/"),
+            native_path.replace('\\', "/"),
+            graph_path.replace('\\', "/")
+        );
+        fs::write(&config_path, config).unwrap();
+
+        assert!(run(&[
+            "bake".into(),
+            config_path.clone(),
+            pack_path.clone(),
+            "--report".into(),
+            report_path.clone(),
+        ])
+        .is_ok());
+
+        let report_text = fs::read_to_string(&report_path).unwrap();
+        assert!(report_text.contains("\"entry_count\": 4"));
+        assert!(report_text.contains("\"name\": \"graph/main\""));
+        let reader = PackReader::load_from_file(&pack_path).unwrap();
+        assert_eq!(reader.len(), 4);
+        assert_eq!(reader.kind("tex/one"), Some(PackKind::Texture));
+        assert_eq!(reader.kind("mesh/tri"), Some(PackKind::Mesh));
+        assert_eq!(reader.kind("native/demo"), Some(PackKind::Blob));
+        assert_eq!(reader.kind("graph/main"), Some(PackKind::Blob));
+
+        // Determinism: same config produces identical pack bytes.
+        let bytes1 = fs::read(&pack_path).unwrap();
+        assert!(run(&["bake".into(), config_path.clone(), pack_path.clone()]).is_ok());
+        let bytes2 = fs::read(&pack_path).unwrap();
+        assert_eq!(bytes1, bytes2);
+
+        // Failure: missing source.
+        let bad_config = temp_path("bake.bad.json");
+        fs::write(
+            &bad_config,
+            "{\n  \"version\": 1,\n  \"entries\": [{\"name\":\"x\", \"kind\":\"blob\", \"source\":\"nope.bin\"}]\n}\n",
+        )
+        .unwrap();
+        let err = run(&["bake".into(), bad_config.clone(), pack_path.clone()]).unwrap_err();
+        assert!(err.contains("bake") || err.contains("не найден") || err.contains("исход"));
+
+        // Failure: invalid config (duplicate names).
+        let dup_config = temp_path("bake.dup.json");
+        fs::write(
+            &dup_config,
+            format!(
+                "{{\"version\":1,\"entries\":[{{\"name\":\"a\",\"kind\":\"mesh\",\"source\":\"{}\"}},{{\"name\":\"a\",\"kind\":\"mesh\",\"source\":\"{}\"}}]}}",
+                obj_path.replace('\\', "/"),
+                obj_path.replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        assert!(run(&["bake".into(), dup_config.clone(), pack_path.clone()]).is_err());
+
+        let _ = fs::remove_file(&tga_path);
+        let _ = fs::remove_file(&obj_path);
+        let _ = fs::remove_file(&native_path);
+        let _ = fs::remove_file(&graph_path);
+        let _ = fs::remove_file(&config_path);
+        let _ = fs::remove_file(&report_path);
+        let _ = fs::remove_file(&bad_config);
+        let _ = fs::remove_file(&dup_config);
+        let _ = fs::remove_file(&pack_path);
+    }
+
+    #[test]
+    fn validates_scene_and_lints_native_through_cli_with_exit_codes() {
+        let scene_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("editor")
+            .join("locations")
+            .join("dvor_u_prohoda.native.json");
+        let scene = scene_path.to_string_lossy().into_owned();
+        let ok_run = run(&["validate-scene".into(), scene.clone()]);
+        assert_eq!(exit_code_for(&ok_run), 0);
+        assert_eq!(ok_run.unwrap(), CliExit::Success);
+        assert_eq!(
+            run(&["validate-scene".into(), scene.clone(), "--json".into()]).unwrap(),
+            CliExit::Success
+        );
+
+        let bad_scene = temp_path("bad-scene.json");
+        fs::write(&bad_scene, "{ \"format\": ").unwrap();
+        let lint_run = run(&["validate-scene".into(), bad_scene.clone()]);
+        assert_eq!(exit_code_for(&lint_run), 1);
+        assert_eq!(lint_run.unwrap(), CliExit::LintErrors);
+        assert_eq!(
+            run(&["validate-scene".into(), bad_scene.clone(), "--json".into()]).unwrap(),
+            CliExit::LintErrors
+        );
+        let missing_scene = temp_path("missing-scene.json");
+        let missing_run = run(&["validate-scene".into(), missing_scene]);
+        assert_eq!(exit_code_for(&missing_run), 2);
+        let error = missing_run.unwrap_err();
+        assert!(error.contains("не удалось проверить сцену"));
+        assert!(contains_cyrillic(&error));
+        assert!(run(&["validate-scene".into(), bad_scene.clone(), "--bogus".into()]).is_err());
+        let usage_run = run(&["validate-scene".into()]);
+        assert_eq!(exit_code_for(&usage_run), 2);
+        let usage = usage_run.unwrap_err();
+        assert!(usage.contains("неизвестная команда"));
+        assert!(contains_cyrillic(&usage));
+
+        let mesh = MeshAsset::from_obj(
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n",
+        )
+        .unwrap();
+        let asset = NativeAsset::from_mesh(&mesh, "demo", "Demo").unwrap();
+        let native_path = temp_path("native.json");
+        fs::write(&native_path, asset.to_json_str().unwrap()).unwrap();
+        assert_eq!(
+            run(&["lint-native".into(), native_path.clone()]).unwrap(),
+            CliExit::Success
+        );
+        assert_eq!(
+            run(&["lint-native".into(), native_path.clone(), "--json".into()]).unwrap(),
+            CliExit::Success
+        );
+
+        let bad_native = temp_path("bad-native.json");
+        fs::write(&bad_native, "{}").unwrap();
+        assert_eq!(
+            run(&["lint-native".into(), bad_native.clone()]).unwrap(),
+            CliExit::LintErrors
+        );
+        assert_eq!(
+            run(&["lint-native".into(), bad_native.clone(), "--json".into()]).unwrap(),
+            CliExit::LintErrors
+        );
+        let missing_native = temp_path("missing-native.json");
+        let error = run(&["lint-native".into(), missing_native]).unwrap_err();
+        assert!(error.contains("не удалось проверить native-ассет"));
+        assert!(contains_cyrillic(&error));
+
+        let _ = fs::remove_file(&bad_scene);
+        let _ = fs::remove_file(&native_path);
+        let _ = fs::remove_file(&bad_native);
+    }
+
+    #[test]
+    fn help_documents_lint_exit_codes() {
+        let help = help_text();
+        assert!(help.contains("Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта; 2 — ошибка использования или ввода-вывода."));
+        assert!(help.contains("validate-scene <file.native.json> [--json]"));
+        assert!(help.contains("lint-native <asset.json> [--json]"));
     }
 }

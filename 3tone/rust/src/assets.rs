@@ -28,13 +28,18 @@ pub(crate) const MAX_MESH_INDICES: usize = MAX_ASSET_BYTES / 4;
 pub const MAX_MOUNTED_PACKS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
+/// RGBA8 CPU texture asset.
 pub struct TextureAsset {
+    /// Texture width in pixels.
     pub width: u32,
+    /// Texture height in pixels.
     pub height: u32,
+    /// Row-major RGBA8 pixel data (`width * height * 4` bytes).
     pub rgba8: Vec<u8>,
 }
 
 impl TextureAsset {
+    /// Create a texture from validated dimensions and RGBA8 data.
     pub fn new(width: u32, height: u32, rgba8: Vec<u8>) -> Result<Self, AssetError> {
         let required = usize::try_from(width)
             .ok()
@@ -43,6 +48,9 @@ impl TextureAsset {
             .ok_or(AssetError::InvalidDimensions)?;
         if width == 0 || height == 0 || rgba8.len() != required {
             return Err(AssetError::InvalidDimensions);
+        }
+        if required > MAX_ASSET_BYTES {
+            return Err(AssetError::SizeLimit);
         }
         Ok(Self {
             width,
@@ -72,31 +80,32 @@ impl TextureAsset {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, AssetError> {
-        if bytes.len() < 16 || &bytes[..8] != TEXTURE_MAGIC {
+        if bytes.len() < 16 || bytes.len() > MAX_ASSET_BYTES {
             return Err(AssetError::InvalidFormat);
         }
-        let width = u32::from_le_bytes(
-            bytes[8..12]
-                .try_into()
-                .map_err(|_| AssetError::InvalidFormat)?,
-        );
-        let height = u32::from_le_bytes(
-            bytes[12..16]
-                .try_into()
-                .map_err(|_| AssetError::InvalidFormat)?,
-        );
-        Self::new(width, height, bytes[16..].to_vec())
+        let magic = bytes.get(..8).ok_or(AssetError::InvalidFormat)?;
+        if magic != TEXTURE_MAGIC {
+            return Err(AssetError::InvalidFormat);
+        }
+        let width = read_u32_le(bytes, 8)?;
+        let height = read_u32_le(bytes, 12)?;
+        let pixels = bytes.get(16..).ok_or(AssetError::InvalidFormat)?;
+        Self::new(width, height, pixels.to_vec())
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Vertex with position and texture coordinates.
 pub struct Vertex3 {
+    /// Vertex position.
     pub position: [f32; 3],
+    /// Vertex texture coordinates.
     pub uv: [f32; 2],
 }
 
 impl Vertex3 {
     #[must_use]
+    /// Create a vertex from position and UV.
     pub const fn new(position: [f32; 3], uv: [f32; 2]) -> Self {
         Self { position, uv }
     }
@@ -109,14 +118,19 @@ impl Vertex3 {
 /// binary format is `3MSH` version 3; version 2 files without normals remain readable.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshAsset {
+    /// Mesh vertices in order.
     pub vertices: Vec<Vertex3>,
     normals: Option<Vec<[f32; 3]>>,
+    /// Triangle index list.
     pub indices: Vec<u32>,
 }
 
 impl MeshAsset {
     /// Create a mesh without normals.
     pub fn new(vertices: Vec<Vertex3>, indices: Vec<u32>) -> Result<Self, AssetError> {
+        if vertices.len() > MAX_MESH_VERTICES || indices.len() > MAX_MESH_INDICES {
+            return Err(AssetError::SizeLimit);
+        }
         validate_mesh_data(&vertices, &indices)?;
         Ok(Self {
             vertices,
@@ -268,12 +282,7 @@ impl MeshAsset {
         if text.len() > max_bytes {
             return Err(AssetError::SizeLimit);
         }
-        let mut positions: Vec<[f32; 3]> = Vec::new();
-        let mut uvs: Vec<[f32; 2]> = Vec::new();
-        let mut normals_store: Vec<[f32; 3]> = Vec::new();
-        let mut vertices: Vec<Vertex3> = Vec::new();
-        let mut out_normals = ObjNormals::default();
-        let mut indices: Vec<u32> = Vec::new();
+        let mut state = ObjParseState::default();
         for raw_line in text.lines() {
             let line = raw_line.split('#').next().unwrap_or_default().trim();
             if line.is_empty() {
@@ -283,66 +292,23 @@ impl MeshAsset {
             let Some(directive) = words.next() else {
                 continue;
             };
-            match directive {
-                "v" => {
-                    let coords = words.map(parse_obj_f32).collect::<Result<Vec<f32>, _>>()?;
-                    if !(3..=4).contains(&coords.len()) {
-                        return Err(AssetError::InvalidMesh);
-                    }
-                    if positions.len() >= MAX_MESH_VERTICES {
-                        return Err(AssetError::SizeLimit);
-                    }
-                    positions.push([coords[0], coords[1], coords[2]]);
-                }
-                "vt" => {
-                    let coords = words.map(parse_obj_f32).collect::<Result<Vec<f32>, _>>()?;
-                    if coords.is_empty() || coords.len() > 3 {
-                        return Err(AssetError::InvalidMesh);
-                    }
-                    if uvs.len() >= MAX_MESH_VERTICES {
-                        return Err(AssetError::SizeLimit);
-                    }
-                    let v = coords.get(1).copied().unwrap_or(0.0);
-                    uvs.push([coords[0], v]);
-                }
-                "vn" => {
-                    let coords = words.map(parse_obj_f32).collect::<Result<Vec<f32>, _>>()?;
-                    if coords.len() != 3 {
-                        return Err(AssetError::InvalidMesh);
-                    }
-                    if normals_store.len() >= MAX_MESH_VERTICES {
-                        return Err(AssetError::SizeLimit);
-                    }
-                    normals_store.push([coords[0], coords[1], coords[2]]);
-                }
-                "f" => {
-                    let refs: Vec<&str> = words.collect();
-                    parse_obj_face(
-                        &refs,
-                        &positions,
-                        &uvs,
-                        &normals_store,
-                        &mut out_normals,
-                        &mut vertices,
-                        &mut indices,
-                    )?;
-                }
-                _ => {}
-            }
+            state.parse_directive(directive, words)?;
         }
         let mut encoded_len = MESH_HEADER_BYTES_V3
             .checked_add(
-                vertices
+                state
+                    .vertices
                     .len()
                     .checked_mul(20)
                     .ok_or(AssetError::SizeLimit)?,
             )
-            .and_then(|n| n.checked_add(indices.len().checked_mul(4)?))
+            .and_then(|n| n.checked_add(state.indices.len().checked_mul(4)?))
             .ok_or(AssetError::SizeLimit)?;
-        if out_normals.style == Some(true) {
+        if state.out_normals.style == Some(true) {
             encoded_len = encoded_len
                 .checked_add(
-                    out_normals
+                    state
+                        .out_normals
                         .out
                         .len()
                         .checked_mul(12)
@@ -353,9 +319,9 @@ impl MeshAsset {
         if encoded_len > MAX_ASSET_BYTES {
             return Err(AssetError::SizeLimit);
         }
-        let mesh = Self::new(vertices, indices)?;
-        if out_normals.style == Some(true) {
-            mesh.with_normals(out_normals.out)
+        let mesh = Self::new(state.vertices, state.indices)?;
+        if state.out_normals.style == Some(true) {
+            mesh.with_normals(state.out_normals.out)
         } else {
             Ok(mesh)
         }
@@ -427,23 +393,18 @@ impl MeshAsset {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, AssetError> {
-        if bytes.len() < MESH_HEADER_BYTES_V2
-            || bytes.len() > MAX_ASSET_BYTES
-            || &bytes[..4] != b"3MSH"
-        {
+        if bytes.len() < MESH_HEADER_BYTES_V2 || bytes.len() > MAX_ASSET_BYTES {
+            return Err(AssetError::InvalidFormat);
+        }
+        let magic = bytes.get(..4).ok_or(AssetError::InvalidFormat)?;
+        if magic != b"3MSH" {
             return Err(AssetError::InvalidFormat);
         }
         let (header_len, has_normals) = parse_mesh_header(bytes)?;
-        let vertices_len = u32::from_le_bytes(
-            bytes[8..12]
-                .try_into()
-                .map_err(|_| AssetError::InvalidFormat)?,
-        ) as usize;
-        let indices_len = u32::from_le_bytes(
-            bytes[12..16]
-                .try_into()
-                .map_err(|_| AssetError::InvalidFormat)?,
-        ) as usize;
+        let vertices_len =
+            usize::try_from(read_u32_le(bytes, 8)?).map_err(|_| AssetError::SizeLimit)?;
+        let indices_len =
+            usize::try_from(read_u32_le(bytes, 12)?).map_err(|_| AssetError::SizeLimit)?;
         let mut expected = header_len
             .checked_add(vertices_len.checked_mul(20).ok_or(AssetError::SizeLimit)?)
             .and_then(|n| n.checked_add(indices_len.checked_mul(4)?))
@@ -461,32 +422,20 @@ impl MeshAsset {
         for _ in 0..vertices_len {
             let mut position = [0.0; 3];
             for component in &mut position {
-                *component = f32::from_le_bytes(
-                    bytes[offset..offset + 4]
-                        .try_into()
-                        .map_err(|_| AssetError::InvalidFormat)?,
-                );
-                offset += 4;
+                *component = read_f32_le(bytes, offset)?;
+                offset = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
             }
             let mut uv = [0.0; 2];
             for component in &mut uv {
-                *component = f32::from_le_bytes(
-                    bytes[offset..offset + 4]
-                        .try_into()
-                        .map_err(|_| AssetError::InvalidFormat)?,
-                );
-                offset += 4;
+                *component = read_f32_le(bytes, offset)?;
+                offset = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
             }
             vertices.push(Vertex3 { position, uv });
         }
         let mut indices = Vec::with_capacity(indices_len);
         for _ in 0..indices_len {
-            indices.push(u32::from_le_bytes(
-                bytes[offset..offset + 4]
-                    .try_into()
-                    .map_err(|_| AssetError::InvalidFormat)?,
-            ));
-            offset += 4;
+            indices.push(read_u32_le(bytes, offset)?);
+            offset = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
         }
         let mesh = Self::new(vertices, indices)?;
         if has_normals {
@@ -494,12 +443,8 @@ impl MeshAsset {
             for _ in 0..vertices_len {
                 let mut normal = [0.0; 3];
                 for component in &mut normal {
-                    *component = f32::from_le_bytes(
-                        bytes[offset..offset + 4]
-                            .try_into()
-                            .map_err(|_| AssetError::InvalidFormat)?,
-                    );
-                    offset += 4;
+                    *component = read_f32_le(bytes, offset)?;
+                    offset = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
                 }
                 normals.push(normal);
             }
@@ -511,7 +456,7 @@ impl MeshAsset {
 }
 
 fn parse_mesh_header(bytes: &[u8]) -> Result<(usize, bool), AssetError> {
-    let magic = &bytes[..8];
+    let magic = bytes.get(..8).ok_or(AssetError::InvalidFormat)?;
     if magic == MESH_MAGIC_V2 {
         return Ok((MESH_HEADER_BYTES_V2, false));
     }
@@ -521,11 +466,7 @@ fn parse_mesh_header(bytes: &[u8]) -> Result<(usize, bool), AssetError> {
     if bytes.len() < MESH_HEADER_BYTES_V3 {
         return Err(AssetError::InvalidFormat);
     }
-    let flags = u32::from_le_bytes(
-        bytes[16..20]
-            .try_into()
-            .map_err(|_| AssetError::InvalidFormat)?,
-    );
+    let flags = read_u32_le(bytes, 16)?;
     if flags & !MESH_FLAG_NORMALS != 0 {
         return Err(AssetError::InvalidFormat);
     }
@@ -533,6 +474,20 @@ fn parse_mesh_header(bytes: &[u8]) -> Result<(usize, bool), AssetError> {
         MESH_HEADER_BYTES_V3,
         flags & MESH_FLAG_NORMALS == MESH_FLAG_NORMALS,
     ))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, AssetError> {
+    let end = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
+    let slice = bytes.get(offset..end).ok_or(AssetError::InvalidFormat)?;
+    let array: [u8; 4] = slice.try_into().map_err(|_| AssetError::InvalidFormat)?;
+    Ok(u32::from_le_bytes(array))
+}
+
+fn read_f32_le(bytes: &[u8], offset: usize) -> Result<f32, AssetError> {
+    let end = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
+    let slice = bytes.get(offset..end).ok_or(AssetError::InvalidFormat)?;
+    let array: [u8; 4] = slice.try_into().map_err(|_| AssetError::InvalidFormat)?;
+    Ok(f32::from_le_bytes(array))
 }
 
 pub(crate) fn validate_mesh_data(vertices: &[Vertex3], indices: &[u32]) -> Result<(), AssetError> {
@@ -592,18 +547,31 @@ pub(crate) fn normalize_direction(direction: [f32; 3]) -> Result<[f32; 3], GaErr
 }
 
 #[derive(Debug)]
+/// Errors produced by asset loading, saving, and cache operations.
 pub enum AssetError {
+    /// Filesystem I/O error.
     Io(std::io::Error),
+    /// Asset data or header is invalid.
     InvalidFormat,
+    /// Asset format or version is not supported.
     UnsupportedFormat,
+    /// Texture dimensions or data length are invalid.
     InvalidDimensions,
+    /// Mesh topology or attributes are invalid.
     InvalidMesh,
+    /// Asset exceeds the size limit.
     SizeLimit,
+    /// Internal asset cache lock was poisoned.
     PoisonedLock,
+    /// Image decoding or encoding error.
     Image(ImageError),
+    /// Search path is not an existing directory.
     InvalidSearchPath(PathBuf),
+    /// Geometric algebra conversion error.
     Ga(GaError),
+    /// Pack reading or writing error.
     Pack(PackError),
+    /// Mesh import error.
     MeshImport(MeshImportError),
 }
 impl fmt::Display for AssetError {
@@ -671,8 +639,11 @@ impl From<MeshImportError> for AssetError {
 /// Metadata for one entry in a mounted `3PAK` archive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackEntryInfo {
+    /// Entry name within the pack.
     pub name: String,
+    /// Entry payload kind.
     pub kind: PackKind,
+    /// Payload size in bytes.
     pub size: usize,
 }
 
@@ -727,6 +698,7 @@ pub struct AssetManager {
 
 impl AssetManager {
     #[must_use]
+    /// Create an empty asset manager.
     pub fn new() -> Self {
         Self::default()
     }
@@ -950,6 +922,7 @@ impl AssetManager {
         self.store_texture(key, texture)
     }
 
+    /// Save a texture to the native asset file and update the cache.
     pub fn save_texture(
         &self,
         path: impl AsRef<Path>,
@@ -971,6 +944,7 @@ impl AssetManager {
             .insert(key, Arc::new(texture));
         Ok(())
     }
+    /// Save a mesh to the native asset file and update the cache.
     pub fn save_mesh(&self, path: impl AsRef<Path>, mesh: MeshAsset) -> Result<(), AssetError> {
         let path = path.as_ref();
         let bytes = mesh.encode()?;
@@ -1336,6 +1310,79 @@ struct ObjNormals {
     out: Vec<[f32; 3]>,
 }
 
+#[derive(Default)]
+struct ObjParseState {
+    positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    normals_store: Vec<[f32; 3]>,
+    vertices: Vec<Vertex3>,
+    out_normals: ObjNormals,
+    indices: Vec<u32>,
+}
+
+impl ObjParseState {
+    fn parse_directive(
+        &mut self,
+        directive: &str,
+        words: std::str::SplitWhitespace<'_>,
+    ) -> Result<(), AssetError> {
+        match directive {
+            "v" => {
+                let coords = words.map(parse_obj_f32).collect::<Result<Vec<f32>, _>>()?;
+                if !(3..=4).contains(&coords.len()) {
+                    return Err(AssetError::InvalidMesh);
+                }
+                if self.positions.len() >= MAX_MESH_VERTICES {
+                    return Err(AssetError::SizeLimit);
+                }
+                let x = *coords.first().ok_or(AssetError::InvalidMesh)?;
+                let y = *coords.get(1).ok_or(AssetError::InvalidMesh)?;
+                let z = *coords.get(2).ok_or(AssetError::InvalidMesh)?;
+                self.positions.push([x, y, z]);
+            }
+            "vt" => {
+                let coords = words.map(parse_obj_f32).collect::<Result<Vec<f32>, _>>()?;
+                if coords.is_empty() || coords.len() > 3 {
+                    return Err(AssetError::InvalidMesh);
+                }
+                if self.uvs.len() >= MAX_MESH_VERTICES {
+                    return Err(AssetError::SizeLimit);
+                }
+                let u = *coords.first().ok_or(AssetError::InvalidMesh)?;
+                let v = coords.get(1).copied().unwrap_or(0.0);
+                self.uvs.push([u, v]);
+            }
+            "vn" => {
+                let coords = words.map(parse_obj_f32).collect::<Result<Vec<f32>, _>>()?;
+                if coords.len() != 3 {
+                    return Err(AssetError::InvalidMesh);
+                }
+                if self.normals_store.len() >= MAX_MESH_VERTICES {
+                    return Err(AssetError::SizeLimit);
+                }
+                let x = *coords.first().ok_or(AssetError::InvalidMesh)?;
+                let y = *coords.get(1).ok_or(AssetError::InvalidMesh)?;
+                let z = *coords.get(2).ok_or(AssetError::InvalidMesh)?;
+                self.normals_store.push([x, y, z]);
+            }
+            "f" => {
+                let refs: Vec<&str> = words.collect();
+                parse_obj_face(
+                    &refs,
+                    &self.positions,
+                    &self.uvs,
+                    &self.normals_store,
+                    &mut self.out_normals,
+                    &mut self.vertices,
+                    &mut self.indices,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn parse_obj_face(
     refs: &[&str],
     positions: &[[f32; 3]],
@@ -1405,10 +1452,17 @@ fn parse_obj_face(
     }
     let face_start = vertices.len();
     for (position_index, uv_index, normal_index) in parsed {
-        let uv = uv_index.map_or([0.0, 0.0], |index| uvs[index]);
-        vertices.push(Vertex3::new(positions[position_index], uv));
+        let uv = match uv_index {
+            Some(index) => *uvs.get(index).ok_or(AssetError::InvalidMesh)?,
+            None => [0.0, 0.0],
+        };
+        let position = *positions
+            .get(position_index)
+            .ok_or(AssetError::InvalidMesh)?;
+        vertices.push(Vertex3::new(position, uv));
         if let Some(normal_index) = normal_index {
-            out_normals.out.push(normals[normal_index]);
+            let normal = *normals.get(normal_index).ok_or(AssetError::InvalidMesh)?;
+            out_normals.out.push(normal);
         }
     }
     let first = u32::try_from(face_start).map_err(|_| AssetError::SizeLimit)?;
@@ -2840,5 +2894,36 @@ f 1 2 3
         let manager = AssetManager::default();
         assert!(manager.mounted_packs().unwrap().is_empty());
         assert_eq!(manager.cache_len().unwrap(), 0);
+    }
+
+    #[test]
+    fn texture_decode_rejects_truncated_and_oversized_buffers() {
+        assert!(matches!(
+            TextureAsset::from_bytes(&[0u8; 8]),
+            Err(AssetError::InvalidFormat)
+        ));
+        let mut bytes = sample_texture([1, 2, 3, 4]).encode();
+        bytes.pop();
+        assert!(matches!(
+            TextureAsset::from_bytes(&bytes),
+            Err(AssetError::InvalidDimensions)
+        ));
+    }
+
+    #[test]
+    fn mesh_new_rejects_size_limits_and_decode_rejects_truncated() {
+        let too_many_indices = vec![0u32; MAX_MESH_INDICES + 1];
+        let err = MeshAsset::new(
+            vec![Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0])],
+            too_many_indices,
+        );
+        assert!(matches!(err, Err(AssetError::SizeLimit)));
+
+        let mut bytes = sample_mesh().encode().unwrap();
+        bytes.truncate(bytes.len() - 1);
+        assert!(matches!(
+            MeshAsset::from_bytes(&bytes),
+            Err(AssetError::InvalidFormat)
+        ));
     }
 }

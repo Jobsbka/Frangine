@@ -1,16 +1,19 @@
-//! Procedural mesh building, palette helpers and projection math for the LAN demo.
+﻿//! Procedural mesh building, palette helpers and projection math for the LAN demo.
 //!
 //! Everything here is deterministic and dependency-free. All meshes are built from
 //! flat-shaded quads/triangles with explicit normals and UVs in `0..=1` (the GL2
 //! backend samples textures with `GL_CLAMP_TO_EDGE`, so tiling is done geometrically
 //! by subdividing faces instead of repeating UVs).
 
+#[cfg(test)]
 use threetone::assets::{MeshAsset, Vertex3};
 use threetone::ga::Motor;
 use threetone::render::Mat4;
 
 pub type V3 = [f32; 3];
+#[cfg(test)]
 pub type V2 = [f32; 2];
+#[cfg(test)]
 pub type UvRect = [f32; 4]; // [u0, v0, u1, v1]
 
 /// Parse a `#RRGGBB` colour into linear-ish sRGB floats `0..=1`.
@@ -25,6 +28,7 @@ pub fn dot3(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[cfg(test)]
 pub fn cross3(a: V3, b: V3) -> V3 {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -46,6 +50,7 @@ pub fn normalize3(v: V3) -> V3 {
     }
 }
 
+#[cfg(test)]
 pub fn lerp3(a: V3, b: V3, t: f32) -> V3 {
     let t = t.clamp(0.0, 1.0);
     [
@@ -61,18 +66,8 @@ pub fn dist_xz(a: V3, b: V3) -> f32 {
     (dx * dx + dz * dz).sqrt()
 }
 
-/// Deterministic hash in `0..1` for procedural variation (no RNG state).
-pub fn hash01(seed: u32) -> f32 {
-    let mut x = seed.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x2C1B_3C6D);
-    x ^= x >> 12;
-    x = x.wrapping_mul(0x297A_2D39);
-    x ^= x >> 15;
-    (x & 0x00FF_FFFF) as f32 / 16_777_216.0
-}
-
 /// Basis `(u, v)` such that `u x v = normal` (for `+Y`: `u=+X, v=-Z`).
+#[cfg(test)]
 pub fn basis_for_normal(normal: V3) -> (V3, V3) {
     let n = normalize3(normal);
     let reference = if n[1].abs() > 0.9 {
@@ -190,12 +185,14 @@ pub fn motor_pose(position: V3, yaw: f32, pitch: f32) -> Result<Motor, String> {
 // MeshBuilder
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub struct MeshBuilder {
     vertices: Vec<Vertex3>,
     normals: Vec<V3>,
     indices: Vec<u32>,
 }
 
+#[cfg(test)]
 impl MeshBuilder {
     #[must_use]
     pub fn new() -> Self {
@@ -489,52 +486,6 @@ impl MeshBuilder {
     }
 
     /// Cone with apex at `base_center + [0, height, 0]` and base disc center `base_center`.
-    pub fn push_cone(
-        &mut self,
-        base_center: V3,
-        radius: f32,
-        height: f32,
-        segments: u32,
-        uv_rect: UvRect,
-    ) -> Result<(), String> {
-        if !base_center.iter().all(|v| v.is_finite())
-            || !radius.is_finite()
-            || !height.is_finite()
-            || radius <= 0.0
-            || height <= 0.0
-            || segments < 3
-        {
-            return Err("некорректные параметры конуса".into());
-        }
-        let [u0, v0, u1, v1] = uv_rect;
-        let apex = [base_center[0], base_center[1] + height, base_center[2]];
-        let seg = segments as f32;
-        for i in 0..segments {
-            let a0 = std::f32::consts::TAU * i as f32 / seg;
-            let a1 = std::f32::consts::TAU * (i + 1) as f32 / seg;
-            let (s0, c0) = a0.sin_cos();
-            let (s1, c1) = a1.sin_cos();
-            let p0 = [
-                base_center[0] + c0 * radius,
-                base_center[1],
-                base_center[2] + s0 * radius,
-            ];
-            let p1 = [
-                base_center[0] + c1 * radius,
-                base_center[1],
-                base_center[2] + s1 * radius,
-            ];
-            let normal = normalize3([(c0 + c1) * height, radius, (s0 + s1) * height]);
-            self.push_triangle(
-                [p0, p1, apex],
-                normal,
-                [[u0, v1], [u1, v1], [(u0 + u1) * 0.5, v0]],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Flat disc with planar UVs in `uv_rect` (center at `(u0+u1)/2`).
     pub fn push_disc(
         &mut self,
         center: V3,
@@ -658,89 +609,6 @@ impl MeshBuilder {
 
     /// Semicircular stone arch band in the XY plane at depth `z` (`center_x`, `spring_y`).
     #[allow(clippy::too_many_arguments)]
-    pub fn push_arch(
-        &mut self,
-        center_x: f32,
-        spring_y: f32,
-        z: f32,
-        inner_radius: f32,
-        outer_radius: f32,
-        depth: f32,
-        segments: u32,
-        uv_rect: UvRect,
-    ) -> Result<(), String> {
-        if !center_x.is_finite()
-            || !spring_y.is_finite()
-            || !z.is_finite()
-            || !inner_radius.is_finite()
-            || !outer_radius.is_finite()
-            || !depth.is_finite()
-            || inner_radius <= 0.0
-            || outer_radius <= inner_radius
-            || depth <= 0.0
-            || segments < 2
-        {
-            return Err("некорректные параметры арки".into());
-        }
-        let [u0, v0, u1, v1] = uv_rect;
-        let zf = z + depth * 0.5;
-        let zb = z - depth * 0.5;
-        let seg = segments as f32;
-        let pt = |ang: f32, r: f32, zz: f32| -> V3 {
-            [center_x + ang.cos() * r, spring_y + ang.sin() * r, zz]
-        };
-        for i in 0..segments {
-            let a0 = std::f32::consts::PI * i as f32 / seg;
-            let a1 = std::f32::consts::PI * (i + 1) as f32 / seg;
-            let b0 = pt(a0, inner_radius, zf);
-            let b1 = pt(a1, inner_radius, zf);
-            let t0 = pt(a0, outer_radius, zf);
-            let t1 = pt(a1, outer_radius, zf);
-            self.push_quad(
-                [b0, b1, t1, t0],
-                [0.0, 0.0, 1.0],
-                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-            )?;
-            // Back face.
-            let bb0 = pt(a0, inner_radius, zb);
-            let bb1 = pt(a1, inner_radius, zb);
-            let bt0 = pt(a0, outer_radius, zb);
-            let bt1 = pt(a1, outer_radius, zb);
-            self.push_quad(
-                [bb1, bb0, bt0, bt1],
-                [0.0, 0.0, -1.0],
-                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-            )?;
-            // Outer rim.
-            let mid = (a0 + a1) * 0.5;
-            let out_n = [mid.cos(), mid.sin(), 0.0];
-            self.push_quad(
-                [
-                    pt(a0, outer_radius, zb),
-                    pt(a1, outer_radius, zb),
-                    pt(a1, outer_radius, zf),
-                    pt(a0, outer_radius, zf),
-                ],
-                out_n,
-                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-            )?;
-            // Inner rim.
-            self.push_quad(
-                [
-                    pt(a0, inner_radius, zf),
-                    pt(a1, inner_radius, zf),
-                    pt(a1, inner_radius, zb),
-                    pt(a0, inner_radius, zb),
-                ],
-                [-out_n[0], -out_n[1], 0.0],
-                [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Faceted crystal shard: tapered prism rising from `base` to a pointed tip.
-    #[allow(clippy::too_many_arguments)]
     pub fn push_crystal(
         &mut self,
         base: V3,
@@ -758,7 +626,7 @@ impl MeshBuilder {
             || height <= 0.0
             || sides < 3
         {
-            return Err("некорректные параметры кристалла".into());
+            return Err("�-�����-T�T�����T¦-T˦� ���-T��-�-��T�T�T� ��T���T�T¦-�����-".into());
         }
         let [u0, v0, u1, v1] = uv_rect;
         let shoulder_h = height * 0.68;
@@ -814,59 +682,6 @@ impl MeshBuilder {
     /// Hanging cloth banner in local space: top centre at origin, hangs down `-Y`,
     /// width along `X`, gentle baked wave along `+Z`.
     #[allow(clippy::too_many_arguments)]
-    pub fn push_banner(
-        &mut self,
-        width: f32,
-        height: f32,
-        cols: u32,
-        rows: u32,
-        wave_amp: f32,
-        wave_phase: f32,
-        uv_rect: UvRect,
-    ) -> Result<(), String> {
-        if !width.is_finite()
-            || !height.is_finite()
-            || width <= 0.0
-            || height <= 0.0
-            || cols == 0
-            || rows == 0
-            || !wave_amp.is_finite()
-        {
-            return Err("некорректные параметры знамени".into());
-        }
-        let [u0, v0, u1, v1] = uv_rect;
-        let seg_w = width / cols as f32;
-        let seg_h = height / rows as f32;
-        for i in 0..cols {
-            for j in 0..rows {
-                let x0 = -width * 0.5 + seg_w * i as f32;
-                let x1 = x0 + seg_w;
-                let y0 = -seg_h * j as f32;
-                let y1 = y0 - seg_h;
-                let z_at = |x: f32, y: f32| -> f32 {
-                    let depth = (-y / height).clamp(0.0, 1.0);
-                    wave_amp * depth * (wave_phase + x * 2.6 + y * 1.4).sin()
-                };
-                let corners = [
-                    [x0, y1, z_at(x0, y1)],
-                    [x1, y1, z_at(x1, y1)],
-                    [x1, y0, z_at(x1, y0)],
-                    [x0, y0, z_at(x0, y0)],
-                ];
-                let normal = normalize3([z_at(x0, y0) - z_at(x1, y0), 0.05, seg_w]);
-                let ua = u0 + (u1 - u0) * i as f32 / cols as f32;
-                let ub = u0 + (u1 - u0) * (i + 1) as f32 / cols as f32;
-                let va = v0 + (v1 - v0) * j as f32 / rows as f32;
-                let vb = v0 + (v1 - v0) * (j + 1) as f32 / rows as f32;
-                self.push_quad(corners, normal, [[ua, vb], [ub, vb], [ub, va], [ua, va]])?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn vertex_count(&self) -> usize {
-        self.vertices.len()
-    }
 
     pub fn finish(self) -> Result<MeshAsset, String> {
         if self.vertices.is_empty() || self.indices.is_empty() {
@@ -882,6 +697,7 @@ impl MeshBuilder {
     }
 }
 
+#[cfg(test)]
 impl Default for MeshBuilder {
     fn default() -> Self {
         Self::new()

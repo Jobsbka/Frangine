@@ -118,9 +118,19 @@ pub enum AcousticError {
     /// An acoustic option is outside its documented range.
     InvalidOptions,
     /// The mesh has more triangles than [`MAX_TRIANGLES`].
-    TooManyTriangles { count: usize, max: usize },
+    TooManyTriangles {
+        /// Requested triangle count.
+        count: usize,
+        /// Maximum supported triangle count.
+        max: usize,
+    },
     /// The mesh has more vertices than [`MAX_VERTICES`].
-    TooManyVertices { count: usize, max: usize },
+    TooManyVertices {
+        /// Requested vertex count.
+        count: usize,
+        /// Maximum supported vertex count.
+        max: usize,
+    },
     /// Result storage could not be reserved.
     AllocationFailed,
     /// An underlying GA operation failed.
@@ -1110,25 +1120,29 @@ impl AcousticSpace {
         source: &Pga3d,
         listener: &Pga3d,
     ) -> Result<Option<Vec<Pga3d>>, AcousticError> {
-        let mut images = Vec::new();
-        images
-            .try_reserve(sequence.len() + 1)
-            .map_err(|_| AcousticError::AllocationFailed)?;
-        images.push(*source);
+        // Bounded by MAX_REFLECTIONS (<=4): use stack storage to avoid per-candidate heap allocs.
+        let mut images: [Pga3d; (MAX_REFLECTIONS as usize) + 1] =
+            [Pga3d::zero(); (MAX_REFLECTIONS as usize) + 1];
+        let mut image_count = 0usize;
+        images[image_count] = *source;
+        image_count += 1;
         for &index in sequence {
             let triangle = self.triangle(index)?;
             let previous = images
-                .last()
+                .get(image_count.saturating_sub(1))
                 .copied()
                 .ok_or(AcousticError::InvalidGeometry)?;
             let image = reflect_point_across_plane(&previous, &triangle.plane)?;
-            images.push(image);
+            if image_count >= images.len() {
+                return Err(AcousticError::InvalidOptions);
+            }
+            images[image_count] = image;
+            image_count += 1;
         }
         let mut target = *listener;
-        let mut reversed = Vec::new();
-        reversed
-            .try_reserve(sequence.len())
-            .map_err(|_| AcousticError::AllocationFailed)?;
+        let mut reversed: [Pga3d; MAX_REFLECTIONS as usize] =
+            [Pga3d::zero(); MAX_REFLECTIONS as usize];
+        let mut reversed_count = 0usize;
         for step in (0..sequence.len()).rev() {
             let index = sequence
                 .get(step)
@@ -1147,11 +1161,20 @@ impl AcousticSpace {
             if !triangle.contains(&point)? {
                 return Ok(None);
             }
-            reversed.push(point);
+            if reversed_count >= reversed.len() {
+                return Err(AcousticError::InvalidOptions);
+            }
+            reversed[reversed_count] = point;
+            reversed_count += 1;
             target = point;
         }
-        reversed.reverse();
-        Ok(Some(reversed))
+        let mut out = Vec::new();
+        out.try_reserve(reversed_count)
+            .map_err(|_| AcousticError::AllocationFailed)?;
+        for i in (0..reversed_count).rev() {
+            out.push(reversed[i]);
+        }
+        Ok(Some(out))
     }
 
     fn build_reflection_path(
@@ -2083,5 +2106,41 @@ mod tests {
                 1e-5
             ));
         }
+    }
+
+    #[test]
+    fn trace_benchmark_smoke_is_deterministic() {
+        let wall = MeshAsset::new(
+            vec![
+                Vertex3::new([1.0, -1.0, -1.0], [0.0, 0.0]),
+                Vertex3::new([1.0, 1.0, -1.0], [1.0, 0.0]),
+                Vertex3::new([1.0, 1.0, 1.0], [1.0, 1.0]),
+                Vertex3::new([1.0, -1.0, 1.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+        .unwrap();
+        let space =
+            AcousticSpace::from_mesh(&wall, AcousticMaterial::new(0.7, 0.1, 0.2).unwrap()).unwrap();
+        let options = AcousticOptions {
+            max_reflections: 1,
+            max_paths: 8,
+            max_candidates: 64,
+            ..AcousticOptions::default()
+        };
+        let mut last = 0.0f32;
+        for _ in 0..128 {
+            let response = space
+                .trace([-1.0, 0.0, 0.0], [2.0, 0.0, 0.0], options)
+                .unwrap();
+            assert!(!response.paths().is_empty());
+            last = response.paths().iter().map(|p| p.amplitude).sum();
+            assert!(last.is_finite());
+        }
+        let again = space
+            .trace([-1.0, 0.0, 0.0], [2.0, 0.0, 0.0], options)
+            .unwrap();
+        let again_energy: f32 = again.paths().iter().map(|p| p.amplitude).sum();
+        assert!(close(last, again_energy, 1e-6));
     }
 }

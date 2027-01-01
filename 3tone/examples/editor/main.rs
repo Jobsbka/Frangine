@@ -33,7 +33,8 @@
 //! # Controls
 //! - Toolbar: New, Open, Save, Validate, Run/Stop, Pause/Resume, Step, Theme,
 //!   Quit, and panel toggles.
-//! - Keys: `Ctrl+S` save, `Ctrl+L` load, `Ctrl+N` new sample project, `F5`
+//! - Keys: `Ctrl+S` save, `Ctrl+L` load, `Ctrl+N` new sample project,
+//!   `Ctrl+Z` undo, `Ctrl+Y`/`Ctrl+Shift+Z` redo, `F5`
 //!   validate + run, `Space` pause/resume, `Delete` delete selected graph
 //!   element, `Tab`/`Shift+Tab` cycle open panels, `1..6` focus panels
 //!   (Viewport, Graph, Inspector, Console, Content, Profiler), `7` toggle theme,
@@ -70,10 +71,12 @@
 )]
 
 mod app;
+mod command_history;
 mod lang;
 mod location;
 mod location_scene;
 mod model;
+mod rigging;
 mod scene;
 mod text;
 
@@ -97,8 +100,7 @@ fn run_editor() -> Result<(), String> {
     let content_dir = resolve_content_dir();
     let mut app = EditorApp::new(default_project_path(), content_dir, window.size())?;
     if std::env::var("THREETONE_EDITOR_LOCATION")
-        .ok()
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
     {
         app.model.location_toggle_active();
     }

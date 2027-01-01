@@ -35,6 +35,11 @@ const MAX_HEAD_OFFSET: f32 = 0.5;
 const MAX_BOB_AMPLITUDE: f32 = 0.2;
 const MAX_BOB_FREQUENCY: f32 = 30.0;
 const MAX_SHAKE_AMPLITUDE: f32 = 1.0;
+const MAX_STRIDE: f32 = 1.0;
+/// Smoothing rate for locomotion-driven FP bob/sway blend (1/s).
+const STRIDE_SMOOTHING: f32 = 12.0;
+/// Below this residual blend walking motion snaps to exact zero while standing.
+const STRIDE_EPSILON: f32 = 1.0e-4;
 
 /// Typed camera errors.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,23 +90,31 @@ impl From<GaError> for CameraRigError {
 /// Preset selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CameraPresetKind {
+    /// Knight third-person and first-person preset.
     Knight,
+    /// Kitten third-person and first-person preset.
     Kitten,
+    /// User-defined camera preset.
     Custom,
 }
 
 /// Camera mode. Climbing/Riding adjust limits and smoothing to keep the target readable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CameraMode {
+    /// Default exploration mode.
     Normal,
+    /// Climbing mode with adjusted limits.
     Climbing,
+    /// Riding mounted mode with adjusted limits.
     Riding,
 }
 
 /// View style.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CameraStyle {
+    /// Orbiting third-person camera style.
     ThirdPerson,
+    /// First-person eye camera style.
     FirstPerson,
 }
 
@@ -122,6 +135,10 @@ pub struct CameraInput {
     pub reset: bool,
     /// Optional shake trauma in [0, 1] to add (deterministic accumulator).
     pub shake_trauma: f32,
+    /// Normalized locomotion stride intensity in `[0, 1]` (`0` while standing,
+    /// `1` at full walking speed). Drives FP view bob/step sway; stationary
+    /// values keep the head motion at exact zero.
+    pub stride: f32,
 }
 
 impl Default for CameraInput {
@@ -134,6 +151,7 @@ impl Default for CameraInput {
             style: None,
             reset: false,
             shake_trauma: 0.0,
+            stride: 0.0,
         }
     }
 }
@@ -147,6 +165,10 @@ impl CameraInput {
         if !(0.0..=1.0).contains(&self.shake_trauma) {
             return Err(CameraRigError::InvalidParameter("shake_trauma"));
         }
+        ensure_finite(self.stride, "stride")?;
+        if !(0.0..=MAX_STRIDE).contains(&self.stride) {
+            return Err(CameraRigError::InvalidParameter("stride"));
+        }
         Ok(())
     }
 }
@@ -154,13 +176,21 @@ impl CameraInput {
 /// Head motion config for first-person. All effects can be disabled.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeadMotionConfig {
+    /// Whether walking head bob is enabled.
     pub bob_enabled: bool,
+    /// Vertical bob amplitude in metres.
     pub bob_amplitude: f32,
+    /// Bob cycles per second.
     pub bob_frequency_hz: f32,
+    /// Whether lateral step sway is enabled.
     pub sway_enabled: bool,
+    /// Lateral sway amplitude in metres.
     pub sway_amplitude: f32,
+    /// Sway cycles per second.
     pub sway_frequency_hz: f32,
+    /// Whether camera shake is enabled.
     pub shake_enabled: bool,
+    /// Shake amplitude in metres.
     pub shake_amplitude: f32,
     /// Exponential trauma decay per second.
     pub shake_decay: f32,
@@ -206,16 +236,23 @@ impl HeadMotionConfig {
 /// Viewmodel anchor/socket identifiers (no rendering, just stable hooks).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ViewmodelAnchors {
+    /// Socket name for the right-hand weapon viewmodel.
     pub socket_weapon_r: &'static str,
+    /// Socket name for the left-hand weapon viewmodel.
     pub socket_weapon_l: &'static str,
+    /// Socket name for the shield viewmodel.
     pub socket_shield: &'static str,
+    /// Socket name for the left interaction hand.
     pub socket_hand_interaction_l: &'static str,
+    /// Socket name for the right interaction hand.
     pub socket_hand_interaction_r: &'static str,
+    /// Socket name for the visor viewmodel.
     pub socket_visor: &'static str,
 }
 
 impl ViewmodelAnchors {
     #[must_use]
+    /// Return default viewmodel anchors for the Knight character.
     pub const fn knight_defaults() -> Self {
         Self {
             socket_weapon_r: "socket_weapon_r",
@@ -231,11 +268,15 @@ impl ViewmodelAnchors {
 /// Preset/configuration values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraPreset {
+    /// Preset identity kind.
     pub kind: CameraPresetKind,
     /// Third-person pivot height above target origin (meters).
     pub pivot_height: f32,
     /// First-person eye height above target origin/head base (meters).
     pub first_person_eye_height: f32,
+    /// Horizontal forward offset of the first-person eye from the pivot (meters).
+    /// Prevents the camera from sitting inside the character's neck/body.
+    pub first_person_forward_offset: f32,
     /// Default/desired third-person distance (meters).
     pub distance: f32,
     /// Minimum third-person distance (meters).
@@ -250,19 +291,33 @@ pub struct CameraPreset {
     pub min_fov_y_degrees: f32,
     /// Maximum FOV for dynamic adjustment (degrees).
     pub max_fov_y_degrees: f32,
+    /// Minimum third-person pitch in radians.
     pub min_pitch_radians: f32,
+    /// Maximum third-person pitch in radians.
     pub max_pitch_radians: f32,
+    /// Minimum first-person pitch in radians.
     pub first_person_min_pitch_radians: f32,
+    /// Maximum first-person pitch in radians.
     pub first_person_max_pitch_radians: f32,
+    /// Exponential distance smoothing rate.
     pub distance_smoothing: f32,
+    /// Exponential rotation smoothing rate.
     pub rotation_smoothing: f32,
+    /// Exponential FOV smoothing rate.
     pub fov_smoothing: f32,
+    /// Exponential pivot smoothing rate.
     pub pivot_smoothing: f32,
+    /// Obstacle avoidance margin in metres.
     pub collision_margin: f32,
+    /// Camera collision sphere radius in metres.
     pub collision_radius: f32,
+    /// Minimum boom distance after collision in metres.
     pub min_collision_distance: f32,
+    /// First-person near clip plane in metres.
     pub first_person_near: f32,
+    /// First-person head motion configuration.
     pub head_motion: HeadMotionConfig,
+    /// Viewmodel anchor names.
     pub viewmodel: ViewmodelAnchors,
 }
 
@@ -274,6 +329,7 @@ impl CameraPreset {
             kind: CameraPresetKind::Knight,
             pivot_height: 1.65,
             first_person_eye_height: 1.86,
+            first_person_forward_offset: 0.16,
             distance: 4.0,
             min_distance: 3.0,
             max_distance: 5.0,
@@ -292,8 +348,16 @@ impl CameraPreset {
             collision_margin: 0.25,
             collision_radius: 0.20,
             min_collision_distance: 0.60,
-            first_person_near: 0.08,
-            head_motion: HeadMotionConfig::default(),
+            first_person_near: 0.05,
+            head_motion: HeadMotionConfig {
+                bob_enabled: true,
+                bob_amplitude: 0.012,
+                bob_frequency_hz: 1.8,
+                sway_enabled: true,
+                sway_amplitude: 0.006,
+                sway_frequency_hz: 0.9,
+                ..HeadMotionConfig::default()
+            },
             viewmodel: ViewmodelAnchors::knight_defaults(),
         }
     }
@@ -305,6 +369,7 @@ impl CameraPreset {
             kind: CameraPresetKind::Kitten,
             pivot_height: 0.50,
             first_person_eye_height: 0.45,
+            first_person_forward_offset: 0.0,
             distance: 1.8,
             min_distance: 1.2,
             max_distance: 2.5,
@@ -379,6 +444,10 @@ impl CameraPreset {
     pub fn validate(&self) -> Result<(), CameraRigError> {
         ensure_finite(self.pivot_height, "pivot_height")?;
         ensure_finite(self.first_person_eye_height, "first_person_eye_height")?;
+        ensure_finite(
+            self.first_person_forward_offset,
+            "first_person_forward_offset",
+        )?;
         if !(MIN_PIVOT_HEIGHT..=MAX_PIVOT_HEIGHT).contains(&self.pivot_height)
             || !(1.0..=2.5).contains(&self.first_person_eye_height)
                 && self.kind == CameraPresetKind::Knight
@@ -387,6 +456,11 @@ impl CameraPreset {
         }
         if !(0.1..=MAX_PIVOT_HEIGHT).contains(&self.first_person_eye_height) {
             return Err(CameraRigError::InvalidParameter("first_person_eye_height"));
+        }
+        if !(0.0..=0.30).contains(&self.first_person_forward_offset) {
+            return Err(CameraRigError::InvalidParameter(
+                "first_person_forward_offset",
+            ));
         }
         ensure_finite(self.distance, "distance")?;
         ensure_finite(self.min_distance, "min_distance")?;
@@ -610,18 +684,31 @@ impl CameraCollider for Scene {
 /// Output state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraState {
+    /// World-space eye position in metres.
     pub eye: [f32; 3],
+    /// World-space look-at target in metres.
     pub target: [f32; 3],
+    /// World-space up vector.
     pub up: [f32; 3],
+    /// Vertical field of view in degrees.
     pub fov_y_degrees: f32,
+    /// Near clip plane in metres.
     pub near: f32,
+    /// Desired third-person boom length in metres.
     pub desired_distance: f32,
+    /// Final boom length after collision in metres.
     pub distance: f32,
+    /// Fraction of desired distance after collision in `0..=1`.
     pub collision_fraction: f32,
+    /// Active camera mode.
     pub mode: CameraMode,
+    /// Active view style.
     pub style: CameraStyle,
+    /// Whether collision shortened the boom.
     pub collided: bool,
+    /// First-person head motion offset in metres.
     pub head_offset: [f32; 3],
+    /// Resolved viewmodel anchors.
     pub viewmodel: ViewmodelAnchors,
 }
 
@@ -655,14 +742,19 @@ pub struct CharacterCamera {
     desired_distance: f32,
     desired_fov_y_degrees: f32,
     smoothed_distance: f32,
+    /// Actual third-person boom length after obstacle avoidance (pull-in snaps
+    /// to avoid clipping; recovery/zoom interpolates smoothly).
+    current_distance: f32,
     smoothed_fov_y_degrees: f32,
     smoothed_pivot: [f32; 3],
     has_smoothed_pivot: bool,
     near: f32,
+    stride_blend: f32,
     head_motion_state: HeadMotionState,
     last_state: CameraState,
 }
 
+/// Backwards-compatible alias for `CharacterCamera`.
 pub type ThirdPersonCamera = CharacterCamera;
 
 impl CharacterCamera {
@@ -694,56 +786,69 @@ impl CharacterCamera {
             desired_distance: preset.distance,
             desired_fov_y_degrees: preset.fov_y_degrees,
             smoothed_distance: preset.distance,
+            current_distance: preset.distance,
             smoothed_fov_y_degrees: preset.fov_y_degrees,
             smoothed_pivot: [0.0, preset.pivot_height, 0.0],
             has_smoothed_pivot: false,
             near: preset.first_person_near,
+            stride_blend: 0.0,
             head_motion_state: HeadMotionState::default(),
             last_state: state,
         })
     }
 
     #[must_use]
+    /// Return the active camera preset.
     pub fn preset(&self) -> CameraPreset {
         self.preset
     }
     #[must_use]
+    /// Return the active camera mode.
     pub fn mode(&self) -> CameraMode {
         self.mode
     }
     #[must_use]
+    /// Return the active view style.
     pub fn style(&self) -> CameraStyle {
         self.style
     }
     #[must_use]
+    /// Return current yaw in radians.
     pub fn yaw(&self) -> f32 {
         self.yaw
     }
     #[must_use]
+    /// Return current pitch in radians.
     pub fn pitch(&self) -> f32 {
         self.pitch
     }
     #[must_use]
+    /// Return desired third-person distance in metres.
     pub fn desired_distance(&self) -> f32 {
         self.desired_distance
     }
     #[must_use]
+    /// Return smoothed third-person distance in metres.
     pub fn smoothed_distance(&self) -> f32 {
         self.smoothed_distance
     }
     #[must_use]
+    /// Return smoothed vertical field of view in degrees.
     pub fn smoothed_fov_y_degrees(&self) -> f32 {
         self.smoothed_fov_y_degrees
     }
     #[must_use]
+    /// Return near clip plane in metres.
     pub fn near(&self) -> f32 {
         self.near
     }
     #[must_use]
+    /// Return the last computed camera state.
     pub fn last_state(&self) -> CameraState {
         self.last_state
     }
     #[must_use]
+    /// Return the last computed camera pose state.
     pub fn last_pose(&self) -> CameraState {
         self.last_state
     }
@@ -784,6 +889,7 @@ impl CharacterCamera {
         Ok(())
     }
 
+    /// Change camera mode and clamp distance, pitch, and FOV to the mode limits.
     pub fn set_mode(&mut self, mode: CameraMode) -> Result<(), CameraRigError> {
         let limits = self.preset.limits_for_mode(mode, self.style);
         self.mode = mode;
@@ -810,6 +916,7 @@ impl CharacterCamera {
         Ok(())
     }
 
+    /// Change view style and clamp pitch and FOV to the style limits.
     pub fn set_style(&mut self, style: CameraStyle) -> Result<(), CameraRigError> {
         self.style = style;
         let limits = self.preset.limits_for_mode(self.mode, self.style);
@@ -857,14 +964,19 @@ impl CharacterCamera {
         validate_target(target)?;
 
         let mut next = self.clone();
+        let style_before = next.style;
         next.apply_input(input)?;
+        next.update_stride(input.stride, input.reset, dt);
         let limits = next.preset.limits_for_mode(next.mode, next.style);
         let target_origin = target.apply_point([0.0, 0.0, 0.0])?;
         next.update_smoothed_pivot(target_origin, input.reset, dt);
+        if input.reset || next.style != style_before {
+            next.current_distance = next.smoothed_distance;
+        }
         let (forward, up, right) = basis_from_yaw_pitch(next.yaw, next.pitch);
         let state = match next.style {
             CameraStyle::ThirdPerson => {
-                next.compute_third_person(target_origin, forward, up, limits, collider)?
+                next.compute_third_person(dt, target_origin, forward, up, limits, collider)?
             }
             CameraStyle::FirstPerson => {
                 next.compute_first_person(forward, up, right, dt, input.shake_trauma, collider)?
@@ -900,6 +1012,21 @@ impl CharacterCamera {
         }
         self.desired_fov_y_degrees = clamp(self.desired_fov_y_degrees, min_fov, max_fov);
         Ok(())
+    }
+
+    fn update_stride(&mut self, target: f32, reset: bool, dt: f32) {
+        let target = clamp(target, 0.0, MAX_STRIDE);
+        if reset {
+            self.stride_blend = target;
+            return;
+        }
+        let factor = smooth_factor(STRIDE_SMOOTHING, dt);
+        let next = self.stride_blend + (target - self.stride_blend) * factor;
+        self.stride_blend = if target <= 0.0 && next < STRIDE_EPSILON {
+            0.0
+        } else {
+            clamp(next, 0.0, MAX_STRIDE)
+        };
     }
 
     fn update_smoothed_pivot(&mut self, target_origin: [f32; 3], reset: bool, dt: f32) {
@@ -938,7 +1065,8 @@ impl CharacterCamera {
     }
 
     fn compute_third_person(
-        &self,
+        &mut self,
+        dt: f32,
         target_origin: [f32; 3],
         forward: [f32; 3],
         up: [f32; 3],
@@ -946,21 +1074,36 @@ impl CharacterCamera {
         collider: &dyn CameraCollider,
     ) -> Result<CameraState, CameraRigError> {
         let eye_dir = [-forward[0], -forward[1], -forward[2]];
-        let mut final_distance = self.smoothed_distance;
+        let requested = self.smoothed_distance;
+        let mut safe_limit = requested;
         let mut collided = false;
-        if self.smoothed_distance > DEFAULT_EPSILON {
-            if let Some(hit) =
-                collider.raycast(self.smoothed_pivot, eye_dir, self.smoothed_distance)?
-            {
+        if requested > DEFAULT_EPSILON {
+            if let Some(hit) = collider.raycast(self.smoothed_pivot, eye_dir, requested)? {
                 let safe = (hit.distance - self.preset.collision_margin)
-                    .max(limits.min_collision_distance.min(self.smoothed_distance))
-                    .min(self.smoothed_distance);
-                if safe < final_distance {
-                    final_distance = safe;
+                    .max(limits.min_collision_distance.min(requested))
+                    .min(requested);
+                if safe < requested {
+                    safe_limit = safe;
                     collided = true;
                 }
             }
         }
+        let target_distance = requested.min(safe_limit);
+        let previous = self.current_distance;
+        // Obstacle push-in snaps so the eye never passes through geometry;
+        // zoom and post-collision recovery interpolate smoothly.
+        self.current_distance = if collided && safe_limit < previous {
+            safe_limit
+        } else {
+            let factor = smooth_factor(self.preset.distance_smoothing, dt);
+            let next = previous + (target_distance - previous) * factor;
+            if (next - target_distance).abs() < 1.0e-5 {
+                target_distance
+            } else {
+                clamp(next, 0.0, requested.max(previous))
+            }
+        };
+        let final_distance = self.current_distance;
         let mut eye = [
             self.smoothed_pivot[0] + eye_dir[0] * final_distance,
             self.smoothed_pivot[1] + eye_dir[1] * final_distance,
@@ -974,8 +1117,8 @@ impl CharacterCamera {
         if length3(sub3(self.smoothed_pivot, eye)) <= DEFAULT_EPSILON {
             eye[2] += limits.min_collision_distance.max(0.1);
         }
-        let collision_fraction = if self.smoothed_distance > DEFAULT_EPSILON {
-            clamp(final_distance / self.smoothed_distance, 0.0, 1.0)
+        let collision_fraction = if requested > DEFAULT_EPSILON {
+            clamp(final_distance / requested, 0.0, 1.0)
         } else {
             1.0
         };
@@ -1006,21 +1149,30 @@ impl CharacterCamera {
         collider: &dyn CameraCollider,
     ) -> Result<CameraState, CameraRigError> {
         let mut head_offset = [0.0, 0.0, 0.0];
+        let stride = self.stride_blend;
         self.head_motion_state = advance_head_motion(
             self.head_motion_state,
             self.preset.head_motion,
             dt,
             shake_trauma,
+            stride,
         );
-        if self.preset.head_motion.bob_enabled && self.preset.head_motion.bob_frequency_hz > 0.0 {
-            head_offset[1] +=
-                self.head_motion_state.bob_phase.sin() * self.preset.head_motion.bob_amplitude;
-        }
-        if self.preset.head_motion.sway_enabled && self.preset.head_motion.sway_frequency_hz > 0.0 {
-            let sway =
-                self.head_motion_state.sway_phase.sin() * self.preset.head_motion.sway_amplitude;
-            head_offset[0] += right[0] * sway;
-            head_offset[2] += right[2] * sway;
+        if stride > 0.0 {
+            if self.preset.head_motion.bob_enabled && self.preset.head_motion.bob_frequency_hz > 0.0
+            {
+                head_offset[1] += self.head_motion_state.bob_phase.sin()
+                    * self.preset.head_motion.bob_amplitude
+                    * stride;
+            }
+            if self.preset.head_motion.sway_enabled
+                && self.preset.head_motion.sway_frequency_hz > 0.0
+            {
+                let sway = self.head_motion_state.sway_phase.sin()
+                    * self.preset.head_motion.sway_amplitude
+                    * stride;
+                head_offset[0] += right[0] * sway;
+                head_offset[2] += right[2] * sway;
+            }
         }
         if self.preset.head_motion.shake_enabled && self.head_motion_state.shake_trauma > 0.0 {
             let amount = self.head_motion_state.shake_trauma * self.head_motion_state.shake_trauma;
@@ -1038,6 +1190,18 @@ impl CharacterCamera {
             self.smoothed_pivot[1] + head_offset[1],
             self.smoothed_pivot[2] + head_offset[2],
         ];
+        // Push the eye forward in the horizontal yaw direction so the first-person
+        // camera sits in front of the neck/torso instead of inside it (T-100).
+        let mut flat_forward = [forward[0], 0.0, forward[2]];
+        let flat_len_sq = flat_forward[0] * flat_forward[0] + flat_forward[2] * flat_forward[2];
+        if flat_len_sq.is_finite() && flat_len_sq > DEFAULT_EPSILON * DEFAULT_EPSILON {
+            let flat_len = flat_len_sq.sqrt();
+            flat_forward[0] /= flat_len;
+            flat_forward[2] /= flat_len;
+            let offset = clamp(self.preset.first_person_forward_offset, 0.0, 0.30);
+            eye[0] += flat_forward[0] * offset;
+            eye[2] += flat_forward[2] * offset;
+        }
         let mut near = clamp(self.preset.first_person_near, 0.05, 0.1);
         if let Some(hit) = collider.raycast(eye, forward, near + 0.05)? {
             if hit.distance.is_finite() && hit.distance > DEFAULT_EPSILON {
@@ -1083,6 +1247,7 @@ impl CharacterCamera {
         self.apply_state_to_camera(self.last_state, camera, aspect, near, far)
     }
 
+    /// Validate state and apply look-at and perspective projection to a render camera.
     pub fn apply_state_to_camera(
         &self,
         state: CameraState,
@@ -1107,12 +1272,13 @@ fn advance_head_motion(
     cfg: HeadMotionConfig,
     dt: f32,
     add_trauma: f32,
+    stride: f32,
 ) -> HeadMotionState {
     let two_pi = std::f32::consts::TAU;
-    if cfg.bob_enabled && cfg.bob_frequency_hz > 0.0 {
+    if stride > 0.0 && cfg.bob_enabled && cfg.bob_frequency_hz > 0.0 {
         state.bob_phase = (state.bob_phase + dt * cfg.bob_frequency_hz * two_pi) % two_pi;
     }
-    if cfg.sway_enabled && cfg.sway_frequency_hz > 0.0 {
+    if stride > 0.0 && cfg.sway_enabled && cfg.sway_frequency_hz > 0.0 {
         state.sway_phase = (state.sway_phase + dt * cfg.sway_frequency_hz * two_pi) % two_pi;
     }
     if cfg.shake_enabled {
@@ -1293,9 +1459,13 @@ mod tests {
         assert!((0.35..=0.65).contains(&kitten.pivot_height));
         assert!((1.2..=2.5).contains(&kitten.distance));
         assert!((70.0..=90.0).contains(&kitten.fov_y_degrees));
-        assert!((1.82..=1.90).contains(&knight.first_person_eye_height));
+        assert!((1.84..=1.88).contains(&knight.first_person_eye_height));
+        assert!((0.14..=0.20).contains(&knight.first_person_forward_offset));
         assert!((80.0..=90.0).contains(&knight.first_person_fov_y_degrees));
         assert!((0.05..=0.1).contains(&knight.first_person_near));
+        assert!(knight.head_motion.bob_enabled && knight.head_motion.sway_enabled);
+        assert!((0.005..=0.015).contains(&knight.head_motion.bob_amplitude));
+        assert!((0.003..=0.008).contains(&knight.head_motion.sway_amplitude));
     }
 
     #[test]
@@ -1322,6 +1492,21 @@ mod tests {
             .expect_err("bad input");
         assert!(matches!(err, CameraRigError::InvalidParameter("yaw_delta")));
         assert_eq!(cam, before);
+        for stride in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            let err = cam
+                .update(
+                    0.016,
+                    CameraInput {
+                        stride,
+                        ..CameraInput::default()
+                    },
+                    &target,
+                    &(),
+                )
+                .expect_err("bad stride");
+            assert!(matches!(err, CameraRigError::InvalidParameter("stride")));
+            assert_eq!(cam, before);
+        }
     }
 
     #[test]
@@ -1387,6 +1572,88 @@ mod tests {
             .update(0.2, CameraInput::default(), &target, &scene)
             .expect("recovered");
         assert!(recovered.distance >= blocked.distance);
+        assert!(
+            recovered.distance < recovered.desired_distance - 1e-3,
+            "recovery must interpolate instead of popping"
+        );
+        let mut last = recovered;
+        for _ in 0..120 {
+            last = cam
+                .update(1.0 / 60.0, CameraInput::default(), &target, &scene)
+                .expect("settle");
+        }
+        assert!((last.distance - last.desired_distance).abs() < 1e-3);
+        assert!(!last.collided);
+    }
+
+    #[test]
+    fn third_person_zoom_is_smooth_monotonic_and_deterministic() {
+        let target = motor_at(2.0, 0.0, -1.0);
+        let mut a = CharacterCamera::new(CameraPreset::knight()).expect("a");
+        let mut b = CharacterCamera::new(CameraPreset::knight()).expect("b");
+        let dt = 1.0 / 60.0;
+        let first_a = a.update(dt, CameraInput::default(), &target, &()).unwrap();
+        let first_b = b.update(dt, CameraInput::default(), &target, &()).unwrap();
+        assert_eq!(first_a, first_b);
+        let mut previous = first_a.distance;
+        for frame in 0..90 {
+            let input = CameraInput {
+                zoom_delta: if frame < 30 { 0.75 } else { -0.5 },
+                ..CameraInput::default()
+            };
+            let sa = a.update(dt, input, &target, &()).expect("zoom a");
+            let sb = b.update(dt, input, &target, &()).expect("zoom b");
+            assert_eq!(sa, sb, "zoom sequence must be deterministic");
+            assert!(sa.distance.is_finite() && sa.distance > 0.0);
+            if frame < 30 {
+                assert!(sa.distance >= previous - 1e-4, "zoom-out must be monotonic");
+                assert!(
+                    sa.distance <= sa.desired_distance + 1e-4,
+                    "distance must not overshoot desired"
+                );
+            } else {
+                assert!(sa.distance <= previous + 1e-4, "zoom-in must be monotonic");
+            }
+            previous = sa.distance;
+        }
+        let final_state = a.update(dt, CameraInput::default(), &target, &()).unwrap();
+        assert!(final_state.desired_distance >= 3.0 - 1e-4);
+        assert!(final_state.desired_distance <= 5.0 + 1e-4);
+    }
+
+    #[test]
+    fn third_person_running_jump_crouch_stays_finite_and_deterministic() {
+        let mut scene = Scene::new();
+        scene
+            .add_sphere(GeometryId(1), motor_at(0.0, 1.65, 2.0), 0.5)
+            .expect("sphere");
+        let mut a = CharacterCamera::new(CameraPreset::knight()).expect("a");
+        let mut b = CharacterCamera::new(CameraPreset::knight()).expect("b");
+        let dt = 1.0 / 60.0;
+        for frame in 0..180 {
+            let t = frame as f32 * dt;
+            // Fast run across the pivot obstacle with a jump arc and crouch dip.
+            let x = -6.0 + 12.0 * (t / 3.0);
+            let jump = if (0.8..1.3).contains(&t) {
+                0.55 * ((t - 0.8) / 0.5 * std::f32::consts::PI).sin()
+            } else {
+                0.0
+            };
+            let crouch = if (1.5..2.1).contains(&t) { -0.45 } else { 0.0 };
+            let target = motor_at(x, jump + crouch, 0.0);
+            let input = CameraInput {
+                yaw_delta: 0.003,
+                pitch_delta: -0.001,
+                stride: 1.0,
+                ..CameraInput::default()
+            };
+            let sa = a.update(dt, input, &target, &scene).expect("a");
+            let sb = b.update(dt, input, &target, &scene).expect("b");
+            assert_eq!(sa, sb, "moving camera must be deterministic");
+            assert!(sa.eye.iter().all(|v| v.is_finite()));
+            assert!(sa.eye[1] >= jump + crouch + 0.049);
+            assert!(sa.distance >= 0.0 && sa.distance <= sa.desired_distance + 1e-4);
+        }
     }
 
     #[test]
@@ -1456,7 +1723,12 @@ mod tests {
             )
             .expect("fp");
         assert_eq!(state.style, CameraStyle::FirstPerson);
-        assert!(state.eye[1] >= 1.82 - 0.05 && state.eye[1] <= 1.90 + 0.05);
+        let preset = CameraPreset::knight();
+        assert!((1.84..=1.88).contains(&preset.first_person_eye_height));
+        assert!(
+            state.eye[1] >= preset.first_person_eye_height - 0.05
+                && state.eye[1] <= preset.first_person_eye_height + 0.05
+        );
         assert!(state.fov_y_degrees >= 80.0 && state.fov_y_degrees <= 90.0);
         assert!(cam.pitch() <= 1.46);
         assert!(state.near >= 0.05 - 0.001 && state.near <= 0.1 + 0.001);
@@ -1578,6 +1850,70 @@ mod tests {
     }
 
     #[test]
+    fn first_person_step_bob_is_zero_standing_and_bounded_walking() {
+        let preset = CameraPreset::knight();
+        let motion = preset.head_motion;
+        let dt = 1.0 / 60.0;
+        let target = motor_at(0.0, 0.0, 0.0);
+        let mut cam = CharacterCamera::new(preset).expect("cam");
+        cam.set_style(CameraStyle::FirstPerson).expect("fp");
+        // Standing: exact zero offset and no phase advancement.
+        for frame in 0..120 {
+            let state = cam
+                .update(
+                    dt,
+                    CameraInput {
+                        reset: frame == 0,
+                        ..CameraInput::default()
+                    },
+                    &target,
+                    &(),
+                )
+                .expect("standing");
+            assert_eq!(state.head_offset, [0.0, 0.0, 0.0]);
+            assert!((state.eye[1] - preset.first_person_eye_height).abs() < 1e-4);
+        }
+        // Walking: small, bounded, deterministic bob/sway.
+        let mut max_y = 0.0_f32;
+        let mut max_x = 0.0_f32;
+        let mut seen_y = false;
+        let mut other = CharacterCamera::new(preset).expect("other");
+        other.set_style(CameraStyle::FirstPerson).expect("other fp");
+        for _ in 0..120 {
+            let input = CameraInput {
+                stride: 1.0,
+                ..CameraInput::default()
+            };
+            let state = cam.update(dt, input, &target, &()).expect("walk");
+            let twin = other.update(dt, input, &target, &()).expect("twin");
+            assert_eq!(state, twin);
+            max_y = max_y.max(state.head_offset[1].abs());
+            max_x = max_x.max(state.head_offset[0].abs());
+            if state.head_offset[1].abs() > 1e-4 {
+                seen_y = true;
+            }
+            assert!(state.head_offset.iter().all(|value| value.is_finite()));
+        }
+        assert!(seen_y, "walking must produce a visible vertical bob");
+        assert!(max_y > 0.002 && max_y <= motion.bob_amplitude + 1e-4);
+        assert!(max_x > 0.001 && max_x <= motion.sway_amplitude + 1e-4);
+        // Stop walking: the blend decays to exact zero (no residual sway).
+        let mut last = [1.0_f32; 3];
+        for _ in 0..240 {
+            let state = cam
+                .update(dt, CameraInput::default(), &target, &())
+                .expect("stop");
+            last = state.head_offset;
+            assert!(state.head_offset.iter().all(|value| value.is_finite()));
+        }
+        assert_eq!(last, [0.0, 0.0, 0.0]);
+        let settled = cam
+            .update(dt, CameraInput::default(), &target, &())
+            .expect("settled");
+        assert!((settled.eye[1] - preset.first_person_eye_height).abs() < 1e-3);
+    }
+
+    #[test]
     fn collision_query_error_does_not_mutate_state() {
         struct BadCollider;
         impl CameraCollider for BadCollider {
@@ -1614,5 +1950,80 @@ mod tests {
             .expect("apply");
         assert!(render.view()[0].is_finite());
         assert!(render.projection()[0].is_finite());
+    }
+
+    #[test]
+    fn first_person_eye_is_attached_to_head_with_small_face_offset() {
+        let preset = CameraPreset::knight();
+        assert!((0.14..=0.20).contains(&preset.first_person_forward_offset));
+        assert!((1.84..=1.88).contains(&preset.first_person_eye_height));
+        let kitten = CameraPreset::kitten();
+        assert!((kitten.first_person_forward_offset - 0.0).abs() < 1e-6);
+
+        let mut cam = CharacterCamera::new(preset).expect("cam");
+        cam.set_style(CameraStyle::FirstPerson).expect("fp");
+        let scene = Scene::new();
+        let target = Motor::identity();
+        let state = cam
+            .update(
+                1.0 / 60.0,
+                CameraInput {
+                    yaw_delta: 0.0,
+                    pitch_delta: 0.0,
+                    zoom_delta: 0.0,
+                    mode: None,
+                    style: None,
+                    reset: true,
+                    shake_trauma: 0.0,
+                    stride: 0.0,
+                },
+                &target,
+                &scene,
+            )
+            .expect("state");
+        // Eye stays attached to the player-origin head target with only the small
+        // face-plane forward offset: p' = R*p + translation (yaw=0 looks along -Z).
+        let forward = basis_from_yaw_pitch(0.0, 0.0).0;
+        let expected = [
+            forward[0] * preset.first_person_forward_offset,
+            preset.first_person_eye_height,
+            forward[2] * preset.first_person_forward_offset,
+        ];
+        let d = ((state.eye[0] - expected[0]).powi(2)
+            + (state.eye[1] - expected[1]).powi(2)
+            + (state.eye[2] - expected[2]).powi(2))
+        .sqrt();
+        assert!(
+            d < 1e-4,
+            "FP eye must stay attached to head/eye target, d={d}"
+        );
+        assert!((state.eye[1] - preset.first_person_eye_height).abs() < 1e-3);
+        assert!(
+            (state.target[1] - state.eye[1]).abs() < 1e-4,
+            "level look direction keeps eye height"
+        );
+
+        let mut bad = preset;
+        bad.first_person_forward_offset = 2.0;
+        assert!(matches!(
+            bad.validate(),
+            Err(CameraRigError::InvalidParameter(
+                "first_person_forward_offset"
+            ))
+        ));
+        bad.first_person_forward_offset = 0.5;
+        assert!(matches!(
+            bad.validate(),
+            Err(CameraRigError::InvalidParameter(
+                "first_person_forward_offset"
+            ))
+        ));
+        bad.first_person_forward_offset = f32::NAN;
+        assert!(matches!(
+            bad.validate(),
+            Err(CameraRigError::InvalidParameter(
+                "first_person_forward_offset"
+            ))
+        ));
     }
 }

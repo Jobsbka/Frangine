@@ -1249,6 +1249,109 @@ fn quaternion_dot4(lhs: &[f64; 4], rhs: &[f64; 4]) -> f64 {
     lhs[0] * rhs[0] + lhs[1] * rhs[1] + lhs[2] * rhs[2] + lhs[3] * rhs[3]
 }
 
+/// Principal screw logarithm of a unit motor as `f64` bivector coefficients.
+///
+/// Returns the grade-2 bivector `B` whose exponential (the closed form in
+/// [`Motor::from_bivector`]) reproduces `motor` up to the irrelevant overall
+/// versor sign, i.e. `exp(B) = motor` or `exp(B) = -motor`; both represent the
+/// same rigid transform. The eight even coefficients are used as follows:
+///
+/// - The rotor is read in `(x, y, z, w)` quaternion order with the basis
+///   mapping of [`Motor::to_quaternion`], divided by its norm `L`, and the
+///   shortest arc is selected by negating the rotor **and** the dual part
+///   when the scalar part `w` is negative, so the resulting rotation never
+///   exceeds `PI` radians (OQ-02 "short arc"). The rotation vector is
+///   `atan2(rho, w) * v / rho` with `rho = |v|`, mapped back to the spatial
+///   bivector as `e12 = -z`, `e13 = y`, `e23 = -x`.
+/// - The dual part uses the Study representation
+///   `q_p = (e1230, e1e0, e2e0, e3e0)` in `(scalar, vector)` order divided by
+///   `L`: the ideal components of `B` are the vector part of
+///   `q_p * conj(q_r)`, computed in `f64`; the scalar part of that product is
+///   the Study product `⟨q_r, q_p⟩`, which is analytically zero for a unit
+///   motor and is discarded.
+///
+/// Precondition: `motor` is a finite, even, unit conformal motor (as
+/// produced by [`Motor::compose`]); this private helper does not revalidate.
+/// Returns [`GaError::DegenerateMotor`] when the rotor norm is not greater
+/// than [`EPSILON`], and [`GaError::NonFinite`] if a computed coefficient is
+/// not finite. Deterministic and allocation-free.
+fn motor_screw_log_coeffs(motor: &Motor) -> Result<[f64; 16], GaError> {
+    let mut s = f64::from(motor.mv.coeffs[0]);
+    let mut b12 = f64::from(motor.mv.coeffs[3]);
+    let mut b13 = f64::from(motor.mv.coeffs[5]);
+    let mut b23 = f64::from(motor.mv.coeffs[6]);
+    let mut d1 = f64::from(motor.mv.coeffs[9]);
+    let mut d2 = f64::from(motor.mv.coeffs[10]);
+    let mut d3 = f64::from(motor.mv.coeffs[12]);
+    let mut p = f64::from(motor.mv.coeffs[15]);
+    // Shortest-arc branch: -motor is the same rigid transform.
+    if s < 0.0 {
+        s = -s;
+        b12 = -b12;
+        b13 = -b13;
+        b23 = -b23;
+        d1 = -d1;
+        d2 = -d2;
+        d3 = -d3;
+        p = -p;
+    }
+    let r2 = b12 * b12 + b13 * b13 + b23 * b23;
+    let r = r2.sqrt();
+    if !r.is_finite() || !s.is_finite() {
+        return Err(GaError::NonFinite);
+    }
+    let mut coeffs = [0.0f64; 16];
+    if r <= 1.0e-8 {
+        if s.abs() <= f64::from(EPSILON) {
+            return Err(GaError::DegenerateMotor);
+        }
+        let inv = 1.0 / s;
+        coeffs[9] = d1 * inv;
+        coeffs[10] = d2 * inv;
+        coeffs[12] = d3 * inv;
+    } else {
+        let ha = r.atan2(s);
+        let b_factor = ha / r;
+        // Invert from_bivector for the screw: given motor spatial/ideal/pseudo,
+        // recover bivector ideal B_i. Forward (r_log=ha): spatial=d0*B_s,
+        // ideal=d0*B_i + c_pitch*d1c*(e0123*B_s), pseudo=c_pitch*c1.
+        let sin_ha = ha.sin();
+        let cos_ha = ha.cos();
+        let d0 = sin_ha / ha;
+        let c1 = sin_ha / (2.0 * ha);
+        let ha2 = ha * ha;
+        let d1c = (sin_ha - ha * cos_ha) / (2.0 * ha * ha2);
+        if !d0.is_finite()
+            || !c1.is_finite()
+            || !d1c.is_finite()
+            || d0.abs() <= f64::from(EPSILON)
+            || c1.abs() <= f64::from(EPSILON)
+        {
+            return Err(GaError::DegenerateMotor);
+        }
+        let c_pitch = p / c1;
+        // e0123 * B_s_log gives ideal components (-b23_log, b13_log, -b12_log)
+        let bs12 = b_factor * b12;
+        let bs13 = b_factor * b13;
+        let bs23 = b_factor * b23;
+        let e0123_bs_e1e0 = -bs23;
+        let e0123_bs_e2e0 = bs13;
+        let e0123_bs_e3e0 = -bs12;
+        coeffs[3] = bs12;
+        coeffs[5] = bs13;
+        coeffs[6] = bs23;
+        coeffs[9] = (d1 - c_pitch * d1c * e0123_bs_e1e0) / d0;
+        coeffs[10] = (d2 - c_pitch * d1c * e0123_bs_e2e0) / d0;
+        coeffs[12] = (d3 - c_pitch * d1c * e0123_bs_e3e0) / d0;
+    }
+    for &value in &coeffs {
+        if !value.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+    }
+    Ok(coeffs)
+}
+
 /// Rigid Euclidean transformation represented as a unit even `PGA3D` versor.
 ///
 /// Composition is multiplication: `a * b` applies `b` first, then `a`.
@@ -1717,28 +1820,65 @@ impl Motor {
     /// For a unit motor this equals `reverse(M)`; scaled valid motors are
     /// inverted as well. Degenerate or invalid motors return errors.
     pub fn inverse(&self) -> Result<Self, GaError> {
-        let reverse = self.reverse();
-        let product = self.mv.geometric_product(&reverse.mv)?;
-        let scalar = f64::from(product.coeffs[0]);
-        let tolerance = MOTOR_CONFORMANCE_EPSILON * self.mv.norm_squared().max(1.0);
-        let mut mask = 1;
-        while mask < 16 {
-            if f64::from(product.coeffs[mask].abs()) > tolerance {
-                return Err(GaError::InvalidMotor);
+        // Specialized PGA3D even-versor inverse:
+        // for a valid motor M * reverse(M) is scalar s = <M * ~M>_0.
+        // Compute s directly from even coefficients (no full 16x16 product).
+        let c = self.mv.coeffs;
+        // s = s0^2 + b12^2 + b13^2 + b23^2 (Euclidean bivector norms; e0 terms vanish in scalar)
+        let scalar = f64::from(c[0]) * f64::from(c[0])
+            + f64::from(c[3]) * f64::from(c[3])
+            + f64::from(c[5]) * f64::from(c[5])
+            + f64::from(c[6]) * f64::from(c[6]);
+        let norm_sq = self.mv.norm_squared();
+        let tolerance = MOTOR_CONFORMANCE_EPSILON * norm_sq.max(1.0);
+        // Validate versor condition using Study/norm relation: scalar of M*~M must dominate and be finite.
+        // Also ensure no odd leakage and that ideal part is consistent by checking full product only in debug? No.
+        // Keep contract: reject invalid motors. We validate by checking pseudoscalar/Study residual via direct terms:
+        // M*~M for even PGA motor has scalar and e0123 (pseudoscalar) components: p = 2*(s0*p - b12*d3 + b13*d2 - b23*d1).
+        let pseudo = 2.0
+            * (f64::from(c[0]) * f64::from(c[15]) - f64::from(c[3]) * f64::from(c[12])
+                + f64::from(c[5]) * f64::from(c[10])
+                - f64::from(c[6]) * f64::from(c[9]));
+        if pseudo.abs() > tolerance {
+            // Fallback to full check for non-Study-conformant even multivectors.
+            let reverse = self.reverse();
+            let product = self.mv.geometric_product(&reverse.mv)?;
+            let mut mask = 1;
+            while mask < 16 {
+                if f64::from(product.coeffs[mask].abs()) > tolerance {
+                    return Err(GaError::InvalidMotor);
+                }
+                mask += 1;
             }
-            mask += 1;
+            let s2 = f64::from(product.coeffs[0]);
+            if !s2.is_finite() || s2.abs() <= f64::from(EPSILON) {
+                return Err(GaError::DegenerateMotor);
+            }
+            let inv = 1.0 / s2;
+            let mut acc = [0.0f64; 16];
+            let mut index = 0;
+            while index < 16 {
+                acc[index] = f64::from(reverse.mv.coeffs[index]) * inv;
+                index += 1;
+            }
+            let mv = pga3d_from_f64_accumulator(&acc)?;
+            return Self::from_unit_even(mv);
         }
         if !scalar.is_finite() || scalar.abs() <= f64::from(EPSILON) {
             return Err(GaError::DegenerateMotor);
         }
         let inverse = 1.0 / scalar;
-        let mut acc = [0.0f64; 16];
-        let mut index = 0;
-        while index < 16 {
-            acc[index] = f64::from(reverse.mv.coeffs[index]) * inverse;
-            index += 1;
-        }
-        let mv = pga3d_from_f64_accumulator(&acc)?;
+        let mut out = [0.0f32; 16];
+        // reverse of even motor: scalar same, bivectors negated, pseudoscalar same
+        out[0] = checked_f32(f64::from(c[0]) * inverse)?;
+        out[3] = checked_f32(-f64::from(c[3]) * inverse)?;
+        out[5] = checked_f32(-f64::from(c[5]) * inverse)?;
+        out[6] = checked_f32(-f64::from(c[6]) * inverse)?;
+        out[9] = checked_f32(-f64::from(c[9]) * inverse)?;
+        out[10] = checked_f32(-f64::from(c[10]) * inverse)?;
+        out[12] = checked_f32(-f64::from(c[12]) * inverse)?;
+        out[15] = checked_f32(f64::from(c[15]) * inverse)?;
+        let mv = Pga3d::from_coefficients(out)?;
         Self::from_unit_even(mv)
     }
 
@@ -1746,7 +1886,67 @@ impl Motor {
     ///
     /// The result is normalised to preserve unit-motor invariants.
     pub fn compose(&self, rhs: &Self) -> Result<Self, GaError> {
-        let mv = self.mv.geometric_product(&rhs.mv)?;
+        // Specialized even-even PGA3D product (8 non-zero grades per motor).
+        // Coeff layout: [s, _, _, e12, _, e13, e23, _, _, e1e0, e2e0, _, e3e0, _, _, e1230]
+        let a = self.mv.coeffs;
+        let b = rhs.mv.coeffs;
+        let (a0, a12, a13, a23, a1e0, a2e0, a3e0, a0123) = (
+            f64::from(a[0]),
+            f64::from(a[3]),
+            f64::from(a[5]),
+            f64::from(a[6]),
+            f64::from(a[9]),
+            f64::from(a[10]),
+            f64::from(a[12]),
+            f64::from(a[15]),
+        );
+        let (b0, b12, b13, b23, b1e0, b2e0, b3e0, b0123) = (
+            f64::from(b[0]),
+            f64::from(b[3]),
+            f64::from(b[5]),
+            f64::from(b[6]),
+            f64::from(b[9]),
+            f64::from(b[10]),
+            f64::from(b[12]),
+            f64::from(b[15]),
+        );
+
+        // Scalar: s0*s0' - e12*e12' - e13*e13' - e23*e23'
+        let s = a0 * b0 - a12 * b12 - a13 * b13 - a23 * b23;
+        // e12
+        let e12 = a0 * b12 + a12 * b0 - a13 * b23 + a23 * b13;
+        // e13
+        let e13 = a0 * b13 + a12 * b23 + a13 * b0 - a23 * b12;
+        // e23
+        let e23 = a0 * b23 - a12 * b13 + a13 * b12 + a23 * b0;
+        // e1e0
+        let e1e0 = a0 * b1e0 + a12 * b2e0 + a13 * b3e0 - a23 * b0123 + a1e0 * b0
+            - a2e0 * b12
+            - a3e0 * b13
+            - a0123 * b23;
+        // e2e0
+        let e2e0 = a0 * b2e0 - a12 * b1e0 + a13 * b0123 + a23 * b3e0 + a1e0 * b12 + a2e0 * b0
+            - a3e0 * b23
+            + a0123 * b13;
+        // e3e0
+        let e3e0 =
+            a0 * b3e0 - a12 * b0123 - a13 * b1e0 - a23 * b2e0 + a1e0 * b13 + a2e0 * b23 + a3e0 * b0
+                - a0123 * b12;
+        // e0123 (pseudoscalar)
+        let e0123 = a0 * b0123 + a12 * b3e0 - a13 * b2e0 + a23 * b1e0 + a1e0 * b23 - a2e0 * b13
+            + a3e0 * b12
+            + a0123 * b0;
+
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = checked_f32(s)?;
+        coeffs[3] = checked_f32(e12)?;
+        coeffs[5] = checked_f32(e13)?;
+        coeffs[6] = checked_f32(e23)?;
+        coeffs[9] = checked_f32(e1e0)?;
+        coeffs[10] = checked_f32(e2e0)?;
+        coeffs[12] = checked_f32(e3e0)?;
+        coeffs[15] = checked_f32(e0123)?;
+        let mv = Pga3d { coeffs };
         let result = Self::from_unit_even(mv)?;
         result.normalize()
     }
@@ -1768,9 +1968,90 @@ impl Motor {
         if point.iter().any(|value| !value.is_finite()) {
             return Err(GaError::NonFinite);
         }
-        let homogeneous = Pga3d::point(point[0], point[1], point[2])?;
-        let transformed = self.apply_multivector(&homogeneous)?;
-        transformed.extract_point(EPSILON)
+        // Specialized PGA3D rigid-motor point application:
+        // p' = R*p*~R + t, where R is rotor (even, no e0) and t from dual part.
+        // Uses only even coefficients (8) instead of two full 16x16 products.
+        let c = self.mv.coeffs;
+        let s = f64::from(c[0]);
+        let b12 = f64::from(c[3]);
+        let b13 = f64::from(c[5]);
+        let b23 = f64::from(c[6]);
+        // rotate point by rotor q = (s, -b23, b13, -b12) in (w,x,y,z)
+        let qx = -b23;
+        let qy = b13;
+        let qz = -b12;
+        let qw = s;
+        let px = f64::from(point[0]);
+        let py = f64::from(point[1]);
+        let pz = f64::from(point[2]);
+        // q * v * conj(q), v as pure quaternion
+        let tx = 2.0 * (qy * pz - qz * py);
+        let ty = 2.0 * (qz * px - qx * pz);
+        let tz = 2.0 * (qx * py - qy * px);
+        let rx = px + qw * tx + (qy * tz - qz * ty);
+        let ry = py + qw * ty + (qz * tx - qx * tz);
+        let rz = pz + qw * tz + (qx * ty - qy * tx);
+        // translation t = 2 * (q_d * conj(q_r)).xyz
+        let dxq = f64::from(c[9]);
+        let dyq = f64::from(c[10]);
+        let dzq = f64::from(c[12]);
+        let dwq = f64::from(c[15]);
+        let txv = 2.0 * (-dwq * qx + dxq * qw - dyq * qz + dzq * qy);
+        let tyv = 2.0 * (-dwq * qy + dxq * qz + dyq * qw - dzq * qx);
+        let tzv = 2.0 * (-dwq * qz - dxq * qy + dyq * qx + dzq * qw);
+        Ok([
+            checked_f32(rx + txv)?,
+            checked_f32(ry + tyv)?,
+            checked_f32(rz + tzv)?,
+        ])
+    }
+
+    /// Apply the motor to a plane `a*x + b*y + c*z + d = 0`.
+    ///
+    /// Input/output are plane coefficients `[a, b, c, d]` in the same convention
+    /// as [`Pga3d::plane`] / [`Pga3d::extract_plane`]. The normal is rotated by
+    /// the motor's rotor and the offset is updated by the motor translation.
+    /// Degenerate/non-finite inputs are rejected with typed errors.
+    pub fn apply_plane(&self, plane: [f32; 4]) -> Result<[f32; 4], GaError> {
+        if plane.iter().any(|value| !value.is_finite()) {
+            return Err(GaError::NonFinite);
+        }
+        let c = self.mv.coeffs;
+        let s = f64::from(c[0]);
+        let b12 = f64::from(c[3]);
+        let b13 = f64::from(c[5]);
+        let b23 = f64::from(c[6]);
+        let qx = -b23;
+        let qy = b13;
+        let qz = -b12;
+        let qw = s;
+        let nx = f64::from(plane[0]);
+        let ny = f64::from(plane[1]);
+        let nz = f64::from(plane[2]);
+        let d = f64::from(plane[3]);
+        // rotate normal
+        let tx = 2.0 * (qy * nz - qz * ny);
+        let ty = 2.0 * (qz * nx - qx * nz);
+        let tz = 2.0 * (qx * ny - qy * nx);
+        let rnx = nx + qw * tx + (qy * tz - qz * ty);
+        let rny = ny + qw * ty + (qz * tx - qx * tz);
+        let rnz = nz + qw * tz + (qx * ty - qy * tx);
+        // translation vector
+        let dxq = f64::from(c[9]);
+        let dyq = f64::from(c[10]);
+        let dzq = f64::from(c[12]);
+        let dwq = f64::from(c[15]);
+        let txv = 2.0 * (-dwq * qx + dxq * qw - dyq * qz + dzq * qy);
+        let tyv = 2.0 * (-dwq * qy + dxq * qz + dyq * qw - dzq * qx);
+        let tzv = 2.0 * (-dwq * qz - dxq * qy + dyq * qx + dzq * qw);
+        // plane offset: d' = d - n' . t
+        let dp = d - (rnx * txv + rny * tyv + rnz * tzv);
+        Ok([
+            checked_f32(rnx)?,
+            checked_f32(rny)?,
+            checked_f32(rnz)?,
+            checked_f32(dp)?,
+        ])
     }
 
     /// Transform a Euclidean direction `[x, y, z]` via the ideal point
@@ -1808,7 +2089,20 @@ impl Motor {
     pub fn approx_eq(&self, rhs: &Self, tolerance: f32) -> bool {
         self.mv.approx_eq(&rhs.mv, tolerance)
     }
+}
 
+impl Pga3d {
+    /// Sandwich transform `M * self * reverse(M)`.
+    ///
+    /// This is the general PGA3D motor sandwich. For hot paths prefer the
+    /// specialized projections [`Motor::apply_point`] / [`Motor::apply_plane`],
+    /// which use sparse rotor+translation formulas and avoid full 16x16 products.
+    pub fn sandwich(&self, motor: &Motor) -> Result<Self, GaError> {
+        motor.apply_multivector(self)
+    }
+}
+
+impl Motor {
     /// Build a pure rotation motor from a `math::Quaternion` (`x, y, z, w`).
     ///
     /// The quaternion is normalised; zero, near-zero, or non-finite
@@ -1925,15 +2219,20 @@ impl Motor {
         Ok(matrix)
     }
 
-    /// Interpolate between two motors at parameter `t`.
+    /// Decoupled interpolation between two motors at parameter `t`.
     ///
-    /// Pure rotations use shortest-arc quaternion (rotor) slerp. For motors
-    /// with translation, the rotation is interpolated by the same shortest-arc
-    /// rotor slerp and the world-space translation vector `t = M(0)` is
-    /// linearly interpolated; the result is reconstructed as
-    /// `translation(t) * rotation(q)`. This keeps every result a rigid unit
-    /// motor and gives exact endpoints at `t = 0` and `t = 1`. Non-finite `t`
-    /// returns [`GaError::NonFinite`].
+    /// Backward-compatible 3Tone semantics (OQ-02): pure rotations use
+    /// shortest-arc rotor/quaternion slerp, and for motors with translation the
+    /// rotation is interpolated by the same shortest-arc rotor slerp while the
+    /// world-space translation vector `p = M(0)` is linearly interpolated; the
+    /// result is reconstructed as `translation(p) * rotation(q)`.
+    ///
+    /// This keeps every result a rigid unit motor and gives exact endpoints at
+    /// `t = 0` and `t = 1`, but it is **not** an `SE(3)` screw geodesic:
+    /// rotation and translation are decoupled in world space. For GA-native
+    /// alternatives see [`Motor::nlerp`] (DQS linear blend + normalisation)
+    /// and [`Motor::sclerp`] (constant-speed screw via `log`/`exp`).
+    /// Non-finite `t` returns [`GaError::NonFinite`].
     pub fn slerp(&self, other: &Self, t: f32) -> Result<Self, GaError> {
         if !t.is_finite() {
             return Err(GaError::NonFinite);
@@ -1960,6 +2259,305 @@ impl Motor {
         let rotation_motor = Self::from_quaternion(rotation)?;
         let translation_motor = Self::translation(translation[0], translation[1], translation[2])?;
         translation_motor.compose(&rotation_motor)
+    }
+
+    /// Logarithm of a unit rigid motor as a bivector (screw coordinates).
+    ///
+    /// Returns a grade-2 multivector `B` such that [`Motor::from_bivector`]
+    /// reproduces this motor up to the irrelevant overall sign. Pure rotations
+    /// map to a spatial bivector (`e12,e13,e23`) with norm equal to half the
+    /// rotation angle; pure translations map to an ideal bivector
+    /// (`e1e0,e2e0,e3e0`) with translation coefficients; general rigid screws
+    /// include both spatial and ideal parts.
+    ///
+    /// This is the GA-native inverse used by [`Motor::sclerp`] and does not use
+    /// `Quaternion` or `Matrix4`. Non-finite or non-even inputs return
+    /// [`GaError::NonFinite`] / [`GaError::InvalidMotor`]. Degenerate motors
+    /// return [`GaError::DegenerateMotor`].
+    pub fn log(&self) -> Result<Pga3d, GaError> {
+        self.mv.validate()?;
+        if !is_even_multivector(&self.mv) {
+            return Err(GaError::InvalidMotor);
+        }
+        let coeffs = motor_screw_log_coeffs(self)?;
+        let mut out = [0.0f32; 16];
+        for &mask in &[3usize, 5, 6, 9, 10, 12, 15] {
+            out[mask] = checked_f32(coeffs[mask])?;
+        }
+        Pga3d::from_coefficients(out)
+    }
+
+    /// Screw-linear interpolation (`sclerp`) between two rigid motors.
+    ///
+    /// Computes a constant-speed screw geodesic in `SE(3)` using GA-native
+    /// `log`/`exp` on the relative motor:
+    ///
+    /// ```text
+    /// delta = short_path(~self * other)
+    /// result = self * exp(t * log(delta))
+    /// ```
+    ///
+    /// where `short_path` flips the sign when rotor quaternions are antipodal
+    /// (negative 4D dot), taking the shortest arc. `t` must be finite; values
+    /// outside `0..=1` are clamped. Endpoints reproduce the input transforms
+    /// (within floating-point tolerance, up to irrelevant overall sign).
+    /// For pure translation this is linear; for pure rotation constant-speed;
+    /// for a general screw it is constant-speed along the screw.
+    ///
+    /// This method does not use `Quaternion` or `Matrix4`. It differs from
+    /// [`Motor::slerp`] (decoupled world-translation + rotor slerp) and from
+    /// [`Motor::nlerp`] (DQS linear blend + normalisation, not constant-speed).
+    /// Degenerate or non-finite inputs return a typed [`GaError`].
+    pub fn sclerp(&self, other: &Self, t: f32) -> Result<Self, GaError> {
+        if !t.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+        let t = t.clamp(0.0, 1.0);
+        self.mv.validate()?;
+        other.mv.validate()?;
+        if !is_even_multivector(&self.mv) || !is_even_multivector(&other.mv) {
+            return Err(GaError::InvalidMotor);
+        }
+        if t == 0.0 {
+            return self.normalize();
+        }
+        if t == 1.0 {
+            return other.normalize();
+        }
+        let mut delta = self.reverse().compose(other)?;
+        let self_qr = motor_rotor_quaternion(self.mv.coefficients());
+        let other_qr = motor_rotor_quaternion(other.mv.coefficients());
+        if quaternion_dot4(&self_qr, &other_qr) < 0.0 {
+            let mut coeffs = [0.0f32; 16];
+            let mut i = 0usize;
+            while i < 16 {
+                coeffs[i] = -delta.mv.coeffs[i];
+                i += 1;
+            }
+            delta = Self::from_unit_even(Pga3d::from_coefficients(coeffs)?)?;
+        }
+        let log_delta = delta.log()?;
+        let mut scaled = [0.0f32; 16];
+        let t64 = f64::from(t);
+        for &mask in &[3usize, 5, 6, 9, 10, 12] {
+            scaled[mask] = checked_f32(f64::from(log_delta.coeffs[mask]) * t64)?;
+        }
+        let step = Self::from_bivector(Pga3d::from_coefficients(scaled)?)?;
+        self.compose(&step)?.normalize()
+    }
+}
+
+/// Unit rotation rotor in `PGA3D` (scalar + spatial bivectors `e12,e13,e23`).
+///
+/// GA-native rotation primitive (no translation/ideal/pseudoscalar). Equivalent
+/// to the rotational part of a [`Motor`] and convertible to/from a pure-rotation
+/// [`Motor`]. Coefficient layout matches [`Motor`]/[`Pga3d`]:
+/// `s = scalar`, `b12 = e12`, `b13 = e13`, `b23 = e23`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rotor {
+    s: f32,
+    b12: f32,
+    b13: f32,
+    b23: f32,
+}
+
+impl Rotor {
+    /// Identity rotor (no rotation).
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            s: 1.0,
+            b12: 0.0,
+            b13: 0.0,
+            b23: 0.0,
+        }
+    }
+
+    /// Construct from raw coefficients and normalise to a unit rotor.
+    pub fn from_coefficients(s: f32, b12: f32, b13: f32, b23: f32) -> Result<Self, GaError> {
+        if !s.is_finite() || !b12.is_finite() || !b13.is_finite() || !b23.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+        let norm2 = f64::from(s) * f64::from(s)
+            + f64::from(b12) * f64::from(b12)
+            + f64::from(b13) * f64::from(b13)
+            + f64::from(b23) * f64::from(b23);
+        let norm = norm2.sqrt();
+        if !norm.is_finite() || norm <= f64::from(EPSILON) {
+            return Err(GaError::DegenerateNorm);
+        }
+        let inv = 1.0 / norm;
+        Ok(Self {
+            s: checked_f32(f64::from(s) * inv)?,
+            b12: checked_f32(f64::from(b12) * inv)?,
+            b13: checked_f32(f64::from(b13) * inv)?,
+            b23: checked_f32(f64::from(b23) * inv)?,
+        })
+    }
+
+    /// Right-handed rotation by `angle` radians around `axis`.
+    pub fn from_axis_angle(axis: [f32; 3], angle: f32) -> Result<Self, GaError> {
+        if !angle.is_finite() || axis.iter().any(|value| !value.is_finite()) {
+            return Err(GaError::NonFinite);
+        }
+        let length_squared = f64::from(axis[0]) * f64::from(axis[0])
+            + f64::from(axis[1]) * f64::from(axis[1])
+            + f64::from(axis[2]) * f64::from(axis[2]);
+        let length = length_squared.sqrt();
+        if !length.is_finite() || length <= f64::from(EPSILON) {
+            return Err(GaError::DegenerateAxis);
+        }
+        let half = f64::from(angle) * 0.5;
+        let sin_half = half.sin() / length;
+        let cos_half = half.cos();
+        Self::from_coefficients(
+            checked_f32(cos_half)?,
+            checked_f32(-f64::from(axis[2]) * sin_half)?,
+            checked_f32(f64::from(axis[1]) * sin_half)?,
+            checked_f32(-f64::from(axis[0]) * sin_half)?,
+        )
+    }
+
+    /// Scalar component.
+    #[must_use]
+    pub const fn scalar(&self) -> f32 {
+        self.s
+    }
+
+    /// Spatial bivector components `(e12, e13, e23)`.
+    #[must_use]
+    pub const fn bivector(&self) -> [f32; 3] {
+        [self.b12, self.b13, self.b23]
+    }
+
+    /// Convert to a pure-rotation [`Motor`].
+    pub fn to_motor(&self) -> Result<Motor, GaError> {
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = self.s;
+        coeffs[3] = self.b12;
+        coeffs[5] = self.b13;
+        coeffs[6] = self.b23;
+        Motor::from_unit_even(Pga3d::from_coefficients(coeffs)?)
+    }
+
+    /// Extract the rotational part of a rigid [`Motor`] as a unit rotor.
+    pub fn from_motor(motor: &Motor) -> Result<Self, GaError> {
+        motor.mv.validate()?;
+        if !is_even_multivector(&motor.mv) {
+            return Err(GaError::InvalidMotor);
+        }
+        Self::from_coefficients(
+            motor.mv.coeffs[0],
+            motor.mv.coeffs[3],
+            motor.mv.coeffs[5],
+            motor.mv.coeffs[6],
+        )
+    }
+
+    /// Inverse/reverse rotor (`~R`).
+    #[must_use]
+    pub fn inverse(&self) -> Self {
+        Self {
+            s: self.s,
+            b12: -self.b12,
+            b13: -self.b13,
+            b23: -self.b23,
+        }
+    }
+
+    /// Compose rotations (`self` then `rhs`, same convention as
+    /// [`Motor::compose`]).
+    pub fn compose(&self, rhs: &Self) -> Result<Self, GaError> {
+        let a = self.to_motor()?;
+        let b = rhs.to_motor()?;
+        Self::from_motor(&a.compose(&b)?)
+    }
+
+    /// Rotate a direction/vector by this rotor.
+    pub fn apply_vector(&self, v: [f32; 3]) -> Result<[f32; 3], GaError> {
+        self.to_motor()?.transform_direction(v)
+    }
+
+    fn dot4(&self, other: &Self) -> f64 {
+        f64::from(self.s) * f64::from(other.s)
+            + f64::from(self.b12) * f64::from(other.b12)
+            + f64::from(self.b13) * f64::from(other.b13)
+            + f64::from(self.b23) * f64::from(other.b23)
+    }
+
+    /// Normalised linear interpolation (`nlerp`) between two unit rotors.
+    ///
+    /// GA-native (no `Quaternion` type): aligns sign by 4D dot product,
+    /// linearly blends coefficients in `f64`, then normalises. `t` must be
+    /// finite; values outside `0..=1` are clamped. Not constant-speed.
+    pub fn nlerp(&self, other: &Self, t: f32) -> Result<Self, GaError> {
+        if !t.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+        let t64 = f64::from(t.clamp(0.0, 1.0));
+        let sign = if self.dot4(other) < 0.0 { -1.0 } else { 1.0 };
+        let w1 = 1.0 - t64;
+        let w2 = t64 * sign;
+        Self::from_coefficients(
+            checked_f32(w1 * f64::from(self.s) + w2 * f64::from(other.s))?,
+            checked_f32(w1 * f64::from(self.b12) + w2 * f64::from(other.b12))?,
+            checked_f32(w1 * f64::from(self.b13) + w2 * f64::from(other.b13))?,
+            checked_f32(w1 * f64::from(self.b23) + w2 * f64::from(other.b23))?,
+        )
+    }
+
+    /// Spherical linear interpolation (`slerp`) between two unit rotors.
+    ///
+    /// GA-native (no `Quaternion` type): shortest-arc, constant angular speed.
+    /// Antipodal/near-opposite rotors are sign-aligned. For very small angles
+    /// falls back to [`Rotor::nlerp`] for numerical stability. `t` must be
+    /// finite; values outside `0..=1` are clamped. Endpoints are exact.
+    pub fn slerp(&self, other: &Self, t: f32) -> Result<Self, GaError> {
+        if !t.is_finite() {
+            return Err(GaError::NonFinite);
+        }
+        let t64 = f64::from(t.clamp(0.0, 1.0));
+        let mut dot = self.dot4(other);
+        let mut other = *other;
+        if dot < 0.0 {
+            dot = -dot;
+            other = Self {
+                s: -other.s,
+                b12: -other.b12,
+                b13: -other.b13,
+                b23: -other.b23,
+            };
+        }
+        let dot = dot.clamp(-1.0, 1.0);
+        if dot > 0.999_999_5 {
+            return self.nlerp(&other, t);
+        }
+        let theta = dot.acos();
+        let sin_theta = theta.sin();
+        if sin_theta.abs() <= 1.0e-12 {
+            return self.nlerp(&other, t);
+        }
+        let w1 = ((1.0 - t64) * theta).sin() / sin_theta;
+        let w2 = (t64 * theta).sin() / sin_theta;
+        Self::from_coefficients(
+            checked_f32(w1 * f64::from(self.s) + w2 * f64::from(other.s))?,
+            checked_f32(w1 * f64::from(self.b12) + w2 * f64::from(other.b12))?,
+            checked_f32(w1 * f64::from(self.b13) + w2 * f64::from(other.b13))?,
+            checked_f32(w1 * f64::from(self.b23) + w2 * f64::from(other.b23))?,
+        )
+    }
+
+    /// Approximate equality by coefficients.
+    #[must_use]
+    pub fn approx_eq(&self, other: &Self, epsilon: f32) -> bool {
+        if !epsilon.is_finite() || epsilon < 0.0 {
+            return false;
+        }
+        let e = f64::from(epsilon);
+        (f64::from(self.s) - f64::from(other.s)).abs() <= e
+            && (f64::from(self.b12) - f64::from(other.b12)).abs() <= e
+            && (f64::from(self.b13) - f64::from(other.b13)).abs() <= e
+            && (f64::from(self.b23) - f64::from(other.b23)).abs() <= e
     }
 }
 
@@ -2155,8 +2753,11 @@ impl PgaFrustum {
 /// Frustum containment classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrustumContainment {
+    /// Frustum does not intersect the object.
     Outside,
+    /// Frustum partially intersects the object.
     Intersecting,
+    /// Object is fully inside the frustum.
     Inside,
 }
 
@@ -4885,5 +5486,360 @@ mod tests {
         assert_copy_and_size::<Ga11>(4 * 4);
         assert_copy_and_size::<Ga10>(2 * 4);
         assert_eq!(EPSILON, crate::ga_precomputed::EPSILON);
+    }
+
+    #[test]
+    fn rotor_slerp_nlerp_contract_and_edge_cases() {
+        let id = Rotor::identity();
+        let rz90 = Rotor::from_axis_angle([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let rz45 = Rotor::from_axis_angle([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_4).unwrap();
+        for t in [0.0f32, 1.0] {
+            let s = id.slerp(&rz90, t).unwrap();
+            let n = id.nlerp(&rz90, t).unwrap();
+            let expected = if t == 0.0 { id } else { rz90 };
+            assert!(s.approx_eq(&expected, 1e-5));
+            assert!(n.approx_eq(&expected, 1e-5));
+        }
+        let mid_s = id.slerp(&rz90, 0.5).unwrap();
+        assert!(mid_s.approx_eq(&rz45, 1e-4));
+
+        let quarter = id.slerp(&rz90, 0.25).unwrap();
+        let p = [1.0f32, 0.0, 0.0];
+        let p25 = quarter.to_motor().unwrap().apply_point(p).unwrap();
+        let expected25 =
+            Rotor::from_axis_angle([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2 * 0.25)
+                .unwrap()
+                .to_motor()
+                .unwrap()
+                .apply_point(p)
+                .unwrap();
+        assert_point_close(p25, expected25, 1e-4);
+
+        let neg = Rotor::from_coefficients(
+            -rz90.scalar(),
+            -rz90.bivector()[0],
+            -rz90.bivector()[1],
+            -rz90.bivector()[2],
+        )
+        .unwrap();
+        let anti = rz90.slerp(&neg, 0.5).unwrap();
+        assert_same_transform(&anti.to_motor().unwrap(), &rz90.to_motor().unwrap(), 1e-4);
+        let anti_n = rz90.nlerp(&neg, 0.5).unwrap();
+        assert_same_transform(&anti_n.to_motor().unwrap(), &rz90.to_motor().unwrap(), 1e-4);
+
+        assert_eq!(id.slerp(&rz90, f32::NAN), Err(GaError::NonFinite));
+        assert_eq!(id.slerp(&rz90, f32::INFINITY), Err(GaError::NonFinite));
+        assert_eq!(id.nlerp(&rz90, f32::NAN), Err(GaError::NonFinite));
+        assert_eq!(id.nlerp(&rz90, f32::NEG_INFINITY), Err(GaError::NonFinite));
+        assert_eq!(
+            Rotor::from_coefficients(0.0, 0.0, 0.0, 0.0),
+            Err(GaError::DegenerateNorm)
+        );
+        assert_eq!(
+            Rotor::from_coefficients(f32::NAN, 0.0, 0.0, 1.0),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            Rotor::from_axis_angle([0.0, 0.0, 0.0], 1.0),
+            Err(GaError::DegenerateAxis)
+        );
+    }
+
+    #[test]
+    fn motor_log_exp_roundtrip_and_sclerp_contract() {
+        let identity = Motor::identity();
+        let pure_translation = Motor::translation(3.0, -2.0, 5.0).unwrap();
+        let pure_rotation = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2).unwrap();
+        let screw = Motor::from_axis_angle([1.0, 2.0, 3.0], 0.7, [4.0, -1.0, 2.0]).unwrap();
+
+        for motor in [&identity, &pure_translation, &pure_rotation, &screw] {
+            let log = motor.log().unwrap();
+            let exp = Motor::from_bivector(log).unwrap();
+            assert_same_transform(&exp, motor, 1e-4);
+            assert_study_unit_motor(&exp);
+        }
+
+        let t0 = Motor::translation(0.0, 0.0, 0.0).unwrap();
+        let t1 = Motor::translation(10.0, 0.0, 0.0).unwrap();
+        let t_mid = t0.sclerp(&t1, 0.5).unwrap();
+        assert_point_close(
+            t_mid.apply_point([0.0, 0.0, 0.0]).unwrap(),
+            [5.0, 0.0, 0.0],
+            1e-4,
+        );
+        assert_study_unit_motor(&t_mid);
+
+        let half = identity.sclerp(&pure_rotation, 0.5).unwrap();
+        let rz45 = Motor::rotation([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_4).unwrap();
+        assert_same_transform(&half, &rz45, 1e-4);
+
+        let a = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.3, [1.0, 2.0, 3.0]).unwrap();
+        let b = Motor::from_axis_angle([0.0, 1.0, 0.0], 1.1, [4.0, -2.0, 1.0]).unwrap();
+        assert_same_transform(&a.sclerp(&b, 0.0).unwrap(), &a, 1e-4);
+        assert_same_transform(&a.sclerp(&b, 1.0).unwrap(), &b, 1e-4);
+        assert_same_transform(&a.sclerp(&b, -1.0).unwrap(), &a, 1e-4);
+        assert_same_transform(&a.sclerp(&b, 2.0).unwrap(), &b, 1e-4);
+
+        let s0 = a.sclerp(&b, 0.25).unwrap();
+        let s1 = a.sclerp(&b, 0.5).unwrap();
+        let s2 = a.sclerp(&b, 0.75).unwrap();
+        let d01 = a.reverse().compose(&s0).unwrap().log().unwrap();
+        let d12 = s0.reverse().compose(&s1).unwrap().log().unwrap();
+        let d23 = s1.reverse().compose(&s2).unwrap().log().unwrap();
+        let norm = |m: &Pga3d| -> f64 {
+            let c = m.coefficients();
+            ((f64::from(c[3]) * f64::from(c[3]))
+                + (f64::from(c[5]) * f64::from(c[5]))
+                + (f64::from(c[6]) * f64::from(c[6]))
+                + (f64::from(c[9]) * f64::from(c[9]))
+                + (f64::from(c[10]) * f64::from(c[10]))
+                + (f64::from(c[12]) * f64::from(c[12])))
+            .sqrt()
+        };
+        let n01 = norm(&d01);
+        let n12 = norm(&d12);
+        let n23 = norm(&d23);
+        assert!(
+            (n01 - n12).abs() <= 2e-3,
+            "screw step mismatch: {n01} vs {n12}"
+        );
+        assert!(
+            (n12 - n23).abs() <= 2e-3,
+            "screw step mismatch: {n12} vs {n23}"
+        );
+
+        let neg_a = motor_negated(&a);
+        let anti = a.sclerp(&neg_a, 0.5).unwrap();
+        assert_study_unit_motor(&anti);
+        assert_same_transform(&anti, &a, 1e-3);
+
+        assert_eq!(a.sclerp(&b, f32::NAN), Err(GaError::NonFinite));
+        assert_eq!(a.sclerp(&b, f32::INFINITY), Err(GaError::NonFinite));
+        assert_eq!(a.sclerp(&b, f32::NEG_INFINITY), Err(GaError::NonFinite));
+        let mut nan_coeffs = *a.coefficients();
+        nan_coeffs[0] = f32::NAN;
+        assert_eq!(
+            a.sclerp(&raw_motor(nan_coeffs), 0.5),
+            Err(GaError::NonFinite)
+        );
+        let mut odd_coeffs = *b.coefficients();
+        odd_coeffs[1] = 0.25;
+        assert_eq!(
+            a.sclerp(&raw_motor(odd_coeffs), 0.5),
+            Err(GaError::InvalidMotor)
+        );
+
+        let small_a = Motor::rotation([0.0, 0.0, 1.0], 0.05).unwrap();
+        let small_b = Motor::rotation([0.0, 0.0, 1.0], 0.15).unwrap();
+        let nlerp_mid = small_a.nlerp(&small_b, 0.5).unwrap();
+        let slerp_mid = small_a.slerp(&small_b, 0.5).unwrap();
+        let sclerp_mid = small_a.sclerp(&small_b, 0.5).unwrap();
+        assert_same_transform(&nlerp_mid, &slerp_mid, 1e-4);
+        assert_same_transform(&sclerp_mid, &slerp_mid, 1e-4);
+        assert_same_transform(&sclerp_mid, &nlerp_mid, 1e-4);
+    }
+
+    fn reference_compose(a: &Motor, b: &Motor) -> Motor {
+        let mv = a.multivector().geometric_product(b.multivector()).unwrap();
+        Motor::from_unit_even(mv).unwrap().normalize().unwrap()
+    }
+
+    fn reference_inverse(m: &Motor) -> Motor {
+        let reverse = m.reverse();
+        let product = m
+            .multivector()
+            .geometric_product(reverse.multivector())
+            .unwrap();
+        let scalar = f64::from(product.coefficients()[0]);
+        let inv = 1.0 / scalar;
+        let mut acc = [0.0f64; 16];
+        let mut i = 0;
+        while i < 16 {
+            acc[i] = f64::from(reverse.multivector().coefficients()[i]) * inv;
+            i += 1;
+        }
+        let mut coeffs = [0.0f32; 16];
+        let mut i = 0;
+        while i < 16 {
+            coeffs[i] = crate::ga::checked_f32(acc[i]).unwrap();
+            i += 1;
+        }
+        Motor::from_unit_even(Pga3d::from_coefficients(coeffs).unwrap()).unwrap()
+    }
+
+    fn reference_apply_point(m: &Motor, point: [f32; 3]) -> [f32; 3] {
+        let h = Pga3d::point(point[0], point[1], point[2]).unwrap();
+        let t = m.apply_multivector(&h).unwrap();
+        t.extract_point(crate::ga::EPSILON).unwrap()
+    }
+
+    fn reference_apply_plane(m: &Motor, plane: [f32; 4]) -> [f32; 4] {
+        let p = Pga3d::plane(plane[0], plane[1], plane[2], plane[3]).unwrap();
+        let t = m.apply_multivector(&p).unwrap();
+        t.extract_plane().unwrap()
+    }
+
+    #[test]
+    fn t115_motor_specialized_paths_parity() {
+        let motors = [
+            Motor::identity(),
+            Motor::translation(1.0, -2.0, 3.5).unwrap(),
+            Motor::from_axis_angle([0.0, 0.0, 1.0], 0.7, [0.0, 0.0, 0.0]).unwrap(),
+            Motor::from_axis_angle([1.0, 2.0, 3.0], -1.1, [4.0, -5.0, 6.0]).unwrap(),
+            Motor::from_axis_angle(
+                [0.0, 1.0, 0.0],
+                std::f32::consts::FRAC_PI_2,
+                [-2.0, 0.5, 9.0],
+            )
+            .unwrap(),
+        ];
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 2.0, 3.0],
+            [-4.5, 0.25, 100.0],
+            [0.001, -999.0, 0.5],
+        ];
+        let planes = [
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, -5.0],
+            [0.3, -0.7, 0.2, 9.0],
+            [-2.0, 5.0, -1.0, 0.25],
+        ];
+        for a in &motors {
+            let inv = a.inverse().unwrap();
+            let ref_inv = reference_inverse(a);
+            assert!(inv.approx_eq(&ref_inv, 1e-5));
+            for b in &motors {
+                let c = a.compose(b).unwrap();
+                let c_ref = reference_compose(a, b);
+                assert!(
+                    c.approx_eq(&c_ref, 1e-5)
+                        || c.approx_eq(
+                            &Motor {
+                                mv: c_ref.multivector().scale(-1.0).unwrap()
+                            },
+                            1e-5
+                        )
+                );
+            }
+            for p in &points {
+                let got = a.apply_point(*p).unwrap();
+                let expected = reference_apply_point(a, *p);
+                for i in 0..3 {
+                    assert!(
+                        (got[i] - expected[i]).abs() <= 1e-4,
+                        "point {p:?} got {got:?} expected {expected:?}"
+                    );
+                }
+            }
+            for pl in &planes {
+                let got = a.apply_plane(*pl).unwrap();
+                let expected = reference_apply_plane(a, *pl);
+                for i in 0..4 {
+                    assert!(
+                        (got[i] - expected[i]).abs() <= 1e-4,
+                        "plane {pl:?} got {got:?} expected {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t115_motor_specialized_error_cases() {
+        let m = Motor::from_axis_angle([0.0, 1.0, 0.0], 0.3, [1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(m.apply_point([f32::NAN, 0.0, 0.0]), Err(GaError::NonFinite));
+        assert_eq!(
+            m.apply_point([f32::INFINITY, 0.0, 0.0]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            m.apply_plane([1.0, 0.0, 0.0, f32::NAN]),
+            Err(GaError::NonFinite)
+        );
+        assert_eq!(
+            m.apply_plane([f32::NEG_INFINITY, 0.0, 1.0, 0.0]),
+            Err(GaError::NonFinite)
+        );
+        let mut coeffs = [0.0f32; 16];
+        coeffs[0] = 0.0;
+        let bad = Motor {
+            mv: Pga3d::from_coefficients(coeffs).unwrap(),
+        };
+        assert_eq!(bad.inverse(), Err(GaError::DegenerateMotor));
+        let mut bad2 = [0.0f32; 16];
+        bad2[0] = 1.0;
+        bad2[9] = 1.0;
+        bad2[15] = 5.0;
+        let bad_motor = Motor {
+            mv: Pga3d::from_coefficients(bad2).unwrap(),
+        };
+        assert!(bad_motor.inverse().is_err());
+    }
+
+    #[test]
+    fn t115_pga3d_sandwich_parity_and_benchmark() {
+        let motor = Motor::from_axis_angle([1.0, 2.0, 0.5], 0.9, [3.0, -1.0, 2.0]).unwrap();
+        let values = [
+            Pga3d::point(1.0, 2.0, 3.0).unwrap(),
+            Pga3d::plane(0.2, -0.3, 0.9, -4.0).unwrap(),
+            Pga3d::from_coefficients({
+                let mut c = [0.0f32; 16];
+                c[0] = 0.5;
+                c[1] = 1.0;
+                c[2] = -2.0;
+                c[3] = 0.25;
+                c[4] = 3.0;
+                c[5] = -0.5;
+                c[6] = 0.75;
+                c[7] = 1.0;
+                c[8] = -1.0;
+                c[9] = 0.1;
+                c[10] = 0.2;
+                c[11] = -0.3;
+                c[12] = 0.4;
+                c[13] = 0.6;
+                c[14] = -0.7;
+                c[15] = 0.05;
+                c
+            })
+            .unwrap(),
+        ];
+        for v in &values {
+            let got = v.sandwich(&motor).unwrap();
+            let expected = motor.apply_multivector(v).unwrap();
+            assert!(got.approx_eq(&expected, 1e-5));
+        }
+        let a = Motor::from_axis_angle([0.2, 0.7, -0.1], 0.33, [5.0, -2.0, 1.0]).unwrap();
+        let b = Motor::from_axis_angle([-0.4, 0.3, 0.8], -1.2, [0.1, 0.2, -0.3]).unwrap();
+        let p = [1.0f32, 2.0, 3.0];
+        let pl = [0.1f32, -0.2, 0.9, 3.0];
+        let iters = 20_000u32;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0.0f32;
+        let mut i = 0u32;
+        while i < iters {
+            let c = a.compose(&b).unwrap();
+            let inv = c.inverse().unwrap();
+            let pp = inv.apply_point(p).unwrap();
+            let ppl = inv.apply_plane(pl).unwrap();
+            acc += pp[0] + ppl[3];
+            i += 1;
+        }
+        let specialized = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut acc2 = 0.0f32;
+        let mut j = 0u32;
+        while j < iters {
+            let c = reference_compose(&a, &b);
+            let inv = reference_inverse(&c);
+            let pp = reference_apply_point(&inv, p);
+            let ppl = reference_apply_plane(&inv, pl);
+            acc2 += pp[0] + ppl[3];
+            j += 1;
+        }
+        let reference = t1.elapsed();
+        assert!((acc - acc2).abs() < 1e-2);
+        eprintln!("T-115 bench iters={iters} specialized={specialized:?} reference={reference:?}");
     }
 }

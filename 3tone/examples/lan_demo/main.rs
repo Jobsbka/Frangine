@@ -55,9 +55,11 @@ use threetone::game::GameApplication;
 use threetone::input::InputSnapshot;
 use threetone::native::NativeHost;
 use threetone::net::{
-    DisconnectReason, ErrorCode, GuestConfig, GuestSession, GuestStatus, HostConfig, HostSession,
-    HostStatus, MoveInput, NetEvent, PlayerState, DEFAULT_PORT, MAX_FRAME_DELTA,
+    DisconnectReason, ErrorCode, GroundQuery, GuestConfig, GuestSession, GuestStatus, HostConfig,
+    HostSession, HostStatus, MoveInput, NetEvent, PlayerState, DEFAULT_PORT, MAX_FRAME_DELTA,
+    TICK_SECONDS,
 };
+use threetone::net_sim::{ClientPredictor, PredictionConfig};
 use threetone::platform::{platform, Platform};
 use threetone::platform_net::{udp_supported, SocketOptions, UdpSocket};
 use threetone::render::{Camera, CommandBuffer, Renderer};
@@ -66,8 +68,32 @@ use threetone::third_person_camera::{
 };
 use threetone::ui_core::UiDrawList;
 
+static DEMO_TERRAIN: std::sync::OnceLock<threetone::environment_kit::KitTerrain> =
+    std::sync::OnceLock::new();
+
+fn demo_ground_query(x: f32, z: f32, radius: f32) -> (f32, bool) {
+    match DEMO_TERRAIN.get() {
+        Some(terrain) => {
+            let terrain_h = terrain
+                .max_height_in_radius(x, z, radius)
+                .or_else(|| terrain.height_at(x, z))
+                .unwrap_or(0.0);
+            // The central 12x12 m ArtbookPaving plaza sits at y=0 over the flattened
+            // terrain basin; outside it the player walks on the KitTerrain heightfield
+            // (including carved paths and terraced slopes).
+            let paved =
+                x.abs() <= location::PLAZA_HALF_EXTENT && z.abs() <= location::PLAZA_HALF_EXTENT;
+            let h = if paved { terrain_h.max(0.0) } else { terrain_h };
+            // walkable_at uses slope internally (KitTerrain slope/normal).
+            let walkable = paved || terrain.walkable_at(x, z, 45.0);
+            (h, walkable)
+        }
+        None => (0.0, true),
+    }
+}
+
 use characters::{CharacterMotion, CharacterMotionTracker};
-use fx::{build_lighting, ParticleField, PARTICLE_CAPACITY};
+use fx::{ParticleField, PARTICLE_CAPACITY};
 use ga_vision::{draw_ga_vision, GaVisionInput, OverlayStats};
 use hud::{
     panel, rgba, screen_cross, TextSystem, COLOR_DIM, COLOR_GOLD, COLOR_HINT, COLOR_PINK,
@@ -85,7 +111,7 @@ use render_scene::SceneResources;
 
 const WINDOW_TITLE: &str = "3TONE • Двор у Прохода — LAN-витрина";
 const CAMERA_NEAR: f32 = 0.10;
-const CAMERA_FAR: f32 = 120.0;
+const CAMERA_FAR: f32 = 240.0;
 const MOUSE_SENSITIVITY_X: f32 = 0.0028;
 const MOUSE_SENSITIVITY_Y: f32 = 0.0024;
 const CONSOLE_INTERVAL_MS: u64 = 1_000;
@@ -106,8 +132,10 @@ const KEY_UP: i32 = 265;
 const KEY_F1: i32 = 290;
 const KEY_F2: i32 = 291;
 const KEY_F3: i32 = 292;
+const KEY_LEFT_CONTROL: i32 = 341;
+const KEY_RIGHT_CONTROL: i32 = 345;
 
-const CONTROLS_HINT: &str = "WASD/стрелки — ход (от камеры) • Мышь — обзор (захват) • Пробел — прыжок • E/R — действие/резонанс • F1/F2 — GA Vision • F3 — вид • Esc — выход";
+const CONTROLS_HINT: &str = "WASD/стрелки — ход (от камеры) • Мышь — обзор (захват) • Пробел — прыжок • Ctrl — присед • E/R — действие/резонанс • F1/F2 — GA Vision • F3 — вид Рыцаря • F11 — полный экран • Esc — выход";
 
 // ---------------------------------------------------------------------------
 // Command line
@@ -252,6 +280,7 @@ fn error_code_ru(code: ErrorCode) -> &'static str {
         ErrorCode::Unsupported => "не поддерживается",
         ErrorCode::Timeout => "таймаут",
         ErrorCode::Protocol => "ошибка протокола",
+        ErrorCode::InvalidPacket => "некорректный пакет",
     }
 }
 
@@ -269,9 +298,12 @@ fn spawn_state(slot: u8) -> PlayerState {
     }
 }
 
-/// Camera-relative movement: screen-space WASD/arrows are rotated by the camera yaw
-/// into world axes before going to the host-authoritative NET-001 simulation.
-fn movement_from_snapshot(snapshot: &InputSnapshot, camera_yaw: f32) -> MoveInput {
+/// Camera-relative movement with local modifiers (crouch lowers speed).
+fn movement_from_snapshot_with_modifiers(
+    snapshot: &InputSnapshot,
+    camera_yaw: f32,
+    crouch: bool,
+) -> MoveInput {
     let down = |code: i32| snapshot.keys_down.contains(&code);
     let mut screen_x = 0.0_f32;
     if down(KEY_A) || down(KEY_LEFT) {
@@ -298,14 +330,19 @@ fn movement_from_snapshot(snapshot: &InputSnapshot, camera_yaw: f32) -> MoveInpu
     let world_x = cos_y * screen_x - sin_y * forward;
     let world_z = -sin_y * screen_x - cos_y * forward;
     let len_sq = world_x * world_x + world_z * world_z;
-    let (world_x, world_z) = if len_sq > 1.0 {
+    let (mut world_x, mut world_z) = if len_sq > 1.0 {
         let len = len_sq.sqrt();
         (world_x / len, world_z / len)
     } else {
         (world_x, world_z)
     };
+    if crouch {
+        world_x *= 0.55;
+        world_z *= 0.55;
+    }
     let jump = down(KEY_SPACE);
-    MoveInput::new(world_x, world_z, jump).unwrap_or(MoveInput::NEUTRAL)
+    let resonance = down(KEY_E) || down(KEY_R);
+    MoveInput::with_resonance(world_x, world_z, jump, resonance).unwrap_or(MoveInput::NEUTRAL)
 }
 
 fn sanitize_dt(delta_seconds: f32) -> f32 {
@@ -316,10 +353,40 @@ fn sanitize_dt(delta_seconds: f32) -> f32 {
     }
 }
 
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+fn smooth_angle(a: f32, b: f32, t: f32) -> f32 {
+    let mut delta = b - a;
+    while delta > std::f32::consts::PI {
+        delta -= std::f32::consts::TAU;
+    }
+    while delta < -std::f32::consts::PI {
+        delta += std::f32::consts::TAU;
+    }
+    a + delta * t.clamp(0.0, 1.0)
+}
+
+fn smooth_player_display(display: &mut PlayerState, target: &PlayerState, dt: f32) {
+    // Exponential smoothing; fast enough to feel responsive, slow enough to hide 30Hz steps.
+    let t = (dt * 18.0).clamp(0.0, 1.0);
+    display.position[0] = lerp_f32(display.position[0], target.position[0], t);
+    display.position[2] = lerp_f32(display.position[2], target.position[2], t);
+    // Vertical snaps less visibly; keep responsive for jumps/landings.
+    let ty = (dt * 24.0).clamp(0.0, 1.0);
+    display.position[1] = lerp_f32(display.position[1], target.position[1], ty);
+    display.velocity_y = target.velocity_y;
+    display.yaw = smooth_angle(display.yaw, target.yaw, t);
+    display.grounded = target.grounded;
+    display.slot = target.slot;
+}
+
 /// Compact renderer line for the GA panel: renderer name, GL version and shader mode.
 /// The full diagnostic string (vendor, GLSL, FBO, uniform limit) is printed to the
 /// console once at startup so the HUD stays readable.
 fn backend_panel_line(info: &str) -> String {
+    const LIMIT: usize = 60;
     let field = |key: &str| -> Option<&str> {
         info.split('|')
             .map(str::trim)
@@ -332,14 +399,13 @@ fn backend_panel_line(info: &str) -> String {
         .take(2)
         .collect::<Vec<_>>()
         .join(" ");
-    let shaders_ok = field("shaders=").map_or(false, |value| value.starts_with("ok"));
+    let shaders_ok = field("shaders=").is_some_and(|value| value.starts_with("ok"));
     let shader_label = if shaders_ok {
         "шейдеры OK"
     } else {
         "fixed-function"
     };
     let line = format!("Графика: {renderer} • GL {version_short} • {shader_label}");
-    const LIMIT: usize = 60;
     if line.chars().count() <= LIMIT {
         line
     } else {
@@ -450,6 +516,11 @@ struct LanDemoApp {
     particles_overflow_logged: bool,
     motion_tracker: CharacterMotionTracker,
     motion: CharacterMotion,
+    crouch: bool,
+    display_knight: threetone::net::PlayerState,
+    display_kitten: threetone::net::PlayerState,
+    guest_predictor: Option<ClientPredictor>,
+    guest_predicted_kitten: Option<PlayerState>,
 }
 
 impl LanDemoApp {
@@ -459,6 +530,9 @@ impl LanDemoApp {
         // sent JoinRequest before its game loop starts would be timed out by the
         // host during the load.
         let resources = SceneResources::new()?;
+        if let Some(terrain) = resources.kit().terrain.clone() {
+            let _ = DEMO_TERRAIN.set(terrain);
+        }
         let scene = GameplayScene::build()?;
         let mut camera = Camera::default();
         camera
@@ -469,11 +543,26 @@ impl LanDemoApp {
                 CAMERA_FAR,
             )
             .map_err(|error| format!("камера: {error}"))?;
-        let (role, port) = create_session(mode)?;
+        let (mut role, port) = create_session(mode)?;
         let local_slot = match &role {
             Role::Host(_) => 0,
             Role::Guest(_) => 1,
         };
+        let world = WorldState::new();
+        let world_colliders =
+            location::build_scene_colliders(resources.kit(), world.gate_open, world.latch_unlocked);
+        if let Role::Host(host) = &mut role {
+            host.set_world_colliders(world_colliders.clone());
+            host.set_ground_query(Some(demo_ground_query as GroundQuery));
+        }
+        let mut guest_predictor = None;
+        if local_slot == 1 {
+            let mut predictor = ClientPredictor::new(PredictionConfig::default())
+                .map_err(|e| format!("predictor: {e}"))?;
+            predictor.set_world_colliders(world_colliders.clone());
+            predictor.set_ground_query(Some(demo_ground_query as GroundQuery));
+            guest_predictor = Some(predictor);
+        }
         let (camera_rig, knight_style) = if local_slot == 0 {
             let mut rig = CharacterCamera::new(CameraPreset::knight())
                 .map_err(|error| format!("камера Рыцаря: {error}"))?;
@@ -507,7 +596,7 @@ impl LanDemoApp {
             was_focused: false,
             resources,
             scene,
-            world: WorldState::new(),
+            world,
             particles: ParticleField::new(PARTICLE_CAPACITY),
             hud: TextSystem::new(),
             ga_vision: false,
@@ -524,6 +613,11 @@ impl LanDemoApp {
             particles_overflow_logged: false,
             motion_tracker: CharacterMotionTracker::new(),
             motion: CharacterMotion::default(),
+            crouch: false,
+            display_knight: spawn_state(0),
+            display_kitten: spawn_state(1),
+            guest_predictor,
+            guest_predicted_kitten: None,
         };
         app.print_initial_status();
         Ok(app)
@@ -777,6 +871,9 @@ impl LanDemoApp {
                         );
                     }
                 }
+                NetEvent::Error { code, message } => {
+                    println!("LAN: ошибка сети ({}): {message}", error_code_ru(code));
+                }
             }
         }
     }
@@ -883,11 +980,26 @@ impl LanDemoApp {
         }
     }
 
-    fn update_camera(&mut self, dt: f32, input: &InputSnapshot) -> Result<(), String> {
-        let (knight, kitten) = self.player_views();
+    fn update_camera(
+        &mut self,
+        dt: f32,
+        input: &InputSnapshot,
+        local_moving: bool,
+    ) -> Result<(), String> {
+        let knight = self.display_knight;
+        let kitten = self.display_kitten;
         let local = if self.local_slot == 0 { knight } else { kitten };
-        let target = Motor::translation(local.position[0], local.position[1], local.position[2])
-            .map_err(|error| format!("камера, цель: {error}"))?;
+        let crouch_offset = if self.local_slot == 0 && self.crouch {
+            -0.45
+        } else {
+            0.0
+        };
+        let target = Motor::translation(
+            local.position[0],
+            local.position[1] + crouch_offset,
+            local.position[2],
+        )
+        .map_err(|error| format!("камера, цель: {error}"))?;
         let mut yaw_delta = 0.0_f32;
         let mut pitch_delta = 0.0_f32;
         if input.focused {
@@ -918,6 +1030,15 @@ impl LanDemoApp {
             // Passage fit in the opening frame.
             zoom_delta += 0.45;
         }
+        let stride = if local_moving {
+            if self.crouch {
+                0.65
+            } else {
+                1.0
+            }
+        } else {
+            0.0
+        };
         let camera_input = CameraInput {
             yaw_delta,
             pitch_delta,
@@ -926,6 +1047,7 @@ impl LanDemoApp {
             style: None,
             reset: self.first_camera_update,
             shake_trauma: 0.0,
+            stride,
         };
         let step_dt = if dt > 1e-4 { dt.min(0.25) } else { 1.0 / 60.0 };
         let state = self
@@ -1014,6 +1136,9 @@ impl LanDemoApp {
                     Ok(()) => self.handle_world_events(vec![WorldEvent::PulseStarted { slot: 1 }]),
                     Err(error) => eprintln!("lan_demo: резонанс: {error}"),
                 }
+                if self.world.try_unlock_latch(1, kitten.position) {
+                    self.handle_world_events(vec![WorldEvent::LatchUnlocked]);
+                }
             } else {
                 println!(
                     "{}",
@@ -1027,7 +1152,7 @@ impl LanDemoApp {
 impl GameApplication for LanDemoApp {
     fn on_init(&mut self) -> Result<(), String> {
         println!(
-            "3TONE «Двор у Прохода»: WASD/стрелки — движение от камеры, мышь — обзор, Пробел — прыжок, E/R — действие/резонанс, F1/F2 — GA Vision, F3 — вид, Esc — выход"
+            "3TONE «Двор у Прохода»: WASD/стрелки — движение от камеры, мышь — обзор, Пробел — прыжок, E/R — действие/резонанс, F1/F2 — GA Vision, F3 — вид, F11 — полный экран, Esc — выход"
         );
         println!(
             "  Рыцарь: держи рычаг у восточных ворот и подбрасывай Котёнка на уступ; Котёнок: E — Резонанс у Колокольчика, лаз в западной стене."
@@ -1070,7 +1195,10 @@ impl GameApplication for LanDemoApp {
         self.handle_hotkeys(input, &knight_now, &kitten_now);
 
         let yaw = self.camera_rig.yaw();
-        let movement = movement_from_snapshot(input, yaw);
+        self.crouch = self.local_slot == 0
+            && (input.keys_down.contains(&KEY_LEFT_CONTROL)
+                || input.keys_down.contains(&KEY_RIGHT_CONTROL));
+        let movement = movement_from_snapshot_with_modifiers(input, yaw, self.crouch);
         let local_moving_input = movement.move_x() != 0.0 || movement.move_z() != 0.0;
         let events = match &mut self.role {
             Role::Host(host) => {
@@ -1080,14 +1208,45 @@ impl GameApplication for LanDemoApp {
             }
             Role::Guest(guest) => {
                 guest.set_local_input(movement);
-                guest
+                let events = guest
                     .advance(f64::from(dt), now_ms)
-                    .map_err(|error| format!("сетевая ошибка клиента: {error}"))?
+                    .map_err(|error| format!("сетевая ошибка клиента: {error}"))?;
+                let sent = guest.drain_sent_inputs();
+                let snapshot = guest.latest_snapshot().cloned();
+                if let Some(predictor) = &mut self.guest_predictor {
+                    for (seq, input) in sent {
+                        predictor
+                            .push_input(seq, input)
+                            .map_err(|error| format!("prediction push: {error}"))?;
+                        predictor
+                            .predict(TICK_SECONDS as f32)
+                            .map_err(|error| format!("prediction step: {error}"))?;
+                    }
+                    if let Some(snapshot) = snapshot.as_ref() {
+                        let _ = predictor.apply_snapshot(snapshot);
+                    }
+                    let predicted = predictor.predicted_state();
+                    self.guest_predicted_kitten = Some(PlayerState {
+                        slot: predicted.slot,
+                        position: predicted.position,
+                        velocity_y: predicted.velocity_y,
+                        yaw: predicted.yaw,
+                        grounded: predicted.grounded,
+                    });
+                }
+                events
             }
         };
         self.handle_events(events);
 
-        let (knight, kitten) = self.player_views();
+        let (knight, mut kitten) = self.player_views();
+        if self.local_slot == 1 {
+            if let Some(pred) = &self.guest_predicted_kitten {
+                kitten = *pred;
+            }
+        }
+        smooth_player_display(&mut self.display_knight, &knight, dt);
+        smooth_player_display(&mut self.display_kitten, &kitten, dt);
         // Idle/Walk selection: local input for the local character, snapshot
         // delta speed with a short hold for the remote character.
         self.motion = self.motion_tracker.update(
@@ -1097,17 +1256,47 @@ impl GameApplication for LanDemoApp {
             self.local_slot,
             Some(local_moving_input),
         );
-        // Host-side echo so the Knight sees the Kitten's resonance wave and runes
-        // without changing the NET-001 wire protocol.
+        // Host consumes the guest resonance button rising edge (authoritative sync).
         if self.local_slot == 0 {
-            if let Some(echo_events) = self.world.host_echo_pulse(&kitten) {
-                self.handle_world_events(echo_events);
+            let take = if let Role::Host(host) = &mut self.role {
+                host.take_guest_resonance()
+            } else {
+                false
+            };
+            if take {
+                let origin = [
+                    kitten.position[0],
+                    kitten.position[1] + PULSE_Y_OFFSET,
+                    kitten.position[2],
+                ];
+                match self.world.trigger_resonance(1, origin) {
+                    Ok(()) => self.handle_world_events(vec![WorldEvent::PulseStarted { slot: 1 }]),
+                    Err(error) => eprintln!("lan_demo: резонанс гостя: {error}"),
+                }
+                if self.world.try_unlock_latch(1, kitten.position) {
+                    self.handle_world_events(vec![WorldEvent::LatchUnlocked]);
+                }
             }
         }
         let world_events = self.world.update(dt, &knight, &kitten, &mut self.scene)?;
         self.handle_world_events(world_events);
+        // Keep host-authoritative/prediction colliders in sync with dynamic world state.
+        let colliders = location::build_scene_colliders(
+            self.resources.kit(),
+            self.world.gate_open,
+            self.world.latch_unlocked,
+        );
+        if let Role::Host(host) = &mut self.role {
+            host.set_world_colliders(colliders.clone());
+        }
+        if let Some(predictor) = &mut self.guest_predictor {
+            predictor.set_world_colliders(colliders);
+        }
 
-        self.update_camera(dt, input)?;
+        self.scene
+            .set_camera_gate_open(self.world.gate_open)
+            .map_err(|error| format!("камера: {error}"))?;
+        self.update_camera(dt, input, local_moving_input)?;
 
         let signature = self.state_key();
         let status_changed = signature != self.last_console_signature;
@@ -1132,10 +1321,17 @@ impl GameApplication for LanDemoApp {
                 self.backend_info = Some(info);
             }
         }
-        let (knight, kitten) = self.player_views();
+        let mut knight = self.display_knight;
+        let kitten = self.display_kitten;
+        // FP: align knight body yaw to camera yaw so the model faces where the player looks.
+        if self.local_slot == 0 && self.knight_style == CameraStyle::FirstPerson {
+            knight.yaw = self.camera_rig.yaw() + std::f32::consts::PI;
+        }
         let time = self.world.time;
-        let lighting = build_lighting(&self.world, time)?;
-        let (particles_overflow, particles) = self.particles.rebuild(&self.world, time);
+        let lighting = self.resources.scene_lighting(&self.world, time)?;
+        let (particles_overflow, particles) =
+            self.particles
+                .rebuild_with_scene(&self.world, time, self.resources.kit());
         if particles_overflow && !self.particles_overflow_logged {
             self.particles_overflow_logged = true;
             eprintln!(
@@ -1225,10 +1421,20 @@ impl GameApplication for LanDemoApp {
 
         // --- Text ------------------------------------------------------------
         let ga_state = if self.ga_vision { "ВКЛ" } else { "ВЫКЛ" };
-        let camera_line = format!("{} • GA Vision: {} (F1/F2)", self.camera_label(), ga_state);
+        let crouch_state = if self.crouch {
+            " • Присед: ДА"
+        } else {
+            ""
+        };
+        let camera_line = format!(
+            "{} • GA Vision: {} (F1/F2){}",
+            self.camera_label(),
+            ga_state,
+            crouch_state
+        );
         let backend_line = match self.backend_info.as_deref() {
             Some(info) => backend_panel_line(info),
-            None => "Графика: определяется…".to_string(),
+            None => "Графика: определяется".to_string(),
         };
         let right_lines: [String; 10] = [
             format!(
@@ -1379,7 +1585,7 @@ impl GameApplication for LanDemoApp {
                     if self
                         .backend_info
                         .as_deref()
-                        .map_or(false, |info| info.contains("shaders=ok"))
+                        .is_some_and(|info| info.contains("shaders=ok"))
                     {
                         COLOR_TEAL
                     } else {
@@ -1596,23 +1802,24 @@ mod tests {
             keys_down: vec![KEY_W],
             ..InputSnapshot::default()
         };
-        let north = movement_from_snapshot(&snapshot, 0.0);
+        let north = movement_from_snapshot_with_modifiers(&snapshot, 0.0, false);
         assert!((north.move_x()).abs() < 1e-5);
         assert!((north.move_z() + 1.0).abs() < 1e-5);
         assert!(!north.jump());
 
-        let east = movement_from_snapshot(&snapshot, std::f32::consts::FRAC_PI_2);
+        let east =
+            movement_from_snapshot_with_modifiers(&snapshot, std::f32::consts::FRAC_PI_2, false);
         assert!((east.move_x() + 1.0).abs() < 1e-5, "yaw +90° forward is -X");
         assert!(east.move_z().abs() < 1e-5);
 
         snapshot.keys_down = vec![KEY_W, KEY_D, KEY_SPACE];
-        let diag = movement_from_snapshot(&snapshot, 0.0);
+        let diag = movement_from_snapshot_with_modifiers(&snapshot, 0.0, false);
         let len = (diag.move_x() * diag.move_x() + diag.move_z() * diag.move_z()).sqrt();
         assert!((len - 1.0).abs() < 1e-5);
         assert!(diag.jump());
 
         snapshot.keys_down.clear();
-        let neutral = movement_from_snapshot(&snapshot, f32::NAN);
+        let neutral = movement_from_snapshot_with_modifiers(&snapshot, f32::NAN, false);
         assert_eq!(neutral, MoveInput::NEUTRAL);
     }
 

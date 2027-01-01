@@ -17,7 +17,7 @@
 //! [`MeshImportOptions::identity`] on Blender's Z-up geometry, this motor is the
 //! `-90°` X rotation that places the character upright (+Y up) and its height
 //! matches the expected model height. If another right-handed
-//! [`CoordinateSystem`](crate::mesh_import::CoordinateSystem) or a non-unit
+//! [`CoordinateSystem`] or a non-unit
 //! `unit_scale` is requested, the vertices are converted by `parse_fbx_meshes`
 //! and this module applies the equivalent transform to every bind motor and to
 //! `mesh_bind_motor`, so skinning stays consistent. Left-handed sources
@@ -2724,5 +2724,57 @@ mod tests {
             parse_fbx_rig(&[], MeshImportOptions::identity()),
             Err(FbxRigError::Fbx(crate::fbx::FbxError::InvalidMagic))
         ));
+    }
+
+    #[test]
+    #[ignore = "manual real-FBX rig profile; run with --ignored --nocapture"]
+    fn profile_real_fbx_rig_when_available() {
+        use std::time::Instant;
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            manifest.join("examples/3d/kitten_rigged.fbx"),
+            manifest.join("../../examples/3d/kitten_rigged.fbx"),
+            manifest.join("кир/3D/котенок.fbx"),
+            manifest.join("../../кир/3D/котенок.fbx"),
+        ];
+        let Some(path) = candidates.iter().find(|path| path.is_file()) else {
+            return;
+        };
+        let data = std::fs::read(path).expect("read profile FBX");
+        let doc_start = Instant::now();
+        let document = crate::fbx::parse_fbx_document(&data).expect("profile document");
+        let doc_elapsed = doc_start.elapsed();
+        let mesh_start = Instant::now();
+        let meshes =
+            crate::fbx::parse_fbx_meshes_from_document(&document, MeshImportOptions::identity())
+                .expect("profile meshes");
+        let mesh_elapsed = mesh_start.elapsed();
+        let skin_start = Instant::now();
+        let skins = crate::fbx::parse_fbx_skinning_from_document(&document).expect("profile skin");
+        let skin_elapsed = skin_start.elapsed();
+        let rig_start = Instant::now();
+        let rig = parse_fbx_rig(&data, MeshImportOptions::identity());
+        let rig_elapsed = rig_start.elapsed();
+        let rig_summary = match &rig {
+            Ok(rig) => format!(
+                "ok joints={} vertices={} influences={}",
+                rig.report.joints, rig.report.vertices, rig.report.influences
+            ),
+            Err(error) => format!("err {error}"),
+        };
+        eprintln!(
+            "T-062g real profile {}: {} B, doc={:?}, meshes={:?}, skinning={:?}, parse_fbx_rig={:?}, {rig_summary}",
+            path.display(),
+            data.len(),
+            doc_elapsed,
+            mesh_elapsed,
+            skin_elapsed,
+            rig_elapsed
+        );
+        assert_eq!(meshes.len(), 1);
+        if !skins.is_empty() {
+            rig.expect("rigged fixture must assemble");
+        }
     }
 }

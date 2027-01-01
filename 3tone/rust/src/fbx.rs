@@ -829,6 +829,26 @@ pub enum FbxError {
     UnknownAnimationKeyFlag(u32),
     /// A geometric-algebra conversion failed.
     Ga(GaError),
+    /// More than [`MAX_FBX_BLEND_SHAPES`] blend shape deformers were present.
+    TooManyBlendShapes,
+    /// More than [`MAX_FBX_BLEND_SHAPE_CHANNELS`] blend shape channels were present.
+    TooManyBlendShapeChannels,
+    /// More than [`MAX_FBX_BLEND_SHAPE_TARGETS`] targets on one channel.
+    TooManyBlendShapeTargets,
+    /// Malformed blend shape deformer data.
+    InvalidBlendShape,
+    /// Malformed blend shape channel data.
+    InvalidBlendShapeChannel,
+    /// Malformed blend shape target (shape geometry) data.
+    InvalidBlendShapeTarget,
+    /// A blend shape/channel `OO` connection has an invalid, conflicting, or
+    /// wrong-type parent.
+    InvalidBlendShapeConnection {
+        /// Blend shape or channel object id that owns the rejected link.
+        object: i64,
+        /// Rejected parent object id.
+        parent: i64,
+    },
 }
 
 impl FbxError {
@@ -942,6 +962,33 @@ impl FbxError {
         })
     }
 
+    fn fmt_blend_shape_error(&self, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
+            Self::TooManyBlendShapes => write!(
+                f,
+                "файл FBX содержит больше {MAX_FBX_BLEND_SHAPES} blend shape деформеров"
+            ),
+            Self::TooManyBlendShapeChannels => write!(
+                f,
+                "файл FBX содержит больше {MAX_FBX_BLEND_SHAPE_CHANNELS} каналов blend shape"
+            ),
+            Self::TooManyBlendShapeTargets => write!(
+                f,
+                "канал blend shape FBX содержит больше {MAX_FBX_BLEND_SHAPE_TARGETS} target shapes"
+            ),
+            Self::InvalidBlendShape => f.write_str("недопустимые данные blend shape FBX"),
+            Self::InvalidBlendShapeChannel => {
+                f.write_str("недопустимые данные канала blend shape FBX")
+            }
+            Self::InvalidBlendShapeTarget => f.write_str("недопустимые данные target shape FBX"),
+            Self::InvalidBlendShapeConnection { object, parent } => write!(
+                f,
+                "blend shape FBX {object} имеет недопустимую связь с {parent}"
+            ),
+            _ => return None,
+        })
+    }
+
     fn fmt_animation_error(&self, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
         Some(match self {
             Self::DuplicateAnimationObject(id) => {
@@ -999,8 +1046,13 @@ impl fmt::Display for FbxError {
         if let Some(result) = self.fmt_hierarchy_skin_error(f) {
             return result;
         }
-        self.fmt_animation_error(f)
-            .unwrap_or_else(|| f.write_str("ошибка FBX"))
+        if let Some(result) = self.fmt_animation_error(f) {
+            return result;
+        }
+        if let Some(result) = self.fmt_blend_shape_error(f) {
+            return result;
+        }
+        f.write_str("ошибка FBX")
     }
 }
 
@@ -1905,8 +1957,36 @@ impl FbxHierarchy {
     }
 }
 
+/// Storage of an array property's little-endian element bytes.
+///
+/// Raw arrays (`encoding = 0`) borrow the caller's input buffer without copying;
+/// compressed arrays (`encoding = 1`) are inflated once during container
+/// validation so decompression limits are enforced eagerly.
 #[derive(Debug)]
-enum FbxProperty {
+enum FbxArrayBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl FbxArrayBytes<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Borrowed(_) => 0,
+            Self::Owned(bytes) => bytes.capacity(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FbxProperty<'a> {
     Bool,
     I16(i16),
     I32(i32),
@@ -1915,14 +1995,124 @@ enum FbxProperty {
     F64(f64),
     String(Vec<u8>),
     Raw(FbxBlobRef),
-    ArrayF32(Vec<f32>),
-    ArrayF64(Vec<f64>),
-    ArrayI32(Vec<i32>),
-    ArrayI64(Vec<i64>),
-    ArrayBool,
+    Array {
+        kind: u8,
+        elements: usize,
+        bytes: FbxArrayBytes<'a>,
+    },
 }
 
-impl FbxProperty {
+/// Borrowed view over one FBX array property, decoded element-by-element on
+/// demand without allocating intermediate typed vectors.
+#[derive(Clone, Copy, Debug)]
+struct FbxArray<'a> {
+    kind: u8,
+    elements: usize,
+    bytes: &'a [u8],
+}
+
+impl<'a> FbxArray<'a> {
+    fn from_property<'b>(property: &'b FbxProperty<'a>, expected_kind: u8) -> Option<FbxArray<'b>>
+    where
+        'a: 'b,
+    {
+        match property {
+            FbxProperty::Array {
+                kind,
+                elements,
+                bytes,
+            } if *kind == expected_kind => Some(FbxArray {
+                kind: *kind,
+                elements: *elements,
+                bytes: bytes.as_slice(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn len(self) -> usize {
+        self.elements
+    }
+
+    fn is_empty(self) -> bool {
+        self.elements == 0
+    }
+
+    fn offset(self, index: usize, stride: usize) -> Result<usize, FbxError> {
+        let offset = index.checked_mul(stride).ok_or(FbxError::InvalidFormat)?;
+        if offset >= self.bytes.len() {
+            return Err(FbxError::InvalidFormat);
+        }
+        Ok(offset)
+    }
+
+    fn f64_at(self, index: usize) -> Result<f64, FbxError> {
+        if self.kind != b'd' {
+            return Err(FbxError::InvalidFormat);
+        }
+        read_f64(self.bytes, self.offset(index, 8)?)
+    }
+
+    fn f32_at(self, index: usize) -> Result<f32, FbxError> {
+        if self.kind != b'f' {
+            return Err(FbxError::InvalidFormat);
+        }
+        read_f32(self.bytes, self.offset(index, 4)?)
+    }
+
+    fn i32_at(self, index: usize) -> Result<i32, FbxError> {
+        if self.kind != b'i' {
+            return Err(FbxError::InvalidFormat);
+        }
+        read_i32(self.bytes, self.offset(index, 4)?)
+    }
+
+    fn i64_at(self, index: usize) -> Result<i64, FbxError> {
+        if self.kind != b'l' {
+            return Err(FbxError::InvalidFormat);
+        }
+        read_i64(self.bytes, self.offset(index, 8)?)
+    }
+
+    /// Validate that every `f64` element is finite and fits `f32`, preserving
+    /// the strictness of the previous eager `f64 -> f32` conversion pass.
+    fn validate_finite_f32(self) -> Result<(), FbxError> {
+        for index in 0..self.elements {
+            finite_f32(self.f64_at(index)?)?;
+        }
+        Ok(())
+    }
+
+    /// Validate every `i32` element as an index into `value_count`.
+    fn validate_index_range(self, value_count: usize) -> Result<(), FbxError> {
+        for index in 0..self.elements {
+            checked_index(self.i32_at(index)?, value_count)?;
+        }
+        Ok(())
+    }
+
+    fn finite_f32_at(self, index: usize) -> Result<f32, FbxError> {
+        finite_f32(self.f64_at(index)?)
+    }
+}
+
+impl FbxProperty<'_> {
+    /// Heap bytes held by decoded array properties (diagnostic for import profiling).
+    #[cfg(test)]
+    fn array_payload_bytes(&self) -> usize {
+        match self {
+            Self::Array { bytes, .. } => bytes.owned_bytes(),
+            Self::Bool
+            | Self::I16(_)
+            | Self::I32(_)
+            | Self::I64(_)
+            | Self::F32(_)
+            | Self::F64(_)
+            | Self::String(_)
+            | Self::Raw(_) => 0,
+        }
+    }
+
     fn as_string_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::String(bytes) => Some(bytes),
@@ -1952,36 +2142,39 @@ impl FbxProperty {
 }
 
 #[derive(Debug)]
-struct FbxNode {
+struct FbxNode<'a> {
     name: String,
-    properties: Vec<FbxProperty>,
-    children: Vec<FbxNode>,
+    properties: Vec<FbxProperty<'a>>,
+    children: Vec<FbxNode<'a>>,
 }
 
-impl FbxNode {
+impl FbxNode<'_> {
     fn child(&self, name: &str) -> Option<&Self> {
         self.children.iter().find(|node| node.name == name)
     }
 
-    fn first_f64_array(&self) -> Option<&[f64]> {
-        match self.properties.first() {
-            Some(FbxProperty::ArrayF64(values)) => Some(values),
-            _ => None,
-        }
+    fn first_f64_array(&self) -> Option<FbxArray<'_>> {
+        self.properties
+            .first()
+            .and_then(|property| FbxArray::from_property(property, b'd'))
     }
 
-    fn first_i32_array(&self) -> Option<&[i32]> {
-        match self.properties.first() {
-            Some(FbxProperty::ArrayI32(values)) => Some(values),
-            _ => None,
-        }
+    fn first_i32_array(&self) -> Option<FbxArray<'_>> {
+        self.properties
+            .first()
+            .and_then(|property| FbxArray::from_property(property, b'i'))
     }
 
-    fn first_i64_array(&self) -> Option<&[i64]> {
-        match self.properties.first() {
-            Some(FbxProperty::ArrayI64(values)) => Some(values),
-            _ => None,
-        }
+    fn first_i64_array(&self) -> Option<FbxArray<'_>> {
+        self.properties
+            .first()
+            .and_then(|property| FbxArray::from_property(property, b'l'))
+    }
+
+    fn first_f32_array(&self) -> Option<FbxArray<'_>> {
+        self.properties
+            .first()
+            .and_then(|property| FbxArray::from_property(property, b'f'))
     }
 
     fn first_string_bytes(&self) -> Option<&[u8]> {
@@ -2019,7 +2212,7 @@ struct NodeHeader {
     name: String,
 }
 
-impl FbxReader<'_> {
+impl<'a> FbxReader<'a> {
     const fn uses_64bit_headers(&self) -> bool {
         self.version >= FBX_64BIT_VERSION
     }
@@ -2032,7 +2225,7 @@ impl FbxReader<'_> {
         }
     }
 
-    fn parse_root(&mut self) -> Result<Vec<FbxNode>, FbxError> {
+    fn parse_root(&mut self) -> Result<Vec<FbxNode<'a>>, FbxError> {
         let mut pos = FBX_BINARY_MAGIC.len() + 4;
         let mut nodes = Vec::new();
         let limit = self.data.len();
@@ -2045,7 +2238,7 @@ impl FbxReader<'_> {
         pos: &mut usize,
         limit: usize,
         depth: usize,
-        nodes: &mut Vec<FbxNode>,
+        nodes: &mut Vec<FbxNode<'a>>,
         require_end: bool,
     ) -> Result<(), FbxError> {
         if depth > MAX_FBX_DEPTH {
@@ -2203,7 +2396,7 @@ impl FbxReader<'_> {
         })
     }
 
-    fn parse_property(&self, pos: &mut usize, limit: usize) -> Result<FbxProperty, FbxError> {
+    fn parse_property(&self, pos: &mut usize, limit: usize) -> Result<FbxProperty<'a>, FbxError> {
         let data = self.data;
         let type_byte = *take(data, pos, 1, limit)?
             .first()
@@ -2252,7 +2445,7 @@ impl FbxReader<'_> {
         pos: &mut usize,
         limit: usize,
         kind: u8,
-    ) -> Result<FbxProperty, FbxError> {
+    ) -> Result<FbxProperty<'a>, FbxError> {
         let data = self.data;
         let array_len = read_u32(take(data, pos, 4, limit)?, 0)?;
         let encoding = read_u32(take(data, pos, 4, limit)?, 0)?;
@@ -2275,12 +2468,13 @@ impl FbxReader<'_> {
             return Err(FbxError::LimitExceeded);
         }
         let payload = take(data, pos, data_len, limit)?;
-        match encoding {
+        let bytes = match encoding {
             0 => {
                 if data_len != output_len {
                     return Err(FbxError::InvalidFormat);
                 }
-                decode_array(kind, payload, elements)
+                validate_bool_array(kind, payload, elements)?;
+                FbxArrayBytes::Borrowed(payload)
             }
             1 => {
                 let raw =
@@ -2295,85 +2489,21 @@ impl FbxReader<'_> {
                 if raw.len() != output_len {
                     return Err(FbxError::Decompression);
                 }
-                decode_array(kind, &raw, elements)
+                validate_bool_array(kind, &raw, elements)?;
+                FbxArrayBytes::Owned(raw)
             }
-            other => Err(FbxError::UnsupportedEncoding(other)),
-        }
+            other => return Err(FbxError::UnsupportedEncoding(other)),
+        };
+        Ok(FbxProperty::Array {
+            kind,
+            elements,
+            bytes,
+        })
     }
 }
 
-fn decode_array(kind: u8, bytes: &[u8], elements: usize) -> Result<FbxProperty, FbxError> {
-    match kind {
-        b'f' => Ok(FbxProperty::ArrayF32(decode_f32(bytes, elements)?)),
-        b'd' => Ok(FbxProperty::ArrayF64(decode_f64(bytes, elements)?)),
-        b'l' => Ok(FbxProperty::ArrayI64(decode_i64_array(bytes, elements)?)),
-        b'i' => Ok(FbxProperty::ArrayI32(decode_i32_array(bytes, elements)?)),
-        b'b' => {
-            validate_bool_array(bytes, elements)?;
-            Ok(FbxProperty::ArrayBool)
-        }
-        other => Err(FbxError::UnsupportedProperty(other)),
-    }
-}
-
-fn decode_f32(bytes: &[u8], elements: usize) -> Result<Vec<f32>, FbxError> {
-    let mut out = Vec::new();
-    out.try_reserve(elements)
-        .map_err(|_| FbxError::AllocationFailed)?;
-    for chunk in bytes.chunks_exact(4) {
-        let raw: [u8; 4] = chunk.try_into().map_err(|_| FbxError::InvalidFormat)?;
-        out.push(f32::from_le_bytes(raw));
-    }
-    if out.len() != elements {
-        return Err(FbxError::InvalidFormat);
-    }
-    Ok(out)
-}
-
-fn decode_f64(bytes: &[u8], elements: usize) -> Result<Vec<f64>, FbxError> {
-    let mut out = Vec::new();
-    out.try_reserve(elements)
-        .map_err(|_| FbxError::AllocationFailed)?;
-    for chunk in bytes.chunks_exact(8) {
-        let raw: [u8; 8] = chunk.try_into().map_err(|_| FbxError::InvalidFormat)?;
-        out.push(f64::from_le_bytes(raw));
-    }
-    if out.len() != elements {
-        return Err(FbxError::InvalidFormat);
-    }
-    Ok(out)
-}
-
-fn decode_i32_array(bytes: &[u8], elements: usize) -> Result<Vec<i32>, FbxError> {
-    let mut out = Vec::new();
-    out.try_reserve(elements)
-        .map_err(|_| FbxError::AllocationFailed)?;
-    for chunk in bytes.chunks_exact(4) {
-        let raw: [u8; 4] = chunk.try_into().map_err(|_| FbxError::InvalidFormat)?;
-        out.push(i32::from_le_bytes(raw));
-    }
-    if out.len() != elements {
-        return Err(FbxError::InvalidFormat);
-    }
-    Ok(out)
-}
-
-fn decode_i64_array(bytes: &[u8], elements: usize) -> Result<Vec<i64>, FbxError> {
-    let mut out = Vec::new();
-    out.try_reserve(elements)
-        .map_err(|_| FbxError::AllocationFailed)?;
-    for chunk in bytes.chunks_exact(8) {
-        let raw: [u8; 8] = chunk.try_into().map_err(|_| FbxError::InvalidFormat)?;
-        out.push(i64::from_le_bytes(raw));
-    }
-    if out.len() != elements {
-        return Err(FbxError::InvalidFormat);
-    }
-    Ok(out)
-}
-
-fn validate_bool_array(bytes: &[u8], elements: usize) -> Result<(), FbxError> {
-    if bytes.len() != elements || bytes.iter().any(|byte| *byte > 1) {
+fn validate_bool_array(kind: u8, bytes: &[u8], elements: usize) -> Result<(), FbxError> {
+    if kind == b'b' && (bytes.len() != elements || bytes.iter().any(|byte| *byte > 1)) {
         return Err(FbxError::InvalidFormat);
     }
     Ok(())
@@ -2491,7 +2621,7 @@ struct PolygonSpan {
     count: usize,
 }
 
-fn required_string_child<'a>(node: &'a FbxNode, name: &str) -> Result<&'a str, FbxError> {
+fn required_string_child<'a>(node: &'a FbxNode<'_>, name: &str) -> Result<&'a str, FbxError> {
     let child = node.child(name).ok_or(FbxError::InvalidGeometry)?;
     let bytes = child
         .first_string_bytes()
@@ -2499,7 +2629,7 @@ fn required_string_child<'a>(node: &'a FbxNode, name: &str) -> Result<&'a str, F
     std::str::from_utf8(bytes).map_err(|_| FbxError::InvalidGeometry)
 }
 
-fn parse_mapping(node: &FbxNode) -> Result<LayerMapping, FbxError> {
+fn parse_mapping(node: &FbxNode<'_>) -> Result<LayerMapping, FbxError> {
     let value = required_string_child(node, "MappingInformationType")?;
     match value {
         "ByPolygonVertex" => Ok(LayerMapping::ByPolygonVertex),
@@ -2508,7 +2638,7 @@ fn parse_mapping(node: &FbxNode) -> Result<LayerMapping, FbxError> {
     }
 }
 
-fn parse_reference(node: &FbxNode) -> Result<LayerReference, FbxError> {
+fn parse_reference(node: &FbxNode<'_>) -> Result<LayerReference, FbxError> {
     let value = required_string_child(node, "ReferenceInformationType")?;
     match value {
         "Direct" => Ok(LayerReference::Direct),
@@ -2517,7 +2647,7 @@ fn parse_reference(node: &FbxNode) -> Result<LayerReference, FbxError> {
     }
 }
 
-fn index_array_child<'a>(node: &'a FbxNode, names: &[&str]) -> Result<&'a [i32], FbxError> {
+fn index_array_child<'a>(node: &'a FbxNode<'_>, names: &[&str]) -> Result<FbxArray<'a>, FbxError> {
     for name in names {
         if let Some(child) = node.child(name) {
             return child.first_i32_array().ok_or(FbxError::InvalidGeometry);
@@ -2556,7 +2686,7 @@ fn layer_units(mapping: LayerMapping, control_count: usize, total_corners: usize
 }
 
 fn extract_uv_layer(
-    geometry: &FbxNode,
+    geometry: &FbxNode<'_>,
     control_count: usize,
     corner_points: &[u32],
 ) -> Result<Option<Vec<[f32; 2]>>, FbxError> {
@@ -2568,13 +2698,7 @@ fn extract_uv_layer(
     if values.len() % 2 != 0 {
         return Err(FbxError::InvalidGeometry);
     }
-    let mut converted = Vec::new();
-    converted
-        .try_reserve(values.len())
-        .map_err(|_| FbxError::AllocationFailed)?;
-    for &value in values {
-        converted.push(finite_f32(value)?);
-    }
+    values.validate_finite_f32()?;
     let value_count = values.len() / 2;
     let mapping = parse_mapping(layer)?;
     let reference = parse_reference(layer)?;
@@ -2592,9 +2716,7 @@ fn extract_uv_layer(
             if indices.len() != units {
                 return Err(FbxError::InvalidGeometry);
             }
-            for &raw in indices {
-                checked_index(raw, value_count)?;
-            }
+            indices.validate_index_range(value_count)?;
             Some(indices)
         }
     };
@@ -2605,8 +2727,7 @@ fn extract_uv_layer(
     for corner in 0..total_corners {
         let unit = mapping_unit(mapping, corner, corner_points)?;
         let value_index = if let Some(list) = indices {
-            let raw = list.get(unit).copied().ok_or(FbxError::InvalidGeometry)?;
-            checked_index(raw, value_count)?
+            checked_index(list.i32_at(unit)?, value_count)?
         } else {
             if unit >= value_count {
                 return Err(FbxError::InvalidGeometry);
@@ -2616,20 +2737,14 @@ fn extract_uv_layer(
         let base = value_index
             .checked_mul(2)
             .ok_or(FbxError::InvalidGeometry)?;
-        let u = converted
-            .get(base)
-            .copied()
-            .ok_or(FbxError::InvalidGeometry)?;
-        let v = converted
-            .get(base + 1)
-            .copied()
-            .ok_or(FbxError::InvalidGeometry)?;
+        let u = values.finite_f32_at(base)?;
+        let v = values.finite_f32_at(base + 1)?;
         result.push([u, v]);
     }
     Ok(Some(result))
 }
 
-fn normal_values(layer: &FbxNode) -> Result<&[f64], FbxError> {
+fn normal_values<'a>(layer: &'a FbxNode<'_>) -> Result<FbxArray<'a>, FbxError> {
     for name in ["Normal", "Normals"] {
         if let Some(child) = layer.child(name) {
             return child.first_f64_array().ok_or(FbxError::InvalidGeometry);
@@ -2639,7 +2754,7 @@ fn normal_values(layer: &FbxNode) -> Result<&[f64], FbxError> {
 }
 
 fn extract_normal_layer(
-    geometry: &FbxNode,
+    geometry: &FbxNode<'_>,
     control_count: usize,
     corner_points: &[u32],
 ) -> Result<Option<Vec<[f32; 3]>>, FbxError> {
@@ -2650,13 +2765,7 @@ fn extract_normal_layer(
     if values.len() % 3 != 0 {
         return Err(FbxError::InvalidGeometry);
     }
-    let mut converted = Vec::new();
-    converted
-        .try_reserve(values.len())
-        .map_err(|_| FbxError::AllocationFailed)?;
-    for &value in values {
-        converted.push(finite_f32(value)?);
-    }
+    values.validate_finite_f32()?;
     let value_count = values.len() / 3;
     let mapping = parse_mapping(layer)?;
     let reference = parse_reference(layer)?;
@@ -2674,9 +2783,7 @@ fn extract_normal_layer(
             if indices.len() != units {
                 return Err(FbxError::InvalidGeometry);
             }
-            for &raw in indices {
-                checked_index(raw, value_count)?;
-            }
+            indices.validate_index_range(value_count)?;
             Some(indices)
         }
     };
@@ -2687,8 +2794,7 @@ fn extract_normal_layer(
     for corner in 0..total_corners {
         let unit = mapping_unit(mapping, corner, corner_points)?;
         let value_index = if let Some(list) = indices {
-            let raw = list.get(unit).copied().ok_or(FbxError::InvalidGeometry)?;
-            checked_index(raw, value_count)?
+            checked_index(list.i32_at(unit)?, value_count)?
         } else {
             if unit >= value_count {
                 return Err(FbxError::InvalidGeometry);
@@ -2698,25 +2804,16 @@ fn extract_normal_layer(
         let base = value_index
             .checked_mul(3)
             .ok_or(FbxError::InvalidGeometry)?;
-        let x = converted
-            .get(base)
-            .copied()
-            .ok_or(FbxError::InvalidGeometry)?;
-        let y = converted
-            .get(base + 1)
-            .copied()
-            .ok_or(FbxError::InvalidGeometry)?;
-        let z = converted
-            .get(base + 2)
-            .copied()
-            .ok_or(FbxError::InvalidGeometry)?;
+        let x = values.finite_f32_at(base)?;
+        let y = values.finite_f32_at(base + 1)?;
+        let z = values.finite_f32_at(base + 2)?;
         result.push([x, y, z]);
     }
     Ok(Some(result))
 }
 
 fn parse_polygons(
-    raw_indices: &[i32],
+    raw_indices: FbxArray<'_>,
     control_count: usize,
 ) -> Result<(Vec<u32>, Vec<PolygonSpan>, usize), FbxError> {
     let max_corners = raw_indices.len().min(MAX_MESH_VERTICES);
@@ -2730,7 +2827,8 @@ fn parse_polygons(
         .map_err(|_| FbxError::AllocationFailed)?;
     let mut polygon_start = 0_usize;
     let mut total_indices = 0_usize;
-    for &raw in raw_indices {
+    for index in 0..raw_indices.len() {
+        let raw = raw_indices.i32_at(index)?;
         let terminates = raw < 0;
         let control = if terminates {
             -i64::from(raw) - 1
@@ -2789,7 +2887,7 @@ fn validate_polygon(corner_points: &[u32], start: usize, count: usize) -> Result
     Ok(())
 }
 
-fn convert_control_points(geometry: &FbxNode) -> Result<(Vec<[f32; 3]>, usize), FbxError> {
+fn convert_control_points(geometry: &FbxNode<'_>) -> Result<(Vec<[f32; 3]>, usize), FbxError> {
     let vertices_node = geometry
         .child("Vertices")
         .ok_or(FbxError::InvalidGeometry)?;
@@ -2804,11 +2902,11 @@ fn convert_control_points(geometry: &FbxNode) -> Result<(Vec<[f32; 3]>, usize), 
     points
         .try_reserve(control_count)
         .map_err(|_| FbxError::AllocationFailed)?;
-    for chunk in values.chunks_exact(3) {
-        let first = *chunk.first().ok_or(FbxError::InvalidGeometry)?;
-        let x = finite_f32(first)?;
-        let y = finite_f32(*chunk.get(1).ok_or(FbxError::InvalidGeometry)?)?;
-        let z = finite_f32(*chunk.get(2).ok_or(FbxError::InvalidGeometry)?)?;
+    for index in 0..control_count {
+        let base = index * 3;
+        let x = values.finite_f32_at(base)?;
+        let y = values.finite_f32_at(base + 1)?;
+        let z = values.finite_f32_at(base + 2)?;
         points.push([x, y, z]);
     }
     Ok((points, control_count))
@@ -2832,7 +2930,7 @@ fn validate_control_point_indices(
 }
 
 fn build_mesh(
-    geometry: &FbxNode,
+    geometry: &FbxNode<'_>,
     options: MeshImportOptions,
 ) -> Result<(MeshAsset, Vec<u32>), FbxError> {
     let (control_points, control_count) = convert_control_points(geometry)?;
@@ -2883,21 +2981,15 @@ fn build_mesh(
     let mesh = MeshAsset::new(vertices, indices).map_err(FbxError::Asset)?;
     let identity_import = options.is_identity();
     let mesh = match normals {
-        Some(values) => {
+        Some(mut values) => {
             if identity_import {
                 crate::assets::validate_normals(&values, mesh.vertices.len())
                     .map_err(FbxError::Asset)?;
-                let mut normalized = Vec::new();
-                normalized
-                    .try_reserve(values.len())
-                    .map_err(|_| FbxError::AllocationFailed)?;
-                for normal in values {
-                    normalized.push(
-                        crate::assets::normalize_direction(normal)
-                            .map_err(|error| FbxError::Asset(AssetError::Ga(error)))?,
-                    );
+                for normal in &mut values {
+                    *normal = crate::assets::normalize_direction(*normal)
+                        .map_err(|error| FbxError::Asset(AssetError::Ga(error)))?;
                 }
-                mesh.with_normals(normalized).map_err(FbxError::Asset)?
+                mesh.with_normals(values).map_err(FbxError::Asset)?
             } else {
                 let mesh = mesh.with_normals(values).map_err(FbxError::Asset)?;
                 mesh.converted(options).map_err(FbxError::Asset)?
@@ -2915,11 +3007,11 @@ fn build_mesh(
     Ok((mesh, corner_points))
 }
 
-fn first_integer(node: &FbxNode) -> Option<i64> {
+fn first_integer(node: &FbxNode<'_>) -> Option<i64> {
     node.properties.iter().find_map(FbxProperty::as_i64)
 }
 
-fn mesh_geometry_parts(node: &FbxNode) -> Option<(Option<i64>, Option<&[u8]>)> {
+fn mesh_geometry_parts<'a>(node: &'a FbxNode<'_>) -> Option<(Option<i64>, Option<&'a [u8]>)> {
     let mut subtype_index = None;
     for (index, property) in node.properties.iter().enumerate() {
         if property.as_string_bytes().is_some() {
@@ -3050,7 +3142,7 @@ impl Default for ModelTransform {
     }
 }
 
-fn vec3_f64(values: &[f64]) -> Result<[f32; 3], FbxError> {
+fn vec3_f64_slice(values: &[f64]) -> Result<[f32; 3], FbxError> {
     if values.len() != 3 {
         return Err(FbxError::InvalidFormat);
     }
@@ -3060,30 +3152,33 @@ fn vec3_f64(values: &[f64]) -> Result<[f32; 3], FbxError> {
     Ok([finite_f32(x)?, finite_f32(y)?, finite_f32(z)?])
 }
 
-fn vec3_f32(values: &[f32]) -> Result<[f32; 3], FbxError> {
-    if values.len() != 3 {
-        return Err(FbxError::InvalidFormat);
-    }
-    let x = *values.first().ok_or(FbxError::InvalidFormat)?;
-    let y = *values.get(1).ok_or(FbxError::InvalidFormat)?;
-    let z = *values.get(2).ok_or(FbxError::InvalidFormat)?;
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        return Err(FbxError::NonFinite);
-    }
-    Ok([x, y, z])
-}
-
-fn direct_child_vec3(model: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
+fn direct_child_vec3(model: &FbxNode<'_>, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
     let Some(child) = model.child(name) else {
         return Ok(None);
     };
     let properties = &child.properties;
     if let [property] = properties.as_slice() {
-        return match property {
-            FbxProperty::ArrayF64(values) => Ok(Some(vec3_f64(values)?)),
-            FbxProperty::ArrayF32(values) => Ok(Some(vec3_f32(values)?)),
-            _ => Err(FbxError::InvalidFormat),
-        };
+        if let Some(values) = FbxArray::from_property(property, b'd') {
+            if values.len() != 3 {
+                return Err(FbxError::InvalidFormat);
+            }
+            return Ok(Some([
+                values.finite_f32_at(0)?,
+                values.finite_f32_at(1)?,
+                values.finite_f32_at(2)?,
+            ]));
+        }
+        if let Some(values) = FbxArray::from_property(property, b'f') {
+            if values.len() != 3 {
+                return Err(FbxError::InvalidFormat);
+            }
+            let out = [values.f32_at(0)?, values.f32_at(1)?, values.f32_at(2)?];
+            if !out.iter().all(|value| value.is_finite()) {
+                return Err(FbxError::NonFinite);
+            }
+            return Ok(Some(out));
+        }
+        return Err(FbxError::InvalidFormat);
     }
     if properties.len() == 3 {
         let mut values = [0.0_f32; 3];
@@ -3096,7 +3191,7 @@ fn direct_child_vec3(model: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, Fb
     Err(FbxError::InvalidFormat)
 }
 
-fn property70_record<'a>(node: &'a FbxNode, name: &str) -> Option<&'a FbxNode> {
+fn property70_record<'a, 'b>(node: &'a FbxNode<'b>, name: &str) -> Option<&'a FbxNode<'b>> {
     for container_name in ["Properties70", "Properties60"] {
         let Some(container) = node.child(container_name) else {
             continue;
@@ -3116,7 +3211,7 @@ fn property70_record<'a>(node: &'a FbxNode, name: &str) -> Option<&'a FbxNode> {
     None
 }
 
-fn property70_vec3(node: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
+fn property70_vec3(node: &FbxNode<'_>, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
     let Some(record) = property70_record(node, name) else {
         return Ok(None);
     };
@@ -3126,10 +3221,10 @@ fn property70_vec3(node: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, FbxEr
             push_checked(&mut numbers, value)?;
         }
     }
-    Ok(Some(vec3_f64(&numbers)?))
+    Ok(Some(vec3_f64_slice(&numbers)?))
 }
 
-fn node_string_property(node: &FbxNode, names: &[&str]) -> Result<Option<String>, FbxError> {
+fn node_string_property(node: &FbxNode<'_>, names: &[&str]) -> Result<Option<String>, FbxError> {
     for name in names {
         if let Some(child) = node.child(name) {
             if let Some(raw) = child.first_string_bytes() {
@@ -3155,14 +3250,14 @@ fn node_string_property(node: &FbxNode, names: &[&str]) -> Result<Option<String>
     Ok(None)
 }
 
-fn model_vec3(model: &FbxNode, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
+fn model_vec3(model: &FbxNode<'_>, name: &str) -> Result<Option<[f32; 3]>, FbxError> {
     if let Some(values) = direct_child_vec3(model, name)? {
         return Ok(Some(values));
     }
     property70_vec3(model, name)
 }
 
-fn parse_model_transform(model: &FbxNode) -> Result<ModelTransform, FbxError> {
+fn parse_model_transform(model: &FbxNode<'_>) -> Result<ModelTransform, FbxError> {
     let mut transform = ModelTransform::default();
     if let Some(values) = model_vec3(model, "Lcl Translation")? {
         transform.translation = values;
@@ -3176,7 +3271,9 @@ fn parse_model_transform(model: &FbxNode) -> Result<ModelTransform, FbxError> {
     Ok(transform)
 }
 
-fn single_numeric_property(properties: &[FbxProperty]) -> Result<&FbxProperty, FbxError> {
+fn single_numeric_property<'a>(
+    properties: &'a [FbxProperty<'a>],
+) -> Result<&'a FbxProperty<'a>, FbxError> {
     let mut found = None;
     for property in properties {
         if property.as_f64().is_some() {
@@ -3217,7 +3314,7 @@ fn property_i64(property: &FbxProperty) -> Result<i64, FbxError> {
     }
 }
 
-fn p_record_i64(node: &FbxNode, name: &str) -> Result<Option<i64>, FbxError> {
+fn p_record_i64(node: &FbxNode<'_>, name: &str) -> Result<Option<i64>, FbxError> {
     let Some(record) = property70_record(node, name) else {
         return Ok(None);
     };
@@ -3225,7 +3322,7 @@ fn p_record_i64(node: &FbxNode, name: &str) -> Result<Option<i64>, FbxError> {
     Ok(Some(property_i64(property)?))
 }
 
-fn p_record_f32(node: &FbxNode, name: &str) -> Result<Option<f32>, FbxError> {
+fn p_record_f32(node: &FbxNode<'_>, name: &str) -> Result<Option<f32>, FbxError> {
     let Some(record) = property70_record(node, name) else {
         return Ok(None);
     };
@@ -3276,7 +3373,7 @@ fn parse_rotation_order(properties: &[FbxProperty]) -> Result<FbxRotationOrder, 
     rotation_order_from_name(text).ok_or(FbxError::InvalidFormat)
 }
 
-fn model_rotation_order(node: &FbxNode) -> Result<Option<FbxRotationOrder>, FbxError> {
+fn model_rotation_order(node: &FbxNode<'_>) -> Result<Option<FbxRotationOrder>, FbxError> {
     if let Some(child) = node.child("RotationOrder") {
         return Ok(Some(parse_rotation_order(&child.properties)?));
     }
@@ -3286,7 +3383,7 @@ fn model_rotation_order(node: &FbxNode) -> Result<Option<FbxRotationOrder>, FbxE
     Ok(None)
 }
 
-fn model_inheritance_type(node: &FbxNode) -> Result<Option<i64>, FbxError> {
+fn model_inheritance_type(node: &FbxNode<'_>) -> Result<Option<i64>, FbxError> {
     if let Some(child) = node.child("InheritType") {
         let property = single_numeric_property(&child.properties)?;
         return Ok(Some(property_i64(property)?));
@@ -3294,7 +3391,7 @@ fn model_inheritance_type(node: &FbxNode) -> Result<Option<i64>, FbxError> {
     p_record_i64(node, "InheritType")
 }
 
-fn parse_fbx_transform(model: &FbxNode) -> Result<FbxTransform, FbxError> {
+fn parse_fbx_transform(model: &FbxNode<'_>) -> Result<FbxTransform, FbxError> {
     let mut transform = FbxTransform::default();
     if let Some(values) = model_vec3(model, "Lcl Translation")? {
         transform.translation = values;
@@ -3346,7 +3443,7 @@ fn parse_fbx_transform(model: &FbxNode) -> Result<FbxTransform, FbxError> {
     Ok(transform)
 }
 
-fn parse_unit_scale_setting(node: &FbxNode, name: &str) -> Result<Option<f32>, FbxError> {
+fn parse_unit_scale_setting(node: &FbxNode<'_>, name: &str) -> Result<Option<f32>, FbxError> {
     let Some(value) = p_record_f32(node, name)? else {
         return Ok(None);
     };
@@ -3357,7 +3454,7 @@ fn parse_unit_scale_setting(node: &FbxNode, name: &str) -> Result<Option<f32>, F
 }
 
 fn setting_i64_with_fallback(
-    node: &FbxNode,
+    node: &FbxNode<'_>,
     primary: &str,
     fallback: &str,
 ) -> Result<Option<i64>, FbxError> {
@@ -3368,7 +3465,7 @@ fn setting_i64_with_fallback(
 }
 
 fn parse_axis_setting(
-    node: &FbxNode,
+    node: &FbxNode<'_>,
     primary: &str,
     fallback: &str,
     default: u8,
@@ -3382,7 +3479,7 @@ fn parse_axis_setting(
     u8::try_from(raw).map_err(|_| FbxError::InvalidAxis(raw))
 }
 
-fn parse_sign_setting(node: &FbxNode, primary: &str, fallback: &str) -> Result<i8, FbxError> {
+fn parse_sign_setting(node: &FbxNode<'_>, primary: &str, fallback: &str) -> Result<i8, FbxError> {
     let Some(raw) = setting_i64_with_fallback(node, primary, fallback)? else {
         return Ok(1);
     };
@@ -3423,7 +3520,7 @@ fn parse_fbx_global_settings_from_roots(roots: &[FbxNode]) -> Result<FbxGlobalSe
     Ok(settings)
 }
 
-fn model_name_and_subtype(node: &FbxNode) -> Result<(&[u8], &[u8]), FbxError> {
+fn model_name_and_subtype<'a>(node: &'a FbxNode<'_>) -> Result<(&'a [u8], &'a [u8]), FbxError> {
     let mut previous = None;
     let mut last = None;
     for property in &node.properties {
@@ -3539,12 +3636,14 @@ fn parse_connections(roots: &[FbxNode]) -> Result<BTreeMap<i64, i64>, FbxError> 
 }
 
 struct MeshGeometryRef<'a> {
-    node: &'a FbxNode,
+    node: &'a FbxNode<'a>,
     id: Option<i64>,
     name: Option<&'a [u8]>,
 }
 
-fn find_mesh_geometries(objects: &FbxNode) -> Result<Vec<MeshGeometryRef<'_>>, FbxError> {
+fn find_mesh_geometries<'a>(
+    objects: &'a FbxNode<'a>,
+) -> Result<Vec<MeshGeometryRef<'a>>, FbxError> {
     let mut geometries = Vec::new();
     for child in &objects.children {
         if child.name != "Geometry" {
@@ -3601,7 +3700,7 @@ struct MaterialObjects {
     videos: Vec<MaterialVideoObject>,
 }
 
-fn content_blob(video: &FbxNode) -> Option<FbxBlobRef> {
+fn content_blob(video: &FbxNode<'_>) -> Option<FbxBlobRef> {
     for child in &video.children {
         if child.name == "Content" {
             if let Some(blob) = child.first_raw_blob() {
@@ -3612,7 +3711,7 @@ fn content_blob(video: &FbxNode) -> Option<FbxBlobRef> {
     None
 }
 
-fn collect_material_objects(objects: &FbxNode) -> Result<MaterialObjects, FbxError> {
+fn collect_material_objects(objects: &FbxNode<'_>) -> Result<MaterialObjects, FbxError> {
     let mut materials = Vec::new();
     let mut material_ids = Vec::new();
     let mut textures = Vec::new();
@@ -3749,7 +3848,7 @@ fn parse_material_connections(roots: &[FbxNode]) -> Result<MaterialConnectionDat
     Ok(data)
 }
 
-fn parse_fbx_roots(data: &[u8]) -> Result<Vec<FbxNode>, FbxError> {
+fn parse_fbx_roots(data: &[u8]) -> Result<Vec<FbxNode<'_>>, FbxError> {
     if data.len() > MAX_FBX_FILE_BYTES {
         return Err(FbxError::LimitExceeded);
     }
@@ -3791,8 +3890,8 @@ fn parse_fbx_roots(data: &[u8]) -> Result<Vec<FbxNode>, FbxError> {
 /// original input buffer passed to [`parse_fbx_document`], so [`blob_bytes`]
 /// must be called with that same buffer.
 #[derive(Debug)]
-pub struct FbxDocument {
-    roots: Vec<FbxNode>,
+pub struct FbxDocument<'a> {
+    roots: Vec<FbxNode<'a>>,
 }
 
 /// Parse binary FBX `data` into a reusable [`FbxDocument`].
@@ -3802,10 +3901,33 @@ pub struct FbxDocument {
 /// [`FbxError::UnsupportedVersion`], [`FbxError::Truncated`],
 /// [`FbxError::InvalidFormat`], [`FbxError::LimitExceeded`], ...), then returns
 /// the parsed node tree for use with `parse_fbx_*_from_document`.
-pub fn parse_fbx_document(data: &[u8]) -> Result<FbxDocument, FbxError> {
+pub fn parse_fbx_document(data: &[u8]) -> Result<FbxDocument<'_>, FbxError> {
     Ok(FbxDocument {
         roots: parse_fbx_roots(data)?,
     })
+}
+
+impl FbxDocument<'_> {
+    /// Total heap bytes held by decoded array properties in this document.
+    ///
+    /// Diagnostic only: borrowed raw arrays contribute zero (they alias the
+    /// caller's input buffer), while inflated/owned arrays contribute their
+    /// allocated capacity.
+    #[cfg(test)]
+    fn retained_array_bytes(&self) -> usize {
+        fn visit(node: &FbxNode<'_>) -> usize {
+            let mut bytes: usize = node
+                .properties
+                .iter()
+                .map(FbxProperty::array_payload_bytes)
+                .sum();
+            for child in &node.children {
+                bytes += visit(child);
+            }
+            bytes
+        }
+        self.roots.iter().map(visit).sum()
+    }
 }
 
 fn parse_fbx_materials_from_roots(roots: &[FbxNode]) -> Result<Vec<FbxMaterial>, FbxError> {
@@ -4206,7 +4328,7 @@ fn map_skinning_type(value: FbxEnumValue) -> Result<FbxSkinningType, FbxError> {
     }
 }
 
-fn parse_skinning_type_node(node: &FbxNode) -> Result<FbxSkinningType, FbxError> {
+fn parse_skinning_type_node(node: &FbxNode<'_>) -> Result<FbxSkinningType, FbxError> {
     if let Some(child) = node.child("SkinningType") {
         return match parse_enum_properties(&child.properties)? {
             Some(value) => map_skinning_type(value),
@@ -4232,7 +4354,7 @@ fn map_link_mode(value: FbxEnumValue) -> Result<FbxLinkMode, FbxError> {
     }
 }
 
-fn parse_link_mode_node(node: &FbxNode) -> Result<FbxLinkMode, FbxError> {
+fn parse_link_mode_node(node: &FbxNode<'_>) -> Result<FbxLinkMode, FbxError> {
     if let Some(child) = node.child("Mode") {
         return match parse_enum_properties(&child.properties)? {
             Some(value) => map_link_mode(value),
@@ -4248,7 +4370,7 @@ fn parse_link_mode_node(node: &FbxNode) -> Result<FbxLinkMode, FbxError> {
     Ok(FbxLinkMode::default())
 }
 
-fn parse_cluster_matrix_node(node: &FbxNode) -> Result<[f32; 16], FbxError> {
+fn parse_cluster_matrix_node(node: &FbxNode<'_>) -> Result<[f32; 16], FbxError> {
     let values = node
         .first_f64_array()
         .ok_or(FbxError::InvalidClusterTransform)?;
@@ -4256,13 +4378,13 @@ fn parse_cluster_matrix_node(node: &FbxNode) -> Result<[f32; 16], FbxError> {
         return Err(FbxError::InvalidClusterTransform);
     }
     let mut matrix = [0.0_f32; 16];
-    for (slot, &value) in matrix.iter_mut().zip(values) {
-        *slot = finite_f32(value)?;
+    for (index, slot) in matrix.iter_mut().enumerate() {
+        *slot = finite_f32(values.f64_at(index)?)?;
     }
     Ok(matrix)
 }
 
-fn parse_cluster_weights(node: &FbxNode) -> Result<(Vec<u32>, Vec<f32>), FbxError> {
+fn parse_cluster_weights(node: &FbxNode<'_>) -> Result<(Vec<u32>, Vec<f32>), FbxError> {
     let Some(indexes_node) = node.child("Indexes") else {
         if node.child("Weights").is_none() {
             // Both nodes absent: an empty cluster (e.g. Blender's root binding
@@ -4293,15 +4415,16 @@ fn parse_cluster_weights(node: &FbxNode) -> Result<(Vec<u32>, Vec<f32>), FbxErro
         .try_reserve(raw_weights.len())
         .map_err(|_| FbxError::AllocationFailed)?;
     let mut seen = BTreeSet::new();
-    for &raw in raw_indexes {
+    for entry in 0..raw_indexes.len() {
+        let raw = raw_indexes.i32_at(entry)?;
         let index = u32::try_from(raw).map_err(|_| FbxError::ClusterIndexOutOfRange)?;
         if !seen.insert(index) {
             return Err(FbxError::DuplicateClusterIndex);
         }
         indexes.push(index);
     }
-    for &raw in raw_weights {
-        let weight = finite_f32(raw)?;
+    for entry in 0..raw_weights.len() {
+        let weight = finite_f32(raw_weights.f64_at(entry)?)?;
         if weight < 0.0 {
             return Err(FbxError::InvalidCluster);
         }
@@ -4328,7 +4451,7 @@ struct ClusterObject {
     link_model_id: Option<i64>,
 }
 
-fn parse_cluster_object(id: i64, node: &FbxNode) -> Result<ClusterObject, FbxError> {
+fn parse_cluster_object(id: i64, node: &FbxNode<'_>) -> Result<ClusterObject, FbxError> {
     let (indexes, weights) = parse_cluster_weights(node)?;
     let transform_node = node
         .child("Transform")
@@ -4356,15 +4479,41 @@ fn parse_cluster_object(id: i64, node: &FbxNode) -> Result<ClusterObject, FbxErr
     })
 }
 
-fn node_subtype(node: &FbxNode) -> Option<&[u8]> {
+fn node_subtype<'a>(node: &'a FbxNode<'_>) -> Option<&'a [u8]> {
     node.properties
         .iter()
         .rev()
         .find_map(FbxProperty::as_string_bytes)
 }
 
+/// Extract the sanitized object name from a `Deformer`/`Geometry` node whose
+/// last string property is its subtype (`\"Mesh\"`, `\"BlendShape\"`,
+/// `\"Shape\"`, …). Returns an empty string when no name is present.
+fn deformer_name(node: &FbxNode<'_>) -> String {
+    let subtype_index = node
+        .properties
+        .iter()
+        .rposition(|property| property.as_string_bytes().is_some());
+    let Some(subtype_index) = subtype_index else {
+        return String::new();
+    };
+    let raw = node.properties.get(..subtype_index).and_then(|properties| {
+        properties
+            .iter()
+            .rev()
+            .find_map(FbxProperty::as_string_bytes)
+    });
+    match raw {
+        Some(bytes) => sanitize_optional_name(bytes)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
 struct SkinningObjects<'a> {
-    geometry_nodes: BTreeMap<i64, &'a FbxNode>,
+    geometry_nodes: BTreeMap<i64, &'a FbxNode<'a>>,
     model_ids: BTreeSet<i64>,
     object_ids: BTreeSet<i64>,
     skin_by_id: BTreeMap<i64, usize>,
@@ -4373,7 +4522,10 @@ struct SkinningObjects<'a> {
     clusters: Vec<ClusterObject>,
 }
 
-fn collect_deformer<'a>(node: &'a FbxNode, data: &mut SkinningObjects<'a>) -> Result<(), FbxError> {
+fn collect_deformer<'a>(
+    node: &'a FbxNode<'a>,
+    data: &mut SkinningObjects<'a>,
+) -> Result<(), FbxError> {
     let Some(subtype) = node_subtype(node) else {
         return Ok(());
     };
@@ -4412,7 +4564,7 @@ fn collect_deformer<'a>(node: &'a FbxNode, data: &mut SkinningObjects<'a>) -> Re
     Ok(())
 }
 
-fn collect_skinning_objects(objects: &FbxNode) -> Result<SkinningObjects<'_>, FbxError> {
+fn collect_skinning_objects<'a>(objects: &'a FbxNode<'a>) -> Result<SkinningObjects<'a>, FbxError> {
     let mut data = SkinningObjects {
         geometry_nodes: BTreeMap::new(),
         model_ids: BTreeSet::new(),
@@ -4546,7 +4698,7 @@ fn parse_skinning_connections(
     Ok(())
 }
 
-fn geometry_control_point_count(node: &FbxNode) -> Result<usize, FbxError> {
+fn geometry_control_point_count(node: &FbxNode<'_>) -> Result<usize, FbxError> {
     let vertices = node.child("Vertices").ok_or(FbxError::InvalidGeometry)?;
     let values = vertices
         .first_f64_array()
@@ -4678,6 +4830,661 @@ pub fn parse_fbx_skinning_from_document(document: &FbxDocument) -> Result<Vec<Fb
 /// return typed [`FbxError`] variants.
 pub fn parse_fbx_skinning(data: &[u8]) -> Result<Vec<FbxSkin>, FbxError> {
     parse_fbx_skinning_from_document(&parse_fbx_document(data)?)
+}
+
+// ---------------------------------------------------------------------------
+// FBX BlendShape / Morph targets (T-062f)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of `BlendShape` deformer objects extracted from one file.
+pub const MAX_FBX_BLEND_SHAPES: usize = 64;
+/// Maximum number of `BlendShapeChannel` deformer objects extracted from one file.
+pub const MAX_FBX_BLEND_SHAPE_CHANNELS: usize = 256;
+/// Maximum number of target `Geometry (Shape)` objects attached to one channel.
+pub const MAX_FBX_BLEND_SHAPE_TARGETS: usize = 256;
+
+/// One target shape (FBX `Geometry` with subtype `"Shape"`) of a blend shape
+/// channel: sparse or dense vertex/normal deltas keyed to control points of the
+/// owning base geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxBlendShapeTarget {
+    /// Id of the `Geometry (Shape)` object.
+    pub geometry_id: i64,
+    /// Alias for [`Self::geometry_id`].
+    pub shape_geometry_id: i64,
+    /// Sanitized object name (empty when absent).
+    pub name: String,
+    /// Control point indices affected by this target. Empty means the target is
+    /// dense and covers every control point of the base geometry in order.
+    pub indexes: Vec<u32>,
+    /// Position deltas (`[x, y, z]` per affected control point).
+    pub vertices: Vec<[f32; 3]>,
+    /// Alias for [`Self::vertices`].
+    pub vertex_deltas: Vec<[f32; 3]>,
+    /// Alias for [`Self::vertices`].
+    pub positions: Vec<[f32; 3]>,
+    /// Alias for [`Self::vertices`].
+    pub position_deltas: Vec<[f32; 3]>,
+    /// Optional normal deltas (`[x, y, z]` per affected control point).
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// Alias for [`Self::normals`].
+    pub normal_deltas: Option<Vec<[f32; 3]>>,
+}
+
+/// One FBX `Deformer (BlendShapeChannel)`: deformation percentage, full
+/// (key) weights, and its target shapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxBlendShapeChannel {
+    /// `Deformer` object id.
+    pub id: i64,
+    /// Sanitized object name (empty when absent).
+    pub name: String,
+    /// `DeformPercent` value (finite, as parsed).
+    pub deform_percent: f32,
+    /// `FullWeights` array (finite values, as parsed).
+    pub full_weights: Vec<f32>,
+    /// Target shapes attached to this channel.
+    pub target_shapes: Vec<FbxBlendShapeTarget>,
+    /// Alias for [`Self::target_shapes`].
+    pub targets: Vec<FbxBlendShapeTarget>,
+    /// Alias for [`Self::target_shapes`].
+    pub shapes: Vec<FbxBlendShapeTarget>,
+    /// Alias for [`Self::target_shapes`].
+    pub geometry_shapes: Vec<FbxBlendShapeTarget>,
+    /// Alias for [`Self::target_shapes`].
+    pub morph_targets: Vec<FbxBlendShapeTarget>,
+}
+
+/// One FBX `Deformer (BlendShape)` owning channels and bound to a base geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FbxBlendShape {
+    /// `Deformer` object id.
+    pub id: i64,
+    /// Sanitized object name (empty when absent).
+    pub name: String,
+    /// Id of the base `Geometry` this blend shape deforms, when connected.
+    pub geometry_id: Option<i64>,
+    /// Alias for [`Self::geometry_id`].
+    pub base_geometry_id: Option<i64>,
+    /// Channels attached to this blend shape.
+    pub channels: Vec<FbxBlendShapeChannel>,
+    /// Alias for [`Self::channels`].
+    pub blend_shape_channels: Vec<FbxBlendShapeChannel>,
+}
+
+// Type aliases for alternate naming used by callers/tests.
+/// Alias for `FbxBlendShape` (morph target set).
+pub type FbxMorph = FbxBlendShape;
+/// Alias for `FbxBlendShapeChannel`.
+pub type FbxMorphChannel = FbxBlendShapeChannel;
+/// Alias for `FbxBlendShapeChannel`.
+pub type FbxBlendChannel = FbxBlendShapeChannel;
+/// Alias for `FbxBlendShapeTarget`.
+pub type FbxMorphTarget = FbxBlendShapeTarget;
+/// Alias for `FbxBlendShapeTarget`.
+pub type FbxShape = FbxBlendShapeTarget;
+/// Alias for `FbxBlendShapeTarget`.
+pub type FbxGeometryShape = FbxBlendShapeTarget;
+/// Alias for `FbxBlendShapeTarget`.
+pub type FbxTargetShape = FbxBlendShapeTarget;
+
+struct BlendShapeObject {
+    id: i64,
+    name: String,
+    base_geometry_id: Option<i64>,
+}
+
+struct BlendShapeChannelObject {
+    id: i64,
+    name: String,
+    deform_percent: f32,
+    full_weights: Vec<f32>,
+    blend_shape_id: Option<i64>,
+    target_geometry_ids: Vec<i64>,
+}
+
+struct BlendShapeObjects<'a> {
+    geometry_nodes: BTreeMap<i64, &'a FbxNode<'a>>,
+    object_ids: BTreeSet<i64>,
+    blend_shapes: Vec<BlendShapeObject>,
+    blend_shape_by_id: BTreeMap<i64, usize>,
+    channels: Vec<BlendShapeChannelObject>,
+    channel_by_id: BTreeMap<i64, usize>,
+}
+
+fn parse_blend_shape_deform_percent(node: &FbxNode<'_>) -> Result<f32, FbxError> {
+    if let Some(child) = node.child("DeformPercent") {
+        if let Some(array) = child.first_f64_array() {
+            if !array.is_empty() {
+                return finite_f32(array.f64_at(0)?);
+            }
+        }
+        for property in &child.properties {
+            if let Some(value) = property.as_f64() {
+                return finite_f32(value);
+            }
+        }
+    }
+    if let Some(record) = property70_record(node, "DeformPercent") {
+        let property = single_numeric_property(&record.properties)?;
+        let value = property.as_f64().ok_or(FbxError::InvalidFormat)?;
+        return finite_f32(value);
+    }
+    Ok(0.0)
+}
+
+fn parse_blend_shape_full_weights(node: &FbxNode<'_>) -> Result<Vec<f32>, FbxError> {
+    let mut result = Vec::new();
+    if let Some(child) = node.child("FullWeights") {
+        if let Some(array) = child.first_f64_array() {
+            for index in 0..array.len() {
+                result.push(finite_f32(array.f64_at(index)?)?);
+            }
+        } else {
+            for property in &child.properties {
+                if let Some(array) = FbxArray::from_property(property, b'd') {
+                    for index in 0..array.len() {
+                        result.push(finite_f32(array.f64_at(index)?)?);
+                    }
+                }
+            }
+        }
+    }
+    if result.is_empty() {
+        if let Some(record) = property70_record(node, "FullWeights") {
+            for property in &record.properties {
+                if let Some(array) = FbxArray::from_property(property, b'd') {
+                    for index in 0..array.len() {
+                        result.push(finite_f32(array.f64_at(index)?)?);
+                    }
+                }
+            }
+        }
+    }
+    if result.len() > MAX_FBX_CLUSTER_WEIGHTS {
+        return Err(FbxError::LimitExceeded);
+    }
+    Ok(result)
+}
+
+fn collect_blend_shape_objects<'a>(
+    objects: &'a FbxNode<'a>,
+) -> Result<BlendShapeObjects<'a>, FbxError> {
+    let mut data = BlendShapeObjects {
+        geometry_nodes: BTreeMap::new(),
+        object_ids: BTreeSet::new(),
+        blend_shapes: Vec::new(),
+        blend_shape_by_id: BTreeMap::new(),
+        channels: Vec::new(),
+        channel_by_id: BTreeMap::new(),
+    };
+    for child in &objects.children {
+        if let Some(id) = first_integer(child) {
+            data.object_ids.insert(id);
+        }
+        match child.name.as_str() {
+            "Geometry" => {
+                if let Some(id) = first_integer(child) {
+                    data.geometry_nodes.entry(id).or_insert(child);
+                }
+            }
+            "Deformer" => {
+                let Some(subtype) = node_subtype(child) else {
+                    continue;
+                };
+                if subtype == b"BlendShape" {
+                    if data.blend_shapes.len() >= MAX_FBX_BLEND_SHAPES {
+                        return Err(FbxError::TooManyBlendShapes);
+                    }
+                    let id = first_integer(child).ok_or(FbxError::InvalidFormat)?;
+                    if data.blend_shape_by_id.contains_key(&id)
+                        || data.channel_by_id.contains_key(&id)
+                    {
+                        return Err(FbxError::InvalidFormat);
+                    }
+                    let name = deformer_name(child);
+                    let index = data.blend_shapes.len();
+                    data.blend_shapes.push(BlendShapeObject {
+                        id,
+                        name,
+                        base_geometry_id: None,
+                    });
+                    data.blend_shape_by_id.insert(id, index);
+                } else if subtype == b"BlendShapeChannel" {
+                    if data.channels.len() >= MAX_FBX_BLEND_SHAPE_CHANNELS {
+                        return Err(FbxError::TooManyBlendShapeChannels);
+                    }
+                    let id = first_integer(child).ok_or(FbxError::InvalidFormat)?;
+                    if data.blend_shape_by_id.contains_key(&id)
+                        || data.channel_by_id.contains_key(&id)
+                    {
+                        return Err(FbxError::InvalidFormat);
+                    }
+                    let name = deformer_name(child);
+                    let deform_percent = parse_blend_shape_deform_percent(child)?;
+                    let full_weights = parse_blend_shape_full_weights(child)?;
+                    let index = data.channels.len();
+                    data.channels.push(BlendShapeChannelObject {
+                        id,
+                        name,
+                        deform_percent,
+                        full_weights,
+                        blend_shape_id: None,
+                        target_geometry_ids: Vec::new(),
+                    });
+                    data.channel_by_id.insert(id, index);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(data)
+}
+
+fn apply_blend_shape_link(
+    data: &mut BlendShapeObjects<'_>,
+    child: i64,
+    parent: i64,
+) -> Result<(), FbxError> {
+    // BlendShape -> base Geometry.
+    if let Some(&index) = data.blend_shape_by_id.get(&child) {
+        if data.geometry_nodes.contains_key(&parent) {
+            let blend_shape = data
+                .blend_shapes
+                .get_mut(index)
+                .ok_or(FbxError::InvalidFormat)?;
+            if blend_shape.base_geometry_id.is_some()
+                && blend_shape.base_geometry_id != Some(parent)
+            {
+                return Err(FbxError::InvalidBlendShapeConnection {
+                    object: child,
+                    parent,
+                });
+            }
+            blend_shape.base_geometry_id = Some(parent);
+            return Ok(());
+        }
+    }
+    // Reverse: base Geometry -> BlendShape.
+    if let Some(&index) = data.blend_shape_by_id.get(&parent) {
+        if data.geometry_nodes.contains_key(&child) {
+            let blend_shape = data
+                .blend_shapes
+                .get_mut(index)
+                .ok_or(FbxError::InvalidFormat)?;
+            if blend_shape.base_geometry_id.is_some() && blend_shape.base_geometry_id != Some(child)
+            {
+                return Err(FbxError::InvalidBlendShapeConnection {
+                    object: child,
+                    parent,
+                });
+            }
+            blend_shape.base_geometry_id = Some(child);
+            return Ok(());
+        }
+    }
+    // Channel -> BlendShape.
+    if let Some(&index) = data.channel_by_id.get(&child) {
+        if data.blend_shape_by_id.contains_key(&parent) {
+            let channel = data
+                .channels
+                .get_mut(index)
+                .ok_or(FbxError::InvalidFormat)?;
+            if channel.blend_shape_id.is_some() && channel.blend_shape_id != Some(parent) {
+                return Err(FbxError::InvalidBlendShapeConnection {
+                    object: child,
+                    parent,
+                });
+            }
+            channel.blend_shape_id = Some(parent);
+            return Ok(());
+        }
+    }
+    // Shape (Geometry) -> Channel.
+    if let Some(&index) = data.channel_by_id.get(&parent) {
+        if data.geometry_nodes.contains_key(&child) {
+            let channel = data
+                .channels
+                .get_mut(index)
+                .ok_or(FbxError::InvalidFormat)?;
+            if !channel.target_geometry_ids.contains(&child) {
+                if channel.target_geometry_ids.len() >= MAX_FBX_BLEND_SHAPE_TARGETS {
+                    return Err(FbxError::TooManyBlendShapeTargets);
+                }
+                channel.target_geometry_ids.push(child);
+            }
+            return Ok(());
+        }
+    }
+    if data.blend_shape_by_id.contains_key(&child)
+        || data.blend_shape_by_id.contains_key(&parent)
+        || data.channel_by_id.contains_key(&child)
+        || data.channel_by_id.contains_key(&parent)
+    {
+        return Err(FbxError::InvalidBlendShapeConnection {
+            object: child,
+            parent,
+        });
+    }
+    Ok(())
+}
+
+fn parse_blend_shape_connections(
+    roots: &[FbxNode],
+    data: &mut BlendShapeObjects<'_>,
+) -> Result<(), FbxError> {
+    let Some(connections) = roots.iter().find(|node| node.name == "Connections") else {
+        return Ok(());
+    };
+    for connection in &connections.children {
+        if connection.name != "C" {
+            continue;
+        }
+        let kind = connection
+            .first_string_bytes()
+            .ok_or(FbxError::InvalidFormat)?;
+        if kind != b"OO" {
+            continue;
+        }
+        let child = connection
+            .properties
+            .get(1)
+            .and_then(FbxProperty::as_i64)
+            .ok_or(FbxError::InvalidFormat)?;
+        let parent = connection
+            .properties
+            .get(2)
+            .and_then(FbxProperty::as_i64)
+            .ok_or(FbxError::InvalidFormat)?;
+        apply_blend_shape_link(data, child, parent)?;
+    }
+    Ok(())
+}
+
+fn parse_blend_shape_positions(
+    vertices_array: &FbxArray<'_>,
+    indexes: &[u32],
+    base_cp_count: Option<usize>,
+) -> Result<Vec<[f32; 3]>, FbxError> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    if indexes.is_empty() {
+        if vertices_array.len() % 3 != 0 {
+            return Err(FbxError::InvalidBlendShapeTarget);
+        }
+        let count = vertices_array.len() / 3;
+        if count > MAX_FBX_CLUSTER_WEIGHTS {
+            return Err(FbxError::LimitExceeded);
+        }
+        if let Some(base_count) = base_cp_count {
+            if count != base_count {
+                return Err(FbxError::InvalidBlendShapeTarget);
+            }
+        }
+        positions
+            .try_reserve(count)
+            .map_err(|_| FbxError::AllocationFailed)?;
+        for entry in 0..count {
+            positions.push([
+                finite_f32(vertices_array.f64_at(entry * 3)?)?,
+                finite_f32(vertices_array.f64_at(entry * 3 + 1)?)?,
+                finite_f32(vertices_array.f64_at(entry * 3 + 2)?)?,
+            ]);
+        }
+    } else {
+        if vertices_array.len() != indexes.len() * 3 {
+            return Err(FbxError::InvalidBlendShapeTarget);
+        }
+        positions
+            .try_reserve(indexes.len())
+            .map_err(|_| FbxError::AllocationFailed)?;
+        for entry in 0..indexes.len() {
+            positions.push([
+                finite_f32(vertices_array.f64_at(entry * 3)?)?,
+                finite_f32(vertices_array.f64_at(entry * 3 + 1)?)?,
+                finite_f32(vertices_array.f64_at(entry * 3 + 2)?)?,
+            ]);
+        }
+    }
+    Ok(positions)
+}
+
+fn parse_blend_shape_target(
+    node: &FbxNode<'_>,
+    id: i64,
+    base_cp_count: Option<usize>,
+) -> Result<FbxBlendShapeTarget, FbxError> {
+    let name = deformer_name(node);
+
+    // Indexes (sparse control point ids).
+    let mut indexes = Vec::new();
+    if let Some(child) = node.child("Indexes") {
+        let array = child
+            .first_i32_array()
+            .ok_or(FbxError::InvalidBlendShapeTarget)?;
+        if array.len() > MAX_FBX_CLUSTER_WEIGHTS {
+            return Err(FbxError::LimitExceeded);
+        }
+        let mut seen = BTreeSet::new();
+        for entry in 0..array.len() {
+            let raw = array.i32_at(entry)?;
+            let index = u32::try_from(raw).map_err(|_| FbxError::ClusterIndexOutOfRange)?;
+            if let Some(count) = base_cp_count {
+                if (index as usize) >= count {
+                    return Err(FbxError::ClusterIndexOutOfRange);
+                }
+            }
+            if !seen.insert(index) {
+                return Err(FbxError::DuplicateClusterIndex);
+            }
+            indexes.push(index);
+        }
+    }
+
+    // Vertices (position deltas).
+    let vertices_node = node
+        .child("Vertices")
+        .ok_or(FbxError::InvalidBlendShapeTarget)?;
+    let vertices_array = vertices_node
+        .first_f64_array()
+        .ok_or(FbxError::InvalidBlendShapeTarget)?;
+    let positions = parse_blend_shape_positions(&vertices_array, &indexes, base_cp_count)?;
+
+    // Normals (optional deltas).
+    let mut normals: Option<Vec<[f32; 3]>> = None;
+    if let Some(child) = node.child("Normals").or_else(|| node.child("Normal")) {
+        let array = child
+            .first_f64_array()
+            .ok_or(FbxError::InvalidBlendShapeTarget)?;
+        if array.len() != positions.len() * 3 {
+            return Err(FbxError::InvalidBlendShapeTarget);
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve(positions.len())
+            .map_err(|_| FbxError::AllocationFailed)?;
+        for entry in 0..positions.len() {
+            values.push([
+                finite_f32(array.f64_at(entry * 3)?)?,
+                finite_f32(array.f64_at(entry * 3 + 1)?)?,
+                finite_f32(array.f64_at(entry * 3 + 2)?)?,
+            ]);
+        }
+        normals = Some(values);
+    }
+
+    Ok(FbxBlendShapeTarget {
+        geometry_id: id,
+        shape_geometry_id: id,
+        name,
+        indexes,
+        vertices: positions.clone(),
+        vertex_deltas: positions.clone(),
+        positions: positions.clone(),
+        position_deltas: positions,
+        normals: normals.clone(),
+        normal_deltas: normals,
+    })
+}
+
+fn finalize_blend_shapes(data: &mut BlendShapeObjects<'_>) -> Result<Vec<FbxBlendShape>, FbxError> {
+    for channel in &data.channels {
+        if channel.blend_shape_id.is_none() {
+            return Err(FbxError::InvalidBlendShapeConnection {
+                object: channel.id,
+                parent: 0,
+            });
+        }
+    }
+
+    let mut result = Vec::new();
+    result
+        .try_reserve(data.blend_shapes.len())
+        .map_err(|_| FbxError::AllocationFailed)?;
+    for blend_shape in &data.blend_shapes {
+        let base_cp_count = match blend_shape.base_geometry_id {
+            Some(geometry_id) => {
+                let node = data.geometry_nodes.get(&geometry_id).ok_or(
+                    FbxError::InvalidBlendShapeConnection {
+                        object: blend_shape.id,
+                        parent: geometry_id,
+                    },
+                )?;
+                Some(geometry_control_point_count(node)?)
+            }
+            None => None,
+        };
+
+        let mut channels = Vec::new();
+        for channel in &data.channels {
+            if channel.blend_shape_id != Some(blend_shape.id) {
+                continue;
+            }
+            let mut target_shapes = Vec::new();
+            target_shapes
+                .try_reserve(channel.target_geometry_ids.len())
+                .map_err(|_| FbxError::AllocationFailed)?;
+            for &target_id in &channel.target_geometry_ids {
+                let node = data.geometry_nodes.get(&target_id).ok_or(
+                    FbxError::InvalidBlendShapeConnection {
+                        object: channel.id,
+                        parent: target_id,
+                    },
+                )?;
+                let target_id_value = first_integer(node).ok_or(FbxError::InvalidFormat)?;
+                let target = parse_blend_shape_target(node, target_id_value, base_cp_count)?;
+                push_checked(&mut target_shapes, target)?;
+            }
+            let channel_value = FbxBlendShapeChannel {
+                id: channel.id,
+                name: channel.name.clone(),
+                deform_percent: channel.deform_percent,
+                full_weights: channel.full_weights.clone(),
+                target_shapes: target_shapes.clone(),
+                targets: target_shapes.clone(),
+                shapes: target_shapes.clone(),
+                geometry_shapes: target_shapes.clone(),
+                morph_targets: target_shapes,
+            };
+            push_checked(&mut channels, channel_value)?;
+        }
+
+        let blend_shape_value = FbxBlendShape {
+            id: blend_shape.id,
+            name: blend_shape.name.clone(),
+            geometry_id: blend_shape.base_geometry_id,
+            base_geometry_id: blend_shape.base_geometry_id,
+            channels: channels.clone(),
+            blend_shape_channels: channels,
+        };
+        push_checked(&mut result, blend_shape_value)?;
+    }
+    Ok(result)
+}
+
+fn parse_fbx_blend_shapes_from_roots(roots: &[FbxNode]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    let Some(objects) = roots.iter().find(|node| node.name == "Objects") else {
+        return Ok(Vec::new());
+    };
+    let mut data = collect_blend_shape_objects(objects)?;
+    if data.blend_shapes.is_empty() && data.channels.is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_blend_shape_connections(roots, &mut data)?;
+    finalize_blend_shapes(&mut data)
+}
+
+/// Parse blend shapes/morph targets from a pre-parsed [`FbxDocument`].
+pub fn parse_fbx_blend_shapes_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_roots(&document.roots)
+}
+
+/// Parse binary FBX `data` into blend shape/morph target deformers.
+pub fn parse_fbx_blend_shapes(data: &[u8]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_document(&parse_fbx_document(data)?)
+}
+
+// Aliases for common naming variants.
+/// Parse FBX bytes and return blend shapes/morph targets (alias).
+pub fn parse_fbx_blendshapes(data: &[u8]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes(data)
+}
+/// Parse blend shapes/morph targets from a pre-parsed document (alias).
+pub fn parse_fbx_blendshapes_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_document(document)
+}
+/// Parse FBX bytes and return blend shapes/morph targets (alias).
+pub fn parse_fbx_blend_shape(data: &[u8]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes(data)
+}
+/// Parse blend shapes/morph targets from a pre-parsed document (alias).
+pub fn parse_fbx_blend_shape_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_document(document)
+}
+/// Parse FBX bytes and return blend shapes/morph targets (alias).
+pub fn parse_fbx_morphs(data: &[u8]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes(data)
+}
+/// Parse blend shapes/morph targets from a pre-parsed document (alias).
+pub fn parse_fbx_morphs_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_document(document)
+}
+/// Parse FBX bytes and return blend shapes/morph targets (alias).
+pub fn parse_fbx_morph(data: &[u8]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes(data)
+}
+/// Parse blend shapes/morph targets from a pre-parsed document (alias).
+pub fn parse_fbx_morph_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_document(document)
+}
+/// Parse FBX bytes and return blend shapes/morph targets (alias).
+pub fn parse_fbx_morph_targets(data: &[u8]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes(data)
+}
+/// Parse blend shapes/morph targets from a pre-parsed document (alias).
+pub fn parse_fbx_morph_targets_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_document(document)
+}
+/// Parse FBX bytes and return blend shapes/morph targets (alias).
+pub fn parse_fbx_shapes(data: &[u8]) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes(data)
+}
+/// Parse blend shapes/morph targets from a pre-parsed document (alias).
+pub fn parse_fbx_shapes_from_document(
+    document: &FbxDocument,
+) -> Result<Vec<FbxBlendShape>, FbxError> {
+    parse_fbx_blend_shapes_from_document(document)
 }
 
 /// Convert non-negative `KTime` ticks to seconds with `f64` precision.
@@ -4851,12 +5658,14 @@ struct AnimationObjects<'a> {
     stacks: Vec<i64>,
     layers: Vec<i64>,
     curve_nodes: Vec<i64>,
-    nodes: BTreeMap<i64, &'a FbxNode>,
+    nodes: BTreeMap<i64, &'a FbxNode<'a>>,
     kinds: BTreeMap<i64, AnimObjectKind>,
     models: BTreeSet<i64>,
 }
 
-fn collect_animation_objects(objects: &FbxNode) -> Result<AnimationObjects<'_>, FbxError> {
+fn collect_animation_objects<'a>(
+    objects: &'a FbxNode<'a>,
+) -> Result<AnimationObjects<'a>, FbxError> {
     let mut data = AnimationObjects {
         stacks: Vec::new(),
         layers: Vec::new(),
@@ -4911,7 +5720,7 @@ struct AnimationConnections {
     curve_by_key: BTreeMap<(i64, usize), i64>,
 }
 
-fn connection_string(connection: &FbxNode, index: usize) -> Result<String, FbxError> {
+fn connection_string(connection: &FbxNode<'_>, index: usize) -> Result<String, FbxError> {
     let raw = connection
         .properties
         .get(index)
@@ -5035,7 +5844,7 @@ fn parse_animation_connections(
     Ok(links)
 }
 
-fn parse_anim_default(node: &FbxNode) -> Result<f32, FbxError> {
+fn parse_anim_default(node: &FbxNode<'_>) -> Result<f32, FbxError> {
     match node.child("Default") {
         Some(child) => {
             let mut numeric = child.properties.iter().filter_map(FbxProperty::as_f64);
@@ -5050,11 +5859,14 @@ fn parse_anim_default(node: &FbxNode) -> Result<f32, FbxError> {
 }
 
 struct AnimKeyAttrs<'a> {
-    flags: Option<&'a [i32]>,
-    ref_counts: Option<&'a [i32]>,
+    flags: Option<FbxArray<'a>>,
+    ref_counts: Option<FbxArray<'a>>,
 }
 
-fn parse_anim_key_attrs(node: &FbxNode, key_count: usize) -> Result<AnimKeyAttrs<'_>, FbxError> {
+fn parse_anim_key_attrs<'a>(
+    node: &'a FbxNode<'_>,
+    key_count: usize,
+) -> Result<AnimKeyAttrs<'a>, FbxError> {
     let flags = match node.child("KeyAttrFlags") {
         Some(child) => Some(
             child
@@ -5081,7 +5893,8 @@ fn parse_anim_key_attrs(node: &FbxNode, key_count: usize) -> Result<AnimKeyAttrs
                 return Err(FbxError::InvalidAnimationCurve);
             }
             let mut sum: usize = 0;
-            for &count in ref_counts {
+            for index in 0..ref_counts.len() {
+                let count = ref_counts.i32_at(index)?;
                 if count <= 0 {
                     return Err(FbxError::InvalidAnimationCurve);
                 }
@@ -5097,10 +5910,9 @@ fn parse_anim_key_attrs(node: &FbxNode, key_count: usize) -> Result<AnimKeyAttrs
             return Err(FbxError::InvalidAnimationCurve);
         }
         if let Some(child) = node.child("KeyAttrDataFloat") {
-            let data = match child.properties.first() {
-                Some(FbxProperty::ArrayF32(values)) => values.as_slice(),
-                _ => return Err(FbxError::InvalidAnimationCurve),
-            };
+            let data = child
+                .first_f32_array()
+                .ok_or(FbxError::InvalidAnimationCurve)?;
             let expected = group_count
                 .checked_mul(4)
                 .ok_or(FbxError::InvalidAnimationCurve)?;
@@ -5129,22 +5941,18 @@ impl AnimKeyCursor<'_> {
         };
         let flag = if let Some(ref_counts) = self.attrs.ref_counts {
             if self.group_remaining == 0 {
-                let count = ref_counts
-                    .get(self.group_index)
-                    .ok_or(FbxError::InvalidAnimationCurve)?;
+                let count = ref_counts.i32_at(self.group_index)?;
                 self.group_remaining =
-                    usize::try_from(*count).map_err(|_| FbxError::InvalidAnimationCurve)?;
+                    usize::try_from(count).map_err(|_| FbxError::InvalidAnimationCurve)?;
             }
-            let value = *flags
-                .get(self.group_index)
-                .ok_or(FbxError::InvalidAnimationCurve)?;
+            let value = flags.i32_at(self.group_index)?;
             self.group_remaining -= 1;
             if self.group_remaining == 0 {
                 self.group_index = self.group_index.saturating_add(1);
             }
             value
         } else {
-            flags[index]
+            flags.i32_at(index)?
         };
         parse_anim_key_flags(flag, &mut self.has_cubic, &mut self.has_weighted)
     }
@@ -5152,7 +5960,7 @@ impl AnimKeyCursor<'_> {
 
 fn parse_anim_curve(
     id: i64,
-    node: &FbxNode,
+    node: &FbxNode<'_>,
     axis: FbxAnimAxis,
     warnings: &mut Vec<String>,
     total_keys: &mut usize,
@@ -5164,10 +5972,7 @@ fn parse_anim_curve(
         .ok_or(FbxError::InvalidAnimationCurve)?;
     let values = node
         .child("KeyValueFloat")
-        .and_then(|child| match child.properties.first() {
-            Some(FbxProperty::ArrayF32(data)) => Some(data),
-            _ => None,
-        })
+        .and_then(FbxNode::first_f32_array)
         .ok_or(FbxError::InvalidAnimationCurve)?;
     if times.is_empty() || times.len() != values.len() {
         return Err(FbxError::InvalidAnimationCurve);
@@ -5192,7 +5997,9 @@ fn parse_anim_curve(
     let mut keys: Vec<FbxAnimKey> = Vec::new();
     keys.try_reserve(times.len())
         .map_err(|_| FbxError::AllocationFailed)?;
-    for (index, (&ticks, &value)) in times.iter().zip(values.iter()).enumerate() {
+    for index in 0..times.len() {
+        let ticks = times.i64_at(index)?;
+        let value = values.f32_at(index)?;
         if ticks < 0 {
             return Err(FbxError::InvalidAnimationTime(ticks));
         }
@@ -5238,7 +6045,7 @@ fn parse_anim_curve(
 
 fn anim_stack_bounds(
     roots: &[FbxNode],
-    stack: &FbxNode,
+    stack: &FbxNode<'_>,
     key_min: Option<i64>,
     key_max: Option<i64>,
 ) -> Result<(i64, i64), FbxError> {
@@ -7201,10 +8008,25 @@ mod tests {
         assert_layer_error(uv_layer, &FbxError::NonFinite);
     }
 
+    fn parse_polygons_i32(
+        raw: &[i32],
+        control_count: usize,
+    ) -> Result<(Vec<u32>, Vec<super::PolygonSpan>, usize), FbxError> {
+        let bytes: Vec<u8> = raw.iter().flat_map(|value| value.to_le_bytes()).collect();
+        parse_polygons(
+            super::FbxArray {
+                kind: b'i',
+                elements: raw.len(),
+                bytes: &bytes,
+            },
+            control_count,
+        )
+    }
+
     #[test]
     fn parse_polygons_preallocated_handles_many_polygons_and_errors() {
         let raw = [0, 1, -3, 0, 1, -4, 0, 2, -4];
-        let (corners, spans, total_indices) = parse_polygons(&raw, 4).expect("polygons");
+        let (corners, spans, total_indices) = parse_polygons_i32(&raw, 4).expect("polygons");
         assert_eq!(corners, vec![0, 1, 2, 0, 1, 3, 0, 2, 3]);
         assert_eq!(spans.len(), 3);
         assert_eq!(
@@ -7216,15 +8038,15 @@ mod tests {
         );
         assert_eq!(total_indices, 9);
         assert!(matches!(
-            parse_polygons(&[0, 1, 2], 4),
+            parse_polygons_i32(&[0, 1, 2], 4),
             Err(FbxError::InvalidGeometry)
         ));
         assert!(matches!(
-            parse_polygons(&[0, 1, 4, -5], 4),
+            parse_polygons_i32(&[0, 1, 4, -5], 4),
             Err(FbxError::InvalidGeometry)
         ));
         assert!(matches!(
-            parse_polygons(&[0, 0, 2, -4], 4),
+            parse_polygons_i32(&[0, 0, 2, -4], 4),
             Err(FbxError::InvalidGeometry)
         ));
     }
@@ -12060,6 +12882,401 @@ mod tests {
         let data = std::fs::read(path).expect("read cat.fbx");
         let animation = parse_fbx_animation(&data).expect("cat.fbx animation");
         assert!(animation.stacks.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // T-062g: opt-in large-input profiling (cat.fbx scale)
+    // ------------------------------------------------------------------
+
+    fn profile_prop_i64(out: &mut Vec<u8>, value: i64) {
+        out.push(b'L');
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn profile_prop_string(out: &mut Vec<u8>, text: &str) {
+        let bytes = text.as_bytes();
+        out.push(b'S');
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn profile_prop_f64_iter(
+        out: &mut Vec<u8>,
+        elements: usize,
+        values: impl Iterator<Item = f64>,
+    ) {
+        let byte_len = elements * 8;
+        out.push(b'd');
+        out.extend_from_slice(&(elements as u32).to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&(byte_len as u32).to_le_bytes());
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn profile_prop_i32_iter(
+        out: &mut Vec<u8>,
+        elements: usize,
+        values: impl Iterator<Item = i32>,
+    ) {
+        let byte_len = elements * 4;
+        out.push(b'i');
+        out.extend_from_slice(&(elements as u32).to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&(byte_len as u32).to_le_bytes());
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn profile_prop_raw_zeros(out: &mut Vec<u8>, length: usize) {
+        out.push(b'R');
+        out.extend_from_slice(&(length as u32).to_le_bytes());
+        let start = out.len();
+        out.resize(start + length, 0_u8);
+    }
+
+    /// Node header for versions >= 7500 (64-bit offsets) written directly into the
+    /// final buffer so all `end_offset` values are absolute.
+    fn profile_begin_node(out: &mut Vec<u8>, name: &str) -> (usize, usize) {
+        let start = out.len();
+        out.extend(std::iter::repeat(0_u8).take(25));
+        let name_bytes = name.as_bytes();
+        assert!(name_bytes.len() < 256);
+        out[start + 24] = name_bytes.len() as u8;
+        out.extend_from_slice(name_bytes);
+        let props_start = out.len();
+        (start, props_start)
+    }
+
+    fn profile_finish_node(
+        out: &mut Vec<u8>,
+        start: usize,
+        props_start: usize,
+        props_end: usize,
+        num_props: u64,
+    ) {
+        out.extend(std::iter::repeat(0_u8).take(25));
+        let end = out.len();
+        out[start..start + 8].copy_from_slice(&(end as u64).to_le_bytes());
+        out[start + 8..start + 16].copy_from_slice(&num_props.to_le_bytes());
+        out[start + 16..start + 24]
+            .copy_from_slice(&((props_end - props_start) as u64).to_le_bytes());
+    }
+
+    fn profile_mapping_children(out: &mut Vec<u8>) {
+        let (start, props_start) = profile_begin_node(out, "MappingInformationType");
+        profile_prop_string(out, "ByPolygonVertex");
+        let props_end = out.len();
+        profile_finish_node(out, start, props_start, props_end, 1);
+        let (start, props_start) = profile_begin_node(out, "ReferenceInformationType");
+        profile_prop_string(out, "IndexToDirect");
+        let props_end = out.len();
+        profile_finish_node(out, start, props_start, props_end, 1);
+    }
+
+    const CAT_CP_COUNT: usize = 382_588;
+    const CAT_TRIANGLES: usize = 490_258; // 490_258 * 3 = 1_470_774 polygon vertices
+    const CAT_CORNERS: usize = CAT_TRIANGLES * 3;
+    const CAT_NORMALS: usize = 64;
+    const CAT_BLOB_LENGTHS: [usize; 4] = [85_804_845, 37_638_759, 19_385_271, 16_368_221];
+
+    fn profile_cat_scale_fbx() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(FBX_BINARY_MAGIC);
+        data.extend_from_slice(&7500_u32.to_le_bytes());
+
+        let (objects_start, objects_props_start) = profile_begin_node(&mut data, "Objects");
+        let objects_props_end = data.len();
+        profile_cat_geometry(&mut data);
+        profile_cat_model_and_material(&mut data);
+        profile_cat_textures(&mut data);
+        profile_finish_node(
+            &mut data,
+            objects_start,
+            objects_props_start,
+            objects_props_end,
+            0,
+        );
+        profile_cat_connections(&mut data);
+        data.extend(std::iter::repeat(0_u8).take(25));
+        data
+    }
+
+    fn profile_cat_geometry(data: &mut Vec<u8>) {
+        let (geom_start, geom_props_start) = profile_begin_node(data, "Geometry");
+        profile_prop_i64(data, 100);
+        profile_prop_string(data, "material\x00\x01Geometry");
+        profile_prop_string(data, "Mesh");
+        let geom_props_end = data.len();
+
+        let (start, props_start) = profile_begin_node(data, "Vertices");
+        profile_prop_f64_iter(
+            data,
+            CAT_CP_COUNT * 3,
+            (0..CAT_CP_COUNT * 3).map(|index| (index % 997) as f64 * 0.001 - 0.5),
+        );
+        let props_end = data.len();
+        profile_finish_node(data, start, props_start, props_end, 1);
+
+        let (start, props_start) = profile_begin_node(data, "PolygonVertexIndex");
+        profile_prop_i32_iter(
+            data,
+            CAT_CORNERS,
+            (0..CAT_TRIANGLES).flat_map(|triangle| {
+                let base = ((triangle * 7) % CAT_CP_COUNT) as i32;
+                let b = if base + 1 < CAT_CP_COUNT as i32 {
+                    base + 1
+                } else {
+                    0
+                };
+                let c = if base + 2 < CAT_CP_COUNT as i32 {
+                    base + 2
+                } else {
+                    1
+                };
+                [base, b, -c - 1]
+            }),
+        );
+        let props_end = data.len();
+        profile_finish_node(data, start, props_start, props_end, 1);
+
+        profile_cat_normal_layer(data);
+        profile_cat_uv_layer(data);
+        profile_cat_tangent_layers(data);
+        profile_finish_node(data, geom_start, geom_props_start, geom_props_end, 3);
+    }
+
+    fn profile_cat_normal_layer(data: &mut Vec<u8>) {
+        let (normal_layer_start, normal_layer_props_end) =
+            profile_begin_node(data, "LayerElementNormal");
+        profile_mapping_children(data);
+        let (nstart, nprops_start) = profile_begin_node(data, "Normals");
+        profile_prop_f64_iter(
+            data,
+            CAT_NORMALS * 3,
+            (0..CAT_NORMALS).flat_map(|_| [0.0_f64, 0.0, 1.0]),
+        );
+        let nprops_end = data.len();
+        profile_finish_node(data, nstart, nprops_start, nprops_end, 1);
+        let (nstart, nprops_start) = profile_begin_node(data, "NormalsIndex");
+        profile_prop_i32_iter(
+            data,
+            CAT_CORNERS,
+            (0..CAT_CORNERS).map(|corner| (corner % CAT_NORMALS) as i32),
+        );
+        let nprops_end = data.len();
+        profile_finish_node(data, nstart, nprops_start, nprops_end, 1);
+        profile_finish_node(
+            data,
+            normal_layer_start,
+            normal_layer_props_end,
+            normal_layer_props_end,
+            0,
+        );
+    }
+
+    fn profile_cat_uv_layer(data: &mut Vec<u8>) {
+        let (uv_layer_start, uv_layer_props_end) = profile_begin_node(data, "LayerElementUV");
+        profile_mapping_children(data);
+        let (nstart, nprops_start) = profile_begin_node(data, "UV");
+        profile_prop_f64_iter(
+            data,
+            CAT_NORMALS * 2,
+            (0..CAT_NORMALS).flat_map(|i| [i as f64 / CAT_NORMALS as f64, 0.5]),
+        );
+        let nprops_end = data.len();
+        profile_finish_node(data, nstart, nprops_start, nprops_end, 1);
+        let (nstart, nprops_start) = profile_begin_node(data, "UVIndex");
+        profile_prop_i32_iter(
+            data,
+            CAT_CORNERS,
+            (0..CAT_CORNERS).map(|corner| (corner % CAT_NORMALS) as i32),
+        );
+        let nprops_end = data.len();
+        profile_finish_node(data, nstart, nprops_start, nprops_end, 1);
+        profile_finish_node(
+            data,
+            uv_layer_start,
+            uv_layer_props_end,
+            uv_layer_props_end,
+            0,
+        );
+    }
+
+    fn profile_cat_tangent_layers(data: &mut Vec<u8>) {
+        // Unused Tangent/Binormal layers (present in cat.fbx).
+        let (tang_start, _) = profile_begin_node(data, "LayerElementTangent");
+        let tang_props_end = data.len();
+        let (child_start, child_props_start) = profile_begin_node(data, "Tangents");
+        profile_prop_f64_iter(
+            data,
+            CAT_CP_COUNT * 3,
+            (0..CAT_CP_COUNT * 3).map(|index| (index % 31) as f64 * 0.01),
+        );
+        let child_props_end = data.len();
+        profile_finish_node(data, child_start, child_props_start, child_props_end, 1);
+        profile_finish_node(data, tang_start, tang_props_end, tang_props_end, 0);
+        let (binorm_start, _) = profile_begin_node(data, "LayerElementBinormal");
+        let binorm_props_end = data.len();
+        let (child_start, child_props_start) = profile_begin_node(data, "Binormals");
+        profile_prop_f64_iter(
+            data,
+            CAT_CP_COUNT * 3,
+            (0..CAT_CP_COUNT * 3).map(|index| (index % 17) as f64 * 0.01),
+        );
+        let child_props_end = data.len();
+        profile_finish_node(data, child_start, child_props_start, child_props_end, 1);
+        profile_finish_node(data, binorm_start, binorm_props_end, binorm_props_end, 0);
+    }
+
+    fn profile_cat_model_and_material(data: &mut Vec<u8>) {
+        let (model_start, model_props_start) = profile_begin_node(data, "Model");
+        profile_prop_i64(data, 200);
+        profile_prop_string(data, "material\x00\x01Model");
+        profile_prop_string(data, "Mesh");
+        let model_props_end = data.len();
+        profile_finish_node(data, model_start, model_props_start, model_props_end, 3);
+
+        let (mat_start, mat_props_start) = profile_begin_node(data, "Material");
+        profile_prop_i64(data, 300);
+        profile_prop_string(data, "Material");
+        profile_prop_string(data, "");
+        let mat_props_end = data.len();
+        profile_finish_node(data, mat_start, mat_props_start, mat_props_end, 3);
+    }
+
+    fn profile_cat_textures(data: &mut Vec<u8>) {
+        for index in 0..4_usize {
+            let (texture_start, texture_props_start) = profile_begin_node(data, "Texture");
+            profile_prop_i64(data, 400 + index as i64);
+            profile_prop_string(data, &format!("texture_{index}"));
+            profile_prop_string(data, "");
+            let texture_props_end = data.len();
+            profile_finish_node(
+                data,
+                texture_start,
+                texture_props_start,
+                texture_props_end,
+                3,
+            );
+
+            let (video_start, video_props_start) = profile_begin_node(data, "Video");
+            profile_prop_i64(data, 500 + index as i64);
+            profile_prop_string(data, &format!("video_{index}.png"));
+            profile_prop_string(data, "Clip");
+            let video_props_end = data.len();
+            let (content_start, content_props_start) = profile_begin_node(data, "Content");
+            profile_prop_raw_zeros(data, CAT_BLOB_LENGTHS[index]);
+            let content_props_end = data.len();
+            profile_finish_node(
+                data,
+                content_start,
+                content_props_start,
+                content_props_end,
+                1,
+            );
+            profile_finish_node(data, video_start, video_props_start, video_props_end, 3);
+        }
+    }
+
+    fn profile_cat_connections(data: &mut Vec<u8>) {
+        let (conn_start, conn_props_start) = profile_begin_node(data, "Connections");
+        let conn_props_end = data.len();
+        let mut connection = |kind: &str, child: i64, parent: i64, property: Option<&str>| {
+            let (start, props_start) = profile_begin_node(data, "C");
+            profile_prop_string(data, kind);
+            profile_prop_i64(data, child);
+            profile_prop_i64(data, parent);
+            let count = if let Some(property) = property {
+                profile_prop_string(data, property);
+                4
+            } else {
+                3
+            };
+            let props_end = data.len();
+            profile_finish_node(data, start, props_start, props_end, count);
+        };
+        connection("OO", 100, 200, None);
+        for index in 0..4_i64 {
+            connection("OP", 400 + index, 300, Some("DiffuseColor"));
+            connection("OO", 500 + index, 400 + index, None);
+        }
+        profile_finish_node(data, conn_start, conn_props_start, conn_props_end, 0);
+    }
+
+    #[test]
+    #[ignore = "manual ~204 MiB cat-scale FBX profile; run with --ignored --nocapture"]
+    fn profile_cat_scale_fbx_import() {
+        use std::time::Instant;
+
+        let generated = Instant::now();
+        let data = profile_cat_scale_fbx();
+        let generate_elapsed = generated.elapsed();
+        assert!(
+            data.len() <= crate::fbx::MAX_FBX_FILE_BYTES,
+            "fixture {} exceeds limit",
+            data.len()
+        );
+
+        let doc_start = Instant::now();
+        let document = parse_fbx_document(&data).expect("profile document");
+        let doc_elapsed = doc_start.elapsed();
+
+        let mesh_start = Instant::now();
+        let meshes = parse_fbx_meshes_from_document(&document, MeshImportOptions::identity())
+            .expect("profile meshes");
+        let mesh_elapsed = mesh_start.elapsed();
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].mesh.vertices.len(), 1_470_774);
+        assert_eq!(meshes[0].control_point_indices.len(), 1_470_774);
+        assert!(meshes[0].mesh.has_normals());
+        assert_eq!(meshes[0].mesh.vertices[0].uv[0], 0.0);
+
+        let materials_start = Instant::now();
+        let materials = parse_fbx_materials_from_document(&document).expect("profile materials");
+        let materials_elapsed = materials_start.elapsed();
+        assert_eq!(materials.len(), 1);
+        assert_eq!(materials[0].textures.len(), 4);
+        let mut total_blob_bytes = 0_usize;
+        for texture in &materials[0].textures {
+            let blob = texture.blob.expect("profile blob");
+            let slice = blob_bytes(&data, blob).expect("profile blob slice");
+            assert!(std::ptr::eq(slice.as_ptr(), data[blob.offset..].as_ptr()));
+            total_blob_bytes += blob.length;
+        }
+        assert_eq!(
+            total_blob_bytes,
+            85_804_845 + 37_638_759 + 19_385_271 + 16_368_221
+        );
+        assert_eq!(
+            parse_fbx_global_settings_from_document(&document).unwrap(),
+            FbxGlobalSettings::default()
+        );
+        assert_eq!(
+            parse_fbx_hierarchy_from_document(&document)
+                .unwrap()
+                .models
+                .len(),
+            1
+        );
+        assert!(parse_fbx_skinning_from_document(&document)
+            .unwrap()
+            .is_empty());
+        assert!(parse_fbx_animation(&data).unwrap().stacks.is_empty());
+
+        eprintln!(
+            "T-062g cat-scale profile: data={} B ({} MiB), generate={:?}, document={:?}, meshes={:?}, materials={:?}, document_array_heap={} B, zero_copy_blob={} B",
+            data.len(),
+            data.len() / (1024 * 1024),
+            generate_elapsed,
+            doc_elapsed,
+            mesh_elapsed,
+            materials_elapsed,
+            document.retained_array_bytes(),
+            total_blob_bytes
+        );
     }
 
     #[test]

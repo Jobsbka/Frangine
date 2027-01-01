@@ -57,7 +57,7 @@
 //!   deterministic.
 //! * [`decompress`] rejects declared lengths above `max_output` or
 //!   [`MAX_DECOMPRESSED_BYTES`] before allocating, rejects compressed inputs above
-//!   [`MAX_COMPRESSED_BYTES`], validates every token with checked arithmetic, and
+//!   `MAX_COMPRESSED_BYTES`, validates every token with checked arithmetic, and
 //!   only accepts inputs that end exactly at the declared length with no trailing
 //!   bytes.
 
@@ -68,9 +68,9 @@ const VERSION: u8 = 1;
 const HEADER_LEN: usize = 13;
 
 /// Maximum number of input bytes accepted by [`compress`].
-const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum decoded size accepted by [`decompress`].
-const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum compressed input size accepted by [`decompress`]. The worst-case
 /// compressed output is slightly larger than its input due to token and extra-length
 /// overhead, so this limit leaves room for that.

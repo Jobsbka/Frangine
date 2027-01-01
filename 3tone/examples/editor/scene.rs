@@ -234,7 +234,7 @@ impl ViewportScene {
         let lang = self.lang;
         let aspect = viewport.width as f32 / viewport.height as f32;
         self.camera
-            .set_perspective(0.85, aspect, 0.1, 110.0)
+            .set_perspective(0.85, aspect, 0.1, 220.0)
             .map_err(|error| {
                 lang::msg_with_error(
                     lang,

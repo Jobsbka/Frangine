@@ -3,7 +3,7 @@
 //!
 //! The panel renders a [`DialogueView`] (speaker, portrait initial, wrapped page
 //! text, page indicator, choices, and a "Next" button) into a [`UiDrawList`] and
-//! translates keyboard/mouse input from a [`UiInput`] snapshot into
+//! translates keyboard/mouse input from a [`crate::ui_core::UiInput`] snapshot into
 //! [`DialogueSession`] actions. It never mutates the dialogue session on
 //! rendering errors: the layout and shaped text cache are rebuilt into temporary
 //! storage and only swapped in after the whole page has been prepared, and
@@ -3939,7 +3939,7 @@ mod tests {
         assert_eq!(speaker_request.format, TextureFormat::Rgba8);
         assert!(speaker_request.width > 0 && speaker_request.height > 0);
         assert!(text_vertices(list) > 0);
-        assert!(list.total_indices() % 6 == 0);
+        assert_eq!(list.total_indices() % 6, 0);
 
         for row in 0..panel.visible_choice_count() {
             let rect = panel.choice_rect(row).unwrap();

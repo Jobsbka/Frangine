@@ -300,6 +300,14 @@ fn build_scene(preset: LocationPreset, seed: u64) -> Result<NativeScene, String>
         scene
             .objects
             .retain(|object| preset.includes_family(object.module.family()));
+        let retained: std::collections::BTreeSet<String> = scene
+            .objects
+            .iter()
+            .map(|object| object.id.clone())
+            .collect();
+        scene
+            .dynamics
+            .retain(|dynamic| retained.contains(&dynamic.object_id));
         scene.lights.clear();
         scene.particles.clear();
         let label = preset.label_ru();
@@ -338,10 +346,25 @@ mod tests {
             state.regenerate(preset, 42).unwrap();
             let scene = state.scene.as_ref().unwrap();
             assert!(!scene.objects.is_empty());
+            assert!(scene.terrain.is_some());
+            assert!(scene.sky.is_some());
+            assert!(scene.lighting.is_some());
+            assert!(!scene.waters.is_empty());
             if preset != LocationPreset::Courtyard {
+                let ids: std::collections::BTreeSet<&str> = scene
+                    .objects
+                    .iter()
+                    .map(|object| object.id.as_str())
+                    .collect();
                 for object in &scene.objects {
                     assert!(preset.includes_family(object.module.family()));
                 }
+                for dynamic in &scene.dynamics {
+                    assert!(ids.contains(dynamic.object_id.as_str()));
+                }
+            } else {
+                assert!(scene.dynamics.len() >= 8);
+                assert!(!scene.particles.is_empty());
             }
         }
         assert!(state.cycle_preset().is_ok());

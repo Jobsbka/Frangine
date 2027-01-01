@@ -4,7 +4,7 @@
 //! `AudioPanner`, `AudioBiquad`, `AudioSpatial`, `AudioClip`, and `AudioMixer` use
 //! the `"audio"` port type. A linear chain (one source or one mixer followed by
 //! effects, ending at the selected root) is translated into prepared
-//! [`AudioProcessor`](crate::audio_nodes::AudioProcessor) stages without allocating
+//! [`AudioProcessor`] stages without allocating
 //! during audio callbacks. Mixer inputs must be generator sources
 //! (`AudioSine`, `AudioWhiteNoise`, or `AudioClip`) ordered by destination port,
 //! with optional per-input `gain0`, `gain1`, ... parameters.
@@ -24,13 +24,25 @@ use crate::{Graph, GraphError, Node, NodeId, Value};
 const AUDIO_PORT: &str = "audio";
 
 #[derive(Debug)]
+/// Errors produced while translating a core graph into an audio graph.
 pub enum AudioBridgeError {
+    /// Core graph structure error.
     Graph(GraphError),
+    /// Audio graph construction error.
     Audio(AudioGraphError),
+    /// Node kind is not supported by the audio bridge.
     UnsupportedNode(String),
+    /// Audio node has invalid port declarations.
     InvalidPorts(NodeId),
+    /// Audio node is not part of a linear chain.
     NonLinearGraph(NodeId),
-    InvalidParameter { node: NodeId, message: String },
+    /// A node parameter is missing or invalid.
+    InvalidParameter {
+        /// Node whose parameter is invalid.
+        node: NodeId,
+        /// Description of the invalid parameter.
+        message: String,
+    },
 }
 impl fmt::Display for AudioBridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -370,6 +382,20 @@ fn number_f64(node: &Node, id: NodeId, name: &str, default: f64) -> Result<f64, 
     };
     if !value.is_finite() {
         return Err(invalid(id, &format!("{name} must be finite")));
+    }
+    // Clamp Q to valid range (0.001 ..= 1000) to prevent filter instability
+    if name == "q" && (value < 0.001 || value > 1000.0) {
+        return Err(invalid(
+            id,
+            &format!("{name} must be in [0.001, 1000], got {value}"),
+        ));
+    }
+    // Clamp gainDb to reasonable audio range
+    if name == "gainDb" && (value < -96.0 || value > 48.0) {
+        return Err(invalid(
+            id,
+            &format!("{name} must be in [-96, 48], got {value}"),
+        ));
     }
     Ok(value)
 }
