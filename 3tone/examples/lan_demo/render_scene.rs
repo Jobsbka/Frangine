@@ -791,13 +791,7 @@ impl SceneResources {
                 "gate" => world.gate_t,
                 "lever" => world.lever_t,
                 "portal" => world.portal_t,
-                "cat_latch" => {
-                    if world.latch_unlocked {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
+                "cat_latch" if world.latch_unlocked => 1.0,
                 "cat_flap_door" => world.flap_t,
                 "pool_bridge" => world.bridge_t,
                 _ => 0.0,

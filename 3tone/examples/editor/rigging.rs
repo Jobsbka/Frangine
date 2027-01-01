@@ -244,7 +244,7 @@ impl Weight {
                 limit: joint_count,
             });
         }
-        if !value.is_finite() || value < 0.0 || value > 1.0 {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Err(RigError::InvalidValue { context: "weight" });
         }
         Ok(Self { joint, value })

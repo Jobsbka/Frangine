@@ -821,7 +821,7 @@ impl HudAnimator {
         duration: f32,
         easing: Easing,
     ) -> Result<(), HudAnimError> {
-        if !duration.is_finite() || duration < 0.0 || duration > MAX_DURATION_SECONDS {
+        if !duration.is_finite() || !(0.0..=MAX_DURATION_SECONDS).contains(&duration) {
             return Err(HudAnimError::InvalidDuration { value: duration });
         }
         let target = normalize_property_value(property, target)?;
@@ -876,7 +876,7 @@ impl HudAnimator {
         }
         let mut validated = Vec::with_capacity(steps.len());
         for &(target, duration, easing) in steps {
-            if !duration.is_finite() || duration < 0.0 || duration > MAX_DURATION_SECONDS {
+            if !duration.is_finite() || !(0.0..=MAX_DURATION_SECONDS).contains(&duration) {
                 return Err(HudAnimError::InvalidDuration { value: duration });
             }
             let target = normalize_property_value(property, target)?;

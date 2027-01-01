@@ -831,7 +831,7 @@ fn validate_bus_name(name: &str) -> Result<(), AudioGraphError> {
 }
 
 fn validate_bus_gain(gain: f32) -> Result<(), AudioGraphError> {
-    if !gain.is_finite() || gain < 0.0 || gain > MAX_AUDIO_BUS_GAIN {
+    if !gain.is_finite() || !(0.0..=MAX_AUDIO_BUS_GAIN).contains(&gain) {
         return Err(AudioGraphError::InvalidBusGain(gain));
     }
     Ok(())

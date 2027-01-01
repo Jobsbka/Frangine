@@ -650,7 +650,7 @@ impl MorphWeights {
     /// Validate and wrap explicit weights.
     pub fn new(weights: Vec<f32>) -> Result<Self, MorphError> {
         for (index, w) in weights.iter().copied().enumerate() {
-            if !w.is_finite() || w < MORPH_WEIGHT_MIN || w > MORPH_WEIGHT_MAX {
+            if !w.is_finite() || !(MORPH_WEIGHT_MIN..=MORPH_WEIGHT_MAX).contains(&w) {
                 return Err(MorphError::WeightOutOfRange { index, weight: w });
             }
         }
@@ -676,7 +676,7 @@ impl MorphWeights {
                 actual: index + 1,
             });
         }
-        if !weight.is_finite() || weight < MORPH_WEIGHT_MIN || weight > MORPH_WEIGHT_MAX {
+        if !weight.is_finite() || !(MORPH_WEIGHT_MIN..=MORPH_WEIGHT_MAX).contains(&weight) {
             return Err(MorphError::WeightOutOfRange { index, weight });
         }
         self.weights[index] = weight;
@@ -691,7 +691,7 @@ impl MorphWeights {
             });
         }
         for (index, w) in self.weights.iter().copied().enumerate() {
-            if !w.is_finite() || w < MORPH_WEIGHT_MIN || w > MORPH_WEIGHT_MAX {
+            if !w.is_finite() || !(MORPH_WEIGHT_MIN..=MORPH_WEIGHT_MAX).contains(&w) {
                 return Err(MorphError::WeightOutOfRange { index, weight: w });
             }
         }
@@ -741,7 +741,7 @@ impl MorphInstance {
             });
         }
         for (index, w) in weights.as_slice().iter().copied().enumerate() {
-            if !w.is_finite() || w < MORPH_WEIGHT_MIN || w > MORPH_WEIGHT_MAX {
+            if !w.is_finite() || !(MORPH_WEIGHT_MIN..=MORPH_WEIGHT_MAX).contains(&w) {
                 return Err(MorphError::WeightOutOfRange { index, weight: w });
             }
         }

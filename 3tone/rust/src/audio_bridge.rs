@@ -384,14 +384,14 @@ fn number_f64(node: &Node, id: NodeId, name: &str, default: f64) -> Result<f64, 
         return Err(invalid(id, &format!("{name} must be finite")));
     }
     // Clamp Q to valid range (0.001 ..= 1000) to prevent filter instability
-    if name == "q" && (value < 0.001 || value > 1000.0) {
+    if name == "q" && !(0.001..=1000.0).contains(&value) {
         return Err(invalid(
             id,
             &format!("{name} must be in [0.001, 1000], got {value}"),
         ));
     }
     // Clamp gainDb to reasonable audio range
-    if name == "gainDb" && (value < -96.0 || value > 48.0) {
+    if name == "gainDb" && !(-96.0..=48.0).contains(&value) {
         return Err(invalid(
             id,
             &format!("{name} must be in [-96, 48], got {value}"),

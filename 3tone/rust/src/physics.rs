@@ -381,7 +381,7 @@ fn ensure_range(value: f32, min: f32, max: f32, field: &'static str) -> Result<(
 fn ensure_coordinate_vec3(value: Vec3, field: &'static str) -> Result<(), PhysicsError> {
     ensure_finite_vec3(value, field)?;
     for component in value {
-        if component < -MAX_COORDINATE || component > MAX_COORDINATE {
+        if !(-MAX_COORDINATE..=MAX_COORDINATE).contains(&component) {
             return Err(PhysicsError::OutOfRange {
                 field,
                 value: component,
