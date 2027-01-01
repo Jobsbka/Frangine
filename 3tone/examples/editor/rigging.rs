@@ -22,11 +22,11 @@ use threetone::skinning::{
     SkinInstance, SkinWeights as EngineSkinWeights, SkinningError, SkinningMode,
 };
 
-/// Максимальное число суставов в скелете.
-pub const MAX_JOINTS: usize = 256;
+/// Максимальное число суставов в скелете (движковый контракт).
+pub const MAX_JOINTS: usize = threetone::skeleton::MAX_JOINTS;
 
-/// Максимальное число влияний на вершину.
-pub const MAX_INFLUENCES: usize = 8;
+/// Максимальное число влияний на вершину (движковый контракт: 8, два vec4-блока).
+pub const MAX_INFLUENCES: usize = threetone::skinning::MAX_INFLUENCES;
 
 /// Максимальное число вершин с весами.
 pub const MAX_WEIGHTED_VERTICES: usize = 1_000_000;
@@ -1494,5 +1494,45 @@ mod tests {
         let error = RigPreview::load_native(&missing, &skeleton_state).unwrap_err();
         assert!(matches!(error, RigPreviewError::Io(_)));
         assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn rigging_limits_match_engine_contract_and_accept_eight_influences() {
+        assert_eq!(MAX_INFLUENCES, threetone::skinning::MAX_INFLUENCES);
+        assert_eq!(MAX_INFLUENCES, 8);
+        assert_eq!(MAX_JOINTS, threetone::skeleton::MAX_JOINTS);
+        let mut state = RiggingState::new();
+        for index in 1..MAX_INFLUENCES {
+            state
+                .skeleton
+                .add_joint(
+                    Joint::new(
+                        format!("j{index}"),
+                        Some(index - 1),
+                        [0.0, 0.25, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(state.skeleton.len(), MAX_INFLUENCES);
+        let influences: Vec<Weight> = (0..MAX_INFLUENCES)
+            .map(|joint| Weight { joint, value: 1.0 })
+            .collect();
+        state.assign_weights(0, influences, true).unwrap();
+        let stored = state.weights.get(0).unwrap();
+        assert_eq!(stored.len(), MAX_INFLUENCES);
+        let engine_influences: Vec<(u16, f32)> = stored
+            .influences()
+            .iter()
+            .map(|entry| (u16::try_from(entry.joint).unwrap(), entry.value))
+            .collect();
+        let canonical = EngineSkinWeights::canonicalize(&engine_influences).unwrap();
+        assert_eq!(canonical.active_count(), MAX_INFLUENCES);
+        state.validate().unwrap();
+        let preview = RigPreview::build_synthetic(&state).unwrap();
+        assert_eq!(preview.weighted_vertices(), 1);
+        assert!(preview.max_displacement().is_finite());
     }
 }

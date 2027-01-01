@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use crate::net::{
-    simulate_player_step_with_world, MoveInput, PlayerState, Snapshot, GUEST_SLOT, HOST_SLOT,
-    MAX_PLAYERS,
+    simulate_player_step_with_world, InMemoryNetwork, InMemoryTransport, MoveInput, NetError,
+    NetTransport, PlayerState, Snapshot, GUEST_SLOT, HOST_SLOT, MAX_DATAGRAM_SIZE, MAX_PLAYERS,
 };
 
 /// Ошибка клиентского предсказания/интерполяции (NET-002).
@@ -1170,6 +1172,358 @@ impl NetworkSimulator {
         ready
     }
 }
+
+/// Default maximum queued datagrams in the lossy transport simulator.
+pub const DEFAULT_SIM_MAX_QUEUED: usize = 4096;
+/// Upper bound for [`LossySimConfig::max_queued`].
+pub const MAX_SIM_MAX_QUEUED: usize = 65_536;
+
+/// Configuration for the deterministic lossy `NetTransport` wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LossySimConfig {
+    /// Base one-way latency in milliseconds.
+    pub latency_ms: u64,
+    /// Deterministic jitter range `[0, jitter_ms]`.
+    pub jitter_ms: u64,
+    /// Packet loss probability in permille `(0..=1000)`.
+    pub loss_permille: u16,
+    /// Packet duplicate probability in permille `(0..=1000)`.
+    pub duplicate_permille: u16,
+    /// Extra-delay reorder probability in permille `(0..=1000)`.
+    pub reorder_permille: u16,
+    /// Upper bound of the additional reorder delay `[1, reorder_extra_ms]`.
+    pub reorder_extra_ms: u64,
+    /// Maximum queued/in-flight datagrams before `QueueFull`.
+    pub max_queued: usize,
+    /// Seed for deterministic loss/jitter/duplicate/reorder decisions.
+    pub seed: u64,
+}
+
+impl Default for LossySimConfig {
+    fn default() -> Self {
+        Self {
+            latency_ms: 0,
+            jitter_ms: 0,
+            loss_permille: 0,
+            duplicate_permille: 0,
+            reorder_permille: 0,
+            reorder_extra_ms: 0,
+            max_queued: DEFAULT_SIM_MAX_QUEUED,
+            seed: 1,
+        }
+    }
+}
+
+impl LossySimConfig {
+    /// Validates all transport simulator bounds.
+    pub fn validate(&self) -> Result<(), NetSimError> {
+        if self.loss_permille > 1000
+            || self.duplicate_permille > 1000
+            || self.reorder_permille > 1000
+        {
+            return Err(NetSimError::InvalidConfig(
+                "loss/duplicate/reorder permille must be <= 1000",
+            ));
+        }
+        if self.latency_ms > 60_000 || self.jitter_ms > 10_000 || self.reorder_extra_ms > 10_000 {
+            return Err(NetSimError::InvalidConfig(
+                "latency/jitter/reorder delay out of supported range",
+            ));
+        }
+        if self.reorder_permille > 0 && self.reorder_extra_ms == 0 {
+            return Err(NetSimError::InvalidConfig(
+                "reorder_extra_ms must be > 0 when reorder_permille > 0",
+            ));
+        }
+        if self.max_queued == 0 || self.max_queued > MAX_SIM_MAX_QUEUED {
+            return Err(NetSimError::InvalidConfig(
+                "max_queued out of supported range 1..=65536",
+            ));
+        }
+        if self.seed == 0 {
+            return Err(NetSimError::InvalidConfig("seed must not be 0"));
+        }
+        Ok(())
+    }
+}
+
+/// Counters of the deterministic lossy transport simulator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossySimStats {
+    /// Datagrams submitted for sending.
+    pub sent: u64,
+    /// Datagrams delivered into the in-memory network.
+    pub delivered: u64,
+    /// Datagrams dropped by simulated loss.
+    pub dropped_loss: u64,
+    /// Datagrams duplicated by simulated chance.
+    pub duplicated: u64,
+    /// Datagrams that received an explicit extra reorder delay.
+    pub reordered: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SimQueuedPacket {
+    seq: u64,
+    from: SocketAddr,
+    to: SocketAddr,
+    deliver_at_ms: u64,
+    bytes: Vec<u8>,
+}
+
+struct SimHub {
+    config: LossySimConfig,
+    rng: u64,
+    now_ms: u64,
+    next_seq: u64,
+    queue: Vec<SimQueuedPacket>,
+    stats: LossySimStats,
+    network: InMemoryNetwork,
+}
+
+impl SimHub {
+    fn next_u32(&mut self) -> u32 {
+        // Same xorshift64* generator as NetworkSimulator for determinism.
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 32) as u32
+    }
+
+    fn roll_permille(&mut self, threshold: u16) -> bool {
+        if threshold == 0 {
+            return false;
+        }
+        if threshold >= 1000 {
+            return true;
+        }
+        let value = (self.next_u32() % 1000) as u16;
+        value < threshold
+    }
+
+    fn jitter(&mut self) -> u64 {
+        if self.config.jitter_ms == 0 {
+            return 0;
+        }
+        let span = self.config.jitter_ms.saturating_add(1);
+        (u64::from(self.next_u32()) % span).min(self.config.jitter_ms)
+    }
+
+    fn reorder_delay(&mut self) -> u64 {
+        let span = self.config.reorder_extra_ms.max(1);
+        (u64::from(self.next_u32()) % span).saturating_add(1)
+    }
+
+    fn allocate_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        seq
+    }
+}
+
+fn sim_lock_error() -> NetError {
+    NetError::InvalidArgument("внутренняя блокировка симулятора сети отравлена")
+}
+
+fn flush_sim_due(hub: &Arc<Mutex<SimHub>>) -> Result<(), NetError> {
+    let (ready, network) = {
+        let mut state = hub.lock().map_err(|_| sim_lock_error())?;
+        let now_ms = state.now_ms;
+        let mut ready = Vec::new();
+        let mut pending = Vec::with_capacity(state.queue.len());
+        for packet in state.queue.drain(..) {
+            if packet.deliver_at_ms <= now_ms {
+                ready.push(packet);
+            } else {
+                pending.push(packet);
+            }
+        }
+        state.queue = pending;
+        ready.sort_by(|left, right| {
+            left.deliver_at_ms
+                .cmp(&right.deliver_at_ms)
+                .then(left.seq.cmp(&right.seq))
+                .then(left.from.cmp(&right.from))
+                .then(left.to.cmp(&right.to))
+        });
+        state.stats.delivered = state
+            .stats
+            .delivered
+            .saturating_add(u64::try_from(ready.len()).unwrap_or(u64::MAX));
+        (ready, state.network.clone())
+    };
+    for packet in ready {
+        network.inject(packet.from, packet.to, packet.bytes)?;
+    }
+    Ok(())
+}
+
+/// Deterministic simulated network hub with delay/loss/jitter/duplicate/reorder.
+///
+/// Endpoints returned by [`SimulatedNetwork::endpoint`] implement
+/// [`NetTransport`] over an [`InMemoryNetwork`]. Logical time is advanced
+/// explicitly via [`SimulatedNetwork::advance_to`] before polling collab
+/// endpoints; no wall clock is used.
+#[derive(Clone)]
+pub struct SimulatedNetwork {
+    hub: Arc<Mutex<SimHub>>,
+}
+
+impl SimulatedNetwork {
+    /// Creates a simulated network with a validated configuration.
+    pub fn new(config: LossySimConfig) -> Result<Self, NetSimError> {
+        config.validate()?;
+        let hub = SimHub {
+            config,
+            rng: config.seed,
+            now_ms: 0,
+            next_seq: 1,
+            queue: Vec::new(),
+            stats: LossySimStats::default(),
+            network: InMemoryNetwork::new(),
+        };
+        Ok(Self {
+            hub: Arc::new(Mutex::new(hub)),
+        })
+    }
+
+    /// Creates a simulated endpoint backed by an in-memory endpoint.
+    pub fn endpoint(&self, port: u16) -> Result<SimulatedTransport, NetError> {
+        let network = {
+            let state = self.hub.lock().map_err(|_| sim_lock_error())?;
+            state.network.clone()
+        };
+        let inner = network.endpoint(port)?;
+        let addr = inner.local_addr()?;
+        Ok(SimulatedTransport {
+            hub: Arc::clone(&self.hub),
+            inner,
+            addr,
+        })
+    }
+
+    /// Advances logical time (monotonically) and delivers due datagrams.
+    pub fn advance_to(&self, now_ms: u64) -> Result<(), NetError> {
+        {
+            let mut state = self.hub.lock().map_err(|_| sim_lock_error())?;
+            if now_ms > state.now_ms {
+                state.now_ms = now_ms;
+            }
+        }
+        flush_sim_due(&self.hub)
+    }
+
+    /// Current logical time in milliseconds.
+    pub fn now_ms(&self) -> Result<u64, NetError> {
+        let state = self.hub.lock().map_err(|_| sim_lock_error())?;
+        Ok(state.now_ms)
+    }
+
+    /// Returns simulator counters.
+    pub fn stats(&self) -> Result<LossySimStats, NetError> {
+        let state = self.hub.lock().map_err(|_| sim_lock_error())?;
+        Ok(state.stats)
+    }
+
+    /// Number of queued/in-flight datagrams.
+    pub fn queued_len(&self) -> Result<usize, NetError> {
+        let state = self.hub.lock().map_err(|_| sim_lock_error())?;
+        Ok(state.queue.len())
+    }
+}
+
+/// One endpoint of a [`SimulatedNetwork`] implementing [`NetTransport`].
+pub struct SimulatedTransport {
+    hub: Arc<Mutex<SimHub>>,
+    inner: InMemoryTransport,
+    addr: SocketAddr,
+}
+
+impl NetTransport for SimulatedTransport {
+    fn local_addr(&self) -> Result<SocketAddr, NetError> {
+        Ok(self.addr)
+    }
+
+    fn send_datagram(&mut self, destination: SocketAddr, data: &[u8]) -> Result<(), NetError> {
+        if data.len() > MAX_DATAGRAM_SIZE {
+            return Err(NetError::DatagramTooLarge {
+                len: data.len(),
+                max: MAX_DATAGRAM_SIZE,
+            });
+        }
+        let SocketAddr::V4(dest) = destination else {
+            return Err(NetError::Unsupported("IPv6 UDP в симуляторе сети"));
+        };
+        if dest.port() == 0 {
+            return Err(NetError::InvalidAddress(
+                "порт назначения не может быть 0".into(),
+            ));
+        }
+        let mut state = self.hub.lock().map_err(|_| sim_lock_error())?;
+        let config = state.config;
+        state.stats.sent = state.stats.sent.saturating_add(1);
+        if state.roll_permille(config.loss_permille) {
+            state.stats.dropped_loss = state.stats.dropped_loss.saturating_add(1);
+            return Ok(());
+        }
+        let now_ms = state.now_ms;
+        let jitter = state.jitter();
+        let mut deliver_at_ms = now_ms
+            .saturating_add(config.latency_ms)
+            .saturating_add(jitter);
+        if state.roll_permille(config.reorder_permille) {
+            state.stats.reordered = state.stats.reordered.saturating_add(1);
+            deliver_at_ms = deliver_at_ms.saturating_add(state.reorder_delay());
+        }
+        let duplicate = state.roll_permille(config.duplicate_permille);
+        let needed = if duplicate { 2 } else { 1 };
+        if state.queue.len().saturating_add(needed) > config.max_queued {
+            return Err(NetError::QueueFull {
+                what: "очередь симулятора сети",
+                capacity: config.max_queued,
+            });
+        }
+        let seq = state.allocate_seq();
+        let packet = SimQueuedPacket {
+            seq,
+            from: self.addr,
+            to: destination,
+            deliver_at_ms,
+            bytes: data.to_vec(),
+        };
+        state.queue.push(packet);
+        if duplicate {
+            let dup_seq = state.allocate_seq();
+            let dup_jitter = state.jitter();
+            let duplicate_packet = SimQueuedPacket {
+                seq: dup_seq,
+                from: self.addr,
+                to: destination,
+                deliver_at_ms: deliver_at_ms.saturating_add(dup_jitter),
+                bytes: data.to_vec(),
+            };
+            state.queue.push(duplicate_packet);
+            state.stats.duplicated = state.stats.duplicated.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn recv_datagram(
+        &mut self,
+        buffer: &mut [u8],
+    ) -> Result<Option<(usize, SocketAddr)>, NetError> {
+        flush_sim_due(&self.hub)?;
+        self.inner.recv_datagram(buffer)
+    }
+
+    fn poll(&mut self) -> Result<(), NetError> {
+        flush_sim_due(&self.hub)?;
+        self.inner.poll()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1813,5 +2167,241 @@ mod tests {
         assert_eq!(res.kind, ReconciliationKind::Snapped);
         assert!((predictor.predicted_state().position[0] - auth_state.position[0]).abs() < 10.0);
         assert_eq!(predictor.stats().snaps, 1);
+    }
+
+    #[test]
+    fn lossy_sim_config_validation_and_limits() {
+        assert!(LossySimConfig::default().validate().is_ok());
+        assert!(LossySimConfig {
+            loss_permille: 1001,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            duplicate_permille: 1001,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            reorder_permille: 1001,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            reorder_permille: 1,
+            reorder_extra_ms: 0,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            latency_ms: 60_001,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            jitter_ms: 10_001,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            max_queued: 0,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            max_queued: MAX_SIM_MAX_QUEUED + 1,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LossySimConfig {
+            seed: 0,
+            ..LossySimConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(SimulatedNetwork::new(LossySimConfig {
+            seed: 0,
+            ..LossySimConfig::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn lossy_sim_transport_delays_forwards_and_validates_inputs() {
+        let cfg = LossySimConfig {
+            latency_ms: 30,
+            jitter_ms: 0,
+            ..LossySimConfig::default()
+        };
+        let sim = SimulatedNetwork::new(cfg).expect("sim");
+        let mut sender = sim.endpoint(0).expect("sender");
+        let mut receiver = sim.endpoint(0).expect("receiver");
+        let dst = receiver.local_addr().expect("dst");
+        let src = sender.local_addr().expect("src");
+        assert_ne!(src, dst);
+        sender.send_datagram(dst, b"hello").expect("send");
+        assert_eq!(sim.now_ms().expect("now"), 0);
+        sim.advance_to(29).expect("advance");
+        let mut buf = [0_u8; 64];
+        assert!(receiver.recv_datagram(&mut buf).expect("recv").is_none());
+        assert_eq!(sim.queued_len().expect("queued"), 1);
+        sim.advance_to(30).expect("advance");
+        let (len, from) = receiver
+            .recv_datagram(&mut buf)
+            .expect("recv")
+            .expect("ready");
+        assert_eq!(&buf[..len], b"hello");
+        assert_eq!(from, src);
+        assert_eq!(sim.queued_len().expect("queued"), 0);
+        // Logical time is monotonic.
+        sim.advance_to(10).expect("advance backwards");
+        assert_eq!(sim.now_ms().expect("now"), 30);
+
+        // Validation mirrors UDP/in-memory transport limits.
+        assert!(matches!(
+            sender.send_datagram("0.0.0.0:1".parse().unwrap(), b"x"),
+            Ok(())
+        ));
+        assert!(matches!(
+            sender.send_datagram("[::1]:40000".parse().unwrap(), b"x"),
+            Err(NetError::Unsupported(_))
+        ));
+        assert!(matches!(
+            sender.send_datagram("127.0.0.1:0".parse().unwrap(), b"x"),
+            Err(NetError::InvalidAddress(_))
+        ));
+        let huge = vec![0_u8; MAX_DATAGRAM_SIZE + 1];
+        assert!(matches!(
+            sender.send_datagram(dst, &huge),
+            Err(NetError::DatagramTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn lossy_sim_transport_is_deterministic_with_loss_dup_reorder() {
+        fn run(cfg: LossySimConfig) -> (Vec<Vec<u8>>, LossySimStats) {
+            let sim = SimulatedNetwork::new(cfg).expect("sim");
+            let mut sender = sim.endpoint(0).expect("sender");
+            let mut receiver = sim.endpoint(0).expect("receiver");
+            let dst = receiver.local_addr().expect("dst");
+            let src = sender.local_addr().expect("src");
+            for index in 0..120_u32 {
+                sender
+                    .send_datagram(dst, &index.to_le_bytes())
+                    .expect("send");
+            }
+            let mut received = Vec::new();
+            let mut buf = [0_u8; 64];
+            for now in 0..=200_u64 {
+                sim.advance_to(now).expect("advance");
+                while let Some((len, from)) = receiver.recv_datagram(&mut buf).expect("recv") {
+                    assert_eq!(from, src);
+                    received.push(buf[..len].to_vec());
+                }
+            }
+            let stats = sim.stats().expect("stats");
+            (received, stats)
+        }
+        let cfg = LossySimConfig {
+            latency_ms: 20,
+            jitter_ms: 10,
+            loss_permille: 200,
+            duplicate_permille: 300,
+            reorder_permille: 300,
+            reorder_extra_ms: 20,
+            max_queued: DEFAULT_SIM_MAX_QUEUED,
+            seed: 12345,
+        };
+        let first = run(cfg);
+        let second = run(cfg);
+        assert_eq!(first, second, "same seed/config equals same delivery");
+        let (received, stats) = first;
+        assert_eq!(stats.sent, 120);
+        assert!(stats.dropped_loss > 0);
+        assert!(stats.duplicated > 0);
+        assert!(stats.reordered > 0);
+        assert_eq!(received.len() as u64, stats.delivered);
+        assert!(received.len() as u64 + stats.dropped_loss == stats.sent + stats.duplicated);
+
+        // 100% reorder with a large extra delay produces observable inversions.
+        let reorder_cfg = LossySimConfig {
+            reorder_permille: 1000,
+            reorder_extra_ms: 50,
+            seed: 99,
+            ..LossySimConfig::default()
+        };
+        let sim = SimulatedNetwork::new(reorder_cfg).expect("sim");
+        let mut sender = sim.endpoint(0).expect("sender");
+        let mut receiver = sim.endpoint(0).expect("receiver");
+        let dst = receiver.local_addr().expect("dst");
+        for index in 0..40_u8 {
+            sender.send_datagram(dst, &[index]).expect("send");
+        }
+        sim.advance_to(100).expect("advance");
+        let mut buf = [0_u8; 8];
+        let mut order = Vec::new();
+        while let Some((len, _)) = receiver.recv_datagram(&mut buf).expect("recv") {
+            assert_eq!(len, 1);
+            order.push(buf[0]);
+        }
+        assert_eq!(order.len(), 40);
+        assert_eq!(sim.stats().expect("stats").reordered, 40);
+        assert!(
+            order.windows(2).any(|pair| pair[0] > pair[1]),
+            "reorder delay must be able to invert delivery order"
+        );
+    }
+
+    #[test]
+    fn lossy_sim_transport_duplicate_queue_limit_and_cleanup() {
+        let dup_cfg = LossySimConfig {
+            duplicate_permille: 1000,
+            ..LossySimConfig::default()
+        };
+        let sim = SimulatedNetwork::new(dup_cfg).expect("sim");
+        let mut sender = sim.endpoint(0).expect("sender");
+        let mut receiver = sim.endpoint(0).expect("receiver");
+        let dst = receiver.local_addr().expect("dst");
+        sender.send_datagram(dst, b"dup").expect("send");
+        assert_eq!(sim.stats().expect("stats").duplicated, 1);
+        assert_eq!(sim.queued_len().expect("queued"), 2);
+        sim.advance_to(0).expect("advance");
+        let mut buf = [0_u8; 16];
+        let mut count = 0_usize;
+        while let Some((len, _)) = receiver.recv_datagram(&mut buf).expect("recv") {
+            assert_eq!(&buf[..len], b"dup");
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        assert_eq!(sim.stats().expect("stats").delivered, 2);
+
+        let queue_cfg = LossySimConfig {
+            latency_ms: 100,
+            max_queued: 2,
+            ..LossySimConfig::default()
+        };
+        let sim = SimulatedNetwork::new(queue_cfg).expect("sim");
+        let mut sender = sim.endpoint(0).expect("sender");
+        let mut receiver = sim.endpoint(0).expect("receiver");
+        let dst = receiver.local_addr().expect("dst");
+        sender.send_datagram(dst, b"a").expect("first");
+        sender.send_datagram(dst, b"b").expect("second");
+        assert!(matches!(
+            sender.send_datagram(dst, b"c"),
+            Err(NetError::QueueFull { capacity: 2, .. })
+        ));
+        sim.advance_to(100).expect("advance");
+        let mut buf = [0_u8; 16];
+        assert!(receiver.recv_datagram(&mut buf).expect("recv").is_some());
+        assert!(receiver.recv_datagram(&mut buf).expect("recv").is_some());
+        assert!(receiver.recv_datagram(&mut buf).expect("recv").is_none());
     }
 }

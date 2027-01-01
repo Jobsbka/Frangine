@@ -23,9 +23,12 @@ use std::path::PathBuf;
 
 use threetone::collab::{
     ClientEvent, CollabClient, CollabClientConfig, CollabError, CollabHost, CollabHostConfig,
-    HostEvent, LeaseInfo, LeaseOutcome, PeerId, PeerInfo, PeerPresence, PeerRole, RejectCode,
-    COLLAB_VERSION, MAX_LEASE_KEY_BYTES, MAX_OP_BYTES, MAX_PEER_NAME_BYTES, MAX_PREVIEW_BYTES,
+    HostEvent, InviteError, LeaseInfo, LeaseOutcome, PeerId, PeerInfo, PeerPresence, PeerRole,
+    RejectCode, SessionToken, TokenError, COLLAB_VERSION, MAX_LEASE_KEY_BYTES, MAX_OP_BYTES,
+    MAX_PEER_NAME_BYTES, MAX_PREVIEW_BYTES,
 };
+#[cfg(test)]
+use threetone::collab::{CollabAudit, SessionInvite};
 use threetone::location_ops::{self, LocationDocument, LocationOp, OpEffect};
 use threetone::native_scene::NativeScene;
 #[cfg(test)]
@@ -999,6 +1002,9 @@ pub struct SessionArgs {
     pub launch: Option<SessionLaunch>,
     /// Explicit participant name from `--session-name`.
     pub name: Option<String>,
+    /// Optional session token from `--session-token` (host required token or
+    /// guest presented token).
+    pub session_token: Option<SessionToken>,
 }
 
 impl SessionArgs {
@@ -1007,6 +1013,18 @@ impl SessionArgs {
     #[must_use]
     pub fn mode(&self) -> SessionLaunch {
         self.launch.unwrap_or(SessionLaunch::None)
+    }
+}
+
+impl From<TokenError> for SessionError {
+    fn from(error: TokenError) -> Self {
+        Self::InvalidToken(error)
+    }
+}
+
+impl From<InviteError> for SessionError {
+    fn from(error: InviteError) -> Self {
+        Self::InvalidInvite(error)
     }
 }
 
@@ -1071,6 +1089,10 @@ pub enum SessionError {
     },
     /// Operation is not valid in the current session state.
     InvalidOperation(String),
+    /// Session token is malformed.
+    InvalidToken(TokenError),
+    /// Session invite string is malformed or invalid.
+    InvalidInvite(InviteError),
 }
 
 impl SessionError {
@@ -1104,6 +1126,14 @@ impl SessionError {
                 lang::msg_session_err_preview_too_large(lang, *size, *limit)
             }
             Self::InvalidOperation(detail) => lang::msg_session_err_invalid_operation(lang, detail),
+            Self::InvalidToken(error) => match lang {
+                Lang::Ru => format!("некорректный токен сессии: {error}"),
+                Lang::En => format!("invalid session token: {error}"),
+            },
+            Self::InvalidInvite(error) => match lang {
+                Lang::Ru => format!("некорректное приглашение сессии: {error}"),
+                Lang::En => format!("invalid session invite: {error}"),
+            },
         }
     }
 }
@@ -1501,7 +1531,7 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    /// Starts a UDP host bound to `0.0.0.0:<port>`.
+    /// Starts a UDP host bound to `0.0.0.0:<port>` without a session token.
     ///
     /// The LAN IPv4 hint list is obtained from
     /// `platform_net::local_ipv4_addresses()`; an empty/failed enumeration is
@@ -1514,6 +1544,18 @@ impl SessionState {
         name: &str,
         scene: NativeScene,
         lang: Lang,
+    ) -> Result<Self, SessionError> {
+        Self::start_host_udp_with_token(port, name, scene, lang, None)
+    }
+
+    /// Starts a UDP host bound to `0.0.0.0:<port>` with an optional required
+    /// session token. When `token` is `Some`, guests must present it in Hello.
+    pub fn start_host_udp_with_token(
+        port: u16,
+        name: &str,
+        scene: NativeScene,
+        lang: Lang,
+        token: Option<SessionToken>,
     ) -> Result<Self, SessionError> {
         validate_host_port(port)?;
         let name = validate_session_name(name, lang)?;
@@ -1528,6 +1570,7 @@ impl SessionState {
             lang,
             lan_ips,
             0,
+            token,
         )?;
         match DiscoveryAnnouncer::start(&session.local_name, session.bound_port) {
             Ok(announcer) => session.announcer = Some(announcer),
@@ -1545,6 +1588,19 @@ impl SessionState {
         scene: NativeScene,
         lang: Lang,
     ) -> Result<Self, SessionError> {
+        Self::start_host_memory_with_token(network, endpoint_port, name, scene, lang, None)
+    }
+
+    /// Starts an in-memory host with an optional required session token.
+    #[cfg(test)]
+    pub fn start_host_memory_with_token(
+        network: &InMemoryNetwork,
+        endpoint_port: u16,
+        name: &str,
+        scene: NativeScene,
+        lang: Lang,
+        token: Option<SessionToken>,
+    ) -> Result<Self, SessionError> {
         let name = validate_session_name(name, lang)?;
         let transport = network
             .endpoint(endpoint_port)
@@ -1556,6 +1612,7 @@ impl SessionState {
             lang,
             vec![Ipv4Addr::LOCALHOST],
             endpoint_port,
+            token,
         )
     }
 
@@ -1566,6 +1623,7 @@ impl SessionState {
         lang: Lang,
         lan_ips: Vec<Ipv4Addr>,
         _requested_port: u16,
+        token: Option<SessionToken>,
     ) -> Result<Self, SessionError> {
         let local_addr = transport
             .local_addr()
@@ -1576,6 +1634,7 @@ impl SessionState {
         let config = CollabHostConfig {
             host_name: name.clone(),
             host_workspace: LOCATION_WORKSPACE.to_owned(),
+            session_token: token,
             ..CollabHostConfig::default()
         };
         let host = CollabHost::new(transport, document, config)
@@ -1631,12 +1690,22 @@ impl SessionState {
         name: &str,
         lang: Lang,
     ) -> Result<Self, SessionError> {
+        Self::start_join_udp_with_token(host_addr, name, lang, None)
+    }
+
+    /// Creates a UDP client presenting an optional session token.
+    pub fn start_join_udp_with_token(
+        host_addr: SocketAddr,
+        name: &str,
+        lang: Lang,
+        token: Option<SessionToken>,
+    ) -> Result<Self, SessionError> {
         let host_addr = validate_host_addr(host_addr)?;
         let name = validate_session_name(name, lang)?;
         let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let socket = UdpSocket::bind(bind_addr)
             .map_err(|error| SessionError::BindFailed(error.to_string()))?;
-        Self::start_join_with_transport(EditorTransport::udp(socket), host_addr, name, lang)
+        Self::start_join_with_transport(EditorTransport::udp(socket), host_addr, name, lang, token)
     }
 
     /// Creates an in-memory client endpoint for deterministic tests.
@@ -1647,12 +1716,30 @@ impl SessionState {
         name: &str,
         lang: Lang,
     ) -> Result<Self, SessionError> {
+        Self::start_join_memory_with_token(network, host_addr, name, lang, None)
+    }
+
+    /// Creates an in-memory client endpoint presenting an optional token.
+    #[cfg(test)]
+    pub fn start_join_memory_with_token(
+        network: &InMemoryNetwork,
+        host_addr: SocketAddr,
+        name: &str,
+        lang: Lang,
+        token: Option<SessionToken>,
+    ) -> Result<Self, SessionError> {
         let host_addr = validate_host_addr(host_addr)?;
         let name = validate_session_name(name, lang)?;
         let transport = network
             .endpoint(0)
             .map_err(|error| SessionError::BindFailed(error.to_string()))?;
-        Self::start_join_with_transport(EditorTransport::Memory(transport), host_addr, name, lang)
+        Self::start_join_with_transport(
+            EditorTransport::Memory(transport),
+            host_addr,
+            name,
+            lang,
+            token,
+        )
     }
 
     fn start_join_with_transport(
@@ -1660,6 +1747,7 @@ impl SessionState {
         host_addr: SocketAddr,
         name: String,
         lang: Lang,
+        token: Option<SessionToken>,
     ) -> Result<Self, SessionError> {
         let local_addr = transport
             .local_addr()
@@ -1669,8 +1757,11 @@ impl SessionState {
             requested_role: PeerRole::Editor,
             ..CollabClientConfig::default()
         };
-        let client = CollabClient::connect(transport, host_addr, config, 0)
-            .map_err(|error| SessionError::Collab(error.to_string()))?;
+        let client = match token {
+            Some(token) => CollabClient::connect_with_token(transport, host_addr, config, token, 0),
+            None => CollabClient::connect(transport, host_addr, config, 0),
+        }
+        .map_err(|error| SessionError::Collab(error.to_string()))?;
         Ok(Self {
             role: SessionRole::Client(client),
             is_host: false,
@@ -1862,6 +1953,16 @@ impl SessionState {
     #[must_use]
     pub fn discovery_error(&self) -> Option<&str> {
         self.discovery_error.as_deref()
+    }
+
+    /// Security/audit counters of the active collab endpoint.
+    #[cfg(test)]
+    #[must_use]
+    pub fn audit(&self) -> CollabAudit {
+        match &self.role {
+            SessionRole::Host(host) => host.audit(),
+            SessionRole::Client(client) => client.audit(),
+        }
     }
 
     /// Active leases known to this endpoint at `now_ms`, sorted by key.
@@ -2940,6 +3041,11 @@ impl SessionState {
         if self.connected {
             self.next_reconnect_ms = None;
             return;
+        }
+        if let SessionRole::Client(client) = &self.role {
+            if client.token_rejected() {
+                return;
+            }
         }
         let has_peer = match &self.role {
             SessionRole::Client(client) => client.peer_id().is_some(),
@@ -4930,5 +5036,206 @@ mod tests {
         assert!(host_saw_leave, "host did not process guest Leave over UDP");
         host.stop_session();
         assert!(host.session.is_none());
+    }
+
+    #[test]
+    fn session_token_invite_helpers_and_cli_token_validation() {
+        let token = SessionToken::from_seed(123);
+        let hex = token.to_hex();
+        assert_eq!(hex.parse::<SessionToken>().unwrap(), token);
+        assert_eq!(hex.to_uppercase().parse::<SessionToken>().unwrap(), token);
+        let empty_error = match "".parse::<SessionToken>() {
+            Err(error) => SessionError::from(error),
+            Ok(_) => panic!("empty token must be rejected"),
+        };
+        assert!(matches!(
+            empty_error,
+            SessionError::InvalidToken(TokenError::InvalidLength { found: 0, .. })
+        ));
+        let short_error = match "not-hex".parse::<SessionToken>() {
+            Err(error) => SessionError::from(error),
+            Ok(_) => panic!("short token must be rejected"),
+        };
+        assert!(matches!(
+            short_error,
+            SessionError::InvalidToken(TokenError::InvalidLength { .. })
+        ));
+        let bad_char = format!("{}z", &hex[..31]);
+        let char_error = match bad_char.parse::<SessionToken>() {
+            Err(error) => SessionError::from(error),
+            Ok(_) => panic!("non-hex token must be rejected"),
+        };
+        assert!(matches!(
+            char_error,
+            SessionError::InvalidToken(TokenError::InvalidChar { .. })
+        ));
+        let args = SessionArgs {
+            session_token: Some(token),
+            ..SessionArgs::default()
+        };
+        assert_eq!(args.session_token, Some(token));
+        assert_eq!(args.mode(), SessionLaunch::None);
+
+        let invite = SessionInvite::new("127.0.0.1:47800".parse().unwrap(), token).unwrap();
+        let text = invite.format_string();
+        assert_eq!(SessionInvite::parse(&text).unwrap(), invite);
+        assert_eq!(
+            SessionInvite::parse("bad#invite"),
+            Err(InviteError::InvalidAddress)
+        );
+        let invite_error = SessionError::from(InviteError::InvalidAddress);
+        assert!(matches!(invite_error, SessionError::InvalidInvite(_)));
+        assert!(!invite_error.localized(Lang::Ru).is_empty());
+        assert!(!invite_error.localized(Lang::En).is_empty());
+        assert!(char_error.localized(Lang::En).contains("invalid"));
+        assert!(char_error.localized(Lang::Ru).contains("токен"));
+    }
+
+    #[test]
+    fn host_token_required_guest_token_flow_and_audit() {
+        let network = InMemoryNetwork::new();
+        let token = SessionToken::from_seed(55);
+        let mut host = SessionState::start_host_memory_with_token(
+            &network,
+            0,
+            "host",
+            small_scene(),
+            Lang::Ru,
+            Some(token),
+        )
+        .unwrap();
+        let host_addr = host.host_addr();
+        let invite = SessionInvite::new(host_addr, token).unwrap();
+        let invite_text = invite.format_string();
+        assert_eq!(SessionInvite::parse(&invite_text).unwrap(), invite);
+
+        // Wrong token is rejected with a typed notice and never connects.
+        let mut wrong = SessionState::start_join_memory_with_token(
+            &network,
+            host_addr,
+            "wrong",
+            Lang::Ru,
+            Some(SessionToken::from_seed(56)),
+        )
+        .unwrap();
+        let mut wrong_notices = Vec::new();
+        for _ in 0..4 {
+            let _ = host.poll(0);
+            wrong_notices.extend(wrong.poll(0).unwrap().notices);
+        }
+        assert!(!wrong.is_connected());
+        assert!(wrong_notices.iter().any(|notice| matches!(
+            notice,
+            SessionNotice::Rejected {
+                code: Some(RejectCode::InvalidToken),
+                ..
+            }
+        )));
+        assert_eq!(host.audit().rejected_token, 1);
+        assert_eq!(wrong.audit().rejected_token, 1);
+        assert_eq!(host.peers().len(), 1);
+
+        // Missing token is rejected as well.
+        let mut missing =
+            SessionState::start_join_memory(&network, host_addr, "missing", Lang::Ru).unwrap();
+        let mut missing_notices = Vec::new();
+        for _ in 0..4 {
+            let _ = host.poll(0);
+            missing_notices.extend(missing.poll(0).unwrap().notices);
+        }
+        assert!(!missing.is_connected());
+        assert!(missing_notices.iter().any(|notice| matches!(
+            notice,
+            SessionNotice::Rejected {
+                code: Some(RejectCode::InvalidToken),
+                ..
+            }
+        )));
+        assert_eq!(host.audit().rejected_token, 2);
+        let _ = host.close(20);
+        let _ = wrong.close(20);
+        let _ = missing.close(20);
+    }
+
+    #[test]
+    fn host_token_accepts_invite_and_legacy_compat() {
+        let network = InMemoryNetwork::new();
+        let token = SessionToken::from_seed(55);
+        let mut host = SessionState::start_host_memory_with_token(
+            &network,
+            0,
+            "host",
+            small_scene(),
+            Lang::Ru,
+            Some(token),
+        )
+        .unwrap();
+        let host_addr = host.host_addr();
+        let invite = SessionInvite::new(host_addr, token).unwrap();
+        let invite_text = invite.format_string();
+        assert_eq!(SessionInvite::parse(&invite_text).unwrap(), invite);
+
+        // Joining through the parsed invite presents the token and syncs.
+        let parsed_invite = SessionInvite::parse(&invite_text).unwrap();
+        let mut good = SessionState::start_join_memory_with_token(
+            &network,
+            parsed_invite.addr,
+            "good",
+            Lang::Ru,
+            Some(parsed_invite.token),
+        )
+        .unwrap();
+        for _ in 0..20 {
+            let _ = host.poll(10);
+            let _ = good.poll(10);
+        }
+        assert!(good.is_connected());
+        assert_eq!(
+            good.canonical_scene().unwrap(),
+            host.canonical_scene().unwrap()
+        );
+        assert_eq!(good.audit().rejected_token, 0);
+        assert_eq!(host.audit().rejected_token, 0);
+        let _ = host.close(20);
+        let _ = good.close(20);
+
+        // Tokenless host accepts both tokenless and token-bearing guests.
+        let mut legacy =
+            SessionState::start_host_memory(&network, 0, "legacy", small_scene(), Lang::Ru)
+                .unwrap();
+        let legacy_addr = legacy.host_addr();
+        let mut plain =
+            SessionState::start_join_memory(&network, legacy_addr, "plain", Lang::Ru).unwrap();
+        let mut with_token = SessionState::start_join_memory_with_token(
+            &network,
+            legacy_addr,
+            "with",
+            Lang::Ru,
+            Some(token),
+        )
+        .unwrap();
+        for _ in 0..20 {
+            let _ = legacy.poll(30);
+            let _ = plain.poll(30);
+            let _ = with_token.poll(30);
+        }
+        assert!(plain.is_connected());
+        assert!(with_token.is_connected());
+        assert_eq!(legacy.audit().rejected_token, 0);
+
+        // Malformed datagrams are audited without panicking.
+        let before = legacy.audit().dropped_invalid;
+        network
+            .inject(
+                "127.0.0.1:59999".parse().unwrap(),
+                legacy_addr,
+                vec![1, 2, 3],
+            )
+            .unwrap();
+        let _ = legacy.poll(40);
+        assert!(legacy.audit().dropped_invalid > before);
+        let _ = legacy.close(50);
+        let _ = plain.close(50);
+        let _ = with_token.close(50);
     }
 }

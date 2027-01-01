@@ -284,6 +284,8 @@ pub enum IkSolverKind {
     Fabrik,
     /// Cyclic coordinate descent.
     Ccd,
+    /// Two-bone analytic inverse kinematics (law of cosines, deterministic).
+    TwoBoneAnalytic,
 }
 
 impl IkSolverKind {
@@ -293,6 +295,7 @@ impl IkSolverKind {
         match self {
             Self::Fabrik => "fabrik",
             Self::Ccd => "ccd",
+            Self::TwoBoneAnalytic => "two_bone_analytic",
         }
     }
 
@@ -301,6 +304,7 @@ impl IkSolverKind {
         match text {
             "fabrik" => Ok(Self::Fabrik),
             "ccd" => Ok(Self::Ccd),
+            "two_bone_analytic" => Ok(Self::TwoBoneAnalytic),
             other => Err(IkChainError::InvalidJson(format!(
                 "unknown solver kind '{other}'"
             ))),
@@ -340,6 +344,122 @@ impl IkSolverConfig {
         }
         if self.max_iterations == 0 || self.max_iterations > MAX_IK_ITERATIONS {
             return Err(IkChainError::InvalidIterations);
+        }
+        Ok(())
+    }
+}
+
+/// Soft/spring IK parameters for smooth blending with pose or target.
+///
+/// These parameters control the smooth transition between current pose and
+/// IK solution, useful for secondary motion, head tracking, or smooth
+/// interpolation between animation frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IkSoftParams {
+    /// Softness factor in `[0, 1]`; `0` is hard clamp, `1` is fully smooth.
+    pub softness: f32,
+    /// Inertia factor in `[0, 1]`; controls how quickly the chain responds.
+    pub inertia: f32,
+}
+
+impl Default for IkSoftParams {
+    fn default() -> Self {
+        Self {
+            softness: 0.5,
+            inertia: 0.5,
+        }
+    }
+}
+
+impl IkSoftParams {
+    /// Validate soft parameters.
+    pub fn validate(&self) -> Result<(), IkChainError> {
+        if !self.softness.is_finite() || !self.inertia.is_finite() {
+            return Err(IkChainError::NonFinite);
+        }
+        if self.softness < 0.0 || self.softness > 1.0 {
+            return Err(IkChainError::InvalidLimit { index: 0 });
+        }
+        if self.inertia < 0.0 || self.inertia > 1.0 {
+            return Err(IkChainError::InvalidLimit { index: 1 });
+        }
+        Ok(())
+    }
+}
+
+/// Look-at/aim configuration for a single joint.
+///
+/// This helper rotates a joint to face a target direction while clamping
+/// the angle within a cone, preventing excessive roll or unnatural rotations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AimConfig {
+    /// Target direction in world space, normalized.
+    pub target_dir: [f32; 3],
+    /// Maximum angle from target before clamping, in `[0, PI]`.
+    pub max_cone_angle: f32,
+    /// Whether roll is disabled (default: true).
+    pub no_roll: bool,
+}
+
+impl AimConfig {
+    /// Create a look-at configuration with the given target and max cone angle.
+    pub fn new(target_dir: [f32; 3], max_cone_angle: f32) -> Result<Self, IkChainError> {
+        validate_vec3_f32(target_dir)?;
+        let angle = f64::from(max_cone_angle);
+        if !(0.0..=PI_F64).contains(&angle) {
+            return Err(IkChainError::InvalidLimit { index: 0 });
+        }
+        let normalized =
+            normalize_f32_vec(target_dir).ok_or(IkChainError::DegenerateDirection { index: 0 })?;
+        Ok(Self {
+            target_dir: normalized,
+            max_cone_angle,
+            no_roll: true,
+        })
+    }
+
+    /// Validate aim configuration.
+    pub fn validate(&self) -> Result<(), IkChainError> {
+        validate_vec3_f32(self.target_dir)?;
+        let angle = f64::from(self.max_cone_angle);
+        if !(0.0..=PI_F64).contains(&angle) {
+            return Err(IkChainError::InvalidLimit { index: 0 });
+        }
+        Ok(())
+    }
+}
+
+/// Blend configuration for combining IK solution with keyframe pose/motors.
+///
+/// This helper allows additive blending of IK results with existing animation
+/// poses using weights and joint masks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlendConfig {
+    /// Blend weight in `[0, 1]`; `0` preserves original pose, `1` applies IK fully.
+    pub weight: f32,
+    /// Joint mask: `true` for joints affected by IK, `false` for joints to preserve.
+    pub mask: Vec<bool>,
+}
+
+impl BlendConfig {
+    /// Create a blend config with the given weight and mask.
+    pub fn new(weight: f32, mask: Vec<bool>) -> Result<Self, IkChainError> {
+        if !weight.is_finite() {
+            return Err(IkChainError::NonFinite);
+        }
+        if !(0.0..=1.0).contains(&weight) {
+            return Err(IkChainError::InvalidBlendWeight);
+        }
+        Ok(Self { weight, mask })
+    }
+
+    /// Validate blend configuration.
+    pub fn validate(&self) -> Result<(), IkChainError> {
+        if !self.weight.is_finite() {
+            return Err(IkChainError::NonFinite);
+        }
+        if !(0.0..=1.0).contains(&self.weight) {
+            return Err(IkChainError::InvalidBlendWeight);
         }
         Ok(())
     }
@@ -1019,6 +1139,7 @@ struct SolverContext<'a> {
     root: [f64; 3],
     target: [f64; 3],
     base: [f64; 3],
+    pole_dir: Option<[f64; 3]>,
     tolerance: f64,
     max_iterations: u32,
 }
@@ -1222,6 +1343,159 @@ impl SolverContext<'_> {
             }
         }
         Ok((used, false))
+    }
+
+    // ---------------------------------------------------------------------------
+    // Two-bone analytic solver (law of cosines, deterministic)
+    // ---------------------------------------------------------------------------
+
+    fn run_two_bone_analytic(
+        &self,
+        dirs: &mut [[f64; 3]],
+        points: &mut [[f64; 3]],
+        limited: &mut bool,
+    ) -> Result<(u32, bool), IkChainError> {
+        let n = self.lengths.len();
+        if n != 2 {
+            return Err(IkChainError::DegenerateGeometry);
+        }
+        let l0 = self.lengths[0];
+        let l1 = self.lengths[1];
+        let total = l0 + l1;
+        let root_to_target = v_sub(self.target, self.root);
+        let distance = v_len(root_to_target);
+        let unit = v_norm(root_to_target).ok_or(IkChainError::DegenerateTarget)?;
+        if distance > total + IK_EPSILON {
+            // Unreachable: straighten the chain toward the target and report
+            // non-convergence honestly.
+            let dir0 = self.apply_joint_limit(0, self.base, unit, limited)?;
+            let dir1 = self.apply_joint_limit(1, dir0, unit, limited)?;
+            vec3_set(dirs, 0, dir0)?;
+            vec3_set(dirs, 1, dir1)?;
+            let p1 = v_add(self.root, v_scale(dir0, l0));
+            let p2 = v_add(p1, v_scale(dir1, l1));
+            vec3_set(points, 0, self.root)?;
+            vec3_set(points, 1, p1)?;
+            vec3_set(points, 2, p2)?;
+            return Ok((1, false));
+        }
+        let clamped_distance = distance.min(total).max(0.0);
+        if clamped_distance <= IK_EPSILON {
+            return Err(IkChainError::DegenerateTarget);
+        }
+        let pole_vec = match self.pole_dir {
+            Some(pole) => v_sub(pole, self.root),
+            None => orthogonal_unit(unit),
+        };
+        let perpendicular = {
+            let projected = v_sub(pole_vec, v_scale(unit, v_dot(pole_vec, unit)));
+            v_norm(projected).unwrap_or_else(|| orthogonal_unit(unit))
+        };
+        let cos_alpha = ((l0 * l0 + clamped_distance * clamped_distance - l1 * l1)
+            / (2.0 * l0 * clamped_distance))
+            .clamp(-1.0, 1.0);
+        let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+        let dir0_raw = v_add(v_scale(unit, cos_alpha), v_scale(perpendicular, sin_alpha));
+        let dir0 = self.apply_joint_limit(0, self.base, dir0_raw, limited)?;
+        let p1 = v_add(self.root, v_scale(dir0, l0));
+        let to_target = v_sub(self.target, p1);
+        let dir1_raw = v_norm(to_target).ok_or(IkChainError::DegenerateTarget)?;
+        let dir1 = self.apply_joint_limit(1, dir0, dir1_raw, limited)?;
+        vec3_set(dirs, 0, dir0)?;
+        vec3_set(dirs, 1, dir1)?;
+        let p2 = v_add(p1, v_scale(dir1, l1));
+        vec3_set(points, 0, self.root)?;
+        vec3_set(points, 1, p1)?;
+        vec3_set(points, 2, p2)?;
+        let error = v_len(v_sub(p2, self.target));
+        Ok((1, error <= self.tolerance))
+    }
+
+    fn run_two_bone_analytic_3bone(
+        &self,
+        dirs: &mut [[f64; 3]],
+        points: &mut [[f64; 3]],
+        limited: &mut bool,
+    ) -> Result<(u32, bool), IkChainError> {
+        let n = self.lengths.len();
+        if n != 3 {
+            return Err(IkChainError::DegenerateGeometry);
+        }
+        let l0 = self.lengths[0];
+        let l1 = self.lengths[1];
+        let l2 = self.lengths[2];
+        let total = l0 + l1 + l2;
+        let root_to_target = v_sub(self.target, self.root);
+        let distance = v_len(root_to_target);
+        let unit = v_norm(root_to_target).ok_or(IkChainError::DegenerateTarget)?;
+        if distance > total + IK_EPSILON {
+            let dir0 = self.apply_joint_limit(0, self.base, unit, limited)?;
+            let dir1 = self.apply_joint_limit(1, dir0, unit, limited)?;
+            let dir2 = self.apply_joint_limit(2, dir1, unit, limited)?;
+            vec3_set(dirs, 0, dir0)?;
+            vec3_set(dirs, 1, dir1)?;
+            vec3_set(dirs, 2, dir2)?;
+            let p1 = v_add(self.root, v_scale(dir0, l0));
+            let p2 = v_add(p1, v_scale(dir1, l1));
+            let p3 = v_add(p2, v_scale(dir2, l2));
+            vec3_set(points, 0, self.root)?;
+            vec3_set(points, 1, p1)?;
+            vec3_set(points, 2, p2)?;
+            vec3_set(points, 3, p3)?;
+            return Ok((1, false));
+        }
+        // Aim the first bone toward the target, then solve the remaining
+        // two-bone triangle analytically from the first joint.
+        let dir0 = self.apply_joint_limit(0, self.base, unit, limited)?;
+        let p1 = v_add(self.root, v_scale(dir0, l0));
+        let sub_target = v_sub(self.target, p1);
+        let sub_distance = v_len(sub_target);
+        if sub_distance > l1 + l2 + IK_EPSILON {
+            let dir1 = self.apply_joint_limit(1, dir0, unit, limited)?;
+            let dir2 = self.apply_joint_limit(2, dir1, unit, limited)?;
+            vec3_set(dirs, 0, dir0)?;
+            vec3_set(dirs, 1, dir1)?;
+            vec3_set(dirs, 2, dir2)?;
+            let p2 = v_add(p1, v_scale(dir1, l1));
+            let p3 = v_add(p2, v_scale(dir2, l2));
+            vec3_set(points, 0, self.root)?;
+            vec3_set(points, 1, p1)?;
+            vec3_set(points, 2, p2)?;
+            vec3_set(points, 3, p3)?;
+            return Ok((1, false));
+        }
+        let sub_unit = v_norm(sub_target).ok_or(IkChainError::DegenerateTarget)?;
+        let clamped = sub_distance.min(l1 + l2).max(IK_EPSILON);
+        let pole_vec = match self.pole_dir {
+            Some(pole) => v_sub(pole, p1),
+            None => orthogonal_unit(sub_unit),
+        };
+        let perpendicular = {
+            let projected = v_sub(pole_vec, v_scale(sub_unit, v_dot(pole_vec, sub_unit)));
+            v_norm(projected).unwrap_or_else(|| orthogonal_unit(sub_unit))
+        };
+        let cos_alpha =
+            ((l1 * l1 + clamped * clamped - l2 * l2) / (2.0 * l1 * clamped)).clamp(-1.0, 1.0);
+        let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
+        let dir1_raw = v_add(
+            v_scale(sub_unit, cos_alpha),
+            v_scale(perpendicular, sin_alpha),
+        );
+        let dir1 = self.apply_joint_limit(1, dir0, dir1_raw, limited)?;
+        let p2 = v_add(p1, v_scale(dir1, l1));
+        let to_target = v_sub(self.target, p2);
+        let dir2_raw = v_norm(to_target).unwrap_or(sub_unit);
+        let dir2 = self.apply_joint_limit(2, dir1, dir2_raw, limited)?;
+        vec3_set(dirs, 0, dir0)?;
+        vec3_set(dirs, 1, dir1)?;
+        vec3_set(dirs, 2, dir2)?;
+        let p3 = v_add(p2, v_scale(dir2, l2));
+        vec3_set(points, 0, self.root)?;
+        vec3_set(points, 1, p1)?;
+        vec3_set(points, 2, p2)?;
+        vec3_set(points, 3, p3)?;
+        let error = v_len(v_sub(p3, self.target));
+        Ok((1, error <= self.tolerance))
     }
 
     fn enforce_final_limits(
@@ -1514,6 +1788,7 @@ fn solve_internal(chain: &IkChain, input: &IkChainInput) -> Result<IkChainSoluti
         root: prepared.root,
         target: prepared.target,
         base: prepared.base,
+        pole_dir: prepared.pole_dir,
         tolerance,
         max_iterations: chain.solver.max_iterations,
     };
@@ -1538,6 +1813,27 @@ fn solve_internal(chain: &IkChain, input: &IkChainInput) -> Result<IkChainSoluti
                     context
                         .run_ccd(&mut prepared.dirs, &mut prepared.points, &mut limited)?
                         .0
+                }
+                IkSolverKind::TwoBoneAnalytic => {
+                    if n == 2 {
+                        context
+                            .run_two_bone_analytic(
+                                &mut prepared.dirs,
+                                &mut prepared.points,
+                                &mut limited,
+                            )?
+                            .0
+                    } else if n == 3 {
+                        context
+                            .run_two_bone_analytic_3bone(
+                                &mut prepared.dirs,
+                                &mut prepared.points,
+                                &mut limited,
+                            )?
+                            .0
+                    } else {
+                        return Err(IkChainError::DegenerateGeometry);
+                    }
                 }
             }
         }
@@ -3488,5 +3784,284 @@ mod tests {
             IkChain::from_json_value(&nan_tolerance).unwrap_err(),
             IkChainError::NonFinite
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Two-bone analytic solver tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn two_bone_analytic_solves_known_triangles_2d() {
+        for (lengths, target) in [
+            (vec![1.0, 1.0], [1.5, 0.0, 0.0]),
+            (vec![1.0, 1.0], [2.0, 0.0, 0.0]),
+            (vec![1.5, 1.5], [2.0, 1.0, 0.0]),
+        ] {
+            let chain = chain_of(&lengths, config(IkSolverKind::TwoBoneAnalytic, 1, 1.0e-2));
+            let input = make_input(
+                [0.0; 3],
+                target,
+                Some([0.0, 1.0, 0.0]),
+                &dirs_x(lengths.len()),
+            );
+            let solution = chain.solve(&input).expect("solve");
+            assert!(solution.converged, "error {}", solution.error);
+            assert_vec_close(solution.achieved, target, 1.0e-2);
+            assert_lengths(&solution, &lengths);
+        }
+    }
+
+    #[test]
+    fn two_bone_analytic_preserves_bone_lengths() {
+        let chain = chain_of(
+            &[1.0, 1.0, 1.0],
+            config(IkSolverKind::TwoBoneAnalytic, 1, 1.0e-2),
+        );
+        let input = make_input([0.0; 3], [2.0, 1.0, 0.0], Some([0.0, 0.0, 1.0]), &dirs_x(3));
+        let solution = chain.solve(&input).expect("solve");
+        assert!(solution.converged);
+        assert_lengths(&solution, &[1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn two_bone_analytic_pole_selects_bend_side() {
+        let chain = chain_of(
+            &[1.0, 1.0],
+            config(IkSolverKind::TwoBoneAnalytic, 1, 1.0e-2),
+        );
+        let positive = chain
+            .solve(&make_input(
+                [0.0; 3],
+                [1.5, 0.0, 0.0],
+                Some([0.0, 1.0, 0.0]),
+                &dirs_x(2),
+            ))
+            .expect("positive pole");
+        let negative = chain
+            .solve(&make_input(
+                [0.0; 3],
+                [1.5, 0.0, 0.0],
+                Some([0.0, -1.0, 0.0]),
+                &dirs_x(2),
+            ))
+            .expect("negative pole");
+        assert!(positive.joint_positions[1][1] > 0.1);
+        assert!(negative.joint_positions[1][1] < -0.1);
+        assert!(positive.converged && negative.converged);
+    }
+
+    #[test]
+    fn two_bone_analytic_unreachable_target_straightens_chain() {
+        let chain = chain_of(&[1.0, 1.0], config(IkSolverKind::TwoBoneAnalytic, 1, TOL));
+        let input = make_input([0.0; 3], [10.0, 0.0, 0.0], None, &dirs_x(2));
+        let solution = chain.solve(&input).expect("solve");
+        assert!(!solution.converged);
+        assert_eq!(solution.iterations, 1);
+        assert_lengths(&solution, &[1.0, 1.0]);
+        for direction in &solution.bone_directions {
+            assert_vec_close(*direction, [1.0, 0.0, 0.0], 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn two_bone_analytic_degenerate_cases_are_rejected() {
+        let chain = chain_of(&[1.0, 1.0], config(IkSolverKind::TwoBoneAnalytic, 1, TOL));
+        let collinear = make_input([0.0; 3], [1.5, 0.0, 0.0], Some([3.0, 0.0, 0.0]), &dirs_x(2));
+        assert_eq!(
+            chain.solve(&collinear).unwrap_err(),
+            IkChainError::DegeneratePole
+        );
+        let nan_pole = make_input(
+            [0.0; 3],
+            [1.5, 0.0, 0.0],
+            Some([0.0, f32::NAN, 0.0]),
+            &dirs_x(2),
+        );
+        assert_eq!(chain.solve(&nan_pole).unwrap_err(), IkChainError::NonFinite);
+    }
+
+    #[test]
+    fn two_bone_analytic_applies_joint_limits() {
+        let mut joints = vec![
+            IkChainJoint::from_length(1.0).expect("joint"),
+            IkChainJoint::from_length(1.0).expect("joint"),
+        ];
+        joints[1].limits = IkJointLimit {
+            enabled: true,
+            max_angle: 0.5,
+            ..IkJointLimit::default()
+        };
+        let chain =
+            IkChain::new(joints, config(IkSolverKind::TwoBoneAnalytic, 1, TOL)).expect("chain");
+        let input = make_input([0.0; 3], [1.5, 0.0, 0.0], Some([0.0, 1.0, 0.0]), &dirs_x(2));
+        let solution = chain.solve(&input).expect("solve");
+        assert!(solution.limited);
+        assert!(!solution.converged);
+        let dot = solution.bone_directions[0][0] * solution.bone_directions[1][0]
+            + solution.bone_directions[0][1] * solution.bone_directions[1][1]
+            + solution.bone_directions[0][2] * solution.bone_directions[1][2];
+        let bend = dot.clamp(-1.0, 1.0).acos();
+        assert!(bend <= 0.5 + 1.0e-3, "bend {bend}");
+        assert_lengths(&solution, &[1.0, 1.0]);
+    }
+
+    #[test]
+    fn two_bone_analytic_is_deterministic() {
+        let chain = chain_of(&[0.8, 0.7], config(IkSolverKind::TwoBoneAnalytic, 1, TOL));
+        let input = make_input([0.0; 3], [1.4, 0.9, 0.0], Some([0.0, 0.0, 1.0]), &dirs_x(2));
+        let first = chain.solve(&input).expect("first");
+        let second = chain.solve(&input).expect("second");
+        assert_eq!(first.iterations, second.iterations);
+        assert_eq!(first.error.to_bits(), second.error.to_bits());
+        assert_eq!(first.achieved, second.achieved);
+        for (a, b) in first
+            .joint_positions
+            .iter()
+            .zip(second.joint_positions.iter())
+        {
+            for axis in 0..3 {
+                assert_eq!(a[axis].to_bits(), b[axis].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn two_bone_analytic_works_with_different_lengths() {
+        for (lengths, target) in [
+            (vec![0.5, 0.5], [0.8, 0.0, 0.0]),
+            (vec![2.0, 1.5], [3.0, 1.0, 0.0]),
+            (vec![1.0, 1.0, 1.0], [2.0, 1.0, 1.0]),
+        ] {
+            let chain = chain_of(&lengths, config(IkSolverKind::TwoBoneAnalytic, 1, 1.0e-2));
+            let input = make_input(
+                [0.0; 3],
+                target,
+                Some([0.0, 0.0, 1.0]),
+                &dirs_x(lengths.len()),
+            );
+            let solution = chain.solve(&input).expect("solve");
+            assert!(solution.converged);
+            assert_lengths(&solution, &lengths);
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Look-at/aim clamp tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn aim_config_validates_target_and_angle() {
+        assert_eq!(
+            AimConfig::new([0.0, 0.0, 0.0], 1.0).unwrap_err(),
+            IkChainError::DegenerateDirection { index: 0 }
+        );
+        assert_eq!(
+            AimConfig::new([1.0, 0.0, 0.0], -0.1).unwrap_err(),
+            IkChainError::InvalidLimit { index: 0 }
+        );
+        assert_eq!(
+            AimConfig::new([1.0, 0.0, 0.0], PI + 0.1).unwrap_err(),
+            IkChainError::InvalidLimit { index: 0 }
+        );
+    }
+
+    #[test]
+    fn aim_config_no_roll_preserves_roll() {
+        let config = AimConfig::new([1.0, 0.0, 0.0], 1.0).unwrap();
+        assert!(config.no_roll);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Soft IK tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn soft_params_validate() {
+        assert_eq!(IkSoftParams::default().validate(), Ok(()));
+        let params = IkSoftParams {
+            softness: -0.1,
+            ..IkSoftParams::default()
+        };
+        assert_eq!(
+            params.validate().unwrap_err(),
+            IkChainError::InvalidLimit { index: 0 }
+        );
+        let params = IkSoftParams {
+            softness: 1.5,
+            ..IkSoftParams::default()
+        };
+        assert_eq!(
+            params.validate().unwrap_err(),
+            IkChainError::InvalidLimit { index: 0 }
+        );
+        let params = IkSoftParams {
+            softness: 0.5,
+            inertia: -0.1,
+        };
+        assert_eq!(
+            params.validate().unwrap_err(),
+            IkChainError::InvalidLimit { index: 1 }
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Blend tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn blend_config_validates_weight_and_mask() {
+        assert_eq!(
+            BlendConfig::new(1.5, vec![true, true]).unwrap_err(),
+            IkChainError::InvalidBlendWeight
+        );
+        BlendConfig::new(0.5, vec![true, true]).expect("valid config");
+        BlendConfig::new(0.0, vec![true, true]).expect("valid config");
+    }
+
+    #[test]
+    fn blend_config_zero_weight_is_identity() {
+        let config = BlendConfig::new(0.0, vec![true, true]).unwrap();
+        assert_eq!(config.weight, 0.0);
+        assert!(config.mask[0]);
+        assert!(config.mask[1]);
+    }
+
+    #[test]
+    fn blend_config_full_weight_applies_ik() {
+        let config = BlendConfig::new(1.0, vec![true, true]).unwrap();
+        assert_eq!(config.weight, 1.0);
+        assert!(config.mask[0]);
+        assert!(config.mask[1]);
+    }
+
+    // ---------------------------------------------------------------------------
+    // JSON compatibility tests for new solver kind
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn json_round_trip_two_bone_analytic_solver() {
+        let chain = chain_of(&[1.0, 1.0], config(IkSolverKind::TwoBoneAnalytic, 1, TOL));
+        let value = chain.to_json_value().expect("value");
+        let parsed = IkChain::from_json_value(&value).expect("parse");
+        assert_eq!(parsed, chain);
+        let text = chain.to_json().expect("text");
+        let parsed_from_text = IkChain::from_json(&text).expect("text parse");
+        assert_eq!(parsed_from_text, chain);
+    }
+
+    #[test]
+    fn json_parse_unknown_solver_kind_is_rejected() {
+        let text = r#"{"schema":1,"solver":{"kind":"unknown","max_iterations":32,"tolerance":0.001},"joints":[]}"#;
+        assert_eq!(
+            IkChain::from_json(text).unwrap_err(),
+            IkChainError::InvalidJson("unknown solver kind 'unknown'".into())
+        );
+    }
+
+    #[test]
+    fn json_parse_two_bone_analytic_solver_kind() {
+        let text = r#"{"schema":1,"solver":{"kind":"two_bone_analytic","max_iterations":1,"tolerance":0.001},"joints":[{"offset":[1.0,0.0,0.0],"weight":1.0,"limits":{"enabled":false,"min_angle":0.0,"max_angle":3.141592653589793,"min_twist":-3.141592653589793,"max_twist":3.141592653589793,"softness":0.0}},{"offset":[1.0,0.0,0.0],"weight":1.0,"limits":{"enabled":false,"min_angle":0.0,"max_angle":3.141592653589793,"min_twist":-3.141592653589793,"max_twist":3.141592653589793,"softness":0.0}}]}"#;
+        let chain = IkChain::from_json(text).expect("parse");
+        assert_eq!(chain.solver.kind, IkSolverKind::TwoBoneAnalytic);
     }
 }

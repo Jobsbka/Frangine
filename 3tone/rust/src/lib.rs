@@ -42,6 +42,8 @@ pub mod cga_deform;
 pub mod cga_gpu;
 /// Конформная CGA-витрина: генерация упаковки сфер инверсиями + CUDA-рендер и метрики.
 pub mod cga_showcase;
+/// Deterministic CPU CGA soft-body/tissue R&D prototype (PBD constraints, local/global CGA deformers).
+pub mod cga_tissue;
 /// Character movement, grounding, and camera-relative controller state for action games.
 pub mod character_controller;
 /// Transport-agnostic host-authoritative collaboration session engine.
@@ -109,6 +111,8 @@ pub mod platform_alsa;
 pub mod platform_cuda;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod platform_gl;
+/// Safe HSA/AMDGPU runtime wrapper skeleton (probe + typed errors, no fake execution).
+pub mod platform_hsa;
 pub mod platform_net;
 pub mod platform_time;
 #[cfg(target_os = "windows")]

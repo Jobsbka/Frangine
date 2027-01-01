@@ -1,10 +1,11 @@
 //! Safe CPU backend: compact deterministic bytecode (no unsafe).
 //!
 //! The backend itself emits `3TBC` bytecode; execution is performed by the
-//! safe scalar interpreter in `ga_backend::runtime`. The runtime also provides
-//! deterministic batch and scoped-thread parallel execution of the same
-//! bytecode (see [`MAX_BATCH_ITEMS`], [`MAX_BATCH_WORKERS`]); this backend
-//! performs no SIMD vectorization (`uses_simd` is honestly `false`).
+//! safe scalar interpreter in `ga_backend::runtime`. The runtime provides a
+//! deterministic batch path with an honest unrolled 4-lane scalar loop (no SIMD,
+//! no `unsafe`, no `std::arch`) and optional scoped-thread parallel execution of
+//! the same bytecode (see [`MAX_BATCH_ITEMS`], [`MAX_BATCH_WORKERS`]). This
+//! backend performs no SIMD vectorization (`uses_simd` is honestly `false`).
 
 use crate::ga_backend::backend::BackendError;
 use crate::ga_backend::ir::{Inst, Module};
@@ -443,5 +444,105 @@ mod tests {
         let mut bytes = vec![0u8; 12];
         bytes[0..4].copy_from_slice(b"NOPE");
         assert!(decode_bytecode(&bytes).is_err());
+    }
+
+    #[test]
+    fn bytecode_batch_parity_unrolled_sizes_and_errors() {
+        use crate::ga_backend::runtime::{
+            execute_bytecode, execute_bytecode_batch, execute_bytecode_batch_parallel, RuntimeError,
+        };
+
+        let f = Function::new(
+            "mix",
+            vec![Value(0), Value(1)],
+            vec![
+                Inst::Const {
+                    dst: Value(2),
+                    value: 2.0,
+                },
+                Inst::FMul {
+                    dst: Value(3),
+                    lhs: Value(0),
+                    rhs: Value(2),
+                },
+                Inst::FAdd {
+                    dst: Value(4),
+                    lhs: Value(3),
+                    rhs: Value(1),
+                },
+                Inst::Store {
+                    src: Value(4),
+                    slot: 0,
+                },
+            ],
+            Some(Value(4)),
+        );
+        let m = Module::new(vec![f]);
+        let bytes = encode_module(&m).unwrap();
+
+        let make_inputs = |n: usize| -> Vec<Vec<f32>> {
+            (0..n)
+                .map(|i| vec![i as f32 * 0.25 - 3.0, (i % 7) as f32 + 0.5])
+                .collect()
+        };
+
+        for &n in &[1usize, 32, 512, 2048] {
+            let owned = make_inputs(n);
+            let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+            let batch = execute_bytecode_batch(&bytes, "mix", &refs).unwrap();
+            assert_eq!(batch.len(), n);
+            for (idx, item) in batch.iter().enumerate() {
+                let scalar = execute_bytecode(&bytes, "mix", &owned[idx]).unwrap();
+                assert_eq!(
+                    item.return_value.map(f32::to_bits),
+                    scalar.return_value.map(f32::to_bits)
+                );
+                assert_eq!(item.slots.len(), scalar.slots.len());
+                for (a, b) in item.slots.iter().zip(&scalar.slots) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+
+            let parallel = execute_bytecode_batch_parallel(&bytes, "mix", &refs, 4).unwrap();
+            assert_eq!(parallel.len(), n);
+            for (idx, item) in parallel.iter().enumerate() {
+                assert_eq!(
+                    item.return_value.map(f32::to_bits),
+                    batch[idx].return_value.map(f32::to_bits)
+                );
+                for (a, b) in item.slots.iter().zip(&batch[idx].slots) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+
+        // Error/order: first failing index wins (arity at index 2).
+        let ok = [1.0f32, 2.0];
+        let bad = [1.0f32];
+        let refs: [&[f32]; 4] = [&ok, &ok, &bad, &ok];
+        let err = execute_bytecode_batch(&bytes, "mix", &refs).unwrap_err();
+        assert_eq!(
+            err,
+            RuntimeError::ArityMismatch {
+                expected: 2,
+                found: 1
+            }
+        );
+        let err_par = execute_bytecode_batch_parallel(&bytes, "mix", &refs, 2).unwrap_err();
+        assert_eq!(
+            err_par,
+            RuntimeError::ArityMismatch {
+                expected: 2,
+                found: 1
+            }
+        );
+
+        // Unknown entry is typed.
+        let empty: [&[f32]; 0] = [];
+        let unknown = execute_bytecode_batch(&bytes, "missing", &empty).unwrap_err();
+        assert_eq!(
+            unknown,
+            RuntimeError::UnknownFunction("missing".to_string())
+        );
     }
 }

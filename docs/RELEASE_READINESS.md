@@ -245,3 +245,31 @@ Rigging/Assets/Diagnostics) + OGON-first форматы + GA-backend CPU-пут�
   модульных отчётов; финальный полный прогон обязателен после завершения
   активных задач и до коммита волны. До дедлайна 02.01.2027 21:00 ещё
   ~23,5 часа; feature freeze 02.01 13:00 сохраняется.
+
+
+## 8. Срез 02.01.2027 01:05 GMT+3 (волна 02.01)
+
+- **LAN-кооп (живой тест владельца):** две машины — запуск сессии, join
+  гостя, редактирование локации, перемещение объектов и получение удалённых
+  изменений работают; сохранение/автосейв/lease/host-only/reconnect ещё не
+  проверены вживую.
+- **Сделано и принято:** T-294c Story workspace (editor 166), шрифты/DPI-читаемость
+  редактора, T-296b influences 4→8, T-088 CGA tissue R&D, T-078 IK
+  (ik_chain 49), T-290a co-op token/rate-limit/net_sim (collab 48,
+  location_ops 31, net_sim 22, platform_net 7), T-303d CPU batch/CLI backend
+  (bins 24), T-303e lowering optimizer (18 415→5 008 инстр., -72.8%),
+  T-305a AMDGPU/HSA honest skeleton, T-312..T-316 CGA-CUDA витрины/бенчи/пиво.
+- **Гейты (02.01 01:03–01:06):** fmt ok; clippy --all-targets -D warnings ok;
+  test --all-targets: lib **2495 passed, 0 failed, 4 ignored**, bins 24,
+  editor 166, iso_rpg 43, lan_demo 48, arena_demo 11; MSRV 1.70 ok;
+  cargo doc ok; headless-smoke 8/profile 4, native-smoke 3/native-profile 3,
+  native-render-check ok.
+- **Документация:** новый `docs/ROLES_CJM_GAPS.md` (~40 ролей, CJM
+  мейнстрима, карта прорех T-317..T-337) + **поправка владельца: T-338
+  встроенный GA-Blender (свой GA-DCC внутри движка) — утверждённая P0-фича**,
+  внешние DCC/форматы — только мост для легаси.
+- **Осталось до feature freeze 13:00:** T-290c (проброс `--session-token`/
+  invite в editor CLI), T-302c (DockLayout bridge), T-303f (SIMD/sparse),
+  T-076 GPU Motor palette, T-290b co-op review UI, при наличии времени
+  T-294c follow-up; затем release-сборка/повтор smoke, финальные гейты
+  18:00–20:00, push и проверка automation на 03.01 13:00.

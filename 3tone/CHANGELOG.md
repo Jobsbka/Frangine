@@ -2,7 +2,7 @@
 
 All notable changes to the Rust implementation of 3Tone are recorded here.
 
-## Unreleased — 31.12.2026–01.01.2027 (parallel wave; pending final gates)
+## Unreleased — 31.12.2026–02.01.2027 (gates 02.01.2027 01:05 GMT+3 green)
 
 ### Added
 
@@ -27,23 +27,33 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   `native_asset.rs`), CLI `convert-scene`, `.ogon` support in
   `validate-scene`/`inspect-scene`; OGON Location save/load in the editor.
 - **GA-native backend** (`ga_backend/`): SSA IR for `Cl(p,q,r)` (≤6D),
-  `GeomMul`/`Sandwich`/`Exp` lowering, `3TBC` CPU bytecode/runtime and
-  deterministic batch/parallel fallback, backend registry/selection facade,
-  OGON IR bridge, RU/EN alias layer (`ga_backend_aliases.rs`), Clifford
-  oracles (`ga_clifford.rs`), CLI `inspect-ga`/`run-ga`. Real CUDA driver
-  (`platform_cuda.rs`, `cuModuleLoadData`, PTX kernel ABI) is in progress
-  (T-304a/b1); `--gpu` stays typed `DriverUnavailable` until wired.
-- **Co-op location engine foundation** (T-285..T-295): `collab.rs`
+  `GeomMul`/`Sandwich`/`Exp` + multivector ops (`GaAdd/GaSub/GaScale/Reverse/
+  GradeProject/Wedge/LeftContraction`) lowering, `3TBC` CPU bytecode/runtime,
+  unrolled 4-lane batch path, lowering optimizer (const-fold/CSE/DCE; T-314
+  fixture 18 415→5 008 instr., -72.8%), backend registry with `Amdgpu`
+  honest skeleton, OGON IR bridge, RU/EN aliases, Clifford oracles, real
+  CUDA/PTX runtime (`platform_cuda.rs`, `GpuRuntime`, parity CPU↔GPU on
+  RTX 3060) and CLI `inspect-ga`/`run-ga --backend auto|cpu|nvptx|amdgpu`.
+- **Co-op location engine + editor** (T-285..T-295, T-290a): `collab.rs`
   host-authoritative session (revisions, roles, presence, object leases,
   live preview relay, chunked snapshots up to 4 MiB with NACK/retry over
-  UDP, host-local edit and document replacement); `location_ops.rs` typed
-  `LocationOp`/`LocationDocument` with transactional apply, inverse/undo
-  and large ResetScene; `platform_net::local_ipv4_addresses()` and real
-  UDP collab smoke test. Editor LAN integration (T-288) is in progress.
-- **Scenario/Story engine core** (T-294a): `scenario.rs`
-  (`ScenarioDocument` with localized text, chapters, scenes, objectives,
-  variables, dialogues, branching `next_scenes`, validation and
-  reachability queries); OGON serialization in progress (T-294b).
+  UDP, session token/invite v4, per-peer rate-limit/audit); `location_ops`
+  transactional ops; `net_sim` deterministic latency/jitter/loss/dup/reorder;
+  editor LAN host/join one-click UI (`3LDB` discovery) — live two-machine
+  LAN edit acceptance 02.01.2027; session token CLI/UI wiring pending T-290c.
+- **Scenario/Story engine core + workspace** (T-294a/b/c): `scenario.rs`
+  (`ScenarioDocument`, chapters/scenes/objectives/variables/dialogues,
+  validation/reachability), OGON `scripts/story.scenario.ogon`, editor Story
+  workspace (CRUD, validate, dialogue preview via `DialogueSession`).
+- **Production rig/IK/render/editor wave**: T-296b influences 4→8
+  (skinning/native/FBX/shader/render/GL/headless with legacy-4 compat);
+  T-078 two-bone analytic IK + pole/look-at/soft/blend; T-088 CGA tissue
+  R&D prototype (`cga_tissue.rs`); CGA-CUDA shows/bench (T-312..T-316);
+  editor font readability (2× TTF atlas, pixel snap, contrast, 1.32 scale)
+  and Story/World layout fixes.
+- **API cleanup** (T-302a/b): CLI and editor/project/scene/location/Project
+  Manager are OGON-first; legacy JSON API/buttons removed (residual in-memory
+  DockLayout bridge tracked as T-302c).
 - **Production hardening batch T-193..T-268**: validation/limits/NaN/Inf/
   determinism/typed errors/tests across engine, editor and tool modules.
 
@@ -66,15 +76,15 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 
 ### In progress / not yet released
 
-- T-288/T-289: LAN co-op session UI/lease/preview/presence/autosave in the
-  editor and two-machine LAN acceptance with a designer.
-- T-304a/b: real CUDA GPU path (`platform_cuda.rs`, valid PTX kernel ABI,
-  GPU runtime/parity, `run-ga --gpu` real execution) and AMDGPU/HSA path.
-- T-294b: ScenarioDocument OGON serialization; Story/Developer IDE
-  workspaces, animation/audio/material editor layers and full "GA Blender"
-  kit roadmap in `docs/CJM_PRODUCT_GAPS.md` and `docs/LOCATION_COOP_DESIGN.md`.
-- JSON compatibility cleanup (T-302), influences 4→8 path (T-296b), and
-  final full-gate run for this wave.
+- T-290b/c: co-op UI lobby/history/comments/review and CLI `--session-token`/
+  invite wiring into editor `main.rs`/`model.rs`.
+- T-302c: residual in-memory `DockLayout↔JsonValue` bridge in `editor/model.rs`
+  and `ui_dock`.
+- T-303f: real SIMD kernels (AVX2/SSE/NEON) and mask-aware sparse lowering;
+  T-305b AMDGPU ISA/HSA execution (honest typed skeleton exists).
+- T-009 license decision (proprietary vs current MIT in `3tone/LICENSE`).
+- Post-feature-freeze roadmap T-317..T-337 and **T-338 GA-DCC (in-engine
+  GA-Blender, approved feature)** in `docs/ROLES_CJM_GAPS.md`.
 
 ## 0.5.0
 

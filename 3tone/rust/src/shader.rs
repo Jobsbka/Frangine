@@ -15,7 +15,7 @@ pub const MAX_SHADER_SOURCE_BYTES: usize = 256 * 1024;
 /// GLSL versions accepted by [`ShaderProgram::validate`].
 pub const SUPPORTED_VERSIONS: [u32; 3] = [110, 120, 330];
 
-/// GPU skinning palette size for the GLSL 120 matrix palette.
+/// GPU skinning palette size for the GLSL 120/330 palette.
 ///
 /// This is intentionally smaller than [`crate::skeleton::MAX_JOINTS`] (256): the CPU
 /// skeleton allows up to 256 joints, but the GL2 uniform palette stays at 64 joints
@@ -23,6 +23,14 @@ pub const SUPPORTED_VERSIONS: [u32; 3] = [110, 120, 330];
 /// this limit with a typed error. Lifting this limit requires the UBO/texture palette
 /// extension (T-076); until then `SKINNED_MAX_JOINTS <= crate::skeleton::MAX_JOINTS`.
 pub const SKINNED_MAX_JOINTS: usize = 64;
+
+/// GPU skinning influence count supported by the standard skinned shaders.
+///
+/// Matches [`crate::skinning::MAX_INFLUENCES`] (8): the first four influences use
+/// `a_joints`/`a_weights` and the second four use `a_joints2`/`a_weights2`.
+/// Legacy four-influence meshes upload zero-filled second-block attributes and
+/// render identically.
+pub const SKINNED_MAX_INFLUENCES: usize = crate::skinning::MAX_INFLUENCES;
 
 /// Errors produced by shader validation, reflection, and library registration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -580,7 +588,8 @@ void main() {
 /// Build the deterministic GLSL 120 lit skinned standard material program.
 ///
 /// The program extends [`standard_material_shader_lit`] with linear blend skinning (LBS)
-/// driven by per-vertex characteristics `a_joints` and `a_weights` (`vec4`, up to four
+/// driven by per-vertex characteristics `a_joints`/`a_weights` and
+/// `a_joints2`/`a_weights2` (`vec4`, up to [`SKINNED_MAX_INFLUENCES`] = 8
 /// influences) and a matrix palette `uniform mat4 u_bone[64]` declared as
 /// [`SKINNED_MAX_JOINTS`] matrices. Skinning runs in model/actor space before the model
 /// transform: positions are blended as `Σ w_i * u_bone[joint_i] * vec4(a_position, 1.0)`,
@@ -588,7 +597,8 @@ void main() {
 /// fallback for zero-length blends), and `u_model` is applied exactly once in both the
 /// normal (`mat3(u_model)`) and clip position (`u_projection * u_view * u_model`). Joint
 /// indices are clamped to the palette range so malformed vertex attributes cannot cause
-/// out-of-bounds uniform fetches. The shared vertex and fragment also pass the
+/// out-of-bounds uniform fetches. Legacy four-influence vertices supply zero weights in
+/// `a_weights2`, contributing nothing. The shared vertex and fragment also pass the
 /// model-space position as the `v_world_pos` varying for point-light attenuation and
 /// declare the point light uniforms `u_point_pos[16]`, `u_point_color[16]`,
 /// and `u_point_light_count` (`int`). Fragment lighting and texture handling are
@@ -615,6 +625,8 @@ attribute vec2 a_uv;
 attribute vec3 a_normal;
 attribute vec4 a_joints;
 attribute vec4 a_weights;
+attribute vec4 a_joints2;
+attribute vec4 a_weights2;
 uniform mat4 u_projection;
 uniform mat4 u_view;
 uniform mat4 u_model;
@@ -628,15 +640,27 @@ void main() {
     mat4 m1 = u_bone[int(clamp(a_joints.y, 0.0, 63.0))];
     mat4 m2 = u_bone[int(clamp(a_joints.z, 0.0, 63.0))];
     mat4 m3 = u_bone[int(clamp(a_joints.w, 0.0, 63.0))];
+    mat4 m4 = u_bone[int(clamp(a_joints2.x, 0.0, 63.0))];
+    mat4 m5 = u_bone[int(clamp(a_joints2.y, 0.0, 63.0))];
+    mat4 m6 = u_bone[int(clamp(a_joints2.z, 0.0, 63.0))];
+    mat4 m7 = u_bone[int(clamp(a_joints2.w, 0.0, 63.0))];
     vec4 rest = vec4(a_position, 1.0);
     vec4 skinned = a_weights.x * (m0 * rest)
         + a_weights.y * (m1 * rest)
         + a_weights.z * (m2 * rest)
-        + a_weights.w * (m3 * rest);
+        + a_weights.w * (m3 * rest)
+        + a_weights2.x * (m4 * rest)
+        + a_weights2.y * (m5 * rest)
+        + a_weights2.z * (m6 * rest)
+        + a_weights2.w * (m7 * rest);
     vec3 blended_normal = a_weights.x * (mat3(m0) * a_normal)
         + a_weights.y * (mat3(m1) * a_normal)
         + a_weights.z * (mat3(m2) * a_normal)
-        + a_weights.w * (mat3(m3) * a_normal);
+        + a_weights.w * (mat3(m3) * a_normal)
+        + a_weights2.x * (mat3(m4) * a_normal)
+        + a_weights2.y * (mat3(m5) * a_normal)
+        + a_weights2.z * (mat3(m6) * a_normal)
+        + a_weights2.w * (mat3(m7) * a_normal);
     vec3 skinned_normal = length(blended_normal) > 1e-6
         ? normalize(blended_normal)
         : vec3(0.0, 1.0, 0.0);
@@ -672,8 +696,9 @@ impl SkinnedShaderGlslVersion {
 ///
 /// The program uses the same public vertex/fragment contract as
 /// [`standard_material_shader_skinned_lit`] (attributes `a_position`, `a_uv`,
-/// `a_normal`, `a_joints`, `a_weights`; matrices and lighting uniforms unchanged)
-/// but replaces the matrix palette with two vec4 arrays:
+/// `a_normal`, `a_joints`, `a_weights`, `a_joints2`, `a_weights2` for up to
+/// [`SKINNED_MAX_INFLUENCES`] = 8 influences; matrices and lighting uniforms
+/// unchanged) but replaces the matrix palette with two vec4 arrays:
 /// - `u_bone_real[i] = (rx, ry, rz, rw)` (scalar in `w`)
 /// - `u_bone_dual[i] = (dx, dy, dz, dw)` (scalar in `w`)
 ///
@@ -725,6 +750,8 @@ attribute vec2 a_uv;
 attribute vec3 a_normal;
 attribute vec4 a_joints;
 attribute vec4 a_weights;
+attribute vec4 a_joints2;
+attribute vec4 a_weights2;
 uniform mat4 u_projection;
 uniform mat4 u_view;
 uniform mat4 u_model;
@@ -757,25 +784,49 @@ void main() {
         int(clamp(a_joints.z, 0.0, 63.0)),
         int(clamp(a_joints.w, 0.0, 63.0))
     );
+    ivec4 ji2 = ivec4(
+        int(clamp(a_joints2.x, 0.0, 63.0)),
+        int(clamp(a_joints2.y, 0.0, 63.0)),
+        int(clamp(a_joints2.z, 0.0, 63.0)),
+        int(clamp(a_joints2.w, 0.0, 63.0))
+    );
     vec4 r0 = u_bone_real[ji.x];
     vec4 r1 = u_bone_real[ji.y];
     vec4 r2 = u_bone_real[ji.z];
     vec4 r3 = u_bone_real[ji.w];
+    vec4 r4 = u_bone_real[ji2.x];
+    vec4 r5 = u_bone_real[ji2.y];
+    vec4 r6 = u_bone_real[ji2.z];
+    vec4 r7 = u_bone_real[ji2.w];
     vec4 d0 = u_bone_dual[ji.x];
     vec4 d1 = u_bone_dual[ji.y];
     vec4 d2 = u_bone_dual[ji.z];
     vec4 d3 = u_bone_dual[ji.w];
+    vec4 d4 = u_bone_dual[ji2.x];
+    vec4 d5 = u_bone_dual[ji2.y];
+    vec4 d6 = u_bone_dual[ji2.z];
+    vec4 d7 = u_bone_dual[ji2.w];
     vec4 pivot = r0;
     if (a_weights.x <= 0.0) {
         if (a_weights.y > 0.0) { pivot = r1; }
         else if (a_weights.z > 0.0) { pivot = r2; }
-        else { pivot = r3; }
+        else if (a_weights.w > 0.0) { pivot = r3; }
+        else if (a_weights2.x > 0.0) { pivot = r4; }
+        else if (a_weights2.y > 0.0) { pivot = r5; }
+        else if (a_weights2.z > 0.0) { pivot = r6; }
+        else if (a_weights2.w > 0.0) { pivot = r7; }
     }
     if (dot(pivot, r1) < 0.0) { r1 = -r1; d1 = -d1; }
     if (dot(pivot, r2) < 0.0) { r2 = -r2; d2 = -d2; }
     if (dot(pivot, r3) < 0.0) { r3 = -r3; d3 = -d3; }
-    vec4 br = a_weights.x * r0 + a_weights.y * r1 + a_weights.z * r2 + a_weights.w * r3;
-    vec4 bd = a_weights.x * d0 + a_weights.y * d1 + a_weights.z * d2 + a_weights.w * d3;
+    if (dot(pivot, r4) < 0.0) { r4 = -r4; d4 = -d4; }
+    if (dot(pivot, r5) < 0.0) { r5 = -r5; d5 = -d5; }
+    if (dot(pivot, r6) < 0.0) { r6 = -r6; d6 = -d6; }
+    if (dot(pivot, r7) < 0.0) { r7 = -r7; d7 = -d7; }
+    vec4 br = a_weights.x * r0 + a_weights.y * r1 + a_weights.z * r2 + a_weights.w * r3
+        + a_weights2.x * r4 + a_weights2.y * r5 + a_weights2.z * r6 + a_weights2.w * r7;
+    vec4 bd = a_weights.x * d0 + a_weights.y * d1 + a_weights.z * d2 + a_weights.w * d3
+        + a_weights2.x * d4 + a_weights2.y * d5 + a_weights2.z * d6 + a_weights2.w * d7;
     float lenr = length(br);
     if (lenr > 1e-6) {
         br = br / lenr;
@@ -803,6 +854,8 @@ in vec2 a_uv;
 in vec3 a_normal;
 in vec4 a_joints;
 in vec4 a_weights;
+in vec4 a_joints2;
+in vec4 a_weights2;
 uniform mat4 u_projection;
 uniform mat4 u_view;
 uniform mat4 u_model;
@@ -835,25 +888,49 @@ void main() {
         int(clamp(a_joints.z, 0.0, 63.0)),
         int(clamp(a_joints.w, 0.0, 63.0))
     );
+    ivec4 ji2 = ivec4(
+        int(clamp(a_joints2.x, 0.0, 63.0)),
+        int(clamp(a_joints2.y, 0.0, 63.0)),
+        int(clamp(a_joints2.z, 0.0, 63.0)),
+        int(clamp(a_joints2.w, 0.0, 63.0))
+    );
     vec4 r0 = u_bone_real[ji.x];
     vec4 r1 = u_bone_real[ji.y];
     vec4 r2 = u_bone_real[ji.z];
     vec4 r3 = u_bone_real[ji.w];
+    vec4 r4 = u_bone_real[ji2.x];
+    vec4 r5 = u_bone_real[ji2.y];
+    vec4 r6 = u_bone_real[ji2.z];
+    vec4 r7 = u_bone_real[ji2.w];
     vec4 d0 = u_bone_dual[ji.x];
     vec4 d1 = u_bone_dual[ji.y];
     vec4 d2 = u_bone_dual[ji.z];
     vec4 d3 = u_bone_dual[ji.w];
+    vec4 d4 = u_bone_dual[ji2.x];
+    vec4 d5 = u_bone_dual[ji2.y];
+    vec4 d6 = u_bone_dual[ji2.z];
+    vec4 d7 = u_bone_dual[ji2.w];
     vec4 pivot = r0;
     if (a_weights.x <= 0.0) {
         if (a_weights.y > 0.0) { pivot = r1; }
         else if (a_weights.z > 0.0) { pivot = r2; }
-        else { pivot = r3; }
+        else if (a_weights.w > 0.0) { pivot = r3; }
+        else if (a_weights2.x > 0.0) { pivot = r4; }
+        else if (a_weights2.y > 0.0) { pivot = r5; }
+        else if (a_weights2.z > 0.0) { pivot = r6; }
+        else if (a_weights2.w > 0.0) { pivot = r7; }
     }
     if (dot(pivot, r1) < 0.0) { r1 = -r1; d1 = -d1; }
     if (dot(pivot, r2) < 0.0) { r2 = -r2; d2 = -d2; }
     if (dot(pivot, r3) < 0.0) { r3 = -r3; d3 = -d3; }
-    vec4 br = a_weights.x * r0 + a_weights.y * r1 + a_weights.z * r2 + a_weights.w * r3;
-    vec4 bd = a_weights.x * d0 + a_weights.y * d1 + a_weights.z * d2 + a_weights.w * d3;
+    if (dot(pivot, r4) < 0.0) { r4 = -r4; d4 = -d4; }
+    if (dot(pivot, r5) < 0.0) { r5 = -r5; d5 = -d5; }
+    if (dot(pivot, r6) < 0.0) { r6 = -r6; d6 = -d6; }
+    if (dot(pivot, r7) < 0.0) { r7 = -r7; d7 = -d7; }
+    vec4 br = a_weights.x * r0 + a_weights.y * r1 + a_weights.z * r2 + a_weights.w * r3
+        + a_weights2.x * r4 + a_weights2.y * r5 + a_weights2.z * r6 + a_weights2.w * r7;
+    vec4 bd = a_weights.x * d0 + a_weights.y * d1 + a_weights.z * d2 + a_weights.w * d3
+        + a_weights2.x * d4 + a_weights2.y * d5 + a_weights2.z * d6 + a_weights2.w * d7;
     float lenr = length(br);
     if (lenr > 1e-6) {
         br = br / lenr;
@@ -2067,7 +2144,9 @@ void main() {
         // The renderer must reject meshes with more than 64 joints with a typed
         // error until the GPU palette path is lifted.
         const _: () = assert!(SKINNED_MAX_JOINTS <= crate::skeleton::MAX_JOINTS);
+        const _: () = assert!(SKINNED_MAX_INFLUENCES == crate::skinning::MAX_INFLUENCES);
         assert_eq!(SKINNED_MAX_JOINTS, 64);
+        assert_eq!(SKINNED_MAX_INFLUENCES, 8);
 
         let untextured = standard_material_shader_skinned_lit(false);
         assert_eq!(untextured.name, "standard_skinned_lit_untextured");
@@ -2077,10 +2156,12 @@ void main() {
             reflection.attributes,
             vec![
                 "a_joints".to_owned(),
+                "a_joints2".to_owned(),
                 "a_normal".to_owned(),
                 "a_position".to_owned(),
                 "a_uv".to_owned(),
                 "a_weights".to_owned(),
+                "a_weights2".to_owned(),
             ]
         );
         assert_eq!(
@@ -2157,6 +2238,15 @@ void main() {
         assert!(program.vertex.contains("attribute vec3 a_normal;"));
         assert!(program.vertex.contains("attribute vec4 a_joints;"));
         assert!(program.vertex.contains("attribute vec4 a_weights;"));
+        assert!(program.vertex.contains("attribute vec4 a_joints2;"));
+        assert!(program.vertex.contains("attribute vec4 a_weights2;"));
+        assert!(program
+            .vertex
+            .contains("mat4 m7 = u_bone[int(clamp(a_joints2.w, 0.0, 63.0))];"));
+        assert!(program.vertex.contains("a_weights2.w * (m7 * rest)"));
+        assert!(program
+            .vertex
+            .contains("a_weights2.w * (mat3(m7) * a_normal)"));
         assert!(program.vertex.contains("uniform mat4 u_bone[64];"));
         assert!(program.vertex.contains("uniform mat4 u_projection;"));
         assert!(program.vertex.contains("uniform mat4 u_view;"));
@@ -2246,10 +2336,29 @@ void main() {
             assert_eq!(refl.uniform_kind("u_bone"), None);
             assert!(refl.attributes.iter().any(|name| name == "a_joints"));
             assert!(refl.attributes.iter().any(|name| name == "a_weights"));
+            assert!(refl.attributes.iter().any(|name| name == "a_joints2"));
+            assert!(refl.attributes.iter().any(|name| name == "a_weights2"));
+            assert_eq!(refl.attributes.len(), 7);
             assert!(untextured.vertex.contains("dot(pivot, r1)"));
+            assert!(untextured.vertex.contains("dot(pivot, r7)"));
+            assert!(untextured.vertex.contains("a_weights2.w * r7"));
+            assert!(untextured.vertex.contains("a_weights2.w * d7"));
             assert!(untextured.vertex.contains("bd = bd - br * dot(br, bd);"));
             assert!(untextured.vertex.contains("u_bone_real[64]"));
             assert!(untextured.vertex.contains("u_bone_dual[64]"));
+            assert!(untextured.vertex.contains("a_joints2"));
+            assert!(untextured.vertex.contains("a_weights2"));
+            assert!(untextured.vertex.contains("ivec4 ji2"));
+            match version {
+                SkinnedShaderGlslVersion::Glsl120 => {
+                    assert!(untextured.vertex.contains("attribute vec4 a_joints2;"));
+                    assert!(untextured.vertex.contains("attribute vec4 a_weights2;"));
+                }
+                SkinnedShaderGlslVersion::Glsl330 => {
+                    assert!(untextured.vertex.contains("in vec4 a_joints2;"));
+                    assert!(untextured.vertex.contains("in vec4 a_weights2;"));
+                }
+            }
             assert_eq!(
                 textured.reflect().unwrap().uniform_kind("u_texture"),
                 Some(ShaderUniformKind::Sampler2D)
@@ -2257,6 +2366,63 @@ void main() {
             let version_line = version.version_line();
             assert!(untextured.vertex.starts_with(version_line));
             assert!(textured.fragment.starts_with(version_line));
+        }
+    }
+
+    #[test]
+    fn skinned_shaders_expose_paired_eight_influence_attributes_for_legacy_and_new_data() {
+        let programs = [
+            standard_material_shader_skinned_lit(false),
+            standard_material_shader_skinned_lit(true),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl330),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl330),
+        ];
+        for program in programs {
+            program.validate().unwrap();
+            let reflection = program.reflect().unwrap();
+            for required in [
+                "a_joints",
+                "a_weights",
+                "a_joints2",
+                "a_weights2",
+                "a_position",
+                "a_uv",
+                "a_normal",
+            ] {
+                assert!(
+                    reflection.attributes.iter().any(|name| name == required),
+                    "{} missing attribute {required}",
+                    program.name
+                );
+            }
+            // The first block still matches the legacy four-influence contract;
+            // the second block is additive and weighted by a_weights2.
+            assert!(
+                program.vertex.contains("u_bone[64]") || program.vertex.contains("u_bone_real[64]")
+            );
+            assert!(!program.vertex.contains("a_joints3"));
+            assert!(!program.vertex.contains("a_joints4"));
+        }
+        let lbs = standard_material_shader_skinned_lit(false);
+        for token in [
+            "a_weights.x * (m0 * rest)",
+            "a_weights.w * (m3 * rest)",
+            "a_weights2.x * (m4 * rest)",
+            "a_weights2.w * (m7 * rest)",
+        ] {
+            assert!(lbs.vertex.contains(token), "LBS missing {token}");
+        }
+        let dq = standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl330);
+        for token in [
+            "ivec4 ji2 = ivec4(",
+            "vec4 r7 = u_bone_real[ji2.w];",
+            "vec4 d7 = u_bone_dual[ji2.w];",
+            "a_weights2.w * r7",
+            "a_weights2.w * d7",
+        ] {
+            assert!(dq.vertex.contains(token), "DQ missing {token}");
         }
     }
 

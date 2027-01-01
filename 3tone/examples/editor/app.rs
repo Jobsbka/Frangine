@@ -36,14 +36,14 @@ use crate::text::TextPainter;
 use crate::viewport::{bounds_screen_rect, hit_test_gizmo, GizmoAxis, GizmoFrame, ViewProjector};
 
 /// Compact top bar height in logical pixels (kept <= 32 px).
-pub const TOOLBAR_HEIGHT: f32 = 30.0;
+pub const TOOLBAR_HEIGHT: f32 = 32.0;
 /// Status bar height in logical pixels.
-pub const STATUS_HEIGHT: f32 = 22.0;
-const TOP_BAR_BUTTON_Y: f32 = 4.0;
-const TOP_BAR_BUTTON_HEIGHT: f32 = 22.0;
-const OUTLINER_ROW_HEIGHT: f32 = 20.0;
-const OUTLINER_GROUP_HEIGHT: f32 = 19.0;
-const MENU_ROW_HEIGHT: f32 = 22.0;
+pub const STATUS_HEIGHT: f32 = 28.0;
+const TOP_BAR_BUTTON_Y: f32 = 3.0;
+const TOP_BAR_BUTTON_HEIGHT: f32 = 26.0;
+const OUTLINER_ROW_HEIGHT: f32 = 26.0;
+const OUTLINER_GROUP_HEIGHT: f32 = 25.0;
+const MENU_ROW_HEIGHT: f32 = 28.0;
 const MENU_WIDTH: f32 = 224.0;
 
 // Platform-neutral Win32/GLFW-compatible mouse and key codes.
@@ -634,7 +634,8 @@ impl EditorApp {
                     | Panel::Location
                     | Panel::Rigging
                     | Panel::Outliner
-                    | Panel::TimelineLog => {}
+                    | Panel::TimelineLog
+                    | Panel::Story => {}
                 }
             }
         }
@@ -690,7 +691,8 @@ impl EditorApp {
                     | Panel::Location
                     | Panel::Rigging
                     | Panel::Outliner
-                    | Panel::TimelineLog => {}
+                    | Panel::TimelineLog
+                    | Panel::Story => {}
                 }
             }
         }
@@ -835,7 +837,7 @@ impl EditorApp {
                         };
                         self.outliner_scroll = next.min(self.outliner_max_scroll);
                     }
-                    Panel::Profiler | Panel::Location => {}
+                    Panel::Profiler | Panel::Location | Panel::Story => {}
                 }
             }
         }
@@ -1285,7 +1287,20 @@ fn rgba(color: Color) -> [u8; 4] {
     [color.r, color.g, color.b, color.a]
 }
 
+/// Global UI text scale: editor layouts author compact base sizes (9-11 px);
+/// scale them up so the rendered text stays readable on 1080p+ windows.
+const UI_FONT_SCALE: f32 = 1.32;
+const UI_FONT_MIN: f32 = 11.5;
+
+fn ui_font_size(size: f32) -> f32 {
+    if !size.is_finite() || size <= 0.0 {
+        return size;
+    }
+    (size * UI_FONT_SCALE).max(UI_FONT_MIN)
+}
+
 fn approx_text_width(text: &str, size: f32) -> f32 {
+    let size = ui_font_size(size);
     text.chars().count() as f32 * size * 0.56
 }
 
@@ -1295,11 +1310,11 @@ const TEXT_WIDTH_CONSERVATIVE: f32 = 0.64;
 /// never clipped by the text column.
 const TEXT_FIT_FACTOR: f32 = 0.68;
 const STATUS_TEXT_SIZE: f32 = 11.0;
-const STATUS_PADDING_X: f32 = 8.0;
-const STATUS_SEGMENT_GAP: f32 = 14.0;
-const STATUS_RIGHT_GAP: f32 = 10.0;
+const STATUS_PADDING_X: f32 = 10.0;
+const STATUS_SEGMENT_GAP: f32 = 18.0;
+const STATUS_RIGHT_GAP: f32 = 12.0;
 const STATUS_RIGHT_MAX_FRACTION: f32 = 0.45;
-const RIGGING_BUTTON_GAP: f32 = 4.0;
+const RIGGING_BUTTON_GAP: f32 = 6.0;
 
 /// Truncate `text` to fit `max_width` using the deterministic width estimate,
 /// appending `…` when characters were removed.
@@ -1312,6 +1327,7 @@ fn fit_text_with_ellipsis(text: &str, max_width: f32, size: f32) -> String {
     {
         return String::new();
     }
+    let size = ui_font_size(size);
     let char_width = size * 0.56;
     let max_chars = (max_width / char_width).floor() as usize;
     let count = text.chars().count();
@@ -1335,6 +1351,7 @@ fn text_width_est(text: &str, size: f32) -> f32 {
     if !size.is_finite() || size <= 0.0 {
         return 0.0;
     }
+    let size = ui_font_size(size);
     text.chars().count() as f32 * size * TEXT_WIDTH_CONSERVATIVE
 }
 
@@ -1351,6 +1368,7 @@ fn fit_text_wide(text: &str, max_width: f32, size: f32) -> String {
     {
         return String::new();
     }
+    let size = ui_font_size(size);
     let usable = (max_width - size * 0.30).max(0.0);
     let max_chars = (usable / (size * TEXT_FIT_FACTOR)).floor() as usize;
     let count = text.chars().count();
@@ -1425,7 +1443,7 @@ fn layout_status_bar(
             break;
         }
         let available = left_limit - cursor_x;
-        if available < STATUS_TEXT_SIZE * 0.56 {
+        if available < ui_font_size(STATUS_TEXT_SIZE) * 0.56 {
             break;
         }
         let fitted = fit_text_with_ellipsis(label, available, STATUS_TEXT_SIZE);
@@ -1448,7 +1466,7 @@ fn layout_status_bar(
     if let Some(label) = error_label {
         if !blocked && cursor_x < left_limit {
             let available = left_limit - cursor_x;
-            if available >= STATUS_TEXT_SIZE * 0.56 {
+            if available >= ui_font_size(STATUS_TEXT_SIZE) * 0.56 {
                 let fitted = fit_text_with_ellipsis(label, available, STATUS_TEXT_SIZE);
                 if !fitted.is_empty() {
                     let width = approx_text_width(&fitted, STATUS_TEXT_SIZE);
@@ -1542,6 +1560,7 @@ fn draw_text(
     size: f32,
     color: Color,
 ) -> Result<(), String> {
+    let size = ui_font_size(size);
     let list = ui.draw_list_mut();
     text.draw(list, value, x, y, size, rgba(color), ppp)?;
     Ok(())
@@ -1568,8 +1587,9 @@ fn ui_button_feedback(
         let fitted = fit_text_wide(label, (rect.width() - 4.0).max(0.0), size);
         if !fitted.is_empty() {
             let width = text_width_est(&fitted, size);
+            let scaled = ui_font_size(size);
             let x = rect.min.x + ((rect.width() - width) * 0.5).max(2.0);
-            let y = rect.min.y + (rect.height() - size * 1.25) * 0.5;
+            let y = rect.min.y + (rect.height() - scaled * 1.25).max(0.0) * 0.5;
             let clip = ClipRect::from_logical(rect, ppp).map_err(|error| error.to_string())?;
             ui.draw_list_mut()
                 .push_clip(clip)
@@ -1621,8 +1641,9 @@ fn ui_tinted_button(
         let fitted = fit_text_wide(label, (rect.width() - 4.0).max(0.0), size);
         if !fitted.is_empty() {
             let width = text_width_est(&fitted, size);
+            let scaled = ui_font_size(size);
             let x = rect.min.x + ((rect.width() - width) * 0.5).max(2.0);
-            let y = rect.min.y + (rect.height() - size * 1.25) * 0.5;
+            let y = rect.min.y + (rect.height() - scaled * 1.25).max(0.0) * 0.5;
             let clip = ClipRect::from_logical(rect, ppp).map_err(|error| error.to_string())?;
             ui.draw_list_mut()
                 .push_clip(clip)
@@ -1710,7 +1731,7 @@ fn draw_wrapped(
     if lines.is_empty() && !value.is_empty() {
         lines.push(value.chars().take(max_chars).collect());
     }
-    let line_height = size * 1.38;
+    let line_height = ui_font_size(size) * 1.38;
     let mut cursor_y = y;
     for line in lines {
         draw_text(ui, text, ppp, &line, x, cursor_y, size, color)?;
@@ -1781,7 +1802,7 @@ fn build_frame(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
     Ok(())
 }
 
-const PM_ROW_HEIGHT: f32 = 21.0;
+const PM_ROW_HEIGHT: f32 = 27.0;
 const PM_MAX_VISIBLE_ROWS: usize = 12;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2381,7 +2402,7 @@ fn draw_project_manager_modal(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
     result
 }
 
-const SM_ROW_HEIGHT: f32 = 21.0;
+const SM_ROW_HEIGHT: f32 = 27.0;
 const SM_MAX_VISIBLE_ROWS: usize = 8;
 const SM_STATUS_LINES: usize = 6;
 const SM_PEER_ROWS: usize = 4;
@@ -2449,18 +2470,18 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
     }
     layout.rect = rect;
     layout.close = make_rect(
-        (right - 62.0).max(left + 120.0),
+        (right - 86.0).max(left + 140.0),
         top,
         right,
-        top + 22.0,
+        top + 28.0,
         rect,
     );
-    let line_h = 14.0;
-    let status_top = top + 26.0;
+    let line_h = 18.0;
+    let status_top = top + 34.0;
     let status_h = line_h * SM_STATUS_LINES as f32;
     layout.status = make_rect(left, status_top, right, status_top + status_h, rect);
-    let actions_y = status_top + status_h + 4.0;
-    let gap = 4.0;
+    let actions_y = status_top + status_h + 6.0;
+    let gap = 6.0;
     let action_w = ((inner_w - gap * 3.0) / 4.0).max(0.0);
     for (index, slot) in layout.actions.iter_mut().enumerate() {
         let action_left = left + index as f32 * (action_w + gap);
@@ -2468,22 +2489,22 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
             action_left,
             actions_y,
             action_left + action_w,
-            actions_y + 24.0,
+            actions_y + 30.0,
             rect,
         );
     }
-    let hosts_header_y = actions_y + 32.0;
+    let hosts_header_y = actions_y + 38.0;
     layout.hosts_header = Some(make_rect(
         left,
         hosts_header_y,
         right,
-        hosts_header_y + 16.0,
+        hosts_header_y + 22.0,
         rect,
     ));
-    let list_top = hosts_header_y + 18.0;
+    let list_top = hosts_header_y + 24.0;
 
     let mut bottom_cursor = bottom;
-    let message_h = 18.0;
+    let message_h = 24.0;
     if model.session_panel.message.is_some() {
         layout.message = Some(make_rect(
             left,
@@ -2494,23 +2515,23 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
         ));
     }
     bottom_cursor -= message_h;
-    let lease_line_h = 14.0;
-    let lease_block = 16.0 + SM_LEASE_ROWS as f32 * lease_line_h;
+    let lease_line_h = 18.0;
+    let lease_block = 22.0 + SM_LEASE_ROWS as f32 * lease_line_h;
     let leases_top = (bottom_cursor - lease_block).max(list_top);
-    layout.leases_header = Some(make_rect(left, leases_top, right, leases_top + 16.0, rect));
+    layout.leases_header = Some(make_rect(left, leases_top, right, leases_top + 22.0, rect));
     for row in 0..SM_LEASE_ROWS {
-        let row_top = leases_top + 16.0 + row as f32 * lease_line_h;
+        let row_top = leases_top + 22.0 + row as f32 * lease_line_h;
         layout
             .lease_rows
             .push(make_rect(left, row_top, right, row_top + line_h, rect));
     }
-    bottom_cursor = leases_top - 4.0;
-    let peer_row_h = 15.0;
-    let peer_block = 16.0 + SM_PEER_ROWS as f32 * peer_row_h;
+    bottom_cursor = leases_top - 6.0;
+    let peer_row_h = 20.0;
+    let peer_block = 22.0 + SM_PEER_ROWS as f32 * peer_row_h;
     let peers_top = (bottom_cursor - peer_block).max(list_top);
-    layout.peers_header = Some(make_rect(left, peers_top, right, peers_top + 16.0, rect));
+    layout.peers_header = Some(make_rect(left, peers_top, right, peers_top + 22.0, rect));
     for row in 0..SM_PEER_ROWS {
-        let row_top = peers_top + 16.0 + row as f32 * peer_row_h;
+        let row_top = peers_top + 22.0 + row as f32 * peer_row_h;
         layout.peer_rows.push(make_rect(
             left,
             row_top,
@@ -2614,7 +2635,7 @@ fn draw_session_modal(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 ppp,
                 &fitted,
                 layout.status.min.x,
-                layout.status.min.y + index as f32 * 14.0 + 1.0,
+                layout.status.min.y + index as f32 * 18.0 + 1.0,
                 10.0,
                 if index == 0 {
                     theme.colors.accent
@@ -2910,6 +2931,7 @@ fn draw_panel(
             Panel::Profiler => draw_profiler_panel(ctx, content),
             Panel::Location => draw_location_panel(ctx, content),
             Panel::Rigging => draw_rigging_panel(ctx, content),
+            Panel::Story => draw_story_panel(ctx, content),
             Panel::Outliner => draw_outliner_panel(ctx, content),
             Panel::TimelineLog => draw_timeline_log_panel(ctx, content),
         }?;
@@ -2947,7 +2969,7 @@ fn empty_rect() -> Rect {
 }
 
 fn toolbar_label_width(label: &str) -> f32 {
-    compact_label_width(label, 10.5, 12.0, 32.0)
+    compact_label_width(label, 8.5, 8.0, 28.0)
 }
 
 fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
@@ -2971,7 +2993,7 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
     let y = TOP_BAR_BUTTON_Y;
     let h = TOP_BAR_BUTTON_HEIGHT;
     let margin = 8.0_f32.min(window_width * 0.25);
-    let gap = 4.0;
+    let gap = 3.0;
     let brand_w =
         compact_label_width("3Tone", 13.0, 4.0, 38.0).min((window_width - margin).max(0.0));
     let brand = make_rect(margin, y, margin + brand_w, y + h, empty_rect());
@@ -2992,16 +3014,16 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
     let lang_w = toolbar_label_width(lang_label);
     let actions_total =
         save_w + undo_w + redo_w + run_w + search_w + commands_w + session_w + gap * 6.0;
-    let ws_widths: [f32; 6] = Workspace::ALL
-        .map(|workspace| compact_label_width(workspace.label(lang), 10.5, 12.0, 32.0));
+    let ws_widths: [f32; 6] =
+        Workspace::ALL.map(|workspace| compact_label_width(workspace.label(lang), 8.5, 8.0, 28.0));
     let ws_total: f32 = ws_widths.iter().sum::<f32>() + gap * 5.0;
     let fixed_without_project =
         brand.max.x + gap + gap + actions_total + 8.0 + ws_total + gap + lang_w + margin;
-    let rich_required = fixed_without_project + 72.0;
+    let rich_required = fixed_without_project + 56.0;
     let limit = window_width - margin;
 
     if window_width >= rich_required {
-        let project_w = (window_width - fixed_without_project).clamp(72.0, 220.0);
+        let project_w = (window_width - fixed_without_project).clamp(56.0, 220.0);
         let mut x = brand.max.x + gap;
         layout.project = make_rect(x, y, x + project_w, y + h, empty_rect());
         x += project_w + gap;
@@ -3128,7 +3150,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 active,
                 theme.colors.accent.with_alpha(50),
                 theme.colors.text,
-                10.5,
+                8.5,
             )?;
             if clicked {
                 let next = if active {
@@ -3166,7 +3188,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 s.cmd_save,
                 true,
                 theme.colors.text,
-                10.5,
+                8.5,
             )?;
             if clicked {
                 ctx.model.execute_command(EditorCommand::Save);
@@ -3191,7 +3213,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 } else {
                     theme.colors.text_disabled
                 },
-                10.5,
+                8.5,
             )?;
             if clicked {
                 let _ = ctx.model.undo();
@@ -3216,7 +3238,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 } else {
                     theme.colors.text_disabled
                 },
-                10.5,
+                8.5,
             )?;
             if clicked {
                 let _ = ctx.model.redo();
@@ -3245,7 +3267,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 } else {
                     theme.colors.success
                 },
-                10.5,
+                8.5,
             )?;
             if clicked {
                 ctx.model.execute_command(EditorCommand::RunStop);
@@ -3267,7 +3289,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 search_active,
                 theme.colors.accent.with_alpha(60),
                 theme.colors.text,
-                10.5,
+                8.5,
             )?;
             if clicked {
                 if search_active {
@@ -3296,7 +3318,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 commands_active,
                 theme.colors.accent.with_alpha(60),
                 theme.colors.text,
-                10.5,
+                8.5,
             )?;
             if clicked {
                 *ctx.top_menu = if commands_active {
@@ -3326,7 +3348,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 } else {
                     theme.colors.accent
                 },
-                10.5,
+                8.5,
             )?;
             if clicked {
                 ctx.model.open_session_panel();
@@ -3357,7 +3379,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 } else {
                     theme.colors.text_muted
                 },
-                10.5,
+                8.5,
             )?;
             if active {
                 fill_rect(
@@ -3393,7 +3415,7 @@ fn draw_top_bar(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                 lang_label,
                 true,
                 theme.colors.text,
-                10.5,
+                8.5,
             )?;
             if clicked {
                 ctx.model.execute_command(EditorCommand::Language);
@@ -9942,7 +9964,7 @@ mod tests {
 
         assert_eq!(fit_text_with_ellipsis("abcdef", 0.0, 11.0), "");
         assert_eq!(fit_text_with_ellipsis("abc", 1000.0, 11.0), "abc");
-        let fitted = fit_text_with_ellipsis("abcdefghij", 11.0 * 0.56 * 4.0, 11.0);
+        let fitted = fit_text_with_ellipsis("abcdefghij", ui_font_size(11.0) * 0.56 * 4.0, 11.0);
         assert_eq!(fitted.chars().count(), 4);
         assert!(fitted.ends_with('…'));
 
@@ -10425,7 +10447,7 @@ mod tests {
         assert!(fitted.ends_with('…'));
         assert!(approx_text_width(&fitted, 11.0) <= layout.project.width() - 2.0 + 0.01);
         assert_eq!(
-            fit_text_with_ellipsis("abcdef", 11.0 * 0.56 * 4.0, 11.0),
+            fit_text_with_ellipsis("abcdef", ui_font_size(11.0) * 0.56 * 4.0, 11.0),
             "abc…"
         );
         for content_rect in [
@@ -11321,4 +11343,1044 @@ mod tests {
         host_app.update(0.016, &InputSnapshot::default(), size);
         assert!(host_app.ui.draw_list().validate().is_ok());
     }
+}
+
+fn draw_story_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let lang = model.lang;
+    let strings = lang.s();
+    let left = content.min.x + 8.0;
+    let right = content.max.x - 8.0;
+    let mut cursor_y = content.min.y + 6.0;
+    let accent = theme.colors.accent;
+    let text_color = theme.colors.text;
+    let muted = theme.colors.text_muted;
+    let err_color = Color::new(255, 120, 120, 255);
+    let button_h = 20.0;
+
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.story_title,
+        left,
+        cursor_y,
+        12.0,
+        accent,
+    )?;
+    cursor_y += 18.0;
+
+    // top actions
+    let mut button_x = left;
+    let buttons: [(&str, &str); 6] = [
+        ("story.new", strings.story_new),
+        ("story.open", strings.story_open),
+        ("story.save", strings.story_save),
+        ("story.validate", strings.story_validate),
+        ("story.preview_reset", strings.story_preview),
+        ("story.preview_step", strings.story_step),
+    ];
+    for (key, label) in buttons {
+        let w = (approx_text_width(label, 11.0) + 16.0).max(54.0);
+        if button_x + w > right {
+            button_x = left;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(
+            button_x,
+            cursor_y,
+            button_x + w,
+            cursor_y + button_h,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.new" => {
+                    model.story.reset_default();
+                    model.story.set_project_dir(&model.project_dir);
+                    model.status = "Новый сценарий".to_string();
+                }
+                "story.open" => match model.story.load_from_project(&model.project_dir) {
+                    Ok(_) => model.status.clone_from(&model.story.last_status),
+                    Err(e) => {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                        model.status = "Ошибка загрузки сценария".to_string();
+                    }
+                },
+                "story.save" => match model.story.save_to_project(&model.project_dir) {
+                    Ok(()) => model.status.clone_from(&model.story.last_status),
+                    Err(e) => {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                        model.status = "Ошибка сохранения сценария".to_string();
+                    }
+                },
+                "story.validate" => {
+                    let report = model.story.validate();
+                    if report.ok {
+                        model.log_info(report.message.clone());
+                    } else {
+                        model.log_error(report.message.clone());
+                    }
+                    model.status = report.message;
+                }
+                "story.preview_reset" => match model.story.preview_reset() {
+                    Ok(()) => model.status = "Предпросмотр сценария запущен".to_string(),
+                    Err(e) => {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                        model.status = "Ошибка предпросмотра".to_string();
+                    }
+                },
+                "story.preview_step" => match model.story.preview_step() {
+                    Ok(()) => model.status = "Шаг предпросмотра".to_string(),
+                    Err(e) => {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                        model.status = "Ошибка шага предпросмотра".to_string();
+                    }
+                },
+                _ => {}
+            }
+        }
+        button_x += w + 4.0;
+    }
+    cursor_y += button_h + 6.0;
+
+    // status / error
+    let status_line = if let Some(err) = &model.story.last_error {
+        err.clone()
+    } else {
+        model.story.last_status.clone()
+    };
+    let status_color = if model.story.last_error.is_some() {
+        err_color
+    } else {
+        muted
+    };
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &fit_text_wide(&status_line, (right - left).max(40.0), 10.0),
+        left,
+        cursor_y,
+        10.0,
+        status_color,
+    )?;
+    cursor_y += 16.0;
+
+    // selection controls
+    let chapter_count = model.story.document.chapters.len();
+    let scene_count = model.story.current_chapter().map_or(0, |c| c.scenes.len());
+    let dialogue_count = model
+        .story
+        .current_scene()
+        .map_or(0, |strings| strings.dialogues.len());
+    let node_count = model
+        .story
+        .current_dialogue()
+        .map_or(0, |d| d.graph.nodes.len());
+
+    // Chapter row
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &format!(
+            "{}: {}/{}",
+            strings.story_chapters,
+            if chapter_count == 0 {
+                0
+            } else {
+                model.story.selected_chapter + 1
+            },
+            chapter_count
+        ),
+        left,
+        cursor_y,
+        10.0,
+        text_color,
+    )?;
+    let mut chapter_x = left + 140.0;
+    for (key, label) in [
+        ("story.ch_prev", "<"),
+        ("story.ch_next", ">"),
+        ("story.ch_add", "+"),
+        ("story.ch_del", "-"),
+    ] {
+        let rect = make_rect(
+            chapter_x,
+            cursor_y - 2.0,
+            chapter_x + 22.0,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.ch_prev" if model.story.selected_chapter > 0 => {
+                    model.story.selected_chapter -= 1;
+                    model.story.clamp_selection();
+                }
+                "story.ch_next" => {
+                    model.story.selected_chapter += 1;
+                    model.story.clamp_selection();
+                }
+                "story.ch_add" => {
+                    if let Err(e) = model.story.add_chapter() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.ch_del" => {
+                    if let Err(e) = model.story.remove_chapter() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        chapter_x += 26.0;
+    }
+    cursor_y += 22.0;
+    if let Some(ch) = model.story.current_chapter() {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &fit_text_wide(
+                &format!("{}: {} / {}", ch.id, ch.title.ru, ch.title.en),
+                (right - left).max(40.0),
+                10.0,
+            ),
+            left,
+            cursor_y,
+            10.0,
+            muted,
+        )?;
+        cursor_y += 14.0;
+    }
+
+    // Scene row
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &format!(
+            "{}: {}/{}",
+            strings.story_scenes,
+            if scene_count == 0 {
+                0
+            } else {
+                model.story.selected_scene + 1
+            },
+            scene_count
+        ),
+        left,
+        cursor_y,
+        10.0,
+        text_color,
+    )?;
+    let mut scene_x = left + 140.0;
+    for (key, label) in [
+        ("story.sc_prev", "<"),
+        ("story.sc_next", ">"),
+        ("story.sc_add", "+"),
+        ("story.sc_del", "-"),
+        ("story.sc_up", "^"),
+        ("story.sc_down", "v"),
+    ] {
+        let rect = make_rect(
+            scene_x,
+            cursor_y - 2.0,
+            scene_x + 22.0,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.sc_prev" if model.story.selected_scene > 0 => {
+                    model.story.selected_scene -= 1;
+                    model.story.clamp_selection();
+                }
+                "story.sc_next" => {
+                    model.story.selected_scene += 1;
+                    model.story.clamp_selection();
+                }
+                "story.sc_add" => {
+                    if let Err(e) = model.story.add_scene() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.sc_del" => {
+                    if let Err(e) = model.story.remove_scene() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.sc_up" => {
+                    if let Err(e) = model.story.move_scene_up() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.sc_down" => {
+                    if let Err(e) = model.story.move_scene_down() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        scene_x += 26.0;
+    }
+    cursor_y += 22.0;
+    if let Some(scene) = model.story.current_scene() {
+        let scene_id = scene.id.clone();
+        let scene_ru = scene.title.ru.clone();
+        let scene_en = scene.title.en.clone();
+        let scene_summary = scene.summary.clone().unwrap_or_default();
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &fit_text_wide(
+                &format!("{scene_id}: {scene_ru} / {scene_en}"),
+                (right - left).max(40.0),
+                10.0,
+            ),
+            left,
+            cursor_y,
+            10.0,
+            muted,
+        )?;
+        cursor_y += 14.0;
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &fit_text_wide(
+                &format!(
+                    "summary: {}",
+                    if scene_summary.is_empty() {
+                        "-".to_string()
+                    } else {
+                        scene_summary.clone()
+                    }
+                ),
+                (right - left).max(40.0),
+                10.0,
+            ),
+            left,
+            cursor_y,
+            10.0,
+            muted,
+        )?;
+        cursor_y += 14.0;
+        let mut exs = left;
+        for (key, label) in [
+            ("story.sc_edit_ru", "Scene RU"),
+            ("story.sc_edit_en", "Scene EN"),
+            ("story.sc_edit_sum", "Summary"),
+            ("story.ch_edit_ru", "Chapter RU"),
+            ("story.ch_edit_en", "Chapter EN"),
+        ] {
+            let w = (approx_text_width(label, 10.0) + 12.0).max(40.0);
+            if exs + w > right {
+                break;
+            }
+            let rect = make_rect(
+                exs,
+                cursor_y - 2.0,
+                exs + w,
+                cursor_y + button_h - 2.0,
+                content,
+            );
+            if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+                match key {
+                    "story.sc_edit_ru" => model
+                        .story
+                        .begin_edit(crate::story::StoryEditField::SceneTitleRu, scene_ru.clone()),
+                    "story.sc_edit_en" => model
+                        .story
+                        .begin_edit(crate::story::StoryEditField::SceneTitleEn, scene_en.clone()),
+                    "story.sc_edit_sum" => model.story.begin_edit(
+                        crate::story::StoryEditField::SceneSummary,
+                        scene_summary.clone(),
+                    ),
+                    "story.ch_edit_ru" => {
+                        let cur = model
+                            .story
+                            .current_chapter()
+                            .map(|c| c.title.ru.clone())
+                            .unwrap_or_default();
+                        model
+                            .story
+                            .begin_edit(crate::story::StoryEditField::ChapterTitleRu, cur);
+                    }
+                    "story.ch_edit_en" => {
+                        let cur = model
+                            .story
+                            .current_chapter()
+                            .map(|c| c.title.en.clone())
+                            .unwrap_or_default();
+                        model
+                            .story
+                            .begin_edit(crate::story::StoryEditField::ChapterTitleEn, cur);
+                    }
+                    _ => {}
+                }
+            }
+            exs += w + 4.0;
+        }
+        cursor_y += 22.0;
+    }
+
+    // Objectives
+    let obj_count = model
+        .story
+        .current_scene()
+        .map_or(0, |sc| sc.objectives.len());
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &format!(
+            "{}: {}/{}",
+            strings.story_objectives,
+            if obj_count == 0 {
+                0
+            } else {
+                model.story.selected_objective + 1
+            },
+            obj_count
+        ),
+        left,
+        cursor_y,
+        10.0,
+        text_color,
+    )?;
+    let mut objective_x = left + 140.0;
+    for (key, label) in [
+        ("story.obj_prev", "<"),
+        ("story.obj_next", ">"),
+        ("story.obj_add", "+"),
+        ("story.obj_del", "-"),
+        ("story.obj_edit_ru", "RU"),
+        ("story.obj_edit_en", "EN"),
+    ] {
+        let w = (approx_text_width(label, 10.0) + 12.0).max(22.0);
+        let rect = make_rect(
+            objective_x,
+            cursor_y - 2.0,
+            objective_x + w,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.obj_prev" if model.story.selected_objective > 0 => {
+                    model.story.selected_objective -= 1;
+                    model.story.clamp_selection();
+                }
+                "story.obj_next" => {
+                    model.story.selected_objective += 1;
+                    model.story.clamp_selection();
+                }
+                "story.obj_add" => {
+                    if let Err(e) = model.story.add_objective() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.obj_del" => {
+                    if let Err(e) = model.story.remove_objective() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.obj_edit_ru" => {
+                    let cur = model
+                        .story
+                        .current_scene()
+                        .and_then(|sc| sc.objectives.get(model.story.selected_objective))
+                        .map(|o| o.text.ru.clone())
+                        .unwrap_or_default();
+                    model
+                        .story
+                        .begin_edit(crate::story::StoryEditField::ObjectiveRu, cur);
+                }
+                "story.obj_edit_en" => {
+                    let cur = model
+                        .story
+                        .current_scene()
+                        .and_then(|sc| sc.objectives.get(model.story.selected_objective))
+                        .map(|o| o.text.en.clone())
+                        .unwrap_or_default();
+                    model
+                        .story
+                        .begin_edit(crate::story::StoryEditField::ObjectiveEn, cur);
+                }
+                _ => {}
+            }
+        }
+        objective_x += w + 4.0;
+        if objective_x > right - 30.0 {
+            break;
+        }
+    }
+    cursor_y += 22.0;
+    if let Some(scene) = model.story.current_scene() {
+        if let Some(obj) = scene.objectives.get(model.story.selected_objective) {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &fit_text_wide(
+                    &format!("{}: {} / {}", obj.id, obj.text.ru, obj.text.en),
+                    (right - left).max(40.0),
+                    10.0,
+                ),
+                left,
+                cursor_y,
+                10.0,
+                muted,
+            )?;
+            cursor_y += 14.0;
+        }
+    }
+
+    // Dialogue row
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &format!(
+            "{}: {}/{}",
+            strings.story_dialogues,
+            if dialogue_count == 0 {
+                0
+            } else {
+                model.story.selected_dialogue + 1
+            },
+            dialogue_count
+        ),
+        left,
+        cursor_y,
+        10.0,
+        text_color,
+    )?;
+    let mut dialogue_x = left + 140.0;
+    for (key, label) in [
+        ("story.dlg_prev", "<"),
+        ("story.dlg_next", ">"),
+        ("story.dlg_add", "+"),
+        ("story.dlg_del", "-"),
+    ] {
+        let rect = make_rect(
+            dialogue_x,
+            cursor_y - 2.0,
+            dialogue_x + 22.0,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.dlg_prev" if model.story.selected_dialogue > 0 => {
+                    model.story.selected_dialogue -= 1;
+                    model.story.clamp_selection();
+                }
+                "story.dlg_next" => {
+                    model.story.selected_dialogue += 1;
+                    model.story.clamp_selection();
+                }
+                "story.dlg_add" => {
+                    if let Err(e) = model.story.add_dialogue() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.dlg_del" => {
+                    if let Err(e) = model.story.remove_dialogue() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        dialogue_x += 26.0;
+    }
+    cursor_y += 22.0;
+
+    // Node row
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &format!(
+            "{}: {}/{}",
+            strings.story_nodes,
+            if node_count == 0 {
+                0
+            } else {
+                model.story.selected_node + 1
+            },
+            node_count
+        ),
+        left,
+        cursor_y,
+        10.0,
+        text_color,
+    )?;
+    let mut node_x = left + 140.0;
+    for (key, label) in [
+        ("story.nd_prev", "<"),
+        ("story.nd_next", ">"),
+        ("story.nd_add", "+"),
+        ("story.nd_del", "-"),
+        ("story.nd_start", "S"),
+    ] {
+        let rect = make_rect(
+            node_x,
+            cursor_y - 2.0,
+            node_x + 22.0,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.nd_prev" if model.story.selected_node > 0 => {
+                    model.story.selected_node -= 1;
+                    model.story.clamp_selection();
+                }
+                "story.nd_next" => {
+                    model.story.selected_node += 1;
+                    model.story.clamp_selection();
+                }
+                "story.nd_add" => {
+                    if let Err(e) = model.story.add_node() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.nd_del" => {
+                    if let Err(e) = model.story.remove_node() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.nd_start" => {
+                    if let Err(e) = model.story.set_start_node() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        node_x += 26.0;
+    }
+    cursor_y += 22.0;
+    // Node details
+    let (node_id, speaker, lines, choices_len, node_next) =
+        if let Some(dialogue) = model.story.current_dialogue() {
+            if let Some(node) = dialogue.graph.nodes.get(model.story.selected_node) {
+                (
+                    node.id.clone(),
+                    node.speaker.clone(),
+                    node.lines.clone(),
+                    node.choices.len(),
+                    node.next.clone().unwrap_or_default(),
+                )
+            } else {
+                (String::new(), String::new(), Vec::new(), 0, String::new())
+            }
+        } else {
+            (String::new(), String::new(), Vec::new(), 0, String::new())
+        };
+
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &fit_text_wide(
+            &format!(
+                "node: {}  speaker: {}  next: {}",
+                node_id,
+                speaker,
+                if node_next.is_empty() {
+                    "-"
+                } else {
+                    &node_next
+                }
+            ),
+            (right - left).max(40.0),
+            10.0,
+        ),
+        left,
+        cursor_y,
+        10.0,
+        muted,
+    )?;
+    cursor_y += 14.0;
+    // edit buttons
+    let mut ex = left;
+    for (key, label) in [
+        ("story.edit_speaker", "Edit speaker"),
+        ("story.edit_next", "Edit next"),
+        ("story.add_line", "+Line"),
+        ("story.del_line", "-Line"),
+    ] {
+        let w = (approx_text_width(label, 10.0) + 14.0).max(48.0);
+        let rect = make_rect(
+            ex,
+            cursor_y - 2.0,
+            ex + w,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.edit_speaker" => model
+                    .story
+                    .begin_edit(crate::story::StoryEditField::NodeSpeaker, speaker.clone()),
+                "story.edit_next" => model
+                    .story
+                    .begin_edit(crate::story::StoryEditField::NodeNext, node_next.clone()),
+                "story.add_line" => {
+                    if let Err(e) = model.story.add_line() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.del_line" => {
+                    let idx = lines.len().saturating_sub(1);
+                    if let Err(e) = model.story.remove_line(idx) {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        ex += w + 4.0;
+    }
+    cursor_y += 22.0;
+
+    // lines
+    let max_lines = 3usize;
+    for (i, line) in lines.iter().take(max_lines).enumerate() {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &fit_text_wide(
+                &format!("{}: {}", i + 1, line),
+                (right - left - 70.0).max(40.0),
+                10.0,
+            ),
+            left,
+            cursor_y,
+            10.0,
+            text_color,
+        )?;
+        let rect = make_rect(
+            right - 60.0,
+            cursor_y - 2.0,
+            right - 8.0,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        let key = format!("story.edit_line_{i}");
+        if ui_button(ui, text, ppp, &key, rect, "Edit", true, muted)? {
+            model
+                .story
+                .begin_edit(crate::story::StoryEditField::NodeLine(i), line.clone());
+        }
+        cursor_y += 20.0;
+    }
+    if lines.len() > max_lines {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &format!("... +{} lines", lines.len() - max_lines),
+            left,
+            cursor_y,
+            10.0,
+            muted,
+        )?;
+        cursor_y += 14.0;
+    }
+
+    // choices
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &format!("{}: {}", strings.story_choices, choices_len),
+        left,
+        cursor_y,
+        10.0,
+        text_color,
+    )?;
+    let mut choice_x = left + 120.0;
+    for (key, label) in [
+        ("story.chc_prev", "<"),
+        ("story.chc_next", ">"),
+        ("story.chc_add", "+"),
+        ("story.chc_del", "-"),
+        ("story.chc_edit", "Edit"),
+        ("story.chc_nextnode", "Next"),
+    ] {
+        let w = (approx_text_width(label, 10.0) + 12.0).max(22.0);
+        let rect = make_rect(
+            choice_x,
+            cursor_y - 2.0,
+            choice_x + w,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "story.chc_prev" if model.story.selected_choice > 0 => {
+                    model.story.selected_choice -= 1;
+                    model.story.clamp_selection();
+                }
+                "story.chc_next" => {
+                    model.story.selected_choice += 1;
+                    model.story.clamp_selection();
+                }
+                "story.chc_add" => {
+                    if let Err(e) = model.story.add_choice() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.chc_del" => {
+                    if let Err(e) = model.story.remove_choice() {
+                        model.story.last_error = Some(e.clone());
+                        model.log_error(e.clone());
+                    }
+                }
+                "story.chc_edit" => {
+                    let cur = model
+                        .story
+                        .current_dialogue()
+                        .and_then(|d| d.graph.nodes.get(model.story.selected_node))
+                        .and_then(|n| n.choices.get(model.story.selected_choice))
+                        .map(|c| c.text.clone())
+                        .unwrap_or_default();
+                    model
+                        .story
+                        .begin_edit(crate::story::StoryEditField::ChoiceText, cur);
+                }
+                "story.chc_nextnode" => {
+                    let cur = model
+                        .story
+                        .current_dialogue()
+                        .and_then(|d| d.graph.nodes.get(model.story.selected_node))
+                        .and_then(|n| n.choices.get(model.story.selected_choice))
+                        .and_then(|c| c.next.clone())
+                        .unwrap_or_default();
+                    model
+                        .story
+                        .begin_edit(crate::story::StoryEditField::ChoiceNext, cur);
+                }
+                _ => {}
+            }
+        }
+        choice_x += w + 4.0;
+        if choice_x > right - 40.0 {
+            break;
+        }
+    }
+    cursor_y += 22.0;
+
+    // show selected choice
+    if let Some(dialogue) = model.story.current_dialogue() {
+        if let Some(node) = dialogue.graph.nodes.get(model.story.selected_node) {
+            if let Some(choice) = node.choices.get(model.story.selected_choice) {
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    &fit_text_wide(
+                        &format!(
+                            "choice {}: {} -> {}",
+                            choice.text,
+                            choice.next.clone().unwrap_or_else(|| "(end)".to_string()),
+                            if choice.condition.is_some() {
+                                "[cond]"
+                            } else {
+                                ""
+                            }
+                        ),
+                        (right - left).max(40.0),
+                        10.0,
+                    ),
+                    left,
+                    cursor_y,
+                    10.0,
+                    muted,
+                )?;
+                cursor_y += 14.0;
+            }
+        }
+    }
+
+    // edit buffer
+    if let Some(field) = &model.story.edit_field {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &fit_text_wide(
+                &format!(
+                    "EDIT {:?}: {} (Enter=apply Esc=cancel)",
+                    field, model.story.edit_buffer
+                ),
+                (right - left).max(40.0),
+                10.0,
+            ),
+            left,
+            cursor_y,
+            10.0,
+            accent,
+        )?;
+        cursor_y += 16.0;
+    }
+
+    // preview
+    cursor_y += 4.0;
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &format!("{}:", strings.story_preview),
+        left,
+        cursor_y,
+        11.0,
+        accent,
+    )?;
+    cursor_y += 16.0;
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &fit_text_wide(
+            &format!(
+                "node={} speaker={} ended={} wait={}",
+                model
+                    .story
+                    .preview
+                    .active_node_id
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+                model.story.preview.active_speaker,
+                model.story.preview.ended,
+                model.story.preview.awaiting_choice
+            ),
+            (right - left).max(40.0),
+            10.0,
+        ),
+        left,
+        cursor_y,
+        10.0,
+        muted,
+    )?;
+    cursor_y += 14.0;
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &fit_text_wide(
+            &format!("text: {}", model.story.preview.active_text),
+            (right - left).max(40.0),
+            10.0,
+        ),
+        left,
+        cursor_y,
+        10.0,
+        text_color,
+    )?;
+    cursor_y += 14.0;
+    let preview_choices: Vec<(usize, String, bool)> = model
+        .story
+        .preview
+        .choices
+        .iter()
+        .take(4)
+        .map(|c| (c.index, c.text.clone(), c.available))
+        .collect();
+    for (choice_index, choice_text, choice_available) in preview_choices {
+        let label = format!(
+            "[{}] {}{}",
+            choice_index,
+            if choice_available { "" } else { "(x) " },
+            choice_text
+        );
+        let key = format!("story.pick_{choice_index}");
+        let w = (approx_text_width(&label, 10.0) + 14.0).min((right - left).max(40.0));
+        let rect = make_rect(
+            left,
+            cursor_y - 2.0,
+            left + w,
+            cursor_y + button_h - 2.0,
+            content,
+        );
+        if ui_button(
+            ui,
+            text,
+            ppp,
+            &key,
+            rect,
+            &fit_text_wide(&label, w - 8.0, 10.0),
+            choice_available,
+            text_color,
+        )? {
+            if let Err(e) = model.story.preview_choose(choice_index) {
+                model.story.last_error = Some(e.clone());
+                model.log_error(e.clone());
+            }
+        }
+        cursor_y += 20.0;
+        if cursor_y > content.max.y - 20.0 {
+            break;
+        }
+    }
+    // preview log tail
+    let max_log = 4usize;
+    let log_start = model.story.preview.log.len().saturating_sub(max_log);
+    for line in model.story.preview.log.iter().skip(log_start) {
+        if cursor_y > content.max.y - 14.0 {
+            break;
+        }
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &fit_text_wide(line, (right - left).max(40.0), 9.0),
+            left,
+            cursor_y,
+            9.0,
+            muted,
+        )?;
+        cursor_y += 12.0;
+    }
+
+    Ok(())
 }

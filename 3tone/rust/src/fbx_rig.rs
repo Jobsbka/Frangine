@@ -54,10 +54,11 @@
 //! Cluster weights are indexed by control point. The assembler builds a
 //! control-point influence table in linear time (no per-vertex cluster scans),
 //! canonicalises each control point once with [`SkinWeights::canonicalize`]
-//! (top [`MAX_INFLUENCES`] = 4, sorted, normalized), and expands the result to
+//! (top [`MAX_INFLUENCES`] = 8, sorted, normalized), and expands the result to
 //! every output vertex via [`FbxMesh::control_point_indices`]. For
 //! [`FbxSkinningType::Rigid`] the canonical top influence is kept as rigid
-//! weight `1.0`; `Linear` and `DualQuaternion` preserve the top-4 weights.
+//! weight `1.0`; `Linear` and `DualQuaternion` preserve the top-8 weights
+//! (including legacy inputs with four or fewer influences).
 //! Every output vertex must have at least one positive weight, otherwise
 //! [`FbxRigError::UncoveredVertex`] is returned with the output vertex index.
 //! [`FbxLinkMode::Additive`] clusters are rejected with
@@ -190,7 +191,7 @@ pub struct FbxRigReport {
     pub deform_joints: usize,
     /// Total raw `(control point, weight)` entries across clusters.
     pub influences: usize,
-    /// Maximum number of non-zero influences on any output vertex (<= 4).
+    /// Maximum number of non-zero influences on any output vertex (<= 8).
     pub max_influences: usize,
     /// Output vertices with at least one positive weight (equals `vertices`).
     pub covered_vertices: usize,
@@ -1641,7 +1642,7 @@ mod tests {
     use crate::ga::{GaError, Motor};
     use crate::mesh_import::{CoordinateSystem, MeshImportOptions};
     use crate::skeleton::{SkeletonError, MAX_JOINTS};
-    use crate::skinning::{SkinWeights, SkinningMode};
+    use crate::skinning::{SkinWeights, SkinningMode, MAX_INFLUENCES};
 
     fn matrix(motor: &Motor) -> [f32; 16] {
         motor.to_matrix().expect("motor matrix")
@@ -1811,7 +1812,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_uv_split_cp_remap_and_top4_weights() {
+    fn handles_uv_split_cp_remap_and_top8_weights() {
         let identity = Motor::identity();
         let binds = [
             Motor::identity(),
@@ -1820,7 +1821,7 @@ mod tests {
             Motor::translation(0.0, 0.0, 1.0).expect("bind"),
             Motor::translation(0.5, 1.0, 0.0).expect("bind"),
         ];
-        // Five joints influence CP 0; only the top four survive canonicalize.
+        // Five joints influence CP 0; all five survive top-8 canonicalization.
         let cluster_a = bone_space_cluster(
             Some(10),
             &[(0, 0.05), (1, 0.6), (2, 0.2), (3, 1.0)],
@@ -1864,12 +1865,13 @@ mod tests {
         assert_eq!(rig.weights.len(), 6);
         let raw_cp0 = [(0, 0.05), (1, 0.06), (2, 0.07), (3, 0.01), (4, 0.02)];
         let expected = SkinWeights::canonicalize(&raw_cp0).expect("canonical");
-        // Joint 3 (weight 0.01) is dropped; top four are joints 2, 1, 0, 4.
-        assert_eq!(expected.joints, [2, 1, 0, 4]);
+        // All five influences survive in descending weight order.
+        assert_eq!(expected.joints[..5], [2, 1, 0, 4, 3]);
+        assert_eq!(expected.joints[5..], [0, 0, 0]);
         for vertex in 0..3 {
             assert_eq!(rig.weights[vertex], expected);
         }
-        assert_eq!(rig.report.max_influences, 4);
+        assert_eq!(rig.report.max_influences, 5);
         assert_eq!(rig.report.control_points, 4);
         assert_eq!(rig.report.vertices, 6);
         assert_eq!(rig.report.covered_vertices, 6);
@@ -1880,6 +1882,58 @@ mod tests {
             rig.weights[3],
             SkinWeights::canonicalize(&[(0, 0.6), (1, 0.4), (2, 0.0), (4, 0.1)]).expect("w")
         );
+    }
+
+    #[test]
+    fn truncates_more_than_eight_influences_to_top_eight_deterministically() {
+        let identity = Motor::identity();
+        let mut clusters = Vec::new();
+        let mut models = Vec::new();
+        for joint in 0..10u32 {
+            let weight = (joint + 1) as f32;
+            clusters.push(bone_space_cluster(
+                Some(10 + i64::from(joint)),
+                &[(0, weight), (1, weight), (2, weight)],
+                &identity,
+                &identity,
+            ));
+            models.push(model(
+                10 + i64::from(joint),
+                &format!("j{joint}"),
+                "LimbNode",
+                if joint == 0 {
+                    None
+                } else {
+                    Some(10 + i64::from(joint) - 1)
+                },
+            ));
+        }
+        let (mesh, hierarchy, skin) = simple_rig_fixture(FbxSkinningType::Linear, clusters, models);
+        let rig = assemble_fbx_rig(
+            mesh.clone(),
+            &hierarchy,
+            &skin,
+            MeshImportOptions::identity(),
+        )
+        .expect("assemble ten-influence rig");
+        let raw: Vec<(u16, f32)> = (0..10u16)
+            .map(|joint| (joint, f32::from(joint + 1)))
+            .collect();
+        let expected = SkinWeights::canonicalize(&raw).expect("canonical");
+        assert_eq!(expected.joints, [9, 8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(expected.active_count(), MAX_INFLUENCES);
+        for weight in &rig.weights {
+            assert_eq!(*weight, expected);
+            assert!((weight.sum() - 1.0).abs() < 1.0e-5);
+        }
+        assert_eq!(rig.report.max_influences, MAX_INFLUENCES);
+        assert_eq!(rig.report.influences, 30);
+        assert_eq!(rig.report.covered_vertices, 3);
+        assert_eq!(rig.skeleton.len(), 10);
+        let again = assemble_fbx_rig(mesh, &hierarchy, &skin, MeshImportOptions::identity())
+            .expect("deterministic second assembly");
+        assert_eq!(again.weights, rig.weights);
+        assert_eq!(again.report.max_influences, rig.report.max_influences);
     }
 
     #[test]
@@ -2301,7 +2355,7 @@ mod tests {
     }
 
     #[test]
-    fn rigid_skinning_reduces_weights_to_top1_and_dual_quaternion_keeps_top4() {
+    fn rigid_skinning_reduces_weights_to_top1_and_dual_quaternion_keeps_top8() {
         let identity = Motor::identity();
         let child_bind = Motor::translation(0.0, 1.0, 0.0).expect("bind");
         let root_cluster = bone_space_cluster(Some(10), &[(0, 0.25)], &identity, &identity);
@@ -2530,7 +2584,7 @@ mod tests {
         assert_eq!(rig.report.deform_joints, 21);
         assert_eq!(rig.report.influences, 1_295_214);
         assert_eq!(rig.report.covered_vertices, 1_470_774);
-        assert!((1..=4).contains(&rig.report.max_influences));
+        assert!((1..=MAX_INFLUENCES).contains(&rig.report.max_influences));
         assert!(rig.report.bind_check_max_error < 1e-4);
         assert!(rig.report.target_bind_max_error < 1e-3);
         assert!(rig.report.weight_sum_max_error < 1e-5);

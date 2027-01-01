@@ -160,9 +160,11 @@ pub trait Backend {
     }
 }
 
+pub mod amdgpu;
 pub mod cpu_simd;
 pub mod nvptx;
 
+pub use amdgpu::AmdgpuBackend;
 pub use cpu_simd::CpuSimdBackend;
 pub use nvptx::NvptxBackend;
 

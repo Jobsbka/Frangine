@@ -2462,6 +2462,35 @@ mod tests {
     }
 
     #[test]
+    fn native_skin_summary_counts_eight_influences() {
+        let eight = crate::skinning::SkinWeights::canonicalize(&[
+            (0, 0.125),
+            (1, 0.125),
+            (2, 0.125),
+            (3, 0.125),
+            (4, 0.125),
+            (5, 0.125),
+            (6, 0.125),
+            (7, 0.125),
+        ])
+        .unwrap();
+        let legacy = crate::skinning::SkinWeights::rigid(0);
+        let skin = crate::native_asset::NativeSkin::new(
+            "skin",
+            "mesh",
+            "skeleton",
+            crate::native_asset::NativeSkinningMode::Lbs,
+            vec![eight, legacy],
+        )
+        .unwrap();
+        let summary = summarize_native_skin(Some(&skin));
+        assert!(summary.present);
+        assert_eq!(summary.weights, 2);
+        assert_eq!(summary.total_influences, 9);
+        assert_eq!(summary.max_influences, 8);
+    }
+
+    #[test]
     fn inspect_native_summarizes_full_asset_and_json_is_deterministic() {
         let asset = full_inspect_asset();
         let text = asset.to_json_str().unwrap();

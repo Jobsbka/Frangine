@@ -24,10 +24,11 @@ use crate::material::{resolve_material_bindings, MaterialBindings, MaterialDesc,
 use crate::particles::ParticleInstance;
 use crate::render::{
     fill_particle_vertices, identity, motor_to_palette_matrix, normalize_direction,
-    skinned_max_joint_used, update_skinned_mesh_vertex_buffers, validate_particle_batch_capacity,
-    validate_skinned_mesh, DrawCommand, Mat4, Material, RenderLighting, Renderer,
-    MAX_RENDER_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS, PARTICLE_VERTEX_FLOATS,
-    PARTICLE_VERTICES_PER_INSTANCE,
+    pack_skin_attributes, skinned_max_joint_used, update_skinned_mesh_vertex_buffers,
+    validate_particle_batch_capacity, validate_skinned_mesh, DrawCommand, Mat4, Material,
+    RenderLighting, Renderer, MAX_RENDER_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS,
+    PARTICLE_VERTEX_FLOATS, PARTICLE_VERTICES_PER_INSTANCE, SKIN_ATTRIBUTE_BLOCKS,
+    SKIN_ATTRIBUTE_BLOCK_FLOATS,
 };
 use crate::resource::ResourceHandle;
 use crate::shader::{
@@ -422,6 +423,8 @@ struct GlShaderProgram {
     u_bone_dual: c_int,
     a_joints: c_int,
     a_weights: c_int,
+    a_joints2: c_int,
+    a_weights2: c_int,
 }
 
 /// Compiled standard material programs and the entry points that operate on them.
@@ -821,26 +824,34 @@ fn query_skinning_locations(
     api: &ShaderApi,
     program: u32,
     flags: ShaderVariantFlags,
-) -> (c_int, c_int, c_int, c_int, c_int) {
+) -> (c_int, c_int, c_int, c_int, c_int, c_int, c_int) {
     // SAFETY: `program` was linked in the current context; the queries neither mutate nor
     // delete GL objects and the name pointers are NUL-terminated literals.
     unsafe {
+        let a_joints = (api.get_attrib_location)(program, b"a_joints\0".as_ptr().cast());
+        let a_weights = (api.get_attrib_location)(program, b"a_weights\0".as_ptr().cast());
+        let a_joints2 = (api.get_attrib_location)(program, b"a_joints2\0".as_ptr().cast());
+        let a_weights2 = (api.get_attrib_location)(program, b"a_weights2\0".as_ptr().cast());
         match flags.skinning {
             SkinningMode::Matrix => (
                 (api.get_uniform_location)(program, b"u_bone\0".as_ptr().cast()),
                 -1,
                 -1,
-                (api.get_attrib_location)(program, b"a_joints\0".as_ptr().cast()),
-                (api.get_attrib_location)(program, b"a_weights\0".as_ptr().cast()),
+                a_joints,
+                a_weights,
+                a_joints2,
+                a_weights2,
             ),
             SkinningMode::DualQuaternion => (
                 -1,
                 (api.get_uniform_location)(program, b"u_bone_real\0".as_ptr().cast()),
                 (api.get_uniform_location)(program, b"u_bone_dual\0".as_ptr().cast()),
-                (api.get_attrib_location)(program, b"a_joints\0".as_ptr().cast()),
-                (api.get_attrib_location)(program, b"a_weights\0".as_ptr().cast()),
+                a_joints,
+                a_weights,
+                a_joints2,
+                a_weights2,
             ),
-            SkinningMode::None => (-1, -1, -1, -1, -1),
+            SkinningMode::None => (-1, -1, -1, -1, -1, -1, -1),
         }
     }
 }
@@ -891,10 +902,12 @@ fn resolve_shader_locations(
         } else {
             (-1, -1, -1, -1, -1, -1, -1)
         };
-        let (u_bone, u_bone_real, u_bone_dual, a_joints, a_weights) =
+        let (u_bone, u_bone_real, u_bone_dual, a_joints, a_weights, a_joints2, a_weights2) =
             query_skinning_locations(api, program, flags);
         let a_position = (api.get_attrib_location)(program, b"a_position\0".as_ptr().cast());
         let a_uv = (api.get_attrib_location)(program, b"a_uv\0".as_ptr().cast());
+        let skinning_attributes =
+            a_joints >= 0 && a_weights >= 0 && a_joints2 >= 0 && a_weights2 >= 0;
         let valid = u_projection >= 0
             && u_view >= 0
             && u_model >= 0
@@ -912,9 +925,9 @@ fn resolve_shader_locations(
             && (matches!(
                 flags.skinning,
                 SkinningMode::None | SkinningMode::DualQuaternion
-            ) || (u_bone >= 0 && a_joints >= 0 && a_weights >= 0))
+            ) || (u_bone >= 0 && skinning_attributes))
             && (!matches!(flags.skinning, SkinningMode::DualQuaternion)
-                || (u_bone_real >= 0 && u_bone_dual >= 0 && a_joints >= 0 && a_weights >= 0));
+                || (u_bone_real >= 0 && u_bone_dual >= 0 && skinning_attributes));
         if !valid {
             (api.delete_program)(program);
             return Err(format!(
@@ -943,6 +956,8 @@ fn resolve_shader_locations(
             u_bone_dual,
             a_joints,
             a_weights,
+            a_joints2,
+            a_weights2,
         })
     }
 }
@@ -2539,15 +2554,21 @@ fn render_ui_batches(
 /// Precomputed flat client-side arrays for GPU linear blend skinning.
 ///
 /// Built once during `upload_skinned_mesh`; the draw path reads these slices directly so a
-/// successful `DrawSkinned` submission performs no heap allocations. Unused influence
-/// slots carry joint `0.0` and weight `0.0` so the shader never fetches an unintended bone.
+/// successful `DrawSkinned` submission performs no heap allocations. Four tightly packed
+/// `vec4` streams cover up to eight influences: `joints0`/`weights0` bind to
+/// `a_joints`/`a_weights` and `joints1`/`weights1` bind to
+/// `a_joints2`/`a_weights2`. Unused influence slots carry joint `0.0` and weight
+/// `0.0` so the shader never fetches an unintended bone, and legacy four-influence
+/// meshes upload a zero-filled second block.
 #[derive(Debug)]
 struct SkinnedMeshData {
     positions: Vec<f32>,
     uvs: Vec<f32>,
     normals: Vec<f32>,
-    joints: Vec<f32>,
-    weights: Vec<f32>,
+    joints0: Vec<f32>,
+    weights0: Vec<f32>,
+    joints1: Vec<f32>,
+    weights1: Vec<f32>,
     indices: Vec<u32>,
     max_joint_used: u16,
 }
@@ -2568,25 +2589,32 @@ struct PaletteData {
 /// used when OpenGL shader entry points are unavailable).
 fn skin_vertex_cpu(mesh: &SkinnedMeshData, palette: &PaletteData, vertex: usize) -> [f32; 3] {
     let pos_base = vertex.saturating_mul(3);
-    let weight_base = vertex.saturating_mul(4);
+    let weight_base = vertex.saturating_mul(SKIN_ATTRIBUTE_BLOCK_FLOATS);
     let x = mesh.positions.get(pos_base).copied().unwrap_or(0.0);
     let y = mesh.positions.get(pos_base + 1).copied().unwrap_or(0.0);
     let z = mesh.positions.get(pos_base + 2).copied().unwrap_or(0.0);
     let mut out = [0.0_f32; 3];
-    for k in 0..4 {
-        let weight = mesh.weights.get(weight_base + k).copied().unwrap_or(0.0);
-        if weight == 0.0 {
-            continue;
-        }
-        let joint = mesh.joints.get(weight_base + k).copied().unwrap_or(0.0);
-        let joint_index = (joint.max(0.0) as usize).min(palette.joint_count.saturating_sub(1));
-        let base = joint_index.saturating_mul(16);
-        let Some(m) = palette.matrices.get(base..base + 16) else {
-            continue;
+    for block in 0..SKIN_ATTRIBUTE_BLOCKS {
+        let (joint_stream, weight_stream) = if block == 0 {
+            (&mesh.joints0, &mesh.weights0)
+        } else {
+            (&mesh.joints1, &mesh.weights1)
         };
-        out[0] += weight * (m[0] * x + m[4] * y + m[8] * z + m[12]);
-        out[1] += weight * (m[1] * x + m[5] * y + m[9] * z + m[13]);
-        out[2] += weight * (m[2] * x + m[6] * y + m[10] * z + m[14]);
+        for k in 0..SKIN_ATTRIBUTE_BLOCK_FLOATS {
+            let weight = weight_stream.get(weight_base + k).copied().unwrap_or(0.0);
+            if weight == 0.0 {
+                continue;
+            }
+            let joint = joint_stream.get(weight_base + k).copied().unwrap_or(0.0);
+            let joint_index = (joint.max(0.0) as usize).min(palette.joint_count.saturating_sub(1));
+            let base = joint_index.saturating_mul(16);
+            let Some(m) = palette.matrices.get(base..base + 16) else {
+                continue;
+            };
+            out[0] += weight * (m[0] * x + m[4] * y + m[8] * z + m[12]);
+            out[1] += weight * (m[1] * x + m[5] * y + m[9] * z + m[13]);
+            out[2] += weight * (m[2] * x + m[6] * y + m[10] * z + m[14]);
+        }
     }
     out
 }
@@ -2604,25 +2632,22 @@ fn build_skinned_mesh_data(
     let mut positions = Vec::with_capacity(vertex_count.saturating_mul(3));
     let mut uvs = Vec::with_capacity(vertex_count.saturating_mul(2));
     let mut normal_values = Vec::with_capacity(vertex_count.saturating_mul(3));
-    let mut joints = Vec::with_capacity(vertex_count.saturating_mul(4));
-    let mut weight_values = Vec::with_capacity(vertex_count.saturating_mul(4));
-    for (vertex, entry) in mesh.vertices.iter().zip(weights) {
+    for vertex in &mesh.vertices {
         positions.extend_from_slice(&vertex.position);
         uvs.extend_from_slice(&vertex.uv);
-        for (&joint, &weight) in entry.joints.iter().zip(entry.weights.iter()) {
-            joints.push(if weight > 0.0 { f32::from(joint) } else { 0.0 });
-            weight_values.push(weight);
-        }
     }
     for normal in normals {
         normal_values.extend_from_slice(normal);
     }
+    let packed = pack_skin_attributes(weights);
     Ok(SkinnedMeshData {
         positions,
         uvs,
         normals: normal_values,
-        joints,
-        weights: weight_values,
+        joints0: packed.joints0,
+        weights0: packed.weights0,
+        joints1: packed.joints1,
+        weights1: packed.weights1,
         indices: mesh.indices.clone(),
         max_joint_used: skinned_max_joint_used(weights),
     })
@@ -3658,6 +3683,8 @@ impl Renderer for GlRenderer {
                         let normal_location = program.a_normal as u32;
                         let joints_location = program.a_joints as u32;
                         let weights_location = program.a_weights as u32;
+                        let joints2_location = program.a_joints2 as u32;
+                        let weights2_location = program.a_weights2 as u32;
                         (api.enable_vertex_attrib_array)(position_location);
                         (api.vertex_attrib_pointer)(
                             position_location,
@@ -3683,7 +3710,7 @@ impl Renderer for GlRenderer {
                             GL_FLOAT,
                             0,
                             0,
-                            mesh_data.joints.as_ptr().cast::<c_void>(),
+                            mesh_data.joints0.as_ptr().cast::<c_void>(),
                         );
                         (api.enable_vertex_attrib_array)(weights_location);
                         (api.vertex_attrib_pointer)(
@@ -3692,7 +3719,25 @@ impl Renderer for GlRenderer {
                             GL_FLOAT,
                             0,
                             0,
-                            mesh_data.weights.as_ptr().cast::<c_void>(),
+                            mesh_data.weights0.as_ptr().cast::<c_void>(),
+                        );
+                        (api.enable_vertex_attrib_array)(joints2_location);
+                        (api.vertex_attrib_pointer)(
+                            joints2_location,
+                            4,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            mesh_data.joints1.as_ptr().cast::<c_void>(),
+                        );
+                        (api.enable_vertex_attrib_array)(weights2_location);
+                        (api.vertex_attrib_pointer)(
+                            weights2_location,
+                            4,
+                            GL_FLOAT,
+                            0,
+                            0,
+                            mesh_data.weights1.as_ptr().cast::<c_void>(),
                         );
                         let uv_location = if program.a_uv >= 0 {
                             let location = program.a_uv as u32;
@@ -3718,6 +3763,8 @@ impl Renderer for GlRenderer {
                         if let Some(location) = uv_location {
                             (api.disable_vertex_attrib_array)(location);
                         }
+                        (api.disable_vertex_attrib_array)(weights2_location);
+                        (api.disable_vertex_attrib_array)(joints2_location);
                         (api.disable_vertex_attrib_array)(weights_location);
                         (api.disable_vertex_attrib_array)(joints_location);
                         (api.disable_vertex_attrib_array)(normal_location);
@@ -4891,17 +4938,69 @@ mod tests {
         assert_eq!(data.positions.len(), 9);
         assert_eq!(data.uvs.len(), 6);
         assert_eq!(data.normals.len(), 9);
-        assert_eq!(data.joints.len(), 12);
-        assert_eq!(data.weights.len(), 12);
+        assert_eq!(data.joints0.len(), 12);
+        assert_eq!(data.weights0.len(), 12);
+        assert_eq!(data.joints1.len(), 12);
+        assert_eq!(data.weights1.len(), 12);
         assert_eq!(data.indices, vec![0, 1, 2]);
         assert_eq!(data.max_joint_used, 2);
-        assert_eq!(&data.joints[0..4], &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(&data.weights[0..4], &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(&data.joints[4..8], &[0.0, 2.0, 0.0, 0.0]);
-        assert_eq!(data.weights[4], 0.5);
-        assert_eq!(data.weights[5], 0.5);
-        assert_eq!(&data.joints[8..12], &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&data.joints0[0..4], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&data.weights0[0..4], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&data.joints0[4..8], &[0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(data.weights0[4], 0.5);
+        assert_eq!(data.weights0[5], 0.5);
+        assert_eq!(&data.joints0[8..12], &[0.0, 0.0, 0.0, 0.0]);
+        // Legacy four-influence weights produce an all-zero second attribute block.
+        assert!(data.joints1.iter().all(|value| *value == 0.0));
+        assert!(data.weights1.iter().all(|value| *value == 0.0));
         assert_eq!(&data.normals[0..3], &[0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn skinned_mesh_eight_influence_layout_and_cpu_fallback_match() {
+        let mesh = skinned_mesh(true);
+        let eight = SkinWeights::canonicalize(&[
+            (0, 0.125),
+            (1, 0.125),
+            (2, 0.125),
+            (3, 0.125),
+            (4, 0.125),
+            (5, 0.125),
+            (6, 0.125),
+            (7, 0.125),
+        ])
+        .unwrap();
+        let weights = vec![eight; 3];
+        let data = build_skinned_mesh_data(&mesh, &weights).unwrap();
+        assert_eq!(data.max_joint_used, 7);
+        assert_eq!(&data.joints0[0..4], &[0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(&data.joints1[0..4], &[4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(&data.weights0[0..4], &[0.125; 4]);
+        assert_eq!(&data.weights1[0..4], &[0.125; 4]);
+
+        let motors: Vec<Motor> = (0..8u16)
+            .map(|joint| Motor::translation(f32::from(joint), f32::from(joint) * 2.0, 0.5).unwrap())
+            .collect();
+        let palette = PaletteData {
+            matrices: palette_motor_to_matrices(&motors).unwrap(),
+            dq_real: Vec::new(),
+            dq_dual: Vec::new(),
+            joint_count: motors.len(),
+        };
+        for (vertex, entry) in mesh.vertices.iter().enumerate() {
+            let actual = skin_vertex_cpu(&data, &palette, vertex);
+            let expected = [
+                entry.position[0] + 3.5,
+                entry.position[1] + 7.0,
+                entry.position[2] + 0.5,
+            ];
+            for axis in 0..3 {
+                assert!(
+                    (actual[axis] - expected[axis]).abs() < 1.0e-5,
+                    "vertex {vertex} axis {axis}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
     }
 
     #[test]

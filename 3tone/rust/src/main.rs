@@ -75,8 +75,8 @@ fn help_text() -> String {
   inspect-scene <scene.native.ogon> [--json]     сводка native-сцены (только OGON; JSON — через convert-scene)
   inspect-ogon <file.ogon>                       сводка OGON-документа (версия/метаданные/узлы/рёбра/типы/теги)
   inspect-ga <module.ogon>                       сводка GA-модуля OGON IR (функции/типы/маски/инструкции)
-  run-ga <module.ogon> [--entry <имя>] [--gpu] [входы...]
-                          выполнить GA-модуль OGON IR: CPU (по умолчанию) или --gpu — реальное исполнение на NVIDIA CUDA (PTX через platform_cuda); без GPU — ошибка
+  run-ga <module.ogon> [--entry <???>] [--backend auto|cpu|nvptx|amdgpu] [--gpu] [?????...]
+                          ????????? GA-?????? OGON IR. --backend: auto (GPU ??? ????????? CUDA, ????? CPU), cpu, nvptx (???????? GPU/CUDA), amdgpu (??????? ?????????????). --gpu = nvptx; ?????????????? --gpu+--backend -> ??????
   convert-graph <in.graph.json|in.graph.ogon> <out.graph.ogon|out.graph.json>
                           детерминированная конвертация графа JSON↔OGON (явный внешний конвертер)
   convert-scene <in.native.json|in.native.ogon> <out.native.ogon|out.native.json>
@@ -1301,14 +1301,62 @@ fn format_ga_execution(result: &ExecutionResult) -> String {
     out
 }
 
+fn parse_run_ga_backend(
+    name: &str,
+) -> Result<threetone::ga_backend::registry::BackendRequest, String> {
+    match name {
+        "auto" => Ok(threetone::ga_backend::registry::BackendRequest::Auto),
+        "cpu" => Ok(threetone::ga_backend::registry::BackendRequest::Cpu),
+        "nvptx" => Ok(threetone::ga_backend::registry::BackendRequest::Nvptx),
+        "amdgpu" => Ok(threetone::ga_backend::registry::BackendRequest::Amdgpu),
+        _ => Err(ga_usage_error(&format!(
+            "??????????? backend ??? run-ga: {name} (????????? auto|cpu|nvptx|amdgpu)"
+        ))),
+    }
+}
+
+fn resolve_run_ga_backend_request(
+    request: threetone::ga_backend::registry::BackendRequest,
+) -> Result<
+    threetone::ga_backend::registry::BackendId,
+    threetone::ga_backend::registry::RegistryError,
+> {
+    use threetone::ga_backend::registry::{
+        gpu_runtime_status, BackendId, BackendRequest, RegistryError,
+    };
+    match request {
+        BackendRequest::Auto => {
+            if gpu_runtime_status().is_some() {
+                Ok(BackendId::Nvptx)
+            } else {
+                Ok(BackendId::CpuSimd)
+            }
+        }
+        BackendRequest::Cpu => Ok(BackendId::CpuSimd),
+        BackendRequest::Nvptx => {
+            if gpu_runtime_status().is_some() {
+                Ok(BackendId::Nvptx)
+            } else {
+                Err(RegistryError::DriverUnavailable {
+                    backend: BackendId::Nvptx,
+                })
+            }
+        }
+        BackendRequest::Amdgpu => Err(RegistryError::DriverUnavailable {
+            backend: BackendId::Amdgpu,
+        }),
+    }
+}
+
 fn run_run_ga(args: &[String]) -> Result<CliExit, String> {
     let Some((path, rest)) = args.split_first() else {
         return Err(ga_usage_error(
-            "команде run-ga требуется путь к OGON-модулю",
+            "??????? run-ga ????????? ???? ? OGON-??????",
         ));
     };
     let mut entry: Option<String> = None;
     let mut use_gpu = false;
+    let mut backend_request: Option<threetone::ga_backend::registry::BackendRequest> = None;
     let mut raw_inputs: Vec<&str> = Vec::new();
     let mut index = 0usize;
     while index < rest.len() {
@@ -1316,24 +1364,46 @@ fn run_run_ga(args: &[String]) -> Result<CliExit, String> {
         match arg {
             "--entry" => {
                 if entry.is_some() {
-                    return Err(ga_usage_error("опция --entry указана более одного раза"));
+                    return Err(ga_usage_error("????? --entry ??????? ????? ?????? ????"));
                 }
                 let Some(value) = rest.get(index + 1) else {
-                    return Err(ga_usage_error("опция --entry требует имя функции"));
+                    return Err(ga_usage_error("????? --entry ????????? ??? ???????"));
                 };
                 if value.is_empty() || value.starts_with("--") {
-                    return Err(ga_usage_error("опция --entry требует непустое имя функции"));
+                    return Err(ga_usage_error(
+                        "????? --entry ????????? ???????? ??? ???????",
+                    ));
                 }
                 entry = Some(value.clone());
                 index += 2;
             }
             "--gpu" => {
+                if use_gpu {
+                    return Err(ga_usage_error("????? --gpu ??????? ????? ?????? ????"));
+                }
                 use_gpu = true;
                 index += 1;
             }
+            "--backend" => {
+                if backend_request.is_some() {
+                    return Err(ga_usage_error("????? --backend ??????? ????? ?????? ????"));
+                }
+                let Some(value) = rest.get(index + 1) else {
+                    return Err(ga_usage_error(
+                        "????? --backend ????????? ????????: auto|cpu|nvptx|amdgpu",
+                    ));
+                };
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(ga_usage_error(
+                        "????? --backend ????????? ???????? ????????: auto|cpu|nvptx|amdgpu",
+                    ));
+                }
+                backend_request = Some(parse_run_ga_backend(value)?);
+                index += 2;
+            }
             other if other.starts_with("--") => {
                 return Err(ga_usage_error(&format!(
-                    "неизвестная опция команды run-ga: {other}"
+                    "??????????? ????? ??????? run-ga: {other}"
                 )));
             }
             other => {
@@ -1342,28 +1412,68 @@ fn run_run_ga(args: &[String]) -> Result<CliExit, String> {
             }
         }
     }
-    let module = load_ga_module(path)?;
-    let entry_name = match entry {
-        Some(name) => name,
-        None => default_ga_entry(&module)
-            .ok_or_else(|| format!("GA-модуль {path} не содержит функций"))?,
+    validate_run_ga_flags(use_gpu, backend_request)?;
+    let request = if use_gpu {
+        threetone::ga_backend::registry::BackendRequest::Nvptx
+    } else {
+        backend_request.unwrap_or(threetone::ga_backend::registry::BackendRequest::Auto)
     };
+    let module = load_ga_module(path)?;
+    let entry_name = resolve_ga_entry(entry, &module, path)?;
     let mut inputs = Vec::with_capacity(raw_inputs.len());
     for raw in raw_inputs {
         inputs.push(parse_ga_input(raw)?);
     }
-    let result = if use_gpu {
-        GpuRuntime
+    let backend_id = resolve_run_ga_backend_request(request).map_err(|error| error.to_string())?;
+    let result = match backend_id {
+        threetone::ga_backend::registry::BackendId::CpuSimd => {
+            let lowered = lower_ga_ops(&module).map_err(|error| format_ga_lower_error(&error))?;
+            CpuRuntime
+                .execute(&lowered, &entry_name, &inputs)
+                .map_err(|error| format_ga_runtime_error(&error))?
+        }
+        threetone::ga_backend::registry::BackendId::Nvptx => GpuRuntime
             .execute(&module, &entry_name, &inputs)
-            .map_err(|error| format_ga_runtime_error(&error))?
-    } else {
-        let lowered = lower_ga_ops(&module).map_err(|error| format_ga_lower_error(&error))?;
-        CpuRuntime
-            .execute(&lowered, &entry_name, &inputs)
-            .map_err(|error| format_ga_runtime_error(&error))?
+            .map_err(|error| format_ga_runtime_error(&error))?,
+        threetone::ga_backend::registry::BackendId::Amdgpu => {
+            return Err(
+                threetone::ga_backend::registry::RegistryError::DriverUnavailable {
+                    backend: threetone::ga_backend::registry::BackendId::Amdgpu,
+                }
+                .to_string(),
+            );
+        }
     };
     print!("{}", format_ga_execution(&result));
     Ok(CliExit::Success)
+}
+
+fn resolve_ga_entry(entry: Option<String>, module: &Module, path: &str) -> Result<String, String> {
+    match entry {
+        Some(name) => Ok(name),
+        None => {
+            default_ga_entry(module).ok_or_else(|| format!("GA-модуль {path} не содержит функций"))
+        }
+    }
+}
+
+fn validate_run_ga_flags(
+    use_gpu: bool,
+    backend_request: Option<threetone::ga_backend::registry::BackendRequest>,
+) -> Result<(), String> {
+    if !use_gpu {
+        return Ok(());
+    }
+    match backend_request {
+        None | Some(threetone::ga_backend::registry::BackendRequest::Nvptx) => Ok(()),
+        Some(
+            threetone::ga_backend::registry::BackendRequest::Cpu
+            | threetone::ga_backend::registry::BackendRequest::Auto
+            | threetone::ga_backend::registry::BackendRequest::Amdgpu,
+        ) => Err(ga_usage_error(
+            "флаги --gpu и --backend несовместимы: --gpu включает NVPTX; используйте --backend nvptx или --gpu, либо --backend cpu/auto/amdgpu без --gpu",
+        )),
+    }
 }
 
 fn run_convert_graph(input: &str, output: &str) -> Result<(), String> {
@@ -1441,9 +1551,8 @@ mod tests {
         let help = help_text();
         assert!(help.contains("Использование: threetone <команда>"));
         assert!(help.contains("Команды:"));
-        assert!(help.contains(
-            "реальное исполнение на NVIDIA CUDA (PTX через platform_cuda); без GPU — ошибка"
-        ));
+        assert!(help.contains("???????? GPU/CUDA"));
+        assert!(help.contains("--backend auto|cpu|nvptx|amdgpu"));
         assert!(contains_cyrillic(&help));
         for command in [
             "--help",
@@ -1872,7 +1981,8 @@ mod tests {
         assert!(help.contains("run-graph <file.ogon>"));
         assert!(help.contains("inspect-ogon <file.ogon>"));
         assert!(help.contains("inspect-ga <module.ogon>"));
-        assert!(help.contains("run-ga <module.ogon> [--entry <имя>] [--gpu] [входы...]"));
+        assert!(help.contains("run-ga <module.ogon> [--entry <???>] [--backend auto|cpu|nvptx|amdgpu] [--gpu] [?????...]"));
+        assert!(help.contains("--backend auto|cpu|nvptx|amdgpu"));
         assert!(help.contains("только OGON"));
         assert!(help.contains("JSON — через convert-graph"));
         assert!(help.contains("JSON — через convert-scene"));
@@ -2957,6 +3067,103 @@ mod tests {
         ] {
             let _ = fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn run_ga_backend_flag_cpu_auto_and_conflicts() {
+        let module = sample_ga_module();
+        let ogon = module_to_ogon(&module).unwrap();
+        let file = GaTempFile::new("ga_cli_backend", &ogon);
+
+        let cpu = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--backend".into(),
+            "cpu".into(),
+            "2".into(),
+            "3".into(),
+        ]);
+        assert!(cpu.is_ok());
+
+        let auto_selected = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--backend".into(),
+            "auto".into(),
+            "2".into(),
+            "3".into(),
+        ]);
+        // auto ???????? GPU ??? ????????? CUDA, ????? CPU; ???????? ?????? ?????? ???????????.
+        assert!(auto_selected.is_ok());
+
+        let conflict = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--gpu".into(),
+            "--backend".into(),
+            "cpu".into(),
+            "2".into(),
+            "3".into(),
+        ])
+        .unwrap_err();
+        assert!(conflict.contains("????????????"));
+        assert_eq!(exit_code_for(&Err(conflict.clone())), 2);
+
+        let bad_backend = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--backend".into(),
+            "wat".into(),
+        ])
+        .unwrap_err();
+        assert!(bad_backend.contains("??????????? backend"));
+        assert_eq!(exit_code_for(&Err(bad_backend.clone())), 2);
+
+        let missing_backend =
+            run(&["run-ga".into(), file.path().into(), "--backend".into()]).unwrap_err();
+        assert!(missing_backend.contains("--backend"));
+        assert_eq!(exit_code_for(&Err(missing_backend)), 2);
+
+        // --gpu + --backend nvptx ????????? (?????????? ?????).
+        let nvptx_via_flag = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--gpu".into(),
+            "--backend".into(),
+            "nvptx".into(),
+            "2".into(),
+            "3".into(),
+        ]);
+        match nvptx_via_flag {
+            Ok(_) => {}
+            Err(err) => {
+                let lower = err.to_lowercase();
+                assert!(
+                    lower.contains("???????")
+                        || lower.contains("cuda")
+                        || lower.contains("gpu")
+                        || lower.contains("????????")
+                );
+                assert_eq!(exit_code_for(&Err(err)), 2);
+            }
+        }
+
+        let amdgpu = run(&[
+            "run-ga".into(),
+            file.path().into(),
+            "--backend".into(),
+            "amdgpu".into(),
+            "2".into(),
+            "3".into(),
+        ])
+        .unwrap_err();
+        let amdgpu_lower = amdgpu.to_lowercase();
+        assert!(
+            amdgpu_lower.contains("amdgpu")
+                || amdgpu_lower.contains("???????")
+                || amdgpu_lower.contains("????????")
+        );
+        assert_eq!(exit_code_for(&Err(amdgpu)), 2);
     }
 
     #[test]

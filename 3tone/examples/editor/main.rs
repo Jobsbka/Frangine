@@ -117,6 +117,7 @@ mod model;
 mod rigging;
 mod scene;
 mod session;
+mod story;
 mod text;
 mod viewport;
 

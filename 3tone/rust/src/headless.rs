@@ -21,9 +21,11 @@ use crate::platform::{
 };
 use crate::profile::AudioStatsCell;
 use crate::render::{
-    normalize_particle_instance, skinned_max_joint_used, validate_particle_batch_capacity,
-    validate_skinned_mesh, validate_skinned_mesh_vertex_update, validate_skinned_palette,
-    CommandBuffer, DrawCommand, Material, RenderLighting, RenderScene, Renderer,
+    normalize_particle_instance, pack_skin_attributes, skinned_max_joint_used,
+    validate_particle_batch_capacity, validate_skinned_mesh, validate_skinned_mesh_vertex_update,
+    validate_skinned_palette, CommandBuffer, DrawCommand, Material, PackedSkinAttributes,
+    RenderLighting, RenderScene, Renderer, SKIN_ATTRIBUTE_BLOCKS, SKIN_ATTRIBUTE_BLOCK_FLOATS,
+    SKIN_VERTEX_ATTRIBUTE_FLOATS,
 };
 use crate::resource::ResourceHandle;
 use crate::skinning::SkinWeights;
@@ -35,11 +37,13 @@ struct HeadlessSkinnedMesh {
     max_joint_used: u16,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    skin: PackedSkinAttributes,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HeadlessPalette {
     joint_count: usize,
+    motors: Vec<Motor>,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +191,109 @@ impl HeadlessRenderer {
             return Err("draw index count must be nonzero".into());
         }
         Ok(())
+    }
+
+    /// Compute CPU reference LBS positions for an uploaded skinned mesh and palette.
+    ///
+    /// This is the headless parity/vertex path: it reads the same two `vec4`
+    /// influence blocks packed for GPU upload (`a_joints`/`a_weights` and
+    /// `a_joints2`/`a_weights2`), applies the uploaded palette motors with
+    /// `f64` accumulation, and matches [`crate::skinning::SkinInstance::skin`]
+    /// in [`crate::skinning::SkinningMode::Lbs`] for both four- and
+    /// eight-influence meshes. Returns a typed error for unknown handles, an
+    /// undersized palette, or a motor application failure. Allocation is
+    /// bounded to `vertex_count * 3` floats for the returned positions; this is
+    /// a diagnostic/parity query, not a frame draw hot path.
+    pub fn skinned_positions(
+        &self,
+        mesh: ResourceHandle,
+        palette: ResourceHandle,
+    ) -> Result<Vec<[f32; 3]>, String> {
+        let mesh_data = self
+            .skinned_meshes
+            .get(&mesh)
+            .ok_or_else(|| format!("skinned mesh handle {mesh:?} was never uploaded"))?;
+        let palette_data = self
+            .palettes
+            .get(&palette)
+            .ok_or_else(|| format!("skinned palette handle {palette:?} was never uploaded"))?;
+        if usize::from(mesh_data.max_joint_used) >= palette_data.joint_count {
+            return Err(format!(
+                "skinned palette has {} joints but mesh uses joint {}",
+                palette_data.joint_count, mesh_data.max_joint_used
+            ));
+        }
+        let expected_stream = mesh_data
+            .vertex_count
+            .checked_mul(SKIN_ATTRIBUTE_BLOCK_FLOATS)
+            .ok_or_else(|| "headless skin attribute stream length overflows usize".to_string())?;
+        let skin = &mesh_data.skin;
+        if skin.joints0.len() != expected_stream
+            || skin.weights0.len() != expected_stream
+            || skin.joints1.len() != expected_stream
+            || skin.weights1.len() != expected_stream
+            || expected_stream.saturating_mul(4)
+                != mesh_data
+                    .vertex_count
+                    .saturating_mul(SKIN_VERTEX_ATTRIBUTE_FLOATS)
+        {
+            return Err("headless skinned mesh attribute streams are malformed".into());
+        }
+        let mut output = Vec::with_capacity(mesh_data.vertex_count);
+        for vertex in 0..mesh_data.vertex_count {
+            let position = mesh_data
+                .positions
+                .get(vertex)
+                .copied()
+                .ok_or_else(|| format!("headless skinned mesh is missing vertex {vertex}"))?;
+            let base = vertex * SKIN_ATTRIBUTE_BLOCK_FLOATS;
+            let mut accumulator = [0.0_f64; 3];
+            for block in 0..SKIN_ATTRIBUTE_BLOCKS {
+                let (joints, weights) = if block == 0 {
+                    (&skin.joints0, &skin.weights0)
+                } else {
+                    (&skin.joints1, &skin.weights1)
+                };
+                for lane in 0..SKIN_ATTRIBUTE_BLOCK_FLOATS {
+                    let index = base + lane;
+                    let weight =
+                        f64::from(weights.get(index).copied().ok_or_else(|| {
+                            "headless skin weight attribute is missing".to_string()
+                        })?);
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let joint_value = joints
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| "headless skin joint attribute is missing".to_string())?;
+                    if !joint_value.is_finite() || joint_value < 0.0 {
+                        return Err(format!(
+                            "headless skinned mesh vertex {vertex} has invalid joint attribute"
+                        ));
+                    }
+                    let joint_index =
+                        (joint_value as usize).min(palette_data.joint_count.saturating_sub(1));
+                    let motor = palette_data.motors.get(joint_index).ok_or_else(|| {
+                        format!("headless palette is missing joint {joint_index}")
+                    })?;
+                    let transformed = motor.apply_point(position).map_err(|error| {
+                        format!(
+                            "headless CPU skinning failed at vertex {vertex} joint {joint_index}: {error}"
+                        )
+                    })?;
+                    for axis in 0..3 {
+                        accumulator[axis] += weight * f64::from(transformed[axis]);
+                    }
+                }
+            }
+            output.push([
+                accumulator[0] as f32,
+                accumulator[1] as f32,
+                accumulator[2] as f32,
+            ]);
+        }
+        Ok(output)
     }
 
     /// Clear recorded frames, commands, resources, and lighting state.
@@ -375,6 +482,7 @@ impl Renderer for HeadlessRenderer {
                 max_joint_used: skinned_max_joint_used(weights),
                 positions,
                 normals,
+                skin: pack_skin_attributes(weights),
             },
         );
         self.uploaded.insert(handle);
@@ -395,6 +503,7 @@ impl Renderer for HeadlessRenderer {
             handle,
             HeadlessPalette {
                 joint_count: palette.len(),
+                motors: palette.to_vec(),
             },
         );
         self.uploaded.insert(handle);
@@ -407,6 +516,7 @@ impl Renderer for HeadlessRenderer {
         handle: ResourceHandle,
         palette: &[Motor],
     ) -> Result<(), String> {
+        validate_skinned_palette(palette)?;
         let data = self
             .palettes
             .get_mut(&handle)
@@ -418,7 +528,7 @@ impl Renderer for HeadlessRenderer {
                 data.joint_count
             ));
         }
-        validate_skinned_palette(palette)?;
+        data.motors.copy_from_slice(palette);
         Ok(())
     }
 
@@ -1577,6 +1687,161 @@ mod tests {
         assert!(renderer.is_released(palette));
         renderer.release_all().unwrap();
         assert!(renderer.is_released(mesh));
+    }
+
+    struct HeadlessSkinningFixture {
+        mesh: MeshAsset,
+        weights_eight: Vec<SkinWeights>,
+        weights_legacy: Vec<SkinWeights>,
+        palette: Vec<Motor>,
+        expected_eight: Vec<[f32; 3]>,
+        expected_legacy: Vec<[f32; 3]>,
+    }
+
+    fn headless_skinning_fixture() -> HeadlessSkinningFixture {
+        use crate::skeleton::{JointLimits, Pose, RestJoint, SkeletonAsset};
+        use crate::skinning::{SkinInstance, SkinningMode};
+
+        let skeleton = SkeletonAsset::from_rest_pose(
+            (0..8u16)
+                .map(|index| RestJoint {
+                    name: format!("j{index}"),
+                    parent: if index == 0 { None } else { Some(index - 1) },
+                    rest_local: Motor::identity(),
+                    deform: true,
+                    socket: false,
+                    limits: JointLimits::default(),
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut pose = Pose::new(&skeleton);
+        for (index, local) in [
+            Motor::rotation([0.0, 1.0, 0.0], 0.25).unwrap(),
+            Motor::translation(0.15, 0.0, 0.0).unwrap(),
+            Motor::rotation([1.0, 0.0, 0.0], -0.2).unwrap(),
+            Motor::translation(0.0, 0.2, 0.05).unwrap(),
+            Motor::rotation([0.0, 0.0, 1.0], 0.15).unwrap(),
+            Motor::translation(-0.1, 0.05, 0.2).unwrap(),
+            Motor::rotation([1.0, 1.0, 0.0], 0.1).unwrap(),
+            Motor::translation(0.05, -0.1, 0.15).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pose.set_local(index, local).unwrap();
+        }
+        pose.update_world(&skeleton).unwrap();
+        let mesh = skinned_test_mesh();
+        let eight = SkinWeights::canonicalize(&[
+            (0, 0.05),
+            (1, 0.10),
+            (2, 0.15),
+            (3, 0.20),
+            (4, 0.15),
+            (5, 0.10),
+            (6, 0.05),
+            (7, 0.20),
+        ])
+        .unwrap();
+        let legacy = SkinWeights::canonicalize(&[(1, 0.4), (3, 0.3), (5, 0.2), (7, 0.1)]).unwrap();
+        let weights_eight = vec![eight; mesh.vertices.len()];
+        let weights_legacy = vec![legacy; mesh.vertices.len()];
+        let mut instance = SkinInstance::try_new(&skeleton, mesh.vertices.len()).unwrap();
+        instance.update_palette(&skeleton, &pose).unwrap();
+        let palette = instance.palette().to_vec();
+        instance
+            .skin(&mesh, &weights_eight, SkinningMode::Lbs)
+            .unwrap();
+        let expected_eight = instance.positions().to_vec();
+        instance
+            .skin(&mesh, &weights_legacy, SkinningMode::Lbs)
+            .unwrap();
+        let expected_legacy = instance.positions().to_vec();
+        HeadlessSkinningFixture {
+            mesh,
+            weights_eight,
+            weights_legacy,
+            palette,
+            expected_eight,
+            expected_legacy,
+        }
+    }
+
+    fn assert_positions_close(label: &str, actual: &[[f32; 3]], expected: &[[f32; 3]]) {
+        assert_eq!(actual.len(), expected.len());
+        for (vertex, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+            for axis in 0..3 {
+                assert!(
+                    (actual[axis] - expected[axis]).abs() < 1.0e-5,
+                    "{label} vertex {vertex} axis {axis}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headless_cpu_skinning_parity_supports_eight_and_four_influences() {
+        let fixture = headless_skinning_fixture();
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let palette = arena.insert(()).unwrap();
+        let mesh_eight = arena.insert(()).unwrap();
+        let mesh_legacy = arena.insert(()).unwrap();
+        renderer
+            .upload_skinned_palette(palette, &fixture.palette)
+            .unwrap();
+        renderer
+            .upload_skinned_mesh(mesh_eight, &fixture.mesh, &fixture.weights_eight)
+            .unwrap();
+        renderer
+            .upload_skinned_mesh(mesh_legacy, &fixture.mesh, &fixture.weights_legacy)
+            .unwrap();
+        let actual_eight = renderer.skinned_positions(mesh_eight, palette).unwrap();
+        let actual_legacy = renderer.skinned_positions(mesh_legacy, palette).unwrap();
+        assert_positions_close("8-influence", &actual_eight, &fixture.expected_eight);
+        assert_positions_close("4-influence", &actual_legacy, &fixture.expected_legacy);
+    }
+
+    #[test]
+    fn headless_cpu_skinning_palette_boundary_and_updates_are_transactional() {
+        let fixture = headless_skinning_fixture();
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let material = arena.insert(()).unwrap();
+        let palette = arena.insert(()).unwrap();
+        let small_palette = arena.insert(()).unwrap();
+        let mesh_eight = arena.insert(()).unwrap();
+        let small_motors = &fixture.palette[..4];
+        renderer
+            .upload_material(material, &Material::new([1.0; 4]).unwrap())
+            .unwrap();
+        renderer
+            .upload_skinned_palette(palette, &fixture.palette)
+            .unwrap();
+        renderer
+            .upload_skinned_palette(small_palette, small_motors)
+            .unwrap();
+        renderer
+            .upload_skinned_mesh(mesh_eight, &fixture.mesh, &fixture.weights_eight)
+            .unwrap();
+        assert!(renderer
+            .skinned_positions(mesh_eight, small_palette)
+            .is_err());
+        renderer.begin_frame([64, 64]).unwrap();
+        assert!(renderer
+            .submit(&[skinned_test_draw(mesh_eight, material, small_palette, 3)])
+            .is_err());
+        assert!(renderer.commands().is_empty());
+        renderer.end_frame().unwrap();
+        let initial = renderer.skinned_positions(mesh_eight, palette).unwrap();
+        assert!(renderer
+            .update_skinned_palette(palette, small_motors)
+            .is_err());
+        let updated = fixture.palette.clone();
+        renderer.update_skinned_palette(palette, &updated).unwrap();
+        let after = renderer.skinned_positions(mesh_eight, palette).unwrap();
+        assert_eq!(after, initial);
     }
 
     struct Tone;

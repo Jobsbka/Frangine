@@ -28,9 +28,15 @@
 //!
 //! Deserialization canonicalizes skin weights (merges duplicate joint slots,
 //! discards zero/epsilon weights, sorts by descending weight and ascending
-//! joint index, keeps the top [`MAX_INFLUENCES`], and normalizes the sum to
-//! one). Serialization validates the asset first and emits canonical weights
-//! verbatim, so `to_json_str -> from_json_str -> to_json_str` is byte-stable.
+//! joint index, keeps the top [`MAX_INFLUENCES`] = 8, and normalizes the sum to
+//! one). Skin weight entries accept both the legacy four-slot arrays
+//! (`joints`/`weights` of length 4) and the eight-slot arrays (length 8);
+//! entries are rejected with a typed [`NativeAssetError::InvalidValue`] when
+//! the two arrays disagree or either length is outside `{4, 8}`. Serialization
+//! validates the asset first, emits four slots for weights whose second
+//! four-influence block is unused (keeping old files readable by old readers),
+//! and eight slots when slots 4..8 carry data, so
+//! `to_json_str -> from_json_str -> to_json_str` is byte-stable.
 //!
 //! All numeric fields are finite `f32`/`f64` values. Integer fields must be
 //! exact JSON integers within the exact f64 safe range (`2^53 - 1`); version
@@ -56,7 +62,9 @@ use crate::ga::{GaError, Motor};
 use crate::json::{self, JsonError, Value as Json};
 use crate::mesh_import::MeshImportOptions;
 use crate::skeleton::{Joint, JointLimits, SkeletonAsset, SkeletonError, MAX_JOINTS};
-use crate::skinning::{SkinInstance, SkinWeights, SkinningError, SkinningMode, MAX_INFLUENCES};
+use crate::skinning::{
+    SkinInstance, SkinWeights, SkinningError, SkinningMode, LEGACY_INFLUENCES, MAX_INFLUENCES,
+};
 
 /// Version of the native asset JSON schema produced by this module.
 pub const NATIVE_ASSET_VERSION: u32 = 1;
@@ -1023,6 +1031,11 @@ impl NativeSkin {
         insert(&mut object, "mode", Json::string(self.mode.as_str()))?;
         let mut weights = Vec::with_capacity(self.weights.len());
         for weight in &self.weights {
+            let slot_count = if weight.uses_second_block() {
+                MAX_INFLUENCES
+            } else {
+                LEGACY_INFLUENCES
+            };
             let mut entry = Json::object();
             insert(
                 &mut entry,
@@ -1031,6 +1044,7 @@ impl NativeSkin {
                     weight
                         .joints
                         .iter()
+                        .take(slot_count)
                         .map(|joint| number_u64(u64::from(*joint), "skin.weights"))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
@@ -1042,6 +1056,7 @@ impl NativeSkin {
                     weight
                         .weights
                         .iter()
+                        .take(slot_count)
                         .map(|value| number_f32(*value, "skin.weights"))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
@@ -1080,12 +1095,12 @@ impl NativeSkin {
             let joints_value = field(weight_entries, &entry_path, "joints")?;
             let joints_path = join_path(&entry_path, "joints");
             let joint_items = expect_array(joints_value, &joints_path)?;
-            if joint_items.len() != MAX_INFLUENCES {
+            let slot_count = joint_items.len();
+            if slot_count != LEGACY_INFLUENCES && slot_count != MAX_INFLUENCES {
                 return Err(NativeAssetError::InvalidValue {
                     path: joints_path,
                     reason: format!(
-                        "ожидается {MAX_INFLUENCES} слотов влияний, получено {}",
-                        joint_items.len()
+                        "ожидается {LEGACY_INFLUENCES} или {MAX_INFLUENCES} слотов влияний, получено {slot_count}"
                     ),
                 });
             }
@@ -1094,17 +1109,17 @@ impl NativeSkin {
                 field(weight_entries, &entry_path, "weights")?,
                 &weights_value_path,
             )?;
-            if weight_items.len() != MAX_INFLUENCES {
+            if weight_items.len() != slot_count {
                 return Err(NativeAssetError::InvalidValue {
                     path: weights_value_path,
                     reason: format!(
-                        "ожидается {MAX_INFLUENCES} весов, получено {}",
+                        "ожидается {slot_count} весов по числу слотов joints, получено {}",
                         weight_items.len()
                     ),
                 });
             }
             let mut influences = [(0_u16, 0.0_f32); MAX_INFLUENCES];
-            for slot in 0..MAX_INFLUENCES {
+            for slot in 0..slot_count {
                 let joint = read_u16(&joint_items[slot], &format!("{joints_path}[{slot}]"))?;
                 let weight = read_f32(
                     &weight_items[slot],
@@ -4272,6 +4287,118 @@ mod tests {
             Err(NativeAssetError::InvalidSkin(
                 SkinningError::LengthMismatch { .. }
             ))
+        ));
+    }
+
+    #[test]
+    fn skin_weights_round_trip_four_and_eight_slots_and_reject_malformed() {
+        let fixture = full_fixture();
+        let skeleton = crate::skeleton::SkeletonAsset::from_rest_pose(
+            (0..MAX_INFLUENCES)
+                .map(|index| crate::skeleton::RestJoint {
+                    name: format!("j{index}"),
+                    parent: if index == 0 {
+                        None
+                    } else {
+                        Some((index - 1) as u16)
+                    },
+                    rest_local: Motor::identity(),
+                    deform: true,
+                    socket: false,
+                    limits: JointLimits::default(),
+                })
+                .collect(),
+        )
+        .expect("eight joint skeleton");
+        let eight = SkinWeights::canonicalize(&[
+            (0, 0.125),
+            (1, 0.125),
+            (2, 0.125),
+            (3, 0.125),
+            (4, 0.125),
+            (5, 0.125),
+            (6, 0.125),
+            (7, 0.125),
+        ])
+        .expect("eight influences");
+        assert_eq!(eight.active_count(), MAX_INFLUENCES);
+        assert!(eight.uses_second_block());
+        let legacy = SkinWeights::canonicalize(&[(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.25)])
+            .expect("legacy four influences");
+        assert!(!legacy.uses_second_block());
+
+        let mut asset = fixture.asset.clone();
+        asset.skeleton =
+            Some(NativeSkeleton::from_skeleton(&skeleton, "skeleton").expect("native skeleton"));
+        let vertex_count = asset.mesh.as_ref().expect("mesh").vertices.len();
+        let weights = (0..vertex_count)
+            .map(|vertex| if vertex % 2 == 0 { eight } else { legacy })
+            .collect();
+        asset.skin = Some(
+            NativeSkin::new("skin", "mesh", "skeleton", NativeSkinningMode::Lbs, weights)
+                .expect("skin"),
+        );
+        asset.validate().expect("asset valid");
+
+        let text = asset.to_json_str().expect("json");
+        let json = json::parse(&text).expect("parse json");
+        let skin = json.get("skin").expect("skin object");
+        let weight_items = skin
+            .get("weights")
+            .and_then(Json::as_array)
+            .expect("weights array");
+        let first = weight_items[0].get("joints").and_then(Json::as_array);
+        assert_eq!(first.map(<[Json]>::len), Some(MAX_INFLUENCES));
+        let second = weight_items[1].get("joints").and_then(Json::as_array);
+        assert_eq!(second.map(<[Json]>::len), Some(LEGACY_INFLUENCES));
+        let second_weights = weight_items[1].get("weights").and_then(Json::as_array);
+        assert_eq!(second_weights.map(<[Json]>::len), Some(LEGACY_INFLUENCES));
+
+        let restored = NativeAsset::from_json_str(&text).expect("restore");
+        assert_eq!(restored, asset);
+        assert_eq!(restored.to_json_str().expect("reserialize"), text);
+        let ogon = asset.to_ogon_string().expect("ogon");
+        let from_ogon = NativeAsset::from_ogon_str(&ogon).expect("ogon restore");
+        assert_eq!(from_ogon, asset);
+
+        // Legacy four-slot JSON remains readable and canonical.
+        let legacy_asset =
+            NativeAsset::from_json_str(&fixture.asset.to_json_str().expect("legacy json"))
+                .expect("legacy parse");
+        assert_eq!(legacy_asset, fixture.asset);
+
+        let mut too_many = json::parse(&text).expect("parse");
+        let skin = field_mut(&mut too_many, "skin");
+        let weights = array_items_mut(field_mut(skin, "weights"));
+        let first_joints = array_items_mut(field_mut(&mut weights[0], "joints"));
+        first_joints.push(Json::Number(0.0));
+        let first_weights = array_items_mut(field_mut(&mut weights[0], "weights"));
+        first_weights.push(Json::Number(0.0));
+        assert!(matches!(
+            NativeAsset::from_json_value(&too_many),
+            Err(NativeAssetError::InvalidValue { path, .. })
+                if path == "skin.weights[0].joints"
+        ));
+
+        let mut mismatched = json::parse(&text).expect("parse");
+        let skin = field_mut(&mut mismatched, "skin");
+        let weights = array_items_mut(field_mut(skin, "weights"));
+        array_items_mut(field_mut(&mut weights[0], "weights")).pop();
+        assert!(matches!(
+            NativeAsset::from_json_value(&mismatched),
+            Err(NativeAssetError::InvalidValue { path, .. })
+                if path == "skin.weights[0].weights"
+        ));
+
+        let mut bad_length = json::parse(&text).expect("parse");
+        let skin = field_mut(&mut bad_length, "skin");
+        let weights = array_items_mut(field_mut(skin, "weights"));
+        array_items_mut(field_mut(&mut weights[1], "joints")).push(Json::Number(0.0));
+        array_items_mut(field_mut(&mut weights[1], "weights")).push(Json::Number(0.0));
+        assert!(matches!(
+            NativeAsset::from_json_value(&bad_length),
+            Err(NativeAssetError::InvalidValue { path, .. })
+                if path == "skin.weights[1].joints"
         ));
     }
 

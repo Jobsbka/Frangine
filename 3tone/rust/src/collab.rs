@@ -45,10 +45,11 @@ use crate::net::{NetError, NetTransport};
 pub const COLLAB_MAGIC: [u8; 4] = *b"3CLB";
 /// Wire protocol version.
 ///
-/// Version 3 adds chunked snapshot transfers (`SnapshotBegin`/`SnapshotChunk`/
+/// Version 3 added chunked snapshot transfers (`SnapshotBegin`/`SnapshotChunk`/
 /// `SnapshotEnd`/`SnapshotNack`) and optional inline snapshots in `Welcome`.
+/// Version 4 adds the optional host-issued session token to `Hello`.
 /// Older versions are rejected with [`CollabError::UnsupportedVersion`].
-pub const COLLAB_VERSION: u16 = 3;
+pub const COLLAB_VERSION: u16 = 4;
 /// Fixed packet header size: `magic(4) + version(2) + kind(1) + flags(1) + payload_len(4)`.
 pub const COLLAB_HEADER_SIZE: usize = 12;
 /// Maximum payload bytes in a packet (keeps datagrams inside the UDP limit).
@@ -109,6 +110,26 @@ pub const MAX_LEASE_TTL_MS: u64 = 60_000;
 pub const DEFAULT_LEASE_TTL_MS: u64 = 2_000;
 /// Maximum previews accepted for one lease per second of authoritative time.
 pub const MAX_PREVIEWS_PER_SECOND: u32 = 120;
+/// Length of a host-issued session token in bytes.
+pub const SESSION_TOKEN_BYTES: usize = 16;
+/// Length of the lowercase hex representation of a session token.
+pub const SESSION_TOKEN_HEX_LEN: usize = SESSION_TOKEN_BYTES * 2;
+/// Maximum accepted invite string size in bytes (`host:port#token`).
+pub const MAX_INVITE_BYTES: usize = 64;
+/// Default sustained incoming message rate per peer (messages per second).
+pub const DEFAULT_MAX_MSGS_PER_SEC: u32 = 512;
+/// Default incoming message burst per peer (token bucket capacity).
+pub const DEFAULT_MAX_MSG_BURST: u32 = 256;
+/// Upper bound for the configurable per-peer message rate.
+pub const MAX_RATE_LIMIT_MSGS_PER_SEC: u32 = 100_000;
+/// Upper bound for the configurable per-peer token bucket capacity.
+pub const MAX_RATE_LIMIT_BURST: u32 = 10_000;
+/// Maximum number of per-source rate-limit buckets retained by an endpoint.
+pub const MAX_RATE_BUCKETS: usize = 64;
+/// Idle time after which an unused rate-limit bucket may be evicted.
+pub const RATE_BUCKET_IDLE_MS: u64 = 10_000;
+/// Default maximum number of simultaneously held leases per guest peer.
+pub const DEFAULT_MAX_LEASES_PER_PEER: usize = 16;
 
 /// Stable peer identifier. `1` is reserved for the host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -134,6 +155,293 @@ impl PeerId {
 impl fmt::Display for PeerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "peer#{}", self.0)
+    }
+}
+
+/// Typed error for session token hex decoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TokenError {
+    /// Hex string length does not match [`SESSION_TOKEN_HEX_LEN`].
+    InvalidLength {
+        /// Observed byte length.
+        found: usize,
+        /// Required byte length.
+        expected: usize,
+    },
+    /// A non-hex character was found at `index`.
+    InvalidChar {
+        /// Byte offset of the offending character.
+        index: usize,
+    },
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength { found, expected } => write!(
+                f,
+                "некорректная длина токена сессии: {found} символов (ожидается {expected})"
+            ),
+            Self::InvalidChar { index } => {
+                write!(f, "некорректный hex-символ токена сессии в позиции {index}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+/// Host-issued 16-byte session token (hex in CLI/invite, raw on the wire).
+///
+/// A token is an optional shared secret for a LAN session. When a host
+/// configures a token, every `Hello` must present the exact same token or the
+/// host answers with a typed [`RejectCode::InvalidToken`] reject and never
+/// allocates a peer id. When no token is configured the session behaves as
+/// before (backward-compatible).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SessionToken([u8; SESSION_TOKEN_BYTES]);
+
+impl SessionToken {
+    /// Creates a token from raw bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; SESSION_TOKEN_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the raw token bytes.
+    #[must_use]
+    pub const fn bytes(self) -> [u8; SESSION_TOKEN_BYTES] {
+        self.0
+    }
+
+    /// Deterministically derives a token from a configuration seed.
+    ///
+    /// The same seed always produces the same token (`SplitMix64` mixing); the
+    /// derivation is a configuration convenience and is not a CSPRNG.
+    #[must_use]
+    pub fn from_seed(seed: u64) -> Self {
+        fn splitmix64(state: u64) -> u64 {
+            let mut value = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            value ^ (value >> 31)
+        }
+        let first = splitmix64(seed ^ 0x51A5_5EED_D1CE_0001);
+        let second = splitmix64(seed.wrapping_add(0xD1B5_4A32_D192_ED03));
+        let mut bytes = [0_u8; SESSION_TOKEN_BYTES];
+        bytes[..8].copy_from_slice(&first.to_le_bytes());
+        bytes[8..].copy_from_slice(&second.to_le_bytes());
+        if bytes.iter().all(|&byte| byte == 0) {
+            bytes[0] = 1;
+        }
+        Self(bytes)
+    }
+
+    /// Parses a [`SESSION_TOKEN_HEX_LEN`]-character hex string.
+    ///
+    /// Both lowercase and uppercase ASCII hex digits are accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenError`] for a wrong length or a non-hex character.
+    pub fn from_hex(text: &str) -> Result<Self, TokenError> {
+        fn hex_digit(byte: u8, index: usize) -> Result<u8, TokenError> {
+            match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                b'A'..=b'F' => Ok(byte - b'A' + 10),
+                _ => Err(TokenError::InvalidChar { index }),
+            }
+        }
+        let raw = text.as_bytes();
+        if raw.len() != SESSION_TOKEN_HEX_LEN {
+            return Err(TokenError::InvalidLength {
+                found: raw.len(),
+                expected: SESSION_TOKEN_HEX_LEN,
+            });
+        }
+        let mut bytes = [0_u8; SESSION_TOKEN_BYTES];
+        for (index, slot) in bytes.iter_mut().enumerate() {
+            let offset = index * 2;
+            let high = hex_digit(raw[offset], offset)?;
+            let low = hex_digit(raw[offset + 1], offset + 1)?;
+            *slot = (high << 4) | low;
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Formats the token as lowercase hex ([`SESSION_TOKEN_HEX_LEN`] chars).
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(SESSION_TOKEN_HEX_LEN);
+        for byte in self.0 {
+            let high = usize::from(byte >> 4);
+            let low = usize::from(byte & 0x0F);
+            out.push(char::from(HEX[high]));
+            out.push(char::from(HEX[low]));
+        }
+        out
+    }
+
+    /// Constant-time comparison used by token verification.
+    #[must_use]
+    pub fn constant_time_eq(self, other: Self) -> bool {
+        let mut diff = 0_u8;
+        for (left, right) in self.0.iter().zip(other.0.iter()) {
+            diff |= left ^ right;
+        }
+        diff == 0
+    }
+}
+
+impl fmt::Display for SessionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl std::str::FromStr for SessionToken {
+    type Err = TokenError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::from_hex(text)
+    }
+}
+
+/// Typed error for invite string parsing/validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InviteError {
+    /// Invite string is empty.
+    Empty,
+    /// Invite string exceeds [`MAX_INVITE_BYTES`].
+    TooLong {
+        /// Actual length in bytes.
+        len: usize,
+        /// Maximum accepted length in bytes.
+        max: usize,
+    },
+    /// Invite string is malformed (missing `#`, whitespace or control bytes).
+    InvalidFormat,
+    /// Host address is not a valid IPv4 `ip:port` endpoint.
+    InvalidAddress,
+    /// Host port is zero.
+    InvalidPort(u16),
+    /// Host address is unspecified (`0.0.0.0`) or not unicast.
+    UnusableAddress,
+    /// IPv6 host addresses are not supported by the LAN invite format.
+    UnsupportedAddress,
+    /// Token part is not a valid hex session token.
+    InvalidToken(TokenError),
+}
+
+impl fmt::Display for InviteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("строка приглашения пуста"),
+            Self::TooLong { len, max } => {
+                write!(f, "приглашение {len} байт превышает лимит {max}")
+            }
+            Self::InvalidFormat => {
+                f.write_str("некорректный формат приглашения: ожидается host:port#token")
+            }
+            Self::InvalidAddress => f.write_str("некорректный адрес хоста в приглашении"),
+            Self::InvalidPort(_) => f.write_str("порт хоста в приглашении не может быть 0"),
+            Self::UnusableAddress => {
+                f.write_str("адрес хоста в приглашении должен быть конкретным unicast IPv4")
+            }
+            Self::UnsupportedAddress => {
+                f.write_str("приглашение поддерживает только IPv4-адрес хоста")
+            }
+            Self::InvalidToken(error) => write!(f, "некорректный токен в приглашении: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for InviteError {}
+
+impl From<TokenError> for InviteError {
+    fn from(error: TokenError) -> Self {
+        Self::InvalidToken(error)
+    }
+}
+
+/// Validated LAN session invite in the canonical `host:port#token` format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionInvite {
+    /// Host IPv4 endpoint (`ip:port`).
+    pub addr: SocketAddr,
+    /// Session token required by the host.
+    pub token: SessionToken,
+}
+
+impl SessionInvite {
+    /// Creates a validated invite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InviteError`] for IPv6, zero port, unspecified/broadcast/
+    /// multicast addresses.
+    pub fn new(addr: SocketAddr, token: SessionToken) -> Result<Self, InviteError> {
+        match addr {
+            SocketAddr::V4(v4) => {
+                if v4.port() == 0 {
+                    return Err(InviteError::InvalidPort(0));
+                }
+                let ip = *v4.ip();
+                if ip.is_unspecified() {
+                    return Err(InviteError::UnusableAddress);
+                }
+                if ip.is_broadcast() || ip.is_multicast() {
+                    return Err(InviteError::UnusableAddress);
+                }
+                Ok(Self { addr, token })
+            }
+            SocketAddr::V6(_) => Err(InviteError::UnsupportedAddress),
+        }
+    }
+
+    /// Parses a strict `host:port#token` invite string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InviteError`] for empty/oversized input, whitespace or
+    /// control characters, a missing separator, an invalid/non-unicast IPv4
+    /// address, port 0, or an invalid token.
+    pub fn parse(text: &str) -> Result<Self, InviteError> {
+        if text.is_empty() {
+            return Err(InviteError::Empty);
+        }
+        if text.len() > MAX_INVITE_BYTES {
+            return Err(InviteError::TooLong {
+                len: text.len(),
+                max: MAX_INVITE_BYTES,
+            });
+        }
+        if text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+            return Err(InviteError::InvalidFormat);
+        }
+        let Some((addr_part, token_part)) = text.split_once('#') else {
+            return Err(InviteError::InvalidFormat);
+        };
+        if token_part.contains('#') {
+            return Err(InviteError::InvalidFormat);
+        }
+        let addr: SocketAddr = addr_part.parse().map_err(|_| InviteError::InvalidAddress)?;
+        let token = SessionToken::from_hex(token_part)?;
+        Self::new(addr, token)
+    }
+
+    /// Formats the canonical `host:port#token` invite string.
+    #[must_use]
+    pub fn format_string(&self) -> String {
+        format!("{}#{}", self.addr, self.token.to_hex())
+    }
+}
+
+impl fmt::Display for SessionInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}#{}", self.addr, self.token.to_hex())
     }
 }
 
@@ -396,6 +704,8 @@ pub enum CollabError {
     QueueFull(String),
     /// Revision counter overflow.
     RevisionOverflow,
+    /// Hello did not present the host-required session token.
+    TokenRejected,
     /// Internal invariant violation guarded by checked state transitions.
     InvalidState(String),
 }
@@ -432,6 +742,7 @@ impl fmt::Display for CollabError {
                 write!(f, "очередь коллаборации переполнена: {message}")
             }
             Self::RevisionOverflow => f.write_str("переполнение ревизии документа"),
+            Self::TokenRejected => f.write_str("некорректный или отсутствующий токен сессии"),
             Self::InvalidState(message) => {
                 write!(f, "некорректное состояние коллаборации: {message}")
             }
@@ -566,6 +877,8 @@ pub enum RejectCode {
     LimitExceeded,
     /// Sender peer is unknown.
     UnknownPeer,
+    /// Hello did not present the host-required session token.
+    InvalidToken,
 }
 
 impl RejectCode {
@@ -577,6 +890,7 @@ impl RejectCode {
             Self::InvalidRequest => 4,
             Self::LimitExceeded => 5,
             Self::UnknownPeer => 6,
+            Self::InvalidToken => 7,
         }
     }
 
@@ -588,6 +902,7 @@ impl RejectCode {
             4 => Ok(Self::InvalidRequest),
             5 => Ok(Self::LimitExceeded),
             6 => Ok(Self::UnknownPeer),
+            7 => Ok(Self::InvalidToken),
             _ => Err(CollabError::InvalidPacket(format!(
                 "неизвестный код отказа: {code}"
             ))),
@@ -608,6 +923,7 @@ enum CollabMessage {
     Hello {
         name: String,
         requested_role: PeerRole,
+        token: Option<SessionToken>,
     },
     Welcome {
         peer_id: PeerId,
@@ -725,6 +1041,10 @@ impl Encoder {
 
     fn push_u64(&mut self, value: u64) {
         self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_fixed(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
     }
 
     fn push_bytes_u16(&mut self, bytes: &[u8], field: &str, max: usize) -> Result<(), CollabError> {
@@ -1082,6 +1402,7 @@ fn encode_message(message: &CollabMessage) -> Result<Vec<u8>, CollabError> {
         CollabMessage::Hello {
             name,
             requested_role,
+            token,
         } => {
             if matches!(requested_role, PeerRole::Host) {
                 return Err(CollabError::InvalidPacket(
@@ -1090,6 +1411,13 @@ fn encode_message(message: &CollabMessage) -> Result<Vec<u8>, CollabError> {
             }
             enc.push_string_u16(name, "name", MAX_PEER_NAME_BYTES)?;
             enc.push_u8(requested_role.code());
+            match token {
+                Some(token) => {
+                    enc.push_u8(1);
+                    enc.push_fixed(&token.bytes());
+                }
+                None => enc.push_u8(0),
+            }
         }
         CollabMessage::Welcome { .. } => encode_welcome_message(message, &mut enc)?,
         CollabMessage::Presence { peer_id, presence } => {
@@ -1364,9 +1692,24 @@ fn decode_payload(kind: MessageKind, dec: &mut Decoder<'_>) -> Result<CollabMess
                     "host role is not allowed in Hello".into(),
                 ));
             }
+            let token = match dec.read_u8("has_token")? {
+                0 => None,
+                1 => {
+                    let raw = dec.read_exact(SESSION_TOKEN_BYTES, "session token")?;
+                    let mut bytes = [0_u8; SESSION_TOKEN_BYTES];
+                    bytes.copy_from_slice(raw);
+                    Some(SessionToken::from_bytes(bytes))
+                }
+                _ => {
+                    return Err(CollabError::InvalidPacket(
+                        "Hello: has_token должен быть 0 или 1".into(),
+                    ))
+                }
+            };
             Ok(CollabMessage::Hello {
                 name,
                 requested_role,
+                token,
             })
         }
         MessageKind::Welcome => decode_welcome_payload(dec),
@@ -1635,6 +1978,118 @@ pub struct CollabStats {
     pub snapshot_transfers_failed: u64,
 }
 
+/// Security/robustness audit counters for an endpoint.
+///
+/// Counters are monotonic and saturated; they are exposed to the owner/UI and
+/// tests for observability of LAN threat-model events. They never trigger
+/// panics or allocations in the hot receive path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CollabAudit {
+    /// Malformed/oversized/transport-invalid packets or invalid requests.
+    pub dropped_invalid: u64,
+    /// Incoming packets dropped by the per-peer token bucket.
+    pub dropped_rate_limited: u64,
+    /// Packets from unknown peers or with a mismatched source address.
+    pub dropped_unknown_peer: u64,
+    /// Hello messages rejected because the session token was wrong/missing.
+    pub rejected_token: u64,
+    /// Well-formed requests rejected by semantic validation/permissions.
+    pub rejected_requests: u64,
+    /// New source addresses dropped because the rate-bucket table was full.
+    pub rate_bucket_overflows: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TokenBucket {
+    tokens_milli: u64,
+    last_refill_ms: u64,
+}
+
+impl TokenBucket {
+    fn new(now_ms: u64, burst: u32) -> Self {
+        Self {
+            tokens_milli: u64::from(burst).saturating_mul(1_000),
+            last_refill_ms: now_ms,
+        }
+    }
+
+    fn refill(&mut self, now_ms: u64, rate_per_sec: u32, burst: u32) {
+        if now_ms < self.last_refill_ms {
+            self.last_refill_ms = now_ms;
+            return;
+        }
+        let elapsed = now_ms.saturating_sub(self.last_refill_ms);
+        let capacity = u64::from(burst).saturating_mul(1_000);
+        let added = elapsed.saturating_mul(u64::from(rate_per_sec));
+        self.tokens_milli = self.tokens_milli.saturating_add(added).min(capacity);
+        self.last_refill_ms = now_ms;
+    }
+
+    fn try_consume(&mut self, now_ms: u64, rate_per_sec: u32, burst: u32) -> bool {
+        self.refill(now_ms, rate_per_sec, burst);
+        if self.tokens_milli >= 1_000 {
+            self.tokens_milli -= 1_000;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RateDecision {
+    Allowed,
+    RateLimited,
+    BucketLimit,
+}
+
+/// Bounded deterministic per-source token bucket limiter.
+struct RateLimiter {
+    rate_per_sec: u32,
+    burst: u32,
+    buckets: BTreeMap<SocketAddr, TokenBucket>,
+}
+
+impl RateLimiter {
+    fn new(rate_per_sec: u32, burst: u32) -> Self {
+        Self {
+            rate_per_sec,
+            burst,
+            buckets: BTreeMap::new(),
+        }
+    }
+
+    fn allow(&mut self, source: SocketAddr, now_ms: u64) -> RateDecision {
+        if let Some(bucket) = self.buckets.get_mut(&source) {
+            return if bucket.try_consume(now_ms, self.rate_per_sec, self.burst) {
+                RateDecision::Allowed
+            } else {
+                RateDecision::RateLimited
+            };
+        }
+        if self.buckets.len() >= MAX_RATE_BUCKETS {
+            self.buckets.retain(|_, bucket| {
+                now_ms.saturating_sub(bucket.last_refill_ms) <= RATE_BUCKET_IDLE_MS
+            });
+        }
+        if self.buckets.len() >= MAX_RATE_BUCKETS {
+            return RateDecision::BucketLimit;
+        }
+        let mut bucket = TokenBucket::new(now_ms, self.burst);
+        let allowed = bucket.try_consume(now_ms, self.rate_per_sec, self.burst);
+        self.buckets.insert(source, bucket);
+        if allowed {
+            RateDecision::Allowed
+        } else {
+            RateDecision::RateLimited
+        }
+    }
+
+    fn remove(&mut self, source: SocketAddr) {
+        self.buckets.remove(&source);
+    }
+}
+
 /// Host-side event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HostEvent {
@@ -1877,6 +2332,15 @@ pub struct CollabHostConfig {
     pub timeout_ms: u64,
     /// Heartbeat interval in milliseconds.
     pub heartbeat_interval_ms: u64,
+    /// Optional host-required session token; `None` keeps the legacy
+    /// tokenless behavior.
+    pub session_token: Option<SessionToken>,
+    /// Sustained incoming message rate per peer (messages per second).
+    pub max_msgs_per_sec: u32,
+    /// Incoming message burst per peer (token bucket capacity).
+    pub max_msg_burst: u32,
+    /// Maximum simultaneous leases a single guest peer may hold.
+    pub max_leases_per_peer: usize,
 }
 
 impl Default for CollabHostConfig {
@@ -1888,11 +2352,29 @@ impl Default for CollabHostConfig {
             max_op_bytes: MAX_OP_BYTES,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            session_token: None,
+            max_msgs_per_sec: DEFAULT_MAX_MSGS_PER_SEC,
+            max_msg_burst: DEFAULT_MAX_MSG_BURST,
+            max_leases_per_peer: DEFAULT_MAX_LEASES_PER_PEER,
         }
     }
 }
 
 impl CollabHostConfig {
+    /// Configures an explicit host session token (builder style).
+    #[must_use]
+    pub fn with_session_token(mut self, token: SessionToken) -> Self {
+        self.session_token = Some(token);
+        self
+    }
+
+    /// Configures a session token deterministically derived from `seed`.
+    #[must_use]
+    pub fn with_generated_session_token(mut self, seed: u64) -> Self {
+        self.session_token = Some(SessionToken::from_seed(seed));
+        self
+    }
+
     fn validate(&self) -> Result<(), CollabError> {
         validate_text("host_name", &self.host_name, MAX_PEER_NAME_BYTES)?;
         if self.host_name.is_empty() {
@@ -1921,6 +2403,21 @@ impl CollabHostConfig {
                 "heartbeat_interval_ms не может быть 0".into(),
             ));
         }
+        if self.max_msgs_per_sec == 0 || self.max_msgs_per_sec > MAX_RATE_LIMIT_MSGS_PER_SEC {
+            return Err(CollabError::LimitExceeded(format!(
+                "max_msgs_per_sec должен быть в диапазоне 1..={MAX_RATE_LIMIT_MSGS_PER_SEC}"
+            )));
+        }
+        if self.max_msg_burst == 0 || self.max_msg_burst > MAX_RATE_LIMIT_BURST {
+            return Err(CollabError::LimitExceeded(format!(
+                "max_msg_burst должен быть в диапазоне 1..={MAX_RATE_LIMIT_BURST}"
+            )));
+        }
+        if self.max_leases_per_peer == 0 || self.max_leases_per_peer > MAX_LEASES {
+            return Err(CollabError::LimitExceeded(format!(
+                "max_leases_per_peer должен быть в диапазоне 1..={MAX_LEASES}"
+            )));
+        }
         Ok(())
     }
 }
@@ -1939,6 +2436,8 @@ pub struct CollabHost<T: NetTransport, D: CollabDocument> {
     next_transfer_id: u32,
     pending_events: Vec<HostEvent>,
     stats: CollabStats,
+    audit: CollabAudit,
+    rate_limiter: RateLimiter,
 }
 
 impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
@@ -1958,6 +2457,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
             selection: Vec::new(),
         };
         host_presence.validate()?;
+        let rate_limiter = RateLimiter::new(config.max_msgs_per_sec, config.max_msg_burst);
         Ok(Self {
             transport,
             document,
@@ -1971,6 +2471,8 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
             next_transfer_id: 1,
             pending_events: Vec::new(),
             stats: CollabStats::default(),
+            audit: CollabAudit::default(),
+            rate_limiter,
         })
     }
 
@@ -1983,6 +2485,18 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
     #[must_use]
     pub const fn revision(&self) -> Revision {
         self.revision
+    }
+
+    /// Returns the configured host-required session token, if any.
+    #[must_use]
+    pub fn session_token(&self) -> Option<SessionToken> {
+        self.config.session_token
+    }
+
+    /// Returns security/audit counters for dropped/rejected traffic.
+    #[must_use]
+    pub const fn audit(&self) -> CollabAudit {
+        self.audit
     }
 
     /// Returns a full snapshot of the authoritative document.
@@ -2377,6 +2891,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
                 Ok(None) => break,
                 Err(err) => {
                     self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                    self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                     events.push(HostEvent::Rejected {
                         peer_id: PeerId(0),
                         reason: CollabError::from(err),
@@ -2385,8 +2900,26 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
                 }
             };
             self.stats.packets_received = self.stats.packets_received.saturating_add(1);
+            match self.rate_limiter.allow(source, now_ms) {
+                RateDecision::Allowed => {}
+                RateDecision::RateLimited => {
+                    self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                    self.audit.dropped_rate_limited =
+                        self.audit.dropped_rate_limited.saturating_add(1);
+                    continue;
+                }
+                RateDecision::BucketLimit => {
+                    self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                    self.audit.dropped_rate_limited =
+                        self.audit.dropped_rate_limited.saturating_add(1);
+                    self.audit.rate_bucket_overflows =
+                        self.audit.rate_bucket_overflows.saturating_add(1);
+                    continue;
+                }
+            }
             if len > MAX_COLLAB_PACKET_BYTES {
                 self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                 events.push(HostEvent::Rejected {
                     peer_id: PeerId(0),
                     reason: CollabError::LimitExceeded("получен слишком большой пакет".into()),
@@ -2397,6 +2930,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
                 Ok(message) => message,
                 Err(err) => {
                     self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                    self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                     events.push(HostEvent::Rejected {
                         peer_id: PeerId(0),
                         reason: err,
@@ -2448,7 +2982,8 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
             CollabMessage::Hello {
                 name,
                 requested_role,
-            } => self.handle_hello(source, name, requested_role, now_ms, events),
+                token,
+            } => self.handle_hello(source, name, requested_role, token, now_ms, events),
             CollabMessage::Presence { peer_id, presence } => {
                 self.handle_presence(source, peer_id, presence, now_ms, events)
             }
@@ -2483,6 +3018,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
             | CollabMessage::LeaseGranted(_)
             | CollabMessage::LeaseDenied(_) => {
                 self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                 events.push(HostEvent::Rejected {
                     peer_id: PeerId(0),
                     reason: CollabError::InvalidPacket(
@@ -2499,9 +3035,28 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
         source: SocketAddr,
         name: String,
         requested_role: PeerRole,
+        token: Option<SessionToken>,
         now_ms: u64,
         events: &mut Vec<HostEvent>,
     ) -> Result<(), CollabError> {
+        if let Some(expected) = self.config.session_token {
+            let token_ok = token.is_some_and(|presented| presented.constant_time_eq(expected));
+            if !token_ok {
+                self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.rejected_token = self.audit.rejected_token.saturating_add(1);
+                let reject = self.make_reject(
+                    RejectCode::InvalidToken,
+                    "invalid or missing session token",
+                    None,
+                )?;
+                let _ = self.send_to_addr(source, &reject, now_ms);
+                events.push(HostEvent::Rejected {
+                    peer_id: PeerId(0),
+                    reason: CollabError::TokenRejected,
+                });
+                return Ok(());
+            }
+        }
         validate_text("name", &name, MAX_PEER_NAME_BYTES)?;
         if name.is_empty() {
             return self.reject_transportless(
@@ -2596,6 +3151,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
     ) -> Result<(), CollabError> {
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
             return self.reject_transportless(
                 source,
                 RejectCode::UnknownPeer,
@@ -2606,6 +3162,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
         };
         if peer.addr != source {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
             return self.reject_transportless(
                 source,
                 RejectCode::InvalidRequest,
@@ -2638,6 +3195,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
     ) -> Result<(), CollabError> {
         let Some(peer) = self.peers.get(&peer_id) else {
             self.stats.commits_rejected = self.stats.commits_rejected.saturating_add(1);
+            self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
             let reject = self.make_reject(RejectCode::UnknownPeer, "unknown peer", None)?;
             let _ = self.send_to_addr(source, &reject, now_ms);
             events.push(HostEvent::Rejected {
@@ -2649,6 +3207,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
         let (role, addr) = (peer.role, peer.addr);
         if addr != source {
             self.stats.commits_rejected = self.stats.commits_rejected.saturating_add(1);
+            self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
             let reject =
                 self.make_reject(RejectCode::InvalidRequest, "sender address mismatch", None)?;
             let _ = self.send_to_addr(source, &reject, now_ms);
@@ -2840,6 +3399,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
     ) -> Result<(), CollabError> {
         let Some(peer) = self.peers.get(&peer_id) else {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
             return self.reject_transportless(
                 source,
                 RejectCode::UnknownPeer,
@@ -2850,6 +3410,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
         };
         if peer.addr != source {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
             return self.reject_transportless(
                 source,
                 RejectCode::InvalidRequest,
@@ -2919,6 +3480,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
             .is_some_and(|transfer| transfer.transfer_id == transfer_id);
         if !matches_active {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
             events.push(HostEvent::SnapshotRejected {
                 peer_id,
                 transfer_id,
@@ -3039,6 +3601,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
     ) -> Result<Option<(PeerId, PeerRole)>, CollabError> {
         let Some(peer_id) = self.resolve_source_peer(source) else {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
             self.reject_transportless(
                 source,
                 RejectCode::UnknownPeer,
@@ -3115,18 +3678,38 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
                 });
                 return Ok(());
             }
-        } else if self.leases.len() >= MAX_LEASES {
-            return self.reject_peer_request(
-                peer_id,
-                RejectCode::LimitExceeded,
-                "lease limit exceeded",
-                CollabError::LimitExceeded(format!(
-                    "аренд уже {} при лимите {MAX_LEASES}",
-                    self.leases.len()
-                )),
-                now_ms,
-                events,
-            );
+        } else {
+            if self.leases.len() >= MAX_LEASES {
+                return self.reject_peer_request(
+                    peer_id,
+                    RejectCode::LimitExceeded,
+                    "lease limit exceeded",
+                    CollabError::LimitExceeded(format!(
+                        "аренд уже {} при лимите {MAX_LEASES}",
+                        self.leases.len()
+                    )),
+                    now_ms,
+                    events,
+                );
+            }
+            let peer_leases = self
+                .leases
+                .values()
+                .filter(|lease| lease.holder == peer_id)
+                .count();
+            if peer_leases >= self.config.max_leases_per_peer {
+                return self.reject_peer_request(
+                    peer_id,
+                    RejectCode::LimitExceeded,
+                    "per-peer lease limit exceeded",
+                    CollabError::LimitExceeded(format!(
+                        "peer {peer_id} уже держит {peer_leases} аренд при лимите {}",
+                        self.config.max_leases_per_peer
+                    )),
+                    now_ms,
+                    events,
+                );
+            }
         }
         self.install_guest_lease(peer_id, &request, now_ms, events)?;
         Ok(())
@@ -3317,14 +3900,18 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
     ) -> Result<(), CollabError> {
         let Some(peer) = self.peers.get(&peer_id) else {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
             return Ok(());
         };
         if peer.addr != source {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
             return Ok(());
         }
+        let peer_addr = peer.addr;
         self.peers.remove(&peer_id);
         self.transfers.remove(&peer_id);
+        self.rate_limiter.remove(peer_addr);
         let msg = CollabMessage::Leave { peer_id };
         // Best-effort notify remaining peers; ignore send errors on close/leave fanout.
         let ids: Vec<PeerId> = self.peers.keys().copied().collect();
@@ -3352,9 +3939,11 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
                 peer.connected = true;
             } else {
                 self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
             }
         } else {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
         }
         Ok(())
     }
@@ -3368,7 +3957,9 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
             }
         }
         for peer_id in timed_out {
-            self.peers.remove(&peer_id);
+            if let Some(removed) = self.peers.remove(&peer_id) {
+                self.rate_limiter.remove(removed.addr);
+            }
             self.transfers.remove(&peer_id);
             self.stats.peers_timed_out = self.stats.peers_timed_out.saturating_add(1);
             let leave = CollabMessage::Leave { peer_id };
@@ -3708,6 +4299,7 @@ impl<T: NetTransport, D: CollabDocument> CollabHost<T, D> {
         events: &mut Vec<HostEvent>,
     ) -> Result<(), CollabError> {
         self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+        self.audit.rejected_requests = self.audit.rejected_requests.saturating_add(1);
         let reject = self.make_reject(code, message, None)?;
         if let Some(addr) = self.peers.get(&peer_id).map(|peer| peer.addr) {
             let _ = self.send_to_addr(addr, &reject, now_ms);
@@ -3939,20 +4531,51 @@ pub struct CollabClient<T: NetTransport, D: CollabDocument> {
     last_host_seen_ms: u64,
     last_sent_ms: u64,
     stats: CollabStats,
+    audit: CollabAudit,
+    rate_limiter: RateLimiter,
+    session_token: Option<SessionToken>,
+    token_rejected: bool,
 }
 
 impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
-    /// Creates a client and sends initial Hello.
+    /// Creates a client and sends initial Hello without a session token.
+    ///
+    /// This keeps backward compatibility with tokenless hosts. To join a host
+    /// that requires a token use [`Self::connect_with_token`].
     pub fn connect(
+        transport: T,
+        host_addr: SocketAddr,
+        config: CollabClientConfig,
+        now_ms: u64,
+    ) -> Result<Self, CollabError> {
+        Self::connect_internal(transport, host_addr, config, None, now_ms)
+    }
+
+    /// Creates a client and sends initial Hello presenting `token`.
+    ///
+    /// The token is retained for subsequent [`Self::reconnect`] calls.
+    pub fn connect_with_token(
+        transport: T,
+        host_addr: SocketAddr,
+        config: CollabClientConfig,
+        token: SessionToken,
+        now_ms: u64,
+    ) -> Result<Self, CollabError> {
+        Self::connect_internal(transport, host_addr, config, Some(token), now_ms)
+    }
+
+    fn connect_internal(
         mut transport: T,
         host_addr: SocketAddr,
         config: CollabClientConfig,
+        session_token: Option<SessionToken>,
         now_ms: u64,
     ) -> Result<Self, CollabError> {
         config.validate()?;
         let hello = CollabMessage::Hello {
             name: config.name.clone(),
             requested_role: config.requested_role,
+            token: session_token,
         };
         let packet = encode_message(&hello)?;
         transport
@@ -3979,6 +4602,10 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
             last_host_seen_ms: now_ms,
             last_sent_ms: now_ms,
             stats,
+            audit: CollabAudit::default(),
+            rate_limiter: RateLimiter::new(DEFAULT_MAX_MSGS_PER_SEC, DEFAULT_MAX_MSG_BURST),
+            session_token,
+            token_rejected: false,
         })
     }
 
@@ -4027,6 +4654,30 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
     #[must_use]
     pub const fn stats(&self) -> CollabStats {
         self.stats
+    }
+
+    /// Returns security/audit counters for dropped/rejected traffic.
+    #[must_use]
+    pub const fn audit(&self) -> CollabAudit {
+        self.audit
+    }
+
+    /// Returns the session token presented in Hello, if configured.
+    #[must_use]
+    pub const fn session_token(&self) -> Option<SessionToken> {
+        self.session_token
+    }
+
+    /// Whether the host rejected this client's session token.
+    #[must_use]
+    pub const fn token_rejected(&self) -> bool {
+        self.token_rejected
+    }
+
+    /// Replaces the session token used by subsequent [`Self::reconnect`] calls.
+    pub fn set_session_token(&mut self, token: Option<SessionToken>) {
+        self.session_token = token;
+        self.token_rejected = false;
     }
 
     /// Returns whether the client has received a welcome/snapshot.
@@ -4084,6 +4735,7 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
         let hello = CollabMessage::Hello {
             name: self.config.name.clone(),
             requested_role: self.config.requested_role,
+            token: self.session_token,
         };
         let result = self.send(&hello, now_ms);
         if result.is_ok() {
@@ -4215,6 +4867,7 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
                 Ok(None) => break,
                 Err(err) => {
                     self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                    self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                     events.push(ClientEvent::Disconnected {
                         reason: CollabError::from(err).to_string(),
                     });
@@ -4223,15 +4876,35 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
             };
             if source != self.host_addr {
                 self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
                 continue;
             }
             self.stats.packets_received = self.stats.packets_received.saturating_add(1);
+            match self.rate_limiter.allow(self.host_addr, now_ms) {
+                RateDecision::Allowed => {}
+                RateDecision::RateLimited => {
+                    self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                    self.audit.dropped_rate_limited =
+                        self.audit.dropped_rate_limited.saturating_add(1);
+                    continue;
+                }
+                RateDecision::BucketLimit => {
+                    self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                    self.audit.dropped_rate_limited =
+                        self.audit.dropped_rate_limited.saturating_add(1);
+                    self.audit.rate_bucket_overflows =
+                        self.audit.rate_bucket_overflows.saturating_add(1);
+                    continue;
+                }
+            }
             if len > MAX_COLLAB_PACKET_BYTES {
                 self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                 continue;
             }
             let Ok(message) = decode_message(&buf[..len]) else {
                 self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                 continue;
             };
             self.last_host_seen_ms = now_ms;
@@ -4356,6 +5029,7 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
             | CollabMessage::LeaseRequest(_)
             | CollabMessage::SnapshotNack { .. } => {
                 self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+                self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
                 Ok(())
             }
         }
@@ -4403,6 +5077,7 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
         self.role = Some(role);
         self.revision = revision;
         self.connected = true;
+        self.token_rejected = false;
         self.peers.clear();
         let cleared: Vec<String> = self.leases.keys().cloned().collect();
         self.leases.clear();
@@ -4479,6 +5154,7 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
         events: &mut Vec<ClientEvent>,
     ) {
         self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+        self.audit.dropped_invalid = self.audit.dropped_invalid.saturating_add(1);
         self.stats.snapshot_transfers_failed =
             self.stats.snapshot_transfers_failed.saturating_add(1);
         events.push(ClientEvent::SnapshotRejected {
@@ -4828,6 +5504,7 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
     fn handle_preview_msg(&mut self, preview: Preview, events: &mut Vec<ClientEvent>) {
         let Some(from) = self.leases.get(&preview.key).map(|lease| lease.holder) else {
             self.stats.packets_dropped = self.stats.packets_dropped.saturating_add(1);
+            self.audit.dropped_unknown_peer = self.audit.dropped_unknown_peer.saturating_add(1);
             return;
         };
         events.push(ClientEvent::Preview {
@@ -4920,6 +5597,10 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
             })?;
             self.apply_snapshot_doc(current_revision, doc, events);
         }
+        if code == RejectCode::InvalidToken {
+            self.audit.rejected_token = self.audit.rejected_token.saturating_add(1);
+            self.token_rejected = true;
+        }
         self.stats.commits_rejected = self.stats.commits_rejected.saturating_add(1);
         events.push(ClientEvent::Rejected {
             code,
@@ -4985,6 +5666,7 @@ impl<T: NetTransport, D: CollabDocument> CollabClient<T, D> {
 mod tests {
     use super::*;
     use crate::net::{InMemoryNetwork, InMemoryTransport, NetTransport};
+    use crate::net_sim::{LossySimConfig, LossySimStats, SimulatedNetwork, SimulatedTransport};
     use std::collections::BTreeMap;
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -7569,5 +8251,781 @@ mod tests {
                 .wrapping_add(host.stats().snapshot_chunks_sent as usize);
         }
         assert!(checksum > 0);
+    }
+
+    #[test]
+    fn session_token_seed_hex_roundtrip_and_limits() {
+        let token = SessionToken::from_seed(0x1234_5678_9ABC_DEF0);
+        assert_eq!(token, SessionToken::from_seed(0x1234_5678_9ABC_DEF0));
+        assert_ne!(token, SessionToken::from_seed(0x1234_5678_9ABC_DEF1));
+        assert_ne!(token, SessionToken::from_seed(0));
+        let hex = token.to_hex();
+        assert_eq!(hex.len(), SESSION_TOKEN_HEX_LEN);
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(SessionToken::from_hex(&hex).unwrap(), token);
+        assert_eq!(SessionToken::from_hex(&hex.to_uppercase()).unwrap(), token);
+        assert_eq!(token.bytes().len(), SESSION_TOKEN_BYTES);
+        assert!(token.constant_time_eq(token));
+        assert!(!token.constant_time_eq(SessionToken::from_seed(99)));
+        assert!(matches!(
+            SessionToken::from_hex(""),
+            Err(TokenError::InvalidLength {
+                found: 0,
+                expected: 32
+            })
+        ));
+        assert!(matches!(
+            SessionToken::from_hex(&hex[..31]),
+            Err(TokenError::InvalidLength { found: 31, .. })
+        ));
+        assert!(matches!(
+            SessionToken::from_hex(&format!("{hex}0")),
+            Err(TokenError::InvalidLength { found: 33, .. })
+        ));
+        let mut bad = hex;
+        bad.replace_range(5..6, "z");
+        assert!(matches!(
+            SessionToken::from_hex(&bad),
+            Err(TokenError::InvalidChar { index: 5 })
+        ));
+        let error = TokenError::InvalidLength {
+            found: 1,
+            expected: 32,
+        };
+        assert!(!error.to_string().is_empty());
+        let zero = SessionToken::from_bytes([0_u8; SESSION_TOKEN_BYTES]);
+        assert_eq!(zero.to_hex(), "0".repeat(32));
+    }
+
+    #[test]
+    fn hello_token_wire_roundtrip_and_malformed_rejects() {
+        for token in [None, Some(SessionToken::from_seed(31))] {
+            let message = CollabMessage::Hello {
+                name: "alice".into(),
+                requested_role: PeerRole::Editor,
+                token,
+            };
+            let bytes = encode_message(&message).unwrap();
+            assert!(bytes.len() <= MAX_COLLAB_PACKET_BYTES);
+            assert_eq!(decode_message(&bytes).unwrap(), message);
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.push(b'a');
+        payload.push(PeerRole::Editor.code());
+        payload.push(2);
+        let bad_flag = raw_packet_with_version(COLLAB_VERSION, MessageKind::Hello.code(), &payload);
+        assert!(matches!(
+            decode_message(&bad_flag),
+            Err(CollabError::InvalidPacket(_))
+        ));
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&1_u16.to_le_bytes());
+        truncated.push(b'a');
+        truncated.push(PeerRole::Editor.code());
+        truncated.push(1);
+        truncated.extend_from_slice(&[0_u8; SESSION_TOKEN_BYTES - 1]);
+        let truncated_packet =
+            raw_packet_with_version(COLLAB_VERSION, MessageKind::Hello.code(), &truncated);
+        assert!(matches!(
+            decode_message(&truncated_packet),
+            Err(CollabError::InvalidPacket(_))
+        ));
+        let mut trailing = Vec::new();
+        trailing.extend_from_slice(&1_u16.to_le_bytes());
+        trailing.push(b'a');
+        trailing.push(PeerRole::Editor.code());
+        trailing.push(0);
+        trailing.push(0);
+        let trailing_packet =
+            raw_packet_with_version(COLLAB_VERSION, MessageKind::Hello.code(), &trailing);
+        assert!(matches!(
+            decode_message(&trailing_packet),
+            Err(CollabError::InvalidPacket(_))
+        ));
+    }
+
+    #[test]
+    fn session_invite_format_parse_roundtrip_and_rejects() {
+        let token = SessionToken::from_seed(777);
+        let addr: SocketAddr = "192.168.1.10:47800".parse().unwrap();
+        let invite = SessionInvite::new(addr, token).unwrap();
+        let text = invite.format_string();
+        assert_eq!(text, format!("192.168.1.10:47800#{}", token.to_hex()));
+        assert_eq!(invite.to_string(), text);
+        assert_eq!(SessionInvite::parse(&text).unwrap(), invite);
+
+        assert_eq!(SessionInvite::parse(""), Err(InviteError::Empty));
+        assert!(matches!(
+            SessionInvite::parse(&format!("{}#{}", "1".repeat(60), token.to_hex())),
+            Err(InviteError::TooLong { .. })
+        ));
+        assert_eq!(
+            SessionInvite::parse("127.0.0.1:47800"),
+            Err(InviteError::InvalidFormat)
+        );
+        assert_eq!(
+            SessionInvite::parse(" 127.0.0.1:47800#00000000000000000000000000000000"),
+            Err(InviteError::InvalidFormat)
+        );
+        assert_eq!(
+            SessionInvite::parse("127.0.0.1:47800#00000000000000000000000000000000\n"),
+            Err(InviteError::InvalidFormat)
+        );
+        assert_eq!(
+            SessionInvite::parse("not-an-address#00000000000000000000000000000000"),
+            Err(InviteError::InvalidAddress)
+        );
+        assert_eq!(
+            SessionInvite::parse("[::1]:47800#00000000000000000000000000000000"),
+            Err(InviteError::UnsupportedAddress)
+        );
+        assert_eq!(
+            SessionInvite::parse("127.0.0.1:0#00000000000000000000000000000000"),
+            Err(InviteError::InvalidPort(0))
+        );
+        assert_eq!(
+            SessionInvite::parse("0.0.0.0:47800#00000000000000000000000000000000"),
+            Err(InviteError::UnusableAddress)
+        );
+        assert_eq!(
+            SessionInvite::parse("255.255.255.255:47800#00000000000000000000000000000000"),
+            Err(InviteError::UnusableAddress)
+        );
+        assert_eq!(
+            SessionInvite::parse("224.0.0.1:47800#00000000000000000000000000000000"),
+            Err(InviteError::UnusableAddress)
+        );
+        assert!(matches!(
+            SessionInvite::parse("127.0.0.1:47800#short"),
+            Err(InviteError::InvalidToken(TokenError::InvalidLength { .. }))
+        ));
+        assert!(matches!(
+            SessionInvite::parse("127.0.0.1:47800#zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            Err(InviteError::InvalidToken(TokenError::InvalidChar { .. }))
+        ));
+        assert_eq!(
+            SessionInvite::parse("127.0.0.1:47800#00000000000000000000000000000000#x"),
+            Err(InviteError::InvalidFormat)
+        );
+        assert_eq!(
+            SessionInvite::new("[::1]:47800".parse().unwrap(), token),
+            Err(InviteError::UnsupportedAddress)
+        );
+        assert!(!InviteError::Empty.to_string().is_empty());
+    }
+
+    #[test]
+    fn session_token_hello_accept_reject_and_backward_compat() {
+        let token = SessionToken::from_seed(4242);
+        let net = InMemoryNetwork::new();
+        let cfg = CollabHostConfig::default().with_session_token(token);
+        let mut host = setup_host(&net, cfg.clone());
+        let host_addr = host.local_addr().unwrap();
+        assert_eq!(host.session_token(), Some(token));
+
+        // Missing token: rejected without peer allocation.
+        let mut missing = setup_client(&net, host_addr, "missing", PeerRole::Editor, 0);
+        let host_events = host.poll(10).unwrap();
+        assert!(host_events.iter().any(|event| matches!(
+            event,
+            HostEvent::Rejected {
+                reason: CollabError::TokenRejected,
+                ..
+            }
+        )));
+        assert_eq!(host.audit().rejected_token, 1);
+        let events = missing.poll(10).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ClientEvent::Rejected {
+                code: RejectCode::InvalidToken,
+                ..
+            }
+        )));
+        assert!(!missing.is_connected());
+        assert!(missing.token_rejected());
+        assert_eq!(missing.audit().rejected_token, 1);
+        assert_eq!(host.peers().len(), 1);
+
+        // Wrong token: rejected too.
+        let wrong_transport = net.endpoint(0).unwrap();
+        let wrong_cfg = CollabClientConfig {
+            name: "wrong".into(),
+            requested_role: PeerRole::Editor,
+            ..CollabClientConfig::default()
+        };
+        let mut wrong: CollabClient<InMemoryTransport, KvDoc> = CollabClient::connect_with_token(
+            wrong_transport,
+            host_addr,
+            wrong_cfg,
+            SessionToken::from_seed(4243),
+            20,
+        )
+        .unwrap();
+        let _ = host.poll(20).unwrap();
+        let wrong_events = wrong.poll(20).unwrap();
+        assert!(wrong_events.iter().any(|event| matches!(
+            event,
+            ClientEvent::Rejected {
+                code: RejectCode::InvalidToken,
+                ..
+            }
+        )));
+        assert!(!wrong.is_connected());
+        assert_eq!(host.audit().rejected_token, 2);
+        assert_eq!(host.peers().len(), 1);
+
+        // Replacing the rejected token and reconnecting succeeds.
+        wrong.set_session_token(Some(token));
+        assert!(!wrong.token_rejected());
+        wrong.reconnect(25).unwrap();
+        pump(&mut host, &mut [&mut wrong], 25);
+        assert!(wrong.is_connected());
+        assert_eq!(wrong.audit().rejected_token, 1);
+
+        // Correct token: joins, edits, reconnects with retained token.
+        let ok_transport = net.endpoint(0).unwrap();
+        let ok_cfg = CollabClientConfig {
+            name: "ok".into(),
+            requested_role: PeerRole::Editor,
+            ..CollabClientConfig::default()
+        };
+        let mut client: CollabClient<InMemoryTransport, KvDoc> =
+            CollabClient::connect_with_token(ok_transport, host_addr, ok_cfg, token, 30).unwrap();
+        assert_eq!(client.session_token(), Some(token));
+        pump(&mut host, &mut [&mut client], 30);
+        assert!(client.is_connected());
+        assert!(!client.token_rejected());
+        assert_eq!(client.audit().rejected_token, 0);
+        client.send_edit(b"SET token_ok=1", 40).unwrap();
+        pump(&mut host, &mut [&mut client], 40);
+        assert_eq!(host.document().get("token_ok"), Some("1"));
+        client.reconnect(50).unwrap();
+        pump(&mut host, &mut [&mut client], 50);
+        assert!(client.is_connected());
+        assert_eq!(client.revision(), Revision(1));
+        assert_eq!(host.audit().rejected_token, 2);
+        assert!(CollabHost::new(net.endpoint(0).unwrap(), KvDoc::new(), cfg).is_ok());
+    }
+
+    #[test]
+    fn session_token_legacy_host_and_config_validation() {
+        let net = InMemoryNetwork::new();
+        // Tokenless host remains backward compatible for tokenless and token clients.
+        let mut legacy = setup_host(&net, CollabHostConfig::default());
+        let legacy_addr = legacy.local_addr().unwrap();
+        assert_eq!(legacy.session_token(), None);
+        let mut plain = setup_client(&net, legacy_addr, "plain", PeerRole::Editor, 0);
+        let with_cfg = CollabClientConfig {
+            name: "with".into(),
+            requested_role: PeerRole::Editor,
+            ..CollabClientConfig::default()
+        };
+        let mut with_token: CollabClient<InMemoryTransport, KvDoc> =
+            CollabClient::connect_with_token(
+                net.endpoint(0).unwrap(),
+                legacy_addr,
+                with_cfg,
+                SessionToken::from_seed(1),
+                0,
+            )
+            .unwrap();
+        pump(&mut legacy, &mut [&mut plain, &mut with_token], 0);
+        assert!(plain.is_connected());
+        assert!(with_token.is_connected());
+        assert_eq!(legacy.audit().rejected_token, 0);
+
+        // Builder helpers and validation.
+        let generated = CollabHostConfig::default().with_generated_session_token(9);
+        assert_eq!(generated.session_token, Some(SessionToken::from_seed(9)));
+        let bad_rate = CollabHostConfig {
+            max_msgs_per_sec: 0,
+            ..CollabHostConfig::default()
+        };
+        assert!(CollabHost::new(net.endpoint(0).unwrap(), KvDoc::new(), bad_rate).is_err());
+        let bad_burst = CollabHostConfig {
+            max_msg_burst: MAX_RATE_LIMIT_BURST + 1,
+            ..CollabHostConfig::default()
+        };
+        assert!(CollabHost::new(net.endpoint(0).unwrap(), KvDoc::new(), bad_burst).is_err());
+        let bad_leases = CollabHostConfig {
+            max_leases_per_peer: 0,
+            ..CollabHostConfig::default()
+        };
+        assert!(CollabHost::new(net.endpoint(0).unwrap(), KvDoc::new(), bad_leases).is_err());
+    }
+
+    #[test]
+    fn rate_limit_token_bucket_drops_excess_and_audits() {
+        let net = InMemoryNetwork::new();
+        let cfg = CollabHostConfig {
+            max_msgs_per_sec: 10,
+            max_msg_burst: 4,
+            ..CollabHostConfig::default()
+        };
+        let mut host = setup_host(&net, cfg);
+        let host_addr = host.local_addr().unwrap();
+        let mut client = setup_client(&net, host_addr, "flood", PeerRole::Editor, 0);
+        pump(&mut host, &mut [&mut client], 0);
+
+        // At t=100ms the bucket is refilled to its full burst of 4 messages.
+        let presence = PeerPresence {
+            workspace: "location".into(),
+            selection: Vec::new(),
+        };
+        for _ in 0..4 {
+            client.send_presence(presence.clone(), 100).unwrap();
+        }
+        let _ = host.poll(100).unwrap();
+        assert_eq!(host.audit().dropped_rate_limited, 0);
+        // Send 6 more at the same instant: bucket empty -> all 6 dropped.
+        for _ in 0..6 {
+            client.send_presence(presence.clone(), 100).unwrap();
+        }
+        let events = host.poll(100).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, HostEvent::PresenceUpdated { .. })));
+        assert_eq!(host.audit().dropped_rate_limited, 6);
+        assert!(host.stats().packets_dropped >= 6);
+
+        // After 100ms one token refills (10/s * 100ms = 1 message).
+        client.send_presence(presence.clone(), 200).unwrap();
+        client.send_presence(presence, 200).unwrap();
+        let events = host.poll(200).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, HostEvent::PresenceUpdated { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(host.audit().dropped_rate_limited, 7);
+    }
+
+    #[test]
+    fn rate_limit_buckets_bounded_and_audited_under_source_flood() {
+        let net = InMemoryNetwork::new();
+        let mut host = setup_host(&net, CollabHostConfig::default());
+        let host_addr = host.local_addr().unwrap();
+        for index in 0..(MAX_RATE_BUCKETS + 8) {
+            let source: SocketAddr = format!("127.0.0.1:{}", 51_000 + index).parse().unwrap();
+            let packet = raw_packet_with_version(
+                COLLAB_VERSION,
+                MessageKind::Heartbeat.code(),
+                &1_u32.to_le_bytes(),
+            );
+            net.inject(source, host_addr, packet).unwrap();
+        }
+        for _ in 0..4 {
+            let _ = host.poll(0).unwrap();
+        }
+        let audit = host.audit();
+        assert!(audit.rate_bucket_overflows > 0);
+        assert!(audit.dropped_rate_limited >= audit.rate_bucket_overflows);
+        assert!(audit.dropped_unknown_peer > 0);
+        assert!(host.rate_limiter.buckets.len() <= MAX_RATE_BUCKETS);
+        // Expired buckets are pruned and new sources are accepted again.
+        let _ = host.poll(RATE_BUCKET_IDLE_MS + 10).unwrap();
+        let source: SocketAddr = "127.0.0.1:59999".parse().unwrap();
+        net.inject(
+            source,
+            host_addr,
+            raw_packet_with_version(
+                COLLAB_VERSION,
+                MessageKind::Heartbeat.code(),
+                &1_u32.to_le_bytes(),
+            ),
+        )
+        .unwrap();
+        let _ = host.poll(RATE_BUCKET_IDLE_MS + 20).unwrap();
+        assert!(host.rate_limiter.buckets.len() <= MAX_RATE_BUCKETS);
+    }
+
+    #[test]
+    fn per_peer_lease_limit_is_additive_and_audited() {
+        let net = InMemoryNetwork::new();
+        let cfg = CollabHostConfig {
+            max_leases_per_peer: 2,
+            ..CollabHostConfig::default()
+        };
+        let mut host = setup_host(&net, cfg);
+        let host_addr = host.local_addr().unwrap();
+        let mut c1 = setup_client(&net, host_addr, "alice", PeerRole::Editor, 0);
+        let mut c2 = setup_client(&net, host_addr, "bob", PeerRole::Editor, 0);
+        pump(&mut host, &mut [&mut c1, &mut c2], 0);
+
+        c1.request_lease("obj_1", 1_000, 10).unwrap();
+        c1.request_lease("obj_2", 1_000, 10).unwrap();
+        pump(&mut host, &mut [&mut c1, &mut c2], 10);
+        assert_eq!(host.leases(20).len(), 2);
+
+        // Renewing an existing key is still allowed at the per-peer limit.
+        c1.request_lease("obj_1", 1_000, 20).unwrap();
+        pump(&mut host, &mut [&mut c1, &mut c2], 20);
+        assert_eq!(
+            host.audit().rejected_requests,
+            0,
+            "renewal must not be rejected"
+        );
+
+        // A third distinct key is rejected for this peer.
+        c1.request_lease("obj_3", 1_000, 30).unwrap();
+        let events = host.poll(30).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HostEvent::Rejected {
+                reason: CollabError::LimitExceeded(_),
+                ..
+            }
+        )));
+        assert_eq!(host.lease_holder("obj_3", 30), None);
+        assert!(host.audit().rejected_requests >= 1);
+
+        // Another peer still has its own independent per-peer capacity.
+        c2.request_lease("obj_1", 1_000, 40).unwrap();
+        pump(&mut host, &mut [&mut c1, &mut c2], 40);
+        assert_eq!(host.lease_holder("obj_1", 40), Some(c1.peer_id().unwrap()));
+        c2.request_lease("obj_2", 1_000, 40).unwrap();
+        pump(&mut host, &mut [&mut c1, &mut c2], 40);
+        assert_eq!(host.lease_holder("obj_2", 40), Some(c1.peer_id().unwrap()));
+    }
+
+    #[test]
+    fn audit_counts_invalid_and_unknown_packets_without_panics() {
+        let net = InMemoryNetwork::new();
+        let mut host = setup_host(&net, CollabHostConfig::default());
+        let host_addr = host.local_addr().unwrap();
+        let mut c1 = setup_client(&net, host_addr, "alice", PeerRole::Editor, 0);
+        pump(&mut host, &mut [&mut c1], 0);
+        c1.transport.send_datagram(host_addr, &[1, 2, 3]).unwrap();
+        let mut bad_version = encode_message(&CollabMessage::Heartbeat {
+            peer_id: c1.peer_id().unwrap(),
+        })
+        .unwrap();
+        bad_version[4] = 99;
+        c1.transport.send_datagram(host_addr, &bad_version).unwrap();
+        c1.transport
+            .send_datagram(
+                host_addr,
+                &encode_message(&CollabMessage::Heartbeat {
+                    peer_id: PeerId(777),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let _ = host.poll(1).unwrap();
+        let audit = host.audit();
+        assert_eq!(audit.dropped_invalid, 2);
+        assert_eq!(audit.dropped_unknown_peer, 1);
+        assert_eq!(audit.rejected_token, 0);
+        // Endpoint stays healthy.
+        c1.send_edit(b"SET ok=1", 2).unwrap();
+        pump(&mut host, &mut [&mut c1], 2);
+        assert_eq!(host.document().get("ok"), Some("1"));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LossyScriptOutcome {
+        host_snapshot: Vec<u8>,
+        host_revision: u64,
+        client_snapshot: Vec<u8>,
+        client_revision: u64,
+        steps: u32,
+        sim: LossySimStats,
+        host_audit: CollabAudit,
+        client_audit: CollabAudit,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+    enum LossyStage {
+        Lease,
+        Preview,
+        Commit,
+        ReconnectRequested,
+        ReconnectDone,
+    }
+
+    struct LossyScriptState {
+        join_retry_at: u64,
+        lease_retry_at: u64,
+        preview_retry_at: u64,
+        edit_retry_at: u64,
+        reconnect_retry_at: u64,
+        preview_seq: u32,
+        stage: LossyStage,
+    }
+
+    impl LossyScriptState {
+        fn new() -> Self {
+            Self {
+                join_retry_at: 0,
+                lease_retry_at: 0,
+                preview_retry_at: 0,
+                edit_retry_at: 0,
+                reconnect_retry_at: 0,
+                preview_seq: 0,
+                stage: LossyStage::Lease,
+            }
+        }
+    }
+
+    fn step_lossy_script(
+        host: &mut CollabHost<SimulatedTransport, KvDoc>,
+        client: &mut CollabClient<SimulatedTransport, KvDoc>,
+        sim: &SimulatedNetwork,
+        now_ms: u64,
+        state: &mut LossyScriptState,
+    ) -> bool {
+        sim.advance_to(now_ms).unwrap();
+        if !client.is_connected() && now_ms >= state.join_retry_at {
+            let _ = client.reconnect(now_ms);
+            state.join_retry_at = now_ms.saturating_add(150);
+        }
+        if state.stage == LossyStage::ReconnectRequested && now_ms >= state.reconnect_retry_at {
+            let _ = client.reconnect(now_ms);
+            state.reconnect_retry_at = now_ms.saturating_add(200);
+        }
+        let host_events = host.poll(now_ms).unwrap();
+        let client_events = client.poll(now_ms).unwrap();
+        if state.stage == LossyStage::ReconnectRequested
+            && (host_events.iter().any(|event| {
+                matches!(
+                    event,
+                    HostEvent::ResyncSent { .. } | HostEvent::PeerJoined { .. }
+                )
+            }) || client_events
+                .iter()
+                .any(|event| matches!(event, ClientEvent::Resynced { .. })))
+        {
+            state.stage = LossyStage::ReconnectDone;
+        }
+        if state.stage == LossyStage::Preview
+            && host_events
+                .iter()
+                .any(|event| matches!(event, HostEvent::Preview { .. }))
+        {
+            state.stage = LossyStage::Commit;
+        }
+        if client.is_connected() {
+            let peer_id = client.peer_id().unwrap_or(PeerId(0));
+            match state.stage {
+                LossyStage::Lease => {
+                    if host.lease_holder("lossy_obj", now_ms) == Some(peer_id)
+                        && client.lease_holder("lossy_obj") == Some(peer_id)
+                    {
+                        state.stage = LossyStage::Preview;
+                    } else if now_ms >= state.lease_retry_at {
+                        let _ = client.request_lease("lossy_obj", 2_000, now_ms);
+                        state.lease_retry_at = now_ms.saturating_add(100);
+                    }
+                }
+                LossyStage::Preview => {
+                    if now_ms >= state.preview_retry_at {
+                        state.preview_seq = state.preview_seq.saturating_add(1).max(1);
+                        let _ =
+                            client.send_preview("lossy_obj", state.preview_seq, b"lossy-preview");
+                        state.preview_retry_at = now_ms.saturating_add(100);
+                    }
+                }
+                LossyStage::Commit => {
+                    if host.revision() == Revision(1)
+                        && client.revision() == Revision(1)
+                        && client.snapshot().as_deref() == Some(host.snapshot().as_slice())
+                    {
+                        state.stage = LossyStage::ReconnectRequested;
+                    } else if now_ms >= state.edit_retry_at {
+                        if host.revision() == Revision::ZERO || client.revision() < host.revision()
+                        {
+                            // Retry the edit (or send a stale edit so the host
+                            // replies with Reject+snapshot) when a commit or
+                            // snapshot packet was lost in transit.
+                            let _ = client.send_edit(b"SET lossy=1", now_ms);
+                        }
+                        state.edit_retry_at = now_ms.saturating_add(120);
+                    }
+                }
+                LossyStage::ReconnectRequested | LossyStage::ReconnectDone => {}
+            }
+        }
+        state.stage == LossyStage::ReconnectDone
+            && client.is_connected()
+            && host.revision() == client.revision()
+            && client.snapshot().as_deref() == Some(host.snapshot().as_slice())
+    }
+
+    fn run_lossy_collab_script(seed: u64, loss_permille: u16) -> LossyScriptOutcome {
+        let sim_cfg = LossySimConfig {
+            latency_ms: 30,
+            jitter_ms: 90,
+            loss_permille,
+            duplicate_permille: 40,
+            reorder_permille: 30,
+            reorder_extra_ms: 50,
+            max_queued: crate::net_sim::DEFAULT_SIM_MAX_QUEUED,
+            seed,
+        };
+        let sim = SimulatedNetwork::new(sim_cfg).unwrap();
+        let token = SessionToken::from_seed(seed);
+        let host_cfg = CollabHostConfig::default().with_session_token(token);
+        let mut host = CollabHost::new(sim.endpoint(0).unwrap(), KvDoc::new(), host_cfg).unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let client_cfg = CollabClientConfig {
+            name: "lossy".to_owned(),
+            requested_role: PeerRole::Editor,
+            ..CollabClientConfig::default()
+        };
+        let mut client: CollabClient<SimulatedTransport, KvDoc> = CollabClient::connect_with_token(
+            sim.endpoint(0).unwrap(),
+            host_addr,
+            client_cfg,
+            token,
+            0,
+        )
+        .unwrap();
+        let mut state = LossyScriptState::new();
+        let mut now_ms = 0_u64;
+        let mut steps = 0_u32;
+        let mut converged = false;
+        for step in 1..=3000_u32 {
+            steps = step;
+            now_ms = now_ms.saturating_add(10);
+            if step_lossy_script(&mut host, &mut client, &sim, now_ms, &mut state) {
+                converged = true;
+                break;
+            }
+        }
+        assert!(
+            converged,
+            "lossy collab script seed {seed} loss {loss_permille} did not converge in {steps} steps"
+        );
+        assert_eq!(state.stage, LossyStage::ReconnectDone);
+        assert_eq!(host.document().get("lossy"), Some("1"));
+        assert_eq!(client.document().unwrap().get("lossy"), Some("1"));
+        let sim_stats = sim.stats().unwrap();
+        assert!(
+            sim_stats.dropped_loss > 0,
+            "seed {seed} loss {loss_permille} produced no simulated loss"
+        );
+        assert!(sim.queued_len().unwrap() <= crate::net_sim::DEFAULT_SIM_MAX_QUEUED);
+        LossyScriptOutcome {
+            host_snapshot: host.snapshot(),
+            host_revision: host.revision().get(),
+            client_snapshot: client.snapshot().unwrap(),
+            client_revision: client.revision().get(),
+            steps,
+            sim: sim_stats,
+            host_audit: host.audit(),
+            client_audit: client.audit(),
+        }
+    }
+
+    #[test]
+    fn collab_join_lease_preview_commit_reconnect_survives_loss_and_delay() {
+        for (seed, loss) in [
+            (20_270_111_u64, 50_u16),
+            (20_270_102, 100),
+            (20_270_103, 150),
+        ] {
+            let first = run_lossy_collab_script(seed, loss);
+            let second = run_lossy_collab_script(seed, loss);
+            assert_eq!(first, second, "lossy script must be deterministic");
+            assert_eq!(first.host_snapshot, first.client_snapshot);
+            assert_eq!(first.host_revision, first.client_revision);
+            assert_eq!(first.host_audit.rejected_token, 0);
+            assert!(first.steps <= 3000);
+        }
+    }
+
+    #[test]
+    fn collab_chunked_snapshot_nack_recovers_under_loss_delay_reorder() {
+        use crate::net_sim::{LossySimConfig, SimulatedNetwork};
+        let snapshot_for = |seed: u64| -> (
+            Vec<u8>,
+            u32,
+            crate::net_sim::LossySimStats,
+            Vec<u8>,
+            Vec<u8>,
+        ) {
+            let sim_cfg = LossySimConfig {
+                latency_ms: 25,
+                jitter_ms: 85,
+                loss_permille: 100,
+                duplicate_permille: 30,
+                reorder_permille: 20,
+                reorder_extra_ms: 40,
+                max_queued: crate::net_sim::DEFAULT_SIM_MAX_QUEUED,
+                seed,
+            };
+            let sim = SimulatedNetwork::new(sim_cfg).unwrap();
+            let doc = large_kv_doc("net", 24, 4096);
+            let expected = doc.snapshot();
+            let token = SessionToken::from_seed(seed ^ 0x55AA);
+            let host_cfg = CollabHostConfig::default().with_session_token(token);
+            let mut host = CollabHost::new(sim.endpoint(0).unwrap(), doc, host_cfg).unwrap();
+            let host_addr = host.local_addr().unwrap();
+            let client_cfg = CollabClientConfig {
+                name: "nack-lossy".to_owned(),
+                requested_role: PeerRole::Editor,
+                ..CollabClientConfig::default()
+            };
+            let mut client: CollabClient<crate::net_sim::SimulatedTransport, KvDoc> =
+                CollabClient::connect_with_token(
+                    sim.endpoint(0).unwrap(),
+                    host_addr,
+                    client_cfg,
+                    token,
+                    0,
+                )
+                .unwrap();
+            let mut now_ms = 0_u64;
+            let mut retry_at = 0_u64;
+            let mut steps = 0_u32;
+            let mut converged = false;
+            for step in 1..=4000_u32 {
+                steps = step;
+                now_ms = now_ms.saturating_add(20);
+                sim.advance_to(now_ms).unwrap();
+                if !client.is_connected() && now_ms >= retry_at {
+                    let _ = client.reconnect(now_ms);
+                    retry_at = now_ms.saturating_add(250);
+                }
+                let _ = host.poll(now_ms).unwrap();
+                let _ = client.poll(now_ms).unwrap();
+                if client.is_connected()
+                    && client.revision() == host.revision()
+                    && client.snapshot().as_deref() == Some(expected.as_slice())
+                {
+                    converged = true;
+                    break;
+                }
+            }
+            assert!(
+                converged,
+                "chunked snapshot did not converge in {steps} steps"
+            );
+            assert_eq!(host.snapshot(), expected);
+            assert_eq!(client.snapshot().unwrap(), expected);
+            assert!(client.stats().snapshot_transfers_completed >= 1);
+            assert!(host.stats().snapshot_chunks_sent > 1);
+            assert_eq!(host.audit().rejected_token, 0);
+            let stats = sim.stats().unwrap();
+            assert!(stats.dropped_loss > 0);
+            (
+                expected,
+                steps,
+                stats,
+                host.snapshot(),
+                client.snapshot().unwrap(),
+            )
+        };
+        let first = snapshot_for(7_777);
+        let second = snapshot_for(7_777);
+        assert_eq!(first, second, "chunked lossy script must be deterministic");
+        assert_eq!(first.0, first.3);
+        assert_eq!(first.0, first.4);
     }
 }

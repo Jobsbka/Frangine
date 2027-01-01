@@ -7,8 +7,8 @@ use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::{GaError, Motor};
 use crate::particles::ParticleInstance;
 use crate::resource::ResourceHandle;
-use crate::shader::SKINNED_MAX_JOINTS;
-use crate::skinning::SkinWeights;
+use crate::shader::{SKINNED_MAX_INFLUENCES, SKINNED_MAX_JOINTS};
+use crate::skinning::{SkinWeights, LEGACY_INFLUENCES, MAX_INFLUENCES};
 use crate::ui_core::UiDrawList;
 
 /// Maximum particle instances accepted by a single particle batch.
@@ -357,14 +357,85 @@ fn normalize(v: Vec3) -> Option<Vec3> {
     }
 }
 
+/// Floats in one legacy GPU skinning attribute block (`vec4`: four joints or four weights).
+pub(crate) const SKIN_ATTRIBUTE_BLOCK_FLOATS: usize = LEGACY_INFLUENCES;
+
+/// Number of `vec4` skinning attribute blocks uploaded per vertex.
+///
+/// Two blocks cover [`MAX_INFLUENCES`] = 8 influences: block 0 maps to
+/// `a_joints`/`a_weights` and block 1 to `a_joints2`/`a_weights2`. Legacy
+/// four-influence vertices keep zero weights in block 1.
+pub(crate) const SKIN_ATTRIBUTE_BLOCKS: usize = MAX_INFLUENCES / SKIN_ATTRIBUTE_BLOCK_FLOATS;
+
+/// Total floats per vertex across both joint and weight skinning streams (16).
+pub(crate) const SKIN_VERTEX_ATTRIBUTE_FLOATS: usize = MAX_INFLUENCES * 2;
+
+const _: () = assert!(MAX_INFLUENCES == SKINNED_MAX_INFLUENCES);
+const _: () = assert!(SKIN_ATTRIBUTE_BLOCKS == 2);
+const _: () = assert!(MAX_INFLUENCES == SKIN_ATTRIBUTE_BLOCK_FLOATS * SKIN_ATTRIBUTE_BLOCKS);
+
+/// Flat per-vertex skinning attributes split into the two legacy `vec4` blocks.
+///
+/// Each stream is tightly packed (`vertex_count * 4` `f32` values) for
+/// `glVertexAttribPointer(..., 4, GL_FLOAT, 0, 0, stream)`. Unused influence
+/// slots carry joint `0.0` and weight `0.0`, so legacy four-influence data
+/// uploads a zero-filled second block that contributes nothing in the shader.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PackedSkinAttributes {
+    pub joints0: Vec<f32>,
+    pub weights0: Vec<f32>,
+    pub joints1: Vec<f32>,
+    pub weights1: Vec<f32>,
+}
+
+/// Pack canonical [`SkinWeights`] into the four GPU attribute streams.
+///
+/// Deterministic and bounded to `weights.len() * 4` floats per stream. This
+/// runs only on upload/update paths, never in the draw hot path.
+pub(crate) fn pack_skin_attributes(weights: &[SkinWeights]) -> PackedSkinAttributes {
+    let capacity = weights.len().saturating_mul(SKIN_ATTRIBUTE_BLOCK_FLOATS);
+    let mut packed = PackedSkinAttributes {
+        joints0: Vec::with_capacity(capacity),
+        weights0: Vec::with_capacity(capacity),
+        joints1: Vec::with_capacity(capacity),
+        weights1: Vec::with_capacity(capacity),
+    };
+    for entry in weights {
+        for (&joint, &weight) in entry
+            .joints
+            .iter()
+            .take(LEGACY_INFLUENCES)
+            .zip(entry.weights.iter().take(LEGACY_INFLUENCES))
+        {
+            packed
+                .joints0
+                .push(if weight > 0.0 { f32::from(joint) } else { 0.0 });
+            packed.weights0.push(weight);
+        }
+        for (&joint, &weight) in entry
+            .joints
+            .iter()
+            .skip(LEGACY_INFLUENCES)
+            .zip(entry.weights.iter().skip(LEGACY_INFLUENCES))
+        {
+            packed
+                .joints1
+                .push(if weight > 0.0 { f32::from(joint) } else { 0.0 });
+            packed.weights1.push(weight);
+        }
+    }
+    packed
+}
+
 /// Validate the inputs of [`Renderer::upload_skinned_mesh`] before any backend state changes.
 ///
 /// The mesh must be non-empty with in-range indices, carry one finite normal per vertex
 /// (required by the lit skinned standard material), and have one canonical
 /// [`SkinWeights`] entry per vertex that passes [`SkinWeights::validate`] against
-/// [`SKINNED_MAX_JOINTS`]. Positions and UVs must be finite. Palette compatibility
-/// (joint count and maximum used joint) is checked at draw time because it depends on the
-/// palette resource bound to [`DrawCommand::DrawSkinned`].
+/// [`SKINNED_MAX_JOINTS`] (up to [`MAX_INFLUENCES`] = 8 influences per vertex).
+/// Positions and UVs must be finite. Palette compatibility (joint count and
+/// maximum used joint across both influence blocks) is checked at draw time
+/// because it depends on the palette resource bound to [`DrawCommand::DrawSkinned`].
 pub(crate) fn validate_skinned_mesh(
     mesh: &MeshAsset,
     weights: &[SkinWeights],
@@ -540,10 +611,12 @@ pub(crate) fn motor_to_palette_matrix(motor: &Motor, index: usize) -> Result<Mat
 /// Validate a palette slice for [`Renderer::upload_skinned_palette`] and
 /// [`Renderer::update_skinned_palette`].
 ///
-/// The palette must contain between 1 and [`SKINNED_MAX_JOINTS`] finite unit motors whose
-/// GPU-boundary `Motor::to_matrix` conversion stays finite. The 64-joint bound is the
-/// initial GLSL 120 uniform-array limit with typed rejection; larger rigs require the UBO
-/// or texture palette extension.
+/// The palette must contain between 1 and [`SKINNED_MAX_JOINTS`] (64) finite unit motors
+/// whose GPU-boundary `Motor::to_matrix` conversion stays finite. The 64-joint bound is
+/// the GLSL 120/330 uniform-array limit with typed rejection while the CPU skeleton keeps
+/// `skeleton::MAX_JOINTS` = 256; larger rigs require the UBO/texture palette extension.
+/// Influence count ([`MAX_INFLUENCES`] = 8, two `vec4` blocks) is independent of the
+/// joint palette size.
 pub(crate) fn validate_skinned_palette(palette: &[Motor]) -> Result<(), String> {
     if palette.is_empty() || palette.len() > SKINNED_MAX_JOINTS {
         return Err(format!(
@@ -2238,8 +2311,8 @@ mod tests {
 
         let mut bad_weights_sum = weights.clone();
         bad_weights_sum[0] = SkinWeights {
-            joints: [0, 0, 0, 0],
-            weights: [0.5, 0.0, 0.0, 0.0],
+            joints: [0; 8],
+            weights: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert!(validate_skinned_mesh(&mesh, &bad_weights_sum)
             .unwrap_err()
@@ -2266,6 +2339,77 @@ mod tests {
             assert_eq!(matrix[index], translated.to_matrix().unwrap()[index]);
         }
         assert_eq!([matrix[12], matrix[13], matrix[14]], [1.0, -2.0, 3.5]);
+    }
+
+    #[test]
+    fn skin_attribute_packing_splits_eight_influences_and_zeroes_legacy_block() {
+        assert_eq!(SKIN_ATTRIBUTE_BLOCKS, 2);
+        assert_eq!(SKIN_VERTEX_ATTRIBUTE_FLOATS, 16);
+        let eight = SkinWeights::canonicalize(&[
+            (0, 1.0),
+            (1, 2.0),
+            (2, 3.0),
+            (3, 4.0),
+            (4, 5.0),
+            (5, 6.0),
+            (6, 7.0),
+            (7, 8.0),
+        ])
+        .unwrap();
+        let legacy = SkinWeights::canonicalize(&[(2, 0.5), (5, 0.5)]).unwrap();
+        let packed = pack_skin_attributes(&[eight, legacy]);
+        assert_eq!(packed.joints0.len(), 8);
+        assert_eq!(packed.weights0.len(), 8);
+        assert_eq!(packed.joints1.len(), 8);
+        assert_eq!(packed.weights1.len(), 8);
+        // Eight-influence vertex: joints sorted by descending weight 7..0.
+        assert_eq!(
+            &packed.joints0[0..4],
+            &[7.0, 6.0, 5.0, 4.0],
+            "first block joints"
+        );
+        assert_eq!(
+            &packed.joints1[0..4],
+            &[3.0, 2.0, 1.0, 0.0],
+            "second block joints"
+        );
+        assert_eq!(&packed.weights0[0..4], &eight.weights[0..4]);
+        assert_eq!(&packed.weights1[0..4], &eight.weights[4..8]);
+        // Legacy four-influence vertex keeps the first block and zeroes the second.
+        assert_eq!(&packed.joints0[4..8], &[2.0, 5.0, 0.0, 0.0]);
+        assert_eq!(&packed.weights0[4..8], &[0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(&packed.joints1[4..8], &[0.0; 4]);
+        assert_eq!(&packed.weights1[4..8], &[0.0; 4]);
+    }
+
+    #[test]
+    fn skinned_validation_covers_second_influence_block_and_palette_boundary() {
+        let mesh = skinned_test_mesh(true);
+        let eight = SkinWeights::canonicalize(&[
+            (0, 1.0),
+            (1, 2.0),
+            (2, 3.0),
+            (3, 4.0),
+            (4, 5.0),
+            (5, 6.0),
+            (6, 7.0),
+            (7, 8.0),
+        ])
+        .unwrap();
+        let weights = vec![eight; 3];
+        validate_skinned_mesh(&mesh, &weights).unwrap();
+        assert_eq!(skinned_max_joint_used(&weights), 7);
+        // Joint 63 is the largest index accepted by the 64-joint GPU palette;
+        // joint 64 is rejected with a typed validation message.
+        let mut edge = weights.clone();
+        edge[1] = SkinWeights::rigid(63);
+        validate_skinned_mesh(&mesh, &edge).unwrap();
+        assert_eq!(skinned_max_joint_used(&edge), 63);
+        let mut over = weights;
+        over[2] = SkinWeights::rigid(64);
+        assert!(validate_skinned_mesh(&mesh, &over)
+            .unwrap_err()
+            .contains("vertex 2"));
     }
 
     #[test]

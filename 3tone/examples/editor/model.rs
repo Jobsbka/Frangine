@@ -59,6 +59,7 @@ use crate::session::{
     self, CommitResult, DiscoveredHost, LeaseStart, OwnHistoryOutcome, SceneSyncReason,
     SessionArgs, SessionError, SessionLaunch, SessionNotice, SessionPanelState, SessionState,
 };
+use crate::story::StoryWorkspaceState;
 use crate::viewport::{
     self, Bounds3, GizmoAxis, GizmoFrame, LocalBoundsKey, LocalModuleInfo, ViewProjector,
 };
@@ -777,6 +778,8 @@ pub enum Panel {
     Location,
     /// Rigging panel: skeleton hierarchy, skin weights and skinning preview.
     Rigging,
+    /// Story/scenario workspace panel.
+    Story,
     /// Scene hierarchy / outliner list.
     Outliner,
     /// Combined timeline/log view for the bottom dock.
@@ -785,7 +788,7 @@ pub enum Panel {
 
 impl Panel {
     /// Panel order used by digit shortcuts 1..6, F6/F7 and the view menu.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Viewport,
         Self::NodeGraph,
         Self::Inspector,
@@ -794,6 +797,7 @@ impl Panel {
         Self::Profiler,
         Self::Location,
         Self::Rigging,
+        Self::Story,
         Self::Outliner,
         Self::TimelineLog,
     ];
@@ -824,6 +828,7 @@ impl Panel {
             Self::Profiler => "editor.profiler",
             Self::Location => "editor.location",
             Self::Rigging => "editor.rigging",
+            Self::Story => "editor.story",
             Self::Outliner => "editor.outliner",
             Self::TimelineLog => "editor.timeline_log",
         }
@@ -842,6 +847,7 @@ impl Panel {
             Self::Profiler => s.panel_profiler,
             Self::Location => s.panel_location,
             Self::Rigging => s.panel_rigging,
+            Self::Story => s.panel_story,
             Self::Outliner => s.panel_outliner,
             Self::TimelineLog => s.panel_timeline_log,
         }
@@ -860,6 +866,7 @@ impl Panel {
             Self::Profiler => s.toggle_profiler,
             Self::Location => s.toggle_location,
             Self::Rigging => s.toggle_rigging,
+            Self::Story => s.toggle_story,
             Self::Outliner => s.toggle_outliner,
             Self::TimelineLog => s.toggle_timeline_log,
         }
@@ -872,7 +879,8 @@ impl Panel {
             Self::NodeGraph => Workspace::Nodes,
             Self::Location => Workspace::Location,
             Self::Rigging => Workspace::Rigging,
-            Self::Viewport
+            Self::Story
+            | Self::Viewport
             | Self::Inspector
             | Self::Console
             | Self::Content
@@ -1447,12 +1455,16 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
         let timeline = Panel::TimelineLog.id();
         let location = Panel::Location.id();
         let rigging = Panel::Rigging.id();
+        let story = Panel::Story.id();
         match workspace {
             Workspace::World => {
                 layout.open_panel(outliner)?;
                 layout.split_leaf(outliner, SplitDir::Vertical, 0.76, content)?;
                 layout.split_leaf(outliner, SplitDir::Horizontal, 0.18, viewport)?;
                 layout.split_leaf(viewport, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.focus_panel(inspector)?;
+                layout.open_panel(story)?;
+                layout.focus_panel(inspector)?;
                 layout.focus_panel(content)?;
                 layout.open_panel(console)?;
                 layout.open_panel(profiler)?;
@@ -3035,6 +3047,8 @@ pub struct EditorModel {
     pub content: ContentBrowser,
     /// Environment kit / native location editor state.
     pub location: LocationState,
+    /// Story/scenario workspace state (OGON `scripts/story.scenario.ogon`).
+    pub story: StoryWorkspaceState,
     /// Active LAN location collaboration session, if any.
     pub session: Option<SessionState>,
     /// Session modal and LAN discovery listener state.
@@ -3137,6 +3151,7 @@ impl EditorModel {
             },
             content: ContentBrowser::new(),
             location: LocationState::new(location_path),
+            story: StoryWorkspaceState::new(&project_dir),
             session: None,
             session_panel: SessionPanelState::new(),
             session_preferred_name: None,
@@ -6899,6 +6914,8 @@ impl EditorModel {
         self.graph_interaction = GraphInteraction::None;
         self.last_auto_error = None;
         self.location = LocationState::new(self.location_path());
+        self.story.reset_default();
+        self.story.set_project_dir(&self.project_dir);
         self.rigging = RiggingState::new();
         self.rig_preview = None;
         self.console.clear();
@@ -8124,6 +8141,83 @@ impl EditorModel {
         consumed
     }
 
+    fn edit_story_text(
+        query: &mut String,
+        snapshot: &threetone::input::InputSnapshot,
+    ) -> (bool, bool, bool) {
+        let mut consumed = false;
+        let mut escape = false;
+        let mut enter = false;
+        for code in &snapshot.keys_pressed {
+            match *code {
+                256 => {
+                    escape = true;
+                    consumed = true;
+                }
+                257 => {
+                    enter = true;
+                    consumed = true;
+                }
+                259 => {
+                    query.pop();
+                    consumed = true;
+                }
+                32 => {
+                    if query.chars().count() < 96 {
+                        query.push(' ');
+                    }
+                    consumed = true;
+                }
+                45 | 46 | 95 => {
+                    if query.chars().count() < 96 {
+                        if let Some(ch) = char::from_u32(*code as u32) {
+                            query.push(ch);
+                        }
+                    }
+                    consumed = true;
+                }
+                48..=57 | 65..=90 => {
+                    if query.chars().count() < 96 {
+                        let ch = char::from_u32(*code as u32).unwrap_or('a');
+                        let out = if (65..=90).contains(code) {
+                            ch.to_ascii_lowercase()
+                        } else {
+                            ch
+                        };
+                        query.push(out);
+                    }
+                    consumed = true;
+                }
+                _ => {}
+            }
+        }
+        (consumed, escape, enter)
+    }
+
+    fn handle_story_edit_keys(&mut self, snapshot: &threetone::input::InputSnapshot) -> bool {
+        if self.story.edit_field.is_none() {
+            return false;
+        }
+        let (consumed, escape, enter) =
+            Self::edit_story_text(&mut self.story.edit_buffer, snapshot);
+        if escape {
+            self.story.cancel_edit();
+            self.status = "Редактирование сценария отменено".to_string();
+        } else if enter {
+            match self.story.apply_edit() {
+                Ok(()) => {
+                    self.status = "Поле сценария обновлено".to_string();
+                }
+                Err(error) => {
+                    self.story.last_error = Some(error.clone());
+                    self.status = "Ошибка редактирования сценария".to_string();
+                    self.log_error(error);
+                }
+            }
+        }
+        consumed
+    }
+
     /// Handle keyboard shortcuts from an input snapshot.
     pub fn handle_shortcuts(&mut self, snapshot: &threetone::input::InputSnapshot) {
         let ctrl = snapshot
@@ -8183,6 +8277,9 @@ impl EditorModel {
             return;
         }
         if self.handle_outliner_search_keys(snapshot) {
+            return;
+        }
+        if self.handle_story_edit_keys(snapshot) {
             return;
         }
         if !ctrl && self.viewport_drag.is_none() {
@@ -9453,12 +9550,14 @@ impl EditorModel {
 
     fn persist_project_bundle_to(&self, dir: &Path) -> Result<(), String> {
         let lang = self.lang;
-        // Validate and serialize both OGON documents before any filesystem mutation.
+        // Validate and serialize OGON documents before any filesystem mutation.
         self.project_ogon_string()?;
         let location_text = self.location_scene_ogon_text()?;
+        let story_text = crate::story::serialize_story_ogon(&self.story.document)?;
         create_project_directories(dir, lang)?;
         let project_path = dir.join(PROJECT_MANIFEST_NAME);
         let location_path = dir.join(PROJECT_LOCATION_RELATIVE);
+        let story_path = crate::story::story_path(dir);
         let location_parent = location_path
             .parent()
             .ok_or_else(|| lang::msg_project_dir_invalid(lang, &dir.display().to_string()))?;
@@ -9470,6 +9569,9 @@ impl EditorModel {
             )
         })?;
         let previous_manifest = fs::read(&project_path).ok();
+        let previous_story = fs::read(&story_path).ok();
+        // Save story atomically (independent OGON file in scripts/).
+        crate::story::write_atomic(&story_path, &story_text)?;
         self.save_to_path(&project_path)?;
         if let Err(error) =
             write_project_file_atomic(&location_path, &location_text).map_err(|error| {
@@ -9494,6 +9596,15 @@ impl EditorModel {
                         &restore_error.to_string()
                     )
                 ));
+            }
+            // restore story best-effort
+            match previous_story {
+                Some(previous) => {
+                    let _ = fs::write(&story_path, previous);
+                }
+                None => {
+                    let _ = fs::remove_file(&story_path);
+                }
             }
             return Err(error);
         }
@@ -9629,7 +9740,25 @@ impl EditorModel {
         } else {
             None
         };
-        // Manifest parsing/validation is transactional; location was already
+        let story_path = crate::story::story_path(&dir);
+        let loaded_story = if story_path.exists() {
+            if !story_path.is_file() {
+                return Err(format!(
+                    "Путь сценария не является файлом: '{}'",
+                    story_path.display()
+                ));
+            }
+            let story_text = fs::read_to_string(&story_path).map_err(|error| {
+                format!(
+                    "Не удалось прочитать сценарий '{}': {error}",
+                    story_path.display()
+                )
+            })?;
+            Some(crate::story::parse_story_ogon(&story_text, &story_path)?)
+        } else {
+            None
+        };
+        // Manifest parsing/validation is transactional; location/story were already
         // validated above so no partial state is possible.
         self.load_from_path(&manifest_path)?;
         self.project_dir.clone_from(&dir);
@@ -9652,6 +9781,20 @@ impl EditorModel {
             location.last_ok = true;
         }
         self.location = location;
+        if let Some(document) = loaded_story {
+            self.story.document = document;
+            self.story.path = crate::story::story_path(&self.project_dir);
+            self.story.clamp_selection();
+            self.story.dirty = false;
+            self.story.last_error = None;
+            self.story.last_status = format!("Сценарий загружен: {}", self.story.path.display());
+            self.story.preview = crate::story::StoryPreviewState::default();
+            self.story.preview_runtime = None;
+        } else {
+            self.story.reset_default();
+            self.story.set_project_dir(&self.project_dir);
+            self.story.last_status = "Файл сценария не найден, создан новый документ".to_string();
+        }
         self.dirty = false;
         self.record_recent_project(&dir);
         let path_text = self.project_path().display().to_string();

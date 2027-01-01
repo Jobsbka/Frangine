@@ -31,6 +31,10 @@ pub const FONT_CANDIDATES: [&str; 9] = [
 
 const TEXT_ATLAS_MAX_WIDTH: u32 = 1024;
 const MAX_CACHED_ENTRIES: usize = 768;
+/// Glyph atlases are rasterized at 2x physical resolution and minified with
+/// linear filtering. This keeps small UI text crisp and legible without
+/// relying on font hinting (the dependency-free rasterizer has none).
+const TEXT_RASTER_SCALE: f32 = 2.0;
 /// Startup message returned by [`TextPainter::load_best`]: fallback font label.
 pub const FONT_FALLBACK_LABEL: &str = "встроенный пиксельный шрифт 5x7";
 const FONT_FALLBACK_LABEL_EN: &str = "built-in 5x7 pixel font";
@@ -258,12 +262,18 @@ impl TextPainter {
             text,
             font_size: size,
             max_width: None,
-            dpi_scale: ppp,
+            dpi_scale: ppp * TEXT_RASTER_SCALE,
             color,
             atlas_max_width: TEXT_ATLAS_MAX_WIDTH,
         };
-        let shaped = shape_text(font, &request)
+        let mut shaped = shape_text(font, &request)
             .map_err(|error| lang::err_text_shaping(lang, &error.to_string()))?;
+        // Small unhinted glyphs have very thin coverage; a mild gamma boost
+        // thickens anti-aliased strokes so 12-14 px text stays readable.
+        for pixel in shaped.atlas.texture.rgba8.chunks_exact_mut(4) {
+            let alpha = f32::from(pixel[3]) / 255.0;
+            pixel[3] = (alpha.powf(0.72) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
         let texture = TextureAsset::new(
             shaped.atlas.width,
             shaped.atlas.height,
@@ -324,6 +334,10 @@ impl TextPainter {
         if text.is_empty() {
             return Ok((0.0, size.max(0.0)));
         }
+        // Snap the text origin to the physical pixel grid so linear-filtered
+        // glyph atlases sample on texel centers instead of blurring/smearing.
+        let x = (x * ppp).round() / ppp;
+        let y = (y * ppp).round() / ppp;
         if self.font.is_none() {
             return fallback_draw(lang, list, text, x, y, size, color, ppp);
         }

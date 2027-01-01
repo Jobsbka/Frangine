@@ -54,10 +54,17 @@ use crate::skeleton::{Pose, SkeletonAsset, SkeletonError, MAX_JOINTS};
 
 /// Maximum number of joint influences stored per vertex.
 ///
-/// `SkinWeights` keeps the top four influences after canonicalisation. A
-/// future expansion to eight influences would require a new asset/GPU format,
-/// so the limit is fixed in the public API.
-pub const MAX_INFLUENCES: usize = 4;
+/// `SkinWeights` keeps the top eight influences after canonicalisation. The
+/// layout is two compatible four-influence blocks (`joints[0..4]`/`weights[0..4]`
+/// and `joints[4..8]`/`weights[4..8]`): four-influence data is represented with
+/// zero weights in the second block, so legacy four-influence assets, FBX
+/// clusters, and vertices remain valid and render identically when the shader
+/// receives zeroed second-block attributes.
+pub const MAX_INFLUENCES: usize = 8;
+
+/// Width of the legacy four-influence block used by older assets and GPU
+/// attribute layouts (`a_joints`/`a_weights` without the `2` suffix).
+pub const LEGACY_INFLUENCES: usize = 4;
 
 /// Maximum number of raw `(joint, weight)` influences accepted by
 /// [`SkinWeights::canonicalize`] and [`SkinWeights::from_influences`].
@@ -228,10 +235,11 @@ impl From<SkeletonError> for SkinningError {
     }
 }
 
-/// Canonical per-vertex skinning weights for up to four joint influences.
+/// Canonical per-vertex skinning weights for up to eight joint influences.
 ///
 /// Slots are ordered by descending weight, breaking exact ties by ascending
-/// joint index. Unused slots carry `weight = 0.0` and `joint = 0`. Values
+/// joint index. Unused slots carry `weight = 0.0` and `joint = 0`. Legacy
+/// four-influence data maps to slots `0..4` with zeroed slots `4..8`. Values
 /// produced by [`SkinWeights::canonicalize`] or [`SkinWeights::rigid`] satisfy
 /// the validation contract of [`SkinWeights::validate`]. The fields are public
 /// for GPU upload and serialization boundaries; manually constructed values
@@ -334,9 +342,49 @@ impl SkinWeights {
     #[must_use]
     pub const fn rigid(joint: u16) -> Self {
         Self {
-            joints: [joint, 0, 0, 0],
-            weights: [1.0, 0.0, 0.0, 0.0],
+            joints: [joint, 0, 0, 0, 0, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         }
+    }
+
+    /// Build weights from a legacy four-influence slot pair.
+    ///
+    /// Slots `0..4` are copied verbatim and slots `4..8` are filled with
+    /// `joint = 0`, `weight = 0.0`. The result is not canonicalised or
+    /// validated; callers must validate it before skinning, exactly like a
+    /// manually constructed [`SkinWeights`].
+    #[must_use]
+    pub const fn from_legacy4(
+        joints: [u16; LEGACY_INFLUENCES],
+        weights: [f32; LEGACY_INFLUENCES],
+    ) -> Self {
+        Self {
+            joints: [joints[0], joints[1], joints[2], joints[3], 0, 0, 0, 0],
+            weights: [
+                weights[0], weights[1], weights[2], weights[3], 0.0, 0.0, 0.0, 0.0,
+            ],
+        }
+    }
+
+    /// Return `true` when any slot in the second four-influence block is
+    /// non-zero (a positive weight or a non-zero joint index).
+    ///
+    /// Serializers use this to emit the legacy four-slot representation for
+    /// four-influence data and the eight-slot representation only when the
+    /// second block is actually used.
+    #[must_use]
+    pub fn uses_second_block(&self) -> bool {
+        self.joints
+            .iter()
+            .zip(self.weights.iter())
+            .skip(LEGACY_INFLUENCES)
+            .any(|(&joint, &weight)| joint != 0 || weight != 0.0)
+    }
+
+    /// Number of slots with a strictly positive weight.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.weights.iter().filter(|weight| **weight > 0.0).count()
     }
 
     /// Validate canonical weight invariants against a palette size.
@@ -1641,6 +1689,23 @@ mod tests {
         SkeletonAsset::from_rest_pose(joints).unwrap()
     }
 
+    fn eight_joint_identity_skeleton() -> SkeletonAsset {
+        let joints = (0..MAX_INFLUENCES)
+            .map(|index| {
+                rest_joint(
+                    &format!("j{index}"),
+                    if index == 0 {
+                        None
+                    } else {
+                        Some((index - 1) as u16)
+                    },
+                    Motor::identity(),
+                )
+            })
+            .collect();
+        SkeletonAsset::from_rest_pose(joints).unwrap()
+    }
+
     fn sample_skeleton() -> SkeletonAsset {
         SkeletonAsset::from_rest_pose(vec![
             rest_joint(
@@ -1723,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_selects_top_four_and_normalises() {
+    fn canonicalize_selects_top_eight_and_preserves_four_influence_compat() {
         let weights = SkinWeights::canonicalize(&[
             (0, 0.05),
             (1, 0.25),
@@ -1733,16 +1798,70 @@ mod tests {
             (5, 0.10),
         ])
         .unwrap();
-        assert_eq!(weights.joints, [4, 1, 2, 3]);
-        assert_close(weights.weights[0], 0.30 / 0.85, 1.0e-6);
-        assert_close(weights.weights[1], 0.25 / 0.85, 1.0e-6);
-        assert_close(weights.weights[2], 0.20 / 0.85, 1.0e-6);
-        assert_close(weights.weights[3], 0.10 / 0.85, 1.0e-6);
+        assert_eq!(weights.joints[..6], [4, 1, 2, 3, 5, 0]);
+        assert_eq!(weights.joints[6..], [0, 0]);
+        assert_close(weights.weights[0], 0.30, 1.0e-6);
+        assert_close(weights.weights[1], 0.25, 1.0e-6);
+        assert_close(weights.weights[2], 0.20, 1.0e-6);
+        assert_close(weights.weights[3], 0.10, 1.0e-6);
+        assert_close(weights.weights[5], 0.05, 1.0e-6);
         assert_close(weights.sum(), 1.0, 1.0e-6);
         assert!(!weights.is_empty());
+        assert_eq!(weights.active_count(), 6);
+        assert!(weights.uses_second_block());
         assert_eq!(
-            SkinWeights::from_influences(&[(4, 0.3), (1, 0.25), (2, 0.2), (3, 0.1), (5, 0.1)]),
+            SkinWeights::from_influences(&[
+                (4, 0.3),
+                (1, 0.25),
+                (2, 0.2),
+                (3, 0.1),
+                (5, 0.1),
+                (0, 0.05)
+            ]),
             Ok(weights)
+        );
+
+        // Ten raw influences are truncated to the top eight after sorting.
+        let ten = SkinWeights::canonicalize(&[
+            (0, 0.05),
+            (1, 0.15),
+            (2, 0.25),
+            (3, 0.35),
+            (4, 0.02),
+            (5, 0.03),
+            (6, 0.04),
+            (7, 0.01),
+            (8, 0.05),
+            (9, 0.05),
+        ])
+        .unwrap();
+        assert_eq!(ten.joints, [3, 2, 1, 0, 8, 9, 6, 5]);
+        assert_eq!(ten.active_count(), MAX_INFLUENCES);
+        assert_close(ten.sum(), 1.0, 1.0e-6);
+
+        // Legacy four-influence data is identical to its historical canonical
+        // result and leaves the second block zeroed.
+        let legacy =
+            SkinWeights::canonicalize(&[(4, 0.30), (1, 0.25), (2, 0.20), (3, 0.10)]).unwrap();
+        assert_eq!(legacy.joints[..4], [4, 1, 2, 3]);
+        assert_eq!(legacy.joints[4..], [0, 0, 0, 0]);
+        assert_close(legacy.weights[0], 0.30 / 0.85, 1.0e-6);
+        assert_close(legacy.weights[1], 0.25 / 0.85, 1.0e-6);
+        assert_close(legacy.weights[2], 0.20 / 0.85, 1.0e-6);
+        assert_close(legacy.weights[3], 0.10 / 0.85, 1.0e-6);
+        assert_eq!(legacy.weights[4..], [0.0, 0.0, 0.0, 0.0]);
+        assert!(!legacy.uses_second_block());
+        assert_eq!(
+            legacy,
+            SkinWeights::from_legacy4(
+                [4, 1, 2, 3],
+                [
+                    legacy.weights[0],
+                    legacy.weights[1],
+                    legacy.weights[2],
+                    legacy.weights[3],
+                ]
+            )
         );
     }
 
@@ -1753,10 +1872,13 @@ mod tests {
         let reverse =
             SkinWeights::canonicalize(&[(1, 0.25), (4, 0.25), (2, 0.25), (5, 0.25)]).unwrap();
         assert_eq!(forward, reverse);
-        assert_eq!(forward.joints, [1, 2, 4, 5]);
-        for weight in forward.weights {
-            assert_close(weight, 0.25, 1.0e-6);
+        assert_eq!(forward.joints[..4], [1, 2, 4, 5]);
+        assert_eq!(forward.joints[4..], [0, 0, 0, 0]);
+        for weight in &forward.weights[..4] {
+            assert_close(*weight, 0.25, 1.0e-6);
         }
+        assert_eq!(forward.weights[4..], [0.0, 0.0, 0.0, 0.0]);
+        assert!(!forward.uses_second_block());
     }
 
     #[test]
@@ -1770,13 +1892,13 @@ mod tests {
             (7, 0.5),
         ])
         .unwrap();
-        assert_eq!(weights.joints, [2, 7, 0, 0]);
+        assert_eq!(weights.joints, [2, 7, 0, 0, 0, 0, 0, 0]);
         assert_close(weights.weights[0], 0.5, 1.0e-6);
         assert_close(weights.weights[1], 0.5, 1.0e-6);
-        assert_eq!(weights.weights[2], 0.0);
-        assert_eq!(weights.weights[3], 0.0);
-        assert_eq!(weights.joints[2], 0);
-        assert_eq!(weights.joints[3], 0);
+        for slot in 2..MAX_INFLUENCES {
+            assert_eq!(weights.weights[slot], 0.0);
+            assert_eq!(weights.joints[slot], 0);
+        }
 
         let tiny_only = SkinWeights::canonicalize(&[(1, EPSILON * 0.5)]);
         assert_eq!(
@@ -1809,8 +1931,8 @@ mod tests {
     #[test]
     fn weights_validate_rigid_sum_and_range_checks() {
         let rigid = SkinWeights::rigid(2);
-        assert_eq!(rigid.joints, [2, 0, 0, 0]);
-        assert_eq!(rigid.weights, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(rigid.joints, [2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(rigid.weights, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(rigid.validate(3), Ok(()));
         assert_eq!(rigid.sum(), 1.0);
         assert!(!rigid.is_empty());
@@ -1827,32 +1949,32 @@ mod tests {
         assert_eq!(zero_slot_joint.validate(3), Ok(()));
 
         let bad_sum = SkinWeights {
-            joints: [0, 1, 0, 0],
-            weights: [0.5, 0.25, 0.0, 0.0],
+            joints: [0, 1, 0, 0, 0, 0, 0, 0],
+            weights: [0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(
             bad_sum.validate(2),
             Err(SkinningError::InvalidWeight { vertex: 0 })
         );
         let nan = SkinWeights {
-            joints: [0, 0, 0, 0],
-            weights: [f32::NAN, 0.0, 0.0, 0.0],
+            joints: [0; 8],
+            weights: [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(
             nan.validate(2),
             Err(SkinningError::InvalidWeight { vertex: 0 })
         );
         let negative = SkinWeights {
-            joints: [0, 0, 0, 0],
-            weights: [-0.1, 1.1, 0.0, 0.0],
+            joints: [0; 8],
+            weights: [-0.1, 1.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(
             negative.validate(2),
             Err(SkinningError::InvalidWeight { vertex: 0 })
         );
         let empty = SkinWeights {
-            joints: [0; 4],
-            weights: [0.0; 4],
+            joints: [0; 8],
+            weights: [0.0; 8],
         };
         assert!(empty.is_empty());
         assert_eq!(
@@ -2429,8 +2551,8 @@ mod tests {
 
         let mut bad_weight = good_weights;
         bad_weight[1] = SkinWeights {
-            joints: [0, 1, 0, 0],
-            weights: [0.5, f32::NAN, 0.0, 0.0],
+            joints: [0, 1, 0, 0, 0, 0, 0, 0],
+            weights: [0.5, f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(
             instance.skin(&mesh, &bad_weight, SkinningMode::Lbs),
@@ -2440,8 +2562,8 @@ mod tests {
 
         let mut degenerate = good_weights;
         degenerate[0] = SkinWeights {
-            joints: [0; 4],
-            weights: [0.0; 4],
+            joints: [0; 8],
+            weights: [0.0; 8],
         };
         assert_eq!(
             instance.skin(&mesh, &degenerate, SkinningMode::Lbs),
@@ -2614,7 +2736,8 @@ mod tests {
             Some(SkeletonError::LengthMismatch.to_string())
         );
         assert_eq!(SkinningMode::default(), SkinningMode::Lbs);
-        assert_eq!(MAX_INFLUENCES, 4);
+        assert_eq!(MAX_INFLUENCES, 8);
+        assert_eq!(LEGACY_INFLUENCES, 4);
     }
 
     #[test]
@@ -2704,7 +2827,7 @@ mod tests {
         );
         let at_limit = vec![(3u16, 1.0f32); MAX_RAW_INFLUENCES];
         let merged = SkinWeights::canonicalize(&at_limit).unwrap();
-        assert_eq!(merged.joints, [3, 0, 0, 0]);
+        assert_eq!(merged.joints, [3, 0, 0, 0, 0, 0, 0, 0]);
         assert_close(merged.weights[0], 1.0, 1.0e-6);
         assert_eq!(merged.weights[1], 0.0);
 
@@ -2713,13 +2836,13 @@ mod tests {
             mixed.push(((index % 300) as u16, 1.0f32));
         }
         let canonical = SkinWeights::canonicalize(&mixed).unwrap();
-        assert_eq!(canonical.joints, [0, 1, 2, 3]);
+        assert_eq!(canonical.joints, [0, 1, 2, 3, 4, 5, 6, 7]);
         for weight in canonical.weights {
-            assert_close(weight, 0.25, 1.0e-6);
+            assert_close(weight, 0.125, 1.0e-6);
         }
 
         let huge = SkinWeights::canonicalize(&[(0, f32::MAX), (1, f32::MAX)]).unwrap();
-        assert_eq!(huge.joints, [0, 1, 0, 0]);
+        assert_eq!(huge.joints, [0, 1, 0, 0, 0, 0, 0, 0]);
         assert_close(huge.weights[0], 0.5, 1.0e-6);
         assert_close(huge.weights[1], 0.5, 1.0e-6);
         assert_close(huge.sum(), 1.0, 1.0e-6);
@@ -2885,8 +3008,8 @@ mod tests {
     fn zero_weight_slots_are_skipped_and_all_zero_weights_rejected() {
         let palette = [translation(1.0, 0.0, 0.0), translation(0.0, 2.0, 0.0)];
         let weights = SkinWeights {
-            joints: [0, 1, 0, 0],
-            weights: [0.0, 1.0, 0.0, 0.0],
+            joints: [0, 1, 0, 0, 0, 0, 0, 0],
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(weights.validate(2), Ok(()));
         for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {
@@ -2904,8 +3027,8 @@ mod tests {
             assert_point_close(result.tangent.unwrap(), [1.0, 0.0, 0.0], TOL);
         }
         let all_zero = SkinWeights {
-            joints: [0; 4],
-            weights: [0.0; 4],
+            joints: [0; 8],
+            weights: [0.0; 8],
         };
         for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {
             assert_eq!(
@@ -2914,8 +3037,8 @@ mod tests {
             );
         }
         let negative_zero = SkinWeights {
-            joints: [0, 1, 0, 0],
-            weights: [-0.0, 1.0, 0.0, 0.0],
+            joints: [0, 1, 0, 0, 0, 0, 0, 0],
+            weights: [-0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(negative_zero.validate(2), Ok(()));
         let result = skin_vertex(
@@ -3006,34 +3129,34 @@ mod tests {
     #[test]
     fn weight_validation_tolerance_boundaries() {
         let just_inside = SkinWeights {
-            joints: [0, 1, 0, 0],
-            weights: [1.000_05, 0.0, 0.0, 0.0],
+            joints: [0, 1, 0, 0, 0, 0, 0, 0],
+            weights: [1.000_05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(just_inside.validate(2), Ok(()));
         let just_outside = SkinWeights {
-            joints: [0, 1, 0, 0],
-            weights: [1.000_2, 0.0, 0.0, 0.0],
+            joints: [0, 1, 0, 0, 0, 0, 0, 0],
+            weights: [1.000_2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(
             just_outside.validate(2),
             Err(SkinningError::InvalidWeight { vertex: 0 })
         );
         let canonical_ok = SkinWeights {
-            joints: [1, 0, 0, 0],
-            weights: [0.5, 0.5, 0.0, 0.0],
+            joints: [1, 0, 0, 0, 0, 0, 0, 0],
+            weights: [0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(canonical_ok.validate(2), Ok(()));
         let tiny_positive = SkinWeights {
-            joints: [0, 0, 0, 0],
-            weights: [EPSILON, 0.0, 0.0, 0.0],
+            joints: [0; 8],
+            weights: [EPSILON, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(
             tiny_positive.validate(1),
             Err(SkinningError::DegenerateWeights { vertex: 0 })
         );
         let out_of_range_zero_weight = SkinWeights {
-            joints: [0, u16::MAX, 0, 0],
-            weights: [1.0, 0.0, 0.0, 0.0],
+            joints: [0, u16::MAX, 0, 0, 0, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         };
         assert_eq!(out_of_range_zero_weight.validate(1), Ok(()));
     }
@@ -3096,6 +3219,245 @@ mod tests {
                 pose.set_local(0, root).unwrap();
                 pose.set_local(1, mid).unwrap();
                 pose.set_local(2, end).unwrap();
+                pose.update_world(&skeleton).unwrap();
+                instance.update_palette(&skeleton, &pose).unwrap();
+                for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {
+                    instance.skin(&mesh, &weights, mode).unwrap();
+                    for vector in instance.positions().iter().chain(instance.normals().iter()) {
+                        for component in *vector {
+                            digest ^= u64::from(component.to_bits());
+                            digest = digest.wrapping_mul(0x0000_0100_0000_01B3);
+                        }
+                    }
+                }
+            }
+            digest
+        };
+        let first = run_once();
+        let second = run_once();
+        assert_eq!(first, second);
+        assert_ne!(first, 0);
+    }
+
+    fn assert_lbs_oracle(
+        actual: &[[f32; 3]],
+        positions: &[[f32; 3]],
+        weights: &[SkinWeights],
+        palette: &[Motor],
+    ) {
+        for index in 0..positions.len() {
+            let entry = weights[index];
+            let mut accumulator = [0.0_f64; 3];
+            for (&joint, &weight) in entry.joints.iter().zip(entry.weights.iter()) {
+                if weight <= 0.0 {
+                    continue;
+                }
+                let transformed = palette[joint as usize]
+                    .apply_point(positions[index])
+                    .unwrap();
+                for axis in 0..3 {
+                    accumulator[axis] += f64::from(weight) * f64::from(transformed[axis]);
+                }
+            }
+            let expected = [
+                accumulator[0] as f32,
+                accumulator[1] as f32,
+                accumulator[2] as f32,
+            ];
+            assert_point_close(actual[index], expected, TOL);
+        }
+    }
+
+    fn assert_dqs_oracle(
+        actual_positions: &[[f32; 3]],
+        actual_normals: &[[f32; 3]],
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        weights: &[SkinWeights],
+        palette: &[Motor],
+    ) {
+        for index in 0..positions.len() {
+            let entry = weights[index];
+            let mut influences = Vec::new();
+            for (&joint, &weight) in entry.joints.iter().zip(entry.weights.iter()) {
+                if weight > 0.0 {
+                    influences.push((palette[joint as usize], weight));
+                }
+            }
+            let blended = Motor::blend(&influences).unwrap();
+            let expected_position = blended.apply_point(positions[index]).unwrap();
+            assert_point_close(actual_positions[index], expected_position, TOL);
+            let expected_normal = blended.transform_direction(normals[index]).unwrap();
+            let expected_len = length(expected_normal);
+            let scaled = [
+                expected_normal[0] / expected_len,
+                expected_normal[1] / expected_len,
+                expected_normal[2] / expected_len,
+            ];
+            assert_point_close(actual_normals[index], scaled, TOL);
+        }
+    }
+
+    #[test]
+    fn eight_influence_lbs_and_dqs_match_oracles_and_four_influence_compat() {
+        let skeleton = eight_joint_identity_skeleton();
+        let worlds = [
+            transform([0.0, 0.0, 1.0], 0.35, [1.0, 0.0, 0.0]),
+            transform([0.0, 1.0, 0.0], 0.9, [0.0, 0.5, -0.25]),
+            transform([1.0, 0.0, 0.0], -0.7, [-0.25, 0.75, 0.5]),
+            transform([1.0, 1.0, 0.0], 0.4, [0.5, -1.0, 0.25]),
+            transform([0.0, 1.0, 1.0], -0.55, [0.25, 0.75, 1.0]),
+            transform([1.0, 0.0, 1.0], 0.85, [-0.5, 0.25, -0.75]),
+            transform([1.0, -1.0, 0.0], 1.1, [0.75, 1.25, 0.5]),
+            transform([0.0, 0.0, 1.0], -0.3, [-0.25, -0.5, 0.75]),
+        ];
+        let pose = pose_with_worlds(&skeleton, &worlds);
+        let positions = [[0.4, -0.6, 0.9], [-0.7, 1.1, 0.2], [1.3, 0.2, -0.8]];
+        let normals = [[0.3, 0.8, 0.519_615_2], [0.0, 0.0, 1.0], [0.6, 0.0, 0.8]];
+        let tangents = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.8, 0.6, 0.0]];
+        let mesh = mesh_with_normals(&positions, &normals);
+        let weight_sets = [
+            SkinWeights::canonicalize(&[
+                (0, 0.08),
+                (1, 0.11),
+                (2, 0.09),
+                (3, 0.13),
+                (4, 0.07),
+                (5, 0.15),
+                (6, 0.17),
+                (7, 0.20),
+            ])
+            .unwrap(),
+            SkinWeights::canonicalize(&[(0, 0.4), (1, 0.3), (2, 0.2), (3, 0.1)]).unwrap(),
+            SkinWeights::canonicalize(&[
+                (1, 0.05),
+                (2, 0.10),
+                (3, 0.15),
+                (4, 0.20),
+                (5, 0.25),
+                (6, 0.10),
+                (7, 0.10),
+                (0, 0.05),
+            ])
+            .unwrap(),
+        ];
+        assert_eq!(weight_sets[0].active_count(), MAX_INFLUENCES);
+        assert!(weight_sets[0].uses_second_block());
+        assert_eq!(weight_sets[1].active_count(), 4);
+        assert!(!weight_sets[1].uses_second_block());
+        let mut instance = SkinInstance::new(&skeleton, positions.len());
+        instance.update_palette(&skeleton, &pose).unwrap();
+        let palette = instance.palette().to_vec();
+
+        instance
+            .skin_with_tangents(&mesh, &weight_sets, &tangents, SkinningMode::Lbs)
+            .unwrap();
+        let lbs_positions = instance.positions().to_vec();
+        let lbs_normals = instance.normals().to_vec();
+        let lbs_tangents = instance.tangents().to_vec();
+        assert_lbs_oracle(&lbs_positions, &positions, &weight_sets, &palette);
+
+        instance
+            .skin_with_tangents(&mesh, &weight_sets, &tangents, SkinningMode::DualQuaternion)
+            .unwrap();
+        let dqs_positions = instance.positions().to_vec();
+        let dqs_normals = instance.normals().to_vec();
+        assert_dqs_oracle(
+            &dqs_positions,
+            &dqs_normals,
+            &positions,
+            &normals,
+            &weight_sets,
+            &palette,
+        );
+
+        // Re-running both modes is bit-for-bit deterministic.
+        instance
+            .skin_with_tangents(&mesh, &weight_sets, &tangents, SkinningMode::Lbs)
+            .unwrap();
+        assert_eq!(instance.positions(), lbs_positions.as_slice());
+        assert_eq!(instance.normals(), lbs_normals.as_slice());
+        assert_eq!(instance.tangents(), lbs_tangents.as_slice());
+        instance
+            .skin_with_tangents(&mesh, &weight_sets, &tangents, SkinningMode::DualQuaternion)
+            .unwrap();
+        assert_eq!(instance.positions(), dqs_positions.as_slice());
+        assert_eq!(instance.normals(), dqs_normals.as_slice());
+    }
+
+    #[test]
+    fn second_block_joint_validation_and_zero_weight_compat() {
+        let second_block = SkinWeights {
+            joints: [0, 1, 2, 3, 4, 5, 6, 7],
+            weights: [0.125; 8],
+        };
+        assert_eq!(second_block.validate(8), Ok(()));
+        assert_eq!(
+            second_block.validate(7),
+            Err(SkinningError::InvalidJoint {
+                vertex: 0,
+                joint: 7
+            })
+        );
+        let mut zero_second = SkinWeights::rigid(2);
+        assert!(!zero_second.uses_second_block());
+        zero_second.joints[7] = u16::MAX;
+        assert_eq!(zero_second.validate(3), Ok(()));
+        // Non-zero joint indices in the second block are preserved by serializers.
+        assert!(zero_second.uses_second_block());
+        let mut odd_zero_second = SkinWeights::rigid(2);
+        odd_zero_second.joints[4] = 3;
+        assert!(odd_zero_second.uses_second_block());
+        assert_eq!(odd_zero_second.validate(3), Ok(()));
+    }
+
+    #[test]
+    fn eight_influence_benchmark_smoke_deterministic_without_time() {
+        let run_once = || -> u64 {
+            let skeleton = eight_joint_identity_skeleton();
+            let vertex_count = 64usize;
+            let mut positions = Vec::with_capacity(vertex_count);
+            let mut normals = Vec::with_capacity(vertex_count);
+            for index in 0..vertex_count {
+                let angle = index as f32 * 0.1;
+                positions.push([
+                    angle.sin() * 1.5,
+                    (index as f32 * 0.05).cos() * 0.5,
+                    angle.cos() * 1.25,
+                ]);
+                normals.push([0.0, 1.0, 0.0]);
+            }
+            let mesh = mesh_with_normals(&positions, &normals);
+            let weights: Vec<SkinWeights> = (0..vertex_count)
+                .map(|index| {
+                    let raw: Vec<(u16, f32)> = (0..MAX_INFLUENCES)
+                        .map(|joint| {
+                            (
+                                ((index + joint) % MAX_INFLUENCES) as u16,
+                                (joint + 1) as f32,
+                            )
+                        })
+                        .collect();
+                    SkinWeights::canonicalize(&raw).unwrap()
+                })
+                .collect();
+            let mut pose = Pose::new(&skeleton);
+            let mut instance = SkinInstance::try_new(&skeleton, vertex_count).unwrap();
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            for frame in 0..60u32 {
+                let time = frame as f32 * 0.02;
+                for joint in 0..MAX_INFLUENCES {
+                    let local = transform(
+                        [1.0, (joint % 3) as f32, 0.5],
+                        time * (0.2 + joint as f32 * 0.03),
+                        [
+                            time.sin() * 0.1 * joint as f32,
+                            joint as f32 * 0.05,
+                            time.cos() * 0.05,
+                        ],
+                    );
+                    pose.set_local(joint, local).unwrap();
+                }
                 pose.update_world(&skeleton).unwrap();
                 instance.update_palette(&skeleton, &pose).unwrap();
                 for mode in [SkinningMode::Lbs, SkinningMode::DualQuaternion] {

@@ -12,7 +12,7 @@ pub mod ogon_bridge;
 pub mod registry;
 pub mod runtime;
 
-pub use backend::{Backend, BackendError, CpuSimdBackend, NvptxBackend};
+pub use backend::{AmdgpuBackend, Backend, BackendError, CpuSimdBackend, NvptxBackend};
 pub use ir::*;
 pub use lower::{lower_ga_ops, LowerError};
 pub use ogon_bridge::{

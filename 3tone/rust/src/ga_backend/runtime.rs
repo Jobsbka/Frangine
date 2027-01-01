@@ -693,11 +693,9 @@ pub fn execute_module_batch(
         .get(index)
         .ok_or_else(|| RuntimeError::UnknownFunction(entry.to_string()))?;
 
-    let mut results = Vec::with_capacity(inputs_batch.len());
-    for inputs in inputs_batch {
-        results.push(execute_lowered_function(func, inputs)?);
-    }
-    Ok(results)
+    run_batch_sequential_unrolled_4(inputs_batch, &|inputs| {
+        execute_lowered_function(func, inputs)
+    })
 }
 
 /// Execute a batch of independent input sets using safe scoped threads.
@@ -738,6 +736,68 @@ pub fn execute_module_batch_parallel(
 
 /// Shared deterministic batch runner for both IR and decoded bytecode paths.
 ///
+/// Honest safe sequential batch path with explicit 4-lane unroll.
+///
+/// This is not SIMD/vectorization: each lane is an independent scalar
+/// execution in deterministic input order. The unroll only reduces loop
+/// overhead while preserving first-index error semantics and avoiding
+/// per-element allocations beyond the result vector.
+fn run_batch_sequential_unrolled_4<T, F>(
+    inputs_batch: &[&[f32]],
+    run: &F,
+) -> Result<Vec<T>, RuntimeError>
+where
+    F: Fn(&[f32]) -> Result<T, RuntimeError>,
+{
+    let mut results = Vec::with_capacity(inputs_batch.len());
+    let mut index = 0usize;
+    let len = inputs_batch.len();
+    while index + 4 <= len {
+        let r0 = run(inputs_batch[index])?;
+        let r1 = run(inputs_batch[index + 1])?;
+        let r2 = run(inputs_batch[index + 2])?;
+        let r3 = run(inputs_batch[index + 3])?;
+        results.push(r0);
+        results.push(r1);
+        results.push(r2);
+        results.push(r3);
+        index += 4;
+    }
+    while index < len {
+        results.push(run(inputs_batch[index])?);
+        index += 1;
+    }
+    Ok(results)
+}
+
+/// Worker-local batch path: collects per-item results (including errors) in
+/// deterministic order. Uses the same honest 4-lane unroll shape as the
+/// sequential path, but does not bail early so the caller can select the
+/// lowest failing index across workers.
+fn run_batch_chunk_unrolled_4<T, F>(
+    inputs_batch: &[&[f32]],
+    run: &F,
+) -> Vec<Result<T, RuntimeError>>
+where
+    F: Fn(&[f32]) -> Result<T, RuntimeError>,
+{
+    let mut local = Vec::with_capacity(inputs_batch.len());
+    let mut index = 0usize;
+    let len = inputs_batch.len();
+    while index + 4 <= len {
+        local.push(run(inputs_batch[index]));
+        local.push(run(inputs_batch[index + 1]));
+        local.push(run(inputs_batch[index + 2]));
+        local.push(run(inputs_batch[index + 3]));
+        index += 4;
+    }
+    while index < len {
+        local.push(run(inputs_batch[index]));
+        index += 1;
+    }
+    local
+}
+
 /// The caller must have validated the batch length and worker count already;
 /// this helper re-validates workers defensively because it is also a natural
 /// boundary for future internal callers.
@@ -757,20 +817,12 @@ where
     }
 
     if workers == 1 || count < MIN_PARALLEL_BATCH_ITEMS {
-        let mut results = Vec::with_capacity(count);
-        for inputs in inputs_batch {
-            results.push(run(inputs)?);
-        }
-        return Ok(results);
+        return run_batch_sequential_unrolled_4(inputs_batch, &run);
     }
 
     let effective_workers = workers.min(count);
     if effective_workers <= 1 {
-        let mut results = Vec::with_capacity(count);
-        for inputs in inputs_batch {
-            results.push(run(inputs)?);
-        }
-        return Ok(results);
+        return run_batch_sequential_unrolled_4(inputs_batch, &run);
     }
 
     // Ceiling division without relying on `usize::div_ceil` (MSRV 1.70).
@@ -794,11 +846,7 @@ where
             let handle = std::thread::Builder::new()
                 .name(worker_name)
                 .spawn_scoped(scope, move || {
-                    let mut local = Vec::with_capacity(batch_slice.len());
-                    for inputs in batch_slice {
-                        local.push(run_ref(inputs));
-                    }
-                    local
+                    run_batch_chunk_unrolled_4(batch_slice, run_ref)
                 })
                 .map_err(|error| {
                     RuntimeError::BatchWorkerFailed(format!("failed to spawn worker: {error}"))
@@ -995,11 +1043,9 @@ pub fn execute_bytecode_batch(
         .get(index)
         .ok_or_else(|| RuntimeError::UnknownFunction(entry.to_string()))?;
 
-    let mut results = Vec::with_capacity(inputs_batch.len());
-    for inputs in inputs_batch {
-        results.push(execute_decoded_function(func, inputs)?);
-    }
-    Ok(results)
+    run_batch_sequential_unrolled_4(inputs_batch, &|inputs| {
+        execute_decoded_function(func, inputs)
+    })
 }
 
 /// Decode bytecode once and execute a batch using safe scoped threads.

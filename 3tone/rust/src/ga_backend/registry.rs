@@ -19,7 +19,9 @@
 //! scalar interpreter and the absent GPU driver.
 
 use crate::ga_backend::backend::cpu_simd;
-use crate::ga_backend::backend::{Backend, BackendError, CpuSimdBackend, NvptxBackend};
+use crate::ga_backend::backend::{
+    AmdgpuBackend, Backend, BackendError, CpuSimdBackend, NvptxBackend,
+};
 use crate::ga_backend::ir::Module;
 use crate::ga_backend::runtime::{
     execute_bytecode, execute_bytecode_batch, execute_bytecode_batch_parallel,
@@ -39,11 +41,14 @@ pub enum BackendId {
     CpuSimd,
     /// Deterministic PTX 8.0 emitter without a GPU execution driver yet.
     Nvptx,
+    /// AMDGPU/HSA contract backend (no fake GPU execution; unavailable unless
+    /// a real HSA runtime/device is probed in a future build).
+    Amdgpu,
 }
 
 impl BackendId {
-    /// Deterministic catalog order: CPU first, then `NVPTX`.
-    pub const ALL: [Self; 2] = [Self::CpuSimd, Self::Nvptx];
+    /// Deterministic catalog order: CPU, then `NVPTX`, then `AMDGPU`.
+    pub const ALL: [Self; 3] = [Self::CpuSimd, Self::Nvptx, Self::Amdgpu];
 
     /// Stable canonical English identifier used by wire formats and the CLI.
     #[must_use]
@@ -51,6 +56,7 @@ impl BackendId {
         match self {
             Self::CpuSimd => "cpu-simd",
             Self::Nvptx => "nvptx",
+            Self::Amdgpu => "amdgpu",
         }
     }
 
@@ -60,6 +66,7 @@ impl BackendId {
         match self {
             Self::CpuSimd => TermId::CpuSimd,
             Self::Nvptx => TermId::Nvptx,
+            Self::Amdgpu => TermId::AmdGpu,
         }
     }
 
@@ -73,11 +80,13 @@ impl BackendId {
     ///
     /// `CpuSimd` is always available. `Nvptx` is available when the cached
     /// CUDA probe found at least one device (driver and device usable).
+    /// `Amdgpu` is unavailable in this build (honest HSA skeleton, no execution).
     #[must_use]
     pub fn is_available(self) -> bool {
         match self {
             Self::CpuSimd => true,
             Self::Nvptx => cached_gpu_status().is_some(),
+            Self::Amdgpu => false,
         }
     }
 }
@@ -139,13 +148,15 @@ fn cached_gpu_status() -> Option<GpuDeviceStatus> {
 /// User-facing backend selection request.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum BackendRequest {
-    /// Automatically select the first available backend (currently CPU only).
+    /// Automatically select the first available backend (GPU when available, else CPU).
     #[default]
     Auto,
     /// Explicitly request the CPU backend.
     Cpu,
     /// Explicitly request the `NVPTX` backend.
     Nvptx,
+    /// Explicitly request the AMDGPU/HSA backend.
+    Amdgpu,
 }
 
 /// How a backend can execute modules today.
@@ -443,15 +454,22 @@ fn backend_description(id: BackendId, locale: BackendLocale) -> &'static str {
         (BackendId::Nvptx, BackendLocale::En) => {
             "deterministic PTX 8.0 emitter for sm_80; CUDA kernels execute on the GPU via platform_cuda when a driver/device is available, otherwise typed DriverUnavailable"
         }
+        (BackendId::Amdgpu, BackendLocale::Ru) => {
+            "контракт AMDGPU/HSA (ROCm/kfd): безопасный каркас platform_hsa, без AMD ISA codegen и без GPU-исполнения; на этой машине/платформе недоступен (typed DriverUnavailable)"
+        }
+        (BackendId::Amdgpu, BackendLocale::En) => {
+            "AMDGPU/HSA contract (ROCm/kfd): safe platform_hsa skeleton, no AMD ISA codegen and no GPU execution; unavailable on this machine/platform (typed DriverUnavailable)"
+        }
     }
 }
 
 /// Return the deterministic backend catalog in canonical order.
 ///
-/// Order is always `CpuSimd`, then `Nvptx`. `Nvptx` is reported available only
-/// when the cached CUDA probe found a usable device; its descriptor carries the
-/// device name, compute capability and driver version. Without a device the
-/// descriptor stays unavailable with a typed `DriverUnavailable` reason.
+/// Order is always `CpuSimd`, then `Nvptx`, then `Amdgpu`. `Nvptx` is reported
+/// available only when the cached CUDA probe found a usable device; its
+/// descriptor carries the device name, compute capability and driver version.
+/// `Amdgpu` is an honest HSA/AMDGPU skeleton and is reported unavailable on
+/// this build/machine (typed `DriverUnavailable`, no fake execution).
 #[must_use]
 pub fn backend_catalog() -> Vec<BackendDescriptor> {
     let gpu = cached_gpu_status();
@@ -512,17 +530,37 @@ pub fn backend_catalog() -> Vec<BackendDescriptor> {
             gpu_compute_capability: capability,
             gpu_driver_version: driver,
         },
+        BackendDescriptor {
+            id: BackendId::Amdgpu,
+            canonical_name: BackendId::Amdgpu.canonical_name(),
+            available: false,
+            unavailable_reason: Some(RegistryError::DriverUnavailable {
+                backend: BackendId::Amdgpu,
+            }),
+            capabilities: BackendCapabilities {
+                code_format: "AMDGCN/HSACO (planned)",
+                emits_code: false,
+                execution: BackendExecution::GpuDriverUnavailable,
+                supports_batch: false,
+                parallel_threads: false,
+            },
+            gpu_device: None,
+            gpu_compute_capability: None,
+            gpu_driver_version: None,
+        },
     ]
 }
 
-/// Select a backend request assuming the supplied GPU availability flag.
+/// Select a backend request assuming the supplied CUDA GPU availability flag.
 ///
 /// Pure deterministic helper used by [`select_backend`] and by fallback tests:
 /// - `Auto` selects `Nvptx` when `gpu_available`, otherwise falls back to
-///   `CpuSimd`;
+///   `CpuSimd` (AMDGPU is never auto-selected by this CUDA-oriented helper);
 /// - `Cpu` always selects `CpuSimd`;
 /// - `Nvptx` returns typed [`RegistryError::DriverUnavailable`] when
-///   `gpu_available` is false.
+///   `gpu_available` is false;
+/// - `Amdgpu` returns typed [`RegistryError::DriverUnavailable`] because this
+///   helper has no AMDGPU/HSA availability signal (no fake selection).
 pub fn select_backend_with_availability(
     request: BackendRequest,
     gpu_available: bool,
@@ -545,19 +583,27 @@ pub fn select_backend_with_availability(
                 });
             }
         }
+        BackendRequest::Amdgpu => {
+            return Err(RegistryError::DriverUnavailable {
+                backend: BackendId::Amdgpu,
+            });
+        }
     };
     match selected {
         BackendId::CpuSimd => Ok(Box::new(CpuSimdBackend)),
         BackendId::Nvptx => Ok(Box::new(NvptxBackend)),
+        BackendId::Amdgpu => Ok(Box::new(AmdgpuBackend)),
     }
 }
 
 /// Select a backend for the given request.
 ///
-/// `Auto` prefers the GPU backend (`Nvptx`) when a CUDA device is available
-/// and falls back to `CpuSimd` otherwise. `Cpu` selects `CpuSimdBackend`.
-/// `Nvptx` returns a typed [`RegistryError::DriverUnavailable`] when no CUDA
-/// driver/device is usable.
+/// `Auto` prefers the CUDA GPU backend (`Nvptx`) when a CUDA device is available
+/// and falls back to `CpuSimd` otherwise. `Amdgpu` is never auto-selected.
+/// `Cpu` selects `CpuSimdBackend`. `Nvptx` returns a typed
+/// [`RegistryError::DriverUnavailable`] when no CUDA driver/device is usable.
+/// `Amdgpu` returns a typed [`RegistryError::DriverUnavailable`] on this
+/// build/machine (honest HSA skeleton, no fake execution).
 ///
 /// This function never panics and never silently substitutes a fake GPU path.
 pub fn select_backend(request: BackendRequest) -> Result<Box<dyn Backend>, RegistryError> {
@@ -679,6 +725,8 @@ pub fn compile_and_run_gpu_batch(
 ///   through the CUDA Driver API and returns [`BackendRunOutput::Executed`];
 ///   without a driver/device returns typed
 ///   [`RegistryError::DriverUnavailable`].
+/// - `Amdgpu`: returns typed [`RegistryError::DriverUnavailable`] (honest HSA
+///   skeleton; no fake GPU execution).
 pub fn run_with_backend(
     backend: BackendId,
     module: &Module,
@@ -701,6 +749,9 @@ pub fn run_with_backend(
                 .map_err(map_gpu_registry_error)?;
             Ok(BackendRunOutput::Executed { backend, result })
         }
+        BackendId::Amdgpu => Err(RegistryError::DriverUnavailable {
+            backend: BackendId::Amdgpu,
+        }),
     }
 }
 
@@ -939,13 +990,18 @@ mod tests {
 
     #[test]
     fn catalog_order_localization_and_honest_cpu_capabilities() {
-        assert_eq!(BackendId::ALL, [BackendId::CpuSimd, BackendId::Nvptx]);
+        assert_eq!(
+            BackendId::ALL,
+            [BackendId::CpuSimd, BackendId::Nvptx, BackendId::Amdgpu]
+        );
         let catalog = backend_catalog();
-        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.len(), 3);
         assert_eq!(catalog[0].id, BackendId::CpuSimd);
         assert_eq!(catalog[1].id, BackendId::Nvptx);
+        assert_eq!(catalog[2].id, BackendId::Amdgpu);
         assert_eq!(catalog[0].canonical_name, "cpu-simd");
         assert_eq!(catalog[1].canonical_name, "nvptx");
+        assert_eq!(catalog[2].canonical_name, "amdgpu");
 
         let cpu = &catalog[0];
         assert!(cpu.available);
@@ -1444,6 +1500,128 @@ mod tests {
         let left_bits: Vec<u32> = left.slots.iter().map(|v| v.to_bits()).collect();
         let right_bits: Vec<u32> = right.slots.iter().map(|v| v.to_bits()).collect();
         assert_eq!(left_bits, right_bits);
+    }
+
+    #[test]
+    fn catalog_amdgpu_descriptor_is_honest_and_unavailable() {
+        let catalog = backend_catalog();
+        let amd = &catalog[2];
+        assert_eq!(amd.id, BackendId::Amdgpu);
+        assert_eq!(amd.canonical_name, "amdgpu");
+        assert!(!amd.available);
+        assert!(!amd.id.is_available());
+        assert_eq!(amd.id.term_id(), TermId::AmdGpu);
+        assert_eq!(amd.localized_name(BackendLocale::Ru), "ГПУ-AMD");
+        assert_eq!(amd.localized_name(BackendLocale::En), "AMDGPU");
+        assert_eq!(
+            amd.unavailable_reason,
+            Some(RegistryError::DriverUnavailable {
+                backend: BackendId::Amdgpu
+            })
+        );
+        assert_eq!(
+            amd.capabilities.execution,
+            BackendExecution::GpuDriverUnavailable
+        );
+        assert!(!amd.capabilities.executes_on_cpu());
+        assert!(!amd.capabilities.executes_on_gpu());
+        assert!(!amd.capabilities.uses_simd());
+        assert!(amd.capabilities.requires_gpu_driver());
+        assert!(!amd.capabilities.supports_batch);
+        assert!(!amd.capabilities.parallel_threads);
+        assert!(!amd.capabilities.emits_code);
+        assert_eq!(amd.capabilities.code_format, "AMDGCN/HSACO (planned)");
+        let ru = amd.localized_description(BackendLocale::Ru);
+        let en = amd.localized_description(BackendLocale::En);
+        assert!(ru.contains("AMDGPU/HSA"));
+        assert!(ru.contains("недоступен"));
+        assert!(ru.contains("без GPU-исполнения"));
+        assert!(en.contains("AMDGPU/HSA"));
+        assert!(en.contains("unavailable"));
+        assert!(en.contains("no GPU execution"));
+        let reason_ru = amd
+            .localized_unavailable_reason(BackendLocale::Ru)
+            .expect("reason ru");
+        let reason_en = amd
+            .localized_unavailable_reason(BackendLocale::En)
+            .expect("reason en");
+        assert!(reason_ru.contains("amdgpu"));
+        assert!(reason_ru.contains("драйвер"));
+        assert!(reason_en.contains("amdgpu"));
+        assert!(reason_en.contains("driver"));
+    }
+
+    #[test]
+    fn status_summary_mentions_amdgpu_honestly() {
+        let ru = backend_status_summary(BackendLocale::Ru);
+        let en = backend_status_summary(BackendLocale::En);
+        assert!(ru.contains("amdgpu"));
+        assert!(ru.contains("ГПУ-AMD"));
+        assert!(ru.contains("AMDGPU/HSA"));
+        assert!(ru.contains("недоступен"));
+        assert!(en.contains("amdgpu"));
+        assert!(en.contains("AMDGPU"));
+        assert!(en.contains("AMDGPU/HSA"));
+        assert!(en.contains("unavailable"));
+        let amd_pos_ru = ru.find("amdgpu").expect("amdgpu in ru");
+        let nv_pos_ru = ru.find("nvptx").expect("nvptx in ru");
+        let cpu_pos_ru = ru.find("cpu-simd").expect("cpu in ru");
+        assert!(cpu_pos_ru < nv_pos_ru);
+        assert!(nv_pos_ru < amd_pos_ru);
+    }
+
+    #[test]
+    fn select_auto_never_picks_amdgpu_and_explicit_amdgpu_is_typed_error() {
+        let auto_no_gpu =
+            select_backend_with_availability(BackendRequest::Auto, false).expect("auto no gpu");
+        assert_eq!(auto_no_gpu.name(), "cpu-simd");
+        let auto_gpu =
+            select_backend_with_availability(BackendRequest::Auto, true).expect("auto gpu");
+        assert_eq!(auto_gpu.name(), "nvptx");
+
+        let Err(err) = select_backend_with_availability(BackendRequest::Amdgpu, false) else {
+            panic!("amdgpu must be unavailable");
+        };
+        assert_eq!(
+            err,
+            RegistryError::DriverUnavailable {
+                backend: BackendId::Amdgpu
+            }
+        );
+        let Err(err2) = select_backend_with_availability(BackendRequest::Amdgpu, true) else {
+            panic!("amdgpu must be unavailable even when cuda gpu exists");
+        };
+        assert_eq!(err2, err);
+        assert!(err.localized(BackendLocale::Ru).contains("amdgpu"));
+        assert!(err.localized(BackendLocale::En).contains("amdgpu"));
+
+        let selected = select_backend(BackendRequest::Amdgpu);
+        assert_eq!(selected.err().map(|e| e.to_string()), Some(err.to_string()));
+    }
+
+    #[test]
+    fn run_with_backend_amdgpu_returns_typed_driver_unavailable() {
+        let module = ga_scalar_fixture();
+        let err = run_with_backend(BackendId::Amdgpu, &module, "mix", &[3.0, 4.0])
+            .expect_err("amdgpu must not execute");
+        assert_eq!(
+            err,
+            RegistryError::DriverUnavailable {
+                backend: BackendId::Amdgpu
+            }
+        );
+    }
+
+    #[test]
+    fn catalog_is_deterministic_with_amdgpu() {
+        let a = backend_catalog();
+        let b = backend_catalog();
+        assert_eq!(a, b);
+        let ids: Vec<BackendId> = a.iter().map(|d| d.id).collect();
+        assert_eq!(
+            ids,
+            vec![BackendId::CpuSimd, BackendId::Nvptx, BackendId::Amdgpu]
+        );
     }
 
     #[test]

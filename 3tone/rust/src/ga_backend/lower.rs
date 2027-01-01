@@ -121,24 +121,40 @@ impl From<IrError> for LowerError {
 
 /// Lower all GA operations in a module to scalar IR.
 pub fn lower_ga_ops(module: &Module) -> Result<Module, LowerError> {
+    lower_ga_ops_impl(module, true)
+}
+
+#[cfg(test)]
+fn lower_ga_ops_unoptimized(module: &Module) -> Result<Module, LowerError> {
+    lower_ga_ops_impl(module, false)
+}
+
+fn lower_ga_ops_impl(module: &Module, optimize: bool) -> Result<Module, LowerError> {
     module.validate()?;
     let mut out = Module {
         functions: Vec::new(),
     };
     for f in &module.functions {
-        out.functions.push(lower_function(f)?);
+        out.functions.push(lower_function_impl(f, optimize)?);
     }
     out.validate()?;
     Ok(out)
 }
 
-fn lower_function(f: &Function) -> Result<Function, LowerError> {
+fn lower_function_impl(f: &Function, optimize: bool) -> Result<Function, LowerError> {
     f.validate()?;
 
-    // If no GA instructions, clone.
+    // If no GA instructions, keep scalar path but still apply optimization.
     let has_ga = f.insts.iter().any(Inst::is_ga);
     if !has_ga {
-        return Ok(f.clone());
+        let (insts, ret) = if optimize {
+            optimize_insts(f.insts.clone(), f.ret)
+        } else {
+            (f.insts.clone(), f.ret)
+        };
+        let out_f = Function::new(f.name.clone(), f.params.clone(), insts, ret);
+        out_f.validate().map_err(LowerError::Ir)?;
+        return Ok(out_f);
     }
 
     // Precompute max value id.
@@ -176,6 +192,11 @@ fn lower_function(f: &Function) -> Result<Function, LowerError> {
     let new_ret = match f.ret {
         Some(v) => Some(scalar_projection(&mapping, v)?),
         None => None,
+    };
+    let (new_insts, new_ret) = if optimize {
+        optimize_insts(new_insts, new_ret)
+    } else {
+        (new_insts, new_ret)
     };
     let out_f = Function::new(f.name.clone(), f.params.clone(), new_insts, new_ret);
     out_f.validate().map_err(LowerError::Ir)?;
@@ -769,6 +790,365 @@ fn copy_scalars(
         });
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CseKey {
+    Const(u32),
+    FAdd(u32, u32),
+    FMul(u32, u32),
+    FDiv(u32, u32),
+    FSqrt(u32),
+    FSin(u32),
+    FCos(u32),
+}
+
+fn is_side_effect(inst: &Inst) -> bool {
+    matches!(inst, Inst::Store { .. })
+}
+
+fn resolve_value(rewrite: &BTreeMap<Value, Value>, v: Value) -> Value {
+    let mut cur = v;
+    // Bounded by rewrite chain length; no cycles possible in SSA forward pass.
+    for _ in 0..64 {
+        match rewrite.get(&cur) {
+            Some(&next) if next != cur => cur = next,
+            _ => break,
+        }
+    }
+    cur
+}
+
+fn rewrite_inst_values(inst: &Inst, rewrite: &BTreeMap<Value, Value>) -> Inst {
+    let rv = |v: Value| resolve_value(rewrite, v);
+    match *inst {
+        Inst::Const { dst, value } => Inst::Const { dst, value },
+        Inst::FAdd { dst, lhs, rhs } => Inst::FAdd {
+            dst,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+        Inst::FMul { dst, lhs, rhs } => Inst::FMul {
+            dst,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+        Inst::FDiv { dst, lhs, rhs } => Inst::FDiv {
+            dst,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+        Inst::FSqrt { dst, src } => Inst::FSqrt { dst, src: rv(src) },
+        Inst::FSin { dst, src } => Inst::FSin { dst, src: rv(src) },
+        Inst::FCos { dst, src } => Inst::FCos { dst, src: rv(src) },
+        Inst::Load { dst, slot } => Inst::Load { dst, slot },
+        Inst::Store { src, slot } => Inst::Store { src: rv(src), slot },
+        // GA ops should not appear post-lowering, but keep behavior deterministic.
+        Inst::GeomMul { dst, ty, lhs, rhs } => Inst::GeomMul {
+            dst,
+            ty,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+        Inst::Sandwich { dst, ty, m, a } => Inst::Sandwich {
+            dst,
+            ty,
+            m: rv(m),
+            a: rv(a),
+        },
+        Inst::Exp { dst, ty, src } => Inst::Exp {
+            dst,
+            ty,
+            src: rv(src),
+        },
+        Inst::GaAdd { dst, ty, lhs, rhs } => Inst::GaAdd {
+            dst,
+            ty,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+        Inst::GaSub { dst, ty, lhs, rhs } => Inst::GaSub {
+            dst,
+            ty,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+        Inst::GaScale {
+            dst,
+            ty,
+            src,
+            scalar,
+        } => Inst::GaScale {
+            dst,
+            ty,
+            src: rv(src),
+            scalar: rv(scalar),
+        },
+        Inst::Reverse { dst, ty, src } => Inst::Reverse {
+            dst,
+            ty,
+            src: rv(src),
+        },
+        Inst::GradeProject {
+            dst,
+            ty,
+            src,
+            grade,
+        } => Inst::GradeProject {
+            dst,
+            ty,
+            src: rv(src),
+            grade,
+        },
+        Inst::Wedge { dst, ty, lhs, rhs } => Inst::Wedge {
+            dst,
+            ty,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+        Inst::LeftContraction { dst, ty, lhs, rhs } => Inst::LeftContraction {
+            dst,
+            ty,
+            lhs: rv(lhs),
+            rhs: rv(rhs),
+        },
+    }
+}
+
+fn cse_key(inst: &Inst) -> Option<CseKey> {
+    match *inst {
+        Inst::Const { value, .. } => Some(CseKey::Const(value.to_bits())),
+        Inst::FAdd { lhs, rhs, .. } => {
+            let (a, b) = if lhs.0 <= rhs.0 {
+                (lhs.0, rhs.0)
+            } else {
+                (rhs.0, lhs.0)
+            };
+            Some(CseKey::FAdd(a, b))
+        }
+        Inst::FMul { lhs, rhs, .. } => {
+            let (a, b) = if lhs.0 <= rhs.0 {
+                (lhs.0, rhs.0)
+            } else {
+                (rhs.0, lhs.0)
+            };
+            Some(CseKey::FMul(a, b))
+        }
+        Inst::FDiv { lhs, rhs, .. } => Some(CseKey::FDiv(lhs.0, rhs.0)),
+        Inst::FSqrt { src, .. } => Some(CseKey::FSqrt(src.0)),
+        Inst::FSin { src, .. } => Some(CseKey::FSin(src.0)),
+        Inst::FCos { src, .. } => Some(CseKey::FCos(src.0)),
+        // Load is not CSE'd: slot may be affected by Store ordering.
+        // Store and GA ops are not CSE'd.
+        Inst::Load { .. }
+        | Inst::Store { .. }
+        | Inst::GeomMul { .. }
+        | Inst::Sandwich { .. }
+        | Inst::Exp { .. }
+        | Inst::GaAdd { .. }
+        | Inst::GaSub { .. }
+        | Inst::GaScale { .. }
+        | Inst::Reverse { .. }
+        | Inst::GradeProject { .. }
+        | Inst::Wedge { .. }
+        | Inst::LeftContraction { .. } => None,
+    }
+}
+
+fn fold_const(inst: &Inst, consts: &BTreeMap<Value, f32>) -> Option<f32> {
+    fn c(v: Value, consts: &BTreeMap<Value, f32>) -> Option<f32> {
+        consts.get(&v).copied()
+    }
+    let result = match *inst {
+        Inst::FAdd { lhs, rhs, .. } => {
+            let (a, b) = (c(lhs, consts)?, c(rhs, consts)?);
+            a + b
+        }
+        Inst::FMul { lhs, rhs, .. } => {
+            let (a, b) = (c(lhs, consts)?, c(rhs, consts)?);
+            a * b
+        }
+        Inst::FDiv { lhs, rhs, .. } => {
+            let (a, b) = (c(lhs, consts)?, c(rhs, consts)?);
+            if b == 0.0 {
+                // Preserve runtime DivisionByZero / non-finite semantics.
+                return None;
+            }
+            a / b
+        }
+        Inst::FSqrt { src, .. } => {
+            let a = c(src, consts)?;
+            if a < 0.0 {
+                // Preserve runtime non-finite error path.
+                return None;
+            }
+            a.sqrt()
+        }
+        Inst::FSin { src, .. } => c(src, consts)?.sin(),
+        Inst::FCos { src, .. } => c(src, consts)?.cos(),
+        _ => return None,
+    };
+    if result.is_finite() {
+        Some(result)
+    } else {
+        // Conservative: do not materialize NaN/Inf constants.
+        None
+    }
+}
+
+fn simplify_alias(_inst: &Inst, _consts: &BTreeMap<Value, f32>) -> Option<Value> {
+    // Intentionally disabled: algebraic identities like x+0, x*1, x/1 can change
+    // IEEE-754 edge-case behavior (-0.0, NaN payload/signaling) and are not proven
+    // semantically identical for all runtime values. We rely on const-fold (only
+    // when both operands are known finite consts and result is finite), CSE, and DCE.
+    None
+}
+
+fn optimize_insts_once(insts: Vec<Inst>, ret: Option<Value>) -> (Vec<Inst>, Option<Value>, bool) {
+    let mut consts: BTreeMap<Value, f32> = BTreeMap::new();
+    let mut cse: BTreeMap<CseKey, Value> = BTreeMap::new();
+    let mut rewrite: BTreeMap<Value, Value> = BTreeMap::new();
+    let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+    let mut changed = false;
+
+    for inst in &insts {
+        let inst = rewrite_inst_values(inst, &rewrite);
+        let dst = inst.dst();
+
+        // Constant folding.
+        if let (Some(dstv), Some(value)) = (dst, fold_const(&inst, &consts)) {
+            let folded = Inst::Const { dst: dstv, value };
+            if let Some(key) = cse_key(&folded) {
+                if let Some(&existing) = cse.get(&key) {
+                    rewrite.insert(dstv, existing);
+                    changed = true;
+                    continue;
+                }
+                cse.insert(key, dstv);
+            }
+            consts.insert(dstv, value);
+            out.push(folded);
+            changed = true;
+            continue;
+        }
+
+        // Algebraic alias simplification (copy/identity propagation).
+        if let (Some(dstv), Some(alias)) = (dst, simplify_alias(&inst, &consts)) {
+            let alias = resolve_value(&rewrite, alias);
+            if alias != dstv {
+                rewrite.insert(dstv, alias);
+                // Propagate known-const info through alias.
+                if let Some(&v) = consts.get(&alias) {
+                    consts.insert(dstv, v);
+                }
+                changed = true;
+                continue;
+            }
+        }
+
+        // CSE for pure instructions.
+        if let (Some(dstv), Some(key)) = (dst, cse_key(&inst)) {
+            if let Some(&existing) = cse.get(&key) {
+                rewrite.insert(dstv, existing);
+                if let Some(&v) = consts.get(&existing) {
+                    consts.insert(dstv, v);
+                }
+                changed = true;
+                continue;
+            }
+            cse.insert(key, dstv);
+        }
+
+        if let Inst::Const { dst: dstv, value } = inst {
+            if value.is_finite() {
+                consts.insert(dstv, value);
+            }
+        }
+
+        out.push(inst);
+    }
+
+    if !changed {
+        changed = out != insts;
+    }
+
+    let new_ret = ret.map(|v| resolve_value(&rewrite, v));
+    if new_ret != ret {
+        // ret changed
+        return (out, new_ret, true);
+    }
+
+    (out, new_ret, changed)
+}
+
+fn dce_insts_once(insts: Vec<Inst>, ret: Option<Value>) -> (Vec<Inst>, bool) {
+    let mut used: BTreeSet<Value> = BTreeSet::new();
+    if let Some(r) = ret {
+        used.insert(r);
+    }
+    // Always keep side-effecting instructions and conservatively keep Load/Store.
+    for inst in &insts {
+        if is_side_effect(inst) || matches!(inst, Inst::Load { .. }) {
+            for v in inst.referenced_values() {
+                used.insert(v);
+            }
+            if let Some(dst) = inst.dst() {
+                used.insert(dst);
+            }
+        }
+    }
+
+    // SSA defs dominate uses, so a backward mark pass is sufficient.
+    let mut keep: Vec<bool> = vec![false; insts.len()];
+    for _ in 0..2 {
+        let mut progressed = false;
+        for i in (0..insts.len()).rev() {
+            let inst = &insts[i];
+            let must_keep = is_side_effect(inst) || matches!(inst, Inst::Load { .. });
+            let dst_used = inst.dst().is_some_and(|d| used.contains(&d));
+            if must_keep || dst_used {
+                if !keep[i] {
+                    keep[i] = true;
+                    progressed = true;
+                }
+                for v in inst.referenced_values() {
+                    if used.insert(v) {
+                        progressed = true;
+                    }
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+    let mut changed = false;
+    for (i, inst) in insts.into_iter().enumerate() {
+        if keep[i] {
+            out.push(inst);
+        } else {
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
+fn optimize_insts(insts: Vec<Inst>, ret: Option<Value>) -> (Vec<Inst>, Option<Value>) {
+    let mut current = insts;
+    let mut current_ret = ret;
+    // Bounded iterations; SSA acyclic so stabilizes quickly.
+    for _ in 0..8 {
+        let (after_fold, ret_after_fold, changed_fold) = optimize_insts_once(current, current_ret);
+        let (after_dce, changed_dce) = dce_insts_once(after_fold, ret_after_fold);
+        current = after_dce;
+        current_ret = ret_after_fold;
+        if !changed_fold && !changed_dce {
+            break;
+        }
+    }
+    (current, current_ret)
 }
 
 fn inst_blade_count(inst: &Inst) -> Result<usize, LowerError> {
@@ -1652,5 +2032,404 @@ mod tests {
         let m = Module::new(vec![huge]);
         let err = lower_ga_ops(&m).unwrap_err();
         assert!(matches!(err, LowerError::LimitExceeded { .. }));
+    }
+
+    fn t314_fixture_module() -> Module {
+        let sig = Signature::new(4, 1, 0).unwrap();
+        let mask = BladeMask::full(sig.dimension()).unwrap();
+        let ty = GaType { sig, mask };
+        // 2x Sandwich + 2x GeomMul + Store/Load, CGA Cl(4,1,0), 32 blades.
+        let function = Function::new(
+            "cga_sandwich_chain",
+            vec![Value(0), Value(1), Value(2)],
+            vec![
+                Inst::Sandwich {
+                    dst: Value(3),
+                    ty,
+                    m: Value(1),
+                    a: Value(0),
+                },
+                Inst::GeomMul {
+                    dst: Value(4),
+                    ty,
+                    lhs: Value(3),
+                    rhs: Value(2),
+                },
+                Inst::Sandwich {
+                    dst: Value(5),
+                    ty,
+                    m: Value(2),
+                    a: Value(4),
+                },
+                Inst::GeomMul {
+                    dst: Value(6),
+                    ty,
+                    lhs: Value(5),
+                    rhs: Value(1),
+                },
+                Inst::Store {
+                    src: Value(6),
+                    slot: 0,
+                },
+                Inst::Load {
+                    dst: Value(7),
+                    slot: 0,
+                },
+            ],
+            Some(Value(7)),
+        );
+        Module::new(vec![function])
+    }
+
+    fn count_scalar_ops(func: &Function) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut f32_ops = 0usize;
+        for inst in &func.insts {
+            total += 1;
+            match inst {
+                Inst::FAdd { .. }
+                | Inst::FMul { .. }
+                | Inst::FDiv { .. }
+                | Inst::FSqrt { .. }
+                | Inst::FSin { .. }
+                | Inst::FCos { .. } => {
+                    f32_ops += 1;
+                }
+                _ => {}
+            }
+        }
+        (total, f32_ops)
+    }
+
+    #[test]
+    fn t314_fixture_optimization_reduces_instruction_count() {
+        let m = t314_fixture_module();
+        let before = lower_ga_ops_unoptimized(&m).unwrap();
+        let after = lower_ga_ops(&m).unwrap();
+        let (before_total, before_f32) = count_scalar_ops(&before.functions[0]);
+        let (after_total, after_f32) = count_scalar_ops(&after.functions[0]);
+        // Store/Load and return semantics must remain.
+        assert!(after.functions[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::Store { .. })));
+        assert!(after.functions[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::Load { .. })));
+        assert!(after.functions[0].ret.is_some());
+        // Optimization must reduce the naive explosion.
+        assert!(
+            after_total < before_total,
+            "expected optimized total < before: before_total={before_total} before_f32={before_f32} after_total={after_total} after_f32={after_f32}"
+        );
+        assert!(
+            after_f32 < before_f32,
+            "expected optimized f32 ops < before: before_total={before_total} before_f32={before_f32} after_total={after_total} after_f32={after_f32}"
+        );
+        // Deterministic.
+        let after2 = lower_ga_ops(&m).unwrap();
+        assert_eq!(after, after2);
+        // Semantic parity on representative inputs (scalar multivectors via params).
+        for &(p, s, t) in &[
+            (0.0f32, 1.0f32, 1.0f32),
+            (1.0, 2.0, 3.0),
+            (-0.5, 0.25, 4.0),
+            (0.125, -2.0, 0.75),
+        ] {
+            let b = run_scalar(&before, "cga_sandwich_chain", &[p, s, t]);
+            let a = run_scalar(&after, "cga_sandwich_chain", &[p, s, t]);
+            assert!(
+                (a - b).abs() <= 1e-4,
+                "parity mismatch p={p} s={s} t={t} before={b} after={a}"
+            );
+        }
+        // Keep actual numbers visible in test output on failure; also ensures they are computed.
+        assert!(
+            before_total > 1000,
+            "fixture should be large: {before_total}"
+        );
+        eprintln!(
+            "T-314 fixture lower.rs: before_total={before_total} before_f32={before_f32} after_total={after_total} after_f32={after_f32}"
+        );
+    }
+
+    #[test]
+    fn const_fold_safe_finite() {
+        let f = Function::new(
+            "fold",
+            vec![],
+            vec![
+                Inst::Const {
+                    dst: Value(0),
+                    value: 2.0,
+                },
+                Inst::Const {
+                    dst: Value(1),
+                    value: 3.0,
+                },
+                Inst::FAdd {
+                    dst: Value(2),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::FMul {
+                    dst: Value(3),
+                    lhs: Value(2),
+                    rhs: Value(0),
+                },
+            ],
+            Some(Value(3)),
+        );
+        let lowered = lower_ga_ops(&Module::new(vec![f])).unwrap();
+        let func = &lowered.functions[0];
+        assert!(func.insts.iter().all(|i| matches!(i, Inst::Const { .. })));
+        let res = run_scalar(&lowered, "fold", &[]);
+        assert_close(res, 10.0, "fold");
+    }
+
+    #[test]
+    fn const_fold_preserves_runtime_errors() {
+        let div0 = Module::new(vec![Function::new(
+            "div0",
+            vec![],
+            vec![
+                Inst::Const {
+                    dst: Value(0),
+                    value: 1.0,
+                },
+                Inst::Const {
+                    dst: Value(1),
+                    value: 0.0,
+                },
+                Inst::FDiv {
+                    dst: Value(2),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+            ],
+            Some(Value(2)),
+        )]);
+        let err =
+            crate::ga_backend::runtime::execute_module(&lower_ga_ops(&div0).unwrap(), "div0", &[])
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::ga_backend::runtime::RuntimeError::DivisionByZero
+        ));
+
+        let sqrt_neg = Module::new(vec![Function::new(
+            "sqrt_neg",
+            vec![],
+            vec![
+                Inst::Const {
+                    dst: Value(0),
+                    value: -1.0,
+                },
+                Inst::FSqrt {
+                    dst: Value(1),
+                    src: Value(0),
+                },
+            ],
+            Some(Value(1)),
+        )]);
+        let err = crate::ga_backend::runtime::execute_module(
+            &lower_ga_ops(&sqrt_neg).unwrap(),
+            "sqrt_neg",
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::ga_backend::runtime::RuntimeError::NonFinite(_)
+        ));
+
+        let overflow = Module::new(vec![Function::new(
+            "overflow",
+            vec![],
+            vec![
+                Inst::Const {
+                    dst: Value(0),
+                    value: f32::MAX,
+                },
+                Inst::Const {
+                    dst: Value(1),
+                    value: f32::MAX,
+                },
+                Inst::FMul {
+                    dst: Value(2),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+            ],
+            Some(Value(2)),
+        )]);
+        let lowered_over = lower_ga_ops(&overflow).unwrap();
+        for inst in &lowered_over.functions[0].insts {
+            if let Inst::Const { value, .. } = inst {
+                assert!(value.is_finite());
+            }
+        }
+        let err =
+            crate::ga_backend::runtime::execute_module(&lowered_over, "overflow", &[]).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::ga_backend::runtime::RuntimeError::NonFinite(_)
+        ));
+    }
+
+    #[test]
+    fn cse_collapses_duplicate_pure_chains() {
+        let f = Function::new(
+            "cse",
+            vec![Value(0), Value(1)],
+            vec![
+                Inst::FAdd {
+                    dst: Value(2),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::FAdd {
+                    dst: Value(3),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::FMul {
+                    dst: Value(4),
+                    lhs: Value(2),
+                    rhs: Value(3),
+                },
+            ],
+            Some(Value(4)),
+        );
+        let lowered = lower_ga_ops(&Module::new(vec![f])).unwrap();
+        let func = &lowered.functions[0];
+        let add_count = func
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::FAdd { .. }))
+            .count();
+        assert_eq!(
+            add_count, 1,
+            "duplicate add should be CSE'd: {:?}",
+            func.insts
+        );
+        let res = run_scalar(&lowered, "cse", &[2.0, 5.0]);
+        assert_close(res, 49.0, "cse");
+    }
+
+    #[test]
+    fn dce_removes_dead_pure_but_keeps_store_and_ret() {
+        let f = Function::new(
+            "dce",
+            vec![Value(0)],
+            vec![
+                Inst::Const {
+                    dst: Value(1),
+                    value: 10.0,
+                },
+                Inst::FMul {
+                    dst: Value(2),
+                    lhs: Value(0),
+                    rhs: Value(1),
+                }, // dead
+                Inst::Const {
+                    dst: Value(3),
+                    value: 7.0,
+                },
+                Inst::Store {
+                    src: Value(3),
+                    slot: 1,
+                },
+                Inst::Load {
+                    dst: Value(4),
+                    slot: 1,
+                },
+            ],
+            Some(Value(4)),
+        );
+        let lowered = lower_ga_ops(&Module::new(vec![f])).unwrap();
+        let func = &lowered.functions[0];
+        assert!(
+            !func.insts.iter().any(|i| matches!(i, Inst::FMul { .. })),
+            "dead mul must be removed"
+        );
+        assert!(
+            func.insts.iter().any(|i| matches!(i, Inst::Store { .. })),
+            "store must remain"
+        );
+        assert!(
+            func.insts.iter().any(|i| matches!(i, Inst::Load { .. })),
+            "load must remain"
+        );
+        assert_eq!(func.ret, Some(Value(4)));
+        let res = crate::ga_backend::runtime::execute_module(&lowered, "dce", &[3.0]).unwrap();
+        assert_eq!(res.return_value, Some(7.0));
+        assert_eq!(res.slots.get(1).copied(), Some(7.0));
+    }
+
+    #[test]
+    fn lowering_is_deterministic_and_byte_identical() {
+        let m = t314_fixture_module();
+        let a = lower_ga_ops(&m).unwrap();
+        let b = lower_ga_ops(&m).unwrap();
+        assert_eq!(a, b);
+        // Also deterministic on new-ops mix.
+        let s = Signature::new(3, 0, 1).unwrap();
+        let ty = GaType {
+            sig: s,
+            mask: BladeMask::full(4).unwrap(),
+        };
+        let m2 = Module::new(vec![Function::new(
+            "mix",
+            vec![Value(0), Value(1), Value(2)],
+            vec![
+                Inst::GaAdd {
+                    dst: Value(3),
+                    ty,
+                    lhs: Value(0),
+                    rhs: Value(1),
+                },
+                Inst::GaSub {
+                    dst: Value(4),
+                    ty,
+                    lhs: Value(3),
+                    rhs: Value(2),
+                },
+                Inst::GaScale {
+                    dst: Value(5),
+                    ty,
+                    src: Value(4),
+                    scalar: Value(1),
+                },
+                Inst::Reverse {
+                    dst: Value(6),
+                    ty,
+                    src: Value(5),
+                },
+                Inst::GradeProject {
+                    dst: Value(7),
+                    ty,
+                    src: Value(6),
+                    grade: 0,
+                },
+                Inst::Wedge {
+                    dst: Value(8),
+                    ty,
+                    lhs: Value(7),
+                    rhs: Value(1),
+                },
+                Inst::LeftContraction {
+                    dst: Value(9),
+                    ty,
+                    lhs: Value(8),
+                    rhs: Value(2),
+                },
+            ],
+            Some(Value(9)),
+        )]);
+        let l1 = lower_ga_ops(&m2).unwrap();
+        let l2 = lower_ga_ops(&m2).unwrap();
+        assert_eq!(l1, l2);
     }
 }
