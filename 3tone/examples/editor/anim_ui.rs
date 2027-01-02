@@ -453,6 +453,449 @@ impl AnimationWorkspaceState {
         }
     }
 
+    /// Select a track by index (clamped/validated).
+    pub fn select_track(&mut self, index: usize) {
+        if self.tracks.is_empty() {
+            self.selected_track = 0;
+            self.selected_key = 0;
+            return;
+        }
+        self.selected_track = index.min(self.tracks.len() - 1);
+        self.clamp_selection();
+    }
+
+    /// Select a key in the current track.
+    pub fn select_key(&mut self, index: usize) {
+        let count = self.current_track().map_or(0, EditableTrack::key_count);
+        if count == 0 {
+            self.selected_key = 0;
+            return;
+        }
+        self.selected_key = index.min(count - 1);
+    }
+
+    /// Select an event by index.
+    pub fn select_event(&mut self, index: usize) {
+        if self.events.is_empty() {
+            self.selected_event = 0;
+            return;
+        }
+        self.selected_event = index.min(self.events.len() - 1);
+    }
+
+    /// Pick nearest key in a track to `time_s` within `tolerance_s`.
+    /// Deterministic: smallest abs delta, tie-break by smaller index.
+    #[must_use]
+    pub fn pick_key_nearest(
+        &self,
+        track_index: usize,
+        time_s: f64,
+        tolerance_s: f64,
+    ) -> Option<usize> {
+        let track = self.tracks.get(track_index)?;
+        let key_times: Vec<f64> = match track {
+            EditableTrack::Motor { keys, .. } => keys.iter().map(|k| k.time).collect(),
+            EditableTrack::Scalar { keys, .. } => keys.iter().map(|k| k.time).collect(),
+        };
+        pick_nearest_index(&key_times, time_s, tolerance_s)
+    }
+
+    /// Pick nearest event to `time_s` within `tolerance_s`.
+    /// Deterministic: smallest abs delta, tie-break by smaller index.
+    #[must_use]
+    pub fn pick_event_nearest(&self, time_s: f64, tolerance_s: f64) -> Option<usize> {
+        let event_times: Vec<f64> = self.events.iter().map(|e| e.time).collect();
+        pick_nearest_index(&event_times, time_s, tolerance_s)
+    }
+
+    /// Select nearest key in the given track (if any) and scrub playhead to it.
+    pub fn select_key_by_time(
+        &mut self,
+        track_index: usize,
+        time_s: f64,
+        tolerance_s: f64,
+    ) -> bool {
+        let Some(index) = self.pick_key_nearest(track_index, time_s, tolerance_s) else {
+            return false;
+        };
+        self.selected_track = track_index.min(self.tracks.len().saturating_sub(1));
+        self.selected_key = index;
+        if let Some(t) = self.selected_key_time() {
+            self.playhead_s = t.clamp(0.0, self.duration_s.max(0.0));
+        }
+        true
+    }
+
+    /// Select nearest event (if any) and scrub playhead to it.
+    pub fn select_event_by_time(&mut self, time_s: f64, tolerance_s: f64) -> bool {
+        let Some(index) = self.pick_event_nearest(time_s, tolerance_s) else {
+            return false;
+        };
+        self.selected_event = index;
+        if let Some(ev) = self.events.get(index) {
+            self.playhead_s = ev.time.clamp(0.0, self.duration_s.max(0.0));
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn selected_key_time(&self) -> Option<f64> {
+        let track = self.tracks.get(self.selected_track)?;
+        match track {
+            EditableTrack::Motor { keys, .. } => keys.get(self.selected_key).map(|k| k.time),
+            EditableTrack::Scalar { keys, .. } => keys.get(self.selected_key).map(|k| k.time),
+        }
+    }
+
+    /// Duplicate selected key to the current playhead. Refuses duplicate time.
+    pub fn duplicate_selected_key_to_playhead(&mut self, lang: Lang) {
+        let playhead = self.playhead_s;
+        let Some(track) = self.tracks.get(self.selected_track) else {
+            self.set_error(lang.s().anim_err_no_track.to_string());
+            return;
+        };
+        // Validate first (no mutation on error).
+        match track {
+            EditableTrack::Motor { keys, .. } => {
+                if keys.is_empty() {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                }
+                if self.selected_key >= keys.len() {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                }
+                if keys.len() >= MAX_KEYS_UI {
+                    self.set_error(lang::msg_anim_limit_keys(lang, MAX_KEYS_UI));
+                    return;
+                }
+                if keys.iter().any(|k| (k.time - playhead).abs() < 1e-6) {
+                    self.set_error(lang.s().anim_err_duplicate_key_time.to_string());
+                    return;
+                }
+                let src = keys[self.selected_key].clone();
+                let mut new_key = src;
+                new_key.time = playhead;
+                let Some(track_mut) = self.tracks.get_mut(self.selected_track) else {
+                    self.set_error(lang.s().anim_err_no_track.to_string());
+                    return;
+                };
+                if let EditableTrack::Motor { keys, .. } = track_mut {
+                    keys.push(new_key);
+                    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+                    if let Some(index) = keys.iter().position(|k| (k.time - playhead).abs() < 1e-6)
+                    {
+                        self.selected_key = index;
+                    }
+                }
+            }
+            EditableTrack::Scalar { keys, .. } => {
+                if keys.is_empty() {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                }
+                if self.selected_key >= keys.len() {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                }
+                if keys.len() >= MAX_KEYS_UI {
+                    self.set_error(lang::msg_anim_limit_keys(lang, MAX_KEYS_UI));
+                    return;
+                }
+                if keys.iter().any(|k| (k.time - playhead).abs() < 1e-6) {
+                    self.set_error(lang.s().anim_err_duplicate_key_time.to_string());
+                    return;
+                }
+                let src = keys[self.selected_key].clone();
+                let mut new_key = src;
+                new_key.time = playhead;
+                let Some(track_mut) = self.tracks.get_mut(self.selected_track) else {
+                    self.set_error(lang.s().anim_err_no_track.to_string());
+                    return;
+                };
+                if let EditableTrack::Scalar { keys, .. } = track_mut {
+                    keys.push(new_key);
+                    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+                    if let Some(index) = keys.iter().position(|k| (k.time - playhead).abs() < 1e-6)
+                    {
+                        self.selected_key = index;
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+        self.set_status(lang.s().anim_status_key_duplicated.to_string());
+    }
+
+    /// Cycle interpolation of the selected key.
+    pub fn cycle_selected_key_interpolation(&mut self, lang: Lang) {
+        let Some(track) = self.tracks.get_mut(self.selected_track) else {
+            self.set_error(lang.s().anim_err_no_track.to_string());
+            return;
+        };
+        match track {
+            EditableTrack::Motor { keys, .. } => {
+                let Some(key) = keys.get_mut(self.selected_key) else {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                };
+                key.interpolation = next_motor_interp(key.interpolation);
+            }
+            EditableTrack::Scalar { keys, .. } => {
+                let Some(key) = keys.get_mut(self.selected_key) else {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                };
+                key.interpolation = next_scalar_interp(key.interpolation);
+            }
+        }
+        self.dirty = true;
+        self.set_status(lang.s().anim_status_interp_changed.to_string());
+    }
+
+    /// Move selected key time by delta seconds. Rejects collisions/out-of-range.
+    pub fn nudge_selected_key_time(&mut self, delta_s: f64, lang: Lang) {
+        if !delta_s.is_finite() {
+            self.set_error(lang.s().anim_err_invalid_time.to_string());
+            return;
+        }
+        let Some(track) = self.tracks.get(self.selected_track) else {
+            self.set_error(lang.s().anim_err_no_track.to_string());
+            return;
+        };
+        let (count, old_time) = match track {
+            EditableTrack::Motor { keys, .. } => {
+                let Some(k) = keys.get(self.selected_key) else {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                };
+                (keys.len(), k.time)
+            }
+            EditableTrack::Scalar { keys, .. } => {
+                let Some(k) = keys.get(self.selected_key) else {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                };
+                (keys.len(), k.time)
+            }
+        };
+        if count == 0 {
+            self.set_error(lang.s().anim_err_no_key.to_string());
+            return;
+        }
+        let new_time = (old_time + delta_s).clamp(0.0, self.duration_s.max(0.0));
+        if (new_time - old_time).abs() < 1e-12 {
+            self.set_status(lang.s().anim_status_key_time_changed.to_string());
+            return;
+        }
+        // Check collision against other keys.
+        let collision = match track {
+            EditableTrack::Motor { keys, .. } => keys
+                .iter()
+                .enumerate()
+                .any(|(i, k)| i != self.selected_key && (k.time - new_time).abs() < 1e-6),
+            EditableTrack::Scalar { keys, .. } => keys
+                .iter()
+                .enumerate()
+                .any(|(i, k)| i != self.selected_key && (k.time - new_time).abs() < 1e-6),
+        };
+        if collision {
+            self.set_error(lang.s().anim_err_duplicate_key_time.to_string());
+            return;
+        }
+        let Some(track_mut) = self.tracks.get_mut(self.selected_track) else {
+            self.set_error(lang.s().anim_err_no_track.to_string());
+            return;
+        };
+        match track_mut {
+            EditableTrack::Motor { keys, .. } => {
+                if let Some(k) = keys.get_mut(self.selected_key) {
+                    k.time = new_time;
+                }
+                keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+                if let Some(index) = keys.iter().position(|k| (k.time - new_time).abs() < 1e-9) {
+                    self.selected_key = index;
+                }
+            }
+            EditableTrack::Scalar { keys, .. } => {
+                if let Some(k) = keys.get_mut(self.selected_key) {
+                    k.time = new_time;
+                }
+                keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+                if let Some(index) = keys.iter().position(|k| (k.time - new_time).abs() < 1e-9) {
+                    self.selected_key = index;
+                }
+            }
+        }
+        self.dirty = true;
+        self.set_status(lang.s().anim_status_key_time_changed.to_string());
+    }
+
+    /// Nudge selected motor key angle (degrees) or scalar value depending on track type.
+    pub fn nudge_selected_key_value(&mut self, delta: f64, lang: Lang) {
+        if !delta.is_finite() {
+            self.set_error(lang.s().anim_err_invalid_value.to_string());
+            return;
+        }
+        let Some(track) = self.tracks.get_mut(self.selected_track) else {
+            self.set_error(lang.s().anim_err_no_track.to_string());
+            return;
+        };
+        match track {
+            EditableTrack::Motor { keys, .. } => {
+                let Some(key) = keys.get_mut(self.selected_key) else {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                };
+                let next = key.angle_deg + delta;
+                if !next.is_finite() || next.abs() > 36000.0 {
+                    self.set_error(lang.s().anim_err_invalid_value.to_string());
+                    return;
+                }
+                key.angle_deg = next;
+            }
+            EditableTrack::Scalar { keys, .. } => {
+                let Some(key) = keys.get_mut(self.selected_key) else {
+                    self.set_error(lang.s().anim_err_no_key.to_string());
+                    return;
+                };
+                let next = f64::from(key.value) + delta;
+                if !next.is_finite() || next > f64::from(f32::MAX) || next < f64::from(f32::MIN) {
+                    self.set_error(lang.s().anim_err_invalid_value.to_string());
+                    return;
+                }
+                key.value = next as f32;
+            }
+        }
+        self.dirty = true;
+        self.set_status(lang.s().anim_status_value_changed.to_string());
+    }
+
+    pub fn jump_start(&mut self) {
+        self.scrub_to(0.0);
+    }
+
+    pub fn jump_end(&mut self) {
+        self.scrub_to(self.duration_s);
+    }
+
+    pub fn step_frame(&mut self, frames: i32) {
+        let step = 1.0 / 30.0;
+        let delta = f64::from(frames) * step;
+        self.scrub_to(self.playhead_s + delta);
+    }
+
+    pub fn jump_prev_key(&mut self, lang: Lang) {
+        let Some(track) = self.tracks.get(self.selected_track) else {
+            self.set_error(lang.s().anim_err_no_track.to_string());
+            return;
+        };
+        let times: Vec<f64> = match track {
+            EditableTrack::Motor { keys, .. } => keys.iter().map(|k| k.time).collect(),
+            EditableTrack::Scalar { keys, .. } => keys.iter().map(|k| k.time).collect(),
+        };
+        if times.is_empty() {
+            self.set_error(lang.s().anim_err_no_key.to_string());
+            return;
+        }
+        let target = self.playhead_s - 1e-6;
+        let mut candidate: Option<(usize, f64)> = None;
+        for (i, t) in times.iter().copied().enumerate() {
+            if t <= target {
+                candidate = Some((i, t));
+            }
+        }
+        if let Some((i, t)) = candidate {
+            self.selected_key = i;
+            self.scrub_to(t);
+            self.set_status(lang.s().anim_status_jump_key.to_string());
+        } else {
+            // wrap-less: go to first key
+            self.selected_key = 0;
+            self.scrub_to(times[0]);
+            self.set_status(lang.s().anim_status_jump_key.to_string());
+        }
+    }
+
+    pub fn jump_next_key(&mut self, lang: Lang) {
+        let Some(track) = self.tracks.get(self.selected_track) else {
+            self.set_error(lang.s().anim_err_no_track.to_string());
+            return;
+        };
+        let times: Vec<f64> = match track {
+            EditableTrack::Motor { keys, .. } => keys.iter().map(|k| k.time).collect(),
+            EditableTrack::Scalar { keys, .. } => keys.iter().map(|k| k.time).collect(),
+        };
+        if times.is_empty() {
+            self.set_error(lang.s().anim_err_no_key.to_string());
+            return;
+        }
+        let target = self.playhead_s + 1e-6;
+        let mut candidate: Option<(usize, f64)> = None;
+        for (i, t) in times.iter().copied().enumerate() {
+            if t >= target {
+                candidate = Some((i, t));
+                break;
+            }
+        }
+        if let Some((i, t)) = candidate {
+            self.selected_key = i;
+            self.scrub_to(t);
+            self.set_status(lang.s().anim_status_jump_key.to_string());
+        } else {
+            let last = times.len() - 1;
+            self.selected_key = last;
+            self.scrub_to(times[last]);
+            self.set_status(lang.s().anim_status_jump_key.to_string());
+        }
+    }
+
+    pub fn jump_prev_event(&mut self, lang: Lang) {
+        if self.events.is_empty() {
+            self.set_error(lang.s().anim_err_no_event.to_string());
+            return;
+        }
+        let target = self.playhead_s - 1e-6;
+        let mut candidate: Option<(usize, f64)> = None;
+        for (i, ev) in self.events.iter().enumerate() {
+            if ev.time <= target {
+                candidate = Some((i, ev.time));
+            }
+        }
+        if let Some((i, t)) = candidate {
+            self.selected_event = i;
+            self.scrub_to(t);
+        } else {
+            self.selected_event = 0;
+            self.scrub_to(self.events[0].time);
+        }
+        self.set_status(lang.s().anim_status_jump_event.to_string());
+    }
+
+    pub fn jump_next_event(&mut self, lang: Lang) {
+        if self.events.is_empty() {
+            self.set_error(lang.s().anim_err_no_event.to_string());
+            return;
+        }
+        let target = self.playhead_s + 1e-6;
+        let mut candidate: Option<(usize, f64)> = None;
+        for (i, ev) in self.events.iter().enumerate() {
+            if ev.time >= target {
+                candidate = Some((i, ev.time));
+                break;
+            }
+        }
+        if let Some((i, t)) = candidate {
+            self.selected_event = i;
+            self.scrub_to(t);
+        } else {
+            let last = self.events.len() - 1;
+            self.selected_event = last;
+            self.scrub_to(self.events[last].time);
+        }
+        self.set_status(lang.s().anim_status_jump_event.to_string());
+    }
+
     pub fn build_clip(&self) -> Result<AnimationClip, String> {
         let name = self.clip_name.trim();
         if name.is_empty() {
@@ -1434,6 +1877,50 @@ fn next_event_id(events: &[EditableEvent]) -> u32 {
     }
 }
 
+fn pick_nearest_index(sample_times: &[f64], time_s: f64, tolerance_s: f64) -> Option<usize> {
+    if !time_s.is_finite() || !tolerance_s.is_finite() || tolerance_s < 0.0 {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (index, t) in sample_times.iter().copied().enumerate() {
+        if !t.is_finite() {
+            continue;
+        }
+        let d = (t - time_s).abs();
+        if d > tolerance_s {
+            continue;
+        }
+        match best {
+            None => best = Some((index, d)),
+            Some((best_index, best_d)) => {
+                if d < best_d || ((d - best_d).abs() <= 1e-12 && index < best_index) {
+                    best = Some((index, d));
+                } else {
+                    let _ = best_index;
+                }
+            }
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+fn next_motor_interp(current: Interpolation) -> Interpolation {
+    match current {
+        Interpolation::Slerp => Interpolation::Nlerp,
+        Interpolation::Nlerp => Interpolation::Step,
+        // Linear is not a native motor mode; cycle into a valid Step/Slerp target.
+        Interpolation::Step | Interpolation::Linear => Interpolation::Slerp,
+    }
+}
+
+fn next_scalar_interp(current: Interpolation) -> Interpolation {
+    match current {
+        Interpolation::Linear => Interpolation::Step,
+        // Motor-only modes map to linear for scalar tracks.
+        Interpolation::Step | Interpolation::Slerp | Interpolation::Nlerp => Interpolation::Linear,
+    }
+}
+
 fn sample_motor_source(keys: &[EditableMotorKey], time: f64) -> ([f64; 3], f64, Interpolation) {
     if keys.is_empty() {
         return ([0.0, 0.0, 0.0], 0.0, Interpolation::Slerp);
@@ -1546,7 +2033,14 @@ impl TimelineLayout {
         self.x + norm * self.width
     }
 
+    /// Convert an x coordinate to timeline time (seconds), clamped to [0, duration].
+    /// Hit-test a point against the timeline rectangle.
     #[cfg(test)]
+    #[must_use]
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+    }
+
     #[must_use]
     pub fn x_to_time(self, x: f32) -> f64 {
         if self.width <= 0.0 || !self.duration_s.is_finite() || self.duration_s <= 0.0 {
@@ -1554,12 +2048,6 @@ impl TimelineLayout {
         }
         let norm = f64::from(((x - self.x) / self.width).clamp(0.0, 1.0));
         norm * self.duration_s
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
     }
 }
 
@@ -1716,7 +2204,7 @@ mod tests {
         let path = dir.join("scenes").join("bad.clip.ogon");
 
         // Build a valid doc then corrupt it (keeps syntax valid).
-        let mut state = AnimationWorkspaceState::new(&dir);
+        let state = AnimationWorkspaceState::new(&dir);
         let mut doc = make_anim_doc(&state).expect("make doc");
         // Add a motor track with invalid joint (out of u16 range).
         let bad_track = threetone::ogon::OgonNode::new("MotorTrack", "motor_bad")
@@ -1780,5 +2268,222 @@ mod tests {
         assert!((layout.x_to_time(110.0) - 1.0).abs() < 0.001);
         assert!(layout.contains(15.0, 25.0));
         assert!(!layout.contains(5.0, 25.0));
+        // clamp
+        assert!((layout.x_to_time(-100.0) - 0.0).abs() < 1e-9);
+        assert!((layout.x_to_time(999.0) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pick_key_nearest_is_deterministic_with_tie_break() {
+        let dir = temp_dir("pick_key");
+        let mut state = AnimationWorkspaceState::new(&dir);
+        // default motor track has keys at 0.0 and 1.0
+        assert_eq!(state.pick_key_nearest(0, 0.02, 0.05), Some(0));
+        assert_eq!(state.pick_key_nearest(0, 0.98, 0.05), Some(1));
+        assert_eq!(state.pick_key_nearest(0, 0.5, 0.1), None);
+        // tie: two keys equidistant -> smaller index
+        state.tracks.push(EditableTrack::Motor {
+            joint: 1,
+            keys: vec![
+                EditableMotorKey {
+                    time: 0.2,
+                    translation: [0.0; 3],
+                    angle_deg: 0.0,
+                    interpolation: Interpolation::Slerp,
+                },
+                EditableMotorKey {
+                    time: 0.4,
+                    translation: [0.0; 3],
+                    angle_deg: 0.0,
+                    interpolation: Interpolation::Slerp,
+                },
+            ],
+        });
+        // distance to 0.3 is 0.1 for both -> pick index 0
+        assert_eq!(state.pick_key_nearest(1, 0.3, 0.1 + 1e-9), Some(0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn select_key_and_event_by_time_scrubs_and_selects() {
+        let dir = temp_dir("select_time");
+        let mut state = AnimationWorkspaceState::new(&dir);
+        state.events.clear();
+        state.selected_event = 0;
+        state.add_event_at_playhead(Lang::En); // at 0.0
+        state.scrub_to(0.8);
+        state.add_event_at_playhead(Lang::En);
+        assert_eq!(state.events.len(), 2);
+        assert!(state.select_event_by_time(0.79, 0.05));
+        assert_eq!(state.selected_event, 1);
+        assert!((state.playhead_s - 0.8).abs() < 1e-9);
+        assert!(state.select_key_by_time(0, 0.01, 0.05));
+        assert_eq!(state.selected_key, 0);
+        assert!((state.playhead_s - 0.0).abs() < 1e-9);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_selected_key_to_playhead_and_reject_duplicate() {
+        let dir = temp_dir("dup_playhead");
+        let mut state = AnimationWorkspaceState::new(&dir);
+        state.select_key(0);
+        state.scrub_to(0.5);
+        let before = state.clone();
+        state.duplicate_selected_key_to_playhead(Lang::En);
+        assert!(state.last_error.is_none(), "err: {:?}", state.last_error);
+        assert_eq!(state.tracks[0].key_count(), 3);
+        assert!(state.dirty);
+        // selected should be the new key at 0.5
+        let t = state.selected_key_time().unwrap_or(-1.0);
+        assert!((t - 0.5).abs() < 1e-9);
+        // duplicate at same time must fail and not mutate
+        let snapshot = state.clone();
+        state.duplicate_selected_key_to_playhead(Lang::En);
+        assert!(state.last_error.is_some());
+        assert_eq!(state.tracks[0].key_count(), snapshot.tracks[0].key_count());
+        assert_eq!(state.selected_key, snapshot.selected_key);
+        // no partial mutation: track keys identical
+        match (&state.tracks[0], &snapshot.tracks[0]) {
+            (EditableTrack::Motor { keys: a, .. }, EditableTrack::Motor { keys: b, .. }) => {
+                assert_eq!(a.len(), b.len());
+                for (ka, kb) in a.iter().zip(b.iter()) {
+                    assert!((ka.time - kb.time).abs() < 1e-12);
+                }
+            }
+            _ => panic!("expected motor track"),
+        }
+        let _ = before;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cycle_interp_and_nudge_value_time_work_and_validate() {
+        let dir = temp_dir("interp_nudge");
+        let mut state = AnimationWorkspaceState::new(&dir);
+        state.select_key(0);
+        let before_interp = match &state.tracks[0] {
+            EditableTrack::Motor { keys, .. } => keys[0].interpolation,
+            _ => panic!("motor"),
+        };
+        state.cycle_selected_key_interpolation(Lang::En);
+        let after_interp = match &state.tracks[0] {
+            EditableTrack::Motor { keys, .. } => keys[0].interpolation,
+            _ => panic!("motor"),
+        };
+        assert_ne!(format!("{before_interp:?}"), format!("{after_interp:?}"));
+        assert!(state.dirty);
+
+        // nudge time
+        state.select_key(1); // key at 1.0
+        let before = state.clone();
+        state.nudge_selected_key_time(-0.25, Lang::En);
+        let t = state.selected_key_time().unwrap_or(-1.0);
+        assert!((t - 0.75).abs() < 1e-9);
+        // collision: move toward 0.0 key
+        let snap = state.clone();
+        state.nudge_selected_key_time(-0.75, Lang::En); // would collide with 0.0
+        assert!(state.last_error.is_some());
+        assert_eq!(snap.selected_key_time(), state.selected_key_time());
+        match (&state.tracks[0], &snap.tracks[0]) {
+            (EditableTrack::Motor { keys: a, .. }, EditableTrack::Motor { keys: b, .. }) => {
+                assert_eq!(a.len(), b.len());
+                for (ka, kb) in a.iter().zip(b.iter()) {
+                    assert!((ka.time - kb.time).abs() < 1e-12);
+                    assert!((ka.angle_deg - kb.angle_deg).abs() < 1e-12);
+                }
+            }
+            _ => panic!("motor"),
+        }
+
+        // value nudge
+        state.select_key(0);
+        state.nudge_selected_key_value(10.0, Lang::En);
+        match &state.tracks[0] {
+            EditableTrack::Motor { keys, .. } => assert!((keys[0].angle_deg - 10.0).abs() < 1e-9),
+            _ => panic!("motor"),
+        }
+        // invalid delta (NaN) must not mutate
+        let snap2 = state.clone();
+        state.nudge_selected_key_value(f64::NAN, Lang::En);
+        assert!(state.last_error.is_some());
+        match (&state.tracks[0], &snap2.tracks[0]) {
+            (EditableTrack::Motor { keys: a, .. }, EditableTrack::Motor { keys: b, .. }) => {
+                assert!((a[0].angle_deg - b[0].angle_deg).abs() < 1e-12);
+            }
+            _ => panic!("motor"),
+        }
+        let _ = before;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn navigation_prev_next_start_end_frame_is_deterministic() {
+        let dir = temp_dir("nav");
+        let mut state = AnimationWorkspaceState::new(&dir);
+        state.duration_s = 2.0;
+        state.clamp_selection();
+        state.scrub_to(0.5);
+        state.jump_next_key(Lang::En);
+        assert!((state.playhead_s - 1.0).abs() < 1e-9);
+        assert_eq!(state.selected_key, 1);
+        state.jump_next_key(Lang::En);
+        assert!((state.playhead_s - 1.0).abs() < 1e-9); // stays at last
+        state.jump_prev_key(Lang::En);
+        assert!((state.playhead_s - 0.0).abs() < 1e-9);
+        assert_eq!(state.selected_key, 0);
+        state.jump_end();
+        assert!((state.playhead_s - 2.0).abs() < 1e-9);
+        state.jump_start();
+        assert!((state.playhead_s - 0.0).abs() < 1e-9);
+        state.step_frame(1);
+        assert!((state.playhead_s - (1.0 / 30.0)).abs() < 1e-9);
+        state.step_frame(-2);
+        assert!((state.playhead_s - 0.0).abs() < 1e-9); // clamped
+
+        // events
+        state.add_event_at_playhead(Lang::En); // t=0
+        state.scrub_to(1.0);
+        state.add_event_at_playhead(Lang::En);
+        state.scrub_to(0.5);
+        state.jump_next_event(Lang::En);
+        assert!((state.playhead_s - 1.0).abs() < 1e-9);
+        state.jump_prev_event(Lang::En);
+        assert!((state.playhead_s - 0.0).abs() < 1e-9);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_navigation_and_edits_do_not_mutate() {
+        let dir = temp_dir("invalid_nav");
+        let mut state = AnimationWorkspaceState::new(&dir);
+        state.tracks.clear();
+        let snap = state.clone();
+        state.jump_next_key(Lang::En);
+        assert!(state.last_error.is_some());
+        assert_eq!(state.selected_track, snap.selected_track);
+        assert_eq!(state.selected_key, snap.selected_key);
+        assert!((state.playhead_s - snap.playhead_s).abs() < 1e-12);
+
+        let mut s2 = AnimationWorkspaceState::new(&dir);
+        s2.events.clear();
+        let snap2 = s2.clone();
+        s2.jump_prev_event(Lang::En);
+        assert!(s2.last_error.is_some());
+        assert_eq!(s2.events.len(), snap2.events.len());
+        assert!((s2.playhead_s - snap2.playhead_s).abs() < 1e-12);
+
+        let mut s3 = AnimationWorkspaceState::new(&dir);
+        let snap3 = s3.clone();
+        s3.nudge_selected_key_time(f64::NAN, Lang::En);
+        assert!(s3.last_error.is_some());
+        assert!((s3.playhead_s - snap3.playhead_s).abs() < 1e-12);
+        match (&s3.tracks[0], &snap3.tracks[0]) {
+            (EditableTrack::Motor { keys: a, .. }, EditableTrack::Motor { keys: b, .. }) => {
+                assert_eq!(a.len(), b.len());
+            }
+            _ => panic!("motor"),
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -14,6 +14,7 @@
 //! - masses/inertias are finite and positive for dynamic parts.
 
 use crate::ga::{GaError, Motor};
+use crate::ogon::{OgonDocument, OgonError, OgonMetadata, OgonNode, OgonValue, OGON_VERSION};
 use crate::physics::{
     BodyDesc, BodyHandle, BodyMotion, ConstraintDesc, ConstraintHandle, ConstraintKind,
     PhysicsError, PhysicsWorld, Quat, Shape, StepReport, Vec3, WorldConfig, MAX_BODIES,
@@ -302,6 +303,23 @@ pub enum RagdollError {
         /// Reason.
         reason: &'static str,
     },
+    /// State does not match the ragdoll structure.
+    StateMismatch(&'static str),
+    /// A state field is invalid.
+    InvalidState(&'static str),
+    /// OGON payload is malformed or violates the ragdoll schema.
+    InvalidOgon(String),
+    /// JSON is not accepted by this OGON codec.
+    JsonNotAllowed,
+    /// OGON payload exceeds the configured size limit.
+    OgonTooLarge {
+        /// Actual size in bytes.
+        size: usize,
+        /// Configured limit in bytes.
+        limit: usize,
+    },
+    /// OGON parser/serializer error.
+    Ogon(OgonError),
     /// Underlying physics world returned an error.
     Physics(PhysicsError),
 }
@@ -328,6 +346,17 @@ impl fmt::Display for RagdollError {
             Self::InvalidJointOverride { joint, reason } => {
                 write!(f, "invalid ragdoll override for joint {joint}: {reason}")
             }
+            Self::StateMismatch(msg) => write!(f, "ragdoll state mismatch: {msg}"),
+            Self::InvalidState(msg) => write!(f, "invalid ragdoll state: {msg}"),
+            Self::InvalidOgon(msg) => write!(f, "invalid ragdoll OGON: {msg}"),
+            Self::JsonNotAllowed => f.write_str("JSON is not accepted by the ragdoll OGON codec"),
+            Self::OgonTooLarge { size, limit } => {
+                write!(
+                    f,
+                    "ragdoll OGON payload is too large: {size} bytes (limit {limit})"
+                )
+            }
+            Self::Ogon(err) => write!(f, "ragdoll OGON error: {err}"),
             Self::Physics(err) => write!(f, "physics error: {err}"),
         }
     }
@@ -338,6 +367,7 @@ impl std::error::Error for RagdollError {
         match self {
             Self::InvalidSkeleton(err) => Some(err),
             Self::InvalidPoseTransform { source, .. } => Some(source),
+            Self::Ogon(err) => Some(err),
             Self::Physics(err) => Some(err),
             _ => None,
         }
@@ -356,6 +386,12 @@ impl From<SkeletonError> for RagdollError {
     }
 }
 
+impl From<OgonError> for RagdollError {
+    fn from(value: OgonError) -> Self {
+        Self::Ogon(value)
+    }
+}
+
 /// Mapping between a skeleton joint and its physics body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RagdollPart {
@@ -366,6 +402,53 @@ pub struct RagdollPart {
     /// Shape used for the body.
     pub shape: Shape,
 }
+
+/// Snapshot of one ragdoll body state, keyed by skeleton joint index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RagdollBodyState {
+    /// Skeleton joint index this body belongs to.
+    pub joint_index: usize,
+    /// World-space position.
+    pub position: Vec3,
+    /// World-space orientation quaternion `[x, y, z, w]`.
+    pub orientation: Quat,
+    /// Linear velocity.
+    pub linear_velocity: Vec3,
+    /// Angular velocity.
+    pub angular_velocity: Vec3,
+    /// Body mass (kg-equivalent). For dynamic bodies must be in range.
+    pub mass: f32,
+    /// Restitution coefficient.
+    pub restitution: f32,
+    /// Friction coefficient.
+    pub friction: f32,
+    /// Linear damping.
+    pub linear_damping: f32,
+    /// Angular damping.
+    pub angular_damping: f32,
+    /// Collision shape.
+    pub shape: Shape,
+    /// Motion type.
+    pub motion: BodyMotion,
+}
+
+/// Serializable snapshot of a [`Ragdoll`] simulation state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RagdollState {
+    /// Root joint index, if any.
+    pub root_joint: Option<usize>,
+    /// Per-joint body states in deterministic joint order.
+    pub bodies: Vec<RagdollBodyState>,
+}
+
+pub const RAGDOLL_CONFIG_OGON_FORMAT: &str = "3tone.physics.ragdoll";
+pub const RAGDOLL_STATE_OGON_FORMAT: &str = "3tone.physics.ragdoll_state";
+pub const RAGDOLL_OGON_SCHEMA: &str = "1";
+const RAGDOLL_CONFIG_OGON_NODE_TYPE: &str = "RagdollConfig";
+const RAGDOLL_CONFIG_OGON_NODE_ID: &str = "ragdoll_config";
+const RAGDOLL_STATE_OGON_NODE_TYPE: &str = "RagdollState";
+const RAGDOLL_STATE_OGON_NODE_ID: &str = "ragdoll_state";
+const MAX_RAGDOLL_OGON_BYTES: usize = 2 * 1024 * 1024;
 
 /// A ragdoll built from a skeleton/pose.
 ///
@@ -649,6 +732,1283 @@ impl Ragdoll {
             .ok_or(RagdollError::UnknownJoint(joint_index))
     }
 }
+impl RagdollConfig {
+    /// Serialize this config (with no per-joint overrides) to a strict schema-1 OGON document.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, RagdollError> {
+        self.to_ogon_document_with_overrides(&BTreeMap::new())
+    }
+
+    /// Serialize this config and per-joint overrides to a strict schema-1 OGON document.
+    pub fn to_ogon_document_with_overrides(
+        &self,
+        overrides: &BTreeMap<usize, JointRagdollOverride>,
+    ) -> Result<OgonDocument, RagdollError> {
+        self.validate()?;
+        validate_joint_overrides_for_config(self, overrides)?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), RAGDOLL_CONFIG_OGON_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), RAGDOLL_OGON_SCHEMA.to_owned());
+        let mut node = OgonNode::new(RAGDOLL_CONFIG_OGON_NODE_TYPE, RAGDOLL_CONFIG_OGON_NODE_ID);
+        node.attributes.insert(
+            "shape".to_owned(),
+            OgonValue::String(shape_kind_name(self.shape).to_owned()),
+        );
+        node.attributes.insert(
+            "mass_per_joint".to_owned(),
+            ogon_f32(self.mass_per_joint, "mass_per_joint")?,
+        );
+        node.attributes
+            .insert("radius".to_owned(), ogon_f32(self.radius, "radius")?);
+        node.attributes.insert(
+            "half_height".to_owned(),
+            ogon_f32(self.half_height, "half_height")?,
+        );
+        node.attributes
+            .insert("scale".to_owned(), ogon_f32(self.scale, "scale")?);
+        node.attributes.insert(
+            "linear_damping".to_owned(),
+            ogon_f32(self.linear_damping, "linear_damping")?,
+        );
+        node.attributes.insert(
+            "angular_damping".to_owned(),
+            ogon_f32(self.angular_damping, "angular_damping")?,
+        );
+        node.attributes.insert(
+            "restitution".to_owned(),
+            ogon_f32(self.restitution, "restitution")?,
+        );
+        node.attributes
+            .insert("friction".to_owned(), ogon_f32(self.friction, "friction")?);
+        node.attributes.insert(
+            "min_angle".to_owned(),
+            ogon_f32(self.min_angle, "min_angle")?,
+        );
+        node.attributes.insert(
+            "max_angle".to_owned(),
+            ogon_f32(self.max_angle, "max_angle")?,
+        );
+        node.attributes
+            .insert("pin_root".to_owned(), OgonValue::Bool(self.pin_root));
+        node.attributes
+            .insert("overrides".to_owned(), encode_overrides(overrides)?);
+
+        let mut document = OgonDocument::new();
+        document.metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+        document.graph.add_node(node).map_err(RagdollError::Ogon)?;
+        Ok(document)
+    }
+
+    /// Parse a strict schema-1 OGON config document (overrides must be empty/defaulted by helper).
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, RagdollError> {
+        Ok(Self::from_ogon_document_with_overrides(document)?.0)
+    }
+
+    /// Parse a strict schema-1 OGON config document and its per-joint overrides.
+    pub fn from_ogon_document_with_overrides(
+        document: &OgonDocument,
+    ) -> Result<(Self, BTreeMap<usize, JointRagdollOverride>), RagdollError> {
+        validate_ogon_metadata(&document.metadata, RAGDOLL_CONFIG_OGON_FORMAT)?;
+        if !document.schemas.is_empty() {
+            return Err(invalid_ogon(
+                "ragdoll config OGON document must not contain schemas",
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(invalid_ogon(
+                "ragdoll config OGON document must not contain edges",
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(invalid_ogon(
+                "ragdoll config OGON document must contain exactly one node",
+            ));
+        }
+        let node = document
+            .graph
+            .nodes
+            .first()
+            .ok_or_else(|| invalid_ogon("ragdoll config OGON document is missing node"))?;
+        if node.type_name != RAGDOLL_CONFIG_OGON_NODE_TYPE {
+            return Err(invalid_ogon(format!(
+                "ragdoll config OGON node type must be {RAGDOLL_CONFIG_OGON_NODE_TYPE:?}"
+            )));
+        }
+        if node.id != RAGDOLL_CONFIG_OGON_NODE_ID {
+            return Err(invalid_ogon(format!(
+                "ragdoll config OGON node id must be {RAGDOLL_CONFIG_OGON_NODE_ID:?}"
+            )));
+        }
+        if !node.tags.is_empty() {
+            return Err(invalid_ogon("ragdoll config OGON node must not have tags"));
+        }
+        let allowed = [
+            "shape",
+            "mass_per_joint",
+            "radius",
+            "half_height",
+            "scale",
+            "linear_damping",
+            "angular_damping",
+            "restitution",
+            "friction",
+            "min_angle",
+            "max_angle",
+            "pin_root",
+            "overrides",
+        ];
+        ensure_only_keys(&node.attributes, &allowed, "ragdoll config OGON node")?;
+
+        let shape = parse_shape_kind(expect_attr(&node.attributes, "shape")?)?;
+        let mass_per_joint = expect_f32(
+            expect_attr(&node.attributes, "mass_per_joint")?,
+            "mass_per_joint",
+        )?;
+        let radius = expect_f32(expect_attr(&node.attributes, "radius")?, "radius")?;
+        let half_height = expect_f32(expect_attr(&node.attributes, "half_height")?, "half_height")?;
+        let scale = expect_f32(expect_attr(&node.attributes, "scale")?, "scale")?;
+        let linear_damping = expect_f32(
+            expect_attr(&node.attributes, "linear_damping")?,
+            "linear_damping",
+        )?;
+        let angular_damping = expect_f32(
+            expect_attr(&node.attributes, "angular_damping")?,
+            "angular_damping",
+        )?;
+        let restitution = expect_f32(expect_attr(&node.attributes, "restitution")?, "restitution")?;
+        let friction = expect_f32(expect_attr(&node.attributes, "friction")?, "friction")?;
+        let min_angle = expect_f32(expect_attr(&node.attributes, "min_angle")?, "min_angle")?;
+        let max_angle = expect_f32(expect_attr(&node.attributes, "max_angle")?, "max_angle")?;
+        let pin_root = expect_bool(expect_attr(&node.attributes, "pin_root")?, "pin_root")?;
+        let overrides = decode_overrides(expect_attr(&node.attributes, "overrides")?)?;
+
+        let config = Self {
+            shape,
+            mass_per_joint,
+            radius,
+            half_height,
+            scale,
+            linear_damping,
+            angular_damping,
+            restitution,
+            friction,
+            min_angle,
+            max_angle,
+            pin_root,
+        };
+        config.validate()?;
+        validate_joint_overrides_for_config(&config, &overrides)?;
+        Ok((config, overrides))
+    }
+
+    /// Serialize this config to a canonical deterministic OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, RagdollError> {
+        self.to_ogon_string_with_overrides(&BTreeMap::new())
+    }
+
+    /// Serialize this config and overrides to a canonical deterministic OGON string.
+    pub fn to_ogon_string_with_overrides(
+        &self,
+        overrides: &BTreeMap<usize, JointRagdollOverride>,
+    ) -> Result<String, RagdollError> {
+        let document = self.to_ogon_document_with_overrides(overrides)?;
+        let text = document.to_ogon().map_err(RagdollError::Ogon)?;
+        if text.len() > MAX_RAGDOLL_OGON_BYTES {
+            return Err(RagdollError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_RAGDOLL_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON string into a config.
+    pub fn from_ogon_str(text: &str) -> Result<Self, RagdollError> {
+        Ok(Self::from_ogon_str_with_overrides(text)?.0)
+    }
+
+    /// Parse a strict schema-1 OGON string into a config and overrides.
+    pub fn from_ogon_str_with_overrides(
+        text: &str,
+    ) -> Result<(Self, BTreeMap<usize, JointRagdollOverride>), RagdollError> {
+        if text.len() > MAX_RAGDOLL_OGON_BYTES {
+            return Err(RagdollError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_RAGDOLL_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_ogon("ragdoll OGON is empty"));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(RagdollError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(RagdollError::Ogon)?;
+        Self::from_ogon_document_with_overrides(&document)
+    }
+}
+
+impl RagdollState {
+    /// Validate the state snapshot.
+    pub fn validate(&self) -> Result<(), RagdollError> {
+        if self.bodies.len() > MAX_RAGDOLL_PARTS {
+            return Err(RagdollError::LimitExceeded(
+                "state body count exceeds limit",
+            ));
+        }
+        let mut seen = BTreeMap::new();
+        for (index, body) in self.bodies.iter().enumerate() {
+            if body.joint_index >= MAX_RAGDOLL_PARTS {
+                return Err(RagdollError::InvalidState("joint_index exceeds limit"));
+            }
+            if seen.insert(body.joint_index, index).is_some() {
+                return Err(RagdollError::InvalidState("duplicate joint_index in state"));
+            }
+            validate_body_state(body)?;
+        }
+        match self.root_joint {
+            Some(root) => {
+                if !seen.contains_key(&root) {
+                    return Err(RagdollError::InvalidState(
+                        "root_joint is not present in state bodies",
+                    ));
+                }
+            }
+            None => {
+                if !self.bodies.is_empty() {
+                    return Err(RagdollError::InvalidState(
+                        "non-empty state must declare root_joint",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serialize this state to a strict schema-1 OGON document.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, RagdollError> {
+        self.validate()?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), RAGDOLL_STATE_OGON_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), RAGDOLL_OGON_SCHEMA.to_owned());
+        let mut node = OgonNode::new(RAGDOLL_STATE_OGON_NODE_TYPE, RAGDOLL_STATE_OGON_NODE_ID);
+        node.attributes.insert(
+            "root_joint".to_owned(),
+            match self.root_joint {
+                Some(v) => ogon_usize(v, "root_joint")?,
+                None => OgonValue::Null,
+            },
+        );
+        let mut bodies = Vec::with_capacity(self.bodies.len());
+        for body in &self.bodies {
+            bodies.push(encode_body_state(body)?);
+        }
+        node.attributes
+            .insert("bodies".to_owned(), OgonValue::Array(bodies));
+
+        let mut document = OgonDocument::new();
+        document.metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+        document.graph.add_node(node).map_err(RagdollError::Ogon)?;
+        Ok(document)
+    }
+
+    /// Parse a strict schema-1 OGON state document.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, RagdollError> {
+        validate_ogon_metadata(&document.metadata, RAGDOLL_STATE_OGON_FORMAT)?;
+        if !document.schemas.is_empty() {
+            return Err(invalid_ogon(
+                "ragdoll state OGON document must not contain schemas",
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(invalid_ogon(
+                "ragdoll state OGON document must not contain edges",
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(invalid_ogon(
+                "ragdoll state OGON document must contain exactly one node",
+            ));
+        }
+        let node = document
+            .graph
+            .nodes
+            .first()
+            .ok_or_else(|| invalid_ogon("ragdoll state OGON document is missing node"))?;
+        if node.type_name != RAGDOLL_STATE_OGON_NODE_TYPE {
+            return Err(invalid_ogon(format!(
+                "ragdoll state OGON node type must be {RAGDOLL_STATE_OGON_NODE_TYPE:?}"
+            )));
+        }
+        if node.id != RAGDOLL_STATE_OGON_NODE_ID {
+            return Err(invalid_ogon(format!(
+                "ragdoll state OGON node id must be {RAGDOLL_STATE_OGON_NODE_ID:?}"
+            )));
+        }
+        if !node.tags.is_empty() {
+            return Err(invalid_ogon("ragdoll state OGON node must not have tags"));
+        }
+        ensure_only_keys(
+            &node.attributes,
+            &["root_joint", "bodies"],
+            "ragdoll state OGON node",
+        )?;
+
+        let root_joint = match expect_attr(&node.attributes, "root_joint")? {
+            OgonValue::Null => None,
+            v @ (OgonValue::Int(_) | OgonValue::Float(_)) => {
+                Some(expect_usize_number(v, "root_joint")?)
+            }
+            _ => {
+                return Err(invalid_ogon(
+                    "ragdoll state root_joint must be integer or null",
+                ))
+            }
+        };
+        let bodies_value = expect_attr(&node.attributes, "bodies")?;
+        let OgonValue::Array(items) = bodies_value else {
+            return Err(invalid_ogon("ragdoll state bodies must be an array"));
+        };
+        if items.len() > MAX_RAGDOLL_PARTS {
+            return Err(RagdollError::LimitExceeded(
+                "state body count exceeds limit",
+            ));
+        }
+        let mut bodies = Vec::with_capacity(items.len());
+        for item in items {
+            bodies.push(decode_body_state(item)?);
+        }
+        let state = Self { root_joint, bodies };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Serialize this state to a canonical deterministic OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, RagdollError> {
+        let document = self.to_ogon_document()?;
+        let text = document.to_ogon().map_err(RagdollError::Ogon)?;
+        if text.len() > MAX_RAGDOLL_OGON_BYTES {
+            return Err(RagdollError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_RAGDOLL_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON string into a state snapshot.
+    pub fn from_ogon_str(text: &str) -> Result<Self, RagdollError> {
+        if text.len() > MAX_RAGDOLL_OGON_BYTES {
+            return Err(RagdollError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_RAGDOLL_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_ogon("ragdoll state OGON is empty"));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(RagdollError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(RagdollError::Ogon)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
+impl Ragdoll {
+    /// Snapshot the current simulation state.
+    ///
+    /// The snapshot is keyed by skeleton joint index and contains body
+    /// transforms, velocities, and material/shape/motion properties needed for
+    /// deterministic restoration.
+    pub fn snapshot_state(&self) -> Result<RagdollState, RagdollError> {
+        let mut bodies = Vec::with_capacity(self.parts.len());
+        for part in &self.parts {
+            let body = self
+                .world
+                .body(part.body)
+                .ok_or(RagdollError::Physics(PhysicsError::UnknownBody(part.body)))?;
+            bodies.push(RagdollBodyState {
+                joint_index: part.joint_index,
+                position: body.position(),
+                orientation: body.orientation(),
+                linear_velocity: body.linear_velocity(),
+                angular_velocity: body.angular_velocity(),
+                mass: body.mass(),
+                restitution: body.restitution(),
+                friction: body.friction(),
+                linear_damping: body.linear_damping(),
+                angular_damping: body.angular_damping(),
+                shape: body.shape(),
+                motion: body.motion(),
+            });
+        }
+        let state = RagdollState {
+            root_joint: self.root_joint,
+            bodies,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Restore a previously captured state into this ragdoll.
+    ///
+    /// Transactional: validates the state and rebuilds a replacement world
+    /// before mutating `self`. The joint-to-part mapping and handle values are
+    /// preserved (bodies/constraints are recreated in the same deterministic
+    /// order).
+    pub fn restore_state(&mut self, state: &RagdollState) -> Result<(), RagdollError> {
+        state.validate()?;
+        if state.bodies.len() != self.parts.len() {
+            return Err(RagdollError::StateMismatch(
+                "state body count does not match ragdoll",
+            ));
+        }
+        if state.root_joint != self.root_joint {
+            return Err(RagdollError::StateMismatch(
+                "root_joint does not match ragdoll",
+            ));
+        }
+
+        // Build lookup by joint index and validate exact mapping.
+        let mut by_joint: BTreeMap<usize, &RagdollBodyState> = BTreeMap::new();
+        for body in &state.bodies {
+            if by_joint.insert(body.joint_index, body).is_some() {
+                return Err(RagdollError::InvalidState("duplicate joint_index in state"));
+            }
+        }
+        for part in &self.parts {
+            if !by_joint.contains_key(&part.joint_index) {
+                return Err(RagdollError::StateMismatch(
+                    "state is missing a ragdoll joint",
+                ));
+            }
+        }
+        if by_joint.len() != self.parts.len() {
+            return Err(RagdollError::StateMismatch(
+                "state joint set does not match ragdoll",
+            ));
+        }
+
+        // Capture constraint descriptors from current world before mutation.
+        let mut constraint_descs: Vec<ConstraintDesc> = Vec::with_capacity(self.constraints.len());
+        for handle in &self.constraints {
+            let c = self.world.constraint(*handle).ok_or(RagdollError::Physics(
+                PhysicsError::UnknownConstraint(*handle),
+            ))?;
+            constraint_descs.push(ConstraintDesc {
+                kind: c.kind(),
+                body_a: c.body_a(),
+                body_b: c.body_b(),
+                anchor_a: c.anchor_a(),
+                anchor_b: c.anchor_b(),
+            });
+        }
+
+        // Build replacement world transactionally.
+        let mut world = PhysicsWorld::new(self.world.config().clone())?;
+        let mut parts: Vec<RagdollPart> = Vec::with_capacity(self.parts.len());
+        for part in &self.parts {
+            let saved = by_joint
+                .get(&part.joint_index)
+                .ok_or(RagdollError::StateMismatch(
+                    "state is missing a ragdoll joint",
+                ))?;
+            // Validate shape/motion/mass consistency for this body.
+            let desc = body_desc_from_state(saved)?;
+            let handle = world.add_body(desc)?;
+            parts.push(RagdollPart {
+                joint_index: part.joint_index,
+                body: handle,
+                shape: saved.shape,
+            });
+        }
+        let mut constraints: Vec<ConstraintHandle> = Vec::with_capacity(constraint_descs.len());
+        for desc in constraint_descs {
+            let h = world.add_constraint(desc)?;
+            constraints.push(h);
+        }
+
+        // Commit.
+        self.world = world;
+        self.parts = parts;
+        self.constraints = constraints;
+        Ok(())
+    }
+
+    /// Save the ragdoll config+overrides and current state as OGON strings.
+    pub fn save_to_ogon(&self, config: &RagdollConfig) -> Result<(String, String), RagdollError> {
+        let config_ogon = config.to_ogon_string_with_overrides(&self.overrides)?;
+        let state_ogon = self.snapshot_state()?.to_ogon_string()?;
+        Ok((config_ogon, state_ogon))
+    }
+
+    /// Load a ragdoll from OGON config+overrides and OGON state.
+    ///
+    /// The skeleton/pose are required to build the structural ragdoll; the state
+    /// is then restored transactionally. This validates both OGON payloads and
+    /// the restored state.
+    pub fn load_from_ogon(
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        config_ogon: &str,
+        state_ogon: &str,
+        world_config: Option<WorldConfig>,
+    ) -> Result<Self, RagdollError> {
+        let (config, overrides) = RagdollConfig::from_ogon_str_with_overrides(config_ogon)?;
+        let state = RagdollState::from_ogon_str(state_ogon)?;
+        let mut ragdoll =
+            Self::from_skeleton_with_overrides(skeleton, pose, &config, world_config, &overrides)?;
+        ragdoll.restore_state(&state)?;
+        Ok(ragdoll)
+    }
+}
+
+fn invalid_ogon(message: impl Into<String>) -> RagdollError {
+    RagdollError::InvalidOgon(message.into())
+}
+
+fn validate_ogon_metadata(
+    metadata: &OgonMetadata,
+    expected_format: &str,
+) -> Result<(), RagdollError> {
+    match metadata.version.as_deref() {
+        Some(OGON_VERSION) => {}
+        Some(other) => {
+            return Err(invalid_ogon(format!(
+                "unsupported OGON version {other:?}, expected {OGON_VERSION:?}"
+            )))
+        }
+        None => return Err(invalid_ogon("missing OGON version metadata")),
+    }
+    let format = metadata
+        .custom
+        .get("format")
+        .map(String::as_str)
+        .ok_or_else(|| invalid_ogon("missing OGON format metadata"))?;
+    if format != expected_format {
+        return Err(invalid_ogon(format!(
+            "unsupported OGON format {format:?}, expected {expected_format:?}"
+        )));
+    }
+    let schema = metadata
+        .custom
+        .get("schema")
+        .map(String::as_str)
+        .ok_or_else(|| invalid_ogon("missing OGON schema metadata"))?;
+    if schema != RAGDOLL_OGON_SCHEMA {
+        return Err(invalid_ogon(format!(
+            "unsupported OGON schema {schema:?}, expected {RAGDOLL_OGON_SCHEMA:?}"
+        )));
+    }
+    // Strict: no unknown custom metadata keys.
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(invalid_ogon(format!("unknown OGON metadata key {key:?}")));
+        }
+    }
+    if metadata.author.is_some() || metadata.description.is_some() {
+        return Err(invalid_ogon(
+            "ragdoll OGON metadata author/description are not supported",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_only_keys(
+    map: &BTreeMap<String, OgonValue>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), RagdollError> {
+    for key in map.keys() {
+        if !allowed.iter().any(|a| a == &key.as_str()) {
+            return Err(invalid_ogon(format!("unknown field {key:?} in {context}")));
+        }
+    }
+    for key in allowed {
+        if !map.contains_key(*key) {
+            return Err(invalid_ogon(format!("missing field {key:?} in {context}")));
+        }
+    }
+    Ok(())
+}
+
+fn expect_attr<'a>(
+    map: &'a BTreeMap<String, OgonValue>,
+    key: &str,
+) -> Result<&'a OgonValue, RagdollError> {
+    map.get(key)
+        .ok_or_else(|| invalid_ogon(format!("missing field {key:?}")))
+}
+
+fn expect_f32(value: &OgonValue, name: &'static str) -> Result<f32, RagdollError> {
+    let n = match value {
+        OgonValue::Float(n) => *n,
+        OgonValue::Int(n) => *n as f64,
+        _ => return Err(invalid_ogon(format!("field {name:?} must be a number"))),
+    };
+    if !n.is_finite() {
+        return Err(RagdollError::NonFinite(name));
+    }
+    let v = n as f32;
+    if !v.is_finite() {
+        return Err(RagdollError::NonFinite(name));
+    }
+    Ok(v)
+}
+
+fn expect_bool(value: &OgonValue, name: &str) -> Result<bool, RagdollError> {
+    match value {
+        OgonValue::Bool(v) => Ok(*v),
+        _ => Err(invalid_ogon(format!("field {name:?} must be a bool"))),
+    }
+}
+
+fn expect_usize_number(value: &OgonValue, name: &str) -> Result<usize, RagdollError> {
+    let n: i64 = match value {
+        OgonValue::Int(n) => *n,
+        OgonValue::Float(n) => {
+            if !n.is_finite() || n.fract() != 0.0 {
+                return Err(invalid_ogon(format!(
+                    "field {name:?} must be a non-negative integer"
+                )));
+            }
+            if *n < 0.0 || *n > (i64::MAX as f64) {
+                return Err(invalid_ogon(format!("field {name:?} is out of range")));
+            }
+            *n as i64
+        }
+        _ => return Err(invalid_ogon(format!("field {name:?} must be an integer"))),
+    };
+    if n < 0 {
+        return Err(invalid_ogon(format!(
+            "field {name:?} must be a non-negative integer"
+        )));
+    }
+    usize::try_from(n).map_err(|_| invalid_ogon(format!("field {name:?} is out of range")))
+}
+
+fn ogon_f32(value: f32, name: &'static str) -> Result<OgonValue, RagdollError> {
+    if !value.is_finite() {
+        return Err(RagdollError::NonFinite(name));
+    }
+    Ok(OgonValue::Float(f64::from(value)))
+}
+
+fn ogon_vec3(value: Vec3, name: &'static str) -> Result<OgonValue, RagdollError> {
+    ensure_finite_vec3(value, name)?;
+    Ok(OgonValue::Array(vec![
+        OgonValue::Float(f64::from(value[0])),
+        OgonValue::Float(f64::from(value[1])),
+        OgonValue::Float(f64::from(value[2])),
+    ]))
+}
+
+fn ogon_quat(value: Quat, name: &'static str) -> Result<OgonValue, RagdollError> {
+    if value.iter().any(|v| !v.is_finite()) {
+        return Err(RagdollError::NonFinite(name));
+    }
+    Ok(OgonValue::Array(vec![
+        OgonValue::Float(f64::from(value[0])),
+        OgonValue::Float(f64::from(value[1])),
+        OgonValue::Float(f64::from(value[2])),
+        OgonValue::Float(f64::from(value[3])),
+    ]))
+}
+
+fn ogon_usize(value: usize, name: &str) -> Result<OgonValue, RagdollError> {
+    let n = i64::try_from(value)
+        .map_err(|_| invalid_ogon(format!("field {name:?} is out of range")))?;
+    Ok(OgonValue::Int(n))
+}
+
+fn expect_vec3(value: &OgonValue, name: &'static str) -> Result<Vec3, RagdollError> {
+    let OgonValue::Array(items) = value else {
+        return Err(invalid_ogon(format!(
+            "field {name:?} must be an array of 3 numbers"
+        )));
+    };
+    if items.len() != 3 {
+        return Err(invalid_ogon(format!(
+            "field {name:?} must have exactly 3 elements"
+        )));
+    }
+    let mut out = [0.0_f32; 3];
+    for (i, item) in items.iter().enumerate() {
+        out[i] = expect_f32(item, name)?;
+    }
+    ensure_finite_vec3(out, name)?;
+    Ok(out)
+}
+
+fn expect_quat(value: &OgonValue, name: &'static str) -> Result<Quat, RagdollError> {
+    let OgonValue::Array(items) = value else {
+        return Err(invalid_ogon(format!(
+            "field {name:?} must be an array of 4 numbers"
+        )));
+    };
+    if items.len() != 4 {
+        return Err(invalid_ogon(format!(
+            "field {name:?} must have exactly 4 elements"
+        )));
+    }
+    let mut out = [0.0_f32; 4];
+    for (i, item) in items.iter().enumerate() {
+        out[i] = expect_f32(item, name)?;
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(RagdollError::NonFinite(name));
+    }
+    let len_sq = out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3];
+    if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+        return Err(RagdollError::InvalidState(
+            "orientation quaternion has zero length",
+        ));
+    }
+    // Normalize for robustness? No - keep strict/canonical. Accept normalized-ish values but store as-is.
+    // Require reasonably normalized.
+    let len = len_sq.sqrt();
+    if (len - 1.0).abs() > 1.0e-3 {
+        return Err(RagdollError::InvalidState(
+            "orientation quaternion is not normalized",
+        ));
+    }
+    Ok(out)
+}
+
+fn shape_kind_name(kind: RagdollShapeKind) -> &'static str {
+    match kind {
+        RagdollShapeKind::Sphere => "sphere",
+        RagdollShapeKind::Cuboid => "cuboid",
+    }
+}
+
+fn parse_shape_kind(value: &OgonValue) -> Result<RagdollShapeKind, RagdollError> {
+    let OgonValue::String(s) = value else {
+        return Err(invalid_ogon("field \"shape\" must be a string"));
+    };
+    match s.as_str() {
+        "sphere" => Ok(RagdollShapeKind::Sphere),
+        "cuboid" => Ok(RagdollShapeKind::Cuboid),
+        _ => Err(invalid_ogon(format!("unknown ragdoll shape {s:?}"))),
+    }
+}
+
+fn encode_shape(shape: Shape) -> Result<OgonValue, RagdollError> {
+    let mut map = BTreeMap::new();
+    match shape {
+        Shape::Sphere { radius } => {
+            map.insert("type".to_owned(), OgonValue::String("sphere".to_owned()));
+            map.insert("radius".to_owned(), ogon_f32(radius, "shape.radius")?);
+        }
+        Shape::Box { half_extents } => {
+            map.insert("type".to_owned(), OgonValue::String("cuboid".to_owned()));
+            map.insert(
+                "half_extents".to_owned(),
+                ogon_vec3(half_extents, "shape.half_extents")?,
+            );
+        }
+    }
+    Ok(OgonValue::Object(map))
+}
+
+fn decode_shape(value: &OgonValue) -> Result<Shape, RagdollError> {
+    let OgonValue::Object(map) = value else {
+        return Err(invalid_ogon("shape must be an object"));
+    };
+    let ty = match map.get("type") {
+        Some(OgonValue::String(s)) => s.as_str(),
+        _ => return Err(invalid_ogon("shape.type must be a string")),
+    };
+    match ty {
+        "sphere" => {
+            ensure_only_keys(map, &["type", "radius"], "shape")?;
+            let radius = expect_f32(expect_attr(map, "radius")?, "shape.radius")?;
+            let shape = Shape::Sphere { radius };
+            shape
+                .validate()
+                .map_err(|e| invalid_ogon(format!("invalid shape: {e}")))?;
+            Ok(shape)
+        }
+        "cuboid" => {
+            ensure_only_keys(map, &["type", "half_extents"], "shape")?;
+            let half_extents =
+                expect_vec3(expect_attr(map, "half_extents")?, "shape.half_extents")?;
+            let shape = Shape::Box { half_extents };
+            shape
+                .validate()
+                .map_err(|e| invalid_ogon(format!("invalid shape: {e}")))?;
+            Ok(shape)
+        }
+        _ => Err(invalid_ogon(format!("unknown shape type {ty:?}"))),
+    }
+}
+
+fn encode_motion(motion: BodyMotion) -> OgonValue {
+    let name = match motion {
+        BodyMotion::Static => "static",
+        BodyMotion::Kinematic => "kinematic",
+        BodyMotion::Dynamic => "dynamic",
+    };
+    OgonValue::String(name.to_owned())
+}
+
+fn decode_motion(value: &OgonValue) -> Result<BodyMotion, RagdollError> {
+    let OgonValue::String(s) = value else {
+        return Err(invalid_ogon("motion must be a string"));
+    };
+    match s.as_str() {
+        "static" => Ok(BodyMotion::Static),
+        "kinematic" => Ok(BodyMotion::Kinematic),
+        "dynamic" => Ok(BodyMotion::Dynamic),
+        _ => Err(invalid_ogon(format!("unknown motion {s:?}"))),
+    }
+}
+
+fn encode_joint_shape_override(shape: &JointShapeOverride) -> Result<OgonValue, RagdollError> {
+    let mut map = BTreeMap::new();
+    match *shape {
+        JointShapeOverride::Sphere { radius } => {
+            map.insert("type".to_owned(), OgonValue::String("sphere".to_owned()));
+            map.insert(
+                "radius".to_owned(),
+                ogon_f32(radius, "joint_override.radius")?,
+            );
+        }
+        JointShapeOverride::Cuboid { half_extents } => {
+            map.insert("type".to_owned(), OgonValue::String("cuboid".to_owned()));
+            map.insert(
+                "half_extents".to_owned(),
+                ogon_vec3(half_extents, "joint_override.half_extents")?,
+            );
+        }
+    }
+    Ok(OgonValue::Object(map))
+}
+
+fn decode_joint_shape_override(value: &OgonValue) -> Result<JointShapeOverride, RagdollError> {
+    let OgonValue::Object(map) = value else {
+        return Err(invalid_ogon("joint override shape must be an object"));
+    };
+    let ty = match map.get("type") {
+        Some(OgonValue::String(s)) => s.as_str(),
+        _ => return Err(invalid_ogon("joint override shape.type must be a string")),
+    };
+    match ty {
+        "sphere" => {
+            ensure_only_keys(map, &["type", "radius"], "joint override shape")?;
+            let radius = expect_f32(expect_attr(map, "radius")?, "joint_override.radius")?;
+            let out = JointShapeOverride::Sphere { radius };
+            out.validate()
+                .map_err(|e| invalid_ogon(format!("invalid joint override shape: {e}")))?;
+            Ok(out)
+        }
+        "cuboid" => {
+            ensure_only_keys(map, &["type", "half_extents"], "joint override shape")?;
+            let half_extents = expect_vec3(
+                expect_attr(map, "half_extents")?,
+                "joint_override.half_extents",
+            )?;
+            let out = JointShapeOverride::Cuboid { half_extents };
+            out.validate()
+                .map_err(|e| invalid_ogon(format!("invalid joint override shape: {e}")))?;
+            Ok(out)
+        }
+        _ => Err(invalid_ogon(format!(
+            "unknown joint override shape type {ty:?}"
+        ))),
+    }
+}
+
+fn encode_overrides(
+    overrides: &BTreeMap<usize, JointRagdollOverride>,
+) -> Result<OgonValue, RagdollError> {
+    // Encode as array of objects sorted by joint index (BTreeMap gives determinism).
+    let mut items = Vec::with_capacity(overrides.len());
+    for (joint_index, ov) in overrides {
+        ov.validate()
+            .map_err(|e| invalid_ogon(format!("invalid joint override {joint_index}: {e}")))?;
+        let mut map = BTreeMap::new();
+        map.insert(
+            "joint_index".to_owned(),
+            ogon_usize(*joint_index, "joint_index")?,
+        );
+        map.insert(
+            "mass_scale".to_owned(),
+            match ov.mass_scale {
+                Some(v) => ogon_f32(v, "joint_override.mass_scale")?,
+                None => OgonValue::Null,
+            },
+        );
+        map.insert(
+            "radius_scale".to_owned(),
+            match ov.radius_scale {
+                Some(v) => ogon_f32(v, "joint_override.radius_scale")?,
+                None => OgonValue::Null,
+            },
+        );
+        map.insert(
+            "shape".to_owned(),
+            match &ov.shape {
+                Some(s) => encode_joint_shape_override(s)?,
+                None => OgonValue::Null,
+            },
+        );
+        map.insert(
+            "angular_limit".to_owned(),
+            match ov.angular_limit {
+                Some((min_angle, max_angle)) => OgonValue::Array(vec![
+                    ogon_f32(min_angle, "joint_override.angular_limit.min")?,
+                    ogon_f32(max_angle, "joint_override.angular_limit.max")?,
+                ]),
+                None => OgonValue::Null,
+            },
+        );
+        map.insert(
+            "local_axis".to_owned(),
+            match ov.local_axis {
+                Some(axis) => ogon_vec3(axis, "joint_override.local_axis")?,
+                None => OgonValue::Null,
+            },
+        );
+        map.insert(
+            "kinematic".to_owned(),
+            match ov.kinematic {
+                Some(v) => OgonValue::Bool(v),
+                None => OgonValue::Null,
+            },
+        );
+        items.push(OgonValue::Object(map));
+    }
+    Ok(OgonValue::Array(items))
+}
+
+fn decode_overrides(
+    value: &OgonValue,
+) -> Result<BTreeMap<usize, JointRagdollOverride>, RagdollError> {
+    let OgonValue::Array(items) = value else {
+        return Err(invalid_ogon("overrides must be an array"));
+    };
+    if items.len() > MAX_RAGDOLL_PARTS {
+        return Err(RagdollError::LimitExceeded("override count exceeds limit"));
+    }
+    let mut out = BTreeMap::new();
+    for item in items {
+        let OgonValue::Object(map) = item else {
+            return Err(invalid_ogon("override entry must be an object"));
+        };
+        ensure_only_keys(
+            map,
+            &[
+                "joint_index",
+                "mass_scale",
+                "radius_scale",
+                "shape",
+                "angular_limit",
+                "local_axis",
+                "kinematic",
+            ],
+            "joint override",
+        )?;
+        let joint_index = expect_usize_number(expect_attr(map, "joint_index")?, "joint_index")?;
+        if joint_index >= MAX_RAGDOLL_PARTS {
+            return Err(RagdollError::InvalidConfig(
+                "joint override index exceeds limit",
+            ));
+        }
+        let mass_scale = match expect_attr(map, "mass_scale")? {
+            OgonValue::Null => None,
+            v => Some(expect_f32(v, "joint_override.mass_scale")?),
+        };
+        let radius_scale = match expect_attr(map, "radius_scale")? {
+            OgonValue::Null => None,
+            v => Some(expect_f32(v, "joint_override.radius_scale")?),
+        };
+        let shape = match expect_attr(map, "shape")? {
+            OgonValue::Null => None,
+            v => Some(decode_joint_shape_override(v)?),
+        };
+        let angular_limit = match expect_attr(map, "angular_limit")? {
+            OgonValue::Null => None,
+            OgonValue::Array(arr) => {
+                if arr.len() != 2 {
+                    return Err(invalid_ogon("angular_limit must have exactly 2 elements"));
+                }
+                let min_angle = expect_f32(&arr[0], "joint_override.angular_limit.min")?;
+                let max_angle = expect_f32(&arr[1], "joint_override.angular_limit.max")?;
+                Some((min_angle, max_angle))
+            }
+            _ => return Err(invalid_ogon("angular_limit must be [min,max] or null")),
+        };
+        let local_axis = match expect_attr(map, "local_axis")? {
+            OgonValue::Null => None,
+            v => Some(expect_vec3(v, "joint_override.local_axis")?),
+        };
+        let kinematic = match expect_attr(map, "kinematic")? {
+            OgonValue::Null => None,
+            OgonValue::Bool(b) => Some(*b),
+            _ => return Err(invalid_ogon("kinematic must be bool or null")),
+        };
+        let ov = JointRagdollOverride {
+            mass_scale,
+            radius_scale,
+            shape,
+            angular_limit,
+            local_axis,
+            kinematic,
+        };
+        ov.validate()
+            .map_err(|e| invalid_ogon(format!("invalid joint override {joint_index}: {e}")))?;
+        if out.insert(joint_index, ov).is_some() {
+            return Err(invalid_ogon(format!(
+                "duplicate joint override for index {joint_index}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn validate_joint_overrides_for_config(
+    config: &RagdollConfig,
+    overrides: &BTreeMap<usize, JointRagdollOverride>,
+) -> Result<(), RagdollError> {
+    if overrides.len() > MAX_RAGDOLL_PARTS {
+        return Err(RagdollError::LimitExceeded(
+            "joint override count exceeds limit",
+        ));
+    }
+    for (joint_index, joint_override) in overrides {
+        if *joint_index >= MAX_RAGDOLL_PARTS {
+            return Err(RagdollError::UnknownJointOverride(*joint_index));
+        }
+        joint_override.validate().map_err(|err| match err {
+            RagdollError::NonFinite(name) => RagdollError::InvalidJointOverride {
+                joint: *joint_index,
+                reason: name,
+            },
+            RagdollError::InvalidConfig(reason) => RagdollError::InvalidJointOverride {
+                joint: *joint_index,
+                reason,
+            },
+            other => other,
+        })?;
+        let mass_scale = joint_override.mass_scale.unwrap_or(1.0);
+        let mass = config.mass_per_joint * mass_scale;
+        if !mass.is_finite() || !(MIN_PART_MASS..=MAX_PART_MASS).contains(&mass) {
+            return Err(RagdollError::InvalidJointOverride {
+                joint: *joint_index,
+                reason: "effective mass out of range",
+            });
+        }
+        let radius_scale = joint_override.radius_scale.unwrap_or(1.0);
+        if joint_override.shape.is_none() {
+            let radius = config.radius * config.scale * radius_scale;
+            let half_y = (config.radius + config.half_height) * config.scale * radius_scale;
+            if !radius.is_finite() || !half_y.is_finite() || radius <= 0.0 || half_y <= 0.0 {
+                return Err(RagdollError::InvalidJointOverride {
+                    joint: *joint_index,
+                    reason: "effective shape dimensions are invalid",
+                });
+            }
+            if radius > MAX_SHAPE_EXTENT || half_y > MAX_SHAPE_EXTENT {
+                return Err(RagdollError::InvalidJointOverride {
+                    joint: *joint_index,
+                    reason: "effective shape extent exceeds limit",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_body_state(body: &RagdollBodyState) -> Result<(), RagdollError> {
+    if body.joint_index >= MAX_RAGDOLL_PARTS {
+        return Err(RagdollError::InvalidState("joint_index exceeds limit"));
+    }
+    ensure_finite_vec3(body.position, "state.position")?;
+    ensure_vec3_abs(body.position, MAX_RAGDOLL_COORDINATE, "state.position")?;
+    if body.orientation.iter().any(|v| !v.is_finite()) {
+        return Err(RagdollError::NonFinite("state.orientation"));
+    }
+    let q = body.orientation;
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+        return Err(RagdollError::InvalidState(
+            "orientation quaternion has zero length",
+        ));
+    }
+    let len = len_sq.sqrt();
+    if (len - 1.0).abs() > 1.0e-3 {
+        return Err(RagdollError::InvalidState(
+            "orientation quaternion is not normalized",
+        ));
+    }
+    ensure_finite_vec3(body.linear_velocity, "state.linear_velocity")?;
+    ensure_finite_vec3(body.angular_velocity, "state.angular_velocity")?;
+    if !body.mass.is_finite() || body.mass < 0.0 || body.mass > MAX_PART_MASS {
+        return Err(RagdollError::InvalidState("state mass is out of range"));
+    }
+    if matches!(body.motion, BodyMotion::Dynamic)
+        && !(MIN_PART_MASS..=MAX_PART_MASS).contains(&body.mass)
+    {
+        return Err(RagdollError::InvalidState(
+            "dynamic state mass is out of range",
+        ));
+    }
+    if !body.restitution.is_finite() || body.restitution < 0.0 || body.restitution > MAX_RESTITUTION
+    {
+        return Err(RagdollError::InvalidState(
+            "state restitution is out of range",
+        ));
+    }
+    if !body.friction.is_finite() || body.friction < 0.0 || body.friction > MAX_FRICTION {
+        return Err(RagdollError::InvalidState("state friction is out of range"));
+    }
+    if !body.linear_damping.is_finite()
+        || body.linear_damping < 0.0
+        || body.linear_damping > MAX_DAMPING
+    {
+        return Err(RagdollError::InvalidState(
+            "state linear_damping is out of range",
+        ));
+    }
+    if !body.angular_damping.is_finite()
+        || body.angular_damping < 0.0
+        || body.angular_damping > MAX_DAMPING
+    {
+        return Err(RagdollError::InvalidState(
+            "state angular_damping is out of range",
+        ));
+    }
+    body.shape
+        .validate()
+        .map_err(|_| RagdollError::InvalidState("state shape is invalid"))?;
+    Ok(())
+}
+
+fn body_desc_from_state(state: &RagdollBodyState) -> Result<BodyDesc, RagdollError> {
+    validate_body_state(state)?;
+    Ok(BodyDesc {
+        shape: state.shape,
+        motion: state.motion,
+        position: state.position,
+        orientation: state.orientation,
+        linear_velocity: state.linear_velocity,
+        angular_velocity: state.angular_velocity,
+        mass: state.mass,
+        restitution: state.restitution,
+        friction: state.friction,
+        linear_damping: state.linear_damping,
+        angular_damping: state.angular_damping,
+    })
+}
+
+fn encode_body_state(body: &RagdollBodyState) -> Result<OgonValue, RagdollError> {
+    validate_body_state(body)?;
+    let mut map = BTreeMap::new();
+    map.insert(
+        "joint_index".to_owned(),
+        ogon_usize(body.joint_index, "joint_index")?,
+    );
+    map.insert(
+        "position".to_owned(),
+        ogon_vec3(body.position, "state.position")?,
+    );
+    map.insert(
+        "orientation".to_owned(),
+        ogon_quat(body.orientation, "state.orientation")?,
+    );
+    map.insert(
+        "linear_velocity".to_owned(),
+        ogon_vec3(body.linear_velocity, "state.linear_velocity")?,
+    );
+    map.insert(
+        "angular_velocity".to_owned(),
+        ogon_vec3(body.angular_velocity, "state.angular_velocity")?,
+    );
+    map.insert("mass".to_owned(), ogon_f32(body.mass, "state.mass")?);
+    map.insert(
+        "restitution".to_owned(),
+        ogon_f32(body.restitution, "state.restitution")?,
+    );
+    map.insert(
+        "friction".to_owned(),
+        ogon_f32(body.friction, "state.friction")?,
+    );
+    map.insert(
+        "linear_damping".to_owned(),
+        ogon_f32(body.linear_damping, "state.linear_damping")?,
+    );
+    map.insert(
+        "angular_damping".to_owned(),
+        ogon_f32(body.angular_damping, "state.angular_damping")?,
+    );
+    map.insert("shape".to_owned(), encode_shape(body.shape)?);
+    map.insert("motion".to_owned(), encode_motion(body.motion));
+    Ok(OgonValue::Object(map))
+}
+
+fn decode_body_state(value: &OgonValue) -> Result<RagdollBodyState, RagdollError> {
+    let OgonValue::Object(map) = value else {
+        return Err(invalid_ogon("state body entry must be an object"));
+    };
+    ensure_only_keys(
+        map,
+        &[
+            "joint_index",
+            "position",
+            "orientation",
+            "linear_velocity",
+            "angular_velocity",
+            "mass",
+            "restitution",
+            "friction",
+            "linear_damping",
+            "angular_damping",
+            "shape",
+            "motion",
+        ],
+        "state body",
+    )?;
+    let joint_index = expect_usize_number(expect_attr(map, "joint_index")?, "joint_index")?;
+    let body = RagdollBodyState {
+        joint_index,
+        position: expect_vec3(expect_attr(map, "position")?, "state.position")?,
+        orientation: expect_quat(expect_attr(map, "orientation")?, "state.orientation")?,
+        linear_velocity: expect_vec3(
+            expect_attr(map, "linear_velocity")?,
+            "state.linear_velocity",
+        )?,
+        angular_velocity: expect_vec3(
+            expect_attr(map, "angular_velocity")?,
+            "state.angular_velocity",
+        )?,
+        mass: expect_f32(expect_attr(map, "mass")?, "state.mass")?,
+        restitution: expect_f32(expect_attr(map, "restitution")?, "state.restitution")?,
+        friction: expect_f32(expect_attr(map, "friction")?, "state.friction")?,
+        linear_damping: expect_f32(expect_attr(map, "linear_damping")?, "state.linear_damping")?,
+        angular_damping: expect_f32(
+            expect_attr(map, "angular_damping")?,
+            "state.angular_damping",
+        )?,
+        shape: decode_shape(expect_attr(map, "shape")?)?,
+        motion: decode_motion(expect_attr(map, "motion")?)?,
+    };
+    validate_body_state(&body)?;
+    Ok(body)
+}
+
 fn validate_skeleton_inputs(
     skeleton: &SkeletonAsset,
     pose: &Pose,
@@ -1806,5 +3166,296 @@ mod tests {
         assert_eq!(p1.shape, Shape::Sphere { radius: 0.08 });
         let b1 = a.world().body(p1.body).unwrap();
         assert_eq!(b1.mass(), config.mass_per_joint * 3.0);
+    }
+
+    #[test]
+    fn config_ogon_round_trip_without_overrides() {
+        let config = RagdollConfig {
+            shape: RagdollShapeKind::Cuboid,
+            mass_per_joint: 2.5,
+            radius: 0.1,
+            half_height: 0.2,
+            scale: 1.5,
+            linear_damping: 0.3,
+            angular_damping: 0.4,
+            restitution: 0.2,
+            friction: 0.7,
+            min_angle: 0.1,
+            max_angle: 1.2,
+            pin_root: true,
+        };
+        let ogon = config
+            .to_ogon_string()
+            .unwrap_or_else(|e| panic!("encode: {e}"));
+        let decoded = RagdollConfig::from_ogon_str(&ogon).unwrap_or_else(|e| panic!("decode: {e}"));
+        assert_eq!(decoded, config);
+        let ogon2 = decoded
+            .to_ogon_string()
+            .unwrap_or_else(|e| panic!("re-encode: {e}"));
+        assert_eq!(ogon, ogon2, "OGON round-trip must be deterministic");
+    }
+
+    #[test]
+    fn config_ogon_round_trip_with_overrides() {
+        let config = RagdollConfig::default();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            1,
+            JointRagdollOverride {
+                mass_scale: Some(2.0),
+                radius_scale: Some(1.5),
+                shape: Some(JointShapeOverride::Sphere { radius: 0.12 }),
+                angular_limit: Some((0.0, 0.7)),
+                local_axis: Some([0.0, 0.0, 1.0]),
+                kinematic: Some(false),
+            },
+        );
+        overrides.insert(
+            3,
+            JointRagdollOverride {
+                mass_scale: Some(0.5),
+                radius_scale: None,
+                shape: Some(JointShapeOverride::Cuboid {
+                    half_extents: [0.05, 0.2, 0.05],
+                }),
+                angular_limit: None,
+                local_axis: None,
+                kinematic: Some(true),
+            },
+        );
+        let ogon = config
+            .to_ogon_string_with_overrides(&overrides)
+            .unwrap_or_else(|e| panic!("encode: {e}"));
+        let (decoded_config, decoded_overrides) =
+            RagdollConfig::from_ogon_str_with_overrides(&ogon)
+                .unwrap_or_else(|e| panic!("decode: {e}"));
+        assert_eq!(decoded_config, config);
+        assert_eq!(decoded_overrides, overrides);
+        let ogon2 = decoded_config
+            .to_ogon_string_with_overrides(&decoded_overrides)
+            .unwrap_or_else(|e| panic!("re-encode: {e}"));
+        assert_eq!(ogon, ogon2);
+    }
+
+    #[test]
+    fn config_ogon_rejects_json_and_bad_inputs() {
+        let err = RagdollConfig::from_ogon_str("{\"shape\":\"sphere\"}").unwrap_err();
+        assert!(matches!(err, RagdollError::JsonNotAllowed));
+
+        let config = RagdollConfig::default();
+        let mut ogon = config.to_ogon_string().unwrap();
+        ogon = ogon.replace("max_angle", "max_angle_bad");
+        let err = RagdollConfig::from_ogon_str(&ogon).unwrap_err();
+        assert!(matches!(err, RagdollError::InvalidOgon(_)));
+
+        let bad = RagdollConfig {
+            mass_per_joint: f32::NAN,
+            ..RagdollConfig::default()
+        };
+        let err = bad.to_ogon_string().unwrap_err();
+        assert!(matches!(err, RagdollError::NonFinite("mass_per_joint")));
+    }
+
+    #[test]
+    fn config_ogon_rejects_invalid_overrides_and_limits() {
+        let config = RagdollConfig::default();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            99,
+            JointRagdollOverride {
+                mass_scale: Some(0.0),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let err = config
+            .to_ogon_string_with_overrides(&overrides)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RagdollError::InvalidJointOverride { .. } | RagdollError::InvalidOgon(_)
+        ));
+
+        // Too large payload limit guard.
+        let huge = " ".repeat(MAX_RAGDOLL_OGON_BYTES + 1);
+        let err = RagdollConfig::from_ogon_str(&huge).unwrap_err();
+        assert!(matches!(err, RagdollError::OgonTooLarge { .. }));
+    }
+
+    #[test]
+    fn snapshot_restore_round_trip_and_deterministic_continuation() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let wc = Some(default_world_config());
+        let mut a = Ragdoll::from_skeleton(&skeleton, &pose, &config, wc.clone()).unwrap();
+        let mut b = Ragdoll::from_skeleton(&skeleton, &pose, &config, wc.clone()).unwrap();
+
+        for _ in 0..60 {
+            a.step_fixed().unwrap();
+            b.step_fixed().unwrap();
+        }
+        // Diverge b a bit, then restore from a snapshot.
+        b.apply_impulse_to_joint(3, [2.0, 0.0, 0.0]).unwrap();
+        b.step_fixed().unwrap();
+        let snap = a.snapshot_state().unwrap();
+        b.restore_state(&snap).unwrap();
+
+        for i in 0..skeleton.len() {
+            assert_eq!(a.joint_position(i).unwrap(), b.joint_position(i).unwrap());
+            assert_eq!(
+                a.joint_orientation(i).unwrap(),
+                b.joint_orientation(i).unwrap()
+            );
+            assert_eq!(
+                a.joint_linear_velocity(i).unwrap(),
+                b.joint_linear_velocity(i).unwrap()
+            );
+        }
+
+        // Continuation after restore must match control run.
+        for _ in 0..120 {
+            let ra = a.step_fixed().unwrap();
+            let rb = b.step_fixed().unwrap();
+            assert_eq!(ra, rb);
+        }
+        for i in 0..skeleton.len() {
+            assert_eq!(a.joint_position(i).unwrap(), b.joint_position(i).unwrap());
+            assert_eq!(
+                a.joint_orientation(i).unwrap(),
+                b.joint_orientation(i).unwrap()
+            );
+            assert_eq!(
+                a.joint_linear_velocity(i).unwrap(),
+                b.joint_linear_velocity(i).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn restore_state_rejects_invalid_state_without_mutation() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        ragdoll.apply_impulse_to_joint(2, [1.0, 0.5, 0.0]).unwrap();
+        ragdoll.step_fixed().unwrap();
+        let before = ragdoll.snapshot_state().unwrap();
+
+        // Wrong size
+        let mut bad = before.clone();
+        bad.bodies.pop();
+        let err = ragdoll.restore_state(&bad).unwrap_err();
+        assert!(matches!(err, RagdollError::StateMismatch(_)));
+        assert_eq!(ragdoll.snapshot_state().unwrap(), before);
+
+        // Wrong joint index
+        let mut bad = before.clone();
+        bad.bodies[1].joint_index = 999;
+        let err = ragdoll.restore_state(&bad).unwrap_err();
+        assert!(matches!(
+            err,
+            RagdollError::StateMismatch(_) | RagdollError::InvalidState(_)
+        ));
+        assert_eq!(ragdoll.snapshot_state().unwrap(), before);
+
+        // NaN position
+        let mut bad = before.clone();
+        bad.bodies[0].position[0] = f32::NAN;
+        let err = ragdoll.restore_state(&bad).unwrap_err();
+        assert!(matches!(err, RagdollError::NonFinite(_)));
+        assert_eq!(ragdoll.snapshot_state().unwrap(), before);
+
+        // Bad root
+        let mut bad = before.clone();
+        bad.root_joint = Some(42);
+        let err = ragdoll.restore_state(&bad).unwrap_err();
+        assert!(matches!(
+            err,
+            RagdollError::StateMismatch(_) | RagdollError::InvalidState(_)
+        ));
+        assert_eq!(ragdoll.snapshot_state().unwrap(), before);
+    }
+
+    #[test]
+    fn state_ogon_round_trip_and_json_reject() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        for _ in 0..30 {
+            ragdoll.step_fixed().unwrap();
+        }
+        let state = ragdoll.snapshot_state().unwrap();
+        let ogon = state
+            .to_ogon_string()
+            .unwrap_or_else(|e| panic!("encode: {e}"));
+        let decoded = RagdollState::from_ogon_str(&ogon).unwrap_or_else(|e| panic!("decode: {e}"));
+        assert_eq!(decoded, state);
+        let ogon2 = decoded
+            .to_ogon_string()
+            .unwrap_or_else(|e| panic!("re-encode: {e}"));
+        assert_eq!(ogon, ogon2);
+
+        let err = RagdollState::from_ogon_str("{\"bodies\":[]}").unwrap_err();
+        assert!(matches!(err, RagdollError::JsonNotAllowed));
+    }
+
+    #[test]
+    fn save_load_ogon_helpers_round_trip() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            2,
+            JointRagdollOverride {
+                mass_scale: Some(1.5),
+                angular_limit: Some((0.0, 0.5)),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let mut ragdoll = Ragdoll::from_skeleton_with_overrides(
+            &skeleton,
+            &pose,
+            &config,
+            Some(default_world_config()),
+            &overrides,
+        )
+        .unwrap();
+        for _ in 0..40 {
+            ragdoll.step_fixed().unwrap();
+        }
+        let (config_ogon, state_ogon) = ragdoll.save_to_ogon(&config).unwrap();
+        let mut loaded = Ragdoll::load_from_ogon(
+            &skeleton,
+            &pose,
+            &config_ogon,
+            &state_ogon,
+            Some(default_world_config()),
+        )
+        .unwrap();
+        for i in 0..skeleton.len() {
+            assert_eq!(
+                ragdoll.joint_position(i).unwrap(),
+                loaded.joint_position(i).unwrap()
+            );
+            assert_eq!(
+                ragdoll.joint_orientation(i).unwrap(),
+                loaded.joint_orientation(i).unwrap()
+            );
+        }
+        // Continue both deterministically.
+        for _ in 0..30 {
+            let a = ragdoll.step_fixed().unwrap();
+            let b = loaded.step_fixed().unwrap();
+            assert_eq!(a, b);
+        }
     }
 }

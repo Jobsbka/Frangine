@@ -4,6 +4,10 @@ use std::fmt;
 
 use crate::assets::{AssetError, MeshAsset};
 use crate::ga::Motor;
+use crate::ik_chain::{
+    IkChain, IkChainError, IkChainJoint, IkChainSolution, IkSolverConfig, IkSolverKind,
+    MAX_IK_CHAIN_JOINTS, MAX_IK_ITERATIONS, MIN_IK_CHAIN_JOINTS,
+};
 use crate::json::JsonError;
 use crate::mesh_edit::{
     CommandHistory, EditableMesh, FaceId, MaterialSlot, MeshEditCommand, MeshEditError, MeshVertex,
@@ -2881,6 +2885,16 @@ pub const MAX_RIG_FALLOFF_POWER: f32 = 16.0;
 pub const MAX_RIG_VERTICES: usize = MAX_EDIT_VERTICES;
 /// Maximum skeleton joint count accepted by DCC rig operations.
 pub const MAX_RIG_JOINTS: usize = MAX_JOINTS;
+/// Canonical OGON format identifier for GA DCC rig documents.
+pub const DCC_RIG_FORMAT: &str = "3tone.ga.dcc.rig";
+/// Canonical OGON schema version for GA DCC rig documents.
+pub const DCC_RIG_SCHEMA: &str = "1";
+/// DCC rig OGON payload version.
+pub const DCC_RIG_DOC_VERSION: &str = "1";
+/// Canonical node type name for the rig payload node.
+pub const DCC_RIG_NODE_TYPE: &str = "DccRig";
+/// Canonical node identifier for the rig payload node.
+pub const DCC_RIG_NODE_ID: &str = "rig";
 
 /// Typed errors returned by DCC rig binding and pose deformation.
 #[derive(Debug)]
@@ -2930,6 +2944,14 @@ pub enum DccRigError {
     Document(DccError),
     /// Runtime mesh asset construction failed.
     Asset(AssetError),
+    /// OGON parsing/serialization failed.
+    Ogon(OgonError),
+    /// Rig OGON format, schema, or payload version mismatch.
+    Format(String),
+    /// Required rig OGON node or field is missing.
+    MissingField(String),
+    /// Invalid rig OGON field value, attribute type, or node structure.
+    InvalidField(String),
 }
 
 impl fmt::Display for DccRigError {
@@ -2959,6 +2981,10 @@ impl fmt::Display for DccRigError {
             Self::Skinning(error) => write!(f, "ошибка skinning rig: {error}"),
             Self::Document(error) => write!(f, "ошибка документа rig: {error}"),
             Self::Asset(error) => write!(f, "ошибка mesh asset rig: {error}"),
+            Self::Ogon(error) => write!(f, "ошибка OGON rig: {error}"),
+            Self::Format(msg) => write!(f, "недопустимый формат OGON rig: {msg}"),
+            Self::MissingField(msg) => write!(f, "отсутствует поле OGON rig: {msg}"),
+            Self::InvalidField(msg) => write!(f, "недопустимое поле OGON rig: {msg}"),
         }
     }
 }
@@ -2980,6 +3006,9 @@ impl Error for DccRigError {
         if let Self::Asset(error) = self {
             return Some(error);
         }
+        if let Self::Ogon(error) = self {
+            return Some(error);
+        }
         None
     }
 }
@@ -2993,6 +3022,12 @@ impl From<SkeletonError> for DccRigError {
 impl From<SkinningError> for DccRigError {
     fn from(value: SkinningError) -> Self {
         Self::Skinning(value)
+    }
+}
+
+impl From<OgonError> for DccRigError {
+    fn from(value: OgonError) -> Self {
+        Self::Ogon(value)
     }
 }
 
@@ -3654,6 +3689,745 @@ fn rig_mesh_fingerprint(mesh: &EditableMesh) -> u64 {
         }
     }
     hash
+}
+
+// ---------------------------------------------------------------------------
+// DccRig OGON codec (format "3tone.ga.dcc.rig", schema "1")
+// ---------------------------------------------------------------------------
+
+const RIG_NODE_ATTRIBUTES: [&str; 4] = [
+    "joint_count",
+    "vertex_count",
+    "bind_mesh_fingerprint",
+    "weights",
+];
+
+fn rig_ogon_require_attribute<'a>(
+    node: &'a OgonNode,
+    key: &str,
+) -> Result<&'a OgonValue, DccRigError> {
+    node.get_attribute(key)
+        .ok_or_else(|| DccRigError::MissingField(format!("{}.{}", node.id, key)))
+}
+
+fn rig_ogon_require_count(node: &OgonNode, key: &str) -> Result<usize, DccRigError> {
+    match rig_ogon_require_attribute(node, key)? {
+        OgonValue::Int(value) => {
+            if *value < 0 {
+                return Err(DccRigError::InvalidField(format!(
+                    "{}.{} должен быть неотрицательным целым",
+                    node.id, key
+                )));
+            }
+            usize::try_from(*value).map_err(|_| {
+                DccRigError::LimitExceeded(format!(
+                    "{}.{} не помещается в usize: {value}",
+                    node.id, key
+                ))
+            })
+        }
+        other => Err(DccRigError::InvalidField(format!(
+            "{}.{} должен быть целым числом, получен {}",
+            node.id,
+            key,
+            other.type_name()
+        ))),
+    }
+}
+
+fn rig_ogon_require_fingerprint(node: &OgonNode) -> Result<u64, DccRigError> {
+    let raw = match rig_ogon_require_attribute(node, "bind_mesh_fingerprint")? {
+        OgonValue::String(text) => text.as_str(),
+        other => {
+            return Err(DccRigError::InvalidField(format!(
+                "{}.bind_mesh_fingerprint должен быть десятичной строкой u64, получен {}",
+                node.id,
+                other.type_name()
+            )))
+        }
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(DccRigError::InvalidField(format!(
+            "{}.bind_mesh_fingerprint должен содержать только десятичные цифры",
+            node.id
+        )));
+    }
+    raw.parse::<u64>().map_err(|_| {
+        DccRigError::InvalidField(format!(
+            "{}.bind_mesh_fingerprint вне диапазона u64: {raw}",
+            node.id
+        ))
+    })
+}
+
+fn rig_weights_to_ogon_value(entry: &SkinWeights) -> OgonValue {
+    let joints = entry
+        .joints
+        .iter()
+        .map(|joint| OgonValue::Int(i64::from(*joint)))
+        .collect();
+    let weights = entry
+        .weights
+        .iter()
+        .map(|weight| OgonValue::Float(f64::from(*weight)))
+        .collect();
+    let mut object = BTreeMap::new();
+    object.insert("joints".to_owned(), OgonValue::Array(joints));
+    object.insert("weights".to_owned(), OgonValue::Array(weights));
+    OgonValue::Object(object)
+}
+
+fn rig_parse_skin_weights(
+    value: &OgonValue,
+    vertex: usize,
+    joint_count: usize,
+) -> Result<SkinWeights, DccRigError> {
+    let OgonValue::Object(entries) = value else {
+        return Err(DccRigError::InvalidField(format!(
+            "weights[{vertex}] должен быть объектом со слотами SkinWeights"
+        )));
+    };
+    for key in entries.keys() {
+        if key != "joints" && key != "weights" {
+            return Err(DccRigError::InvalidField(format!(
+                "неизвестное поле weights[{vertex}].{key}"
+            )));
+        }
+    }
+    let joints_value = entries
+        .get("joints")
+        .ok_or_else(|| DccRigError::MissingField(format!("weights[{vertex}].joints")))?;
+    let weights_value = entries
+        .get("weights")
+        .ok_or_else(|| DccRigError::MissingField(format!("weights[{vertex}].weights")))?;
+    let OgonValue::Array(joint_items) = joints_value else {
+        return Err(DccRigError::InvalidField(format!(
+            "weights[{vertex}].joints должен быть массивом"
+        )));
+    };
+    let OgonValue::Array(weight_items) = weights_value else {
+        return Err(DccRigError::InvalidField(format!(
+            "weights[{vertex}].weights должен быть массивом"
+        )));
+    };
+    if joint_items.len() != MAX_INFLUENCES || weight_items.len() != MAX_INFLUENCES {
+        return Err(DccRigError::InvalidField(format!(
+            "weights[{vertex}] должен содержать ровно {MAX_INFLUENCES} слотов joints/weights"
+        )));
+    }
+    let mut joints = [0u16; MAX_INFLUENCES];
+    for (slot, item) in joint_items.iter().enumerate() {
+        let OgonValue::Int(raw) = item else {
+            return Err(DccRigError::InvalidField(format!(
+                "weights[{vertex}].joints[{slot}] должен быть целым числом"
+            )));
+        };
+        if *raw < 0 || *raw > i64::from(u16::MAX) {
+            return Err(DccRigError::InvalidField(format!(
+                "weights[{vertex}].joints[{slot}] вне диапазона u16: {raw}"
+            )));
+        }
+        let slot_value = u16::try_from(*raw).map_err(|_| {
+            DccRigError::InvalidField(format!(
+                "weights[{vertex}].joints[{slot}] вне диапазона u16: {raw}"
+            ))
+        })?;
+        let target = joints.get_mut(slot).ok_or_else(|| {
+            DccRigError::InvalidField(format!("weights[{vertex}].joints слот {slot}"))
+        })?;
+        *target = slot_value;
+    }
+    let mut weights = [0.0f32; MAX_INFLUENCES];
+    for (slot, item) in weight_items.iter().enumerate() {
+        let number = match item {
+            OgonValue::Float(value) => *value,
+            OgonValue::Int(value) => *value as f64,
+            other => {
+                return Err(DccRigError::InvalidField(format!(
+                    "weights[{vertex}].weights[{slot}] должен быть числом, получен {}",
+                    other.type_name()
+                )))
+            }
+        };
+        if !number.is_finite() {
+            return Err(DccRigError::NonFinite(format!(
+                "вес вершины {vertex} в слоте {slot} не конечен"
+            )));
+        }
+        if number.abs() > f64::from(f32::MAX) {
+            return Err(DccRigError::InvalidField(format!(
+                "вес вершины {vertex} в слоте {slot} вне диапазона f32"
+            )));
+        }
+        let converted = number as f32;
+        if !converted.is_finite() {
+            return Err(DccRigError::InvalidField(format!(
+                "вес вершины {vertex} в слоте {slot} вне диапазона f32"
+            )));
+        }
+        let target = weights.get_mut(slot).ok_or_else(|| {
+            DccRigError::InvalidField(format!("weights[{vertex}].weights слот {slot}"))
+        })?;
+        *target = converted;
+    }
+    let skin = SkinWeights { joints, weights };
+    skin.validate(joint_count)
+        .map_err(|error| DccRigError::InvalidWeights { vertex, error })?;
+    Ok(skin)
+}
+
+fn validate_rig_ogon_metadata(doc: &OgonDocument) -> Result<(), DccRigError> {
+    if doc.metadata.version.as_deref() != Some("1.0") {
+        return Err(DccRigError::Format(
+            "ожидается OGON metadata version \"1.0\"".to_owned(),
+        ));
+    }
+    if doc.metadata.author.is_some() || doc.metadata.description.is_some() {
+        return Err(DccRigError::InvalidField(
+            "метаданные rig не допускают author/description".to_owned(),
+        ));
+    }
+    if doc.metadata.custom.len() != 3 {
+        return Err(DccRigError::InvalidField(format!(
+            "неожиданный набор метаданных rig: {} записей",
+            doc.metadata.custom.len()
+        )));
+    }
+    let format = doc
+        .metadata
+        .custom
+        .get("format")
+        .ok_or_else(|| DccRigError::MissingField("metadata.format".to_owned()))?;
+    if format != DCC_RIG_FORMAT {
+        return Err(DccRigError::Format(format!(
+            "неподдерживаемый format: {format}"
+        )));
+    }
+    let schema = doc
+        .metadata
+        .custom
+        .get("schema")
+        .ok_or_else(|| DccRigError::MissingField("metadata.schema".to_owned()))?;
+    if schema != DCC_RIG_SCHEMA {
+        return Err(DccRigError::Format(format!(
+            "неподдерживаемая schema: {schema}"
+        )));
+    }
+    let doc_version = doc
+        .metadata
+        .custom
+        .get("doc_version")
+        .ok_or_else(|| DccRigError::MissingField("metadata.doc_version".to_owned()))?;
+    if doc_version != DCC_RIG_DOC_VERSION {
+        return Err(DccRigError::Format(format!(
+            "неподдерживаемая doc_version: {doc_version}"
+        )));
+    }
+    for key in doc.metadata.custom.keys() {
+        if key != "format" && key != "schema" && key != "doc_version" {
+            return Err(DccRigError::InvalidField(format!(
+                "неизвестное поле metadata.{key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_rig_ogon_structure(ogon: &OgonDocument) -> Result<(), DccRigError> {
+    if !ogon.graph.edges.is_empty() {
+        return Err(DccRigError::InvalidField(
+            "rig OGON не допускает рёбра".to_owned(),
+        ));
+    }
+    if !ogon.graph.data_blocks.is_empty()
+        || !ogon.graph.tables.is_empty()
+        || !ogon.graph.templates.is_empty()
+        || !ogon.schemas.is_empty()
+    {
+        return Err(DccRigError::InvalidField(
+            "rig OGON не допускает @data/@table/@template/@schema".to_owned(),
+        ));
+    }
+    let node = match ogon.graph.nodes.as_slice() {
+        [] => return Err(DccRigError::MissingField("узел DccRig".to_owned())),
+        [node] => node,
+        nodes => {
+            return Err(DccRigError::InvalidField(format!(
+                "rig OGON должен содержать ровно один узел DccRig, найдено {}",
+                nodes.len()
+            )))
+        }
+    };
+    if node.type_name != DCC_RIG_NODE_TYPE {
+        return Err(DccRigError::InvalidField(format!(
+            "ожидался узел {DCC_RIG_NODE_TYPE}, получен {}",
+            node.type_name
+        )));
+    }
+    if node.id != DCC_RIG_NODE_ID {
+        return Err(DccRigError::InvalidField(format!(
+            "узел {DCC_RIG_NODE_TYPE} должен иметь id \"{DCC_RIG_NODE_ID}\", получен \"{}\"",
+            node.id
+        )));
+    }
+    if !node.tags.is_empty() {
+        return Err(DccRigError::InvalidField(
+            "узел rig не допускает теги".to_owned(),
+        ));
+    }
+    for key in node.attributes.keys() {
+        if !RIG_NODE_ATTRIBUTES.contains(&key.as_str()) {
+            return Err(DccRigError::InvalidField(format!(
+                "неизвестный атрибут узла {}: {key}",
+                node.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl DccRig {
+    fn validate_for_ogon(&self) -> Result<(), DccRigError> {
+        if self.joint_count == 0 {
+            return Err(DccRigError::InvalidField(
+                "joint_count должен быть >= 1".to_owned(),
+            ));
+        }
+        if self.joint_count > MAX_RIG_JOINTS {
+            return Err(DccRigError::LimitExceeded(format!(
+                "joint_count {} превышает лимит {MAX_RIG_JOINTS}",
+                self.joint_count
+            )));
+        }
+        if self.weights.is_empty() {
+            return Err(DccRigError::EmptyMesh);
+        }
+        if self.weights.len() > MAX_RIG_VERTICES {
+            return Err(DccRigError::VertexLimit {
+                count: self.weights.len(),
+                limit: MAX_RIG_VERTICES,
+            });
+        }
+        for (vertex, entry) in self.weights.iter().enumerate() {
+            entry
+                .validate(self.joint_count)
+                .map_err(|error| DccRigError::InvalidWeights { vertex, error })?;
+        }
+        Ok(())
+    }
+
+    fn to_ogon_document(&self) -> Result<OgonDocument, DccRigError> {
+        self.validate_for_ogon()?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), DCC_RIG_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), DCC_RIG_SCHEMA.to_owned());
+        custom.insert("doc_version".to_owned(), DCC_RIG_DOC_VERSION.to_owned());
+        let weights: Vec<OgonValue> = self.weights.iter().map(rig_weights_to_ogon_value).collect();
+        let node = OgonNode::new(DCC_RIG_NODE_TYPE, DCC_RIG_NODE_ID)
+            .with_attribute(
+                "joint_count",
+                OgonValue::Int(i64::try_from(self.joint_count).map_err(|_| {
+                    DccRigError::LimitExceeded("joint_count не помещается в i64".to_owned())
+                })?),
+            )
+            .with_attribute(
+                "vertex_count",
+                OgonValue::Int(i64::try_from(self.weights.len()).map_err(|_| {
+                    DccRigError::LimitExceeded("vertex_count не помещается в i64".to_owned())
+                })?),
+            )
+            .with_attribute(
+                "bind_mesh_fingerprint",
+                OgonValue::String(self.bind_mesh_fingerprint.to_string()),
+            )
+            .with_attribute("weights", OgonValue::Array(weights));
+        let mut doc = OgonDocument::new();
+        doc.metadata = OgonMetadata {
+            version: Some("1.0".to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+        doc.graph.add_node(node)?;
+        Ok(doc)
+    }
+
+    /// Serialize the rig to canonical deterministic OGON text.
+    ///
+    /// The document has format [`DCC_RIG_FORMAT`], schema [`DCC_RIG_SCHEMA`],
+    /// and a single `@DccRig rig` node carrying `joint_count`, `vertex_count`,
+    /// `bind_mesh_fingerprint` (decimal `u64` string), and `weights` (one
+    /// `{joints=[8 ints], weights=[8 floats]}` object per vertex in ascending
+    /// vertex order). Every stored weight entry is validated before output;
+    /// errors never produce partial text.
+    pub fn to_ogon_string(&self) -> Result<String, DccRigError> {
+        let doc = self.to_ogon_document()?;
+        doc.to_ogon().map_err(DccRigError::from)
+    }
+
+    /// Parse and validate a rig from strict canonical OGON text.
+    ///
+    /// Rejects JSON, wrong `format`/`schema`/`doc_version`, missing or unknown
+    /// metadata/node fields, extra nodes/edges/blocks, duplicate or malformed
+    /// attributes, out-of-range joint indices, non-finite weights, and
+    /// weights failing [`SkinWeights::validate`]. The returned rig is fully
+    /// validated and round-trips bit-identically through [`Self::to_ogon_string`].
+    pub fn from_ogon_str(text: &str) -> Result<Self, DccRigError> {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(DccRigError::Format(
+                "ожидался OGON-документ, получен JSON/не-OGON".to_owned(),
+            ));
+        }
+        let ogon = OgonDocument::parse_with_options(text, &ogon_parse_options())?;
+        validate_rig_ogon_metadata(&ogon)?;
+        validate_rig_ogon_structure(&ogon)?;
+        let node = ogon
+            .graph
+            .nodes
+            .first()
+            .ok_or_else(|| DccRigError::MissingField("узел DccRig".to_owned()))?;
+
+        let joint_count = rig_ogon_require_count(node, "joint_count")?;
+        if joint_count == 0 {
+            return Err(DccRigError::InvalidField(
+                "joint_count должен быть >= 1".to_owned(),
+            ));
+        }
+        if joint_count > MAX_RIG_JOINTS {
+            return Err(DccRigError::LimitExceeded(format!(
+                "joint_count {joint_count} превышает лимит {MAX_RIG_JOINTS}"
+            )));
+        }
+        let vertex_count = rig_ogon_require_count(node, "vertex_count")?;
+        if vertex_count == 0 {
+            return Err(DccRigError::InvalidField(
+                "vertex_count должен быть >= 1".to_owned(),
+            ));
+        }
+        if vertex_count > MAX_RIG_VERTICES {
+            return Err(DccRigError::LimitExceeded(format!(
+                "vertex_count {vertex_count} превышает лимит {MAX_RIG_VERTICES}"
+            )));
+        }
+        let bind_mesh_fingerprint = rig_ogon_require_fingerprint(node)?;
+        let weights_value = rig_ogon_require_attribute(node, "weights")?;
+        let OgonValue::Array(items) = weights_value else {
+            return Err(DccRigError::InvalidField(format!(
+                "{}.weights должен быть массивом",
+                node.id
+            )));
+        };
+        if items.len() > MAX_RIG_VERTICES {
+            return Err(DccRigError::LimitExceeded(format!(
+                "количество весов {} превышает лимит {MAX_RIG_VERTICES}",
+                items.len()
+            )));
+        }
+        if items.len() != vertex_count {
+            return Err(DccRigError::LengthMismatch {
+                weights: items.len(),
+                vertices: vertex_count,
+            });
+        }
+        let mut weights = Vec::with_capacity(items.len());
+        for (vertex, item) in items.iter().enumerate() {
+            weights.push(rig_parse_skin_weights(item, vertex, joint_count)?);
+        }
+        let rig = Self {
+            joint_count,
+            weights,
+            bind_mesh_fingerprint,
+        };
+        rig.validate_for_ogon()?;
+        Ok(rig)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pose-level IK helper on top of ik_chain
+// ---------------------------------------------------------------------------
+
+/// Typed errors returned by [`solve_ik_pose`] and [`solve_ik_pose_with_solution`].
+#[derive(Debug)]
+pub enum IkPoseError {
+    /// Skeleton validation or forward kinematics failed.
+    Skeleton(SkeletonError),
+    /// Underlying IK chain construction, solve, or pose application failed.
+    IkChain(IkChainError),
+    /// Joint chain length is outside `MIN_IK_CHAIN_JOINTS + 1..=MAX_IK_CHAIN_JOINTS + 1`.
+    InvalidChainLength {
+        /// Supplied joint count (bones + 1 expected).
+        joints: usize,
+        /// Minimum accepted joint count.
+        min: usize,
+        /// Maximum accepted joint count.
+        max: usize,
+    },
+    /// Chain joint index is outside the skeleton.
+    InvalidJoint {
+        /// Offending skeleton joint index.
+        joint: usize,
+    },
+    /// Chain indices do not form a direct parent-child sequence.
+    InvalidHierarchy {
+        /// Offending skeleton joint index.
+        joint: usize,
+    },
+    /// A chain bone has zero/degenerate rest length.
+    ZeroLengthBone {
+        /// Zero-based bone index in the chain.
+        index: usize,
+    },
+    /// Target, pole, or pose transform is not finite.
+    NonFinite(String),
+    /// Pose buffers do not match the skeleton joint count.
+    PoseMismatch(String),
+    /// Solver iteration/tolerance options are invalid.
+    InvalidOptions(String),
+}
+
+impl fmt::Display for IkPoseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Skeleton(error) => write!(f, "ошибка скелета IK-позы: {error}"),
+            Self::IkChain(error) => write!(f, "ошибка IK-цепочки: {error}"),
+            Self::InvalidChainLength { joints, min, max } => write!(
+                f,
+                "цепочка IK должна содержать {min}..={max} суставов (кости + 1), получено {joints}"
+            ),
+            Self::InvalidJoint { joint } => {
+                write!(f, "индекс сустава IK вне скелета: {joint}")
+            }
+            Self::InvalidHierarchy { joint } => write!(
+                f,
+                "сустав {joint} не является прямым потомком предыдущего сустава цепочки"
+            ),
+            Self::ZeroLengthBone { index } => {
+                write!(f, "кость {index} IK имеет нулевую длину")
+            }
+            Self::NonFinite(msg) => write!(f, "неконечное значение IK-позы: {msg}"),
+            Self::PoseMismatch(msg) => write!(f, "pose не соответствует скелету IK: {msg}"),
+            Self::InvalidOptions(msg) => write!(f, "недопустимые параметры IK-позы: {msg}"),
+        }
+    }
+}
+
+impl Error for IkPoseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Skeleton(error) => Some(error),
+            Self::IkChain(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<SkeletonError> for IkPoseError {
+    fn from(value: SkeletonError) -> Self {
+        Self::Skeleton(value)
+    }
+}
+
+impl From<IkChainError> for IkPoseError {
+    fn from(value: IkChainError) -> Self {
+        Self::IkChain(value)
+    }
+}
+
+/// Options for [`solve_ik_pose`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IkPoseOptions {
+    /// Explicit solver family; `None` selects [`IkSolverKind::TwoBoneAnalytic`]
+    /// for two bones and [`IkSolverKind::Fabrik`] for longer chains.
+    pub solver: Option<IkSolverKind>,
+    /// Maximum solver iterations (`1..=MAX_IK_ITERATIONS`).
+    pub max_iterations: u32,
+    /// End-effector convergence tolerance in world units (`> 0`).
+    pub tolerance: f32,
+}
+
+impl Default for IkPoseOptions {
+    fn default() -> Self {
+        Self {
+            solver: None,
+            max_iterations: 32,
+            tolerance: 1.0e-3,
+        }
+    }
+}
+
+impl IkPoseOptions {
+    /// Validate solver iteration and tolerance limits.
+    pub fn validate(&self) -> Result<(), IkPoseError> {
+        if !self.tolerance.is_finite() || self.tolerance <= 0.0 {
+            return Err(IkPoseError::InvalidOptions(format!(
+                "tolerance должна быть конечной и > 0, получено {}",
+                self.tolerance
+            )));
+        }
+        if self.max_iterations == 0 || self.max_iterations > MAX_IK_ITERATIONS {
+            return Err(IkPoseError::InvalidOptions(format!(
+                "max_iterations должен быть в 1..={MAX_IK_ITERATIONS}, получено {}",
+                self.max_iterations
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_ik_pose_inputs(
+    skeleton: &SkeletonAsset,
+    base_pose: &Pose,
+    target: [f32; 3],
+    pole: Option<[f32; 3]>,
+    options: IkPoseOptions,
+) -> Result<(), IkPoseError> {
+    options.validate()?;
+    if !target.iter().all(|value| value.is_finite()) {
+        return Err(IkPoseError::NonFinite("target".to_owned()));
+    }
+    if matches!(pole, Some(point) if !point.iter().all(|value| value.is_finite())) {
+        return Err(IkPoseError::NonFinite("pole".to_owned()));
+    }
+    if skeleton.is_empty() {
+        return Err(IkPoseError::Skeleton(SkeletonError::EmptySkeleton));
+    }
+    skeleton.validate()?;
+    let joint_count = skeleton.len();
+    if base_pose.local().len() != joint_count || base_pose.world().len() != joint_count {
+        return Err(IkPoseError::PoseMismatch(format!(
+            "ожидалось {joint_count} суставов, local={}, world={}",
+            base_pose.local().len(),
+            base_pose.world().len()
+        )));
+    }
+    for (index, motor) in base_pose.local().iter().enumerate() {
+        if !motor_is_finite(motor) {
+            return Err(IkPoseError::NonFinite(format!(
+                "local-мотор сустава {index} не конечен"
+            )));
+        }
+    }
+    for (index, motor) in base_pose.world().iter().enumerate() {
+        if !motor_is_finite(motor) {
+            return Err(IkPoseError::NonFinite(format!(
+                "world-мотор сустава {index} не конечен"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_ik_skeleton_chain(
+    skeleton: &SkeletonAsset,
+    joint_chain: &[usize],
+    options: IkPoseOptions,
+) -> Result<IkChain, IkPoseError> {
+    let joint_count = skeleton.len();
+    let min_joints = MIN_IK_CHAIN_JOINTS + 1;
+    let max_joints = MAX_IK_CHAIN_JOINTS + 1;
+    if joint_chain.len() < min_joints || joint_chain.len() > max_joints {
+        return Err(IkPoseError::InvalidChainLength {
+            joints: joint_chain.len(),
+            min: min_joints,
+            max: max_joints,
+        });
+    }
+    for (position, &joint_index) in joint_chain.iter().enumerate() {
+        if joint_index >= joint_count {
+            return Err(IkPoseError::InvalidJoint { joint: joint_index });
+        }
+        if position > 0 {
+            let previous = *joint_chain
+                .get(position - 1)
+                .ok_or(IkPoseError::InvalidJoint { joint: joint_index })?;
+            let parent = u16::try_from(previous)
+                .map_err(|_| IkPoseError::InvalidJoint { joint: previous })?;
+            let joint = skeleton
+                .joint(joint_index)
+                .ok_or(IkPoseError::InvalidJoint { joint: joint_index })?;
+            if joint.parent != Some(parent) {
+                return Err(IkPoseError::InvalidHierarchy { joint: joint_index });
+            }
+        }
+    }
+    let mut chain_joints = Vec::with_capacity(joint_chain.len() - 1);
+    for (index, pair) in joint_chain.windows(2).enumerate() {
+        let child_index = *pair.get(1).ok_or(IkPoseError::InvalidJoint { joint: 0 })?;
+        let child = skeleton
+            .joint(child_index)
+            .ok_or(IkPoseError::InvalidJoint { joint: child_index })?;
+        let offset = child
+            .rest_local
+            .apply_point([0.0, 0.0, 0.0])
+            .map_err(|error| IkPoseError::Skeleton(SkeletonError::Ga(error)))?;
+        if !offset.iter().all(|value| value.is_finite()) {
+            return Err(IkPoseError::NonFinite(format!(
+                "rest-смещение сустава {child_index} не конечно"
+            )));
+        }
+        let chain_joint = IkChainJoint::from_offset(offset).map_err(|error| match error {
+            IkChainError::ZeroLengthBone { .. } => IkPoseError::ZeroLengthBone { index },
+            other => IkPoseError::IkChain(other),
+        })?;
+        chain_joints.push(chain_joint);
+    }
+    let bone_count = chain_joints.len();
+    let solver_kind = match options.solver {
+        Some(kind) => kind,
+        None if bone_count == 2 => IkSolverKind::TwoBoneAnalytic,
+        None => IkSolverKind::Fabrik,
+    };
+    let solver = IkSolverConfig {
+        kind: solver_kind,
+        max_iterations: options.max_iterations,
+        tolerance: options.tolerance,
+    };
+    IkChain::new(chain_joints, solver).map_err(IkPoseError::from)
+}
+
+/// Solve an IK chain against a skeleton pose and return a new pose.
+///
+/// `joint_chain` lists `bones + 1` skeleton joint indices in root-to-tip order,
+/// where each joint is a direct child of the previous one. Bone offsets are
+/// taken from each child joint's rest local translation. The base pose is
+/// cloned and its world transforms are synchronised before solving, so
+/// `base_pose` is never mutated. All local transforms are committed with full
+/// weight. An unreachable target returns an extended, length-preserving pose
+/// (use [`solve_ik_pose_with_solution`] to inspect `converged`/`error`).
+pub fn solve_ik_pose(
+    skeleton: &SkeletonAsset,
+    base_pose: &Pose,
+    joint_chain: &[usize],
+    target: [f32; 3],
+    pole: Option<[f32; 3]>,
+    options: IkPoseOptions,
+) -> Result<Pose, IkPoseError> {
+    let (pose, _solution) =
+        solve_ik_pose_with_solution(skeleton, base_pose, joint_chain, target, pole, options)?;
+    Ok(pose)
+}
+
+/// Same as [`solve_ik_pose`], also returning the solver diagnostics.
+///
+/// The returned [`IkChainSolution`] describes the full solve before pose
+/// commit: `converged == false` and `error` honestly report unreachable or
+/// iteration-limited solves.
+pub fn solve_ik_pose_with_solution(
+    skeleton: &SkeletonAsset,
+    base_pose: &Pose,
+    joint_chain: &[usize],
+    target: [f32; 3],
+    pole: Option<[f32; 3]>,
+    options: IkPoseOptions,
+) -> Result<(Pose, IkChainSolution), IkPoseError> {
+    validate_ik_pose_inputs(skeleton, base_pose, target, pole, options)?;
+    let chain = build_ik_skeleton_chain(skeleton, joint_chain, options)?;
+    let mut pose = base_pose.clone();
+    pose.update_world(skeleton)?;
+    let solution = chain.apply_to_pose(skeleton, &mut pose, joint_chain, target, pole, 1.0)?;
+    Ok((pose, solution))
 }
 
 #[cfg(test)]
@@ -5182,5 +5956,760 @@ mod tests {
             .deform_mesh(&nan_doc, &skeleton, &pose, SkinningMode::Lbs)
             .unwrap_err();
         assert!(matches!(err, DccRigError::NonFinite(_)));
+    }
+
+    fn rig_skeleton_with_joints(count: usize) -> SkeletonAsset {
+        let mut joints = vec![rig_rest_joint("root", None, Motor::identity())];
+        for index in 1..count {
+            joints.push(rig_rest_joint(
+                &format!("j{index}"),
+                Some((index - 1) as u16),
+                Motor::translation(1.0, 0.0, 0.0).unwrap(),
+            ));
+        }
+        SkeletonAsset::from_rest_pose(joints).unwrap()
+    }
+
+    fn rig_ogon_doc_for_test(rig: &DccRig) -> OgonDocument {
+        rig.to_ogon_document().expect("rig ogon document")
+    }
+
+    fn rig_ogon_text(doc: &OgonDocument) -> String {
+        doc.to_ogon().expect("serialize ogon")
+    }
+
+    #[test]
+    fn rig_ogon_round_trip_auto_bind_canonical_and_manifest() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        let options = AutoWeightOptions {
+            max_influences: 4,
+            ..AutoWeightOptions::default()
+        };
+        let rig = DccRig::auto_bind(&doc, &skeleton, &pose, options).unwrap();
+        let text = rig.to_ogon_string().unwrap();
+        assert!(text.contains("@DccRig rig"));
+        assert!(text.contains("#!format \"3tone.ga.dcc.rig\""));
+        assert!(text.contains("#!schema \"1\""));
+        assert_eq!(
+            text,
+            rig.to_ogon_string().unwrap(),
+            "canonical/deterministic"
+        );
+
+        let restored = DccRig::from_ogon_str(&text).unwrap();
+        assert_eq!(restored, rig);
+        assert_eq!(restored.joint_count(), rig.joint_count());
+        assert_eq!(restored.vertex_count(), rig.vertex_count());
+        assert_eq!(
+            restored.bind_mesh_fingerprint(),
+            rig.bind_mesh_fingerprint()
+        );
+        assert_eq!(restored.weights(), rig.weights());
+        assert_eq!(restored.to_ogon_string().unwrap(), text);
+    }
+
+    #[test]
+    fn rig_ogon_round_trip_from_explicit_preserves_slots_and_fingerprint() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_with_joints(8);
+        let pose = Pose::new(&skeleton);
+        let count = doc.mesh().vertex_count();
+        let mut weights = vec![SkinWeights::rigid(0); count];
+        weights[0] = SkinWeights {
+            joints: [7, 6, 5, 4, 3, 2, 1, 0],
+            weights: [
+                0.5,
+                0.25,
+                0.125,
+                0.0625,
+                0.03125,
+                0.015_625,
+                0.007_812_5,
+                0.007_812_5,
+            ],
+        };
+        // Unused slots may carry arbitrary joint indices; round-trip keeps them.
+        weights[1] = SkinWeights {
+            joints: [3, 42, 100, 255, 0, 7, 9, 11],
+            weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let rig = DccRig::from_explicit(&doc, &skeleton, &pose, weights).unwrap();
+        let text = rig.to_ogon_string().unwrap();
+        let restored = DccRig::from_ogon_str(&text).unwrap();
+        assert_eq!(restored, rig);
+        assert_eq!(restored.weights()[0], rig.weights()[0]);
+        assert_eq!(restored.weights()[1], rig.weights()[1]);
+        assert_eq!(
+            restored.bind_mesh_fingerprint(),
+            rig.bind_mesh_fingerprint()
+        );
+        assert_eq!(restored.to_ogon_string().unwrap(), text);
+    }
+
+    #[test]
+    fn rig_ogon_rejects_json_bad_metadata_and_structure() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        let rig = DccRig::auto_bind(&doc, &skeleton, &pose, AutoWeightOptions::default()).unwrap();
+        let ok = rig.to_ogon_string().unwrap();
+
+        for json in ["{\"x\":1}", "[1, 2, 3]"] {
+            let err = DccRig::from_ogon_str(json).unwrap_err();
+            assert!(matches!(err, DccRigError::Format(_)), "{err}");
+        }
+        let bad = ok.replace("3tone.ga.dcc.rig", "3tone.other");
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::Format(_)
+        ));
+        let bad = ok.replace("#!schema \"1\"", "#!schema \"2\"");
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::Format(_)
+        ));
+        let bad = ok.replace("#!doc_version \"1\"", "#!doc_version \"2\"");
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::Format(_)
+        ));
+        let bad = ok.replacen(
+            "#!ogon version 1.0\n",
+            "#!ogon version 1.0\n#!author \"x\"\n",
+            1,
+        );
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+        let bad = ok.replacen(
+            "#!ogon version 1.0\n",
+            "#!ogon version 1.0\n#!extra \"1\"\n",
+            1,
+        );
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+
+        let bad = format!("{ok}@Extra nope (x=1)\n");
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+        let bad = format!("{ok}@DccRig rig (joint_count=1)\n");
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::Ogon(_)
+        ));
+        let bad = ok.replace(&format!("joint_count={}, ", rig.joint_count()), "");
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::MissingField(_)
+        ));
+        let bad = ok.replace(
+            &format!("vertex_count={}", rig.vertex_count()),
+            &format!("vertex_count={}, unknown=1", rig.vertex_count()),
+        );
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+        let bad = ok.replace(
+            &format!("joint_count={}", rig.joint_count()),
+            &format!("joint_count=\"{}\"", rig.joint_count()),
+        );
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+        let bad = ok.replace(
+            &format!("bind_mesh_fingerprint=\"{}\"", rig.bind_mesh_fingerprint()),
+            "bind_mesh_fingerprint=123",
+        );
+        assert!(matches!(
+            DccRig::from_ogon_str(&bad).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+    }
+
+    fn rig_weight_slot_mut<'a>(
+        entry: &'a mut BTreeMap<String, OgonValue>,
+        key: &str,
+    ) -> Option<&'a mut OgonValue> {
+        match entry.get_mut(key) {
+            Some(OgonValue::Array(items)) => items.first_mut(),
+            _ => None,
+        }
+    }
+
+    fn rig_ogon_with_first_weight<F>(rig: &DccRig, mutate: F) -> String
+    where
+        F: FnOnce(&mut BTreeMap<String, OgonValue>),
+    {
+        let mut ogon = rig_ogon_doc_for_test(rig);
+        let node = ogon.graph.nodes.first_mut().expect("node");
+        match node.attributes.get_mut("weights") {
+            Some(OgonValue::Array(items)) => {
+                if let Some(OgonValue::Object(entry)) = items.first_mut() {
+                    mutate(entry);
+                }
+            }
+            _ => panic!("weights array missing"),
+        }
+        rig_ogon_text(&ogon)
+    }
+
+    fn rig_for_ogon_rejection() -> DccRig {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        DccRig::from_explicit(
+            &doc,
+            &skeleton,
+            &pose,
+            vec![SkinWeights::rigid(0); doc.mesh().vertex_count()],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rig_ogon_rejects_broken_fingerprint_length_and_joint_range() {
+        let rig = rig_for_ogon_rejection();
+        // Fingerprint must be a canonical decimal u64 string.
+        for raw in ["abc", "", "-1", "18446744073709551616"] {
+            let mut ogon = rig_ogon_doc_for_test(&rig);
+            let node = ogon.graph.nodes.first_mut().expect("node");
+            node.attributes.insert(
+                "bind_mesh_fingerprint".to_owned(),
+                OgonValue::String(raw.to_owned()),
+            );
+            let err = DccRig::from_ogon_str(&rig_ogon_text(&ogon)).unwrap_err();
+            assert!(matches!(err, DccRigError::InvalidField(_)), "{raw}: {err}");
+        }
+        let mut ogon = rig_ogon_doc_for_test(&rig);
+        let node = ogon.graph.nodes.first_mut().expect("node");
+        node.attributes
+            .insert("bind_mesh_fingerprint".to_owned(), OgonValue::Int(123));
+        let err = DccRig::from_ogon_str(&rig_ogon_text(&ogon)).unwrap_err();
+        assert!(matches!(err, DccRigError::InvalidField(_)));
+
+        // Declared vertex_count must equal weights length.
+        let mut ogon = rig_ogon_doc_for_test(&rig);
+        let node = ogon.graph.nodes.first_mut().expect("node");
+        let short = i64::try_from(rig.vertex_count() - 1).unwrap();
+        node.attributes
+            .insert("vertex_count".to_owned(), OgonValue::Int(short));
+        let err = DccRig::from_ogon_str(&rig_ogon_text(&ogon)).unwrap_err();
+        assert!(matches!(
+            err,
+            DccRigError::LengthMismatch {
+                weights: 24,
+                vertices: 23
+            }
+        ));
+
+        // Joint index outside u16.
+        let text = rig_ogon_with_first_weight(&rig, |entry| {
+            if let Some(slot) = rig_weight_slot_mut(entry, "joints") {
+                *slot = OgonValue::Int(70_000);
+            }
+        });
+        let err = DccRig::from_ogon_str(&text).unwrap_err();
+        assert!(matches!(err, DccRigError::InvalidField(_)));
+    }
+
+    #[test]
+    fn rig_ogon_rejects_broken_weight_objects_and_skin_validation() {
+        let rig = rig_for_ogon_rejection();
+        // Wrong member type and unknown/missing fields inside a weight object.
+        let text = rig_ogon_with_first_weight(&rig, |entry| {
+            entry.insert("weights".to_owned(), OgonValue::String("bad".to_owned()));
+        });
+        assert!(matches!(
+            DccRig::from_ogon_str(&text).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+        let text = rig_ogon_with_first_weight(&rig, |entry| {
+            entry.insert("extra".to_owned(), OgonValue::Int(1));
+        });
+        assert!(matches!(
+            DccRig::from_ogon_str(&text).unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+        let text = rig_ogon_with_first_weight(&rig, |entry| {
+            entry.remove("joints");
+        });
+        assert!(matches!(
+            DccRig::from_ogon_str(&text).unwrap_err(),
+            DccRigError::MissingField(_)
+        ));
+
+        // SkinWeights validation failures: sum != 1, negative, bad joint.
+        for (joint, weight) in [(0_i64, 0.5_f64), (0, -0.25), (99, 1.0)] {
+            let text = rig_ogon_with_first_weight(&rig, |entry| {
+                if let Some(slot) = rig_weight_slot_mut(entry, "joints") {
+                    *slot = OgonValue::Int(joint);
+                }
+                if let Some(slot) = rig_weight_slot_mut(entry, "weights") {
+                    *slot = OgonValue::Float(weight);
+                }
+            });
+            let err = DccRig::from_ogon_str(&text).unwrap_err();
+            assert!(
+                matches!(err, DccRigError::InvalidWeights { vertex: 0, .. }),
+                "joint={joint} weight={weight}: {err}"
+            );
+        }
+        // NaN token is rejected by strict OGON parsing.
+        let nan_text = rig
+            .to_ogon_string()
+            .unwrap()
+            .replace("weights=[1.0,", "weights=[NaN,");
+        let err = DccRig::from_ogon_str(&nan_text).unwrap_err();
+        assert!(matches!(err, DccRigError::Ogon(_)), "{err}");
+    }
+
+    #[test]
+    fn rig_ogon_enforces_limits_and_round_trips_large_rig() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        let rig = DccRig::auto_bind(&doc, &skeleton, &pose, AutoWeightOptions::default()).unwrap();
+
+        // Serialization validates stored invariants defensively.
+        let zero_joints = DccRig {
+            joint_count: 0,
+            weights: vec![SkinWeights::rigid(0)],
+            bind_mesh_fingerprint: 7,
+        };
+        assert!(matches!(
+            zero_joints.to_ogon_string().unwrap_err(),
+            DccRigError::InvalidField(_)
+        ));
+        let too_many_joints = DccRig {
+            joint_count: MAX_RIG_JOINTS + 1,
+            weights: vec![SkinWeights::rigid(0)],
+            bind_mesh_fingerprint: 7,
+        };
+        assert!(matches!(
+            too_many_joints.to_ogon_string().unwrap_err(),
+            DccRigError::LimitExceeded(_)
+        ));
+        let empty = DccRig {
+            joint_count: 1,
+            weights: Vec::new(),
+            bind_mesh_fingerprint: 7,
+        };
+        assert!(matches!(
+            empty.to_ogon_string().unwrap_err(),
+            DccRigError::EmptyMesh
+        ));
+        let bad_weights = DccRig {
+            joint_count: 1,
+            weights: vec![SkinWeights {
+                joints: [0; MAX_INFLUENCES],
+                weights: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            }],
+            bind_mesh_fingerprint: 7,
+        };
+        assert!(matches!(
+            bad_weights.to_ogon_string().unwrap_err(),
+            DccRigError::InvalidWeights { vertex: 0, .. }
+        ));
+
+        // Parser enforces joint/vertex limits and non-zero counts.
+        {
+            let mut ogon = rig_ogon_doc_for_test(&rig);
+            let node = ogon.graph.nodes.first_mut().expect("node");
+            node.attributes.insert(
+                "joint_count".to_owned(),
+                OgonValue::Int((MAX_RIG_JOINTS + 1) as i64),
+            );
+            let err = DccRig::from_ogon_str(&rig_ogon_text(&ogon)).unwrap_err();
+            assert!(matches!(err, DccRigError::LimitExceeded(_)));
+        }
+        {
+            let mut ogon = rig_ogon_doc_for_test(&rig);
+            let node = ogon.graph.nodes.first_mut().expect("node");
+            node.attributes.insert(
+                "vertex_count".to_owned(),
+                OgonValue::Int((MAX_RIG_VERTICES + 1) as i64),
+            );
+            let err = DccRig::from_ogon_str(&rig_ogon_text(&ogon)).unwrap_err();
+            assert!(matches!(err, DccRigError::LimitExceeded(_)));
+        }
+        for attr in ["joint_count", "vertex_count"] {
+            let mut ogon = rig_ogon_doc_for_test(&rig);
+            let node = ogon.graph.nodes.first_mut().expect("node");
+            node.attributes.insert(attr.to_owned(), OgonValue::Int(0));
+            let err = DccRig::from_ogon_str(&rig_ogon_text(&ogon)).unwrap_err();
+            assert!(matches!(err, DccRigError::InvalidField(_)), "{attr}: {err}");
+        }
+
+        // Large but within-limit rig (1024 vertices) round-trips exactly.
+        let mut large = DccDocument::new("large-rig", "Large Rig").unwrap();
+        large
+            .set_primitive(&DccPrimitive::Plane {
+                size: [4.0, 4.0],
+                subdivisions_x: 31,
+                subdivisions_y: 31,
+            })
+            .unwrap();
+        assert_eq!(large.mesh().vertex_count(), 1024);
+        let large_rig =
+            DccRig::auto_bind(&large, &skeleton, &pose, AutoWeightOptions::default()).unwrap();
+        let text = large_rig.to_ogon_string().unwrap();
+        let restored = DccRig::from_ogon_str(&text).unwrap();
+        assert_eq!(restored, large_rig);
+        assert_eq!(restored.vertex_count(), 1024);
+        assert_eq!(restored.to_ogon_string().unwrap(), text);
+    }
+
+    fn ik_skeleton_lengths(lengths: &[f32]) -> SkeletonAsset {
+        let mut joints = vec![rig_rest_joint("root", None, Motor::identity())];
+        for (index, &length) in lengths.iter().enumerate() {
+            joints.push(rig_rest_joint(
+                &format!("ik_{index}"),
+                Some(index as u16),
+                Motor::translation(length, 0.0, 0.0).unwrap(),
+            ));
+        }
+        SkeletonAsset::from_rest_pose(joints).unwrap()
+    }
+
+    fn ik_world_point(pose: &Pose, joint: usize) -> [f32; 3] {
+        pose.world()[joint]
+            .apply_point([0.0, 0.0, 0.0])
+            .expect("world joint point")
+    }
+
+    fn ik_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    #[test]
+    fn ik_pose_two_bone_reachable_target_preserves_base() {
+        let skeleton = ik_skeleton_lengths(&[1.0, 1.0]);
+        let base = Pose::new(&skeleton);
+        let before = base.clone();
+        let options = IkPoseOptions::default();
+        let (pose, solution) = solve_ik_pose_with_solution(
+            &skeleton,
+            &base,
+            &[0, 1, 2],
+            [1.5, 0.5, 0.0],
+            Some([0.0, 0.0, 1.0]),
+            options,
+        )
+        .expect("ik solve");
+        assert!(solution.converged, "error {}", solution.error);
+        assert!(solution.error <= options.tolerance + 1.0e-4);
+        assert_eq!(base, before, "base pose must not mutate");
+
+        let root = ik_world_point(&pose, 0);
+        let mid = ik_world_point(&pose, 1);
+        let tip = ik_world_point(&pose, 2);
+        rig_assert_point_close(root, [0.0, 0.0, 0.0], 1.0e-5);
+        rig_assert_point_close(tip, [1.5, 0.5, 0.0], 5.0e-3);
+        assert!((ik_distance(root, mid) - 1.0).abs() <= 1.0e-3);
+        assert!((ik_distance(mid, tip) - 1.0).abs() <= 1.0e-3);
+
+        let again = solve_ik_pose(
+            &skeleton,
+            &base,
+            &[0, 1, 2],
+            [1.5, 0.5, 0.0],
+            Some([0.0, 0.0, 1.0]),
+            options,
+        )
+        .expect("wrapper");
+        assert_eq!(again, pose);
+    }
+
+    #[test]
+    fn ik_pose_two_bone_pole_selects_bend_side() {
+        let skeleton = ik_skeleton_lengths(&[1.0, 1.0]);
+        let base = Pose::new(&skeleton);
+        for solver in [None, Some(IkSolverKind::Fabrik)] {
+            let options = IkPoseOptions {
+                solver,
+                max_iterations: 128,
+                tolerance: 1.0e-3,
+            };
+            let positive = solve_ik_pose(
+                &skeleton,
+                &base,
+                &[0, 1, 2],
+                [1.5, 0.0, 0.0],
+                Some([0.0, 1.0, 0.0]),
+                options,
+            )
+            .expect("positive pole");
+            let negative = solve_ik_pose(
+                &skeleton,
+                &base,
+                &[0, 1, 2],
+                [1.5, 0.0, 0.0],
+                Some([0.0, -1.0, 0.0]),
+                options,
+            )
+            .expect("negative pole");
+            assert!(ik_world_point(&positive, 1)[1] > 0.1);
+            assert!(ik_world_point(&negative, 1)[1] < -0.1);
+        }
+    }
+
+    #[test]
+    fn ik_pose_three_bone_fabrik_and_ccd_reach_target() {
+        let skeleton = ik_skeleton_lengths(&[0.9, 0.8, 0.7]);
+        let base = Pose::new(&skeleton);
+        let before = base.clone();
+        let target = [1.2, 0.9, 0.5];
+        for solver in [None, Some(IkSolverKind::Fabrik), Some(IkSolverKind::Ccd)] {
+            let options = IkPoseOptions {
+                solver,
+                max_iterations: 512,
+                tolerance: 1.0e-3,
+            };
+            let (pose, solution) = solve_ik_pose_with_solution(
+                &skeleton,
+                &base,
+                &[0, 1, 2, 3],
+                target,
+                Some([0.0, 0.0, 1.0]),
+                options,
+            )
+            .expect("ik solve");
+            assert!(solution.converged, "{solver:?}: error {}", solution.error);
+            assert_eq!(base, before);
+            let tip = ik_world_point(&pose, 3);
+            rig_assert_point_close(tip, target, 5.0e-3);
+            for index in 0..3 {
+                let a = ik_world_point(&pose, index);
+                let b = ik_world_point(&pose, index + 1);
+                let expected = [0.9_f32, 0.8_f32, 0.7_f32][index];
+                assert!(
+                    (ik_distance(a, b) - expected).abs() <= 1.0e-3,
+                    "кость {index}: длина {} ожидалась {expected}",
+                    ik_distance(a, b)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ik_pose_unreachable_target_stretches_and_reports_not_converged() {
+        let two = ik_skeleton_lengths(&[1.0, 1.0]);
+        let base = Pose::new(&two);
+        let options = IkPoseOptions {
+            solver: None,
+            max_iterations: 128,
+            tolerance: 1.0e-3,
+        };
+        let (pose, solution) =
+            solve_ik_pose_with_solution(&two, &base, &[0, 1, 2], [10.0, 0.0, 0.0], None, options)
+                .expect("unreachable analytic");
+        assert!(!solution.converged);
+        assert!(
+            (solution.error - 8.0).abs() <= 1.0e-2,
+            "error {}",
+            solution.error
+        );
+        let tip = ik_world_point(&pose, 2);
+        rig_assert_point_close(tip, [2.0, 0.0, 0.0], 1.0e-2);
+        assert!(tip.iter().all(|value| value.is_finite()));
+        let root = ik_world_point(&pose, 0);
+        let mid = ik_world_point(&pose, 1);
+        assert!((ik_distance(root, mid) - 1.0).abs() <= 1.0e-3);
+        assert!((ik_distance(mid, tip) - 1.0).abs() <= 1.0e-3);
+
+        let three = ik_skeleton_lengths(&[0.9, 0.8, 0.7]);
+        let base3 = Pose::new(&three);
+        let (pose3, solution3) = solve_ik_pose_with_solution(
+            &three,
+            &base3,
+            &[0, 1, 2, 3],
+            [10.0, 0.0, 0.0],
+            None,
+            IkPoseOptions {
+                solver: Some(IkSolverKind::Fabrik),
+                max_iterations: 128,
+                tolerance: 1.0e-3,
+            },
+        )
+        .expect("unreachable fabrik");
+        assert!(!solution3.converged);
+        let tip3 = ik_world_point(&pose3, 3);
+        rig_assert_point_close(tip3, [2.4, 0.0, 0.0], 2.0e-2);
+        assert!(tip3.iter().all(|value| value.is_finite()));
+        assert!(
+            (solution3.error - 7.6).abs() <= 2.0e-2,
+            "error {}",
+            solution3.error
+        );
+    }
+
+    #[test]
+    fn ik_pose_rejects_invalid_chain_and_nonfinite() {
+        let skeleton = ik_skeleton_lengths(&[1.0, 1.0, 1.0]);
+        let base = Pose::new(&skeleton);
+        let options = IkPoseOptions {
+            max_iterations: 128,
+            ..IkPoseOptions::default()
+        };
+
+        for chain in [&[][..], &[0, 1][..]] {
+            let err =
+                solve_ik_pose(&skeleton, &base, chain, [1.0, 0.0, 0.0], None, options).unwrap_err();
+            assert!(
+                matches!(err, IkPoseError::InvalidChainLength { min: 3, .. }),
+                "{err}"
+            );
+        }
+        let too_long = vec![0usize; MAX_IK_CHAIN_JOINTS + 2];
+        let err =
+            solve_ik_pose(&skeleton, &base, &too_long, [1.0, 0.0, 0.0], None, options).unwrap_err();
+        assert!(matches!(
+            err,
+            IkPoseError::InvalidChainLength {
+                joints: 258,
+                min: 3,
+                max: 257
+            }
+        ));
+
+        let err = solve_ik_pose(&skeleton, &base, &[0, 1, 9], [1.0, 0.0, 0.0], None, options)
+            .unwrap_err();
+        assert!(matches!(err, IkPoseError::InvalidJoint { joint: 9 }));
+        let err = solve_ik_pose(&skeleton, &base, &[0, 2, 1], [1.0, 0.0, 0.0], None, options)
+            .unwrap_err();
+        assert!(matches!(err, IkPoseError::InvalidHierarchy { joint: 2 }));
+        let err = solve_ik_pose(&skeleton, &base, &[0, 1, 1], [1.0, 0.0, 0.0], None, options)
+            .unwrap_err();
+        assert!(matches!(err, IkPoseError::InvalidHierarchy { joint: 1 }));
+
+        for bad_target in [
+            [f32::NAN, 0.0, 0.0],
+            [f32::INFINITY, 0.0, 0.0],
+            [0.0, f32::NEG_INFINITY, 0.0],
+        ] {
+            let err = solve_ik_pose(&skeleton, &base, &[0, 1, 2, 3], bad_target, None, options)
+                .unwrap_err();
+            assert!(matches!(err, IkPoseError::NonFinite(_)));
+        }
+        let err = solve_ik_pose(
+            &skeleton,
+            &base,
+            &[0, 1, 2, 3],
+            [1.0, 0.0, 0.0],
+            Some([0.0, f32::NAN, 0.0]),
+            options,
+        )
+        .unwrap_err();
+        assert!(matches!(err, IkPoseError::NonFinite(_)));
+    }
+
+    #[test]
+    fn ik_pose_rejects_invalid_options_pose_and_zero_bone() {
+        let skeleton = ik_skeleton_lengths(&[1.0, 1.0, 1.0]);
+        let base = Pose::new(&skeleton);
+        let options = IkPoseOptions {
+            max_iterations: 128,
+            ..IkPoseOptions::default()
+        };
+
+        for bad_options in [
+            IkPoseOptions {
+                tolerance: 0.0,
+                ..options
+            },
+            IkPoseOptions {
+                tolerance: -1.0,
+                ..options
+            },
+            IkPoseOptions {
+                tolerance: f32::NAN,
+                ..options
+            },
+            IkPoseOptions {
+                tolerance: f32::INFINITY,
+                ..options
+            },
+            IkPoseOptions {
+                max_iterations: 0,
+                ..options
+            },
+            IkPoseOptions {
+                max_iterations: MAX_IK_ITERATIONS + 1,
+                ..options
+            },
+        ] {
+            assert!(bad_options.validate().is_err());
+            let err = solve_ik_pose(
+                &skeleton,
+                &base,
+                &[0, 1, 2, 3],
+                [1.0, 0.0, 0.0],
+                None,
+                bad_options,
+            )
+            .unwrap_err();
+            assert!(matches!(err, IkPoseError::InvalidOptions(_)));
+        }
+
+        let other = ik_skeleton_lengths(&[1.0, 1.0]);
+        let other_pose = Pose::new(&other);
+        let err = solve_ik_pose(
+            &skeleton,
+            &other_pose,
+            &[0, 1, 2, 3],
+            [1.0, 0.0, 0.0],
+            None,
+            options,
+        )
+        .unwrap_err();
+        assert!(matches!(err, IkPoseError::PoseMismatch(_)));
+
+        let zero_bone = ik_skeleton_lengths(&[0.0, 1.0]);
+        let zero_pose = Pose::new(&zero_bone);
+        let err = solve_ik_pose(
+            &zero_bone,
+            &zero_pose,
+            &[0, 1, 2],
+            [1.0, 0.0, 0.0],
+            None,
+            options,
+        )
+        .unwrap_err();
+        assert!(matches!(err, IkPoseError::ZeroLengthBone { index: 0 }));
+    }
+
+    #[test]
+    fn ik_pose_subchain_preserves_non_root_origin() {
+        let skeleton = ik_skeleton_lengths(&[1.0, 1.0, 1.0]);
+        let base = Pose::new(&skeleton);
+        let options = IkPoseOptions {
+            max_iterations: 128,
+            ..IkPoseOptions::default()
+        };
+        let root_before = ik_world_point(&base, 1);
+        let pose = solve_ik_pose(
+            &skeleton,
+            &base,
+            &[1, 2, 3],
+            [2.5, 0.5, 0.0],
+            Some([0.0, 0.0, 1.0]),
+            options,
+        )
+        .expect("subchain");
+        rig_assert_point_close(ik_world_point(&pose, 1), root_before, 1.0e-4);
+        rig_assert_point_close(ik_world_point(&pose, 3), [2.5, 0.5, 0.0], 5.0e-3);
+        assert_eq!(base, Pose::new(&skeleton));
     }
 }

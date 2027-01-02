@@ -12122,6 +12122,54 @@ mod tests {
     }
 
     #[test]
+    fn animation_workspace_renders_and_interacts_ru_en() {
+        let path =
+            std::env::temp_dir().join(format!("3tone_app_anim_ui_{}.ogon", std::process::id()));
+        let mut app = EditorApp::new(path, None, [1280, 800]).unwrap();
+        for lang in [crate::lang::Lang::Ru, crate::lang::Lang::En] {
+            app.model.lang = lang;
+            assert!(
+                app.model.workspace == Workspace::Animation
+                    || app.model.switch_workspace(Workspace::Animation)
+            );
+            for size in [[1024_u32, 640], [1280, 800]] {
+                app.update(0.016, &InputSnapshot::default(), size);
+                assert!(
+                    app.ui.draw_list().validate().is_ok(),
+                    "validate failed lang={:?} size={:?}",
+                    lang,
+                    size
+                );
+                assert!(!app.ui.draw_list().is_empty());
+            }
+            // Exercise interaction logic (model-level) and render again.
+            app.model.animation.scrub_to(0.5);
+            assert!((app.model.animation.playhead_s - 0.5).abs() < 1e-9);
+            assert!(app.model.animation.select_key_by_time(0, 0.0, 0.1));
+            let before = app.model.animation.tracks[0].key_count();
+            app.model.animation.duplicate_selected_key_to_playhead(lang);
+            assert!(app.model.animation.tracks[0].key_count() >= before);
+            app.model.animation.cycle_selected_key_interpolation(lang);
+            app.model.animation.nudge_selected_key_value(5.0, lang);
+            app.model.animation.nudge_selected_key_time(0.01, lang);
+            app.model.animation.jump_next_key(lang);
+            app.model.animation.jump_prev_key(lang);
+            app.model.animation.jump_start();
+            app.model.animation.jump_end();
+            app.model.animation.step_frame(-1);
+            app.model.animation.step_frame(1);
+            // events: ensure there is at least one and jump
+            app.model.animation.add_event_at_playhead(lang);
+            app.model.animation.jump_next_event(lang);
+            app.model.animation.jump_prev_event(lang);
+            app.update(0.016, &InputSnapshot::default(), [1024, 640]);
+            assert!(app.ui.draw_list().validate().is_ok());
+            app.update(0.016, &InputSnapshot::default(), [1280, 800]);
+            assert!(app.ui.draw_list().validate().is_ok());
+        }
+    }
+
+    #[test]
     fn workbench_renders_responsively_at_1024x640_and_1280x800() {
         let path =
             std::env::temp_dir().join(format!("3tone_app_responsive_{}.ogon", std::process::id()));
@@ -13293,9 +13341,11 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         model,
         theme,
         ppp,
+        cursor,
         ..
     } = ctx;
     let ppp = *ppp;
+    let cursor = *cursor;
     let lang = model.lang;
     let strings = lang.s();
     let left = content.min.x + 8.0;
@@ -13528,10 +13578,24 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
     };
     draw_text(ui, text, ppp, &key_info, left, cursor_y, 9.0, muted)?;
     cursor_y += 14.0;
+    let selected_ev = model
+        .animation
+        .events
+        .get(model.animation.selected_event)
+        .map_or_else(
+            || " sel=-".to_string(),
+            |e| {
+                format!(
+                    " sel=#{} t={:.3} id={} {}",
+                    model.animation.selected_event, e.time, e.id, e.name
+                )
+            },
+        );
     let ev = format!(
-        "{}: {}  {}: {:.3}/{:.3}  {}: {:.2}  loop={:?}",
+        "{}: {}{}  {}: {:.3}/{:.3}  {}: {:.2}  loop={:?}",
         strings.anim_events,
         model.animation.events.len(),
+        selected_ev,
         strings.anim_playhead,
         model.animation.playhead_s,
         model.animation.duration_s,
@@ -13542,7 +13606,7 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
     draw_text(ui, text, ppp, &ev, left, cursor_y, 9.0, muted)?;
     cursor_y += 16.0;
 
-    // Timeline
+    // Selection / edit controls
     draw_text(
         ui,
         text,
@@ -13554,6 +13618,73 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         muted,
     )?;
     cursor_y += 14.0;
+    let mut ex = left;
+    let edit_actions: [(&str, &str); 12] = [
+        ("anim.dup_key", strings.anim_duplicate_key),
+        ("anim.interp", strings.anim_interp),
+        ("anim.key_prev", strings.anim_prev_key),
+        ("anim.key_next", strings.anim_next_key),
+        ("anim.ev_prev", strings.anim_prev_event),
+        ("anim.ev_next", strings.anim_next_event),
+        ("anim.jump_start", strings.anim_jump_start),
+        ("anim.jump_end", strings.anim_jump_end),
+        ("anim.frame_prev", strings.anim_frame_prev),
+        ("anim.frame_next", strings.anim_frame_next),
+        ("anim.val_minus", strings.anim_value_minus),
+        ("anim.val_plus", strings.anim_value_plus),
+    ];
+    for (key, label) in edit_actions {
+        let w = (approx_text_width(label, 10.0) + 14.0).max(40.0);
+        if ex + w > right {
+            ex = left;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(ex, cursor_y, ex + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "anim.dup_key" => model.animation.duplicate_selected_key_to_playhead(lang),
+                "anim.interp" => model.animation.cycle_selected_key_interpolation(lang),
+                "anim.key_prev" => model.animation.jump_prev_key(lang),
+                "anim.key_next" => model.animation.jump_next_key(lang),
+                "anim.ev_prev" => model.animation.jump_prev_event(lang),
+                "anim.ev_next" => model.animation.jump_next_event(lang),
+                "anim.jump_start" => model.animation.jump_start(),
+                "anim.jump_end" => model.animation.jump_end(),
+                "anim.frame_prev" => model.animation.step_frame(-1),
+                "anim.frame_next" => model.animation.step_frame(1),
+                "anim.val_minus" => model.animation.nudge_selected_key_value(-1.0, lang),
+                "anim.val_plus" => model.animation.nudge_selected_key_value(1.0, lang),
+                _ => {}
+            }
+        }
+        ex += w + 4.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    // Time nudge row
+    let mut tx = left;
+    let time_actions: [(&str, &str); 4] = [
+        ("anim.time_minus_big", "-0.1s"),
+        ("anim.time_minus", strings.anim_time_minus),
+        ("anim.time_plus", strings.anim_time_plus),
+        ("anim.time_plus_big", "+0.1s"),
+    ];
+    for (key, label) in time_actions {
+        let w = (approx_text_width(label, 10.0) + 14.0).max(40.0);
+        let rect = make_rect(tx, cursor_y, tx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "anim.time_minus_big" => model.animation.nudge_selected_key_time(-0.1, lang),
+                "anim.time_minus" => model.animation.nudge_selected_key_time(-1.0 / 30.0, lang),
+                "anim.time_plus" => model.animation.nudge_selected_key_time(1.0 / 30.0, lang),
+                "anim.time_plus_big" => model.animation.nudge_selected_key_time(0.1, lang),
+                _ => {}
+            }
+        }
+        tx += w + 4.0;
+    }
+    cursor_y += button_h + 6.0;
+
     let timeline_h = 64.0_f32;
     let timeline_rect = make_rect(
         left,
@@ -13571,9 +13702,63 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         model.animation.duration_s,
     );
 
+    // Timeline scrub hit area (button behind markers). Pressed/clicked => scrub/select.
+    let scrub_resp = ui
+        .button("anim.timeline.scrub", timeline_rect, true)
+        .map_err(|e| e.to_string())?;
+    let timeline_pick_t = tl.x_to_time(cursor.x);
+    let timeline_tol_s = {
+        let px_tol = 6.0_f32;
+        let sec_per_px = if tl.width > 0.0 {
+            model.animation.duration_s / f64::from(tl.width)
+        } else {
+            model.animation.duration_s
+        };
+        (sec_per_px * f64::from(px_tol)).max(0.01)
+    };
+    if scrub_resp.pressed() {
+        model.animation.scrub_to(timeline_pick_t);
+    } else if scrub_resp.clicked() {
+        // Deterministic selection: event first, then key in selected track, then any track.
+        let selected_event = model
+            .animation
+            .select_event_by_time(timeline_pick_t, timeline_tol_s);
+        let selected_key = !selected_event
+            && model.animation.select_key_by_time(
+                model.animation.selected_track,
+                timeline_pick_t,
+                timeline_tol_s,
+            );
+        if !(selected_event || selected_key) {
+            let mut picked: Option<(usize, usize)> = None;
+            for (track_index, _track) in model.animation.tracks.iter().enumerate() {
+                if let Some(key_index) =
+                    model
+                        .animation
+                        .pick_key_nearest(track_index, timeline_pick_t, timeline_tol_s)
+                {
+                    picked = Some((track_index, key_index));
+                    break;
+                }
+            }
+            if let Some((track_index, key_index)) = picked {
+                model.animation.select_track(track_index);
+                model.animation.select_key(key_index);
+                if let Some(t) = model.animation.selected_key_time() {
+                    model.animation.scrub_to(t);
+                } else {
+                    model.animation.scrub_to(timeline_pick_t);
+                }
+            } else {
+                model.animation.scrub_to(timeline_pick_t);
+            }
+        }
+    }
+
     // Track lanes and key markers
     let lane_count = model.animation.tracks.len().max(1);
     let lane_h = (tl.height / lane_count as f32).clamp(8.0, 18.0);
+    let mut clicked_key: Option<(usize, usize, f64)> = None;
     for (track_index, track) in model.animation.tracks.iter().enumerate() {
         let y = tl.y + track_index as f32 * lane_h;
         if y > tl.y + tl.height {
@@ -13592,15 +13777,14 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
             timeline_rect,
         );
         fill_rect(ui, ppp, lane_rect, lane_color)?;
-        let (keys_len, key_times): (usize, Vec<f64>) = match track {
+        let key_times: Vec<f64> = match track {
             crate::anim_ui::EditableTrack::Motor { keys, .. } => {
-                (keys.len(), keys.iter().map(|k| k.time).collect())
+                keys.iter().map(|k| k.time).collect()
             }
             crate::anim_ui::EditableTrack::Scalar { keys, .. } => {
-                (keys.len(), keys.iter().map(|k| k.time).collect())
+                keys.iter().map(|k| k.time).collect()
             }
         };
-        let _ = keys_len;
         for (key_index, key_time) in key_times.iter().enumerate() {
             let x = tl.time_to_x(*key_time);
             let selected = track_index == model.animation.selected_track
@@ -13611,17 +13795,29 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
                 Color::new(120, 200, 255, 255)
             };
             let kr = make_rect(
-                x - 2.0,
-                y + 2.0,
-                x + 2.0,
-                (y + lane_h - 3.0).min(tl.y + tl.height),
+                (x - 3.0).max(tl.x),
+                y + 1.0,
+                (x + 3.0).min(tl.x + tl.width),
+                (y + lane_h - 2.0).min(tl.y + tl.height),
                 timeline_rect,
             );
+            // Clickable marker (small hit rect). Draw marker on top.
+            let key_id = format!("anim.key.{track_index}.{key_index}");
+            let resp = ui.button(&key_id, kr, true).map_err(|e| e.to_string())?;
             fill_rect(ui, ppp, kr, color)?;
+            if resp.clicked() {
+                clicked_key = Some((track_index, key_index, *key_time));
+            }
         }
     }
+    if let Some((track_index, key_index, key_time)) = clicked_key {
+        model.animation.select_track(track_index);
+        model.animation.select_key(key_index);
+        model.animation.scrub_to(key_time);
+    }
 
-    // Event markers
+    // Event markers (clickable)
+    let mut clicked_event: Option<(usize, f64)> = None;
     for (event_index, event) in model.animation.events.iter().enumerate() {
         let x = tl.time_to_x(event.time);
         let color = if event_index == model.animation.selected_event {
@@ -13629,8 +13825,23 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
         } else {
             Color::new(200, 140, 255, 220)
         };
-        let er = make_rect(x - 1.0, tl.y, x + 1.0, tl.y + tl.height, timeline_rect);
+        let er = make_rect(
+            (x - 3.0).max(tl.x),
+            tl.y,
+            (x + 3.0).min(tl.x + tl.width),
+            tl.y + tl.height,
+            timeline_rect,
+        );
+        let ev_id = format!("anim.ev.{event_index}");
+        let resp = ui.button(&ev_id, er, true).map_err(|e| e.to_string())?;
         fill_rect(ui, ppp, er, color)?;
+        if resp.clicked() {
+            clicked_event = Some((event_index, event.time));
+        }
+    }
+    if let Some((event_index, event_time)) = clicked_event {
+        model.animation.select_event(event_index);
+        model.animation.scrub_to(event_time);
     }
 
     // Playhead
@@ -13639,7 +13850,7 @@ fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Str
     fill_rect(ui, ppp, playhead_rect, Color::new(255, 90, 90, 255))?;
 
     cursor_y += timeline_h + 4.0;
-    // Scrub controls (buttons; timeline is visual)
+    // Scrub controls (buttons)
     let mut sx = left;
     let scrub_actions: [(&str, &str); 4] = [
         ("anim.scrub0", "|<"),

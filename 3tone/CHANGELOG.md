@@ -207,6 +207,14 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   round-trip).
 - **QA** (T-330b): CLI `replay-inspect`/`replay-verify`.
 
+
+### 02.01.2027 — волна 8 (Animation timeline, DCC rig OGON/IK, ragdoll OGON state)
+
+- **Animation workspace** (T-319b): клик/drag scrub, выбор ключей/событий,
+  дублирование/интерполяция/навигация.
+- **GA-DCC** (T-338c3): OGON-кодек `DccRig` и IK-помощник (`solve_ik_pose`).
+- **Physics** (T-325e): OGON config/state ragdoll + snapshot/restore.
+
 ## 0.5.0
 
 ### Added
