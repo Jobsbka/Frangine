@@ -476,6 +476,17 @@ define_strings! {
     dcc_bake_gradient_v: ("Градиент V", "Gradient V"),
     dcc_bake_face: ("Палитра граней", "Face palette"),
     dcc_bake_constant: ("Цвет", "Constant"),
+    dcc_rig_title: ("Риг / Скин", "Rig / Skin"),
+    dcc_rig_bind: ("Привязать", "Bind"),
+    dcc_rig_bind_demo: ("Демо-скелет", "Demo skeleton"),
+    dcc_rig_reset: ("Сброс позы", "Reset pose"),
+    dcc_rig_joint: ("Сустав", "Joint"),
+    dcc_rig_angle: ("Угол", "Angle"),
+    dcc_rig_axis: ("Ось", "Axis"),
+    dcc_rig_mode: ("Режим", "Mode"),
+    dcc_rig_lbs: ("LBS", "LBS"),
+    dcc_rig_dqs: ("DQS", "DQS"),
+    dcc_rig_no_skeleton: ("нет скелета", "no skeleton"),
     dcc_uv_planar: ("Planar", "Planar"),
     dcc_uv_box: ("Box", "Box"),
     dcc_uv_cyl: ("Cyl", "Cyl"),
@@ -1213,6 +1224,31 @@ msg_fn!(msg_dcc_bake_ok(lang, path: &str, filled: usize, covered: usize, skipped
 msg_fn!(msg_dcc_bake_failed(lang, error: &str) => {
     ru: "DCC: ошибка запекания: {}",
     en: "DCC: bake failed: {}"
+});
+
+msg_fn!(msg_dcc_rig_not_bound(lang) => {
+    ru: "Риг: не привязан (выберите скелет и нажмите Привязать)",
+    en: "Rig: not bound (select skeleton and press Bind)",
+});
+msg_fn!(msg_dcc_rig_bound(lang, vertices: usize, joints: usize, max_inf: usize, min_sum: f32, max_sum: f32, mode: &str) => {
+    ru: "Риг: вершины={} суставы={} макс.влияний={} сумма=[{:.3}..{:.3}] режим={}",
+    en: "Rig: vertices={} joints={} max influences={} sum=[{:.3}..{:.3}] mode={}",
+});
+msg_fn!(msg_dcc_rig_pose_reset(lang) => {
+    ru: "Риг: поза сброшена в bind",
+    en: "Rig: pose reset to bind",
+});
+msg_fn!(msg_dcc_rig_pose_updated(lang, joint: usize, angle: f32) => {
+    ru: "Риг: сустав {} угол {:.1}°",
+    en: "Rig: joint {} angle {:.1}°",
+});
+msg_fn!(msg_dcc_rig_pose_error(lang, error: &str) => {
+    ru: "Риг: ошибка позы/деформации: {}",
+    en: "Rig: pose/deform error: {}",
+});
+msg_fn!(msg_dcc_rig_invalid_angle(lang) => {
+    ru: "Риг: некорректный угол",
+    en: "Rig: invalid angle",
 });
 msg_fn!(msg_anim_limit_tracks(lang, max: usize) => {
     ru: "Слишком много дорожек (макс. {})",

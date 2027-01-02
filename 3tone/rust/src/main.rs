@@ -31,6 +31,7 @@ use threetone::pack::{cook_project, PackKind, PackReader, PackWriter};
 use threetone::platform::{platform, Platform};
 use threetone::profile::FrameProfiler;
 use threetone::render::{DrawCommand, Renderer};
+use threetone::replay::{ReplayError, ReplayRecording, MAX_REPLAY_SOURCE_BYTES};
 use threetone::resource::ResourceArena;
 use threetone::{nodes::register_core_kernels, Executor, Graph};
 
@@ -77,6 +78,8 @@ fn help_text() -> String {
   inspect-ga <module.ogon>                       сводка GA-модуля OGON IR (функции/типы/маски/инструкции)
   run-ga <module.ogon> [--entry <???>] [--backend auto|cpu|nvptx|amdgpu] [--gpu] [?????...]
                           ????????? GA-?????? OGON IR. --backend: auto (GPU ??? ????????? CUDA, ????? CPU), cpu, nvptx (???????? GPU/CUDA), amdgpu (??????? ?????????????). --gpu = nvptx; ?????????????? --gpu+--backend -> ??????
+  replay-inspect <file.ogon>                     сводка записи реплея (кадры/события/длительность/хеш/окно/валидация)
+  replay-verify <file.ogon>                      проверить запись реплея (OGON/лимиты/воспроизведение/хеш)
   convert-graph <in.graph.json|in.graph.ogon> <out.graph.ogon|out.graph.json>
                           детерминированная конвертация графа JSON↔OGON (явный внешний конвертер)
   convert-scene <in.native.json|in.native.ogon> <out.native.ogon|out.native.json>
@@ -131,6 +134,8 @@ fn run(args: &[String]) -> Result<CliExit, String> {
         [command, path] if command == "inspect-ogon" => run_inspect_ogon(path),
         [command, path] if command == "inspect-ga" => run_inspect_ga(path),
         [command, rest @ ..] if command == "run-ga" => run_run_ga(rest),
+        [command, path] if command == "replay-inspect" => run_replay_inspect(path),
+        [command, path] if command == "replay-verify" => run_replay_verify(path),
         [command, input, output] if command == "convert-graph" => {
             run_convert_graph(input, output)?;
             Ok(CliExit::Success)
@@ -1187,6 +1192,113 @@ fn reject_json_scene_input(path: &str, action: &str) -> String {
     )
 }
 
+fn replay_hash_hex(hash: u64) -> String {
+    format!("{hash:016x}")
+}
+
+fn replay_window_summary(recording: &ReplayRecording) -> String {
+    match recording.metadata().window_size {
+        Some(window) => format!("{}x{}", window.width, window.height),
+        None => "не указано".to_owned(),
+    }
+}
+
+fn read_replay_source(path: &str) -> Result<String, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("не удалось прочитать файл реплея {path}: {error}"))?;
+    let len = metadata.len();
+    let max = MAX_REPLAY_SOURCE_BYTES as u64;
+    if len > max {
+        return Err(format!(
+            "не удалось прочитать файл реплея {path}: размер файла {len} байт превышает лимит {MAX_REPLAY_SOURCE_BYTES} байт"
+        ));
+    }
+    fs::read_to_string(path)
+        .map_err(|error| format!("не удалось прочитать файл реплея {path}: {error}"))
+}
+
+fn load_replay_recording(path: &str) -> Result<ReplayRecording, String> {
+    let contents = read_replay_source(path)?;
+    ReplayRecording::from_ogon_str(&contents).map_err(|error| format_replay_error(path, &error))
+}
+
+fn format_replay_error(path: &str, error: &ReplayError) -> String {
+    match error {
+        ReplayError::JsonNotAllowed => format!(
+            "не удалось разобрать реплей {path}: формат JSON не поддерживается, ожидается строгий OGON (.ogon)"
+        ),
+        ReplayError::Ogon(source) => {
+            format!("не удалось разобрать реплей {path}: некорректный OGON: {source}")
+        }
+        ReplayError::InvalidOgon(message) => {
+            format!("не удалось разобрать реплей {path}: некорректный OGON реплея: {message}")
+        }
+        ReplayError::InvalidVersion { found, expected } => format!(
+            "не удалось разобрать реплей {path}: неподдерживаемая версия реплея: {found} (ожидается {expected})"
+        ),
+        ReplayError::InvalidFrame { index, message } => {
+            format!("не удалось разобрать реплей {path}: ошибка кадра #{index}: {message}")
+        }
+        ReplayError::LimitExceeded { kind, detail } => format!(
+            "не удалось разобрать реплей {path}: превышен лимит ({kind}): {detail}"
+        ),
+        ReplayError::NonFinite { field } => format!(
+            "не удалось разобрать реплей {path}: недопустимое нечисловое значение: {field}"
+        ),
+        ReplayError::InvalidInput(message) => {
+            format!("не удалось разобрать реплей {path}: некорректные данные реплея: {message}")
+        }
+        ReplayError::UnexpectedEof => {
+            format!("не удалось разобрать реплей {path}: неожиданный конец данных реплея")
+        }
+        ReplayError::SeekOutOfBounds { index, frame_count } => format!(
+            "не удалось проверить реплей {path}: позиция кадра {index} вне диапазона (всего кадров: {frame_count})"
+        ),
+        ReplayError::PlaybackMismatch { frame_index } => format!(
+            "не удалось проверить реплей {path}: воспроизведение расходится с записью в кадре {frame_index}"
+        ),
+    }
+}
+
+fn run_replay_inspect(path: &str) -> Result<CliExit, String> {
+    let recording = load_replay_recording(path)?;
+    recording
+        .validate()
+        .map_err(|error| format!("реплей не прошёл валидацию {path}: {error}"))?;
+    let hash = replay_hash_hex(recording.determinism_hash());
+    println!("реплей: {path}");
+    println!("  кадров: {}", recording.len());
+    println!("  событий/вводов: {}", recording.total_inputs());
+    println!(
+        "  длительность (с): {:.6}",
+        recording.total_duration_seconds()
+    );
+    println!("  хеш детерминизма: {hash}");
+    println!("  окно: {}", replay_window_summary(&recording));
+    println!("  валидация: ok");
+    Ok(CliExit::Success)
+}
+
+fn run_replay_verify(path: &str) -> Result<CliExit, String> {
+    let recording = load_replay_recording(path)?;
+    recording
+        .validate()
+        .map_err(|error| format!("реплей не прошёл валидацию {path}: {error}"))?;
+    recording
+        .verify_playback()
+        .map_err(|error| format_replay_error(path, &error))?;
+    let hash = replay_hash_hex(recording.determinism_hash());
+    println!(
+        "Реплей корректен: {} (кадров: {}, событий/вводов: {}, длительность: {:.6} с, хеш: {})",
+        path,
+        recording.len(),
+        recording.total_inputs(),
+        recording.total_duration_seconds(),
+        hash
+    );
+    Ok(CliExit::Success)
+}
+
 fn load_graph(path: &str) -> Result<Graph, String> {
     let contents = read_text(path)?;
     if is_json_graph_input(path, &contents) {
@@ -1760,6 +1872,8 @@ mod tests {
             "inspect-ogon",
             "inspect-ga",
             "run-ga",
+            "replay-inspect",
+            "replay-verify",
             "convert-graph",
             "convert-scene",
             "run-graph",
@@ -2221,6 +2335,8 @@ mod tests {
         assert!(help.contains("inspect-ogon <file.ogon>"));
         assert!(help.contains("inspect-ga <module.ogon>"));
         assert!(help.contains("run-ga <module.ogon> [--entry <???>] [--backend auto|cpu|nvptx|amdgpu] [--gpu] [?????...]"));
+        assert!(help.contains("replay-inspect <file.ogon>"));
+        assert!(help.contains("replay-verify <file.ogon>"));
         assert!(help.contains("--backend auto|cpu|nvptx|amdgpu"));
         assert!(help.contains("только OGON"));
         assert!(help.contains("JSON — через convert-graph"));
@@ -3570,6 +3686,142 @@ mod tests {
             std::io::ErrorKind::Unsupported,
             "symlinks unsupported",
         ))
+    }
+
+    fn sample_replay_recording() -> threetone::replay::ReplayRecording {
+        let mut recording = threetone::replay::ReplayRecording::new();
+        let metadata = threetone::replay::ReplayMetadata::new("CLI replay test".to_owned())
+            .unwrap()
+            .with_window_size(threetone::replay::ReplayWindowSize::new(800, 600).unwrap())
+            .unwrap();
+        recording.set_metadata(metadata).unwrap();
+        let mut state = threetone::input::InputState::new();
+        let snapshot = state
+            .update_checked([
+                threetone::input::InputEvent::Cursor { x: 10.0, y: 20.0 },
+                threetone::input::InputEvent::Key {
+                    code: 65,
+                    state: threetone::input::ButtonState::Pressed,
+                },
+            ])
+            .unwrap();
+        recording.record_frame(0.016, &snapshot).unwrap();
+        let snapshot = state
+            .update_checked([threetone::input::InputEvent::Key {
+                code: 65,
+                state: threetone::input::ButtonState::Released,
+            }])
+            .unwrap();
+        recording.record_frame(0.016, &snapshot).unwrap();
+        recording
+    }
+
+    fn write_sample_replay_file(label: &str) -> (String, threetone::replay::ReplayRecording) {
+        let path = temp_path(label);
+        let recording = sample_replay_recording();
+        let text = recording.to_ogon_string().unwrap();
+        fs::write(&path, text).unwrap();
+        (path, recording)
+    }
+
+    #[test]
+    fn replay_inspect_reports_summary_for_valid_recording() {
+        let (path, recording) = write_sample_replay_file("replay-inspect-ok.ogon");
+        let result = run(&["replay-inspect".into(), path.clone()]);
+        assert_eq!(exit_code_for(&result), 0);
+        assert_eq!(result.unwrap(), CliExit::Success);
+        // Summary is printed to stdout; command success + deterministic hash/validation path is exercised.
+        assert_eq!(recording.len(), 2);
+        assert!(recording.total_inputs() > 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replay_verify_accepts_valid_recording() {
+        let (path, _recording) = write_sample_replay_file("replay-verify-ok.ogon");
+        let result = run(&["replay-verify".into(), path.clone()]);
+        assert_eq!(exit_code_for(&result), 0);
+        assert_eq!(result.unwrap(), CliExit::Success);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replay_commands_reject_broken_ogon_json_missing_and_oversized_files() {
+        let broken_path = temp_path("replay-broken.ogon");
+        fs::write(&broken_path, "#!ogon version 1.0\n@data \"replay\" {").unwrap();
+        for command in ["replay-inspect", "replay-verify"] {
+            let result = run(&[command.into(), broken_path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "{command} broken ogon");
+            let error = result.unwrap_err();
+            assert!(contains_cyrillic(&error), "{command}: {error}");
+            assert!(
+                error.contains("OGON") || error.contains("репле"),
+                "{command}: {error}"
+            );
+        }
+        let _ = fs::remove_file(&broken_path);
+
+        let json_path = temp_path("replay.json.ogon");
+        fs::write(&json_path, "{\"format\":\"3tone.qa.replay\"}").unwrap();
+        for command in ["replay-inspect", "replay-verify"] {
+            let result = run(&[command.into(), json_path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "{command} json");
+            let error = result.unwrap_err();
+            assert!(contains_cyrillic(&error), "{command}: {error}");
+            assert!(error.contains("JSON"), "{command}: {error}");
+            assert!(error.contains("OGON"), "{command}: {error}");
+        }
+        let _ = fs::remove_file(&json_path);
+
+        let missing_path = temp_path("replay-missing.ogon");
+        for command in ["replay-inspect", "replay-verify"] {
+            let result = run(&[command.into(), missing_path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "{command} missing");
+            let error = result.unwrap_err();
+            assert!(contains_cyrillic(&error), "{command}: {error}");
+            assert!(
+                error.contains("не удалось прочитать файл реплея"),
+                "{command}: {error}"
+            );
+        }
+
+        let oversized_path = temp_path("replay-oversized.ogon");
+        let file = fs::File::create(&oversized_path).unwrap();
+        file.set_len((threetone::replay::MAX_REPLAY_SOURCE_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+        for command in ["replay-inspect", "replay-verify"] {
+            let result = run(&[command.into(), oversized_path.clone()]);
+            assert_eq!(exit_code_for(&result), 2, "{command} oversized");
+            let error = result.unwrap_err();
+            assert!(contains_cyrillic(&error), "{command}: {error}");
+            assert!(error.contains("превышает лимит"), "{command}: {error}");
+        }
+        let _ = fs::remove_file(&oversized_path);
+    }
+
+    #[test]
+    fn replay_commands_report_usage_for_wrong_arguments() {
+        for args in [
+            vec!["replay-inspect".to_string()],
+            vec![
+                "replay-inspect".to_string(),
+                "a.ogon".to_string(),
+                "b.ogon".to_string(),
+            ],
+            vec!["replay-verify".to_string()],
+            vec![
+                "replay-verify".to_string(),
+                "a.ogon".to_string(),
+                "b.ogon".to_string(),
+            ],
+        ] {
+            let result = run(&args);
+            assert_eq!(exit_code_for(&result), 2, "usage: {args:?}");
+            let error = result.unwrap_err();
+            assert!(error.contains("неизвестная команда") || error.contains("Использование"));
+            assert!(contains_cyrillic(&error));
+        }
     }
 
     #[test]

@@ -31,8 +31,15 @@
 //!   glTF column-major order, used for skin inverse-bind matrices); interleaved
 //!   `byteStride` (multiple of 4 in `4..=252`) and `normalized` integer-to-float
 //!   conversion (`max(v / 127, -1)`, `v / 255`, `max(v / 32767, -1)`, `v / 65535`,
-//!   `v / 4294967295`). Sparse accessors and `MAT2`/`MAT3` are rejected with
-//!   typed errors. Accessors without `bufferView` read as all zeros.
+//!   `v / 4294967295`). Sparse accessors (`accessor.sparse`) are supported on
+//!   top of an optional base accessor: `count` must be positive and no larger
+//!   than the accessor `count`, indices are `UNSIGNED_BYTE`/`UNSIGNED_SHORT`/
+//!   `UNSIGNED_INT` strictly increasing in `0..accessor.count`, sparse
+//!   bufferViews must not define `byteStride`, all offsets and spans are
+//!   bounds-checked, and sparse values use the accessor's component type,
+//!   shape, and `normalized` conversion. `MAT2`/`MAT3` are rejected with typed
+//!   errors. Accessors without `bufferView` read as all zeros (which sparse
+//!   replacement values then overwrite).
 //! * Meshes and primitives: mode `TRIANGLES` (4, default) is required for the
 //!   primitive kind; `TRIANGLE_STRIP` (5) and `TRIANGLE_FAN` (6) are converted to
 //!   triangle lists (strip winding alternates for odd triangles); all other modes
@@ -42,8 +49,19 @@
 //!   optional, zero when absent) are imported; other attributes are validated as
 //!   accessor references but ignored. Indices may be `UNSIGNED_BYTE`,
 //!   `UNSIGNED_SHORT`, or `UNSIGNED_INT`; without indices sequential indices are
-//!   used. Morph targets (`primitive.targets`) are rejected because they are not
-//!   imported.
+//!   used. Morph targets (`primitive.targets`) are imported as
+//!   [`GltfMorphTarget`] deltas: `POSITION` (`VEC3` `FLOAT`, required),
+//!   optional `NORMAL` (`VEC3` `FLOAT`), and optional `TANGENT` (`VEC4`
+//!   `FLOAT`) with `count == primitive vertex count`; unknown target attributes
+//!   are rejected. One list of targets is stored per mesh
+//!   ([`GltfAsset::morph_targets`], aligned with `meshes`): when a mesh has
+//!   several primitives they must declare the same number of targets and the
+//!   same target-attribute layout, and per-target deltas are concatenated in
+//!   primitive/vertex order. `mesh.weights` are imported into
+//!   [`GltfAsset::morph_weights`] (default all zeros; length must equal the
+//!   target count, finite in `[0, 1]`). Target counts and delta value totals are
+//!   bounded by [`GltfLimits::max_morph_targets`] and
+//!   [`GltfLimits::max_morph_values`].
 //! * All primitives of one glTF mesh are merged into one [`MeshAsset`] in document
 //!   order. Vertex indices of later primitives are offset accordingly, and
 //!   [`GltfAsset::primitive_ranges`] records vertex/index ranges and optional
@@ -186,6 +204,16 @@
 //!   export, so an exported document is accepted by the importer with the same
 //!   limits. `max_uri_len` applies to external URIs only; embedded data URIs are
 //!   bounded by `max_buffer_bytes` and `max_file_bytes`.
+//! * Morph targets: when [`GltfAsset::morph_targets`] for a mesh is non-empty,
+//!   every exported primitive carries `targets` with per-target `POSITION`
+//!   (`VEC3` `FLOAT`), optional `NORMAL` (`VEC3` `FLOAT`), and optional
+//!   `TANGENT` (`VEC4` `FLOAT`) delta accessors sliced from the mesh vertex
+//!   range, and the glTF mesh carries `weights` from
+//!   [`GltfAsset::morph_weights`]. Target positions, normals, and tangents must
+//!   have exactly `mesh.vertices.len()` entries and finite values; weights must
+//!   match the target count and lie in `[0, 1]`; limits
+//!   [`GltfLimits::max_morph_targets`] and [`GltfLimits::max_morph_values`]
+//!   apply. Round-trip import/export preserves deltas and weights.
 //! * Export material fields: `name`, `baseColorFactor`,
 //!   `metallicFactor`, `roughnessFactor`, `baseColorTexture`,
 //!   `metallicRoughnessTexture`, `normalTexture`, `occlusionTexture`,
@@ -328,6 +356,11 @@ pub struct GltfLimits {
     pub max_animation_keyframes: usize,
     /// Maximum flattened float values in one animation sampler output.
     pub max_animation_values: usize,
+    /// Maximum morph targets per mesh.
+    pub max_morph_targets: usize,
+    /// Maximum flattened morph delta components (positions, normals, tangents)
+    /// across all meshes of one document.
+    pub max_morph_values: usize,
     /// Maximum merged vertices in one mesh.
     pub max_vertices_per_mesh: usize,
     /// Maximum merged indices in one mesh.
@@ -371,6 +404,8 @@ impl Default for GltfLimits {
             max_animation_channels: 16_384,
             max_animation_keyframes: 1_048_576,
             max_animation_values: 16_000_000,
+            max_morph_targets: 64,
+            max_morph_values: 32_000_000,
             max_vertices_per_mesh: 2_000_000,
             max_indices_per_mesh: 8_000_000,
             max_total_vertices: 8_000_000,
@@ -484,6 +519,23 @@ pub struct GltfMaterial {
     pub double_sided: bool,
     /// Alpha mode (`alphaMode`), default [`GltfAlphaMode::Opaque`].
     pub alpha_mode: GltfAlphaMode,
+}
+
+/// Morph target deltas associated with one mesh.
+///
+/// All vectors are aligned with the merged mesh vertex order (or the primitive
+/// vertex order while parsing). `positions` holds `POSITION` deltas (required
+/// by the importer, `VEC3` `FLOAT`), `normals` holds optional `NORMAL` deltas
+/// (`VEC3` `FLOAT`), and `tangents` holds optional `TANGENT` deltas (`VEC4`
+/// `FLOAT`). All values must be finite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfMorphTarget {
+    /// Position deltas (`POSITION`), one per mesh vertex.
+    pub positions: Vec<[f32; 3]>,
+    /// Optional normal deltas (`NORMAL`), one per mesh vertex.
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// Optional tangent deltas (`TANGENT`), one per mesh vertex.
+    pub tangents: Option<Vec<[f32; 4]>>,
 }
 
 /// Mapping of one glTF primitive inside a merged [`MeshAsset`].
@@ -999,6 +1051,13 @@ pub struct GltfAsset {
     pub mesh_names: Vec<String>,
     /// Per-mesh primitive ranges aligned with `meshes` and document order.
     pub primitive_ranges: Vec<Vec<GltfPrimitiveRange>>,
+    /// Per-mesh morph targets aligned with `meshes` (empty when a mesh has no
+    /// morph targets).
+    pub morph_targets: Vec<Vec<GltfMorphTarget>>,
+    /// Per-mesh default morph weights aligned with `meshes` and
+    /// `morph_targets` (all zeros when glTF omits `mesh.weights`, finite in
+    /// `[0, 1]`).
+    pub morph_weights: Vec<Vec<f32>>,
     /// Material table in document order.
     pub materials: Vec<GltfMaterial>,
     /// Decoded image table in document order.
@@ -1076,6 +1135,8 @@ pub enum GltfError {
     InvalidSkin(String),
     /// Animation metadata, sampler, channel, or keyframe data is invalid.
     InvalidAnimation(String),
+    /// Morph target metadata, deltas, or weights are invalid.
+    InvalidMorphTarget(String),
     /// Animation sampler `interpolation` string is not supported.
     UnsupportedAnimationInterpolation(String),
     /// Animation feature is not supported by clip conversion.
@@ -1151,6 +1212,9 @@ impl fmt::Display for GltfError {
             }
             Self::InvalidSkin(message) => write!(f, "некорректный скин glTF: {message}"),
             Self::InvalidAnimation(message) => write!(f, "некорректная анимация glTF: {message}"),
+            Self::InvalidMorphTarget(message) => {
+                write!(f, "некорректный morph target glTF: {message}")
+            }
             Self::UnsupportedAnimationInterpolation(name) => {
                 write!(f, "интерполяция анимации glTF {name:?} не поддерживается")
             }
@@ -1494,6 +1558,16 @@ struct BufferViewInfo {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct SparseAccessorInfo {
+    count: usize,
+    indices_view: usize,
+    indices_byte_offset: usize,
+    indices_component: ComponentKind,
+    values_view: usize,
+    values_byte_offset: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct AccessorInfo {
     buffer_view: Option<usize>,
     byte_offset: usize,
@@ -1501,6 +1575,7 @@ struct AccessorInfo {
     shape: AccessorShape,
     count: usize,
     normalized: bool,
+    sparse: Option<SparseAccessorInfo>,
 }
 
 struct GltfContext<'a> {
@@ -1537,7 +1612,8 @@ fn parse_document(
         accessors: &accessors,
         limits,
     };
-    let (meshes, mesh_names, primitive_ranges) = parse_meshes(root, &context, materials.len())?;
+    let (meshes, mesh_names, primitive_ranges, morph_targets, morph_weights) =
+        parse_meshes(root, &context, materials.len())?;
     let nodes = parse_nodes(root, meshes.len(), limits)?;
     let node_count = nodes.len();
     let (scene_count, default_scene) = parse_scenes(root, &nodes, limits)?;
@@ -1549,6 +1625,8 @@ fn parse_document(
         meshes,
         mesh_names,
         primitive_ranges,
+        morph_targets,
+        morph_weights,
         materials,
         images,
         textures,
@@ -2047,11 +2125,6 @@ fn parse_accessor(
             "{path}: FLOAT-аксессор не может быть normalized"
         )));
     }
-    if json_field(object, "sparse").is_some() {
-        return Err(GltfError::InvalidAccessor(format!(
-            "{path}: sparse-аксессоры не поддерживаются"
-        )));
-    }
     validate_accessor_min_max(object, shape, &path)?;
     let byte_offset = optional_usize(object, "byteOffset", &path)?;
     let buffer_view = match json_field(object, "bufferView") {
@@ -2071,6 +2144,12 @@ fn parse_accessor(
             Some(view_index)
         }
     };
+    let sparse = match json_field(object, "sparse") {
+        None => None,
+        Some(value) => Some(parse_accessor_sparse(
+            value, index, component, shape, count, views,
+        )?),
+    };
     Ok(AccessorInfo {
         buffer_view,
         byte_offset,
@@ -2078,7 +2157,175 @@ fn parse_accessor(
         shape,
         count,
         normalized,
+        sparse,
     })
+}
+
+fn parse_accessor_sparse(
+    value: &Json,
+    accessor_index: usize,
+    component: ComponentKind,
+    shape: AccessorShape,
+    accessor_count: usize,
+    views: &[BufferViewInfo],
+) -> Result<SparseAccessorInfo, GltfError> {
+    let path = format!("accessors[{accessor_index}].sparse");
+    let object = json_object(value, &path)?;
+    let count_value = json_field(object, "count").ok_or_else(|| {
+        GltfError::InvalidAccessor(format!("{path}: отсутствует обязательное поле count"))
+    })?;
+    let count_raw = json_u64(count_value, &format!("{path}.count"))?;
+    let count = usize::try_from(count_raw)
+        .map_err(|_| GltfError::InvalidAccessor(format!("{path}.count вне диапазона")))?;
+    if count == 0 {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}.count должен быть положительным"
+        )));
+    }
+    if count > accessor_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}.count {count} превышает count аксессора {accessor_count}"
+        )));
+    }
+    let indices_path = format!("{path}.indices");
+    let indices_value = json_field(object, "indices").ok_or_else(|| {
+        GltfError::InvalidAccessor(format!("{path}: отсутствует обязательное поле indices"))
+    })?;
+    let indices_object = json_object(indices_value, &indices_path)?;
+    let indices_view =
+        parse_sparse_view_index(indices_object, &indices_path, views, "sparse indices")?;
+    let indices_byte_offset = optional_usize(indices_object, "byteOffset", &indices_path)?;
+    let indices_component_raw = json_u64(
+        json_required(indices_object, "componentType", &indices_path)?,
+        &format!("{indices_path}.componentType"),
+    )?;
+    let indices_code = u32::try_from(indices_component_raw).map_err(|_| {
+        GltfError::InvalidAccessor(format!("{indices_path}.componentType вне диапазона"))
+    })?;
+    let indices_component = ComponentKind::from_code(indices_code)?;
+    if !matches!(
+        indices_component,
+        ComponentKind::UnsignedByte | ComponentKind::UnsignedShort | ComponentKind::UnsignedInt
+    ) {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{indices_path}.componentType {indices_code} должен быть UNSIGNED_BYTE, UNSIGNED_SHORT или UNSIGNED_INT"
+        )));
+    }
+    let indices_view_info = views.get(indices_view).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!(
+            "{indices_path}.bufferView {indices_view} вне диапазона {}",
+            views.len()
+        ))
+    })?;
+    validate_sparse_bounds(
+        indices_view_info,
+        indices_byte_offset,
+        indices_component.size(),
+        count,
+        indices_component.size(),
+        &indices_path,
+        "sparse indices",
+    )?;
+
+    let values_path = format!("{path}.values");
+    let values_value = json_field(object, "values").ok_or_else(|| {
+        GltfError::InvalidAccessor(format!("{path}: отсутствует обязательное поле values"))
+    })?;
+    let values_object = json_object(values_value, &values_path)?;
+    let values_view = parse_sparse_view_index(values_object, &values_path, views, "sparse values")?;
+    let values_byte_offset = optional_usize(values_object, "byteOffset", &values_path)?;
+    let values_view_info = views.get(values_view).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!(
+            "{values_path}.bufferView {values_view} вне диапазона {}",
+            views.len()
+        ))
+    })?;
+    let component_size = component.size();
+    let element_size = component_size
+        .checked_mul(shape.components())
+        .ok_or_else(|| {
+            GltfError::InvalidAccessor(format!("{values_path}: переполнение размера элемента"))
+        })?;
+    validate_sparse_bounds(
+        values_view_info,
+        values_byte_offset,
+        element_size,
+        count,
+        component_size,
+        &values_path,
+        "sparse values",
+    )?;
+    Ok(SparseAccessorInfo {
+        count,
+        indices_view,
+        indices_byte_offset,
+        indices_component,
+        values_view,
+        values_byte_offset,
+    })
+}
+
+fn parse_sparse_view_index(
+    object: &[(String, Json)],
+    path: &str,
+    views: &[BufferViewInfo],
+    what: &'static str,
+) -> Result<usize, GltfError> {
+    let raw = json_u64(
+        json_required(object, "bufferView", path)?,
+        &format!("{path}.bufferView"),
+    )?;
+    let view_index = usize::try_from(raw)
+        .map_err(|_| GltfError::AccessorOutOfBounds(format!("{path}.bufferView вне диапазона")))?;
+    let view = views.get(view_index).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!(
+            "{path}.bufferView {view_index} вне диапазона {}",
+            views.len()
+        ))
+    })?;
+    if view.byte_stride.is_some() {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: bufferView {view_index} для {what} не должен задавать byteStride"
+        )));
+    }
+    Ok(view_index)
+}
+
+fn validate_sparse_bounds(
+    view: &BufferViewInfo,
+    byte_offset: usize,
+    element_size: usize,
+    count: usize,
+    component_size: usize,
+    path: &str,
+    what: &'static str,
+) -> Result<(), GltfError> {
+    if byte_offset % component_size != 0 {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: byteOffset {byte_offset} не выровнен по размеру компонента {component_size} ({what})"
+        )));
+    }
+    let absolute = view.byte_offset.checked_add(byte_offset).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!("{path}: переполнение смещения ({what})"))
+    })?;
+    if absolute % component_size != 0 {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: смещение {absolute} в буфере не выровнено по размеру компонента {component_size} ({what})"
+        )));
+    }
+    let span = count.checked_mul(element_size).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!("{path}: переполнение диапазона ({what})"))
+    })?;
+    let end = byte_offset.checked_add(span).ok_or_else(|| {
+        GltfError::AccessorOutOfBounds(format!("{path}: переполнение диапазона ({what})"))
+    })?;
+    if end > view.byte_length {
+        return Err(GltfError::AccessorOutOfBounds(format!(
+            "{path}: диапазон {end} превышает byteLength bufferView {} ({what})",
+            view.byte_length
+        )));
+    }
+    Ok(())
 }
 
 fn validate_accessor_min_max(
@@ -2236,35 +2483,179 @@ impl GltfContext<'_> {
             ))
         })?;
         let mut output = try_vec_capacity(total, "значения аксессора")?;
-        let Some((buffer, base, stride)) = layout else {
-            output.resize(total, 0.0);
-            return Ok(output);
-        };
+        match layout {
+            None => output.resize(total, 0.0),
+            Some((buffer, base, stride)) => {
+                let component_size = accessor.component.size();
+                for element in 0..accessor.count {
+                    let element_base = element_offset(base, element, stride, accessor_index)?;
+                    for component_index in 0..components {
+                        let component_offset = element_base
+                            .checked_add(component_index.checked_mul(component_size).ok_or_else(
+                                || {
+                                    GltfError::AccessorOutOfBounds(format!(
+                                        "accessor {accessor_index}: переполнение смещения компоненты"
+                                    ))
+                                },
+                            )?)
+                            .ok_or_else(|| {
+                                GltfError::AccessorOutOfBounds(format!(
+                                    "accessor {accessor_index}: переполнение смещения"
+                                ))
+                            })?;
+                        output.push(read_float_component(
+                            buffer,
+                            component_offset,
+                            accessor.component,
+                            accessor.normalized,
+                            accessor_index,
+                        )?);
+                    }
+                }
+            }
+        }
+        if let Some(sparse) = accessor.sparse {
+            self.apply_sparse_floats(accessor_index, accessor, sparse, &mut output)?;
+        }
+        Ok(output)
+    }
+
+    fn apply_sparse_floats(
+        &self,
+        accessor_index: usize,
+        accessor: &AccessorInfo,
+        sparse: SparseAccessorInfo,
+        output: &mut [f32],
+    ) -> Result<(), GltfError> {
+        let components = accessor.shape.components();
         let component_size = accessor.component.size();
-        for element in 0..accessor.count {
-            let element_base = element_offset(base, element, stride, accessor_index)?;
+        let element_size = component_size.checked_mul(components).ok_or_else(|| {
+            GltfError::InvalidAccessor(format!(
+                "accessor {accessor_index}: переполнение размера sparse-элемента"
+            ))
+        })?;
+        let indices = self.read_sparse_indices(accessor_index, accessor.count, sparse)?;
+        let view = self.views.get(sparse.values_view).ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!(
+                "accessor {accessor_index}: sparse values bufferView {} вне диапазона",
+                sparse.values_view
+            ))
+        })?;
+        let buffer = self.buffers.get(view.buffer).ok_or_else(|| {
+            GltfError::BufferOutOfBounds(format!(
+                "accessor {accessor_index}: буфер {} sparse values вне диапазона",
+                view.buffer
+            ))
+        })?;
+        let base = view
+            .byte_offset
+            .checked_add(sparse.values_byte_offset)
+            .ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: переполнение смещения sparse values"
+                ))
+            })?;
+        for (slot, &element) in indices.iter().enumerate() {
+            let element_base = slot
+                .checked_mul(element_size)
+                .and_then(|delta| base.checked_add(delta))
+                .ok_or_else(|| {
+                    GltfError::AccessorOutOfBounds(format!(
+                        "accessor {accessor_index}: переполнение смещения sparse values"
+                    ))
+                })?;
             for component_index in 0..components {
-                let component_offset = element_base
-                    .checked_add(component_index.checked_mul(component_size).ok_or_else(|| {
-                        GltfError::AccessorOutOfBounds(format!(
-                            "accessor {accessor_index}: переполнение смещения компоненты"
-                        ))
-                    })?)
+                let component_offset = component_index
+                    .checked_mul(component_size)
+                    .and_then(|delta| element_base.checked_add(delta))
                     .ok_or_else(|| {
                         GltfError::AccessorOutOfBounds(format!(
-                            "accessor {accessor_index}: переполнение смещения"
+                            "accessor {accessor_index}: переполнение смещения sparse values"
                         ))
                     })?;
-                output.push(read_float_component(
+                let value = read_float_component(
                     buffer,
                     component_offset,
                     accessor.component,
                     accessor.normalized,
                     accessor_index,
-                )?);
+                )?;
+                let output_offset = element
+                    .checked_mul(components)
+                    .and_then(|value| value.checked_add(component_index))
+                    .and_then(|offset| output.get_mut(offset))
+                    .ok_or_else(|| {
+                        GltfError::AccessorOutOfBounds(format!(
+                            "accessor {accessor_index}: sparse индекс {element} вне диапазона"
+                        ))
+                    })?;
+                *output_offset = value;
             }
         }
-        Ok(output)
+        Ok(())
+    }
+
+    fn read_sparse_indices(
+        &self,
+        accessor_index: usize,
+        accessor_count: usize,
+        sparse: SparseAccessorInfo,
+    ) -> Result<Vec<usize>, GltfError> {
+        let view = self.views.get(sparse.indices_view).ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!(
+                "accessor {accessor_index}: sparse indices bufferView {} вне диапазона",
+                sparse.indices_view
+            ))
+        })?;
+        let buffer = self.buffers.get(view.buffer).ok_or_else(|| {
+            GltfError::BufferOutOfBounds(format!(
+                "accessor {accessor_index}: буфер {} sparse indices вне диапазона",
+                view.buffer
+            ))
+        })?;
+        let base = view
+            .byte_offset
+            .checked_add(sparse.indices_byte_offset)
+            .ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: переполнение смещения sparse indices"
+                ))
+            })?;
+        let component_size = sparse.indices_component.size();
+        let mut indices = try_vec_capacity(sparse.count, "sparse indices")?;
+        let mut previous: Option<u32> = None;
+        for slot in 0..sparse.count {
+            let offset = slot
+                .checked_mul(component_size)
+                .and_then(|delta| base.checked_add(delta))
+                .ok_or_else(|| {
+                    GltfError::AccessorOutOfBounds(format!(
+                        "accessor {accessor_index}: переполнение смещения sparse indices"
+                    ))
+                })?;
+            let raw =
+                read_unsigned_component(buffer, offset, sparse.indices_component, accessor_index)?;
+            if let Some(previous) = previous {
+                if raw <= previous {
+                    return Err(GltfError::InvalidAccessor(format!(
+                        "accessor {accessor_index}: sparse индексы должны строго возрастать (позиция {slot}: {raw} после {previous})"
+                    )));
+                }
+            }
+            previous = Some(raw);
+            let element = usize::try_from(raw).map_err(|_| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: sparse индекс {raw} вне диапазона"
+                ))
+            })?;
+            if element >= accessor_count {
+                return Err(GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: sparse индекс {raw} в позиции {slot} вне диапазона {accessor_count}"
+                )));
+            }
+            indices.push(element);
+        }
+        Ok(indices)
     }
 
     fn read_indices(&self, accessor_index: usize) -> Result<Vec<u32>, GltfError> {
@@ -2284,20 +2675,83 @@ impl GltfContext<'_> {
             )));
         }
         let mut output = try_vec_capacity(accessor.count, "индексы аксессора")?;
-        let Some((buffer, base, stride)) = layout else {
-            output.resize(accessor.count, 0);
-            return Ok(output);
-        };
-        for element in 0..accessor.count {
-            let offset = element_offset(base, element, stride, accessor_index)?;
-            output.push(read_unsigned_component(
-                buffer,
-                offset,
-                accessor.component,
-                accessor_index,
-            )?);
+        match layout {
+            None => output.resize(accessor.count, 0),
+            Some((buffer, base, stride)) => {
+                for element in 0..accessor.count {
+                    let offset = element_offset(base, element, stride, accessor_index)?;
+                    output.push(read_unsigned_component(
+                        buffer,
+                        offset,
+                        accessor.component,
+                        accessor_index,
+                    )?);
+                }
+            }
+        }
+        if let Some(sparse) = accessor.sparse {
+            self.apply_sparse_indices(accessor_index, accessor, sparse, &mut output)?;
         }
         Ok(output)
+    }
+
+    fn apply_sparse_indices(
+        &self,
+        accessor_index: usize,
+        accessor: &AccessorInfo,
+        sparse: SparseAccessorInfo,
+        output: &mut [u32],
+    ) -> Result<(), GltfError> {
+        if !matches!(
+            accessor.component,
+            ComponentKind::UnsignedByte | ComponentKind::UnsignedShort | ComponentKind::UnsignedInt
+        ) {
+            return Err(GltfError::InvalidAccessor(format!(
+                "accessor {accessor_index}: sparse-значения индексов имеют недопустимый компонент {:?}",
+                accessor.component
+            )));
+        }
+        let indices = self.read_sparse_indices(accessor_index, accessor.count, sparse)?;
+        let view = self.views.get(sparse.values_view).ok_or_else(|| {
+            GltfError::AccessorOutOfBounds(format!(
+                "accessor {accessor_index}: sparse values bufferView {} вне диапазона",
+                sparse.values_view
+            ))
+        })?;
+        let buffer = self.buffers.get(view.buffer).ok_or_else(|| {
+            GltfError::BufferOutOfBounds(format!(
+                "accessor {accessor_index}: буфер {} sparse values вне диапазона",
+                view.buffer
+            ))
+        })?;
+        let base = view
+            .byte_offset
+            .checked_add(sparse.values_byte_offset)
+            .ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: переполнение смещения sparse values"
+                ))
+            })?;
+        let component_size = accessor.component.size();
+        for (slot, &element) in indices.iter().enumerate() {
+            let offset = slot
+                .checked_mul(component_size)
+                .and_then(|delta| base.checked_add(delta))
+                .ok_or_else(|| {
+                    GltfError::AccessorOutOfBounds(format!(
+                        "accessor {accessor_index}: переполнение смещения sparse values"
+                    ))
+                })?;
+            let value =
+                read_unsigned_component(buffer, offset, accessor.component, accessor_index)?;
+            let slot = output.get_mut(element).ok_or_else(|| {
+                GltfError::AccessorOutOfBounds(format!(
+                    "accessor {accessor_index}: sparse индекс {element} вне диапазона"
+                ))
+            })?;
+            *slot = value;
+        }
+        Ok(())
     }
 }
 
@@ -3125,15 +3579,31 @@ struct PrimitiveOutput {
     normals: Vec<[f32; 3]>,
     indices: Vec<u32>,
     material: Option<usize>,
+    morph_targets: Vec<GltfMorphTarget>,
 }
 
-type ParsedMeshes = (Vec<MeshAsset>, Vec<String>, Vec<Vec<GltfPrimitiveRange>>);
+type ParsedMeshes = (
+    Vec<MeshAsset>,
+    Vec<String>,
+    Vec<Vec<GltfPrimitiveRange>>,
+    Vec<Vec<GltfMorphTarget>>,
+    Vec<Vec<f32>>,
+);
+
+struct ParsedMesh {
+    mesh: MeshAsset,
+    name: String,
+    ranges: Vec<GltfPrimitiveRange>,
+    morph_targets: Vec<GltfMorphTarget>,
+    morph_weights: Vec<f32>,
+}
 
 struct MeshMergeState {
     vertices: Vec<Vertex3>,
     normals: Vec<[f32; 3]>,
     indices: Vec<u32>,
     ranges: Vec<GltfPrimitiveRange>,
+    morph_targets: Vec<GltfMorphTarget>,
 }
 
 fn parse_meshes(
@@ -3153,22 +3623,35 @@ fn parse_meshes(
     let mut mesh_names: Vec<String> = try_vec_capacity(entries.len(), "mesh names")?;
     let mut primitive_ranges: Vec<Vec<GltfPrimitiveRange>> =
         try_vec_capacity(entries.len(), "primitive ranges")?;
+    let mut morph_targets: Vec<Vec<GltfMorphTarget>> =
+        try_vec_capacity(entries.len(), "morph targets")?;
+    let mut morph_weights: Vec<Vec<f32>> = try_vec_capacity(entries.len(), "morph weights")?;
     let mut total_vertices = 0usize;
     let mut total_indices = 0usize;
+    let mut total_morph_values = 0usize;
     for (mesh_index, entry) in entries.iter().enumerate() {
-        let (mesh, name, ranges) = parse_one_mesh(
+        let parsed = parse_one_mesh(
             entry,
             mesh_index,
             context,
             material_count,
             &mut total_vertices,
             &mut total_indices,
+            &mut total_morph_values,
         )?;
-        meshes.push(mesh);
-        mesh_names.push(name);
-        primitive_ranges.push(ranges);
+        meshes.push(parsed.mesh);
+        mesh_names.push(parsed.name);
+        primitive_ranges.push(parsed.ranges);
+        morph_targets.push(parsed.morph_targets);
+        morph_weights.push(parsed.morph_weights);
     }
-    Ok((meshes, mesh_names, primitive_ranges))
+    Ok((
+        meshes,
+        mesh_names,
+        primitive_ranges,
+        morph_targets,
+        morph_weights,
+    ))
 }
 
 fn parse_one_mesh(
@@ -3178,7 +3661,8 @@ fn parse_one_mesh(
     material_count: usize,
     total_vertices: &mut usize,
     total_indices: &mut usize,
-) -> Result<(MeshAsset, String, Vec<GltfPrimitiveRange>), GltfError> {
+    total_morph_values: &mut usize,
+) -> Result<ParsedMesh, GltfError> {
     let path = format!("meshes[{mesh_index}]");
     let object = json_object(entry, &path)?;
     let name = match json_field(object, "name") {
@@ -3208,6 +3692,7 @@ fn parse_one_mesh(
         normals: Vec::new(),
         indices: Vec::new(),
         ranges: Vec::new(),
+        morph_targets: Vec::new(),
     };
     for (primitive_index, primitive_value) in primitives.iter().enumerate() {
         let primitive_path = format!("{path}.primitives[{primitive_index}]");
@@ -3220,12 +3705,69 @@ fn parse_one_mesh(
             context.limits,
             total_vertices,
             total_indices,
+            total_morph_values,
         )?;
     }
+    let weights = parse_morph_weights(object, &path, state.morph_targets.len())?;
     let mesh = MeshAsset::new(state.vertices, state.indices)
         .and_then(|mesh| mesh.with_normals(state.normals))
         .map_err(|error| GltfError::InvalidGltf(format!("{path}: недопустимый меш: {error}")))?;
-    Ok((mesh, name, state.ranges))
+    Ok(ParsedMesh {
+        mesh,
+        name,
+        ranges: state.ranges,
+        morph_targets: state.morph_targets,
+        morph_weights: weights,
+    })
+}
+
+fn parse_morph_weights(
+    mesh_object: &[(String, Json)],
+    path: &str,
+    target_count: usize,
+) -> Result<Vec<f32>, GltfError> {
+    let Some(value) = json_field(mesh_object, "weights") else {
+        let mut weights = try_vec_capacity(target_count, "morph weights")?;
+        weights.resize(target_count, 0.0);
+        return Ok(weights);
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        GltfError::InvalidMorphTarget(format!("{path}.weights: ожидается массив"))
+    })?;
+    if entries.len() != target_count {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{path}.weights: число весов {} не совпадает с числом morph targets {target_count}",
+            entries.len()
+        )));
+    }
+    let mut weights = try_vec_capacity(entries.len(), "morph weights")?;
+    for (weight_index, entry) in entries.iter().enumerate() {
+        let weight_path = format!("{path}.weights[{weight_index}]");
+        let raw = match entry {
+            Json::Number(number) => *number,
+            _ => {
+                return Err(GltfError::InvalidMorphTarget(format!(
+                    "{weight_path}: ожидается число"
+                )))
+            }
+        };
+        if !raw.is_finite() {
+            return Err(GltfError::NonFinite(format!("{weight_path}: NaN/Inf")));
+        }
+        if !(0.0..=1.0).contains(&raw) {
+            return Err(GltfError::InvalidMorphTarget(format!(
+                "{weight_path}={raw} вне диапазона [0, 1]"
+            )));
+        }
+        let weight = raw as f32;
+        if !weight.is_finite() {
+            return Err(GltfError::NonFinite(format!(
+                "{weight_path}: значение вне f32"
+            )));
+        }
+        weights.push(weight);
+    }
+    Ok(weights)
 }
 
 fn merge_primitive(
@@ -3235,6 +3777,7 @@ fn merge_primitive(
     limits: &GltfLimits,
     total_vertices: &mut usize,
     total_indices: &mut usize,
+    total_morph_values: &mut usize,
 ) -> Result<(), GltfError> {
     *total_vertices = accumulate_limit(
         *total_vertices,
@@ -3272,6 +3815,16 @@ fn merge_primitive(
         limits.max_indices_per_mesh,
         "indices per mesh",
     )?;
+    // Validate morph target compatibility with previously merged primitives and
+    // count delta values before mutating any merge state.
+    validate_primitive_morph_targets(state, &output.morph_targets, primitive_vertex_count, path)?;
+    let morph_value_count = primitive_morph_value_count(&output.morph_targets, path)?;
+    *total_morph_values = accumulate_limit(
+        *total_morph_values,
+        morph_value_count,
+        limits.max_morph_values,
+        "morph values",
+    )?;
     let offset = u32::try_from(vertex_start)
         .map_err(|_| GltfError::TooLarge(format!("{path}: vertex_start вне u32")))?;
     if state.vertices.try_reserve(primitive_vertex_count).is_err()
@@ -3282,6 +3835,7 @@ fn merge_primitive(
             "{path}: недостаточно памяти для объединения примитивов"
         )));
     }
+    merge_primitive_morph_targets(state, output.morph_targets, path)?;
     state.vertices.extend(output.vertices);
     state.normals.extend(output.normals);
     for index in output.indices {
@@ -3297,6 +3851,175 @@ fn merge_primitive(
         index_count: primitive_index_count,
     });
     Ok(())
+}
+
+fn validate_primitive_morph_targets(
+    state: &MeshMergeState,
+    incoming_targets: &[GltfMorphTarget],
+    primitive_vertex_count: usize,
+    path: &str,
+) -> Result<(), GltfError> {
+    for (target_index, target) in incoming_targets.iter().enumerate() {
+        if target.positions.len() != primitive_vertex_count {
+            return Err(GltfError::InvalidMorphTarget(format!(
+                "{path}: target[{target_index}].positions имеет {} значений вместо {primitive_vertex_count}",
+                target.positions.len()
+            )));
+        }
+        if let Some(normals) = &target.normals {
+            if normals.len() != primitive_vertex_count {
+                return Err(GltfError::InvalidMorphTarget(format!(
+                    "{path}: target[{target_index}].normals имеет {} значений вместо {primitive_vertex_count}",
+                    normals.len()
+                )));
+            }
+        }
+        if let Some(tangents) = &target.tangents {
+            if tangents.len() != primitive_vertex_count {
+                return Err(GltfError::InvalidMorphTarget(format!(
+                    "{path}: target[{target_index}].tangents имеет {} значений вместо {primitive_vertex_count}",
+                    tangents.len()
+                )));
+            }
+        }
+    }
+    if state.ranges.is_empty() {
+        return Ok(());
+    }
+    if incoming_targets.len() != state.morph_targets.len() {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{path}: число morph targets {} не совпадает с числом targets {} у предыдущих примитивов",
+            incoming_targets.len(),
+            state.morph_targets.len()
+        )));
+    }
+    for (target_index, (merged, incoming)) in state
+        .morph_targets
+        .iter()
+        .zip(incoming_targets.iter())
+        .enumerate()
+    {
+        if merged.normals.is_some() != incoming.normals.is_some() {
+            return Err(GltfError::InvalidMorphTarget(format!(
+                "{path}: target[{target_index}] NORMAL присутствует не у всех примитивов"
+            )));
+        }
+        if merged.tangents.is_some() != incoming.tangents.is_some() {
+            return Err(GltfError::InvalidMorphTarget(format!(
+                "{path}: target[{target_index}] TANGENT присутствует не у всех примитивов"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn primitive_morph_value_count(
+    targets: &[GltfMorphTarget],
+    path: &str,
+) -> Result<usize, GltfError> {
+    let mut total = 0usize;
+    for target in targets {
+        let values = morph_target_value_count(target)?;
+        total = total
+            .checked_add(values)
+            .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение morph values")))?;
+    }
+    Ok(total)
+}
+
+fn merge_primitive_morph_targets(
+    state: &mut MeshMergeState,
+    incoming_targets: Vec<GltfMorphTarget>,
+    path: &str,
+) -> Result<(), GltfError> {
+    if state.ranges.is_empty() {
+        if state
+            .morph_targets
+            .try_reserve(incoming_targets.len())
+            .is_err()
+        {
+            return Err(GltfError::TooLarge(format!(
+                "{path}: недостаточно памяти для morph targets"
+            )));
+        }
+        state.morph_targets.extend(incoming_targets);
+        return Ok(());
+    }
+    for (merged, incoming) in state.morph_targets.iter_mut().zip(incoming_targets.iter()) {
+        if merged
+            .positions
+            .try_reserve(incoming.positions.len())
+            .is_err()
+        {
+            return Err(GltfError::TooLarge(format!(
+                "{path}: недостаточно памяти для morph positions"
+            )));
+        }
+        if let (Some(merged_normals), Some(incoming_normals)) =
+            (&mut merged.normals, &incoming.normals)
+        {
+            if merged_normals.try_reserve(incoming_normals.len()).is_err() {
+                return Err(GltfError::TooLarge(format!(
+                    "{path}: недостаточно памяти для morph normals"
+                )));
+            }
+        }
+        if let (Some(merged_tangents), Some(incoming_tangents)) =
+            (&mut merged.tangents, &incoming.tangents)
+        {
+            if merged_tangents
+                .try_reserve(incoming_tangents.len())
+                .is_err()
+            {
+                return Err(GltfError::TooLarge(format!(
+                    "{path}: недостаточно памяти для morph tangents"
+                )));
+            }
+        }
+    }
+    for (merged, incoming) in state.morph_targets.iter_mut().zip(incoming_targets) {
+        merged.positions.extend(incoming.positions);
+        if let (Some(merged_normals), Some(incoming_normals)) =
+            (&mut merged.normals, incoming.normals)
+        {
+            merged_normals.extend(incoming_normals);
+        }
+        if let (Some(merged_tangents), Some(incoming_tangents)) =
+            (&mut merged.tangents, incoming.tangents)
+        {
+            merged_tangents.extend(incoming_tangents);
+        }
+    }
+    Ok(())
+}
+
+fn morph_target_value_count(target: &GltfMorphTarget) -> Result<usize, GltfError> {
+    let mut total = target
+        .positions
+        .len()
+        .checked_mul(3)
+        .ok_or_else(|| GltfError::TooLarge("переполнение morph positions".into()))?;
+    if let Some(normals) = &target.normals {
+        total = total
+            .checked_add(
+                normals
+                    .len()
+                    .checked_mul(3)
+                    .ok_or_else(|| GltfError::TooLarge("переполнение morph normals".into()))?,
+            )
+            .ok_or_else(|| GltfError::TooLarge("переполнение morph values".into()))?;
+    }
+    if let Some(tangents) = &target.tangents {
+        total = total
+            .checked_add(
+                tangents
+                    .len()
+                    .checked_mul(4)
+                    .ok_or_else(|| GltfError::TooLarge("переполнение morph tangents".into()))?,
+            )
+            .ok_or_else(|| GltfError::TooLarge("переполнение morph values".into()))?;
+    }
+    Ok(total)
 }
 
 fn accumulate_limit(
@@ -3320,16 +4043,6 @@ fn parse_primitive(
     context: &GltfContext<'_>,
     material_count: usize,
 ) -> Result<PrimitiveOutput, GltfError> {
-    if let Some(targets_value) = json_field(object, "targets") {
-        let targets = targets_value
-            .as_array()
-            .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.targets: ожидается массив")))?;
-        if !targets.is_empty() {
-            return Err(GltfError::InvalidGltf(format!(
-                "{path}: morph targets не поддерживаются"
-            )));
-        }
-    }
     let attributes_value = json_required(object, "attributes", path)?;
     let attributes = json_object(attributes_value, &format!("{path}.attributes"))?;
     for (name, value) in attributes {
@@ -3372,6 +4085,7 @@ fn parse_primitive(
     let uvs = read_uv_attribute(attributes, context, vertex_count, path)?;
     let provided_normals = read_normal_attribute(attributes, context, vertex_count, path)?;
     let indices = build_primitive_indices(object, path, context, mode, vertex_count)?;
+    let morph_targets = parse_morph_targets(object, path, context, vertex_count)?;
     let normals = match provided_normals {
         Some(list) => list,
         None => compute_smooth_normals(&positions, &indices)?,
@@ -3385,7 +4099,174 @@ fn parse_primitive(
         normals,
         indices,
         material,
+        morph_targets,
     })
+}
+
+fn parse_morph_targets(
+    object: &[(String, Json)],
+    path: &str,
+    context: &GltfContext<'_>,
+    vertex_count: usize,
+) -> Result<Vec<GltfMorphTarget>, GltfError> {
+    let Some(value) = json_field(object, "targets") else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        GltfError::InvalidMorphTarget(format!("{path}.targets: ожидается массив"))
+    })?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure_count(
+        entries.len(),
+        context.limits.max_morph_targets,
+        "morph targets",
+    )?;
+    let mut targets = try_vec_capacity(entries.len(), "morph targets")?;
+    for (target_index, entry) in entries.iter().enumerate() {
+        let target_path = format!("{path}.targets[{target_index}]");
+        let target_object = json_object(entry, &target_path).map_err(|_| {
+            GltfError::InvalidMorphTarget(format!("{target_path}: ожидается объект"))
+        })?;
+        for (name, accessor_value) in target_object {
+            ensure_string_len(name, "morph target attribute", context.limits)?;
+            if !matches!(name.as_str(), "POSITION" | "NORMAL" | "TANGENT") {
+                return Err(GltfError::InvalidMorphTarget(format!(
+                    "{target_path}: атрибут {name:?} не поддерживается morph target"
+                )));
+            }
+            accessor_ref(
+                accessor_value,
+                &format!("{target_path}.{name}"),
+                context.accessors.len(),
+            )?;
+        }
+        let position_value = json_field(target_object, "POSITION").ok_or_else(|| {
+            GltfError::InvalidMorphTarget(format!(
+                "{target_path}: отсутствует обязательный атрибут POSITION"
+            ))
+        })?;
+        let position_index = accessor_ref(
+            position_value,
+            &format!("{target_path}.POSITION"),
+            context.accessors.len(),
+        )?;
+        let positions = read_morph_vec3(
+            context,
+            position_index,
+            vertex_count,
+            &format!("{target_path}.POSITION"),
+        )?;
+        let normals = match json_field(target_object, "NORMAL") {
+            None => None,
+            Some(value) => {
+                let accessor_index = accessor_ref(
+                    value,
+                    &format!("{target_path}.NORMAL"),
+                    context.accessors.len(),
+                )?;
+                Some(read_morph_vec3(
+                    context,
+                    accessor_index,
+                    vertex_count,
+                    &format!("{target_path}.NORMAL"),
+                )?)
+            }
+        };
+        let tangents = match json_field(target_object, "TANGENT") {
+            None => None,
+            Some(value) => {
+                let accessor_index = accessor_ref(
+                    value,
+                    &format!("{target_path}.TANGENT"),
+                    context.accessors.len(),
+                )?;
+                Some(read_morph_vec4(
+                    context,
+                    accessor_index,
+                    vertex_count,
+                    &format!("{target_path}.TANGENT"),
+                )?)
+            }
+        };
+        targets.push(GltfMorphTarget {
+            positions,
+            normals,
+            tangents,
+        });
+    }
+    Ok(targets)
+}
+
+fn read_morph_vec3(
+    context: &GltfContext<'_>,
+    accessor_index: usize,
+    vertex_count: usize,
+    path: &str,
+) -> Result<Vec<[f32; 3]>, GltfError> {
+    let accessor = context.accessor(accessor_index)?;
+    if accessor.shape != AccessorShape::Vec3
+        || accessor.component != ComponentKind::Float
+        || accessor.normalized
+    {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: morph-атрибут должен быть VEC3 FLOAT без normalized"
+        )));
+    }
+    if accessor.count != vertex_count {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{path}: count {} не совпадает с числом вершин {vertex_count}",
+            accessor.count
+        )));
+    }
+    let flat = context.read_floats(accessor_index, AccessorShape::Vec3)?;
+    let mut result = try_vec_capacity(vertex_count, "morph vec3")?;
+    for chunk in flat.chunks_exact(3) {
+        result.push([chunk[0], chunk[1], chunk[2]]);
+    }
+    if result.len() != vertex_count {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{path}: число значений {} не совпадает с count {vertex_count}",
+            result.len()
+        )));
+    }
+    Ok(result)
+}
+
+fn read_morph_vec4(
+    context: &GltfContext<'_>,
+    accessor_index: usize,
+    vertex_count: usize,
+    path: &str,
+) -> Result<Vec<[f32; 4]>, GltfError> {
+    let accessor = context.accessor(accessor_index)?;
+    if accessor.shape != AccessorShape::Vec4
+        || accessor.component != ComponentKind::Float
+        || accessor.normalized
+    {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: morph-атрибут должен быть VEC4 FLOAT без normalized"
+        )));
+    }
+    if accessor.count != vertex_count {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{path}: count {} не совпадает с числом вершин {vertex_count}",
+            accessor.count
+        )));
+    }
+    let flat = context.read_floats(accessor_index, AccessorShape::Vec4)?;
+    let mut result = try_vec_capacity(vertex_count, "morph vec4")?;
+    for chunk in flat.chunks_exact(4) {
+        result.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    if result.len() != vertex_count {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{path}: число значений {} не совпадает с count {vertex_count}",
+            result.len()
+        )));
+    }
+    Ok(result)
 }
 
 fn parse_primitive_material(
@@ -5316,6 +6197,16 @@ impl GltfAsset {
             meshes,
             mesh_names,
             primitive_ranges,
+            morph_targets: {
+                let mut targets = try_vec_capacity(1, "morph targets")?;
+                targets.push(Vec::new());
+                targets
+            },
+            morph_weights: {
+                let mut weights = try_vec_capacity(1, "morph weights")?;
+                weights.push(Vec::new());
+                weights
+            },
             materials: Vec::new(),
             images: Vec::new(),
             textures: Vec::new(),
@@ -5577,9 +6468,40 @@ fn encode_indices(
     push_accessor(accessors, view, component, indices.len(), "SCALAR", None)
 }
 
+fn encode_morph_vec4(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    tangents: &[[f32; 4]],
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    align_buffer_to_four(buffer, limits)?;
+    let start = buffer.len();
+    let bytes = tangents
+        .len()
+        .checked_mul(16)
+        .ok_or_else(|| GltfError::TooLarge("переполнение размера morph TANGENT".into()))?;
+    reserve_buffer(buffer, bytes, limits)?;
+    for tangent in tangents {
+        for component in *tangent {
+            buffer.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let view = finish_view(buffer, views, start, TARGET_ARRAY_BUFFER)?;
+    push_accessor(
+        accessors,
+        view,
+        COMPONENT_FLOAT,
+        tangents.len(),
+        "VEC4",
+        None,
+    )
+}
+
 fn encode_primitive(
     mesh: &MeshAsset,
     range: &GltfPrimitiveRange,
+    morph_targets: &[GltfMorphTarget],
     buffer: &mut Vec<u8>,
     views: &mut Vec<Json>,
     accessors: &mut Vec<Json>,
@@ -5654,27 +6576,123 @@ fn encode_primitive(
             json_usize(material_index, "material index")?,
         )?;
     }
+    if !morph_targets.is_empty() {
+        let targets = encode_morph_targets(
+            morph_targets,
+            range.vertex_start,
+            vertex_end,
+            buffer,
+            views,
+            accessors,
+            limits,
+        )?;
+        insert_json(&mut primitive, "targets", Json::Array(targets))?;
+    }
     Ok(primitive)
 }
 
+fn encode_morph_targets(
+    morph_targets: &[GltfMorphTarget],
+    vertex_start: usize,
+    vertex_end: usize,
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    limits: &GltfLimits,
+) -> Result<Vec<Json>, GltfError> {
+    let vertex_range = vertex_start..vertex_end;
+    let mut targets = try_vec_capacity(morph_targets.len(), "morph targets JSON")?;
+    for target in morph_targets {
+        let positions = target.positions.get(vertex_range.clone()).ok_or_else(|| {
+            GltfError::InvalidMorphTarget(
+                "диапазон вершин morph POSITION вне меша при экспорте".into(),
+            )
+        })?;
+        let mut target_json = Json::object();
+        let position_accessor = encode_normals(buffer, views, accessors, positions, limits)?;
+        insert_json(
+            &mut target_json,
+            "POSITION",
+            json_usize(position_accessor, "morph POSITION accessor")?,
+        )?;
+        if let Some(normals) = &target.normals {
+            let normals = normals.get(vertex_range.clone()).ok_or_else(|| {
+                GltfError::InvalidMorphTarget(
+                    "диапазон вершин morph NORMAL вне меша при экспорте".into(),
+                )
+            })?;
+            let normal_accessor = encode_normals(buffer, views, accessors, normals, limits)?;
+            insert_json(
+                &mut target_json,
+                "NORMAL",
+                json_usize(normal_accessor, "morph NORMAL accessor")?,
+            )?;
+        }
+        if let Some(tangents) = &target.tangents {
+            let tangents = tangents.get(vertex_range.clone()).ok_or_else(|| {
+                GltfError::InvalidMorphTarget(
+                    "диапазон вершин morph TANGENT вне меша при экспорте".into(),
+                )
+            })?;
+            let tangent_accessor = encode_morph_vec4(buffer, views, accessors, tangents, limits)?;
+            insert_json(
+                &mut target_json,
+                "TANGENT",
+                json_usize(tangent_accessor, "morph TANGENT accessor")?,
+            )?;
+        }
+        targets.push(target_json);
+    }
+    Ok(targets)
+}
+
 fn encode_mesh(
-    mesh: &MeshAsset,
-    name: &str,
-    ranges: &[GltfPrimitiveRange],
+    asset: &GltfAsset,
+    mesh_index: usize,
     buffer: &mut Vec<u8>,
     views: &mut Vec<Json>,
     accessors: &mut Vec<Json>,
     limits: &GltfLimits,
 ) -> Result<Json, GltfError> {
+    let mesh = asset.meshes.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidGltf(format!("меш {mesh_index} недоступен при экспорте"))
+    })?;
+    let name = asset.mesh_names.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidGltf(format!("имя меша {mesh_index} недоступно при экспорте"))
+    })?;
+    let ranges = asset.primitive_ranges.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidGltf(format!(
+            "диапазоны примитивов {mesh_index} недоступны при экспорте"
+        ))
+    })?;
+    let morph_targets = asset.morph_targets.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidMorphTarget(format!(
+            "morph targets меша {mesh_index} недоступны при экспорте"
+        ))
+    })?;
+    let morph_weights = asset.morph_weights.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidMorphTarget(format!(
+            "morph weights меша {mesh_index} недоступны при экспорте"
+        ))
+    })?;
     let mut primitives = try_vec_capacity(ranges.len(), "primitives JSON")?;
     for range in ranges {
         primitives.push(encode_primitive(
-            mesh, range, buffer, views, accessors, limits,
+            mesh,
+            range,
+            morph_targets,
+            buffer,
+            views,
+            accessors,
+            limits,
         )?);
     }
     let mut mesh_json = Json::object();
     insert_json(&mut mesh_json, "name", Json::string(name.to_owned()))?;
     insert_json(&mut mesh_json, "primitives", Json::Array(primitives))?;
+    if !morph_weights.is_empty() {
+        insert_json(&mut mesh_json, "weights", json_f32_values(morph_weights)?)?;
+    }
     Ok(mesh_json)
 }
 
@@ -5774,21 +6792,9 @@ fn build_export(
     let mut meshes: Vec<Json> = try_vec_capacity(asset.meshes.len(), "meshes JSON")?;
 
     for mesh_index in 0..asset.meshes.len() {
-        let mesh = asset.meshes.get(mesh_index).ok_or_else(|| {
-            GltfError::InvalidGltf(format!("меш {mesh_index} недоступен при экспорте"))
-        })?;
-        let mesh_name = asset.mesh_names.get(mesh_index).ok_or_else(|| {
-            GltfError::InvalidGltf(format!("имя меша {mesh_index} недоступно при экспорте"))
-        })?;
-        let ranges = asset.primitive_ranges.get(mesh_index).ok_or_else(|| {
-            GltfError::InvalidGltf(format!(
-                "диапазоны примитивов {mesh_index} недоступны при экспорте"
-            ))
-        })?;
         meshes.push(encode_mesh(
-            mesh,
-            mesh_name,
-            ranges,
+            asset,
+            mesh_index,
             &mut buffer,
             &mut views,
             &mut accessors,
@@ -6245,6 +7251,13 @@ fn validate_export_tables(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), 
     if asset.meshes.is_empty() {
         return Err(GltfError::InvalidGltf("документ не содержит мешей".into()));
     }
+    if asset.meshes.len() != asset.morph_targets.len()
+        || asset.meshes.len() != asset.morph_weights.len()
+    {
+        return Err(GltfError::InvalidMorphTarget(
+            "размеры morph_targets и morph_weights не совпадают с числом meshes".into(),
+        ));
+    }
     ensure_count(asset.meshes.len(), limits.max_meshes, "meshes")?;
     ensure_count(1, limits.max_buffers, "buffers")?;
     ensure_count(asset.materials.len(), limits.max_materials, "materials")?;
@@ -6457,6 +7470,7 @@ struct ExportTotals {
     indices: usize,
     accessors: usize,
     views: usize,
+    morph_values: usize,
 }
 
 fn validate_export_asset(asset: &GltfAsset, limits: &GltfLimits) -> Result<ExportStats, GltfError> {
@@ -6466,6 +7480,7 @@ fn validate_export_asset(asset: &GltfAsset, limits: &GltfLimits) -> Result<Expor
         indices: 0,
         accessors: 0,
         views: 0,
+        morph_values: 0,
     };
     validate_export_nodes(asset, limits)?;
     validate_export_skins(asset, limits, &mut totals)?;
@@ -6828,6 +7843,8 @@ fn validate_export_mesh(
             "{mesh_path}: нет примитивов"
         )));
     }
+    let morph_targets = validate_export_morph_targets(asset, mesh_index, mesh, limits, totals)?;
+    let morph_accessors_per_primitive = morph_target_accessor_count(&mesh_path, morph_targets)?;
     let mut expected_vertex = 0usize;
     let mut expected_index = 0usize;
     let mut mesh_vertices = 0usize;
@@ -6864,7 +7881,12 @@ fn validate_export_mesh(
             limits.max_indices_per_mesh,
             "indices per mesh",
         )?;
-        let accessor_count = if mesh.normals().is_some() { 4 } else { 3 };
+        let base_accessor_count: usize = if mesh.normals().is_some() { 4 } else { 3 };
+        let accessor_count = base_accessor_count
+            .checked_add(morph_accessors_per_primitive)
+            .ok_or_else(|| {
+                GltfError::TooLarge(format!("{mesh_path}: переполнение числа аксессоров"))
+            })?;
         totals.vertices = accumulate_limit(
             totals.vertices,
             range.vertex_count,
@@ -6900,6 +7922,128 @@ fn validate_export_mesh(
         )));
     }
     Ok(())
+}
+
+fn validate_export_morph_targets<'a>(
+    asset: &'a GltfAsset,
+    mesh_index: usize,
+    mesh: &MeshAsset,
+    limits: &GltfLimits,
+    totals: &mut ExportTotals,
+) -> Result<&'a [GltfMorphTarget], GltfError> {
+    let mesh_path = format!("meshes[{mesh_index}]");
+    let morph_targets = asset.morph_targets.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidMorphTarget(format!("{mesh_path}: отсутствуют morph_targets"))
+    })?;
+    let morph_weights = asset.morph_weights.get(mesh_index).ok_or_else(|| {
+        GltfError::InvalidMorphTarget(format!("{mesh_path}: отсутствуют morph_weights"))
+    })?;
+    ensure_count(
+        morph_targets.len(),
+        limits.max_morph_targets,
+        "morph targets",
+    )?;
+    if morph_weights.len() != morph_targets.len() {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{mesh_path}.weights: число весов {} не совпадает с числом morph targets {}",
+            morph_weights.len(),
+            morph_targets.len()
+        )));
+    }
+    for (weight_index, &weight) in morph_weights.iter().enumerate() {
+        if !weight.is_finite() {
+            return Err(GltfError::NonFinite(format!(
+                "{mesh_path}.weights[{weight_index}]: NaN/Inf"
+            )));
+        }
+        if !(0.0..=1.0).contains(&weight) {
+            return Err(GltfError::InvalidMorphTarget(format!(
+                "{mesh_path}.weights[{weight_index}]={weight} вне диапазона [0, 1]"
+            )));
+        }
+    }
+    for (target_index, target) in morph_targets.iter().enumerate() {
+        let target_path = format!("{mesh_path}.targets[{target_index}]");
+        validate_export_morph_target_data(target, mesh.vertices.len(), &target_path)?;
+        totals.morph_values = accumulate_limit(
+            totals.morph_values,
+            morph_target_value_count(target)?,
+            limits.max_morph_values,
+            "morph values",
+        )?;
+    }
+    Ok(morph_targets)
+}
+
+fn validate_export_morph_target_data(
+    target: &GltfMorphTarget,
+    vertex_count: usize,
+    target_path: &str,
+) -> Result<(), GltfError> {
+    if target.positions.len() != vertex_count {
+        return Err(GltfError::InvalidMorphTarget(format!(
+            "{target_path}.positions: число значений {} не совпадает с числом вершин {vertex_count}",
+            target.positions.len()
+        )));
+    }
+    for (position_index, position) in target.positions.iter().enumerate() {
+        if position.iter().any(|component| !component.is_finite()) {
+            return Err(GltfError::NonFinite(format!(
+                "{target_path}.positions[{position_index}]: NaN/Inf"
+            )));
+        }
+    }
+    if let Some(normals) = &target.normals {
+        if normals.len() != vertex_count {
+            return Err(GltfError::InvalidMorphTarget(format!(
+                "{target_path}.normals: число значений {} не совпадает с числом вершин {vertex_count}",
+                normals.len()
+            )));
+        }
+        for (normal_index, normal) in normals.iter().enumerate() {
+            if normal.iter().any(|component| !component.is_finite()) {
+                return Err(GltfError::NonFinite(format!(
+                    "{target_path}.normals[{normal_index}]: NaN/Inf"
+                )));
+            }
+        }
+    }
+    if let Some(tangents) = &target.tangents {
+        if tangents.len() != vertex_count {
+            return Err(GltfError::InvalidMorphTarget(format!(
+                "{target_path}.tangents: число значений {} не совпадает с числом вершин {vertex_count}",
+                tangents.len()
+            )));
+        }
+        for (tangent_index, tangent) in tangents.iter().enumerate() {
+            if tangent.iter().any(|component| !component.is_finite()) {
+                return Err(GltfError::NonFinite(format!(
+                    "{target_path}.tangents[{tangent_index}]: NaN/Inf"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn morph_target_accessor_count(
+    mesh_path: &str,
+    morph_targets: &[GltfMorphTarget],
+) -> Result<usize, GltfError> {
+    let mut count = 0usize;
+    for target in morph_targets {
+        let mut target_accessors = 1usize;
+        if target.normals.is_some() {
+            target_accessors += 1;
+        }
+        if target.tangents.is_some() {
+            target_accessors += 1;
+        }
+        count = count.checked_add(target_accessors).ok_or_else(|| {
+            GltfError::TooLarge(format!("{mesh_path}: переполнение числа morph аксессоров"))
+        })?;
+    }
+    Ok(count)
 }
 
 fn validate_export_factor(value: f32, path: &str, min: f32, max: f32) -> Result<(), GltfError> {
@@ -7558,19 +8702,47 @@ mod tests {
         }
 
         fn finish(&self, root_extra: &str) -> String {
+            self.finish_with_mesh(
+                r#"{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3}]}"#,
+                root_extra,
+            )
+        }
+
+        fn finish_with_mesh(&self, mesh: &str, root_extra: &str) -> String {
             let extra = if root_extra.is_empty() {
                 String::new()
             } else {
                 format!(",{root_extra}")
             };
             format!(
-                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3}}]}}]{}}}"#,
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{}]{}}}"#,
                 self.buffer.len(),
                 data_uri(&self.buffer),
                 self.views.join(","),
                 self.accessors.join(","),
+                mesh,
                 extra
             )
+        }
+
+        fn add_view(&mut self, bytes: &[u8]) -> usize {
+            while self.buffer.len() % 4 != 0 {
+                self.buffer.push(0);
+            }
+            let offset = self.buffer.len();
+            self.buffer.extend_from_slice(bytes);
+            let view_index = self.views.len();
+            self.views.push(format!(
+                r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{}}}"#,
+                bytes.len()
+            ));
+            view_index
+        }
+
+        fn add_accessor(&mut self, json: String) -> usize {
+            let accessor_index = self.accessors.len();
+            self.accessors.push(json);
+            accessor_index
         }
     }
 
@@ -8242,15 +9414,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_morph_targets() {
+    fn imports_morph_target_using_position_accessor() {
         let doc = triangle_doc().replace(
             r#""indices":3,"material":0"#,
             r#""indices":3,"material":0,"targets":[{"POSITION":0}]"#,
         );
-        assert!(matches!(
-            parse_gltf_json(&doc).expect_err("targets"),
-            GltfError::InvalidGltf(_)
-        ));
+        let asset = parse_gltf_json(&doc).expect("morph target");
+        assert_eq!(asset.morph_targets.len(), 1);
+        assert_eq!(asset.morph_targets[0].len(), 1);
+        assert_eq!(asset.morph_targets[0][0].positions.len(), 3);
+        assert_vec3_approx(asset.morph_targets[0][0].positions[1], [1.0, 0.0, 0.0]);
+        assert!(asset.morph_targets[0][0].normals.is_none());
+        assert!(asset.morph_targets[0][0].tangents.is_none());
+        assert_eq!(asset.morph_weights, vec![vec![0.0]]);
     }
 
     #[test]
@@ -8691,6 +9867,8 @@ mod tests {
                     index_count: 3,
                 },
             ]],
+            morph_targets: vec![Vec::new()],
+            morph_weights: vec![Vec::new()],
             materials: vec![
                 GltfMaterial {
                     name: "Материал \"A\"\n\t\\".to_owned(),
@@ -8756,6 +9934,8 @@ mod tests {
                 base.primitive_ranges[0].clone(),
                 base.primitive_ranges[0].clone(),
             ],
+            morph_targets: vec![Vec::new(), Vec::new()],
+            morph_weights: vec![Vec::new(), Vec::new()],
             materials: base.materials.clone(),
             images: Vec::new(),
             textures: Vec::new(),
@@ -11506,5 +12686,768 @@ mod tests {
             mixed.to_clip("Clip", &[Some(0)], None),
             Err(GltfError::UnsupportedAnimation(_))
         ));
+    }
+
+    fn sparse_position_doc(doc: &mut TestDoc, base_view: Option<usize>, sparse: &str) -> String {
+        let accessor = match base_view {
+            Some(view) => format!(
+                r#"{{"bufferView":{view},"componentType":5126,"count":3,"type":"VEC3","sparse":{sparse}}}"#
+            ),
+            None => {
+                format!(r#"{{"componentType":5126,"count":3,"type":"VEC3","sparse":{sparse}}}"#)
+            }
+        };
+        let accessor_index = doc.add_accessor(accessor);
+        doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":{accessor_index}}},"indices":3}}]}}"#
+            ),
+            "",
+        )
+    }
+
+    fn sparse_refs(indices_view: usize, values_view: usize) -> String {
+        format!(
+            r#""indices":{{"bufferView":{indices_view},"componentType":5121}},"values":{{"bufferView":{values_view}}}"#
+        )
+    }
+
+    #[test]
+    fn sparse_accessor_applies_float_and_index_replacements() {
+        let mut doc = TestDoc::new();
+        let sparse_index_view = doc.add_view(&[1u8]);
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[9.0, 8.0, 7.0]);
+        let sparse_value_view = doc.add_view(&value_bytes);
+        let sparse_pos = doc.add_accessor(format!(
+            r#"{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","sparse":{{"count":1,{}}}}}"#,
+            sparse_refs(sparse_index_view, sparse_value_view)
+        ));
+        let index_patch_view = doc.add_view(&[0u8]);
+        let index_value_view = doc.add_view(&2u16.to_le_bytes());
+        let sparse_indices = doc.add_accessor(format!(
+            r#"{{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR","sparse":{{"count":1,{}}}}}"#,
+            sparse_refs(index_patch_view, index_value_view)
+        ));
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":{sparse_pos},"NORMAL":1,"TEXCOORD_0":2}},"indices":{sparse_indices}}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("sparse base+patch");
+        let mesh = &asset.meshes[0];
+        assert_vec3_approx(mesh.vertices[0].position, [0.0, 0.0, 0.0]);
+        assert_vec3_approx(mesh.vertices[1].position, [9.0, 8.0, 7.0]);
+        assert_vec3_approx(mesh.vertices[2].position, [0.0, 1.0, 0.0]);
+        assert_eq!(mesh.indices, vec![2, 1, 2]);
+    }
+
+    #[test]
+    fn sparse_accessor_supports_u32_indices_and_scalar_u32_patch() {
+        let mut doc = TestDoc::new();
+        let mut base_index_bytes = Vec::new();
+        push_u32(&mut base_index_bytes, &[0, 0, 2]);
+        let base_index_view = doc.add_view(&base_index_bytes);
+        let patch_index_view = doc.add_view(&1u32.to_le_bytes());
+        let patch_value_view = doc.add_view(&1u32.to_le_bytes());
+        let sparse_indices = doc.add_accessor(format!(
+            r#"{{"bufferView":{base_index_view},"componentType":5125,"count":3,"type":"SCALAR","sparse":{{"count":1,"indices":{{"bufferView":{patch_index_view},"componentType":5125}},"values":{{"bufferView":{patch_value_view}}}}}}}"#
+        ));
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":{sparse_indices}}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("u32 sparse indices");
+        assert_eq!(asset.meshes[0].indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn sparse_accessor_without_base_starts_from_zeros() {
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[0u8, 2u8]);
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let values_view = doc.add_view(&value_bytes);
+        let text = sparse_position_doc(
+            &mut doc,
+            None,
+            &format!(
+                r#"{{"count":2,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        let asset = parse_gltf_json(&text).expect("sparse without base");
+        let mesh = &asset.meshes[0];
+        assert_vec3_approx(mesh.vertices[0].position, [1.0, 2.0, 3.0]);
+        assert_vec3_approx(mesh.vertices[1].position, [0.0, 0.0, 0.0]);
+        assert_vec3_approx(mesh.vertices[2].position, [4.0, 5.0, 6.0]);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn sparse_normalized_values_are_rescaled() {
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[0u8, 2u8]);
+        let mut value_bytes = Vec::new();
+        push_u16(&mut value_bytes, &[65_535, 0, 32_768, 65_535]);
+        let values_view = doc.add_view(&value_bytes);
+        let sparse_uv = doc.add_accessor(format!(
+            r#"{{"componentType":5123,"normalized":true,"count":3,"type":"VEC2","sparse":{{"count":2,{}}}}}"#,
+            sparse_refs(indices_view, values_view)
+        ));
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":{sparse_uv}}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("normalized sparse");
+        let mesh = &asset.meshes[0];
+        assert_vec2_approx(mesh.vertices[0].uv, [1.0, 0.0]);
+        assert_vec2_approx(mesh.vertices[1].uv, [0.0, 0.0]);
+        assert_vec2_approx(mesh.vertices[2].uv, [32_768.0 / 65_535.0, 1.0]);
+    }
+
+    #[test]
+    fn sparse_accessor_works_for_animation_sampler_output() {
+        let mut doc = TestDoc::new();
+        let times = doc.add_f32_accessor("SCALAR", &[0.0, 1.0]);
+        let indices_view = doc.add_view(&[1u8]);
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[1.0, 2.0, 3.0]);
+        let values_view = doc.add_view(&value_bytes);
+        let sparse_output = doc.add_accessor(format!(
+            r#"{{"componentType":5126,"count":2,"type":"VEC3","sparse":{{"count":1,{}}}}}"#,
+            sparse_refs(indices_view, values_view)
+        ));
+        let extra = format!(
+            r#""nodes":[{{"name":"n"}}],"animations":[{{"samplers":[{{"input":{times},"output":{sparse_output}}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}}]}}]"#
+        );
+        let asset = parse_gltf_json(&doc.finish(&extra)).expect("sparse animation");
+        assert_eq!(asset.animations.len(), 1);
+        let channel = &asset.animations[0].channels[0];
+        let expected = [0.0, 0.0, 0.0, 1.0, 2.0, 3.0];
+        approx_slice(&channel.values, &expected);
+    }
+
+    fn assert_sparse_rejects_invalid_index_ordering() {
+        // Duplicate sparse indices.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[1u8, 1u8]);
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        let values_view = doc.add_view(&value_bytes);
+        let dup = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":2,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&dup).expect_err("duplicate sparse indices"),
+            GltfError::InvalidAccessor(_)
+        ));
+
+        // Unsorted sparse indices.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[2u8, 1u8]);
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        let values_view = doc.add_view(&value_bytes);
+        let unsorted = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":2,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&unsorted).expect_err("unsorted sparse indices"),
+            GltfError::InvalidAccessor(_)
+        ));
+    }
+
+    fn assert_sparse_rejects_invalid_counts_and_ranges() {
+        // Out-of-range sparse index (accessor count is 3).
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[3u8]);
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[1.0, 1.0, 1.0]);
+        let values_view = doc.add_view(&value_bytes);
+        let out_of_range = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":1,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&out_of_range).expect_err("sparse index out of range"),
+            GltfError::AccessorOutOfBounds(_)
+        ));
+
+        // Sparse count larger than accessor count.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[0u8, 1, 2]);
+        let mut value_bytes = Vec::new();
+        push_f32(
+            &mut value_bytes,
+            &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+        );
+        let values_view = doc.add_view(&value_bytes);
+        let too_many = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":4,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&too_many).expect_err("sparse count too large"),
+            GltfError::InvalidAccessor(_)
+        ));
+
+        // Zero sparse count.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[0u8]);
+        let values_view = doc.add_view(&[0u8; 12]);
+        let zero_count = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":0,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&zero_count).expect_err("zero sparse count"),
+            GltfError::InvalidAccessor(_)
+        ));
+    }
+
+    fn assert_sparse_rejects_invalid_layout_and_values() {
+        // Truncated sparse values view (declared byteLength smaller than VEC3).
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[1u8]);
+        while doc.buffer.len() % 4 != 0 {
+            doc.buffer.push(0);
+        }
+        let value_offset = doc.buffer.len();
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[1.0, 1.0, 1.0]);
+        doc.buffer.extend_from_slice(&value_bytes);
+        let truncated_view = doc.views.len();
+        doc.views.push(format!(
+            r#"{{"buffer":0,"byteOffset":{value_offset},"byteLength":8}}"#
+        ));
+        let truncated = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":1,{}}}"#,
+                sparse_refs(indices_view, truncated_view)
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&truncated).expect_err("truncated sparse values"),
+            GltfError::AccessorOutOfBounds(_)
+        ));
+
+        // Overflowing/out-of-bounds sparse byteOffset.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[1u8]);
+        let values_view = doc.add_view(&[0u8; 12]);
+        let bad_offset = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":1,"indices":{{"bufferView":{indices_view},"componentType":5121}},"values":{{"bufferView":{values_view},"byteOffset":1024}}}}"#
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&bad_offset).expect_err("sparse byteOffset"),
+            GltfError::AccessorOutOfBounds(_)
+        ));
+
+        // Non-finite sparse value.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[1u8]);
+        let mut value_bytes = Vec::new();
+        push_f32(&mut value_bytes, &[f32::NAN, 0.0, 0.0]);
+        let values_view = doc.add_view(&value_bytes);
+        let nan_value = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":1,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&nan_value).expect_err("sparse NaN"),
+            GltfError::NonFinite(_)
+        ));
+    }
+
+    fn assert_sparse_rejects_invalid_component_and_limits() {
+        // Sparse indices component type must be unsigned.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[0u8, 1]);
+        let values_view = doc.add_view(&[0u8; 12]);
+        let signed_indices = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":1,"indices":{{"bufferView":{indices_view},"componentType":5122}},"values":{{"bufferView":{values_view}}}}}"#
+            ),
+        );
+        assert!(matches!(
+            parse_gltf_json(&signed_indices).expect_err("signed sparse indices"),
+            GltfError::InvalidAccessor(_)
+        ));
+
+        // Sparse bufferView must not define byteStride.
+        let mut doc = TestDoc::new();
+        while doc.buffer.len() % 4 != 0 {
+            doc.buffer.push(0);
+        }
+        let stride_offset = doc.buffer.len();
+        doc.buffer.extend_from_slice(&[0u8; 16]);
+        let stride_view = doc.views.len();
+        doc.views.push(format!(
+            r#"{{"buffer":0,"byteOffset":{stride_offset},"byteLength":16,"byteStride":4}}"#
+        ));
+        let values_view = doc.add_view(&[0u8; 12]);
+        let strided = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(r#"{{"count":1,{}}}"#, sparse_refs(stride_view, values_view)),
+        );
+        assert!(matches!(
+            parse_gltf_json(&strided).expect_err("strided sparse view"),
+            GltfError::InvalidAccessor(_)
+        ));
+
+        // Limits apply to accessors used by sparse data too.
+        let mut doc = TestDoc::new();
+        let indices_view = doc.add_view(&[0u8]);
+        let values_view = doc.add_view(&[0u8; 12]);
+        let limited = sparse_position_doc(
+            &mut doc,
+            Some(0),
+            &format!(
+                r#"{{"count":1,{}}}"#,
+                sparse_refs(indices_view, values_view)
+            ),
+        );
+        let limits = GltfLimits {
+            max_accessor_count: 2,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&limited, &limits, None).expect_err("accessor limit"),
+            GltfError::LimitExceeded {
+                what: "accessor count",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sparse_accessor_rejects_invalid_indices_and_bounds() {
+        assert_sparse_rejects_invalid_index_ordering();
+        assert_sparse_rejects_invalid_counts_and_ranges();
+        assert_sparse_rejects_invalid_layout_and_values();
+        assert_sparse_rejects_invalid_component_and_limits();
+    }
+
+    fn morph_doc() -> String {
+        let mut doc = TestDoc::new();
+        let t0_pos = doc.add_f32_accessor("VEC3", &[0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3]);
+        let t0_nrm = doc.add_f32_accessor("VEC3", &[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
+        let t0_tan = doc.add_f32_accessor(
+            "VEC4",
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        );
+        let t1_pos =
+            doc.add_f32_accessor("VEC3", &[-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0]);
+        let mesh = format!(
+            r#"{{"name":"Morph","weights":[0.25,0.75],"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"targets":[{{"POSITION":{t0_pos},"NORMAL":{t0_nrm},"TANGENT":{t0_tan}}},{{"POSITION":{t1_pos}}}]}}]}}"#
+        );
+        doc.finish_with_mesh(
+            &mesh,
+            r#""nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0"#,
+        )
+    }
+
+    #[test]
+    fn imports_morph_targets_with_normals_tangents_and_weights() {
+        let asset = parse_gltf_json(&morph_doc()).expect("morph asset");
+        assert_eq!(asset.morph_targets.len(), 1);
+        assert_eq!(asset.morph_weights, vec![vec![0.25, 0.75]]);
+        let targets = &asset.morph_targets[0];
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].positions.len(), 3);
+        assert_vec3_approx(targets[0].positions[0], [0.1, 0.0, 0.0]);
+        assert_vec3_approx(targets[0].positions[1], [0.0, 0.2, 0.0]);
+        assert_vec3_approx(targets[0].positions[2], [0.0, 0.0, 0.3]);
+        let normals = targets[0].normals.as_ref().expect("target normals");
+        assert_vec3_approx(normals[2], [0.0, 1.0, 0.0]);
+        let tangents = targets[0].tangents.as_ref().expect("target tangents");
+        assert_eq!(tangents.len(), 3);
+        assert_eq!(tangents[1], [1.0, 0.0, 0.0, 0.0]);
+        assert!(targets[1].normals.is_none());
+        assert!(targets[1].tangents.is_none());
+        assert_vec3_approx(targets[1].positions[0], [-1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mesh_weights_default_to_zero_and_multi_primitive_targets_concatenate() {
+        let mut doc = TestDoc::new();
+        let primitive_target =
+            doc.add_f32_accessor("VEC3", &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let primitive_target_2 =
+            doc.add_f32_accessor("VEC3", &[2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{primitive_target}}}]}},{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{primitive_target_2}}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(
+            &mesh,
+            r#""nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0"#,
+        );
+        let asset = parse_gltf_json(&text).expect("multi primitive morph");
+        assert_eq!(asset.morph_weights, vec![vec![0.0]]);
+        let targets = &asset.morph_targets[0];
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].positions.len(), 6);
+        assert_vec3_approx(targets[0].positions[0], [1.0, 0.0, 0.0]);
+        assert_vec3_approx(targets[0].positions[3], [2.0, 0.0, 0.0]);
+        assert_vec3_approx(targets[0].positions[5], [0.0, 0.0, 2.0]);
+        let exported = export_gltf_json(&asset).expect("export multi primitive morph");
+        let reparsed = parse_gltf_json(&exported).expect("reparse multi primitive morph");
+        assert_eq!(reparsed, asset);
+    }
+
+    fn assert_morph_rejects_invalid_target_layout() {
+        // Extra attribute in a morph target.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC3", &[0.0; 9]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target},"COLOR_0":0}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("extra morph attribute"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        // Missing POSITION in morph target.
+        let mut doc = TestDoc::new();
+        let quant = doc.add_f32_accessor("VEC3", &[0.0; 9]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"NORMAL":{quant}}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("missing morph POSITION"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        // Morph target count mismatch with primitive vertex count.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC3", &[0.0; 6]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target}}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("morph count mismatch"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        // Wrong morph attribute type (TANGENT must be VEC4).
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC3", &[0.0; 9]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"TANGENT":{target},"POSITION":0}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("VEC3 morph tangent"),
+            GltfError::InvalidAccessor(_)
+        ));
+    }
+
+    fn assert_morph_accepts_vec4_tangent_and_rejects_nonfinite() {
+        // VEC4 TANGENT morph target is accepted.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC4", &[0.0; 12]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"TANGENT":{target},"POSITION":0}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        let asset = parse_gltf_json(&text).expect("VEC4 tangent morph is valid");
+        assert_eq!(
+            asset.morph_targets[0][0].tangents.as_ref().map(Vec::len),
+            Some(3)
+        );
+
+        // Non-finite morph delta.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor(
+            "VEC3",
+            &[0.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target}}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("non-finite morph delta"),
+            GltfError::NonFinite(_)
+        ));
+    }
+
+    fn assert_morph_rejects_invalid_weights() {
+        // Weights count mismatch.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC3", &[0.0; 9]);
+        let mesh = format!(
+            r#"{{"weights":[0.1,0.2],"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target}}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("weights count mismatch"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        // Weight out of range.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC3", &[0.0; 9]);
+        let mesh = format!(
+            r#"{{"weights":[1.5],"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target}}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("weight out of range"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        // Weights without targets.
+        let doc = TestDoc::new();
+        let mesh = r#"{"weights":[0.5],"primitives":[{"attributes":{"POSITION":0}}]}"#;
+        let text = doc.finish_with_mesh(mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("weights without targets"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+    }
+
+    fn assert_morph_rejects_inconsistent_primitives_and_limits() {
+        // Inconsistent target count across primitives.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC3", &[0.0; 9]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target}}}]}},{{"attributes":{{"POSITION":0}}}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("inconsistent target count"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        // Inconsistent NORMAL presence across primitives.
+        let mut doc = TestDoc::new();
+        let target = doc.add_f32_accessor("VEC3", &[0.0; 9]);
+        let normals = doc.add_f32_accessor("VEC3", &[1.0; 9]);
+        let mesh = format!(
+            r#"{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target},"NORMAL":{normals}}}]}},{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":{target}}}]}}]}}"#
+        );
+        let text = doc.finish_with_mesh(&mesh, "");
+        assert!(matches!(
+            parse_gltf_json(&text).expect_err("inconsistent normals"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        // Limits: max_morph_targets and max_morph_values.
+        let asset_text = morph_doc();
+        let limits = GltfLimits {
+            max_morph_targets: 1,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&asset_text, &limits, None).expect_err("target limit"),
+            GltfError::LimitExceeded {
+                what: "morph targets",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_morph_values: 38,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&asset_text, &limits, None).expect_err("value limit"),
+            GltfError::LimitExceeded {
+                what: "morph values",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_morph_values: 39,
+            ..GltfLimits::default()
+        };
+        parse_gltf_json_with_limits(&asset_text, &limits, None).expect("exact morph limit");
+    }
+
+    #[test]
+    fn rejects_invalid_morph_targets_and_weights() {
+        assert_morph_rejects_invalid_target_layout();
+        assert_morph_accepts_vec4_tangent_and_rejects_nonfinite();
+        assert_morph_rejects_invalid_weights();
+        assert_morph_rejects_inconsistent_primitives_and_limits();
+    }
+
+    #[test]
+    fn export_round_trips_morph_targets_gltf_and_glb() {
+        let original = parse_gltf_json(&morph_doc()).expect("morph asset");
+        let text = export_gltf_json(&original).expect("export morph gltf");
+        let json_value = json::parse(&text).expect("valid exported json");
+        let mesh_json = &json_value
+            .get("meshes")
+            .and_then(Json::as_array)
+            .and_then(|meshes| meshes.first())
+            .expect("mesh");
+        let weights = json_numbers(
+            mesh_json
+                .get("weights")
+                .and_then(Json::as_array)
+                .expect("mesh weights"),
+        );
+        assert_eq!(weights, vec![0.25, 0.75]);
+        let primitive = mesh_json
+            .get("primitives")
+            .and_then(Json::as_array)
+            .and_then(|primitives| primitives.first())
+            .expect("primitive");
+        let targets = primitive
+            .get("targets")
+            .and_then(Json::as_array)
+            .expect("primitive targets");
+        assert_eq!(targets.len(), 2);
+        assert!(targets[0].get("POSITION").is_some());
+        assert!(targets[0].get("NORMAL").is_some());
+        assert!(targets[0].get("TANGENT").is_some());
+        assert!(targets[1].get("POSITION").is_some());
+        assert!(targets[1].get("NORMAL").is_none());
+        assert!(targets[1].get("TANGENT").is_none());
+        let reparsed = parse_gltf_json(&text).expect("reparse morph gltf");
+        assert_eq!(reparsed, original);
+        assert_eq!(export_gltf_json(&original).expect("again"), text);
+
+        let glb = export_glb(&original).expect("export morph glb");
+        let from_glb = load_gltf_bytes(&glb, Path::new(".")).expect("load morph glb");
+        assert_eq!(from_glb, original);
+    }
+
+    #[test]
+    fn export_rejects_invalid_morph_targets_and_weights() {
+        let original = parse_gltf_json(&morph_doc()).expect("morph asset");
+        let mut bad = original.clone();
+        if let Some(target) = bad.morph_targets[0].get_mut(0) {
+            target.positions.pop();
+        }
+        assert!(matches!(
+            export_gltf_json(&bad).expect_err("positions count"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        let mut bad = original.clone();
+        if let Some(target) = bad.morph_targets[0].get_mut(0) {
+            target.positions[0][0] = f32::NAN;
+        }
+        assert!(matches!(
+            export_gltf_json(&bad).expect_err("nan delta"),
+            GltfError::NonFinite(_)
+        ));
+
+        let mut bad = original.clone();
+        if let Some(target) = bad.morph_targets[0].get_mut(0) {
+            if let Some(normals) = &mut target.normals {
+                normals.pop();
+            }
+        }
+        assert!(matches!(
+            export_gltf_json(&bad).expect_err("normals count"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        let mut bad = original.clone();
+        if let Some(target) = bad.morph_targets[0].get_mut(0) {
+            if let Some(tangents) = &mut target.tangents {
+                tangents[0][1] = f32::INFINITY;
+            }
+        }
+        assert!(matches!(
+            export_gltf_json(&bad).expect_err("tangent non-finite"),
+            GltfError::NonFinite(_)
+        ));
+
+        let mut bad = original.clone();
+        bad.morph_weights[0][0] = 1.5;
+        assert!(matches!(
+            export_gltf_json(&bad).expect_err("weight range"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        let mut bad = original.clone();
+        bad.morph_weights[0].pop();
+        assert!(matches!(
+            export_gltf_json(&bad).expect_err("weights count"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        let mut bad = original.clone();
+        bad.morph_targets.pop();
+        assert!(matches!(
+            export_gltf_json(&bad).expect_err("morph table mismatch"),
+            GltfError::InvalidMorphTarget(_)
+        ));
+
+        let limits = GltfLimits {
+            max_morph_targets: 1,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&original, &limits).expect_err("target limit"),
+            GltfError::LimitExceeded {
+                what: "morph targets",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_morph_values: 38,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&original, &limits).expect_err("value limit"),
+            GltfError::LimitExceeded {
+                what: "morph values",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_morph_values: 39,
+            ..GltfLimits::default()
+        };
+        export_gltf_json_with_limits(&original, &limits).expect("exact morph limit");
     }
 }

@@ -3,12 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use threetone::dcc_bake::{bake_uv_atlas, BakeOptions, BakeSize, BakeSource, UvOutside};
+use threetone::ga::Motor;
 use threetone::ga_dcc::{
-    pack_uv_rects, validate_uv_document, DccDocument, DccError, DccPrimitive, DccStats, UvAxis,
-    UvPackingOptions, UvProjection, UvProjectionOptions, UvRect,
+    pack_uv_rects, validate_uv_document, AutoWeightOptions, DccDocument, DccError, DccPrimitive,
+    DccRig, DccRigError, DccStats, UvAxis, UvPackingOptions, UvProjection, UvProjectionOptions,
+    UvRect,
 };
 use threetone::image;
+use threetone::math::Quaternion;
 use threetone::mesh_edit::{EdgeId, FaceId, MeshEditCommand, VertexId};
+use threetone::skeleton::{Pose, RestJoint, SkeletonAsset};
+use threetone::skinning::SkinningMode;
 
 use crate::lang::{self, Lang};
 
@@ -23,6 +28,36 @@ pub enum DccPrimitiveKind {
     Cylinder,
     UvSphere,
     Torus,
+}
+
+/// Rotation axis for DCC rig preview pose control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DccRigAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl DccRigAxis {
+    pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Z => "z",
+        }
+    }
 }
 
 impl DccPrimitiveKind {
@@ -295,6 +330,24 @@ pub struct DccWorkspaceState {
     pub last_bake_report: String,
     /// Face-palette preset index (0=default, 1=warm, 2=cool).
     pub bake_palette_preset: u8,
+    /// Bound rig weights for the current DCC mesh (in-memory preview state).
+    pub rig: Option<DccRig>,
+    /// Skeleton used for the current DCC rig bind/preview.
+    pub rig_skeleton: Option<SkeletonAsset>,
+    /// Current pose used for DCC rig deformation preview.
+    pub rig_pose: Option<Pose>,
+    /// Selected joint index for pose control.
+    pub rig_joint: usize,
+    /// Pose rotation angle in degrees for the selected joint.
+    pub rig_angle_deg: f32,
+    /// Rotation axis for the selected joint.
+    pub rig_axis: DccRigAxis,
+    /// Skinning mode for deformation preview.
+    pub rig_mode: SkinningMode,
+    /// Last rig status line for UI.
+    pub rig_status: String,
+    /// Last rig error for UI/log (does not mutate bind document).
+    pub rig_error: Option<String>,
 }
 
 impl DccWorkspaceState {
@@ -321,6 +374,15 @@ impl DccWorkspaceState {
             last_uv_report: String::new(),
             last_bake_report: String::new(),
             bake_palette_preset: 0,
+            rig: None,
+            rig_skeleton: None,
+            rig_pose: None,
+            rig_joint: 0,
+            rig_angle_deg: 0.0,
+            rig_axis: DccRigAxis::Z,
+            rig_mode: SkinningMode::Lbs,
+            rig_status: String::new(),
+            rig_error: None,
         };
         "DCC ready".clone_into(&mut state.last_status);
         state
@@ -350,6 +412,7 @@ impl DccWorkspaceState {
         self.last_uv_report.clear();
         self.last_bake_report.clear();
         self.bake_palette_preset = 0;
+        self.clear_rig_state();
     }
 
     #[must_use]
@@ -373,6 +436,7 @@ impl DccWorkspaceState {
             Ok(()) => {
                 self.dirty = true;
                 self.last_error = None;
+                self.clear_rig_state();
                 let stats = self.document.stats().map_err(|e| e.to_string())?;
                 self.last_status = lang::msg_dcc_created(
                     lang,
@@ -402,6 +466,7 @@ impl DccWorkspaceState {
                 self.dirty = true;
                 self.last_error = None;
                 self.last_status = format!("DCC: {op_name}");
+                self.clear_rig_state();
                 let _ = lang;
                 Ok(())
             }
@@ -558,6 +623,7 @@ impl DccWorkspaceState {
                 self.dirty = true;
                 self.last_error = None;
                 self.last_status = lang::msg_dcc_undo(lang);
+                self.clear_rig_state();
                 Ok(())
             }
             Err(err) => {
@@ -580,6 +646,7 @@ impl DccWorkspaceState {
                 self.dirty = true;
                 self.last_error = None;
                 self.last_status = lang::msg_dcc_redo(lang);
+                self.clear_rig_state();
                 Ok(())
             }
             Err(err) => {
@@ -949,6 +1016,7 @@ impl DccWorkspaceState {
                 self.document = doc;
                 self.dirty = false;
                 self.last_error = None;
+                self.clear_rig_state();
                 self.last_status = lang::msg_dcc_loaded(lang, &path.display().to_string());
                 Ok(true)
             }
@@ -959,6 +1027,302 @@ impl DccWorkspaceState {
                 Err(self.last_status.clone())
             }
         }
+    }
+
+    /// Clear in-memory rig/skin preview state.
+    pub fn clear_rig_state(&mut self) {
+        self.rig = None;
+        self.rig_skeleton = None;
+        self.rig_pose = None;
+        self.rig_joint = 0;
+        self.rig_angle_deg = 0.0;
+        self.rig_axis = DccRigAxis::Z;
+        self.rig_mode = SkinningMode::Lbs;
+        self.rig_status.clear();
+        self.rig_error = None;
+    }
+
+    /// Build a deterministic demo skeleton (2-4 joints chain) for DCC rig preview.
+    ///
+    /// The chain is aligned along +Y so it maps naturally to box/cylinder/sphere
+    /// primitives centered at origin.
+    pub fn build_demo_skeleton(joint_count: usize) -> Result<SkeletonAsset, String> {
+        let count = joint_count.clamp(2, 4);
+        let mut joints = Vec::with_capacity(count);
+        for index in 0..count {
+            let (name, parent, y) = match index {
+                0 => ("root".to_owned(), None, -0.5_f32),
+                1 => ("spine".to_owned(), Some(0_u16), 0.0_f32),
+                2 => ("upper".to_owned(), Some(1_u16), 0.5_f32),
+                _ => ("tip".to_owned(), Some(2_u16), 1.0_f32),
+            };
+            let rest_local = Motor::translation(0.0, y, 0.0)
+                .map_err(|e| format!("demo skeleton translation: {e}"))?;
+            joints.push(RestJoint {
+                name,
+                parent,
+                rest_local,
+                deform: true,
+                socket: false,
+                limits: threetone::skeleton::JointLimits::default(),
+            });
+        }
+        SkeletonAsset::from_rest_pose(joints).map_err(|e| format!("demo skeleton: {e}"))
+    }
+
+    /// Build a demo skeleton sized for the current mesh height.
+    #[must_use]
+    pub fn suggested_demo_joint_count(&self) -> usize {
+        let stats = self.document.stats().ok();
+        let height = stats
+            .and_then(|s| match (s.bounds_min, s.bounds_max) {
+                (Some(min), Some(max)) => Some((max[1] - min[1]).abs()),
+                _ => None,
+            })
+            .unwrap_or(1.0);
+        if height > 1.5 {
+            4
+        } else if height > 0.75 {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn rig_apply_current_pose(&mut self) -> Result<(), String> {
+        let skeleton = self
+            .rig_skeleton
+            .as_ref()
+            .ok_or_else(|| "no rig skeleton".to_owned())?;
+        let joint_count = skeleton.len();
+        if joint_count == 0 {
+            return Err("rig skeleton is empty".to_owned());
+        }
+        let joint = self.rig_joint.min(joint_count.saturating_sub(1));
+        self.rig_joint = joint;
+        let mut pose = Pose::new(skeleton);
+        pose.reset_to_rest(skeleton)
+            .map_err(|e| format!("pose reset: {e}"))?;
+        // keep rest pose, then apply selected joint local rotation
+        let angle_rad = self.rig_angle_deg.to_radians();
+        if angle_rad.is_finite() && angle_rad.abs() > 0.000_001 {
+            let (axis_x, axis_y, axis_z) = match self.rig_axis {
+                DccRigAxis::X => (1.0_f32, 0.0_f32, 0.0_f32),
+                DccRigAxis::Y => (0.0_f32, 1.0_f32, 0.0_f32),
+                DccRigAxis::Z => (0.0_f32, 0.0_f32, 1.0_f32),
+            };
+            let half = angle_rad * 0.5;
+            let (sin_half, cos_half) = half.sin_cos();
+            let quat = Quaternion {
+                x: axis_x * sin_half,
+                y: axis_y * sin_half,
+                z: axis_z * sin_half,
+                w: cos_half,
+            };
+            let rotation =
+                Motor::from_quaternion(quat).map_err(|e| format!("pose rotation: {e}"))?;
+            let base = skeleton
+                .joint(joint)
+                .ok_or_else(|| format!("joint {joint} out of range"))?
+                .rest_local;
+            let posed_local = base
+                .compose(&rotation)
+                .map_err(|e| format!("pose compose: {e}"))?;
+            pose.set_local(joint, posed_local)
+                .map_err(|e| format!("pose set_local: {e}"))?;
+        }
+        pose.update_world(skeleton)
+            .map_err(|e| format!("pose update: {e}"))?;
+        self.rig_pose = Some(pose);
+        Ok(())
+    }
+
+    fn rig_refresh_status(&mut self, lang: Lang) {
+        let Some(rig) = self.rig.as_ref() else {
+            self.rig_status = lang::msg_dcc_rig_not_bound(lang);
+            return;
+        };
+        let joint_count = rig.joint_count();
+        let vertex_count = rig.vertex_count();
+        let mut max_influences = 0_usize;
+        let mut min_sum = 1.0_f32;
+        let mut max_sum = 0.0_f32;
+        for w in rig.weights() {
+            let sum = w.sum();
+            let mut count = 0_usize;
+            for weight in w.weights {
+                if weight > 0.0 {
+                    count += 1;
+                }
+            }
+            if count > max_influences {
+                max_influences = count;
+            }
+            if sum < min_sum {
+                min_sum = sum;
+            }
+            if sum > max_sum {
+                max_sum = sum;
+            }
+        }
+        if vertex_count == 0 {
+            min_sum = 0.0;
+            max_sum = 0.0;
+        }
+        let mode = match self.rig_mode {
+            SkinningMode::Lbs => "LBS",
+            SkinningMode::DualQuaternion => "DQS",
+        };
+        self.rig_status = lang::msg_dcc_rig_bound(
+            lang,
+            vertex_count,
+            joint_count,
+            max_influences,
+            min_sum,
+            max_sum,
+            mode,
+        );
+    }
+
+    /// Bind current DCC mesh to a skeleton using automatic weights.
+    ///
+    /// Does not mutate the DCC bind document. On failure, rig state is cleared
+    /// and an error is returned; the document remains unchanged.
+    pub fn rig_bind_auto(&mut self, skeleton: SkeletonAsset, lang: Lang) -> Result<(), String> {
+        let pose = Pose::new(&skeleton);
+        let options = AutoWeightOptions::default();
+        match DccRig::auto_bind(&self.document, &skeleton, &pose, options) {
+            Ok(rig) => {
+                self.rig = Some(rig);
+                self.rig_skeleton = Some(skeleton);
+                self.rig_pose = Some(pose);
+                self.rig_joint = 0;
+                self.rig_angle_deg = 0.0;
+                self.rig_error = None;
+                self.rig_refresh_status(lang);
+                self.last_status = self.rig_status.clone();
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = format_dcc_rig_error(lang, &err);
+                self.clear_rig_state();
+                self.rig_error = Some(msg.clone());
+                self.rig_status.clone_from(&msg);
+                self.last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Bind using a demo skeleton (deterministic 2-4 joint chain).
+    pub fn rig_bind_auto_demo(&mut self, lang: Lang) -> Result<(), String> {
+        let count = self.suggested_demo_joint_count();
+        let skeleton = Self::build_demo_skeleton(count)?;
+        self.rig_bind_auto(skeleton, lang)
+    }
+
+    /// Reset rig pose to rest (keeps bind).
+    pub fn rig_reset_pose(&mut self, lang: Lang) -> Result<(), String> {
+        let Some(skeleton) = self.rig_skeleton.as_ref() else {
+            let msg = lang::msg_dcc_rig_not_bound(lang);
+            self.rig_error = Some(msg.clone());
+            return Err(msg);
+        };
+        self.rig_angle_deg = 0.0;
+        let pose = Pose::new(skeleton);
+        self.rig_pose = Some(pose);
+        self.rig_error = None;
+        self.rig_refresh_status(lang);
+        self.last_status = lang::msg_dcc_rig_pose_reset(lang);
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Change selected joint for pose control.
+    pub fn rig_select_joint(&mut self, joint: usize) {
+        let max = self
+            .rig_skeleton
+            .as_ref()
+            .map_or(0, |s| s.len().saturating_sub(1));
+        self.rig_joint = joint.min(max);
+    }
+
+    /// Step selected joint rotation by delta degrees and update pose.
+    pub fn rig_step_angle(&mut self, delta_deg: f32, lang: Lang) -> Result<(), String> {
+        if !delta_deg.is_finite() {
+            return Err(lang::msg_dcc_rig_invalid_angle(lang));
+        }
+        let next = (self.rig_angle_deg + delta_deg).clamp(-180.0, 180.0);
+        self.rig_angle_deg = next;
+        self.rig_apply_current_pose().map_err(|err| {
+            let msg = lang::msg_dcc_rig_pose_error(lang, &err);
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            msg
+        })?;
+        self.rig_error = None;
+        self.rig_refresh_status(lang);
+        self.last_status = lang::msg_dcc_rig_pose_updated(lang, self.rig_joint, self.rig_angle_deg);
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Set skinning mode (LBS/DQS) for preview.
+    pub fn rig_set_mode(&mut self, mode: SkinningMode, lang: Lang) {
+        self.rig_mode = mode;
+        if self.rig.is_some() {
+            self.rig_refresh_status(lang);
+        }
+    }
+
+    /// Set rotation axis and re-apply pose.
+    pub fn rig_set_axis(&mut self, axis: DccRigAxis, lang: Lang) -> Result<(), String> {
+        self.rig_axis = axis;
+        if self.rig.is_some() {
+            self.rig_apply_current_pose().map_err(|err| {
+                let msg = lang::msg_dcc_rig_pose_error(lang, &err);
+                self.rig_error = Some(msg.clone());
+                msg
+            })?;
+            self.rig_refresh_status(lang);
+        }
+        Ok(())
+    }
+
+    /// Build deformed preview mesh and record a rig error on failure.
+    ///
+    /// On success returns the deformed preview. On failure (e.g. mesh changed
+    /// after bind) keeps the bind document intact, stores a status/error, and
+    /// returns `None` so the caller can fall back to the original preview.
+    pub fn rig_preview_document_checked(
+        &mut self,
+        lang: Lang,
+    ) -> Option<threetone::mesh_edit::EditableMesh> {
+        let rig = self.rig.as_ref()?;
+        let skeleton = self.rig_skeleton.as_ref()?;
+        let pose = self.rig_pose.as_ref()?;
+        match rig.deform_document_preview(&self.document, skeleton, pose, self.rig_mode) {
+            Ok(mesh) => Some(mesh),
+            Err(err) => {
+                let msg = format_dcc_rig_error(lang, &err);
+                self.rig_error = Some(msg.clone());
+                self.rig_status = msg;
+                None
+            }
+        }
+    }
+
+    /// Human-readable rig status for panel.
+    #[must_use]
+    pub fn rig_status_line(&self, lang: Lang) -> String {
+        if let Some(err) = &self.rig_error {
+            return err.clone();
+        }
+        if self.rig_status.is_empty() {
+            return lang::msg_dcc_rig_not_bound(lang);
+        }
+        self.rig_status.clone()
     }
 
     /// Rotate preview camera (radians delta).
@@ -977,6 +1341,12 @@ impl DccWorkspaceState {
             self.preview_zoom = (self.preview_zoom * factor).clamp(0.1, 20.0);
         }
     }
+}
+
+fn format_dcc_rig_error(_lang: Lang, err: &DccRigError) -> String {
+    // DccRigError Display is already localized-ish but may be garbled in some builds;
+    // keep it explicit and stable for the editor UI/log.
+    err.to_string()
 }
 
 fn default_document() -> DccDocument {
@@ -1128,10 +1498,20 @@ pub struct MeshPreview {
 
 #[must_use]
 pub fn build_mesh_preview(doc: &DccDocument, yaw: f32, pitch: f32, zoom: f32) -> MeshPreview {
+    build_mesh_preview_mesh(doc.mesh(), yaw, pitch, zoom)
+}
+
+#[must_use]
+pub fn build_mesh_preview_mesh(
+    mesh: &threetone::mesh_edit::EditableMesh,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+) -> MeshPreview {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut id_to_index: std::collections::BTreeMap<VertexId, usize> =
         std::collections::BTreeMap::new();
-    for (id, v) in doc.mesh().vertices() {
+    for (id, v) in mesh.vertices() {
         let idx = positions.len();
         positions.push(v.position);
         id_to_index.insert(id, idx);
@@ -1213,7 +1593,7 @@ pub fn build_mesh_preview(doc: &DccDocument, yaw: f32, pitch: f32, zoom: f32) ->
     }
 
     let mut edges: Vec<(usize, usize)> = Vec::new();
-    for (_, edge) in doc.mesh().edges() {
+    for (_, edge) in mesh.edges() {
         let a = id_to_index.get(&edge.a);
         let b = id_to_index.get(&edge.b);
         if let (Some(&ia), Some(&ib)) = (a, b) {
@@ -1427,6 +1807,153 @@ mod tests {
         let after_bake = state.document.to_ogon_string().expect("serialize");
         assert_eq!(before_bake, after_bake, "document mutated on bake error");
         assert!(state.last_error.is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn demo_skeleton_2() -> threetone::skeleton::SkeletonAsset {
+        DccWorkspaceState::build_demo_skeleton(2).expect("demo skeleton")
+    }
+
+    #[test]
+    fn rig_bind_auto_box_and_plane_preview_changes_but_doc_unchanged() {
+        let dir = temp_dir("rig_bind");
+        let mut state = DccWorkspaceState::new(&dir);
+        for kind in [DccPrimitiveKind::Box, DccPrimitiveKind::Plane] {
+            state.primitive = kind;
+            state.create_primitive(true, Lang::Ru).expect("create");
+            let bind_doc = state.document.to_ogon_string().expect("serialize bind");
+            let skeleton = demo_skeleton_2();
+            state.rig_bind_auto(skeleton, Lang::Ru).expect("bind");
+            assert!(state.rig.is_some());
+            assert!(state.rig_error.is_none());
+            let status = state.rig_status_line(Lang::Ru);
+            assert!(
+                status.contains("2"),
+                "status should mention joint count: {status}"
+            );
+
+            let before = build_mesh_preview(
+                &state.document,
+                state.preview_yaw,
+                state.preview_pitch,
+                state.preview_zoom,
+            );
+            state.rig_step_angle(35.0, Lang::Ru).expect("angle");
+            let deformed = state
+                .rig_preview_document_checked(Lang::Ru)
+                .expect("deformed preview");
+            let after = build_mesh_preview_mesh(
+                &deformed,
+                state.preview_yaw,
+                state.preview_pitch,
+                state.preview_zoom,
+            );
+            assert_eq!(before.points.len(), after.points.len());
+            let moved = before.points.iter().zip(after.points.iter()).any(|(a, b)| {
+                (a.x - b.x).abs() > 0.001
+                    || (a.y - b.y).abs() > 0.001
+                    || (a.depth - b.depth).abs() > 0.001
+            });
+            assert!(moved, "preview should move after pose change for {kind:?}");
+
+            let bind_doc_after = state
+                .document
+                .to_ogon_string()
+                .expect("serialize bind after");
+            assert_eq!(
+                bind_doc, bind_doc_after,
+                "bind document mutated for {kind:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rig_lbs_dqs_are_finite_and_different() {
+        let dir = temp_dir("rig_modes");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Cylinder;
+        state.create_primitive(true, Lang::Ru).expect("create");
+        let skeleton = DccWorkspaceState::build_demo_skeleton(4).expect("demo skeleton");
+        state.rig_bind_auto(skeleton, Lang::Ru).expect("bind");
+        state.rig_select_joint(1);
+        state.rig_step_angle(90.0, Lang::Ru).expect("angle");
+
+        state.rig_set_mode(SkinningMode::Lbs, Lang::En);
+        let lbs = state.rig_preview_document_checked(Lang::En).expect("lbs");
+        let lbs_status = state.rig_status_line(Lang::En);
+        state.rig_set_mode(SkinningMode::DualQuaternion, Lang::En);
+        let dqs = state.rig_preview_document_checked(Lang::En).expect("dqs");
+        let dqs_status = state.rig_status_line(Lang::En);
+
+        let lbs_pos: Vec<[f32; 3]> = lbs.vertices().map(|(_, v)| v.position).collect();
+        let dqs_pos: Vec<[f32; 3]> = dqs.vertices().map(|(_, v)| v.position).collect();
+        assert_eq!(lbs_pos.len(), dqs_pos.len());
+        assert!(lbs_pos.iter().flatten().all(|v| v.is_finite()));
+        assert!(dqs_pos.iter().flatten().all(|v| v.is_finite()));
+        assert!(lbs_status.contains("LBS"));
+        assert!(dqs_status.contains("DQS"));
+        let diff = lbs_pos.iter().zip(dqs_pos.iter()).any(|(a, b)| {
+            (a[0] - b[0]).abs() > 0.00001
+                || (a[1] - b[1]).abs() > 0.00001
+                || (a[2] - b[2]).abs() > 0.00001
+        });
+        assert!(diff, "LBS and DQS should differ for rotated pose");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rig_errors_do_not_panic_and_do_not_mutate_document() {
+        let dir = temp_dir("rig_err");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Box;
+        state.create_primitive(true, Lang::Ru).expect("create");
+        let before = state.document.to_ogon_string().expect("serialize");
+
+        // No skeleton / invalid skeleton (empty) should be reported, not panic.
+        let empty = threetone::skeleton::SkeletonAsset::from_rest_pose(Vec::new());
+        assert!(empty.is_err());
+
+        // Pose/reset without bind reports error.
+        let err = state.rig_reset_pose(Lang::Ru).expect_err("no bind");
+        assert!(!err.is_empty());
+        assert!(state.rig_error.is_some());
+
+        // Bind, then mutate mesh => rig invalidated; preview checked is safe.
+        state
+            .rig_bind_auto(demo_skeleton_2(), Lang::En)
+            .expect("bind");
+        state.rig_step_angle(20.0, Lang::En).expect("angle");
+        let _ = state
+            .extrude_selected(Lang::En)
+            .expect("extrude mutates mesh");
+        let preview = state.rig_preview_document_checked(Lang::En);
+        assert!(preview.is_none());
+        assert!(state.rig.is_none(), "mesh mutation should invalidate rig");
+
+        let after = state.document.to_ogon_string().expect("serialize after");
+        assert!(after.contains("3tone.ga.dcc.mesh"));
+        assert_ne!(before, after, "extrude should have changed document");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rig_status_line_ru_en() {
+        let dir = temp_dir("rig_lang");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Plane;
+        state.create_primitive(true, Lang::En).expect("create");
+        let ru = state.rig_status_line(Lang::Ru);
+        let en = state.rig_status_line(Lang::En);
+        assert!(!ru.is_empty());
+        assert!(!en.is_empty());
+        state
+            .rig_bind_auto(demo_skeleton_2(), Lang::En)
+            .expect("bind");
+        let bound_en = state.rig_status_line(Lang::En);
+        let bound_ru = state.rig_status_line(Lang::Ru);
+        assert!(bound_en.to_lowercase().contains("rig") || bound_en.contains("LBS"));
+        assert!(bound_ru.contains("Риг") || bound_ru.contains("LBS"));
         let _ = fs::remove_dir_all(dir);
     }
 }

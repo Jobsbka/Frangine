@@ -198,6 +198,15 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - **DCC rig core** (T-338c1): `DccRig` auto_bind/from_explicit и деформация
   позой (LBS/DQS) для превью без мутации bind-меша.
 
+
+### 02.01.2027 — волна 7 (DCC rig UI, glTF sparse/morph, replay CLI)
+
+- **DCC rig UI** (T-338c2): привязка скелета/повороты суставов/LBS-DQS/
+  деформированный wireframe в DCC-панели.
+- **glTF 2.0** (T-326f): sparse accessors и morph targets (import/export/
+  round-trip).
+- **QA** (T-330b): CLI `replay-inspect`/`replay-verify`.
+
 ## 0.5.0
 
 ### Added

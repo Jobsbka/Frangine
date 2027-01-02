@@ -14260,6 +14260,280 @@ fn draw_dcc_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
         cursor_y += 14.0;
     }
 
+    // Rig / Skin section
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_rig_title,
+        left,
+        cursor_y,
+        11.0,
+        accent,
+    )?;
+    cursor_y += 16.0;
+
+    let mut rx = left;
+    let rig_buttons: [(&str, &str); 3] = [
+        ("dcc.rig.bind", strings.dcc_rig_bind),
+        ("dcc.rig.demo", strings.dcc_rig_bind_demo),
+        ("dcc.rig.reset", strings.dcc_rig_reset),
+    ];
+    for (key, label) in rig_buttons {
+        let w = (approx_text_width(label, 9.0) + 14.0).max(56.0);
+        if rx + w > right {
+            rx = left;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(rx, cursor_y, rx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "dcc.rig.bind" => {
+                    let bind_result =
+                        match crate::rigging::skeleton_from_editor(&model.rigging.skeleton) {
+                            Ok(skeleton) => model.dcc.rig_bind_auto(skeleton, lang),
+                            Err(_) => model.dcc.rig_bind_auto_demo(lang),
+                        };
+                    match bind_result {
+                        Ok(()) => {
+                            model.log_info(model.dcc.rig_status_line(lang));
+                            model.status.clone_from(&model.dcc.last_status);
+                        }
+                        Err(err) => {
+                            model.log_error(err.clone());
+                            model.status = err;
+                        }
+                    }
+                }
+                "dcc.rig.demo" => match model.dcc.rig_bind_auto_demo(lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.rig_status_line(lang));
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                "dcc.rig.reset" => match model.dcc.rig_reset_pose(lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                _ => {}
+            }
+        }
+        rx += w + 4.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    // Joint selection + angle controls
+    let joint_count = model
+        .dcc
+        .rig_skeleton
+        .as_ref()
+        .map_or(0, threetone::skeleton::SkeletonAsset::len);
+    let joint_label = if joint_count == 0 {
+        format!("{}: {}", strings.dcc_rig_joint, strings.dcc_rig_no_skeleton)
+    } else {
+        let selected = model.dcc.rig_joint.min(joint_count.saturating_sub(1));
+        format!(
+            "{}: {}/{}",
+            strings.dcc_rig_joint,
+            selected + 1,
+            joint_count
+        )
+    };
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &joint_label,
+        left,
+        cursor_y + 2.0,
+        9.0,
+        muted,
+    )?;
+    let mut jx = left + 110.0;
+    let joint_controls: [(&str, &str); 6] = [
+        ("dcc.rig.jprev", "<"),
+        ("dcc.rig.jnext", ">"),
+        ("dcc.rig.a-15", "-15"),
+        ("dcc.rig.a-5", "-5"),
+        ("dcc.rig.a+5", "+5"),
+        ("dcc.rig.a+15", "+15"),
+    ];
+    for (key, label) in joint_controls {
+        let w = (approx_text_width(label, 9.0) + 10.0).max(28.0);
+        if jx + w > right {
+            jx = left + 110.0;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(jx, cursor_y, jx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "dcc.rig.jprev" if joint_count > 0 => {
+                    let cur = model.dcc.rig_joint.min(joint_count - 1);
+                    let next = if cur == 0 { joint_count - 1 } else { cur - 1 };
+                    model.dcc.rig_select_joint(next);
+                }
+                "dcc.rig.jnext" if joint_count > 0 => {
+                    let cur = model.dcc.rig_joint.min(joint_count - 1);
+                    let next = (cur + 1) % joint_count;
+                    model.dcc.rig_select_joint(next);
+                }
+                "dcc.rig.a-15" => {
+                    if let Err(err) = model.dcc.rig_step_angle(-15.0, lang) {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    } else {
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                }
+                "dcc.rig.a-5" => {
+                    if let Err(err) = model.dcc.rig_step_angle(-5.0, lang) {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    } else {
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                }
+                "dcc.rig.a+5" => {
+                    if let Err(err) = model.dcc.rig_step_angle(5.0, lang) {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    } else {
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                }
+                "dcc.rig.a+15" => {
+                    if let Err(err) = model.dcc.rig_step_angle(15.0, lang) {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    } else {
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                }
+                _ => {}
+            }
+        }
+        jx += w + 2.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    // Axis / mode / angle readout
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_rig_axis,
+        left,
+        cursor_y + 2.0,
+        9.0,
+        muted,
+    )?;
+    let mut ax = left + 72.0;
+    for axis in crate::dcc::DccRigAxis::ALL {
+        let label = axis.label();
+        let w = 28.0;
+        let rect = make_rect(ax, cursor_y, ax + w, cursor_y + button_h, content);
+        let active = model.dcc.rig_axis == axis;
+        let key = format!("dcc.rig.axis.{}", axis.id());
+        if ui_tinted_button(
+            ui,
+            text,
+            ppp,
+            &key,
+            rect,
+            label,
+            active,
+            accent.with_alpha(60),
+            text_color,
+            9.0,
+        )?
+        .0
+        {
+            if let Err(err) = model.dcc.rig_set_axis(axis, lang) {
+                model.log_error(err.clone());
+                model.status = err;
+            }
+        }
+        ax += w + 4.0;
+    }
+
+    let mode_label = format!("{}:", strings.dcc_rig_mode);
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &mode_label,
+        ax + 8.0,
+        cursor_y + 2.0,
+        9.0,
+        muted,
+    )?;
+    let mut mx = ax + 8.0 + approx_text_width(&mode_label, 9.0) + 6.0;
+    let modes: [(&str, &str, threetone::skinning::SkinningMode); 2] = [
+        (
+            "dcc.rig.lbs",
+            strings.dcc_rig_lbs,
+            threetone::skinning::SkinningMode::Lbs,
+        ),
+        (
+            "dcc.rig.dqs",
+            strings.dcc_rig_dqs,
+            threetone::skinning::SkinningMode::DualQuaternion,
+        ),
+    ];
+    for (key, label, mode) in modes {
+        let w = 40.0;
+        let rect = make_rect(mx, cursor_y, mx + w, cursor_y + button_h, content);
+        let active = model.dcc.rig_mode == mode;
+        if ui_tinted_button(
+            ui,
+            text,
+            ppp,
+            key,
+            rect,
+            label,
+            active,
+            accent.with_alpha(60),
+            text_color,
+            9.0,
+        )?
+        .0
+        {
+            model.dcc.rig_set_mode(mode, lang);
+        }
+        mx += w + 4.0;
+    }
+    let angle_text = format!("{}: {:.1}°", strings.dcc_rig_angle, model.dcc.rig_angle_deg);
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &angle_text,
+        mx + 8.0,
+        cursor_y + 2.0,
+        9.0,
+        muted,
+    )?;
+    cursor_y += button_h + 4.0;
+
+    let rig_status = model.dcc.rig_status_line(lang);
+    let rig_color = if model.dcc.rig_error.is_some() {
+        err_color
+    } else {
+        muted
+    };
+    draw_text(ui, text, ppp, &rig_status, left, cursor_y, 9.0, rig_color)?;
+    cursor_y += 14.0;
+
     // Preview area
     let preview_top = cursor_y;
     let preview_bottom = content.max.y - 8.0;
@@ -14340,12 +14614,21 @@ fn draw_dcc_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
             model.dcc.zoom_preview(1.0 / 1.1);
         }
 
-        let preview = crate::dcc::build_mesh_preview(
-            &model.dcc.document,
-            model.dcc.preview_yaw,
-            model.dcc.preview_pitch,
-            model.dcc.preview_zoom,
-        );
+        let preview = if let Some(deformed_mesh) = model.dcc.rig_preview_document_checked(lang) {
+            crate::dcc::build_mesh_preview_mesh(
+                &deformed_mesh,
+                model.dcc.preview_yaw,
+                model.dcc.preview_pitch,
+                model.dcc.preview_zoom,
+            )
+        } else {
+            crate::dcc::build_mesh_preview(
+                &model.dcc.document,
+                model.dcc.preview_yaw,
+                model.dcc.preview_pitch,
+                model.dcc.preview_zoom,
+            )
+        };
         let cxp = (preview_left + preview_right) * 0.5;
         let cyp = (preview_top + preview_bottom) * 0.5 + 8.0;
         let scale =

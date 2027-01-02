@@ -386,3 +386,17 @@ Rigging/Assets/Diagnostics) + OGON-first форматы + GA-backend CPU-пут�
   T-330b replay UI, T-325d ragdoll UI, T-317c asset auto-reimport UI,
   T-318c Material preview, T-321 Play/Test mode, T-326f glTF morph/sparse,
   T-338b4 материал-граф/превью; затем финальные гейты/релиз/automation.
+
+
+## 15. Срез 02.01.2027 10:02 GMT+3 (волна 02.01h, gates green)
+
+- **Гейты:** fmt ok; clippy --all-targets -D warnings ok; test --all-targets:
+  lib **2913 passed, 0 failed, 4 ignored**, bins 34, editor **205**, iso_rpg 43,
+  lan_demo 48, arena_demo 11; MSRV 1.70 ok; cargo doc ok; headless-smoke 8,
+  native-smoke 3, native-render-check ok, pbr-render-check ok.
+- **Волна:** T-338c2 DCC rig UI; T-326f glTF sparse/morph; T-330b replay CLI.
+- **До фриза 03.01 00:00 (дедлайн 03.01 01:00):** T-319b Animation workspace
+  (drag ключей/3D preview), T-327b i18n UI, T-325d ragdoll UI, T-330c replay
+  UI/интеграция в редактор, T-317c asset auto-reimport UI, T-318c Material
+  preview, T-321 Play/Test mode, T-338c3 rig save/OGON + IK, T-338b4
+  материал-граф/превью; затем финальные гейты/релиз/automation.

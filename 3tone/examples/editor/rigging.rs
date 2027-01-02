@@ -901,6 +901,11 @@ impl Default for RiggingState {
     }
 }
 
+/// Convert an editor skeleton to an engine [`SkeletonAsset`] for DCC/preview use.
+pub fn skeleton_from_editor(skeleton: &Skeleton) -> Result<SkeletonAsset, RigPreviewError> {
+    skeleton_from_rigging(skeleton)
+}
+
 fn skeleton_from_rigging(skeleton: &Skeleton) -> Result<SkeletonAsset, RigPreviewError> {
     if skeleton.is_empty() {
         return Err(RigPreviewError::Skeleton(SkeletonError::EmptySkeleton));
