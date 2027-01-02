@@ -80,6 +80,20 @@ pub const PREVIEW_STALE_MS: u64 = 2_500;
 pub const MAX_NAME_BYTES: usize = MAX_PEER_NAME_BYTES;
 /// Maximum number of own undo entries retained in a session.
 pub const MAX_OWN_HISTORY: usize = 256;
+/// Maximum number of session audit/history entries retained.
+pub const MAX_AUDIT_ENTRIES: usize = 128;
+/// Maximum number of review comments retained in a project.
+pub const MAX_REVIEW_COMMENTS: usize = 128;
+/// Maximum review comment text length in UTF-8 bytes.
+pub const MAX_REVIEW_TEXT_BYTES: usize = 512;
+/// Maximum review comment author length in UTF-8 bytes.
+pub const MAX_REVIEW_AUTHOR_BYTES: usize = MAX_NAME_BYTES;
+/// OGON format identifier for the saved review file.
+pub const REVIEW_FORMAT: &str = "3tone.coop.review";
+/// OGON schema version for the saved review file.
+pub const REVIEW_SCHEMA: u32 = 1;
+/// Default relative path for the saved review file inside a project.
+pub const REVIEW_RELATIVE_PATH: &str = "saves/review.ogon";
 /// Workspace id advertised in presence for location editing.
 pub const LOCATION_WORKSPACE: &str = "location";
 
@@ -851,6 +865,583 @@ impl Drop for DiscoveryAnnouncer {
     }
 }
 
+/// Kind of a session audit/history entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionAuditKind {
+    /// Session host started.
+    SessionStarted,
+    /// Session stopped/closed.
+    SessionStopped,
+    /// Local client connected.
+    Connected,
+    /// Local client disconnected.
+    Disconnected,
+    /// Peer joined.
+    PeerJoined,
+    /// Peer left.
+    PeerLeft,
+    /// Commit applied.
+    Commit,
+    /// Commit/request rejected.
+    Rejected,
+    /// Resync/snapshot applied.
+    Resynced,
+    /// Document replaced by host.
+    DocumentReplaced,
+    /// Lease granted.
+    LeaseGranted,
+    /// Lease denied.
+    LeaseDenied,
+    /// Lease released/expired.
+    LeaseReleased,
+}
+
+impl SessionAuditKind {
+    /// Stable machine label used in logs and UI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionStarted => "session_started",
+            Self::SessionStopped => "session_stopped",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+            Self::PeerJoined => "peer_joined",
+            Self::PeerLeft => "peer_left",
+            Self::Commit => "commit",
+            Self::Rejected => "rejected",
+            Self::Resynced => "resynced",
+            Self::DocumentReplaced => "document_replaced",
+            Self::LeaseGranted => "lease_granted",
+            Self::LeaseDenied => "lease_denied",
+            Self::LeaseReleased => "lease_released",
+        }
+    }
+}
+
+/// Result/severity of a session audit entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionAuditResult {
+    /// Successful/informational event.
+    Ok,
+    /// Warning / expected negative outcome.
+    Warning,
+    /// Error / rejected action.
+    Error,
+}
+
+impl SessionAuditResult {
+    /// Stable machine label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One bounded session audit/history entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionAuditEntry {
+    /// Monotonic sequence number within the session.
+    pub seq: u64,
+    /// Session clock timestamp in milliseconds.
+    pub time_ms: u64,
+    /// Document revision at the time of the event.
+    pub revision: u64,
+    /// Peer associated with the event, if any.
+    pub peer: Option<PeerId>,
+    /// Human-readable author/name.
+    pub author: String,
+    /// Peer role when known.
+    pub role: Option<PeerRole>,
+    /// Event kind.
+    pub kind: SessionAuditKind,
+    /// Affected object id / lease key, if any.
+    pub object_id: Option<String>,
+    /// Short deterministic detail (op kind, reason, etc.).
+    pub detail: String,
+    /// Outcome.
+    pub result: SessionAuditResult,
+}
+
+/// One review comment attached to a session revision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewComment {
+    /// Stable comment identifier within the review file.
+    pub id: u64,
+    /// Revision the comment refers to.
+    pub revision: u64,
+    /// Author display name.
+    pub author: String,
+    /// Optional author role label.
+    pub role: Option<PeerRole>,
+    /// Comment text (bounded UTF-8 bytes).
+    pub text: String,
+    /// Creation time in session/editor clock milliseconds.
+    pub created_ms: u64,
+    /// Monotonic sequence for deterministic ordering.
+    pub seq: u64,
+    /// Whether the comment is resolved.
+    pub resolved: bool,
+}
+
+/// Typed review-store error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReviewError {
+    /// Comment text is empty.
+    EmptyText,
+    /// Comment text is too long.
+    TextTooLong {
+        /// Actual byte length.
+        len: usize,
+        /// Maximum byte length.
+        max: usize,
+    },
+    /// Author name is invalid.
+    InvalidAuthor(NameError),
+    /// Comment limit reached.
+    TooManyComments {
+        /// Maximum number of comments.
+        max: usize,
+    },
+    /// Comment id not found.
+    NotFound {
+        /// Missing comment id.
+        id: u64,
+    },
+    /// Invalid/unsupported OGON format.
+    InvalidFormat(String),
+    /// OGON parse/build error.
+    Ogon(String),
+}
+
+impl fmt::Display for ReviewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyText => write!(f, "review comment text is empty"),
+            Self::TextTooLong { len, max } => {
+                write!(f, "review comment is too long: {len} bytes (max {max})")
+            }
+            Self::InvalidAuthor(error) => write!(f, "invalid review author: {error:?}"),
+            Self::TooManyComments { max } => write!(f, "too many review comments (max {max})"),
+            Self::NotFound { id } => write!(f, "review comment not found: {id}"),
+            Self::InvalidFormat(message) => write!(f, "invalid review format: {message}"),
+            Self::Ogon(message) => write!(f, "review OGON error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ReviewError {}
+
+impl ReviewError {
+    /// Localized user-facing message.
+    #[must_use]
+    pub fn localized(&self, lang: Lang) -> String {
+        let s = lang.s();
+        match self {
+            Self::EmptyText => s.session_review_empty_text.to_string(),
+            Self::TextTooLong { max, .. } => lang::msg_session_review_too_long(lang, *max),
+            Self::InvalidAuthor(_) => s.session_name_invalid.to_string(),
+            Self::TooManyComments { max } => lang::msg_session_review_too_many(lang, *max),
+            Self::NotFound { .. } => s.session_review_not_found.to_string(),
+            Self::InvalidFormat(_) | Self::Ogon(_) => s.session_review_invalid_file.to_string(),
+        }
+    }
+}
+
+/// Persistent review comments for a project/session workflow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewStore {
+    comments: Vec<ReviewComment>,
+    next_id: u64,
+    next_seq: u64,
+}
+
+impl ReviewStore {
+    /// Creates an empty review store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns comments in deterministic order.
+    #[must_use]
+    pub fn comments(&self) -> &[ReviewComment] {
+        &self.comments
+    }
+
+    /// Returns a comment by id.
+    #[must_use]
+    pub fn get(&self, id: u64) -> Option<&ReviewComment> {
+        self.comments.iter().find(|comment| comment.id == id)
+    }
+
+    /// Adds a comment. Returns the new comment id.
+    pub fn add_comment(
+        &mut self,
+        revision: u64,
+        author: &str,
+        role: Option<PeerRole>,
+        text: &str,
+        created_ms: u64,
+    ) -> Result<u64, ReviewError> {
+        if self.comments.len() >= MAX_REVIEW_COMMENTS {
+            return Err(ReviewError::TooManyComments {
+                max: MAX_REVIEW_COMMENTS,
+            });
+        }
+        let author = validate_review_author(author)?;
+        let text = validate_review_text(text)?;
+        let id = self.next_id.saturating_add(1);
+        let seq = self.next_seq.saturating_add(1);
+        self.next_id = id;
+        self.next_seq = seq;
+        self.comments.push(ReviewComment {
+            id,
+            revision,
+            author,
+            role,
+            text,
+            created_ms,
+            seq,
+            resolved: false,
+        });
+        Ok(id)
+    }
+
+    /// Toggles resolved state for a comment.
+    pub fn set_resolved(&mut self, id: u64, resolved: bool) -> Result<(), ReviewError> {
+        let Some(comment) = self.comments.iter_mut().find(|comment| comment.id == id) else {
+            return Err(ReviewError::NotFound { id });
+        };
+        comment.resolved = resolved;
+        Ok(())
+    }
+
+    /// Deletes a comment by id.
+    pub fn delete_comment(&mut self, id: u64) -> Result<(), ReviewError> {
+        let Some(index) = self.comments.iter().position(|comment| comment.id == id) else {
+            return Err(ReviewError::NotFound { id });
+        };
+        self.comments.remove(index);
+        Ok(())
+    }
+
+    /// Clears all comments.
+    #[cfg(test)]
+    pub fn clear(&mut self) {
+        self.comments.clear();
+        self.next_id = 0;
+        self.next_seq = 0;
+    }
+
+    /// Serializes the store to a strict OGON document.
+    pub fn to_ogon_string(&self) -> Result<String, ReviewError> {
+        use threetone::ogon::{OgonDocument, OgonGraph, OgonMetadata, OgonNode, OgonValue};
+
+        let mut graph = OgonGraph::new();
+        let mut meta = OgonNode::new("ReviewMeta", "meta");
+        meta.attributes.insert(
+            "format".to_owned(),
+            OgonValue::String(REVIEW_FORMAT.to_owned()),
+        );
+        meta.attributes.insert(
+            "schema".to_owned(),
+            OgonValue::Int(i64::from(REVIEW_SCHEMA)),
+        );
+        meta.attributes.insert(
+            "next_id".to_owned(),
+            OgonValue::Int(self.next_id.min(i64::MAX as u64) as i64),
+        );
+        meta.attributes.insert(
+            "next_seq".to_owned(),
+            OgonValue::Int(self.next_seq.min(i64::MAX as u64) as i64),
+        );
+        meta.attributes.insert(
+            "count".to_owned(),
+            OgonValue::Int(self.comments.len().min(i64::MAX as usize) as i64),
+        );
+        graph
+            .add_node(meta)
+            .map_err(|e| ReviewError::Ogon(e.to_string()))?;
+
+        for comment in &self.comments {
+            let mut node = OgonNode::new("ReviewComment", format!("comment_{}", comment.id));
+            node.attributes.insert(
+                "id".to_owned(),
+                OgonValue::Int(comment.id.min(i64::MAX as u64) as i64),
+            );
+            node.attributes.insert(
+                "seq".to_owned(),
+                OgonValue::Int(comment.seq.min(i64::MAX as u64) as i64),
+            );
+            node.attributes.insert(
+                "revision".to_owned(),
+                OgonValue::Int(comment.revision.min(i64::MAX as u64) as i64),
+            );
+            node.attributes.insert(
+                "author".to_owned(),
+                OgonValue::String(comment.author.clone()),
+            );
+            node.attributes.insert(
+                "role".to_owned(),
+                OgonValue::String(
+                    comment
+                        .role
+                        .map(|role| role.to_string())
+                        .unwrap_or_default(),
+                ),
+            );
+            node.attributes
+                .insert("text".to_owned(), OgonValue::String(comment.text.clone()));
+            node.attributes.insert(
+                "created_ms".to_owned(),
+                OgonValue::Int(comment.created_ms.min(i64::MAX as u64) as i64),
+            );
+            node.attributes
+                .insert("resolved".to_owned(), OgonValue::Bool(comment.resolved));
+            graph
+                .add_node(node)
+                .map_err(|e| ReviewError::Ogon(e.to_string()))?;
+        }
+
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("format".to_owned(), REVIEW_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), REVIEW_SCHEMA.to_string());
+        let metadata = OgonMetadata {
+            version: Some("1.0".to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+        let document = OgonDocument::from_graph(graph, metadata);
+        document
+            .to_ogon()
+            .map_err(|e| ReviewError::Ogon(e.to_string()))
+    }
+
+    /// Parses a review store from a strict OGON document string.
+    pub fn from_ogon_str(text: &str) -> Result<Self, ReviewError> {
+        use threetone::ogon::{OgonDocument, OgonValue};
+        let document = OgonDocument::parse(text).map_err(|e| ReviewError::Ogon(e.to_string()))?;
+        if !document.schemas.is_empty()
+            || !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(ReviewError::InvalidFormat(
+                "unexpected OGON blocks".to_owned(),
+            ));
+        }
+        let format = document
+            .metadata
+            .custom
+            .get("format")
+            .map(String::as_str)
+            .ok_or_else(|| ReviewError::InvalidFormat("missing format metadata".to_owned()))?;
+        if format != REVIEW_FORMAT {
+            return Err(ReviewError::InvalidFormat(format!(
+                "unexpected format: {format}"
+            )));
+        }
+        let schema = document
+            .metadata
+            .custom
+            .get("schema")
+            .map(String::as_str)
+            .ok_or_else(|| ReviewError::InvalidFormat("missing schema metadata".to_owned()))?;
+        if schema != REVIEW_SCHEMA.to_string() {
+            return Err(ReviewError::InvalidFormat(format!(
+                "unsupported schema: {schema}"
+            )));
+        }
+
+        let mut meta_node: Option<&threetone::ogon::OgonNode> = None;
+        let mut comment_nodes: Vec<&threetone::ogon::OgonNode> = Vec::new();
+        for node in &document.graph.nodes {
+            if node.type_name == "ReviewMeta" && node.id == "meta" {
+                if meta_node.replace(node).is_some() {
+                    return Err(ReviewError::InvalidFormat("duplicate meta node".to_owned()));
+                }
+            } else if node.type_name == "ReviewComment" {
+                comment_nodes.push(node);
+            } else {
+                return Err(ReviewError::InvalidFormat(format!(
+                    "unexpected node: {} {}",
+                    node.type_name, node.id
+                )));
+            }
+        }
+        let meta =
+            meta_node.ok_or_else(|| ReviewError::InvalidFormat("missing meta node".to_owned()))?;
+        let count = meta_attr_u64(meta, "count")? as usize;
+        if count > MAX_REVIEW_COMMENTS {
+            return Err(ReviewError::TooManyComments {
+                max: MAX_REVIEW_COMMENTS,
+            });
+        }
+        let next_id = meta_attr_u64(meta, "next_id")?;
+        let next_seq = meta_attr_u64(meta, "next_seq")?;
+
+        let mut comments = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for node in comment_nodes {
+            let id = meta_attr_u64(node, "id")?;
+            let seq = meta_attr_u64(node, "seq")?;
+            let revision = meta_attr_u64(node, "revision")?;
+            let author = node
+                .get_attribute("author")
+                .and_then(|v| match v {
+                    OgonValue::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .ok_or_else(|| ReviewError::InvalidFormat("missing author".to_owned()))?;
+            let role_str = node
+                .get_attribute("role")
+                .and_then(|v| match v {
+                    OgonValue::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            let role = parse_peer_role_opt(role_str)?;
+            let text = node
+                .get_attribute("text")
+                .and_then(|v| match v {
+                    OgonValue::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .ok_or_else(|| ReviewError::InvalidFormat("missing text".to_owned()))?;
+            let created_ms = meta_attr_u64(node, "created_ms")?;
+            let resolved = match node.get_attribute("resolved") {
+                Some(OgonValue::Bool(value)) => *value,
+                Some(_) => {
+                    return Err(ReviewError::InvalidFormat(
+                        "resolved must be bool".to_owned(),
+                    ))
+                }
+                None => false,
+            };
+            let author = validate_review_author(author)?;
+            let text = validate_review_text(text)?;
+            if !seen_ids.insert(id) {
+                return Err(ReviewError::InvalidFormat(format!(
+                    "duplicate comment id: {id}"
+                )));
+            }
+            comments.push(ReviewComment {
+                id,
+                revision,
+                author,
+                role,
+                text,
+                created_ms,
+                seq,
+                resolved,
+            });
+        }
+        if comments.len() != count {
+            return Err(ReviewError::InvalidFormat(format!(
+                "comment count mismatch: meta={count} actual={}",
+                comments.len()
+            )));
+        }
+        comments.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.id.cmp(&b.id)));
+        let max_id = comments.iter().map(|c| c.id).max().unwrap_or(0);
+        let max_seq = comments.iter().map(|c| c.seq).max().unwrap_or(0);
+        if next_id < max_id || next_seq < max_seq {
+            return Err(ReviewError::InvalidFormat(
+                "next_id/next_seq below existing comment".to_owned(),
+            ));
+        }
+        Ok(Self {
+            comments,
+            next_id,
+            next_seq,
+        })
+    }
+
+    /// Loads a review store from a file. Missing file returns an empty store.
+    #[cfg(test)]
+    pub fn load_from_path(path: &std::path::Path) -> Result<Self, ReviewError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_ogon_str(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(error) => Err(ReviewError::InvalidFormat(error.to_string())),
+        }
+    }
+
+    /// Saves the review store atomically.
+    #[cfg(test)]
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), ReviewError> {
+        let text = self.to_ogon_string()?;
+        crate::story::write_atomic(path, &text).map_err(ReviewError::InvalidFormat)
+    }
+}
+
+fn validate_review_author(name: &str) -> Result<String, ReviewError> {
+    match validate_session_name(name, Lang::En) {
+        Ok(value) => {
+            if value.len() > MAX_REVIEW_AUTHOR_BYTES {
+                return Err(ReviewError::InvalidAuthor(NameError::TooLong {
+                    len: value.len(),
+                    max: MAX_REVIEW_AUTHOR_BYTES,
+                }));
+            }
+            Ok(value)
+        }
+        Err(SessionError::InvalidName(name_err)) => Err(ReviewError::InvalidAuthor(name_err)),
+        Err(_) => Err(ReviewError::InvalidAuthor(NameError::Empty)),
+    }
+}
+
+fn validate_review_text(text: &str) -> Result<String, ReviewError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReviewError::EmptyText);
+    }
+    let len = trimmed.len();
+    if len > MAX_REVIEW_TEXT_BYTES {
+        return Err(ReviewError::TextTooLong {
+            len,
+            max: MAX_REVIEW_TEXT_BYTES,
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn meta_attr_u64(node: &threetone::ogon::OgonNode, key: &str) -> Result<u64, ReviewError> {
+    use threetone::ogon::OgonValue;
+    match node.get_attribute(key) {
+        Some(OgonValue::Int(value)) if *value >= 0 => Ok(*value as u64),
+        Some(OgonValue::Int(_)) => Err(ReviewError::InvalidFormat(format!(
+            "attribute {key} must be non-negative"
+        ))),
+        Some(_) => Err(ReviewError::InvalidFormat(format!(
+            "attribute {key} must be integer"
+        ))),
+        None => Err(ReviewError::InvalidFormat(format!(
+            "missing attribute {key}"
+        ))),
+    }
+}
+
+fn parse_peer_role_opt(value: &str) -> Result<Option<PeerRole>, ReviewError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed {
+        "Host" | "host" => Ok(Some(PeerRole::Host)),
+        "Editor" | "editor" => Ok(Some(PeerRole::Editor)),
+        "Viewer" | "viewer" => Ok(Some(PeerRole::Viewer)),
+        _ => Err(ReviewError::InvalidFormat(format!(
+            "invalid role: {trimmed}"
+        ))),
+    }
+}
+
 /// Persistent state of the editor Session panel and LAN discovery listener.
 pub struct SessionPanelState {
     /// Whether the Session modal is currently open.
@@ -865,6 +1456,18 @@ pub struct SessionPanelState {
     pub message_is_error: bool,
     /// Session invite string (host:port#token) for token-protected sessions.
     pub invite: Option<String>,
+    /// Persistent review comments (project-level, saved to OGON).
+    pub review: ReviewStore,
+    /// Selected review comment id.
+    pub selected_comment_id: Option<u64>,
+    /// Scroll offset for audit/history rows.
+    pub audit_scroll: usize,
+    /// Scroll offset for review comment rows.
+    pub comment_scroll: usize,
+    /// Draft text for a new review comment.
+    pub comment_draft: String,
+    /// Whether the comment draft field is active for text input.
+    pub comment_edit_active: bool,
     listener: Option<DiscoveryListener>,
     discovery_port: u16,
 }
@@ -886,6 +1489,12 @@ impl SessionPanelState {
             message: None,
             message_is_error: false,
             invite: None,
+            review: ReviewStore::new(),
+            selected_comment_id: None,
+            audit_scroll: 0,
+            comment_scroll: 0,
+            comment_draft: String::new(),
+            comment_edit_active: false,
             listener: None,
             discovery_port: DEFAULT_DISCOVERY_PORT,
         }
@@ -972,6 +1581,8 @@ impl SessionPanelState {
     }
 
     /// Resets discovery state, listener and transient messages.
+    ///
+    /// Review comments are preserved (they are project-persistent data).
     pub fn reset(&mut self) {
         self.stop_listener();
         self.discovery.clear();
@@ -979,6 +1590,7 @@ impl SessionPanelState {
         self.message = None;
         self.message_is_error = false;
         self.invite = None;
+        self.comment_edit_active = false;
     }
 }
 
@@ -1532,6 +2144,8 @@ pub struct SessionState {
     announcer: Option<DiscoveryAnnouncer>,
     discovery_error: Option<String>,
     session_token: Option<SessionToken>,
+    audit_log: VecDeque<SessionAuditEntry>,
+    audit_seq: u64,
     closed: bool,
 }
 
@@ -1649,7 +2263,7 @@ impl SessionState {
             .into_iter()
             .map(|peer| (peer.id, peer))
             .collect::<BTreeMap<_, _>>();
-        Ok(Self {
+        let mut state = Self {
             role: SessionRole::Host(host),
             is_host: true,
             local_peer: Some(PeerId::HOST),
@@ -1686,8 +2300,22 @@ impl SessionState {
             announcer: None,
             discovery_error: None,
             session_token: token,
+            audit_log: VecDeque::new(),
+            audit_seq: 0,
             closed: false,
-        })
+        };
+        state.push_audit(
+            0,
+            state.revision,
+            Some(PeerId::HOST),
+            state.local_name.clone(),
+            Some(PeerRole::Host),
+            SessionAuditKind::SessionStarted,
+            None,
+            "host".to_owned(),
+            SessionAuditResult::Ok,
+        );
+        Ok(state)
     }
 
     /// Creates a UDP client bound to `0.0.0.0:0` and sends the initial Hello.
@@ -1768,7 +2396,7 @@ impl SessionState {
             None => CollabClient::connect(transport, host_addr, config, 0),
         }
         .map_err(|error| SessionError::Collab(error.to_string()))?;
-        Ok(Self {
+        let mut state = Self {
             role: SessionRole::Client(client),
             is_host: false,
             local_peer: None,
@@ -1805,8 +2433,22 @@ impl SessionState {
             announcer: None,
             discovery_error: None,
             session_token: token,
+            audit_log: VecDeque::new(),
+            audit_seq: 0,
             closed: false,
-        })
+        };
+        state.push_audit(
+            0,
+            0,
+            None,
+            state.local_name.clone(),
+            Some(PeerRole::Editor),
+            SessionAuditKind::SessionStarted,
+            None,
+            "join".to_owned(),
+            SessionAuditResult::Ok,
+        );
+        Ok(state)
     }
 
     /// Whether this endpoint is the authoritative host.
@@ -1816,7 +2458,6 @@ impl SessionState {
     }
 
     /// Local role (host/editor/viewer).
-    #[cfg(test)]
     #[must_use]
     pub fn local_role(&self) -> PeerRole {
         self.local_role
@@ -1990,6 +2631,43 @@ impl SessionState {
         match &self.role {
             SessionRole::Host(host) => host.audit(),
             SessionRole::Client(client) => client.audit(),
+        }
+    }
+
+    /// Bounded session audit/history entries in deterministic order.
+    #[must_use]
+    pub fn audit_log(&self) -> &VecDeque<SessionAuditEntry> {
+        &self.audit_log
+    }
+
+    fn push_audit(
+        &mut self,
+        time_ms: u64,
+        revision: u64,
+        peer: Option<PeerId>,
+        author: String,
+        role: Option<PeerRole>,
+        kind: SessionAuditKind,
+        object_id: Option<String>,
+        detail: String,
+        result: SessionAuditResult,
+    ) {
+        let seq = self.audit_seq.saturating_add(1);
+        self.audit_seq = seq;
+        self.audit_log.push_back(SessionAuditEntry {
+            seq,
+            time_ms,
+            revision,
+            peer,
+            author,
+            role,
+            kind,
+            object_id,
+            detail,
+            result,
+        });
+        while self.audit_log.len() > MAX_AUDIT_ENTRIES {
+            let _ = self.audit_log.pop_front();
         }
     }
 
@@ -2943,6 +3621,17 @@ impl SessionState {
         if self.closed {
             return Ok(());
         }
+        self.push_audit(
+            now_ms,
+            self.revision,
+            self.local_peer,
+            self.local_name.clone(),
+            Some(self.local_role),
+            SessionAuditKind::SessionStopped,
+            None,
+            String::new(),
+            SessionAuditResult::Ok,
+        );
         self.closed = true;
         if let Some(mut announcer) = self.announcer.take() {
             announcer.stop();
@@ -3111,9 +3800,22 @@ impl SessionState {
         match event {
             HostEvent::PeerJoined {
                 peer_id,
-                role: _,
+                role,
                 name,
-            } => notices.push(SessionNotice::PeerJoined { peer_id, name }),
+            } => {
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(peer_id),
+                    name.clone(),
+                    Some(role),
+                    SessionAuditKind::PeerJoined,
+                    None,
+                    String::new(),
+                    SessionAuditResult::Ok,
+                );
+                notices.push(SessionNotice::PeerJoined { peer_id, name });
+            }
             HostEvent::PresenceUpdated { .. } | HostEvent::ResyncSent { .. } => {}
             HostEvent::Committed {
                 revision,
@@ -3122,14 +3824,29 @@ impl SessionState {
             } => {
                 let revision = revision.get();
                 self.revision = revision;
+                let mut object_id = None;
+                let mut detail = String::new();
                 if let Ok(decoded) = location_ops::decode(&op) {
-                    if let Some(object_id) = Self::op_object_id(&decoded) {
-                        if self.previews.remove(&object_id).is_some() {
+                    object_id = Self::op_object_id(&decoded);
+                    detail = op_kind(&decoded).label(self.lang);
+                    if let Some(key) = object_id.as_deref() {
+                        if self.previews.remove(key).is_some() {
                             self.display_dirty = true;
                         }
                     }
                 }
                 self.schedule_autosave(revision, now_ms);
+                self.push_audit(
+                    now_ms,
+                    revision,
+                    Some(author),
+                    self.peer_name(author),
+                    self.peers.get(&author).map(|p| p.role),
+                    SessionAuditKind::Commit,
+                    object_id,
+                    detail,
+                    SessionAuditResult::Ok,
+                );
                 notices.push(SessionNotice::Committed {
                     revision,
                     author,
@@ -3138,6 +3855,17 @@ impl SessionState {
             }
             HostEvent::Rejected { peer_id, reason } => {
                 if peer_id.0 != 0 {
+                    self.push_audit(
+                        now_ms,
+                        self.revision,
+                        Some(peer_id),
+                        self.peer_name(peer_id),
+                        self.peers.get(&peer_id).map(|p| p.role),
+                        SessionAuditKind::Rejected,
+                        None,
+                        reason.to_string(),
+                        SessionAuditResult::Error,
+                    );
                     notices.push(SessionNotice::Rejected {
                         code: None,
                         message: reason.to_string(),
@@ -3146,6 +3874,18 @@ impl SessionState {
             }
             HostEvent::PeerLeft { peer_id, reason } => {
                 let name = self.peer_name(peer_id);
+                let role = self.peers.get(&peer_id).map(|p| p.role);
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(peer_id),
+                    name.clone(),
+                    role,
+                    SessionAuditKind::PeerLeft,
+                    None,
+                    reason.clone(),
+                    SessionAuditResult::Warning,
+                );
                 notices.push(SessionNotice::PeerLeft {
                     peer_id,
                     name,
@@ -3157,6 +3897,17 @@ impl SessionState {
                 holder,
                 ttl_ms: _,
             } => {
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(holder),
+                    self.peer_name(holder),
+                    self.peers.get(&holder).map(|p| p.role),
+                    SessionAuditKind::LeaseGranted,
+                    Some(key.clone()),
+                    String::new(),
+                    SessionAuditResult::Ok,
+                );
                 if let Some(active) = self.active_lease.as_mut() {
                     if active.key == key && holder.is_host() {
                         active.granted = true;
@@ -3165,6 +3916,17 @@ impl SessionState {
                 }
             }
             HostEvent::LeaseDenied { key, holder } => {
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(holder),
+                    self.peer_name(holder),
+                    self.peers.get(&holder).map(|p| p.role),
+                    SessionAuditKind::LeaseDenied,
+                    Some(key.clone()),
+                    String::new(),
+                    SessionAuditResult::Warning,
+                );
                 if let Some(active) = self.active_lease.as_ref() {
                     if active.key == key && holder != PeerId::HOST {
                         self.active_lease = None;
@@ -3177,6 +3939,17 @@ impl SessionState {
                 }
             }
             HostEvent::LeaseReleased { key, holder } => {
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(holder),
+                    self.peer_name(holder),
+                    self.peers.get(&holder).map(|p| p.role),
+                    SessionAuditKind::LeaseReleased,
+                    Some(key.clone()),
+                    String::new(),
+                    SessionAuditResult::Ok,
+                );
                 self.previews.remove(&key);
                 self.display_dirty = true;
                 let was_local = holder.is_host()
@@ -3213,6 +3986,17 @@ impl SessionState {
                 self.clear_own_history();
                 self.schedule_autosave(revision, now_ms);
                 self.scene_sync = Some(SceneSyncReason::Replaced);
+                self.push_audit(
+                    now_ms,
+                    revision,
+                    Some(PeerId::HOST),
+                    self.peer_name(PeerId::HOST),
+                    Some(PeerRole::Host),
+                    SessionAuditKind::DocumentReplaced,
+                    None,
+                    String::new(),
+                    SessionAuditResult::Ok,
+                );
                 notices.push(SessionNotice::DocumentReplaced { revision });
             }
             HostEvent::SnapshotRejected {
@@ -3294,6 +4078,21 @@ impl SessionState {
                 self.clear_ephemeral();
                 self.clear_own_history();
                 self.scene_sync = Some(SceneSyncReason::Connected);
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(peer_id),
+                    self.local_name.clone(),
+                    Some(role),
+                    SessionAuditKind::Connected,
+                    None,
+                    if was_disconnected {
+                        "reconnect".to_owned()
+                    } else {
+                        "connect".to_owned()
+                    },
+                    SessionAuditResult::Ok,
+                );
                 if was_disconnected {
                     notices.push(SessionNotice::Reconnected {
                         revision: revision.get(),
@@ -3308,11 +4107,36 @@ impl SessionState {
             }
             ClientEvent::PeerJoined {
                 peer_id,
-                role: _,
+                role,
                 name,
-            } => notices.push(SessionNotice::PeerJoined { peer_id, name }),
+            } => {
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(peer_id),
+                    name.clone(),
+                    Some(role),
+                    SessionAuditKind::PeerJoined,
+                    None,
+                    String::new(),
+                    SessionAuditResult::Ok,
+                );
+                notices.push(SessionNotice::PeerJoined { peer_id, name });
+            }
             ClientEvent::PeerLeft { peer_id, reason } => {
                 let name = self.peer_name(peer_id);
+                let role = self.peers.get(&peer_id).map(|p| p.role);
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(peer_id),
+                    name.clone(),
+                    role,
+                    SessionAuditKind::PeerLeft,
+                    None,
+                    reason.clone(),
+                    SessionAuditResult::Warning,
+                );
                 notices.push(SessionNotice::PeerLeft {
                     peer_id,
                     name,
@@ -3327,9 +4151,13 @@ impl SessionState {
             } => {
                 self.revision = revision.get();
                 let local = Some(author) == self.local_peer;
+                let mut object_id = None;
+                let mut detail = String::new();
                 if let Ok(decoded) = location_ops::decode(&op) {
-                    if let Some(object_id) = Self::op_object_id(&decoded) {
-                        if self.previews.remove(&object_id).is_some() {
+                    object_id = Self::op_object_id(&decoded);
+                    detail = op_kind(&decoded).label(self.lang);
+                    if let Some(key) = object_id.as_deref() {
+                        if self.previews.remove(key).is_some() {
                             self.display_dirty = true;
                         }
                     }
@@ -3337,6 +4165,17 @@ impl SessionState {
                 if local {
                     self.finalize_own_commit(&op, now_ms);
                 }
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    Some(author),
+                    self.peer_name(author),
+                    self.peers.get(&author).map(|p| p.role),
+                    SessionAuditKind::Commit,
+                    object_id,
+                    detail,
+                    SessionAuditResult::Ok,
+                );
                 self.scene_sync = Some(SceneSyncReason::Committed);
                 notices.push(SessionNotice::Committed {
                     revision: revision.get(),
@@ -3350,6 +4189,7 @@ impl SessionState {
                 current_revision,
                 has_snapshot,
             } => {
+                let detail = message.clone();
                 if has_snapshot {
                     self.clear_ephemeral();
                     self.scene_sync = Some(SceneSyncReason::Resynced);
@@ -3363,6 +4203,17 @@ impl SessionState {
                         let _ = client.request_resync(now_ms);
                     }
                 }
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    self.local_peer,
+                    self.local_name.clone(),
+                    Some(self.local_role),
+                    SessionAuditKind::Rejected,
+                    None,
+                    detail,
+                    SessionAuditResult::Error,
+                );
                 notices.push(SessionNotice::Rejected {
                     code: Some(code),
                     message,
@@ -3373,6 +4224,17 @@ impl SessionState {
                 self.clear_ephemeral();
                 self.clear_own_history();
                 self.scene_sync = Some(SceneSyncReason::Resynced);
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    self.local_peer,
+                    self.local_name.clone(),
+                    Some(self.local_role),
+                    SessionAuditKind::Resynced,
+                    None,
+                    String::new(),
+                    SessionAuditResult::Warning,
+                );
                 notices.push(SessionNotice::Resynced {
                     revision: revision.get(),
                 });
@@ -3381,6 +4243,17 @@ impl SessionState {
                 self.connected = false;
                 self.clear_ephemeral();
                 self.next_reconnect_ms = Some(now_ms.saturating_add(RECONNECT_INTERVAL_MS));
+                self.push_audit(
+                    now_ms,
+                    self.revision,
+                    self.local_peer,
+                    self.local_name.clone(),
+                    Some(self.local_role),
+                    SessionAuditKind::Disconnected,
+                    None,
+                    reason.clone(),
+                    SessionAuditResult::Warning,
+                );
                 notices.push(SessionNotice::Disconnected { reason });
             }
             ClientEvent::LeaseGranted {
@@ -5265,5 +6138,152 @@ mod tests {
         let _ = legacy.close(50);
         let _ = plain.close(50);
         let _ = with_token.close(50);
+    }
+
+    #[test]
+    fn review_store_add_resolve_delete_limits_and_no_mutation_on_error() {
+        let mut store = ReviewStore::new();
+        let id1 = store
+            .add_comment(3, "alice", Some(PeerRole::Editor), "fix transform", 10)
+            .unwrap();
+        let id2 = store
+            .add_comment(4, "bob", Some(PeerRole::Viewer), "looks ok", 11)
+            .unwrap();
+        assert_eq!(store.comments().len(), 2);
+        assert_eq!(store.get(id1).unwrap().revision, 3);
+        assert!(!store.get(id1).unwrap().resolved);
+
+        let before = store.clone();
+        assert!(matches!(
+            store.add_comment(5, "alice", None, "   ", 12),
+            Err(ReviewError::EmptyText)
+        ));
+        assert_eq!(store, before);
+
+        let long = "x".repeat(MAX_REVIEW_TEXT_BYTES + 1);
+        let before = store.clone();
+        assert!(matches!(
+            store.add_comment(5, "alice", None, &long, 12),
+            Err(ReviewError::TextTooLong { .. })
+        ));
+        assert_eq!(store, before);
+
+        store.set_resolved(id1, true).unwrap();
+        assert!(store.get(id1).unwrap().resolved);
+        store.set_resolved(id1, false).unwrap();
+        assert!(!store.get(id1).unwrap().resolved);
+
+        let before = store.clone();
+        assert!(matches!(
+            store.delete_comment(999),
+            Err(ReviewError::NotFound { .. })
+        ));
+        assert_eq!(store, before);
+
+        store.delete_comment(id2).unwrap();
+        assert_eq!(store.comments().len(), 1);
+        assert_eq!(store.comments()[0].id, id1);
+
+        let mut limited = ReviewStore::new();
+        for i in 0..MAX_REVIEW_COMMENTS {
+            limited
+                .add_comment(i as u64, "u", Some(PeerRole::Editor), "ok", i as u64)
+                .unwrap();
+        }
+        let before = limited.clone();
+        assert!(matches!(
+            limited.add_comment(1, "u", None, "overflow", 0),
+            Err(ReviewError::TooManyComments { .. })
+        ));
+        assert_eq!(limited, before);
+    }
+
+    #[test]
+    fn review_store_ogon_round_trip_and_rejects_invalid() {
+        let mut store = ReviewStore::new();
+        store
+            .add_comment(7, "host", Some(PeerRole::Host), "check light", 100)
+            .unwrap();
+        store
+            .add_comment(8, "guest", Some(PeerRole::Editor), "moved crate", 120)
+            .unwrap();
+        store.set_resolved(1, true).unwrap();
+        let text = store.to_ogon_string().unwrap();
+        let loaded = ReviewStore::from_ogon_str(&text).unwrap();
+        assert_eq!(loaded, store);
+
+        let bad_json = "{\"format\":\"3tone.coop.review\"}";
+        assert!(ReviewStore::from_ogon_str(bad_json).is_err());
+
+        let bad = text.replace("3tone.coop.review", "3tone.other");
+        assert!(ReviewStore::from_ogon_str(&bad).is_err());
+    }
+
+    #[test]
+    fn review_store_atomic_save_load_missing_file_is_empty() {
+        let temp = TempDirGuard::new("review_atomic");
+        let path = temp.path.join("saves").join("review.ogon");
+        let missing = ReviewStore::load_from_path(&path).unwrap();
+        assert!(missing.comments().is_empty());
+
+        let mut store = ReviewStore::new();
+        store
+            .add_comment(1, "host", Some(PeerRole::Host), "note", 1)
+            .unwrap();
+        store.save_to_path(&path).unwrap();
+        let loaded = ReviewStore::load_from_path(&path).unwrap();
+        assert_eq!(loaded, store);
+    }
+
+    #[test]
+    fn session_audit_history_updates_on_host_guest_events() {
+        let network = InMemoryNetwork::default();
+        let host_addr: SocketAddr = "127.0.0.1:49100".parse().unwrap();
+        let mut host = SessionState::start_host_memory_with_token(
+            &network,
+            host_addr.port(),
+            "host",
+            small_scene(),
+            Lang::Ru,
+            None,
+        )
+        .unwrap();
+        let mut guest =
+            SessionState::start_join_memory(&network, host_addr, "guest", Lang::Ru).unwrap();
+
+        for tick in 0..10u64 {
+            let now = tick * 10;
+            let _ = host.poll(now);
+            let _ = guest.poll(now);
+        }
+
+        assert!(!host.audit_log().is_empty());
+        assert!(host
+            .audit_log()
+            .iter()
+            .any(|e| e.kind == SessionAuditKind::SessionStarted));
+        assert!(host
+            .audit_log()
+            .iter()
+            .any(|e| e.kind == SessionAuditKind::PeerJoined));
+
+        assert!(!guest.audit_log().is_empty());
+        assert!(guest
+            .audit_log()
+            .iter()
+            .any(|e| e.kind == SessionAuditKind::SessionStarted));
+        assert!(guest
+            .audit_log()
+            .iter()
+            .any(|e| e.kind == SessionAuditKind::Connected));
+
+        let host_before = host.audit_log().len();
+        let _ = guest.close(200);
+        let _ = host.poll(210);
+        assert!(host.audit_log().len() >= host_before);
+        assert!(host
+            .audit_log()
+            .iter()
+            .any(|e| e.kind == SessionAuditKind::PeerLeft));
     }
 }

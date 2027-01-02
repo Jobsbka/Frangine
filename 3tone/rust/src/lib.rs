@@ -142,6 +142,8 @@ pub mod resource;
 pub mod runtime;
 /// Scenario document model (chapters/scenes/objectives/dialogues/variables) for writers.
 pub mod scenario;
+/// Deterministic story/scenario runtime core (progress, dialogue, OGON saves).
+pub mod scenario_runtime;
 pub mod shader;
 /// Shader DSL parsing and deterministic GLSL code generation.
 pub mod shader_dsl;

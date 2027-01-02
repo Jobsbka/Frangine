@@ -165,6 +165,18 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - **glTF 2.0** (T-326d): иерархия/мировые матрицы узлов, skins/IBM,
   animations (LINEAR/STEP → `AnimationClip` Track::Motor), typed-ошибки.
 
+
+### 02.01.2027 — волна 4 (co-op review UI, AI FollowPath, scenario runtime)
+
+- **Co-op review UI** (T-290b): аудит/история сессии (bounded), ревью-
+  комментарии с OGON `saves/review.ogon` (`3tone.coop.review`), секции
+  session modal, RU/EN.
+- **AI** (T-324c): `AiValue::Path`, BT-узел `FollowPath` (steering по пути из
+  blackboard, Running/Success/Failure, лимиты/валидация).
+- **Scenario runtime** (T-332a): `StoryRuntime` — сцены/цели/переменные/
+  события/диалоги через DialogueSession, транзакционность, OGON state
+  `3tone.story.runtime_state`.
+
 ## 0.5.0
 
 ### Added

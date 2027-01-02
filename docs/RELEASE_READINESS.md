@@ -337,3 +337,22 @@ Rigging/Assets/Diagnostics) + OGON-first форматы + GA-backend CPU-пут�
   T-330b replay UI, T-331 scripting/plugin runtime, T-325d ragdoll-конфиг
   по скелету/суставам из UI, T-318c Material-превью на меше.
 - 20:00–21:00 — финальные гейты/релиз/automation.
+
+
+## 12. Срез 02.01.2027 08:43 GMT+3 (волна 02.01e, gates green; смена +1ч)
+
+- **Решение владельца:** смена продлена на +1 час: дедлайн **02.01.2027
+  22:00 GMT+3**, feature freeze **21:00 GMT+3** (дедлайн минус 1 час).
+- **Гейты:** fmt ok; clippy --all-targets -D warnings ok; test --all-targets:
+  lib **2857 passed, 0 failed, 4 ignored**, bins 27, editor **196**, iso_rpg 43,
+  lan_demo 48, arena_demo 11; MSRV 1.70 ok; cargo doc ok; headless-smoke 8/
+  profile 4, native-smoke 3/native-profile 3, native-render-check ok.
+- **Принято:** T-290b co-op review/lobby UI (editor 196), T-324c AI FollowPath
+  (ai 29), T-332a scenario runtime (19).
+- **Дальше до 21:00:** T-338 встроенный GA-Blender (T-338b3 texture paint/
+  материал-граф, T-338c риг/анимация), T-323d GL smoke skinned PBR, T-319b
+  расширение Animation workspace, T-318c Material-превью, T-326e glTF
+  animations export/CUBICSPLINE, T-327b i18n UI, T-330b replay UI, T-331
+  scripting/plugin runtime, T-325d ragdoll UI, T-331c Play/Test mode,
+  T-317c asset pipeline auto-reimport UI.
+- 21:00–22:00 — финальные гейты/релиз/automation.

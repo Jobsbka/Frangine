@@ -585,6 +585,23 @@ define_strings! {
         "Scene generation/saving and creating a session are host-only"
     ),
     session_announce_off: ("LAN-анонс выключен", "LAN announce is off"),
+    session_audit_header: ("Аудит / история", "Audit / history"),
+    session_audit_empty: ("Событий пока нет", "No events yet"),
+    session_review_header: ("Ревью / комментарии", "Review / comments"),
+    session_review_empty: ("Комментариев пока нет", "No comments yet"),
+    session_review_add: ("Добавить", "Add"),
+    session_review_resolve: ("Решено", "Resolve"),
+    session_review_reopen: ("Открыть заново", "Reopen"),
+    session_review_delete: ("Удалить", "Delete"),
+    session_review_input: ("Комментарий", "Comment"),
+    session_review_empty_text: ("Комментарий пустой", "Comment is empty"),
+    session_review_not_found: ("Комментарий не найден", "Comment not found"),
+    session_review_invalid_file: ("Файл ревью некорректен", "Review file is invalid"),
+    session_review_saved: ("Ревью сохранено", "Review saved"),
+    session_audit_rev: ("рев.", "rev"),
+    session_review_resolved: ("решено", "resolved"),
+    session_review_open: ("открыто", "open"),
+    session_name_invalid: ("Недопустимое имя участника", "Invalid participant name"),
 
     // Rigging panel (skeleton, weights, preview, batch controls).
     rigging_title: ("Риггинг: скелет и веса", "Rigging: skeleton and weights"),
@@ -1948,6 +1965,23 @@ msg_fn!(msg_session_guest_host_label(lang, host: &str) => {
 msg_fn!(msg_session_host_only(lang) => {
     ru: "доступно только хосту сессии",
     en: "available only to the session host"
+});
+
+msg_fn!(msg_session_review_too_long(lang, max: usize) => {
+    ru: "Комментарий слишком длинный (макс. {} байт)",
+    en: "Comment is too long (max {} bytes)"
+});
+msg_fn!(msg_session_review_too_many(lang, max: usize) => {
+    ru: "Слишком много комментариев (макс. {})",
+    en: "Too many comments (max {})"
+});
+msg_fn!(msg_session_review_invalid_path(lang, path: &str) => {
+    ru: "Некорректный путь файла ревью: '{}'",
+    en: "Review file path is invalid: '{}'"
+});
+msg_fn!(msg_session_review_read_failed(lang, path: &str, detail: &str) => {
+    ru: "Не удалось прочитать ревью '{}': {}",
+    en: "Failed to read review '{}': {}"
 });
 msg_fn!(msg_session_object_busy(lang, object_id: &str, holder: &str) => {
     ru: "объект '{}' занят: {}",

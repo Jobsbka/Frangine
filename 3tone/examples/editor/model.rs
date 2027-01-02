@@ -5747,6 +5747,7 @@ impl EditorModel {
         self.session_panel.open = false;
         self.session_panel.message = None;
         self.session_panel.message_is_error = false;
+        self.session_panel.comment_edit_active = false;
         self.session_panel.stop_listener();
     }
 
@@ -6034,6 +6035,188 @@ impl EditorModel {
                 lang::msg_session_lease_busy(lang, &lease.key, &holder)
             })
             .collect()
+    }
+
+    /// Audit/history lines for the Session panel (deterministic, newest last).
+    #[must_use]
+    pub fn session_panel_audit_lines(&self, lang: Lang) -> Vec<String> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let s = lang.s();
+        session
+            .audit_log()
+            .iter()
+            .map(|entry| {
+                let role = entry.role.map_or("-", |r| session::role_label(r, lang));
+                let obj = entry.object_id.as_deref().unwrap_or("-");
+                let detail = if entry.detail.is_empty() {
+                    "-"
+                } else {
+                    entry.detail.as_str()
+                };
+                format!(
+                    "#{} t={} {}={} {} ({}) {} obj={} {}: {}",
+                    entry.seq,
+                    entry.time_ms,
+                    s.session_audit_rev,
+                    entry.revision,
+                    entry.author,
+                    role,
+                    entry.kind.as_str(),
+                    obj,
+                    entry.result.as_str(),
+                    detail
+                )
+            })
+            .collect()
+    }
+
+    /// Review comments for the Session panel.
+    #[must_use]
+    pub fn session_panel_review_comments(&self) -> &[session::ReviewComment] {
+        self.session_panel.review.comments()
+    }
+
+    /// Selects a review comment by id.
+    pub fn session_panel_select_comment(&mut self, id: u64) {
+        if self.session_panel.review.get(id).is_some() {
+            self.session_panel.selected_comment_id = Some(id);
+            self.session_panel.message = None;
+            self.session_panel.message_is_error = false;
+        }
+    }
+
+    /// Activates/deactivates the comment draft input.
+    pub fn session_panel_set_comment_edit(&mut self, active: bool) {
+        self.session_panel.comment_edit_active = active;
+        if !active {
+            // keep draft
+        }
+    }
+
+    /// Appends text to the comment draft (bounded).
+    pub fn session_panel_comment_push_char(&mut self, ch: char) {
+        if !self.session_panel.comment_edit_active {
+            return;
+        }
+        let mut next = self.session_panel.comment_draft.clone();
+        next.push(ch);
+        if next.len() <= session::MAX_REVIEW_TEXT_BYTES {
+            self.session_panel.comment_draft = next;
+        }
+    }
+
+    /// Backspace in comment draft.
+    pub fn session_panel_comment_backspace(&mut self) {
+        if !self.session_panel.comment_edit_active {
+            return;
+        }
+        self.session_panel.comment_draft.pop();
+    }
+
+    /// Adds a review comment from the current draft.
+    pub fn session_panel_add_review_comment(&mut self) {
+        let lang = self.lang;
+        let text = self.session_panel.comment_draft.clone();
+        let (author, role) = if let Some(session_state) = self.session.as_ref() {
+            let peer = session_state
+                .local_peer()
+                .unwrap_or(threetone::collab::PeerId::HOST);
+            (
+                session_state.peer_name(peer),
+                Some(session_state.local_role()),
+            )
+        } else {
+            (
+                self.session_preferred_name
+                    .clone()
+                    .unwrap_or_else(|| lang.s().session_default_host_name.to_string()),
+                None,
+            )
+        };
+        let revision = self
+            .session
+            .as_ref()
+            .map_or(0, session::SessionState::revision);
+        let now_ms = self.session_clock_ms;
+        match self
+            .session_panel
+            .review
+            .add_comment(revision, &author, role, &text, now_ms)
+        {
+            Ok(id) => {
+                self.session_panel.selected_comment_id = Some(id);
+                self.session_panel.comment_draft.clear();
+                self.session_panel.comment_edit_active = false;
+                self.session_panel.message = Some(lang.s().session_review_saved.to_string());
+                self.session_panel.message_is_error = false;
+            }
+            Err(error) => {
+                let msg = error.localized(lang);
+                self.session_panel.message = Some(msg);
+                self.session_panel.message_is_error = true;
+            }
+        }
+    }
+
+    /// Toggles resolved state for selected review comment.
+    pub fn session_panel_toggle_review_resolved(&mut self) {
+        let lang = self.lang;
+        let Some(id) = self.session_panel.selected_comment_id else {
+            self.session_panel.message = Some(lang.s().session_review_not_found.to_string());
+            self.session_panel.message_is_error = true;
+            return;
+        };
+        let Some(comment) = self.session_panel.review.get(id).cloned() else {
+            self.session_panel.message = Some(lang.s().session_review_not_found.to_string());
+            self.session_panel.message_is_error = true;
+            return;
+        };
+        match self
+            .session_panel
+            .review
+            .set_resolved(id, !comment.resolved)
+        {
+            Ok(()) => {
+                self.session_panel.message = None;
+                self.session_panel.message_is_error = false;
+            }
+            Err(error) => {
+                let msg = error.localized(lang);
+                self.session_panel.message = Some(msg);
+                self.session_panel.message_is_error = true;
+            }
+        }
+    }
+
+    /// Deletes selected review comment.
+    pub fn session_panel_delete_review_comment(&mut self) {
+        let lang = self.lang;
+        let Some(id) = self.session_panel.selected_comment_id else {
+            self.session_panel.message = Some(lang.s().session_review_not_found.to_string());
+            self.session_panel.message_is_error = true;
+            return;
+        };
+        match self.session_panel.review.delete_comment(id) {
+            Ok(()) => {
+                if self.session_panel.selected_comment_id == Some(id) {
+                    self.session_panel.selected_comment_id = self
+                        .session_panel
+                        .review
+                        .comments()
+                        .last()
+                        .map(|comment| comment.id);
+                }
+                self.session_panel.message = None;
+                self.session_panel.message_is_error = false;
+            }
+            Err(error) => {
+                let msg = error.localized(lang);
+                self.session_panel.message = Some(msg);
+                self.session_panel.message_is_error = true;
+            }
+        }
     }
 
     /// Requests a reconnect Hello for a disconnected client session.
@@ -8435,6 +8618,55 @@ impl EditorModel {
         (consumed, escape, enter)
     }
 
+    fn handle_session_comment_keys(&mut self, snapshot: &threetone::input::InputSnapshot) -> bool {
+        if !self.session_panel.open || !self.session_panel.comment_edit_active {
+            return false;
+        }
+        let mut consumed = false;
+        for code in &snapshot.keys_pressed {
+            match *code {
+                256 => {
+                    // Escape
+                    self.session_panel.comment_edit_active = false;
+                    consumed = true;
+                }
+                257 | 335 => {
+                    // Enter / KP Enter
+                    self.session_panel_add_review_comment();
+                    return true;
+                }
+                259 => {
+                    // Backspace
+                    self.session_panel_comment_backspace();
+                    consumed = true;
+                }
+                32 => {
+                    // Space
+                    self.session_panel_comment_push_char(' ');
+                    consumed = true;
+                }
+                45 | 46 | 44 | 58 | 59 | 95 | 39 => {
+                    if let Some(ch) = char::from_u32(*code as u32) {
+                        self.session_panel_comment_push_char(ch);
+                    }
+                    consumed = true;
+                }
+                48..=57 | 65..=90 => {
+                    let ch = char::from_u32(*code as u32).unwrap_or('a');
+                    let out = if (65..=90).contains(code) {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch
+                    };
+                    self.session_panel_comment_push_char(out);
+                    consumed = true;
+                }
+                _ => {}
+            }
+        }
+        consumed
+    }
+
     fn handle_materials_edit_keys(&mut self, snapshot: &threetone::input::InputSnapshot) -> bool {
         if self.materials.edit_field.is_none() {
             return false;
@@ -8542,6 +8774,9 @@ impl EditorModel {
             return;
         }
         if self.handle_outliner_search_keys(snapshot) {
+            return;
+        }
+        if self.handle_session_comment_keys(snapshot) {
             return;
         }
         if self.handle_story_edit_keys(snapshot) {
@@ -9824,12 +10059,18 @@ impl EditorModel {
         let story_text = crate::story::serialize_story_ogon(&self.story.document)?;
         let dcc_text = crate::dcc::serialize_dcc_ogon(&self.dcc.document)?;
         let anim_text = crate::anim_ui::serialize_animation_text(&self.animation)?;
+        let review_text = self
+            .session_panel
+            .review
+            .to_ogon_string()
+            .map_err(|error| error.localized(lang))?;
         create_project_directories(dir, lang)?;
         let project_path = dir.join(PROJECT_MANIFEST_NAME);
         let location_path = dir.join(PROJECT_LOCATION_RELATIVE);
         let story_path = crate::story::story_path(dir);
         let dcc_path = crate::dcc::dcc_path(dir);
         let anim_path = crate::anim_ui::animation_path(dir);
+        let review_path = dir.join(session::REVIEW_RELATIVE_PATH);
         let location_parent = location_path
             .parent()
             .ok_or_else(|| lang::msg_project_dir_invalid(lang, &dir.display().to_string()))?;
@@ -9844,12 +10085,15 @@ impl EditorModel {
         let previous_story = fs::read(&story_path).ok();
         let previous_dcc = fs::read(&dcc_path).ok();
         let previous_anim = fs::read(&anim_path).ok();
+        let previous_review = fs::read(&review_path).ok();
         // Save story atomically (independent OGON file in scripts/).
         crate::story::write_atomic(&story_path, &story_text)?;
         // Save DCC atomically (independent OGON file in scenes/).
         crate::dcc::write_atomic(&dcc_path, &dcc_text)?;
         // Save animation atomically (independent OGON file in scenes/).
         crate::anim_ui::write_atomic(&anim_path, &anim_text)?;
+        // Save coop review atomically (independent OGON file in saves/).
+        crate::story::write_atomic(&review_path, &review_text)?;
         self.save_to_path(&project_path)?;
         if let Err(error) =
             write_project_file_atomic(&location_path, &location_text).map_err(|error| {
@@ -9900,6 +10144,15 @@ impl EditorModel {
                 }
                 None => {
                     let _ = fs::remove_file(&anim_path);
+                }
+            }
+            // restore review best-effort
+            match previous_review {
+                Some(previous) => {
+                    let _ = fs::write(&review_path, previous);
+                }
+                None => {
+                    let _ = fs::remove_file(&review_path);
                 }
             }
             return Err(error);
@@ -10086,6 +10339,28 @@ impl EditorModel {
         } else {
             None
         };
+        let review_path = dir.join(session::REVIEW_RELATIVE_PATH);
+        let loaded_review = if review_path.exists() {
+            if !review_path.is_file() {
+                return Err(lang::msg_session_review_invalid_path(
+                    lang,
+                    &review_path.display().to_string(),
+                ));
+            }
+            let review_text = fs::read_to_string(&review_path).map_err(|error| {
+                lang::msg_session_review_read_failed(
+                    lang,
+                    &review_path.display().to_string(),
+                    &error.to_string(),
+                )
+            })?;
+            Some(
+                session::ReviewStore::from_ogon_str(&review_text)
+                    .map_err(|error| error.localized(lang))?,
+            )
+        } else {
+            None
+        };
         // Manifest parsing/validation is transactional; location/story were already
         // validated above so no partial state is possible.
         self.load_from_path(&manifest_path)?;
@@ -10144,6 +10419,16 @@ impl EditorModel {
             self.animation.reset_default(self.lang);
             self.animation.set_project_dir(&self.project_dir);
         }
+        if let Some(review) = loaded_review {
+            self.session_panel.review = review;
+        } else {
+            self.session_panel.review = session::ReviewStore::new();
+        }
+        self.session_panel.selected_comment_id = None;
+        self.session_panel.comment_draft.clear();
+        self.session_panel.comment_edit_active = false;
+        self.session_panel.audit_scroll = 0;
+        self.session_panel.comment_scroll = 0;
         self.asset_browser.reset_for_project(&self.project_dir);
         match self
             .asset_browser

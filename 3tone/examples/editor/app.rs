@@ -2450,6 +2450,14 @@ struct SessionModalLayout {
     peer_rows: Vec<Rect>,
     leases_header: Option<Rect>,
     lease_rows: Vec<Rect>,
+    audit_header: Option<Rect>,
+    audit_rows: Vec<Rect>,
+    review_header: Option<Rect>,
+    review_rows: Vec<(usize, Rect)>,
+    review_input: Rect,
+    review_add: Rect,
+    review_resolve: Rect,
+    review_delete: Rect,
     message: Option<Rect>,
 }
 
@@ -2466,6 +2474,14 @@ fn empty_session_modal_layout() -> SessionModalLayout {
         peer_rows: Vec::new(),
         leases_header: None,
         lease_rows: Vec::new(),
+        audit_header: None,
+        audit_rows: Vec::new(),
+        review_header: None,
+        review_rows: Vec::new(),
+        review_input: empty_rect(),
+        review_add: empty_rect(),
+        review_resolve: empty_rect(),
+        review_delete: empty_rect(),
         message: None,
     }
 }
@@ -2475,12 +2491,12 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
     if !window.x.is_finite() || !window.y.is_finite() || window.x < 360.0 || window.y < 320.0 {
         return layout;
     }
-    let margin = if window.x >= 640.0 { 20.0 } else { 6.0 };
-    let width = (window.x * 0.82)
-        .clamp(480.0, 760.0)
+    let margin = if window.x >= 640.0 { 16.0 } else { 6.0 };
+    let width = (window.x * 0.90)
+        .clamp(560.0, 980.0)
         .min((window.x - margin * 2.0).max(0.0));
-    let height = (window.y * 0.84)
-        .clamp(420.0, 620.0)
+    let height = (window.y * 0.92)
+        .clamp(520.0, 760.0)
         .min((window.y - margin * 2.0).max(0.0));
     if width < 320.0 || height < 300.0 {
         return layout;
@@ -2494,7 +2510,7 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
     let top = rect.min.y + pad;
     let bottom = rect.max.y - pad;
     let inner_w = (right - left).max(0.0);
-    if inner_w < 280.0 || bottom - top < 380.0 {
+    if inner_w < 280.0 || bottom - top < 420.0 {
         return layout;
     }
     layout.rect = rect;
@@ -2505,11 +2521,11 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
         top + 28.0,
         rect,
     );
-    let line_h = 18.0;
-    let status_top = top + 34.0;
+    let line_h = 16.0;
+    let status_top = top + 32.0;
     let status_h = line_h * SM_STATUS_LINES as f32;
     layout.status = make_rect(left, status_top, right, status_top + status_h, rect);
-    let actions_y = status_top + status_h + 6.0;
+    let actions_y = status_top + status_h + 4.0;
     let gap = 6.0;
     let action_w = ((inner_w - gap * 3.0) / 4.0).max(0.0);
     for (index, slot) in layout.actions.iter_mut().enumerate() {
@@ -2518,22 +2534,22 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
             action_left,
             actions_y,
             action_left + action_w,
-            actions_y + 30.0,
+            actions_y + 28.0,
             rect,
         );
     }
-    let hosts_header_y = actions_y + 38.0;
+    let hosts_header_y = actions_y + 34.0;
     layout.hosts_header = Some(make_rect(
         left,
         hosts_header_y,
         right,
-        hosts_header_y + 22.0,
+        hosts_header_y + 20.0,
         rect,
     ));
-    let list_top = hosts_header_y + 24.0;
+    let list_top = hosts_header_y + 22.0;
 
     let mut bottom_cursor = bottom;
-    let message_h = 24.0;
+    let message_h = 22.0;
     if model.session_panel.message.is_some() {
         layout.message = Some(make_rect(
             left,
@@ -2542,25 +2558,120 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
             bottom_cursor,
             rect,
         ));
+        bottom_cursor -= message_h;
     }
-    bottom_cursor -= message_h;
-    let lease_line_h = 18.0;
-    let lease_block = 22.0 + SM_LEASE_ROWS as f32 * lease_line_h;
+
+    // Review section (bottom): input + buttons + rows + header.
+    let review_input_h = 22.0;
+    let review_btn_h = 22.0;
+    let review_row_h = 16.0;
+    let review_rows_n: usize = 2;
+    let review_header_h = 18.0;
+    let review_block = review_header_h
+        + review_rows_n as f32 * review_row_h
+        + 4.0
+        + review_input_h
+        + 4.0
+        + review_btn_h;
+    let review_top = (bottom_cursor - review_block).max(list_top);
+    layout.review_header = Some(make_rect(
+        left,
+        review_top,
+        right,
+        review_top + review_header_h,
+        rect,
+    ));
+    for row in 0..review_rows_n {
+        let row_top = review_top + review_header_h + row as f32 * review_row_h;
+        layout.review_rows.push((
+            row,
+            make_rect(left, row_top, right, row_top + review_row_h - 1.0, rect),
+        ));
+    }
+    let review_input_top = review_top + review_header_h + review_rows_n as f32 * review_row_h + 2.0;
+    let btn_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
+    layout.review_input = make_rect(
+        left,
+        review_input_top,
+        right,
+        review_input_top + review_input_h,
+        rect,
+    );
+    let review_btn_y = review_input_top + review_input_h + 2.0;
+    layout.review_add = make_rect(
+        left,
+        review_btn_y,
+        left + btn_w,
+        review_btn_y + review_btn_h,
+        rect,
+    );
+    layout.review_resolve = make_rect(
+        left + btn_w + gap,
+        review_btn_y,
+        left + btn_w * 2.0 + gap,
+        review_btn_y + review_btn_h,
+        rect,
+    );
+    layout.review_delete = make_rect(
+        left + (btn_w + gap) * 2.0,
+        review_btn_y,
+        left + (btn_w + gap) * 2.0 + btn_w,
+        review_btn_y + review_btn_h,
+        rect,
+    );
+    bottom_cursor = review_top - 2.0;
+
+    // Audit section.
+    let audit_row_h = 14.0;
+    let audit_rows_n: usize = 2;
+    let audit_header_h = 18.0;
+    let audit_block = audit_header_h + audit_rows_n as f32 * audit_row_h;
+    let audit_top = (bottom_cursor - audit_block).max(list_top);
+    layout.audit_header = Some(make_rect(
+        left,
+        audit_top,
+        right,
+        audit_top + audit_header_h,
+        rect,
+    ));
+    for row in 0..audit_rows_n {
+        let row_top = audit_top + audit_header_h + row as f32 * audit_row_h;
+        layout.audit_rows.push(make_rect(
+            left,
+            row_top,
+            right,
+            row_top + audit_row_h - 1.0,
+            rect,
+        ));
+    }
+    bottom_cursor = audit_top - 2.0;
+
+    // Leases.
+    let lease_line_h = 14.0;
+    let lease_rows_n: usize = SM_LEASE_ROWS.min(2);
+    let lease_block = 18.0 + lease_rows_n as f32 * lease_line_h;
     let leases_top = (bottom_cursor - lease_block).max(list_top);
-    layout.leases_header = Some(make_rect(left, leases_top, right, leases_top + 22.0, rect));
-    for row in 0..SM_LEASE_ROWS {
-        let row_top = leases_top + 22.0 + row as f32 * lease_line_h;
-        layout
-            .lease_rows
-            .push(make_rect(left, row_top, right, row_top + line_h, rect));
+    layout.leases_header = Some(make_rect(left, leases_top, right, leases_top + 18.0, rect));
+    for row in 0..lease_rows_n {
+        let row_top = leases_top + 18.0 + row as f32 * lease_line_h;
+        layout.lease_rows.push(make_rect(
+            left,
+            row_top,
+            right,
+            row_top + lease_line_h,
+            rect,
+        ));
     }
-    bottom_cursor = leases_top - 6.0;
-    let peer_row_h = 20.0;
-    let peer_block = 22.0 + SM_PEER_ROWS as f32 * peer_row_h;
+    bottom_cursor = leases_top - 2.0;
+
+    // Peers.
+    let peer_row_h = 16.0;
+    let peer_rows_n: usize = SM_PEER_ROWS.min(3);
+    let peer_block = 18.0 + peer_rows_n as f32 * peer_row_h;
     let peers_top = (bottom_cursor - peer_block).max(list_top);
-    layout.peers_header = Some(make_rect(left, peers_top, right, peers_top + 22.0, rect));
-    for row in 0..SM_PEER_ROWS {
-        let row_top = peers_top + 22.0 + row as f32 * peer_row_h;
+    layout.peers_header = Some(make_rect(left, peers_top, right, peers_top + 18.0, rect));
+    for row in 0..peer_rows_n {
+        let row_top = peers_top + 18.0 + row as f32 * peer_row_h;
         layout.peer_rows.push(make_rect(
             left,
             row_top,
@@ -2569,26 +2680,24 @@ fn layout_session_modal(window: Vec2, model: &EditorModel) -> SessionModalLayout
             rect,
         ));
     }
-    bottom_cursor = peers_top - 4.0;
+    bottom_cursor = peers_top - 2.0;
+
+    // Hosts list gets the remaining middle space.
     let list_bottom = bottom_cursor.max(list_top);
-    if list_bottom - list_top < 20.0 {
-        return layout;
-    }
-    layout.host_list = make_rect(left, list_top, right, list_bottom, rect);
-    let capacity = (((list_bottom - list_top - 2.0) / SM_ROW_HEIGHT)
-        .floor()
-        .max(0.0) as usize)
-        .min(SM_MAX_VISIBLE_ROWS);
-    if capacity == 0 {
-        return layout;
-    }
-    let hosts = model.session_panel_hosts();
-    for index in 0..capacity.min(hosts.len()) {
-        let row_top = list_top + index as f32 * SM_ROW_HEIGHT;
-        layout.host_rows.push((
-            index,
-            make_rect(left, row_top, right, row_top + SM_ROW_HEIGHT - 2.0, rect),
-        ));
+    layout.host_list = make_rect(left, list_top, right, list_bottom.max(list_top + 1.0), rect);
+    if list_bottom - list_top >= 20.0 {
+        let capacity = (((list_bottom - list_top - 2.0) / SM_ROW_HEIGHT)
+            .floor()
+            .max(0.0) as usize)
+            .min(SM_MAX_VISIBLE_ROWS);
+        let hosts = model.session_panel_hosts();
+        for index in 0..capacity.min(hosts.len()) {
+            let row_top = list_top + index as f32 * SM_ROW_HEIGHT;
+            layout.host_rows.push((
+                index,
+                make_rect(left, row_top, right, row_top + SM_ROW_HEIGHT - 2.0, rect),
+            ));
+        }
     }
     layout
 }
@@ -2888,6 +2997,219 @@ fn draw_session_modal(ctx: &mut FrameCtx<'_>) -> Result<(), String> {
                     )?;
                 }
             }
+        }
+
+        // Audit / history
+        if let Some(header) = layout.audit_header {
+            let fitted = fit_text_wide(s.session_audit_header, header.width(), 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                header.min.x + 2.0,
+                header.min.y + 1.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        let audit_lines = ctx.model.session_panel_audit_lines(lang);
+        if audit_lines.is_empty() {
+            if let Some(row) = layout.audit_rows.first() {
+                let fitted =
+                    fit_text_wide(s.session_audit_empty, (row.width() - 8.0).max(0.0), 10.0);
+                if !fitted.is_empty() {
+                    draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        &fitted,
+                        row.min.x + 4.0,
+                        row.min.y + 1.0,
+                        10.0,
+                        theme.colors.text_muted,
+                    )?;
+                }
+            }
+        } else {
+            let start = audit_lines.len().saturating_sub(layout.audit_rows.len());
+            for (row, rect) in layout.audit_rows.iter().enumerate() {
+                let Some(line) = audit_lines.get(start + row) else {
+                    continue;
+                };
+                let fitted = fit_text_wide(line, (rect.width() - 8.0).max(0.0), 10.0);
+                if fitted.is_empty() {
+                    continue;
+                }
+                draw_text(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &fitted,
+                    rect.min.x + 4.0,
+                    rect.min.y + 1.0,
+                    10.0,
+                    theme.colors.text,
+                )?;
+            }
+        }
+
+        // Review / comments
+        if let Some(header) = layout.review_header {
+            let fitted = fit_text_wide(s.session_review_header, header.width(), 10.0);
+            draw_text(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                &fitted,
+                header.min.x + 2.0,
+                header.min.y + 1.0,
+                10.0,
+                theme.colors.text_muted,
+            )?;
+        }
+        let comments = ctx.model.session_panel_review_comments().to_vec();
+        if comments.is_empty() {
+            if let Some((_, row)) = layout.review_rows.first() {
+                let fitted =
+                    fit_text_wide(s.session_review_empty, (row.width() - 8.0).max(0.0), 10.0);
+                if !fitted.is_empty() {
+                    draw_text(
+                        ctx.ui,
+                        ctx.text,
+                        ppp,
+                        &fitted,
+                        row.min.x + 4.0,
+                        row.min.y + 1.0,
+                        10.0,
+                        theme.colors.text_muted,
+                    )?;
+                }
+            }
+        } else {
+            let start = comments.len().saturating_sub(layout.review_rows.len());
+            for (row_index, (_, rect)) in layout.review_rows.iter().enumerate() {
+                let Some(comment) = comments.get(start + row_index) else {
+                    continue;
+                };
+                let selected = ctx.model.session_panel.selected_comment_id == Some(comment.id);
+                let status = if comment.resolved {
+                    s.session_review_resolved
+                } else {
+                    s.session_review_open
+                };
+                let label = format!(
+                    "#{} r{} {} [{}]: {}",
+                    comment.id, comment.revision, comment.author, status, comment.text
+                );
+                let (clicked, _) = ui_tinted_button(
+                    ctx.ui,
+                    ctx.text,
+                    ppp,
+                    &format!("session.review.{}", comment.id),
+                    *rect,
+                    &label,
+                    selected,
+                    theme.colors.accent.with_alpha(60),
+                    if selected {
+                        theme.colors.text
+                    } else {
+                        theme.colors.text_muted
+                    },
+                    10.0,
+                )?;
+                if clicked {
+                    ctx.model.session_panel_select_comment(comment.id);
+                }
+            }
+        }
+
+        // Review input
+        let input_rect = layout.review_input;
+        if input_rect.width() > 0.0 && input_rect.height() > 0.0 {
+            let active = ctx.model.session_panel.comment_edit_active;
+            let draft = if ctx.model.session_panel.comment_draft.is_empty() {
+                s.session_review_input.to_string()
+            } else {
+                ctx.model.session_panel.comment_draft.clone()
+            };
+            let (clicked, _) = ui_tinted_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                "session.review.input",
+                input_rect,
+                &draft,
+                active,
+                if active {
+                    theme.colors.surface
+                } else {
+                    theme.colors.surface_alt
+                },
+                if ctx.model.session_panel.comment_draft.is_empty() {
+                    theme.colors.text_muted
+                } else {
+                    theme.colors.text
+                },
+                10.0,
+            )?;
+            if clicked {
+                ctx.model.session_panel_set_comment_edit(!active);
+            }
+        }
+
+        let (add_clicked, _) = ui_button_feedback(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "session.review.add",
+            layout.review_add,
+            s.session_review_add,
+            true,
+            theme.colors.text,
+            10.0,
+        )?;
+        if add_clicked {
+            ctx.model.session_panel_add_review_comment();
+        }
+        let resolve_label = if ctx
+            .model
+            .session_panel
+            .selected_comment_id
+            .and_then(|id| ctx.model.session_panel.review.get(id))
+            .is_some_and(|c| c.resolved)
+        {
+            s.session_review_reopen
+        } else {
+            s.session_review_resolve
+        };
+        let (resolve_clicked, _) = ui_button_feedback(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "session.review.resolve",
+            layout.review_resolve,
+            resolve_label,
+            ctx.model.session_panel.selected_comment_id.is_some(),
+            theme.colors.text,
+            10.0,
+        )?;
+        if resolve_clicked {
+            ctx.model.session_panel_toggle_review_resolved();
+        }
+        let (delete_clicked, _) = ui_button_feedback(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            "session.review.delete",
+            layout.review_delete,
+            s.session_review_delete,
+            ctx.model.session_panel.selected_comment_id.is_some(),
+            theme.colors.text,
+            10.0,
+        )?;
+        if delete_clicked {
+            ctx.model.session_panel_delete_review_comment();
         }
 
         if let Some(rect) = layout.message {
