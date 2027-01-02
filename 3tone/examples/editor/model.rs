@@ -45,6 +45,7 @@ use threetone::ui_node_editor::{
 };
 use threetone::{Connection, Graph, Node, NodeId};
 
+use crate::anim_ui::AnimationWorkspaceState;
 use crate::assets_ui::AssetBrowserState;
 use crate::command_history::{
     CommandHistory, CommandMeta, CommandOutcome, EditorEdit, EditorEditKind, EditorHistory,
@@ -783,6 +784,8 @@ pub enum Panel {
     Story,
     /// GA-DCC mesh modeling workspace panel.
     Dcc,
+    /// Animation workspace panel (clips, tracks, keys, timeline).
+    Animation,
     /// Scene hierarchy / outliner list.
     Outliner,
     /// Combined timeline/log view for the bottom dock.
@@ -791,7 +794,7 @@ pub enum Panel {
 
 impl Panel {
     /// Panel order used by digit shortcuts 1..6, F6/F7 and the view menu.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Viewport,
         Self::NodeGraph,
         Self::Inspector,
@@ -802,6 +805,7 @@ impl Panel {
         Self::Rigging,
         Self::Story,
         Self::Dcc,
+        Self::Animation,
         Self::Outliner,
         Self::TimelineLog,
     ];
@@ -834,6 +838,7 @@ impl Panel {
             Self::Rigging => "editor.rigging",
             Self::Story => "editor.story",
             Self::Dcc => "editor.dcc",
+            Self::Animation => "editor.animation",
             Self::Outliner => "editor.outliner",
             Self::TimelineLog => "editor.timeline_log",
         }
@@ -854,6 +859,7 @@ impl Panel {
             Self::Rigging => s.panel_rigging,
             Self::Story => s.panel_story,
             Self::Dcc => s.panel_dcc,
+            Self::Animation => s.panel_animation,
             Self::Outliner => s.panel_outliner,
             Self::TimelineLog => s.panel_timeline_log,
         }
@@ -874,6 +880,7 @@ impl Panel {
             Self::Rigging => s.toggle_rigging,
             Self::Story => s.toggle_story,
             Self::Dcc => s.toggle_dcc,
+            Self::Animation => s.toggle_animation,
             Self::Outliner => s.toggle_outliner,
             Self::TimelineLog => s.toggle_timeline_log,
         }
@@ -887,6 +894,7 @@ impl Panel {
             Self::Location => Workspace::Location,
             Self::Rigging => Workspace::Rigging,
             Self::Dcc => Workspace::Model,
+            Self::Animation => Workspace::Animation,
             Self::Story
             | Self::Viewport
             | Self::Inspector
@@ -921,6 +929,8 @@ pub enum Workspace {
     Assets,
     /// Diagnostics workspace: Console + Profiler + diagnostic Inspector.
     Diagnostics,
+    /// Animation workspace: clips, tracks, keys, timeline and preview.
+    Animation,
 }
 
 /// Activity context addressed by the Workspace Manager.
@@ -940,6 +950,8 @@ pub enum WorkspaceContext {
     Assets,
     /// Diagnostics and profiling.
     Diagnostics,
+    /// Animation editing (clips, keys, timeline).
+    Animation,
 }
 
 /// Document domain shown by the Document Manager for a workspace.
@@ -959,6 +971,8 @@ pub enum DocumentKind {
     ContentLibrary,
     /// Diagnostics log/profile snapshots.
     Diagnostics,
+    /// Animation clip document.
+    AnimationClip,
 }
 
 impl DocumentKind {
@@ -973,6 +987,7 @@ impl DocumentKind {
             Self::DccMesh => "dcc_mesh",
             Self::ContentLibrary => "content_library",
             Self::Diagnostics => "diagnostics",
+            Self::AnimationClip => "animation_clip",
         }
     }
 }
@@ -992,6 +1007,8 @@ pub enum HostViewKind {
     AssetBrowser,
     /// Diagnostic console/profiler surface.
     DiagnosticView,
+    /// Animation timeline and preview.
+    AnimationTimeline,
 }
 
 /// Declarative descriptor for a workspace (extensible shell metadata).
@@ -1011,7 +1028,7 @@ pub struct WorkspaceDescriptor {
 
 impl Workspace {
     /// All workspaces in deterministic switcher order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::World,
         Self::Nodes,
         Self::Location,
@@ -1019,6 +1036,7 @@ impl Workspace {
         Self::Model,
         Self::Assets,
         Self::Diagnostics,
+        Self::Animation,
     ];
 
     /// Stable persisted workspace id.
@@ -1032,6 +1050,7 @@ impl Workspace {
             Self::Model => "dcc",
             Self::Assets => "assets",
             Self::Diagnostics => "diagnostics",
+            Self::Animation => "animation",
         }
     }
 
@@ -1047,6 +1066,7 @@ impl Workspace {
             "dcc" => Ok(Self::Model),
             "assets" => Ok(Self::Assets),
             "diagnostics" => Ok(Self::Diagnostics),
+            "animation" => Ok(Self::Animation),
             other => Err(lang::msg_unknown_workspace(lang, other)),
         }
     }
@@ -1063,6 +1083,7 @@ impl Workspace {
             Self::Model => s.ws_model,
             Self::Assets => s.ws_assets,
             Self::Diagnostics => s.ws_diagnostics,
+            Self::Animation => s.ws_animation,
         }
     }
 
@@ -1078,6 +1099,7 @@ impl Workspace {
             Self::Model => s.ws_tip_model,
             Self::Assets => s.ws_tip_assets,
             Self::Diagnostics => s.ws_tip_diagnostics,
+            Self::Animation => s.ws_tip_animation,
         }
     }
 
@@ -1134,6 +1156,13 @@ impl Workspace {
                 default_panel: Panel::Console,
                 bottom_tool_dock: false,
             },
+            Self::Animation => WorkspaceDescriptor {
+                context: WorkspaceContext::Animation,
+                document: DocumentKind::AnimationClip,
+                host_view: HostViewKind::AnimationTimeline,
+                default_panel: Panel::Animation,
+                bottom_tool_dock: false,
+            },
         }
     }
 
@@ -1166,6 +1195,7 @@ impl Workspace {
             Self::Model => 4,
             Self::Assets => 5,
             Self::Diagnostics => 6,
+            Self::Animation => 7,
         }
     }
 
@@ -1485,6 +1515,7 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
         let rigging = Panel::Rigging.id();
         let story = Panel::Story.id();
         let dcc = Panel::Dcc.id();
+        let animation = Panel::Animation.id();
         match workspace {
             Workspace::World => {
                 layout.open_panel(outliner)?;
@@ -1542,6 +1573,13 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
                 layout.split_leaf(console, SplitDir::Horizontal, 0.68, inspector)?;
                 layout.split_leaf(console, SplitDir::Vertical, 0.62, profiler)?;
                 layout.focus_panel(console)?;
+            }
+            Workspace::Animation => {
+                layout.open_panel(outliner)?;
+                layout.split_leaf(outliner, SplitDir::Vertical, 0.76, console)?;
+                layout.split_leaf(outliner, SplitDir::Horizontal, 0.18, animation)?;
+                layout.split_leaf(animation, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.focus_panel(animation)?;
             }
         }
         Ok(layout)
@@ -3024,11 +3062,11 @@ pub struct EditorModel {
     /// Active workbench workspace.
     pub workspace: Workspace,
     /// Stored full layout per workspace (indexed by [`Workspace`] order).
-    workspace_layouts: [DockLayout; 7],
+    workspace_layouts: [DockLayout; 8],
     /// Last fitted dock viewport size used to clamp layouts on resize.
     layout_viewport: [f32; 2],
     /// Per-workspace scene selection so switching workspaces preserves context.
-    workspace_selections: [SceneSelection; 7],
+    workspace_selections: [SceneSelection; 8],
     /// Whether the bottom tab strip is collapsed in the active workspace.
     pub bottom_collapsed: bool,
     /// Shared Outliner / Inspector / viewport-overlay scene selection.
@@ -3087,6 +3125,8 @@ pub struct EditorModel {
     pub story: StoryWorkspaceState,
     /// DCC mesh modeling workspace state (OGON `scenes/mesh.ga.dcc.ogon`).
     pub dcc: DccWorkspaceState,
+    /// Animation workspace state (OGON `scenes/animation.clip.ogon`).
+    pub animation: AnimationWorkspaceState,
     /// Asset browser / manifest state for the Assets workspace.
     pub asset_browser: AssetBrowserState,
     /// Active LAN location collaboration session, if any.
@@ -3160,7 +3200,7 @@ impl EditorModel {
             workspace: Workspace::World,
             workspace_layouts,
             layout_viewport: [1280.0, 748.0],
-            workspace_selections: [SceneSelection::None; 7],
+            workspace_selections: [SceneSelection::None; 8],
             bottom_collapsed: false,
             selection: SceneSelection::None,
             viewport_tool: ViewportTool::Select,
@@ -3193,6 +3233,7 @@ impl EditorModel {
             location: LocationState::new(location_path),
             story: StoryWorkspaceState::new(&project_dir),
             dcc: DccWorkspaceState::new(&project_dir),
+            animation: AnimationWorkspaceState::new(&project_dir),
             asset_browser: AssetBrowserState::new(&project_dir),
             session: None,
             session_panel: SessionPanelState::new(),
@@ -3321,7 +3362,8 @@ impl EditorModel {
             | Workspace::Rigging
             | Workspace::Model
             | Workspace::Assets
-            | Workspace::Diagnostics => {
+            | Workspace::Diagnostics
+            | Workspace::Animation => {
                 if let SceneSelection::LocationObject(index) = self.selection {
                     match self.location.scene() {
                         Some(scene) if index < scene.objects.len() => {
@@ -3893,6 +3935,46 @@ impl EditorModel {
                 }
                 if self.workspace == Workspace::World {
                     self.append_location_outliner_entries(lang, &mut entries);
+                }
+            }
+            Workspace::Animation => {
+                entries.push(OutlinerEntry {
+                    kind: OutlinerEntryKind::Group,
+                    label: s.anim_title.to_string(),
+                    detail: format!("{}: {}", s.anim_clip, self.animation.clip_name),
+                    depth: 0,
+                    selected: false,
+                    hidden: false,
+                    has_collider: false,
+                    has_material: false,
+                    can_toggle_visibility: false,
+                });
+                for (idx, track) in self.animation.tracks.iter().enumerate() {
+                    let selected = idx == self.animation.selected_track;
+                    entries.push(OutlinerEntry {
+                        kind: OutlinerEntryKind::Group,
+                        label: format!("#{} {} {}", idx, track.kind_label(lang), track.target()),
+                        detail: format!("{}: {}", s.anim_keys, track.key_count()),
+                        depth: 1,
+                        selected,
+                        hidden: false,
+                        has_collider: false,
+                        has_material: false,
+                        can_toggle_visibility: false,
+                    });
+                }
+                for (idx, event) in self.animation.events.iter().enumerate().take(12) {
+                    entries.push(OutlinerEntry {
+                        kind: OutlinerEntryKind::Group,
+                        label: format!("{} #{} {}", s.anim_events, idx, event.name),
+                        detail: format!("t={:.3}", event.time),
+                        depth: 1,
+                        selected: idx == self.animation.selected_event,
+                        hidden: false,
+                        has_collider: false,
+                        has_material: false,
+                        can_toggle_visibility: false,
+                    });
                 }
             }
             Workspace::Location => {
@@ -6995,7 +7077,7 @@ impl EditorModel {
     pub fn new_project(&mut self) {
         self.theme = ThemeMode::Dark;
         self.workspace_layouts = Workspace::ALL.map(default_workspace_layout);
-        self.workspace_selections = [SceneSelection::None; 7];
+        self.workspace_selections = [SceneSelection::None; 8];
         self.workspace = Workspace::World;
         self.bottom_collapsed = false;
         self.selection = SceneSelection::None;
@@ -7038,6 +7120,8 @@ impl EditorModel {
         self.story.set_project_dir(&self.project_dir);
         self.dcc.reset_default();
         self.dcc.set_project_dir(&self.project_dir);
+        self.animation.reset_default(self.lang);
+        self.animation.set_project_dir(&self.project_dir);
         self.asset_browser.reset_for_project(&self.project_dir);
         match self
             .asset_browser
@@ -9698,11 +9782,13 @@ impl EditorModel {
         let location_text = self.location_scene_ogon_text()?;
         let story_text = crate::story::serialize_story_ogon(&self.story.document)?;
         let dcc_text = crate::dcc::serialize_dcc_ogon(&self.dcc.document)?;
+        let anim_text = crate::anim_ui::serialize_animation_text(&self.animation)?;
         create_project_directories(dir, lang)?;
         let project_path = dir.join(PROJECT_MANIFEST_NAME);
         let location_path = dir.join(PROJECT_LOCATION_RELATIVE);
         let story_path = crate::story::story_path(dir);
         let dcc_path = crate::dcc::dcc_path(dir);
+        let anim_path = crate::anim_ui::animation_path(dir);
         let location_parent = location_path
             .parent()
             .ok_or_else(|| lang::msg_project_dir_invalid(lang, &dir.display().to_string()))?;
@@ -9716,10 +9802,13 @@ impl EditorModel {
         let previous_manifest = fs::read(&project_path).ok();
         let previous_story = fs::read(&story_path).ok();
         let previous_dcc = fs::read(&dcc_path).ok();
+        let previous_anim = fs::read(&anim_path).ok();
         // Save story atomically (independent OGON file in scripts/).
         crate::story::write_atomic(&story_path, &story_text)?;
         // Save DCC atomically (independent OGON file in scenes/).
         crate::dcc::write_atomic(&dcc_path, &dcc_text)?;
+        // Save animation atomically (independent OGON file in scenes/).
+        crate::anim_ui::write_atomic(&anim_path, &anim_text)?;
         self.save_to_path(&project_path)?;
         if let Err(error) =
             write_project_file_atomic(&location_path, &location_text).map_err(|error| {
@@ -9761,6 +9850,15 @@ impl EditorModel {
                 }
                 None => {
                     let _ = fs::remove_file(&dcc_path);
+                }
+            }
+            // restore animation best-effort
+            match previous_anim {
+                Some(previous) => {
+                    let _ = fs::write(&anim_path, previous);
+                }
+                None => {
+                    let _ = fs::remove_file(&anim_path);
                 }
             }
             return Err(error);
@@ -9927,6 +10025,26 @@ impl EditorModel {
         } else {
             None
         };
+        let anim_path = crate::anim_ui::animation_path(&dir);
+        let loaded_anim = if anim_path.exists() {
+            if !anim_path.is_file() {
+                return Err(format!(
+                    "Animation path is not a file: '{}'",
+                    anim_path.display()
+                ));
+            }
+            let anim_text = fs::read_to_string(&anim_path).map_err(|error| {
+                format!(
+                    "failed to read animation '{}': {error}",
+                    anim_path.display()
+                )
+            })?;
+            Some(crate::anim_ui::parse_animation_text(
+                &anim_text, &anim_path, self.lang,
+            )?)
+        } else {
+            None
+        };
         // Manifest parsing/validation is transactional; location/story were already
         // validated above so no partial state is possible.
         self.load_from_path(&manifest_path)?;
@@ -9973,6 +10091,17 @@ impl EditorModel {
         } else {
             self.dcc.reset_default();
             self.dcc.set_project_dir(&self.project_dir);
+        }
+        if let Some(animation) = loaded_anim {
+            self.animation = animation;
+            self.animation.path = crate::anim_ui::animation_path(&self.project_dir);
+            self.animation.dirty = false;
+            self.animation.last_error = None;
+            self.animation.last_status =
+                lang::msg_anim_loaded(self.lang, &self.animation.path.display().to_string());
+        } else {
+            self.animation.reset_default(self.lang);
+            self.animation.set_project_dir(&self.project_dir);
         }
         self.asset_browser.reset_for_project(&self.project_dir);
         match self
@@ -10606,7 +10735,7 @@ impl EditorModel {
         self.theme = loaded.theme;
         self.workspace = loaded.workspace;
         self.workspace_layouts = loaded.workspace_layouts;
-        self.workspace_selections = [SceneSelection::None; 7];
+        self.workspace_selections = [SceneSelection::None; 8];
         self.bottom_collapsed = loaded.bottom_collapsed;
         self.dock = loaded.dock;
         self.dock.set_style(dock_style(self.theme));
@@ -10705,7 +10834,7 @@ pub struct LoadedProject {
     /// Active workspace persisted in the project.
     pub workspace: Workspace,
     /// Full stored layout per workspace.
-    pub workspace_layouts: [DockLayout; 7],
+    pub workspace_layouts: [DockLayout; 8],
     /// Whether the bottom strip was collapsed when saved.
     pub bottom_collapsed: bool,
     /// Rebuilt node editor.
@@ -10854,7 +10983,11 @@ fn clamp_workspace_layout(layout: &mut DockLayout, workspace: Workspace, viewpor
     }
 
     match workspace {
-        Workspace::World | Workspace::Location | Workspace::Rigging | Workspace::Model => {
+        Workspace::World
+        | Workspace::Location
+        | Workspace::Rigging
+        | Workspace::Model
+        | Workspace::Animation => {
             let out_candidates: [&[bool]; 2] = [&SPLIT_OUT_WORLD, &SPLIT_ROOT];
             let second_candidates: [&[bool]; 2] = [&SPLIT_SECOND_WORLD, &SPLIT_SECOND_RIGHT];
             let Some((out_path, r_out)) =
@@ -11136,7 +11269,7 @@ struct ProjectOgonFields {
     workspace: Workspace,
     bottom_collapsed: bool,
     dock_layout: DockLayout,
-    workspace_layouts: [DockLayout; 7],
+    workspace_layouts: [DockLayout; 8],
     viewport: ViewportState,
 }
 
@@ -13893,7 +14026,7 @@ mod tests {
             HostViewKind,
             Panel,
             bool,
-        ); 7] = [
+        ); 8] = [
             (
                 Workspace::World,
                 WorkspaceContext::World,
@@ -13948,6 +14081,14 @@ mod tests {
                 DocumentKind::Diagnostics,
                 HostViewKind::DiagnosticView,
                 Panel::Console,
+                false,
+            ),
+            (
+                Workspace::Animation,
+                WorkspaceContext::Animation,
+                DocumentKind::AnimationClip,
+                HostViewKind::AnimationTimeline,
+                Panel::Animation,
                 false,
             ),
         ];
@@ -14163,6 +14304,57 @@ mod tests {
     }
 
     #[test]
+    fn animation_workspace_layout_switch_and_sizes() {
+        let mut model = model();
+        let viewport = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1280.0, 778.0)).unwrap();
+        assert!(model.switch_workspace(Workspace::Animation));
+        assert_eq!(model.workspace, Workspace::Animation);
+        assert!(model.dock.layout().is_open(Panel::Outliner.id()));
+        assert!(model.dock.layout().is_open(Panel::Animation.id()));
+        assert!(model.dock.layout().is_open(Panel::Inspector.id()));
+        assert!(model.dock.layout().is_open(Panel::Console.id()));
+        assert!(!model.dock.layout().is_open(Panel::Viewport.id()));
+        assert!(!model.dock.layout().is_open(Panel::NodeGraph.id()));
+        assert_eq!(model.dock.layout().focused(), Some(Panel::Animation.id()));
+
+        let placements = model.dock.layout().layout(viewport).unwrap();
+        let leaf_rect = |panel: Panel| -> Rect {
+            placements
+                .iter()
+                .find(|placement| {
+                    panel_from_id(placement.panel) == Some(panel)
+                        || placement.tabs.contains(&panel.id())
+                })
+                .map(|placement| placement.rect)
+                .unwrap()
+        };
+        let outliner = leaf_rect(Panel::Outliner);
+        let anim = leaf_rect(Panel::Animation);
+        let inspector = leaf_rect(Panel::Inspector);
+        let console = leaf_rect(Panel::Console);
+        assert!(anim.width() >= 1280.0 * 0.45);
+        assert!(outliner.max.x <= anim.min.x + 0.01);
+        assert!(anim.max.x <= inspector.min.x + 0.01);
+        assert!(anim.max.y <= console.min.y + 0.01);
+        assert!(viewport.contains_rect(anim));
+
+        let small = Rect::new(Vec2::new(0.0, 30.0), Vec2::new(1024.0, 618.0)).unwrap();
+        model.fit_layouts_for_viewport(small);
+        let placements_small = model.dock.layout().layout(small).unwrap();
+        let anim_small = placements_small
+            .iter()
+            .find(|placement| {
+                panel_from_id(placement.panel) == Some(Panel::Animation)
+                    || placement.tabs.contains(&Panel::Animation.id())
+            })
+            .map(|placement| placement.rect)
+            .unwrap();
+        assert!(small.contains_rect(anim_small));
+        assert!(anim_small.width() >= 1024.0 * 0.40);
+        assert!(model.dock.layout().validate().is_ok());
+    }
+
+    #[test]
     fn resize_clamps_all_workspace_layouts_to_viewport_minimums() {
         fn assert_positive_inside(layout: &DockLayout, viewport: Rect) {
             let placements = layout.layout(viewport).unwrap();
@@ -14283,6 +14475,24 @@ mod tests {
                     let console = leaf_rect(layout, small, Panel::Console);
                     assert!(outliner.width() >= 160.0, "outliner {}", outliner.width());
                     assert!(dcc.width() >= 400.0, "dcc {}", dcc.width());
+                    assert!(
+                        inspector.width() >= 200.0,
+                        "inspector {}",
+                        inspector.width()
+                    );
+                    assert!(console.height() >= 90.0, "console {}", console.height());
+                }
+                Workspace::Animation => {
+                    let outliner = leaf_rect(layout, small, Panel::Outliner);
+                    let animation = leaf_rect(layout, small, Panel::Animation);
+                    let inspector = leaf_rect(layout, small, Panel::Inspector);
+                    let console = leaf_rect(layout, small, Panel::Console);
+                    assert!(outliner.width() >= 160.0, "outliner {}", outliner.width());
+                    assert!(
+                        animation.width() >= 350.0,
+                        "animation {}",
+                        animation.width()
+                    );
                     assert!(
                         inspector.width() >= 200.0,
                         "inspector {}",

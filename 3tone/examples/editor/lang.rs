@@ -86,6 +86,7 @@ define_strings! {
     panel_rigging: ("Риггинг", "Rigging"),
     panel_story: ("Сюжет", "Story"),
     panel_dcc: ("DCC / Модель", "DCC / Model"),
+    panel_animation: ("Анимация", "Animation"),
     panel_outliner: ("Сцена", "Outliner"),
     panel_timeline_log: ("Таймлайн-Лог", "Timeline-Log"),
     panel_fallback: ("панель", "panel"),
@@ -99,6 +100,7 @@ define_strings! {
     toggle_rigging: ("Риг", "Rig"),
     toggle_story: ("Сюжет", "Story"),
     toggle_dcc: ("DCC", "DCC"),
+    toggle_animation: ("Аним", "Anim"),
     toggle_outliner: ("Сцена", "Scene"),
     toggle_timeline_log: ("Лог", "Log"),
     ws_world: ("Мир", "World"),
@@ -108,6 +110,7 @@ define_strings! {
     ws_model: ("Модель", "Model"),
     ws_assets: ("Ассеты", "Assets"),
     ws_diagnostics: ("Диагностика", "Diagnostics"),
+    ws_animation: ("Анимация", "Animation"),
     ws_tip_world: ("Сцена, иерархия и Transform", "Scene, hierarchy and transform"),
     ws_tip_nodes: ("Граф узлов и параметры", "Node graph and parameters"),
     ws_tip_location: ("NativeScene и окружение", "NativeScene and environment"),
@@ -115,6 +118,7 @@ define_strings! {
     ws_tip_model: ("GA-DCC: примитивы, меш-редактирование, экспорт", "GA-DCC: primitives, mesh editing, export"),
     ws_tip_assets: ("Браузер ресурсов и инспектор", "Asset browser and inspector"),
     ws_tip_diagnostics: ("Консоль, профайлер и ошибки", "Console, profiler and errors"),
+    ws_tip_animation: ("Клипы, треки, ключи и таймлайн", "Clips, tracks, keys and timeline"),
     tb_project: ("Проект", "Project"),
     tb_search: ("Поиск", "Search"),
     tb_commands: ("Команды", "Commands"),
@@ -436,6 +440,44 @@ define_strings! {
     dcc_no_mesh: ("меш не создан", "no mesh"),
     dcc_preview: ("Предпросмотр", "Preview"),
     dcc_ready: ("готово", "ready"),
+    anim_title: ("Анимация", "Animation"),
+    anim_clip: ("Клип", "Clip"),
+    anim_duration: ("Длительность", "Duration"),
+    anim_loop: ("Цикл", "Loop"),
+    anim_play: ("Играть", "Play"),
+    anim_pause: ("Пауза", "Pause"),
+    anim_stop: ("Стоп", "Stop"),
+    anim_add_track: ("+Дорожка", "+Track"),
+    anim_add_scalar: ("+Скаляр", "+Scalar"),
+    anim_remove_track: ("-Дорожка", "-Track"),
+    anim_add_key: ("+Ключ", "+Key"),
+    anim_remove_key: ("-Ключ", "-Key"),
+    anim_add_event: ("+Событие", "+Event"),
+    anim_remove_event: ("-Событие", "-Event"),
+    anim_save: ("Сохранить", "Save"),
+    anim_load: ("Загрузить", "Load"),
+    anim_tracks: ("Дорожки", "Tracks"),
+    anim_keys: ("Ключи", "Keys"),
+    anim_events: ("События", "Events"),
+    anim_timeline: ("Таймлайн", "Timeline"),
+    anim_preview: ("Предпросмотр", "Preview"),
+    anim_track_motor: ("мотор", "motor"),
+    anim_track_scalar: ("скаляр", "scalar"),
+    anim_speed: ("Скорость", "Speed"),
+    anim_playhead: ("Время", "Time"),
+    anim_status_ready: ("Анимация готова", "Animation ready"),
+    anim_status_new_default: ("Файл анимации не найден, создан новый клип", "Animation file not found, created a new clip"),
+    anim_status_track_added: ("Дорожка добавлена", "Track added"),
+    anim_status_track_removed: ("Дорожка удалена", "Track removed"),
+    anim_status_key_added: ("Ключ добавлен", "Key added"),
+    anim_status_key_removed: ("Ключ удалён", "Key removed"),
+    anim_status_event_added: ("Событие добавлено", "Event added"),
+    anim_status_event_removed: ("Событие удалено", "Event removed"),
+    anim_err_no_track: ("Нет выбранной дорожки", "No track selected"),
+    anim_err_no_key: ("Нет выбранного ключа", "No key selected"),
+    anim_err_no_event: ("Событие не выбрано", "No event selected"),
+    anim_err_duplicate_key_time: ("Ключ в это время уже существует", "A key at this time already exists"),
+    anim_err_last_key: ("Нельзя удалить последний ключ", "Cannot remove the last key"),
     dcc_primitive_box: ("Куб", "Box"),
     dcc_primitive_plane: ("Плоскость", "Plane"),
     dcc_primitive_cylinder: ("Цилиндр", "Cylinder"),
@@ -1050,6 +1092,35 @@ msg_fn!(msg_dcc_no_selection(lang, what: &str) => {
     ru: "DCC: нет подходящего выделения для {}",
     en: "DCC: no suitable selection for {}"
 });
+msg_fn!(msg_anim_limit_tracks(lang, max: usize) => {
+    ru: "Слишком много дорожек (макс. {})",
+    en: "Too many tracks (max {})",
+});
+msg_fn!(msg_anim_limit_keys(lang, max: usize) => {
+    ru: "Слишком много ключей (макс. {})",
+    en: "Too many keys (max {})",
+});
+msg_fn!(msg_anim_limit_events(lang, max: usize) => {
+    ru: "Слишком много событий (макс. {})",
+    en: "Too many events (max {})",
+});
+msg_fn!(msg_anim_saved(lang, path: &str) => {
+    ru: "Анимация сохранена: {}",
+    en: "Animation saved: {}",
+});
+msg_fn!(msg_anim_loaded(lang, path: &str) => {
+    ru: "Анимация загружена: {}",
+    en: "Animation loaded: {}",
+});
+msg_fn!(msg_anim_save_failed(lang, path: &str, error: &str) => {
+    ru: "Не удалось сохранить анимацию '{}': {}",
+    en: "Failed to save animation '{}': {}",
+});
+msg_fn!(msg_anim_load_failed(lang, path: &str, error: &str) => {
+    ru: "Не удалось загрузить анимацию '{}': {}",
+    en: "Failed to load animation '{}': {}",
+});
+
 msg_fn!(msg_added_node(lang, id: u64, title: &str) => {
     ru: "добавлен узел #{} '{}'",
     en: "added node #{} '{}'"

@@ -133,7 +133,10 @@ pub mod platform_x11;
 /// Plugin registry and lifecycle hooks for registering engine extensions.
 pub mod plugin;
 pub mod profile;
+/// Ragdoll / articulated-chain builder on top of the deterministic physics world.
+pub mod ragdoll;
 pub mod render;
+pub mod replay;
 pub mod resource;
 pub mod runtime;
 /// Scenario document model (chapters/scenes/objectives/dialogues/variables) for writers.

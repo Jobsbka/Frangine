@@ -1,4 +1,4 @@
-//! Typed named material parameters and texture slots with strict JSON persistence.
+//! Typed named material parameters and texture slots with strict JSON and OGON persistence.
 //!
 //! A [`MaterialDesc`] is a typed, frontend-facing description of material inputs that can be
 //! validated against the reflection produced by [`crate::shader::ShaderProgram::reflect`].
@@ -23,6 +23,7 @@
 //!   ASCII letters, digits, `_`, `.`, and `-`.
 //! * At most [`MAX_PARAMETERS`] parameters and [`MAX_TEXTURES`] textures may be stored.
 //! * JSON payloads larger than [`MAX_JSON_BYTES`] are rejected before parsing.
+//! * OGON payloads larger than [`MAX_OGON_BYTES`] are rejected before parsing or returned.
 //! * All floating-point components must be finite; `NaN` and infinities are rejected with
 //!   [`MaterialError::NonFinite`].
 //! * Mutations validate all inputs before changing maps, so a rejected mutation leaves the
@@ -60,6 +61,32 @@
 //! duplicate keys, wrong types, wrong array lengths, invalid identifiers or slots, non-finite
 //! numbers, and exceeded limits are rejected without constructing a partial material.
 //!
+//! # OGON schema 1
+//!
+//! [`MaterialDesc::to_ogon_document`] and [`MaterialDesc::to_ogon_string`] produce a strict OGON
+//! v1 document whose metadata is `#!ogon version 1.0`, `#!format "3tone.material"`, and
+//! `#!schema "1"`. The graph contains exactly one `@Material material (...)` node with exactly
+//! three attributes: `name`, `parameters`, and `textures`:
+//!
+//! ```text
+//! #!ogon version 1.0
+//! #!format "3tone.material"
+//! #!schema "1"
+//! @Material material (name="wood", parameters={u_albedo={type="vec4", value=[1.0, 0.5, 0.25, 1.0]}}, textures={u_texture="checker"})
+//! ```
+//!
+//! Parameter entries are objects with exactly `type` and `value`. Values keep their OGON type:
+//! floats and float vectors/matrices are `OgonValue::Float` (never `Int`), `int` is
+//! `OgonValue::Int`, and `bool` is `OgonValue::Bool`; reading enforces the same distinction.
+//! Objects are serialized in sorted key order by the OGON serializer, so canonical output is
+//! deterministic and byte-identical across repeated serializations.
+//!
+//! [`MaterialDesc::from_ogon_document`] and [`MaterialDesc::from_ogon_str`] reject JSON input,
+//! `@include` directives, wrong metadata (`format`, `schema`), extra metadata keys, extra nodes,
+//! tags, schemas, edges, data/table/template blocks, unknown or missing fields, duplicate keys
+//! (surfaced by the OGON parser), invalid identifiers or texture slots, non-finite or out-of-range
+//! numbers, and exceeded limits without constructing a partial material.
+//!
 //! # Installation plan
 //!
 //! [`resolve_material_bindings`] turns a validated [`MaterialDesc`] into a deterministic
@@ -71,10 +98,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::json::{self, JsonError, Value as JsonValue};
+use crate::ogon::{OgonDocument, OgonError, OgonMetadata, OgonNode, OgonValue, OGON_VERSION};
 use crate::shader::{ShaderReflection, ShaderUniformKind};
 
 /// Version of the material JSON schema written by [`MaterialDesc::to_json`].
 pub const MATERIAL_SCHEMA: u64 = 1;
+
+/// Canonical OGON format identifier written by [`MaterialDesc::to_ogon_document`].
+pub const MATERIAL_OGON_FORMAT: &str = "3tone.material";
+
+/// Canonical OGON schema version written by [`MaterialDesc::to_ogon_document`].
+pub const MATERIAL_OGON_SCHEMA: &str = "1";
 
 /// Maximum UTF-8 byte length of material names, uniform identifiers, and texture slots.
 pub const MAX_NAME_LEN: usize = 256;
@@ -88,7 +122,15 @@ pub const MAX_TEXTURES: usize = 64;
 /// Maximum accepted JSON payload size for [`MaterialDesc::from_json_str`].
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 
-/// Typed errors produced by material construction, validation, and JSON persistence.
+/// Maximum accepted OGON source and serialized output size in bytes.
+pub const MAX_OGON_BYTES: usize = 1024 * 1024;
+
+const OGON_NODE_TYPE: &str = "Material";
+const OGON_NODE_ID: &str = "material";
+const OGON_ROOT_KEYS: [&str; 3] = ["name", "parameters", "textures"];
+const OGON_PARAMETER_KEYS: [&str; 2] = ["type", "value"];
+
+/// Typed errors produced by material construction, validation, and JSON/OGON persistence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaterialError {
     /// A floating-point component is `NaN` or infinite.
@@ -146,6 +188,23 @@ pub enum MaterialError {
     NumericOverflow,
     /// The shared JSON parser or writer rejected the document.
     Json(JsonError),
+    /// The OGON document violates the material schema-1 structure or value constraints.
+    InvalidOgon(String),
+    /// The OGON metadata `format` is not [`MATERIAL_OGON_FORMAT`].
+    UnsupportedOgonFormat(String),
+    /// The OGON metadata `schema` is not [`MATERIAL_OGON_SCHEMA`].
+    UnsupportedOgonSchema(String),
+    /// JSON input was supplied to an OGON-only entry point.
+    JsonNotAllowed,
+    /// A material OGON source or serialized output exceeds [`MAX_OGON_BYTES`].
+    OgonTooLarge {
+        /// Observed payload size in bytes.
+        size: usize,
+        /// Configured byte limit.
+        limit: usize,
+    },
+    /// The shared OGON parser, writer, or document model rejected the document.
+    Ogon(OgonError),
 }
 
 impl fmt::Display for MaterialError {
@@ -193,6 +252,21 @@ impl fmt::Display for MaterialError {
             }
             Self::NumericOverflow => f.write_str("material numeric value is out of range"),
             Self::Json(error) => write!(f, "material JSON error: {error}"),
+            Self::InvalidOgon(message) => write!(f, "invalid material OGON: {message}"),
+            Self::UnsupportedOgonFormat(format) => {
+                write!(f, "unsupported material OGON format '{format}'")
+            }
+            Self::UnsupportedOgonSchema(schema) => {
+                write!(f, "unsupported material OGON schema '{schema}'")
+            }
+            Self::JsonNotAllowed => f.write_str("JSON is not accepted by the material OGON codec"),
+            Self::OgonTooLarge { size, limit } => {
+                write!(
+                    f,
+                    "material OGON payload of {size} bytes exceeds the {limit}-byte limit"
+                )
+            }
+            Self::Ogon(error) => write!(f, "material OGON error: {error}"),
         }
     }
 }
@@ -201,6 +275,7 @@ impl std::error::Error for MaterialError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Json(error) => Some(error),
+            Self::Ogon(error) => Some(error),
             _ => None,
         }
     }
@@ -209,6 +284,12 @@ impl std::error::Error for MaterialError {
 impl From<JsonError> for MaterialError {
     fn from(error: JsonError) -> Self {
         Self::Json(error)
+    }
+}
+
+impl From<OgonError> for MaterialError {
+    fn from(error: OgonError) -> Self {
+        Self::Ogon(error)
     }
 }
 
@@ -314,7 +395,7 @@ impl MaterialValue {
         }
     }
 
-    fn json_type_name(&self) -> &'static str {
+    fn type_name(&self) -> &'static str {
         self.kind().glsl_name()
     }
 }
@@ -527,7 +608,7 @@ impl MaterialDesc {
         let mut parameters = Vec::with_capacity(self.parameters.len());
         for (name, value) in &self.parameters {
             let mut entry = JsonValue::object();
-            entry.insert("type", JsonValue::string(value.json_type_name()))?;
+            entry.insert("type", JsonValue::string(value.type_name()))?;
             entry.insert("value", value_to_json(value)?)?;
             parameters.push((name.clone(), entry));
         }
@@ -612,6 +693,198 @@ impl MaterialDesc {
         }
         let value = json::parse(text).map_err(MaterialError::from)?;
         Self::from_json(&value)
+    }
+
+    /// Serialize to a canonical schema-1 OGON [`OgonDocument`].
+    ///
+    /// The document has `#!ogon version 1.0`, `#!format "3tone.material"`,
+    /// `#!schema "1"`, and exactly one `@Material material` node with `name`,
+    /// `parameters`, and `textures` attributes. Invalid in-memory state (for
+    /// example a non-finite value or exceeded limit) is rejected before any
+    /// document is produced.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, MaterialError> {
+        self.validate()?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), MATERIAL_OGON_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), MATERIAL_OGON_SCHEMA.to_owned());
+        let metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+
+        let mut node = OgonNode::new(OGON_NODE_TYPE, OGON_NODE_ID);
+        node.attributes
+            .insert("name".to_owned(), OgonValue::String(self.name.clone()));
+        let mut parameters = BTreeMap::new();
+        for (name, value) in &self.parameters {
+            let mut entry = BTreeMap::new();
+            entry.insert(
+                "type".to_owned(),
+                OgonValue::String(value.type_name().to_owned()),
+            );
+            entry.insert("value".to_owned(), value_to_ogon(value)?);
+            parameters.insert(name.clone(), OgonValue::Object(entry));
+        }
+        node.attributes
+            .insert("parameters".to_owned(), OgonValue::Object(parameters));
+        let mut textures = BTreeMap::new();
+        for (sampler, slot) in &self.textures {
+            textures.insert(sampler.clone(), OgonValue::String(slot.clone()));
+        }
+        node.attributes
+            .insert("textures".to_owned(), OgonValue::Object(textures));
+
+        let mut document = OgonDocument::new();
+        document.metadata = metadata;
+        document.graph.add_node(node).map_err(MaterialError::Ogon)?;
+        Ok(document)
+    }
+
+    /// Parse a strict schema-1 OGON [`OgonDocument`] into a new material.
+    ///
+    /// Metadata, node shape, attribute keys, parameter and texture entries are
+    /// all validated; unknown or missing fields, extra graph content, invalid
+    /// identifiers/slots, non-finite or out-of-range values, and exceeded
+    /// limits are rejected without returning a partial material.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, MaterialError> {
+        validate_ogon_metadata(&document.metadata)?;
+        if !document.schemas.is_empty() {
+            return Err(invalid_ogon(
+                "material OGON document must not contain schemas",
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(invalid_ogon(
+                "material OGON document must not contain edges",
+            ));
+        }
+        if !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(invalid_ogon(
+                "material OGON document must not contain data/table/template blocks",
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(invalid_ogon(format!(
+                "material OGON document must contain exactly one node, got {}",
+                document.graph.nodes.len()
+            )));
+        }
+        let Some(node) = document.graph.nodes.first() else {
+            return Err(invalid_ogon(
+                "material OGON document must contain exactly one node",
+            ));
+        };
+        if node.type_name != OGON_NODE_TYPE {
+            return Err(invalid_ogon(format!(
+                "material OGON node type must be {OGON_NODE_TYPE:?}, got {:?}",
+                node.type_name
+            )));
+        }
+        if node.id != OGON_NODE_ID {
+            return Err(invalid_ogon(format!(
+                "material OGON node id must be {OGON_NODE_ID:?}, got {:?}",
+                node.id
+            )));
+        }
+        if !node.tags.is_empty() {
+            return Err(invalid_ogon("material OGON node must not have tags"));
+        }
+        check_ogon_object_keys(&node.attributes, &OGON_ROOT_KEYS, "material node")?;
+
+        let name_value = node
+            .attributes
+            .get("name")
+            .ok_or_else(|| invalid_ogon("material node is missing 'name'"))?;
+        let name = name_value
+            .as_str()
+            .ok_or_else(|| invalid_ogon("material 'name' must be a string"))?;
+        let mut material = Self::new(name)?;
+
+        let parameters_value = node
+            .attributes
+            .get("parameters")
+            .ok_or_else(|| invalid_ogon("material node is missing 'parameters'"))?;
+        let parameter_entries = parameters_value
+            .as_object()
+            .ok_or_else(|| invalid_ogon("material 'parameters' must be an object"))?;
+        if parameter_entries.len() > MAX_PARAMETERS {
+            return Err(MaterialError::TooManyParameters {
+                count: parameter_entries.len(),
+                limit: MAX_PARAMETERS,
+            });
+        }
+        for (parameter_name, entry) in parameter_entries {
+            validate_identifier(parameter_name)?;
+            let parsed = value_from_ogon(entry, parameter_name)?;
+            material.set_value(parameter_name.clone(), parsed)?;
+        }
+
+        let textures_value = node
+            .attributes
+            .get("textures")
+            .ok_or_else(|| invalid_ogon("material node is missing 'textures'"))?;
+        let texture_entries = textures_value
+            .as_object()
+            .ok_or_else(|| invalid_ogon("material 'textures' must be an object"))?;
+        if texture_entries.len() > MAX_TEXTURES {
+            return Err(MaterialError::TooManyTextures {
+                count: texture_entries.len(),
+                limit: MAX_TEXTURES,
+            });
+        }
+        for (sampler, slot_value) in texture_entries {
+            validate_identifier(sampler)?;
+            let slot = slot_value.as_str().ok_or_else(|| {
+                invalid_ogon(format!("texture slot for '{sampler}' must be a string"))
+            })?;
+            material.set_texture(sampler.clone(), slot)?;
+        }
+
+        material.validate()?;
+        Ok(material)
+    }
+
+    /// Serialize to a canonical deterministic schema-1 OGON string.
+    ///
+    /// The serialized text size is checked against [`MAX_OGON_BYTES`].
+    pub fn to_ogon_string(&self) -> Result<String, MaterialError> {
+        let document = self.to_ogon_document()?;
+        let text = document.to_ogon().map_err(MaterialError::Ogon)?;
+        if text.len() > MAX_OGON_BYTES {
+            return Err(MaterialError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON string into a new material.
+    ///
+    /// JSON input, empty input, oversized input, `@include`, malformed OGON
+    /// and any implicit `MaterialDesc` violations are rejected with typed
+    /// errors. `@include` is rejected by the default OGON parse options.
+    pub fn from_ogon_str(text: &str) -> Result<Self, MaterialError> {
+        if text.len() > MAX_OGON_BYTES {
+            return Err(MaterialError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_ogon("material OGON is empty"));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(MaterialError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(MaterialError::Ogon)?;
+        Self::from_ogon_document(&document)
     }
 }
 
@@ -898,6 +1171,180 @@ fn parse_i32(value: &JsonValue, name: &str) -> Result<i32, MaterialError> {
         return Err(MaterialError::NumericOverflow);
     }
     Ok(*number as i32)
+}
+
+fn invalid_ogon(message: impl Into<String>) -> MaterialError {
+    MaterialError::InvalidOgon(message.into())
+}
+
+fn validate_ogon_metadata(metadata: &OgonMetadata) -> Result<(), MaterialError> {
+    if metadata.version.as_deref() != Some(OGON_VERSION) {
+        return Err(invalid_ogon(format!(
+            "material OGON metadata must declare version {OGON_VERSION:?}"
+        )));
+    }
+    if metadata.author.is_some() || metadata.description.is_some() {
+        return Err(invalid_ogon(
+            "material OGON must not use author/description metadata",
+        ));
+    }
+    let Some(format) = metadata.custom.get("format") else {
+        return Err(invalid_ogon("material OGON metadata is missing 'format'"));
+    };
+    if format != MATERIAL_OGON_FORMAT {
+        return Err(MaterialError::UnsupportedOgonFormat(format.clone()));
+    }
+    let Some(schema) = metadata.custom.get("schema") else {
+        return Err(invalid_ogon("material OGON metadata is missing 'schema'"));
+    };
+    if schema != MATERIAL_OGON_SCHEMA {
+        return Err(MaterialError::UnsupportedOgonSchema(schema.clone()));
+    }
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(invalid_ogon(format!(
+                "unknown material OGON metadata key '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_ogon_object_keys(
+    object: &BTreeMap<String, OgonValue>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), MaterialError> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(invalid_ogon(format!("unknown field '{key}' in {context}")));
+        }
+    }
+    for key in allowed {
+        if !object.contains_key(*key) {
+            return Err(invalid_ogon(format!("missing field '{key}' in {context}")));
+        }
+    }
+    Ok(())
+}
+
+fn value_to_ogon(value: &MaterialValue) -> Result<OgonValue, MaterialError> {
+    value.validate()?;
+    Ok(match value {
+        MaterialValue::Float(component) => OgonValue::Float(f64::from(*component)),
+        MaterialValue::Vec2(components) => f32_array_to_ogon(components),
+        MaterialValue::Vec3(components) => f32_array_to_ogon(components),
+        MaterialValue::Vec4(components) => f32_array_to_ogon(components),
+        MaterialValue::Int(component) => OgonValue::Int(i64::from(*component)),
+        MaterialValue::Bool(component) => OgonValue::Bool(*component),
+        MaterialValue::Mat3(components) => f32_array_to_ogon(components),
+        MaterialValue::Mat4(components) => f32_array_to_ogon(components),
+    })
+}
+
+fn f32_array_to_ogon(components: &[f32]) -> OgonValue {
+    OgonValue::Array(
+        components
+            .iter()
+            .map(|component| OgonValue::Float(f64::from(*component)))
+            .collect(),
+    )
+}
+
+fn value_from_ogon(entry: &OgonValue, name: &str) -> Result<MaterialValue, MaterialError> {
+    let object = entry
+        .as_object()
+        .ok_or_else(|| invalid_ogon(format!("parameter '{name}' must be an object")))?;
+    check_ogon_object_keys(object, &OGON_PARAMETER_KEYS, "material parameter")?;
+    let Some(type_value) = object.get("type") else {
+        return Err(invalid_ogon(format!(
+            "parameter '{name}' is missing 'type'"
+        )));
+    };
+    let Some(type_name) = type_value.as_str() else {
+        return Err(invalid_ogon(format!(
+            "'type' for parameter '{name}' must be a string"
+        )));
+    };
+    let Some(raw) = object.get("value") else {
+        return Err(invalid_ogon(format!(
+            "parameter '{name}' is missing 'value'"
+        )));
+    };
+    match type_name {
+        "float" => MaterialValue::float(parse_ogon_f32(raw, name)?),
+        "vec2" => MaterialValue::vec2(parse_ogon_f32_array::<2>(raw, name)?),
+        "vec3" => MaterialValue::vec3(parse_ogon_f32_array::<3>(raw, name)?),
+        "vec4" => MaterialValue::vec4(parse_ogon_f32_array::<4>(raw, name)?),
+        "int" => Ok(MaterialValue::int(parse_ogon_i32(raw, name)?)),
+        "bool" => match raw {
+            OgonValue::Bool(flag) => Ok(MaterialValue::boolean(*flag)),
+            other => Err(invalid_ogon(format!(
+                "parameter '{name}' value must be a bool, found {}",
+                other.type_name()
+            ))),
+        },
+        "mat3" => MaterialValue::mat3(parse_ogon_f32_array::<9>(raw, name)?),
+        "mat4" => MaterialValue::mat4(parse_ogon_f32_array::<16>(raw, name)?),
+        other => Err(invalid_ogon(format!(
+            "unknown type '{other}' for parameter '{name}'"
+        ))),
+    }
+}
+
+fn parse_ogon_f32(value: &OgonValue, name: &str) -> Result<f32, MaterialError> {
+    let OgonValue::Float(number) = value else {
+        return Err(invalid_ogon(format!(
+            "parameter '{name}' value must be a float, found {}",
+            value.type_name()
+        )));
+    };
+    if !number.is_finite() {
+        return Err(MaterialError::NonFinite);
+    }
+    let converted = *number as f32;
+    if !converted.is_finite() {
+        return Err(MaterialError::NumericOverflow);
+    }
+    Ok(converted)
+}
+
+fn parse_ogon_f32_array<const N: usize>(
+    value: &OgonValue,
+    name: &str,
+) -> Result<[f32; N], MaterialError> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| invalid_ogon(format!("parameter '{name}' value must be an array")))?;
+    if array.len() != N {
+        return Err(invalid_ogon(format!(
+            "parameter '{name}' value must contain {N} floats, found {}",
+            array.len()
+        )));
+    }
+    let mut result = [0.0_f32; N];
+    for (index, item) in array.iter().enumerate() {
+        let Some(slot) = result.get_mut(index) else {
+            return Err(invalid_ogon(format!(
+                "parameter '{name}' array length mismatch"
+            )));
+        };
+        *slot = parse_ogon_f32(item, name)?;
+    }
+    Ok(result)
+}
+
+fn parse_ogon_i32(value: &OgonValue, name: &str) -> Result<i32, MaterialError> {
+    let OgonValue::Int(number) = value else {
+        return Err(invalid_ogon(format!(
+            "parameter '{name}' value must be an integer, found {}",
+            value.type_name()
+        )));
+    };
+    if *number < i64::from(i32::MIN) || *number > i64::from(i32::MAX) {
+        return Err(MaterialError::NumericOverflow);
+    }
+    i32::try_from(*number).map_err(|_| MaterialError::NumericOverflow)
 }
 
 /// Uniform name of the PBR base color (`vec4`, RGBA in `[0, 1]`).
@@ -3298,6 +3745,786 @@ void main() {
         };
         if let Some((_, value)) = entries.iter_mut().find(|(existing, _)| existing == key) {
             *value = replacement;
+        }
+    }
+
+    fn minimal_ogon_source(name_literal: &str, parameters: &str, textures: &str) -> String {
+        format!(
+            "#!ogon version 1.0\n#!format \"3tone.material\"\n#!schema \"1\"\n@Material material (name={name_literal}, parameters={{{parameters}}}, textures={{{textures}}})\n"
+        )
+    }
+
+    fn fresh_ogon_document(name: &str) -> OgonDocument {
+        MaterialDesc::new(name).unwrap().to_ogon_document().unwrap()
+    }
+
+    fn material_node_mut(document: &mut OgonDocument) -> &mut OgonNode {
+        document.graph.nodes.first_mut().unwrap()
+    }
+
+    fn parameter_entry_mut<'a>(
+        document: &'a mut OgonDocument,
+        name: &str,
+    ) -> &'a mut BTreeMap<String, OgonValue> {
+        let node = document.graph.nodes.first_mut().unwrap();
+        let Some(OgonValue::Object(parameters)) = node.attributes.get_mut("parameters") else {
+            panic!("missing parameters object");
+        };
+        let Some(OgonValue::Object(entry)) = parameters.get_mut(name) else {
+            panic!("missing parameter entry {name}");
+        };
+        entry
+    }
+
+    fn assert_float_bits(actual: f32, expected: f32) {
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    fn assert_slice_bits(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (left, right)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                left.to_bits(),
+                right.to_bits(),
+                "component {index}: expected {right:?}, got {left:?}"
+            );
+        }
+    }
+
+    fn assert_value_bits(actual: &MaterialValue, expected: &MaterialValue) {
+        match (actual, expected) {
+            (MaterialValue::Float(left), MaterialValue::Float(right)) => {
+                assert_float_bits(*left, *right);
+            }
+            (MaterialValue::Vec2(left), MaterialValue::Vec2(right)) => {
+                assert_slice_bits(left, right);
+            }
+            (MaterialValue::Vec3(left), MaterialValue::Vec3(right)) => {
+                assert_slice_bits(left, right);
+            }
+            (MaterialValue::Vec4(left), MaterialValue::Vec4(right)) => {
+                assert_slice_bits(left, right);
+            }
+            (MaterialValue::Mat3(left), MaterialValue::Mat3(right)) => {
+                assert_slice_bits(left, right);
+            }
+            (MaterialValue::Mat4(left), MaterialValue::Mat4(right)) => {
+                assert_slice_bits(left, right);
+            }
+            (MaterialValue::Int(left), MaterialValue::Int(right)) => assert_eq!(left, right),
+            (MaterialValue::Bool(left), MaterialValue::Bool(right)) => assert_eq!(left, right),
+            (left, right) => panic!("value kind mismatch: {left:?} vs {right:?}"),
+        }
+    }
+
+    #[test]
+    fn ogon_round_trips_all_types_parameters_and_textures() {
+        let material = full_material();
+        let text = material.to_ogon_string().unwrap();
+        assert_eq!(text, material.to_ogon_string().unwrap());
+        assert_eq!(text, full_material().to_ogon_string().unwrap());
+        assert!(text.starts_with(
+            "#!ogon version 1.0\n#!format \"3tone.material\"\n#!schema \"1\"\n@Material material ("
+        ));
+        assert!(text.ends_with(")\n"));
+
+        let restored = MaterialDesc::from_ogon_str(&text).unwrap();
+        assert_eq!(restored, material);
+        assert_eq!(restored.to_ogon_string().unwrap(), text);
+
+        let document = material.to_ogon_document().unwrap();
+        assert_eq!(
+            MaterialDesc::from_ogon_document(&document).unwrap(),
+            material
+        );
+        assert_eq!(document.metadata.version.as_deref(), Some(OGON_VERSION));
+        assert_eq!(document.metadata.custom.len(), 2);
+        assert_eq!(
+            document.metadata.custom.get("format").map(String::as_str),
+            Some(MATERIAL_OGON_FORMAT)
+        );
+        assert_eq!(
+            document.metadata.custom.get("schema").map(String::as_str),
+            Some(MATERIAL_OGON_SCHEMA)
+        );
+        assert_eq!(document.graph.nodes.len(), 1);
+        let node = document.node_by_id("material").unwrap();
+        assert_eq!(node.type_name, "Material");
+        assert_eq!(node.id, "material");
+        assert!(node.tags.is_empty());
+        assert_eq!(node.attributes.len(), 3);
+        let attribute_names: Vec<&str> = node.attributes.keys().map(String::as_str).collect();
+        assert_eq!(attribute_names, vec!["name", "parameters", "textures"]);
+        let parameter_entries = node
+            .get_attribute("parameters")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let parameter_names: Vec<&str> = parameter_entries.keys().map(String::as_str).collect();
+        assert_eq!(
+            parameter_names,
+            vec![
+                "u_a_float",
+                "u_b_vec2",
+                "u_c_vec3",
+                "u_d_vec4",
+                "u_e_int",
+                "u_f_bool",
+                "u_g_mat3",
+                "u_h_mat4"
+            ]
+        );
+
+        let empty = MaterialDesc::new("empty").unwrap();
+        let empty_text = empty.to_ogon_string().unwrap();
+        let empty_restored = MaterialDesc::from_ogon_str(&empty_text).unwrap();
+        assert_eq!(empty_restored, empty);
+        assert!(empty_restored.parameters().is_empty());
+        assert!(empty_restored.textures().is_empty());
+        assert_eq!(empty_restored.to_ogon_string().unwrap(), empty_text);
+        let empty_document = empty.to_ogon_document().unwrap();
+        assert_eq!(
+            MaterialDesc::from_ogon_document(&empty_document).unwrap(),
+            empty
+        );
+    }
+
+    fn make_precision_material() -> MaterialDesc {
+        let mat3 = [
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -0.0,
+            0.0,
+            0.1,
+            1.0 / 3.0,
+            -123.456_79,
+        ];
+        let mat4 = [
+            1.0,
+            -1.0,
+            0.5,
+            -0.25,
+            1.0 / 7.0,
+            1e-30,
+            1e30,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -0.0,
+            0.0,
+            std::f32::consts::PI,
+            -2.718_281_7,
+            42.0,
+        ];
+        let mut material = MaterialDesc::new("precise").unwrap();
+        material
+            .set_value("u_float", MaterialValue::float(0.1).unwrap())
+            .unwrap();
+        material
+            .set_value(
+                "u_vec2",
+                MaterialValue::vec2([-0.0, f32::from_bits(1)]).unwrap(),
+            )
+            .unwrap();
+        material
+            .set_value(
+                "u_vec3",
+                MaterialValue::vec3([1.0 / 3.0, f32::MAX, f32::MIN]).unwrap(),
+            )
+            .unwrap();
+        material
+            .set_value(
+                "u_vec4",
+                MaterialValue::vec4([0.0, -0.0, f32::MIN_POSITIVE, 7.0]).unwrap(),
+            )
+            .unwrap();
+        material
+            .set_value("u_int_min", MaterialValue::int(i32::MIN))
+            .unwrap();
+        material
+            .set_value("u_int_max", MaterialValue::int(i32::MAX))
+            .unwrap();
+        material
+            .set_value("u_bool_false", MaterialValue::boolean(false))
+            .unwrap();
+        material
+            .set_value("u_bool_true", MaterialValue::boolean(true))
+            .unwrap();
+        material
+            .set_value("u_mat3", MaterialValue::mat3(mat3).unwrap())
+            .unwrap();
+        material
+            .set_value("u_mat4", MaterialValue::mat4(mat4).unwrap())
+            .unwrap();
+        material.set_texture("u_texture", "checker").unwrap();
+        material
+    }
+
+    fn assert_precision_ogon_document_shape(material: &MaterialDesc) {
+        let document = material.to_ogon_document().unwrap();
+        let node = document.node_by_id("material").unwrap();
+        let parameters = node
+            .get_attribute("parameters")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let float_entry = parameters.get("u_float").unwrap().as_object().unwrap();
+        assert_eq!(
+            float_entry.get("type"),
+            Some(&OgonValue::String("float".to_owned()))
+        );
+        assert!(matches!(
+            float_entry.get("value"),
+            Some(OgonValue::Float(value)) if value.is_finite()
+        ));
+        let int_entry = parameters.get("u_int_min").unwrap().as_object().unwrap();
+        assert_eq!(
+            int_entry.get("type"),
+            Some(&OgonValue::String("int".to_owned()))
+        );
+        assert_eq!(
+            int_entry.get("value"),
+            Some(&OgonValue::Int(i64::from(i32::MIN)))
+        );
+        let bool_entry = parameters.get("u_bool_false").unwrap().as_object().unwrap();
+        assert_eq!(
+            bool_entry.get("type"),
+            Some(&OgonValue::String("bool".to_owned()))
+        );
+        assert_eq!(bool_entry.get("value"), Some(&OgonValue::Bool(false)));
+        let vec2_entry = parameters.get("u_vec2").unwrap().as_object().unwrap();
+        let Some(OgonValue::Array(vec2_values)) = vec2_entry.get("value") else {
+            panic!("expected vec2 array");
+        };
+        assert_eq!(vec2_values.len(), 2);
+        assert!(vec2_values
+            .iter()
+            .all(|value| matches!(value, OgonValue::Float(number) if number.is_finite())));
+        let mat4_entry = parameters.get("u_mat4").unwrap().as_object().unwrap();
+        let Some(OgonValue::Array(mat4_values)) = mat4_entry.get("value") else {
+            panic!("expected mat4 array");
+        };
+        assert_eq!(mat4_values.len(), 16);
+        assert!(mat4_values
+            .iter()
+            .all(|value| matches!(value, OgonValue::Float(_))));
+    }
+
+    #[test]
+    fn ogon_preserves_float_precision_and_value_types() {
+        let material = make_precision_material();
+        let text = material.to_ogon_string().unwrap();
+        let restored = MaterialDesc::from_ogon_str(&text).unwrap();
+        assert_eq!(restored.name(), material.name());
+        assert_eq!(restored.textures(), material.textures());
+        assert_eq!(restored.parameters().len(), material.parameters().len());
+        for (name, expected) in material.parameters() {
+            let actual = restored.value(name).unwrap();
+            assert_value_bits(actual, expected);
+        }
+        let Some(MaterialValue::Float(float_value)) = restored.value("u_float") else {
+            panic!("expected float parameter");
+        };
+        assert_float_bits(*float_value, 0.1_f32);
+        assert_precision_ogon_document_shape(&material);
+    }
+
+    #[test]
+    fn ogon_canonical_output_ignores_source_layout_and_accepts_utf8_comments() {
+        let mut material = MaterialDesc::new("order").unwrap();
+        material.set_value("u_b", MaterialValue::int(2)).unwrap();
+        material
+            .set_value("u_a", MaterialValue::float(1.5).unwrap())
+            .unwrap();
+        material.set_texture("u_b_tex", "b_slot").unwrap();
+        material.set_texture("u_a_tex", "a_slot").unwrap();
+
+        let canonical = material.to_ogon_string().unwrap();
+        assert_eq!(canonical, material.to_ogon_string().unwrap());
+        let name_position = canonical.find("name=").unwrap();
+        let parameters_position = canonical.find("parameters=").unwrap();
+        let textures_position = canonical.find("textures=").unwrap();
+        assert!(name_position < parameters_position);
+        assert!(parameters_position < textures_position);
+        let u_a_position = canonical.find("u_a={").unwrap();
+        let u_b_position = canonical.find("u_b={").unwrap();
+        assert!(u_a_position < u_b_position);
+        let sampler_a_position = canonical.find("u_a_tex=").unwrap();
+        let sampler_b_position = canonical.find("u_b_tex=").unwrap();
+        assert!(sampler_a_position < sampler_b_position);
+
+        let reordered = "// Комментарий: материал «порядок»\n#!ogon version 1.0\n/* блок UTF-8: ёлка */\n#!format \"3tone.material\"\n#!schema \"1\"\n\n@Material material (textures={u_b_tex=\"b_slot\", u_a_tex=\"a_slot\"}, parameters={u_b={value=2, type=\"int\"}, u_a={value=1.5, type=\"float\"}}, name=\"order\")\n";
+        let parsed = MaterialDesc::from_ogon_str(reordered).unwrap();
+        assert_eq!(parsed, material);
+        assert_eq!(parsed.to_ogon_string().unwrap(), canonical);
+    }
+
+    #[test]
+    fn ogon_rejects_json_empty_and_broken_input() {
+        for json in ["{\"schema\":1,\"name\":\"m\"}", "  [1, 2]", "{}"] {
+            assert_eq!(
+                MaterialDesc::from_ogon_str(json).unwrap_err(),
+                MaterialError::JsonNotAllowed
+            );
+        }
+        for empty in ["", "   \n\t "] {
+            assert!(matches!(
+                MaterialDesc::from_ogon_str(empty),
+                Err(MaterialError::InvalidOgon(_))
+            ));
+        }
+        assert!(matches!(
+            MaterialDesc::from_ogon_str("@Material material ("),
+            Err(MaterialError::Ogon(_))
+        ));
+        assert!(MaterialDesc::from_ogon_str("\"material\"").is_err());
+    }
+
+    #[test]
+    fn ogon_rejects_invalid_metadata_and_text_shape() {
+        let valid = MaterialDesc::new("m").unwrap().to_ogon_string().unwrap();
+        let wrong_format = valid.replace("3tone.material", "3tone.other");
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&wrong_format).unwrap_err(),
+            MaterialError::UnsupportedOgonFormat("3tone.other".to_owned())
+        );
+        let wrong_schema = valid.replace("#!schema \"1\"", "#!schema \"2\"");
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&wrong_schema).unwrap_err(),
+            MaterialError::UnsupportedOgonSchema("2".to_owned())
+        );
+        let missing_format = valid.replace("#!format \"3tone.material\"\n", "");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&missing_format),
+            Err(MaterialError::InvalidOgon(_))
+        ));
+        let missing_schema = valid.replace("#!schema \"1\"\n", "");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&missing_schema),
+            Err(MaterialError::InvalidOgon(_))
+        ));
+        let extra_metadata = format!("{valid}#!extra \"value\"\n");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&extra_metadata),
+            Err(MaterialError::InvalidOgon(_))
+        ));
+        let author = format!("{valid}#!author \"me\"\n");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&author),
+            Err(MaterialError::InvalidOgon(_))
+        ));
+        let wrong_version = valid.replace("#!ogon version 1.0", "#!ogon version 2.0");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&wrong_version),
+            Err(MaterialError::Ogon(OgonError::UnsupportedVersion { .. }))
+        ));
+        let include = format!("{valid}@include \"sub.ogon\"\n");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&include),
+            Err(MaterialError::Ogon(OgonError::IncludeNotAllowed { .. }))
+        ));
+        let extra_node = format!("{valid}@Extra extra\n");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&extra_node),
+            Err(MaterialError::InvalidOgon(_))
+        ));
+    }
+
+    fn assert_invalid_ogon_document(document: &OgonDocument) {
+        assert!(matches!(
+            MaterialDesc::from_ogon_document(document),
+            Err(MaterialError::InvalidOgon(_))
+        ));
+    }
+
+    #[test]
+    fn ogon_rejects_invalid_document_graph_shape() {
+        let mut document = fresh_ogon_document("m");
+        document.metadata.version = None;
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document.metadata.description = Some("extra".to_owned());
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document
+            .metadata
+            .custom
+            .insert("extra".to_owned(), "value".to_owned());
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document.schemas.nodes.insert(
+            "Extra".to_owned(),
+            crate::ogon::OgonNodeSchema {
+                type_name: "Extra".to_owned(),
+                attributes: Vec::new(),
+            },
+        );
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document.graph.edges.push(crate::ogon::OgonEdge::directed(
+            "edge",
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document
+            .graph
+            .data_blocks
+            .insert("extra".to_owned(), OgonValue::Object(BTreeMap::new()));
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document.graph.tables.insert(
+            "t".to_owned(),
+            crate::ogon::OgonTable {
+                name: "t".to_owned(),
+                columns: vec!["c".to_owned()],
+                rows: vec![vec![OgonValue::Int(1)]],
+            },
+        );
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document.graph.templates.insert(
+            "t".to_owned(),
+            crate::ogon::OgonTemplate {
+                name: "t".to_owned(),
+                params: Vec::new(),
+                body: String::new(),
+            },
+        );
+        assert_invalid_ogon_document(&document);
+
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document).type_name = "Other".to_owned();
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document).id = "other".to_owned();
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document).tags.push("tag".to_owned());
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document)
+            .attributes
+            .insert("extra".to_owned(), OgonValue::Int(1));
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document).attributes.remove("name");
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document)
+            .attributes
+            .insert("name".to_owned(), OgonValue::Int(1));
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document)
+            .attributes
+            .insert("parameters".to_owned(), OgonValue::Int(1));
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        material_node_mut(&mut document)
+            .attributes
+            .insert("textures".to_owned(), OgonValue::Int(1));
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document.graph.nodes.clear();
+        assert_invalid_ogon_document(&document);
+        let mut document = fresh_ogon_document("m");
+        document
+            .graph
+            .add_node(OgonNode::new("Material", "second"))
+            .unwrap();
+        assert_invalid_ogon_document(&document);
+    }
+
+    #[test]
+    fn ogon_rejects_invalid_parameters_and_textures() {
+        let source =
+            |parameters: &str, textures: &str| minimal_ogon_source("\"m\"", parameters, textures);
+        for parameters in [
+            "u_a={type=\"int\"}",
+            "u_a={value=1}",
+            "u_a={type=\"int\", value=1, extra=2}",
+            "u_a=1",
+            "u_a={type=\"unknown\", value=1}",
+            "u_a={type=1, value=1}",
+            "u_a={type=\"float\", value=1}",
+            "u_a={type=\"vec2\", value=1.0}",
+            "u_a={type=\"vec2\", value=[1.0]}",
+            "u_a={type=\"vec2\", value=[1.0, 2]}",
+            "u_a={type=\"vec3\", value=[1.0, 2, 3.0]}",
+            "u_a={type=\"vec4\", value=[1.0, 2.0, 3.0, 4]}",
+            "u_a={type=\"mat3\", value=[0.0, 0.0, 0.0]}",
+            "u_a={type=\"mat4\", value=[0.0, 0.0, 0.0, 0.0]}",
+            "u_a={type=\"int\", value=1.0}",
+            "u_a={type=\"bool\", value=1}",
+            "u_a={type=\"bool\", value=\"true\"}",
+            "u_a={type=\"uint\", value=1}",
+        ] {
+            let error = MaterialDesc::from_ogon_str(&source(parameters, "")).unwrap_err();
+            assert!(
+                matches!(error, MaterialError::InvalidOgon(_)),
+                "unexpected error for {parameters}: {error:?}"
+            );
+        }
+
+        for parameters in [
+            "u_a={type=\"int\", value=2147483648}",
+            "u_a={type=\"int\", value=-2147483649}",
+            "u_a={type=\"float\", value=1e40}",
+            "u_a={type=\"vec2\", value=[1.0, 1e40]}",
+        ] {
+            let error = MaterialDesc::from_ogon_str(&source(parameters, "")).unwrap_err();
+            assert_eq!(error, MaterialError::NumericOverflow, "{parameters}");
+        }
+        assert!(
+            MaterialDesc::from_ogon_str(&source("u_a={type=\"float\", value=1e400}", "")).is_err()
+        );
+
+        for parameters in [
+            "\"1bad\"={type=\"int\", value=1}",
+            "\"u-x\"={type=\"int\", value=1}",
+            "\"имя\"={type=\"int\", value=1}",
+        ] {
+            let error = MaterialDesc::from_ogon_str(&source(parameters, "")).unwrap_err();
+            assert!(
+                matches!(error, MaterialError::InvalidIdentifier(_)),
+                "unexpected error for {parameters}: {error:?}"
+            );
+        }
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&source("", "\"1bad\"=\"slot\"")).unwrap_err(),
+            MaterialError::InvalidIdentifier("1bad".to_owned())
+        );
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&source("", "u_t=5")),
+            Err(MaterialError::InvalidOgon(_))
+        ));
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&source("", "u_t=\"bad slot\"")).unwrap_err(),
+            MaterialError::InvalidTextureSlot("bad slot".to_owned())
+        );
+
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&minimal_ogon_source("\"\"", "", "")).unwrap_err(),
+            MaterialError::InvalidName(String::new())
+        );
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&minimal_ogon_source("\"bad name\"", "", "")).unwrap_err(),
+            MaterialError::InvalidName("bad name".to_owned())
+        );
+        let cyrillic_error =
+            MaterialDesc::from_ogon_str(&minimal_ogon_source("\"имя\"", "", "")).unwrap_err();
+        assert_eq!(cyrillic_error, MaterialError::InvalidName("имя".to_owned()));
+        assert!(cyrillic_error.to_string().contains("имя"));
+        let long_name = "m".repeat(MAX_NAME_LEN + 1);
+        let long_name_error =
+            MaterialDesc::from_ogon_str(&minimal_ogon_source(&format!("\"{long_name}\""), "", ""))
+                .unwrap_err();
+        assert_eq!(
+            long_name_error,
+            MaterialError::NameTooLong {
+                name: long_name,
+                limit: MAX_NAME_LEN
+            }
+        );
+    }
+
+    #[test]
+    fn ogon_rejects_duplicate_and_non_finite_parameter_values() {
+        let source =
+            |parameters: &str, textures: &str| minimal_ogon_source("\"m\"", parameters, textures);
+        let duplicate_parameter = source(
+            "u_a={type=\"int\", value=1}, u_a={type=\"int\", value=2}",
+            "",
+        );
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&duplicate_parameter),
+            Err(MaterialError::Ogon(OgonError::DuplicateAttribute { .. }))
+        ));
+        let duplicate_texture = source("", "u_t=\"a\", u_t=\"b\"");
+        assert!(matches!(
+            MaterialDesc::from_ogon_str(&duplicate_texture),
+            Err(MaterialError::Ogon(OgonError::DuplicateAttribute { .. }))
+        ));
+
+        let mut document = MaterialDesc::new("m").unwrap();
+        document
+            .set_value("u_a", MaterialValue::float(0.5).unwrap())
+            .unwrap();
+        let mut document = document.to_ogon_document().unwrap();
+        parameter_entry_mut(&mut document, "u_a")
+            .insert("value".to_owned(), OgonValue::Float(f64::NAN));
+        assert_eq!(
+            MaterialDesc::from_ogon_document(&document),
+            Err(MaterialError::NonFinite)
+        );
+
+        let mut document = MaterialDesc::new("m").unwrap();
+        document
+            .set_value("u_a", MaterialValue::float(0.5).unwrap())
+            .unwrap();
+        let mut document = document.to_ogon_document().unwrap();
+        parameter_entry_mut(&mut document, "u_a")
+            .insert("value".to_owned(), OgonValue::Float(f64::INFINITY));
+        assert_eq!(
+            MaterialDesc::from_ogon_document(&document),
+            Err(MaterialError::NonFinite)
+        );
+
+        let mut document = MaterialDesc::new("m").unwrap();
+        document
+            .set_value("u_a", MaterialValue::float(0.5).unwrap())
+            .unwrap();
+        let mut document = document.to_ogon_document().unwrap();
+        parameter_entry_mut(&mut document, "u_a")
+            .insert("value".to_owned(), OgonValue::Float(1e40));
+        assert_eq!(
+            MaterialDesc::from_ogon_document(&document),
+            Err(MaterialError::NumericOverflow)
+        );
+
+        let mut document = fresh_ogon_document("m");
+        let node = material_node_mut(&mut document);
+        let Some(OgonValue::Object(parameters)) = node.attributes.get_mut("parameters") else {
+            panic!("missing parameters object");
+        };
+        let mut entry = BTreeMap::new();
+        entry.insert("type".to_owned(), OgonValue::String("int".to_owned()));
+        entry.insert("value".to_owned(), OgonValue::Int(i64::from(i32::MAX) + 1));
+        parameters.insert("u_a".to_owned(), OgonValue::Object(entry));
+        assert_eq!(
+            MaterialDesc::from_ogon_document(&document),
+            Err(MaterialError::NumericOverflow)
+        );
+    }
+
+    #[test]
+    fn ogon_enforces_parameter_texture_and_size_limits() {
+        let exact_parameters = (0..MAX_PARAMETERS)
+            .map(|index| format!("u_p{index}={{type=\"int\", value={index}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let parsed =
+            MaterialDesc::from_ogon_str(&minimal_ogon_source("\"m\"", &exact_parameters, ""))
+                .unwrap();
+        assert_eq!(parsed.parameters().len(), MAX_PARAMETERS);
+
+        let too_many_parameters = (0..=MAX_PARAMETERS)
+            .map(|index| format!("u_p{index}={{type=\"int\", value={index}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&minimal_ogon_source("\"m\"", &too_many_parameters, "",))
+                .unwrap_err(),
+            MaterialError::TooManyParameters {
+                count: MAX_PARAMETERS + 1,
+                limit: MAX_PARAMETERS
+            }
+        );
+
+        let exact_textures = (0..MAX_TEXTURES)
+            .map(|index| format!("u_t{index}=\"slot{index}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let parsed =
+            MaterialDesc::from_ogon_str(&minimal_ogon_source("\"m\"", "", &exact_textures))
+                .unwrap();
+        assert_eq!(parsed.textures().len(), MAX_TEXTURES);
+
+        let too_many_textures = (0..=MAX_TEXTURES)
+            .map(|index| format!("u_t{index}=\"slot{index}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&minimal_ogon_source("\"m\"", "", &too_many_textures,))
+                .unwrap_err(),
+            MaterialError::TooManyTextures {
+                count: MAX_TEXTURES + 1,
+                limit: MAX_TEXTURES
+            }
+        );
+
+        let base = minimal_ogon_source("\"m\"", "", "");
+        let mut padded = base.clone();
+        padded.push_str(&" ".repeat(MAX_OGON_BYTES - padded.len()));
+        assert_eq!(padded.len(), MAX_OGON_BYTES);
+        assert_eq!(MaterialDesc::from_ogon_str(&padded).unwrap().name(), "m");
+        padded.push(' ');
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&padded).unwrap_err(),
+            MaterialError::OgonTooLarge {
+                size: MAX_OGON_BYTES + 1,
+                limit: MAX_OGON_BYTES
+            }
+        );
+        let oversized = " ".repeat(MAX_OGON_BYTES + 1);
+        assert_eq!(
+            MaterialDesc::from_ogon_str(&oversized).unwrap_err(),
+            MaterialError::OgonTooLarge {
+                size: MAX_OGON_BYTES + 1,
+                limit: MAX_OGON_BYTES
+            }
+        );
+    }
+
+    #[test]
+    fn ogon_round_trips_pbr_material_params() {
+        let params = PbrMaterialParams {
+            base_color: [0.8, 0.7, 0.6, 1.0],
+            metallic: 0.25,
+            roughness: 0.4,
+            emissive: [0.1, 0.0, 0.3],
+            normal_scale: None,
+            occlusion_strength: None,
+        };
+        let mut material = MaterialDesc::new("pbr").unwrap();
+        params.apply_to(&mut material).unwrap();
+        material.set_texture("u_texture", "checker").unwrap();
+        let text = material.to_ogon_string().unwrap();
+        let restored = MaterialDesc::from_ogon_str(&text).unwrap();
+        assert_eq!(restored, material);
+        assert_eq!(PbrMaterialParams::from_material_desc(&restored), Ok(params));
+        assert_eq!(restored.to_ogon_string().unwrap(), text);
+    }
+
+    #[test]
+    fn ogon_errors_display_and_chain_sources() {
+        let ogon_error = MaterialError::from(OgonError::Graph {
+            message: "broken".to_owned(),
+        });
+        assert_eq!(
+            ogon_error,
+            MaterialError::Ogon(OgonError::Graph {
+                message: "broken".to_owned()
+            })
+        );
+        assert!(ogon_error.to_string().contains("OGON"));
+        let dyn_error: &dyn std::error::Error = &ogon_error;
+        assert!(dyn_error.source().is_some());
+
+        let json_not_allowed = MaterialError::JsonNotAllowed;
+        assert!(json_not_allowed.to_string().contains("JSON"));
+        let too_large = MaterialError::OgonTooLarge { size: 10, limit: 4 };
+        assert!(too_large.to_string().contains("10"));
+        let samples = [
+            MaterialError::InvalidOgon("bad".to_owned()),
+            MaterialError::UnsupportedOgonFormat("x".to_owned()),
+            MaterialError::UnsupportedOgonSchema("2".to_owned()),
+            json_not_allowed,
+            too_large,
+        ];
+        for error in samples {
+            assert!(!error.to_string().is_empty());
+            let dyn_error: &dyn std::error::Error = &error;
+            assert!(dyn_error.source().is_none());
         }
     }
 }

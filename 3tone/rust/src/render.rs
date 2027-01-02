@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::{GaError, Motor};
+use crate::material::PbrMaterialParams;
 use crate::particles::ParticleInstance;
 use crate::resource::ResourceHandle;
 use crate::shader::{SKINNED_MAX_INFLUENCES, SKINNED_MAX_JOINTS};
@@ -132,12 +133,24 @@ pub type Vec3 = [f32; 3];
 /// CPU-side material description uploaded to a renderer backend by handle. Backends own
 /// the corresponding device objects and must reject stale handles on draw. When a texture
 /// handle is present the backend validates that it was uploaded before the material.
+///
+/// When [`Material::pbr`] is `Some`, backends select the metallic-roughness PBR lit
+/// shader and upload `base_color` (as `u_albedo`), `metallic`, `roughness` and
+/// `emissive` from the validated [`PbrMaterialParams`]. Non-skinned
+/// [`DrawCommand::DrawIndexed`] uses the PBR material programs; skinned
+/// [`DrawCommand::DrawSkinned`] uses the PBR skinned LBS/DQ programs selected by the
+/// backend skinning path. If the required PBR program is unavailable the backend
+/// returns an explicit typed error instead of silently shading as Lambert. `albedo`
+/// mirrors `params.base_color` for the legacy fields and fallback command paths
+/// (`DrawPlanarReflection`, `DrawParticles`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     /// Linear RGBA albedo colour.
     pub albedo: [f32; 4],
     /// Optional texture handle uploaded before the material.
     pub texture: Option<ResourceHandle>,
+    /// Optional validated metallic-roughness PBR parameters.
+    pub pbr: Option<PbrMaterialParams>,
 }
 
 impl Material {
@@ -149,6 +162,7 @@ impl Material {
         Ok(Self {
             albedo,
             texture: None,
+            pbr: None,
         })
     }
 
@@ -158,6 +172,47 @@ impl Material {
         material.texture = Some(texture);
         Ok(material)
     }
+
+    /// Create a validated PBR material with no texture.
+    ///
+    /// `albedo` is set to `params.base_color`. Every field of `params` is validated
+    /// (`base_color` in `[0, 1]`, `metallic` in `[0, 1]`, `roughness` in
+    /// `[0.04, 1]`, non-negative finite `emissive`, optional finite non-negative
+    /// `normal_scale`, optional `occlusion_strength` in `[0, 1]`).
+    pub fn pbr(params: PbrMaterialParams) -> Result<Self, String> {
+        validate_material_pbr(&params)?;
+        Ok(Self {
+            albedo: params.base_color,
+            texture: None,
+            pbr: Some(params),
+        })
+    }
+
+    /// Create a validated PBR material bound to a texture handle uploaded beforehand.
+    pub fn with_pbr_texture(
+        params: PbrMaterialParams,
+        texture: ResourceHandle,
+    ) -> Result<Self, String> {
+        let mut material = Self::pbr(params)?;
+        material.texture = Some(texture);
+        Ok(material)
+    }
+
+    /// Attach validated PBR parameters to an existing material (for example after
+    /// [`Material::with_texture`]). `albedo` is synchronised with `params.base_color`
+    /// so the legacy albedo field and the PBR base colour cannot diverge.
+    pub fn with_pbr(mut self, params: PbrMaterialParams) -> Result<Self, String> {
+        validate_material_pbr(&params)?;
+        self.albedo = params.base_color;
+        self.pbr = Some(params);
+        Ok(self)
+    }
+}
+
+fn validate_material_pbr(params: &PbrMaterialParams) -> Result<(), String> {
+    params
+        .validate()
+        .map_err(|error| format!("invalid material pbr parameters: {error}"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1585,6 +1640,9 @@ pub enum DrawCommand {
     /// `mesh` and `palette` must have been uploaded with the skinned resource methods;
     /// skinning runs in model space and `model` is applied exactly once. `index_count`
     /// must be nonzero and no larger than the uploaded skinned mesh's index count.
+    /// When the referenced material has [`Material::pbr`] set, backends must use the
+    /// PBR skinned LBS/DQ shader variants and reject unavailable programs explicitly;
+    /// materials with `pbr: None` keep the existing Lambert skinned path.
     DrawSkinned {
         /// Skinned mesh resource handle.
         mesh: ResourceHandle,
@@ -3431,5 +3489,94 @@ mod tests {
             .unwrap();
         commands.end().unwrap();
         assert_eq!(commands.commands().len(), 1);
+    }
+
+    #[test]
+    fn material_constructors_keep_pbr_absent_and_material_stays_copy() {
+        let material = Material::new([0.25, 0.5, 0.75, 1.0]).unwrap();
+        assert_eq!(material.pbr, None);
+        assert_eq!(material.texture, None);
+
+        let mut arena = ResourceArena::new();
+        let texture = arena.insert(()).unwrap();
+        let material = Material::with_texture([0.1, 0.2, 0.3, 0.4], texture).unwrap();
+        assert_eq!(material.pbr, None);
+        assert_eq!(material.texture, Some(texture));
+        // `Material` remains `Copy`: both bindings stay usable and equal.
+        let copy = material;
+        assert_eq!(copy, material);
+        assert_eq!(copy.texture, Some(texture));
+    }
+
+    #[test]
+    fn material_pbr_constructors_populate_and_validate_parameters() {
+        let params = PbrMaterialParams {
+            base_color: [0.2, 0.4, 0.6, 0.8],
+            metallic: 0.9,
+            roughness: 0.25,
+            emissive: [0.1, 0.2, 0.3],
+            normal_scale: Some(1.5),
+            occlusion_strength: Some(0.75),
+        };
+        let material = Material::pbr(params).unwrap();
+        assert_eq!(material.albedo, params.base_color);
+        assert_eq!(material.pbr, Some(params));
+        assert_eq!(material.texture, None);
+
+        let mut arena = ResourceArena::new();
+        let texture = arena.insert(()).unwrap();
+        let textured = Material::with_pbr_texture(params, texture).unwrap();
+        assert_eq!(textured.albedo, params.base_color);
+        assert_eq!(textured.pbr, Some(params));
+        assert_eq!(textured.texture, Some(texture));
+
+        let chained = Material::with_texture([0.0, 0.0, 0.0, 1.0], texture)
+            .unwrap()
+            .with_pbr(params)
+            .unwrap();
+        assert_eq!(chained.albedo, params.base_color);
+        assert_eq!(chained.pbr, Some(params));
+        assert_eq!(chained.texture, Some(texture));
+    }
+
+    #[test]
+    fn material_pbr_constructors_reject_invalid_parameters() {
+        let invalid = [
+            PbrMaterialParams {
+                base_color: [f32::NAN, 0.0, 0.0, 1.0],
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                base_color: [1.5, 0.0, 0.0, 1.0],
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                metallic: 1.1,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                roughness: 0.03,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                roughness: f32::INFINITY,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                emissive: [0.0, -0.1, 0.0],
+                ..PbrMaterialParams::default()
+            },
+        ];
+        for (index, params) in invalid.iter().copied().enumerate() {
+            let direct = Material::pbr(params).unwrap_err();
+            assert!(
+                direct.contains("invalid material pbr parameters"),
+                "case {index}: {direct}"
+            );
+            let mut arena = ResourceArena::new();
+            let texture = arena.insert(()).unwrap();
+            assert!(Material::with_pbr_texture(params, texture).is_err());
+            assert!(Material::new([1.0; 4]).unwrap().with_pbr(params).is_err());
+        }
     }
 }

@@ -122,6 +122,35 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - **Editor UI:** Workspace::Model/DCC, Asset Browser в Assets, адаптивный
   top bar на 7 воркспейсов, RU/EN строки, тесты editor 176.
 
+
+### 02.01.2027 — волна 2 (Animation workspace, PBR skinned, physics/ragdoll, glTF textures)
+
+- **Animation workspace** (T-319a): 8-й воркспейс «Анимация», панель
+  таймлайна/треков/ключей/событий, play/pause/loop/scrub, preview через
+  `AnimationPlayer`, сохранение/загрузка клипа строгим OGON
+  (`format "3tone.animation.clip"`, schema 1, `@AnimationClip`/`@MotorTrack`/
+  `@ScalarTrack`/`@EventMarker`), RU/EN.
+- **PBR рендер** (T-323a/b/c): PBR metallic-roughness ядро (CPU BRDF +
+  GLSL 120/330), `Material.pbr`, non-skinned и skinned (LBS+DQ) PBR в
+  `platform_gl`/headless, честные ошибки при недоступной программе, реальная
+  GL-компиляция проверена; исправлен `u_view` во фрагменте.
+- **Физика** (T-325a/b): `ConstraintKind::AngularLimit`/`AngularMotor`
+  (конус/мотор с ограничением момента, JSON round-trip) и `ragdoll.rs`
+  (ragdoll из `SkeletonAsset+Pose`, Hinge+AngularLimit, step_fixed/reset/
+  impulses/kinematic root).
+- **Материалы** (T-318a): нативный OGON-кодек `MaterialDesc`
+  (`3tone.material`, все типы `MaterialValue`/textures, canonical, JSON reject).
+- **glTF 2.0** (T-326a/b/c): importer/exporter .gltf/.glb, images/textures/
+  samplers/PBR-материалы, embedded PNG data URI/BIN bufferView, round-trip,
+  лимиты/typed-ошибки (`gltf.rs` 62 теста).
+- **GA-DCC UV** (T-338b1): planar/box/cylindrical/spherical UV-проекции,
+  `pack_uv_rects` (детерминированный shelf), `validate_uv_document`.
+- **AI/QA/Audio/Locale** (T-324a/b, T-330a, T-320a/b, T-327a): NavGrid A*,
+  Behavior Tree+blackboard+steering, Replay/Record OGON, MIDI SMF parser +
+  offline-синтез PCM/WAV, plural/format/pseudo-l10n.
+- **Editor/Assets** (T-317a/b, T-328a): asset pipeline core + Asset Browser
+  UI, CLI `cook` проекта в 3PAK.
+
 ## 0.5.0
 
 ### Added

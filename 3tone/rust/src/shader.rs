@@ -671,6 +671,7 @@ const PBR_LIT_120_UNTEXTURED_FRAGMENT: &str = "\
 varying vec2 v_uv;
 varying vec3 v_normal;
 varying vec3 v_world_pos;
+uniform mat4 u_view;
 uniform vec4 u_albedo;
 uniform float u_metallic;
 uniform float u_roughness;
@@ -784,6 +785,7 @@ const PBR_LIT_120_TEXTURED_FRAGMENT: &str = "\
 varying vec2 v_uv;
 varying vec3 v_normal;
 varying vec3 v_world_pos;
+uniform mat4 u_view;
 uniform vec4 u_albedo;
 uniform sampler2D u_texture;
 uniform int u_use_texture;
@@ -902,6 +904,7 @@ const PBR_LIT_330_UNTEXTURED_FRAGMENT: &str = "\
 in vec2 v_uv;
 in vec3 v_normal;
 in vec3 v_world_pos;
+uniform mat4 u_view;
 uniform vec4 u_albedo;
 uniform float u_metallic;
 uniform float u_roughness;
@@ -1016,6 +1019,7 @@ const PBR_LIT_330_TEXTURED_FRAGMENT: &str = "\
 in vec2 v_uv;
 in vec3 v_normal;
 in vec3 v_world_pos;
+uniform mat4 u_view;
 uniform vec4 u_albedo;
 uniform sampler2D u_texture;
 uniform int u_use_texture;
@@ -1495,6 +1499,84 @@ void main() {
     gl_Position = u_projection * u_view * u_model * vec4(skinned, 1.0);
 }
 ";
+
+/// Build the deterministic GLSL 120 metallic-roughness PBR lit skinned LBS program.
+///
+/// The vertex stage is the linear blend skinning stage from
+/// [`standard_material_shader_skinned_lit`] (attributes `a_position`, `a_uv`,
+/// `a_normal`, `a_joints`, `a_weights`, `a_joints2`, `a_weights2` for up to
+/// [`SKINNED_MAX_INFLUENCES`] = 8 influences and `uniform mat4 u_bone[64]`). Skinning
+/// runs in model space before `u_model`, normals are blended through `mat3(u_bone)`
+/// and `mat3(u_model)`, and `v_world_pos` carries the model-space position. The
+/// fragment stage is the Cook-Torrance GGX/Lambert/Fresnel/emissive PBR contract from
+/// [`standard_material_shader_pbr_lit`]: it declares `uniform mat4 u_view;` (required
+/// for the world-space camera position used by Fresnel and the view vector), `u_albedo`,
+/// `u_metallic`, `u_roughness`, `u_emissive`, `u_light_dir`, `u_light_color`,
+/// `u_ambient`, `u_point_pos[16]`, `u_point_color[16]`, `u_point_light_count`, and for
+/// textured variants `u_texture`/`u_use_texture`. The names are
+/// `standard_pbr_skinned_lit_untextured` and `standard_pbr_skinned_lit_textured`.
+#[must_use]
+pub fn standard_material_shader_pbr_skinned_lit(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        (
+            "standard_pbr_skinned_lit_textured",
+            PBR_LIT_120_TEXTURED_FRAGMENT,
+        )
+    } else {
+        (
+            "standard_pbr_skinned_lit_untextured",
+            PBR_LIT_120_UNTEXTURED_FRAGMENT,
+        )
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: SKINNED_LIT_VERTEX.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+/// Build the deterministic metallic-roughness PBR lit skinned DQ (dual-quaternion)
+/// program.
+///
+/// Uses the same DQ vertex contract as [`standard_material_shader_skinned_dq_lit`]
+/// (attributes `a_position`, `a_uv`, `a_normal`, `a_joints`, `a_weights`, `a_joints2`,
+/// `a_weights2` for up to [`SKINNED_MAX_INFLUENCES`] = 8 influences, palettes
+/// `u_bone_real[64]`/`u_bone_dual[64]`, DQS sign alignment, normalization, and Study
+/// projection) and the PBR fragment contract from [`standard_material_shader_pbr_lit`],
+/// including the mandatory `uniform mat4 u_view;` declaration. `version` selects the
+/// matching GLSL 120 or 330 source branch for both stages. The names are
+/// `standard_pbr_skinned_dq_lit_untextured`, `standard_pbr_skinned_dq_lit_textured`,
+/// `standard_pbr_skinned_dq_lit_untextured_330`, and
+/// `standard_pbr_skinned_dq_lit_textured_330`.
+#[must_use]
+pub fn standard_material_shader_pbr_skinned_dq_lit(
+    use_texture: bool,
+    version: SkinnedShaderGlslVersion,
+) -> ShaderProgram {
+    let (name, fragment) = match (use_texture, version) {
+        (true, SkinnedShaderGlslVersion::Glsl120) => (
+            "standard_pbr_skinned_dq_lit_textured",
+            PBR_LIT_120_TEXTURED_FRAGMENT,
+        ),
+        (false, SkinnedShaderGlslVersion::Glsl120) => (
+            "standard_pbr_skinned_dq_lit_untextured",
+            PBR_LIT_120_UNTEXTURED_FRAGMENT,
+        ),
+        (true, SkinnedShaderGlslVersion::Glsl330) => (
+            "standard_pbr_skinned_dq_lit_textured_330",
+            PBR_LIT_330_TEXTURED_FRAGMENT,
+        ),
+        (false, SkinnedShaderGlslVersion::Glsl330) => (
+            "standard_pbr_skinned_dq_lit_untextured_330",
+            PBR_LIT_330_UNTEXTURED_FRAGMENT,
+        ),
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: skinned_dq_vertex_source(version),
+        fragment: fragment.to_owned(),
+    }
+}
 
 const LIT_UNTEXTURED_FRAGMENT_330: &str = "\
 #version 330
@@ -3564,5 +3646,368 @@ void main() {
                 "standard_untextured",
             ]
         );
+    }
+
+    #[test]
+    fn pbr_skinned_lbs_shaders_validate_and_reflect_contract() {
+        for (use_texture, expected_name) in [
+            (false, "standard_pbr_skinned_lit_untextured"),
+            (true, "standard_pbr_skinned_lit_textured"),
+        ] {
+            let program = standard_material_shader_pbr_skinned_lit(use_texture);
+            assert_eq!(program.name, expected_name);
+            program.validate().unwrap();
+            let reflection = program.reflect().unwrap();
+            assert_eq!(
+                reflection.attributes,
+                vec![
+                    "a_joints".to_owned(),
+                    "a_joints2".to_owned(),
+                    "a_normal".to_owned(),
+                    "a_position".to_owned(),
+                    "a_uv".to_owned(),
+                    "a_weights".to_owned(),
+                    "a_weights2".to_owned(),
+                ]
+            );
+            let mut expected_uniforms = vec![
+                "u_albedo".to_owned(),
+                "u_ambient".to_owned(),
+                "u_bone".to_owned(),
+                "u_emissive".to_owned(),
+                "u_light_color".to_owned(),
+                "u_light_dir".to_owned(),
+                "u_metallic".to_owned(),
+                "u_model".to_owned(),
+                "u_point_color".to_owned(),
+                "u_point_light_count".to_owned(),
+                "u_point_pos".to_owned(),
+                "u_projection".to_owned(),
+                "u_roughness".to_owned(),
+                "u_view".to_owned(),
+            ];
+            if use_texture {
+                expected_uniforms.push("u_texture".to_owned());
+                expected_uniforms.push("u_use_texture".to_owned());
+                expected_uniforms.sort();
+            }
+            assert_eq!(reflection.uniforms, expected_uniforms);
+            for (name, kind) in [
+                ("u_bone", ShaderUniformKind::Mat4),
+                ("u_view", ShaderUniformKind::Mat4),
+                ("u_metallic", ShaderUniformKind::Float),
+                ("u_roughness", ShaderUniformKind::Float),
+                ("u_emissive", ShaderUniformKind::Vec3),
+            ] {
+                assert_eq!(reflection.uniform_kind(name), Some(kind), "{name}");
+            }
+            if use_texture {
+                assert_eq!(
+                    reflection.uniform_kind("u_texture"),
+                    Some(ShaderUniformKind::Sampler2D)
+                );
+                assert_eq!(
+                    reflection.uniform_kind("u_use_texture"),
+                    Some(ShaderUniformKind::Int)
+                );
+            } else {
+                assert_eq!(reflection.uniform_kind("u_texture"), None);
+                assert_eq!(reflection.uniform_kind("u_use_texture"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn pbr_skinned_lbs_shader_sources_reuse_skinning_and_pbr_terms() {
+        for use_texture in [false, true] {
+            let program = standard_material_shader_pbr_skinned_lit(use_texture);
+            assert_eq!(
+                program.vertex,
+                standard_material_shader_skinned_lit(false).vertex,
+                "LBS PBR shares the skinned LBS vertex stage"
+            );
+            assert!(program.vertex.contains("uniform mat4 u_bone[64];"));
+            assert!(program.vertex.contains("a_joints2"));
+            assert!(program.vertex.contains("a_weights2"));
+            assert!(program.fragment.contains("uniform mat4 u_view;"));
+            for token in [
+                "GGX",
+                "Fresnel",
+                "Schlick",
+                "u_metallic",
+                "u_roughness",
+                "u_emissive",
+                "uniform vec4 u_point_pos[16];",
+                "uniform vec4 u_point_color[16];",
+                "uniform int u_point_light_count;",
+                "for (int i = 0; i < 16; i++)",
+                "if (i < u_point_light_count)",
+            ] {
+                assert!(program.fragment.contains(token), "missing {token}");
+            }
+            assert!(!program.fragment.contains("pow("));
+            if use_texture {
+                assert!(program.fragment.contains("texture2D(u_texture, v_uv)"));
+                assert!(program.fragment.contains("u_use_texture != 0"));
+            } else {
+                assert!(!program.fragment.contains("texture2D"));
+                assert!(!program.fragment.contains("u_texture"));
+                assert!(!program.fragment.contains("u_use_texture"));
+            }
+        }
+    }
+
+    #[test]
+    fn pbr_skinned_dq_shaders_validate_and_reflect_contract() {
+        for version in [
+            SkinnedShaderGlslVersion::Glsl120,
+            SkinnedShaderGlslVersion::Glsl330,
+        ] {
+            for (use_texture, expected_name) in [
+                (false, "standard_pbr_skinned_dq_lit_untextured"),
+                (true, "standard_pbr_skinned_dq_lit_textured"),
+            ] {
+                let expected_name = if version == SkinnedShaderGlslVersion::Glsl330 {
+                    format!("{expected_name}_330")
+                } else {
+                    expected_name.to_owned()
+                };
+                let program = standard_material_shader_pbr_skinned_dq_lit(use_texture, version);
+                assert_eq!(program.name, expected_name);
+                program.validate().unwrap();
+                let reflection = program.reflect().unwrap();
+                assert_eq!(reflection.attributes.len(), 7);
+                for required in [
+                    "a_joints",
+                    "a_weights",
+                    "a_joints2",
+                    "a_weights2",
+                    "a_position",
+                    "a_uv",
+                    "a_normal",
+                ] {
+                    assert!(
+                        reflection.attributes.iter().any(|name| name == required),
+                        "{} missing attribute {required}",
+                        program.name
+                    );
+                }
+                for (name, kind) in [
+                    ("u_bone_real", ShaderUniformKind::Vec4),
+                    ("u_bone_dual", ShaderUniformKind::Vec4),
+                    ("u_view", ShaderUniformKind::Mat4),
+                    ("u_metallic", ShaderUniformKind::Float),
+                    ("u_roughness", ShaderUniformKind::Float),
+                    ("u_emissive", ShaderUniformKind::Vec3),
+                ] {
+                    assert_eq!(reflection.uniform_kind(name), Some(kind), "{name}");
+                }
+                assert_eq!(reflection.uniform_kind("u_bone"), None);
+                if use_texture {
+                    assert_eq!(
+                        reflection.uniform_kind("u_texture"),
+                        Some(ShaderUniformKind::Sampler2D)
+                    );
+                    assert_eq!(
+                        reflection.uniform_kind("u_use_texture"),
+                        Some(ShaderUniformKind::Int)
+                    );
+                } else {
+                    assert_eq!(reflection.uniform_kind("u_texture"), None);
+                    assert_eq!(reflection.uniform_kind("u_use_texture"), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pbr_skinned_dq_shader_sources_match_version_and_skinning_contract() {
+        for version in [
+            SkinnedShaderGlslVersion::Glsl120,
+            SkinnedShaderGlslVersion::Glsl330,
+        ] {
+            for use_texture in [false, true] {
+                let program = standard_material_shader_pbr_skinned_dq_lit(use_texture, version);
+                assert_eq!(
+                    program.vertex,
+                    standard_material_shader_skinned_dq_lit(false, version).vertex,
+                    "PBR DQ shares the skinned DQ vertex stage"
+                );
+                for token in [
+                    "u_bone_real[64]",
+                    "u_bone_dual[64]",
+                    "dot(pivot, r7)",
+                    "bd = bd - br * dot(br, bd);",
+                ] {
+                    assert!(program.vertex.contains(token), "missing {token}");
+                }
+                for token in [
+                    "uniform mat4 u_view;",
+                    "GGX",
+                    "Fresnel",
+                    "Schlick",
+                    "u_emissive",
+                    "uniform vec4 u_point_pos[16];",
+                    "for (int i = 0; i < 16; i++)",
+                ] {
+                    assert!(program.fragment.contains(token), "missing {token}");
+                }
+                assert!(!program.fragment.contains("pow("));
+                let version_line = version.version_line();
+                assert!(program.vertex.starts_with(version_line));
+                assert!(program.fragment.starts_with(version_line));
+                match version {
+                    SkinnedShaderGlslVersion::Glsl120 => {
+                        assert!(program.vertex.contains("attribute vec4 a_joints2;"));
+                        assert!(!program.fragment.contains("fragColor"));
+                        if use_texture {
+                            assert!(program.fragment.contains("texture2D(u_texture, v_uv)"));
+                            assert!(program.fragment.contains("u_use_texture != 0"));
+                        } else {
+                            assert!(!program.fragment.contains("texture2D"));
+                            assert!(!program.fragment.contains("u_texture"));
+                        }
+                    }
+                    SkinnedShaderGlslVersion::Glsl330 => {
+                        assert!(program.vertex.contains("in vec4 a_joints2;"));
+                        assert!(program.fragment.contains("out vec4 fragColor;"));
+                        assert!(!program.vertex.contains("attribute "));
+                        assert!(!program.fragment.contains("varying "));
+                        assert!(!program.fragment.contains("gl_FragColor"));
+                        if use_texture {
+                            assert!(program.fragment.contains("texture(u_texture, v_uv)"));
+                            assert!(program.fragment.contains("u_use_texture != 0"));
+                        } else {
+                            assert!(!program.fragment.contains("texture("));
+                            assert!(!program.fragment.contains("u_texture"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lambert_skinned_shaders_are_unchanged_by_pbr_variants() {
+        let lambert = [
+            standard_material_shader_skinned_lit(false),
+            standard_material_shader_skinned_lit(true),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl330),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl330),
+        ];
+        assert_eq!(lambert[0].vertex, SKINNED_LIT_VERTEX);
+        assert_eq!(lambert[0].fragment, LIT_UNTEXTURED_FRAGMENT);
+        assert_eq!(lambert[1].fragment, LIT_TEXTURED_FRAGMENT);
+        assert_eq!(
+            lambert[2].vertex,
+            skinned_dq_vertex_source(SkinnedShaderGlslVersion::Glsl120)
+        );
+        assert_eq!(lambert[2].fragment, LIT_UNTEXTURED_FRAGMENT);
+        assert_eq!(lambert[3].fragment, LIT_TEXTURED_FRAGMENT);
+        assert_eq!(
+            lambert[4].vertex,
+            skinned_dq_vertex_source(SkinnedShaderGlslVersion::Glsl330)
+        );
+        assert_eq!(lambert[4].fragment, LIT_UNTEXTURED_FRAGMENT_330);
+        assert_eq!(lambert[5].fragment, LIT_TEXTURED_FRAGMENT_330);
+        for program in &lambert {
+            assert!(!program.fragment.contains("GGX"));
+            assert!(!program.fragment.contains("u_metallic"));
+        }
+    }
+
+    #[test]
+    fn pbr_skinned_shaders_are_unique_deterministic_and_registerable() {
+        let pbr_programs = [
+            standard_material_shader_pbr_lit(false),
+            standard_material_shader_pbr_lit(true),
+            standard_material_shader_pbr_lit_330(false),
+            standard_material_shader_pbr_lit_330(true),
+            standard_material_shader_pbr_skinned_lit(false),
+            standard_material_shader_pbr_skinned_lit(true),
+            standard_material_shader_pbr_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_pbr_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_pbr_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl330),
+            standard_material_shader_pbr_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl330),
+        ];
+        let mut names = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for program in &pbr_programs {
+            program.validate().unwrap();
+            assert!(
+                names.insert(program.name.clone()),
+                "duplicate PBR shader name {}",
+                program.name
+            );
+            assert!(
+                keys.insert(program.cache_key().unwrap()),
+                "duplicate PBR shader cache key for {}",
+                program.name
+            );
+        }
+        assert_eq!(names.len(), pbr_programs.len());
+        assert_eq!(keys.len(), pbr_programs.len());
+        let lambert_keys: BTreeSet<ShaderCacheKey> = [
+            standard_material_shader_skinned_lit(false),
+            standard_material_shader_skinned_lit(true),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl330),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl330),
+        ]
+        .iter()
+        .map(|program| program.cache_key().unwrap())
+        .collect();
+        assert!(keys.is_disjoint(&lambert_keys));
+
+        assert_eq!(
+            standard_material_shader_pbr_skinned_lit(false),
+            pbr_programs[4]
+        );
+        assert_eq!(
+            standard_material_shader_pbr_skinned_lit(true),
+            pbr_programs[5]
+        );
+        assert_eq!(
+            standard_material_shader_pbr_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl120),
+            pbr_programs[6]
+        );
+        assert_eq!(
+            standard_material_shader_pbr_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl330),
+            pbr_programs[9]
+        );
+
+        let mut library = ShaderLibrary::new();
+        for program in pbr_programs {
+            library.register(program).unwrap();
+        }
+        for program in [
+            standard_material_shader_skinned_lit(false),
+            standard_material_shader_skinned_lit(true),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl120),
+            standard_material_shader_skinned_dq_lit(false, SkinnedShaderGlslVersion::Glsl330),
+            standard_material_shader_skinned_dq_lit(true, SkinnedShaderGlslVersion::Glsl330),
+        ] {
+            library.register(program).unwrap();
+        }
+        let registered = library.names();
+        for expected in [
+            "standard_pbr_skinned_dq_lit_textured",
+            "standard_pbr_skinned_dq_lit_textured_330",
+            "standard_pbr_skinned_dq_lit_untextured",
+            "standard_pbr_skinned_dq_lit_untextured_330",
+            "standard_pbr_skinned_lit_textured",
+            "standard_pbr_skinned_lit_untextured",
+            "standard_skinned_lit_textured",
+            "standard_skinned_lit_untextured",
+        ] {
+            assert!(
+                registered.contains(&expected),
+                "missing registered shader {expected}"
+            );
+        }
     }
 }

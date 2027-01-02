@@ -33,8 +33,10 @@ use crate::render::{
 use crate::resource::ResourceHandle;
 use crate::shader::{
     particle_billboard_shader, standard_material_shader, standard_material_shader_lit,
-    standard_material_shader_skinned_dq_lit, standard_material_shader_skinned_lit, ShaderCacheKey,
-    ShaderProgram, SkinnedShaderGlslVersion, SKINNED_MAX_JOINTS,
+    standard_material_shader_pbr_lit, standard_material_shader_pbr_skinned_dq_lit,
+    standard_material_shader_pbr_skinned_lit, standard_material_shader_skinned_dq_lit,
+    standard_material_shader_skinned_lit, ShaderCacheKey, ShaderProgram, SkinnedShaderGlslVersion,
+    SKINNED_MAX_JOINTS,
 };
 use crate::skinning::SkinWeights;
 use crate::ui_core::{ClipRect, Color, UiBatch, UiDrawList, UiShader, UiVertex};
@@ -321,6 +323,7 @@ struct ShaderApi {
     uniform_3f: unsafe extern "system" fn(c_int, f32, f32, f32),
     uniform_4fv: unsafe extern "system" fn(c_int, c_int, *const f32),
     uniform_2f: unsafe extern "system" fn(c_int, f32, f32),
+    uniform_1f: unsafe extern "system" fn(c_int, f32),
     uniform_1i: unsafe extern "system" fn(c_int, c_int),
     vertex_attrib_pointer: unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void),
     enable_vertex_attrib_array: unsafe extern "system" fn(u32),
@@ -383,6 +386,7 @@ impl ShaderApi {
                 unsafe extern "system" fn(c_int, c_int, *const f32)
             ),
             uniform_2f: load_proc!("glUniform2f", unsafe extern "system" fn(c_int, f32, f32)),
+            uniform_1f: load_proc!("glUniform1f", unsafe extern "system" fn(c_int, f32)),
             uniform_1i: load_proc!("glUniform1i", unsafe extern "system" fn(c_int, c_int)),
             vertex_attrib_pointer: load_proc!(
                 "glVertexAttribPointer",
@@ -415,6 +419,9 @@ struct GlShaderProgram {
     u_point_pos: c_int,
     u_point_color: c_int,
     u_point_light_count: c_int,
+    u_metallic: c_int,
+    u_roughness: c_int,
+    u_emissive: c_int,
     a_position: c_int,
     a_uv: c_int,
     a_normal: c_int,
@@ -473,12 +480,21 @@ struct ShaderState {
     textured: GlShaderProgram,
     lit_untextured: Option<GlShaderProgram>,
     lit_textured: Option<GlShaderProgram>,
+    pbr_untextured: Option<GlShaderProgram>,
+    pbr_textured: Option<GlShaderProgram>,
+    pbr_error: Option<String>,
     skinned_untextured: Option<GlShaderProgram>,
     skinned_textured: Option<GlShaderProgram>,
     skinned_error: Option<String>,
     skinned_dq_untextured: Option<GlShaderProgram>,
     skinned_dq_textured: Option<GlShaderProgram>,
     skinned_dq_error: Option<String>,
+    pbr_skinned_untextured: Option<GlShaderProgram>,
+    pbr_skinned_textured: Option<GlShaderProgram>,
+    pbr_skinned_error: Option<String>,
+    pbr_skinned_dq_untextured: Option<GlShaderProgram>,
+    pbr_skinned_dq_textured: Option<GlShaderProgram>,
+    pbr_skinned_dq_error: Option<String>,
     particle_untextured: Option<GlParticleShaderProgram>,
     particle_textured: Option<GlParticleShaderProgram>,
 }
@@ -728,6 +744,7 @@ fn build_planar_reflection_program_report(
 enum ShadingMode {
     Unlit,
     Lit,
+    Pbr,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -763,6 +780,19 @@ fn build_shader_program_report(
         } else {
             SkinningMode::None
         },
+    };
+    build_shader_program_report_inner(api, source, flags)
+}
+
+fn build_pbr_shader_program_report(
+    api: &ShaderApi,
+    source: &ShaderProgram,
+    textured: bool,
+) -> Result<GlShaderProgram, String> {
+    let flags = ShaderVariantFlags {
+        textured,
+        shading: ShadingMode::Pbr,
+        skinning: SkinningMode::None,
     };
     build_shader_program_report_inner(api, source, flags)
 }
@@ -856,6 +886,47 @@ fn query_skinning_locations(
     }
 }
 
+/// Query the light uniforms and normal attribute shared by lit and PBR programs.
+type LitLocationQuery = (c_int, c_int, c_int, c_int, c_int, c_int, c_int);
+
+fn query_lit_locations(api: &ShaderApi, program: u32, shading: ShadingMode) -> LitLocationQuery {
+    if matches!(shading, ShadingMode::Unlit) {
+        return (-1, -1, -1, -1, -1, -1, -1);
+    }
+    // SAFETY: `program` was linked in the current context; the queries neither mutate nor
+    // delete GL objects and the name pointers are NUL-terminated literals.
+    unsafe {
+        (
+            (api.get_uniform_location)(program, b"u_light_dir\0".as_ptr().cast()),
+            (api.get_uniform_location)(program, b"u_light_color\0".as_ptr().cast()),
+            (api.get_uniform_location)(program, b"u_ambient\0".as_ptr().cast()),
+            (api.get_uniform_location)(program, b"u_point_pos\0".as_ptr().cast()),
+            (api.get_uniform_location)(program, b"u_point_color\0".as_ptr().cast()),
+            (api.get_uniform_location)(program, b"u_point_light_count\0".as_ptr().cast()),
+            (api.get_attrib_location)(program, b"a_normal\0".as_ptr().cast()),
+        )
+    }
+}
+
+fn query_pbr_locations(
+    api: &ShaderApi,
+    program: u32,
+    shading: ShadingMode,
+) -> (c_int, c_int, c_int) {
+    if !matches!(shading, ShadingMode::Pbr) {
+        return (-1, -1, -1);
+    }
+    // SAFETY: `program` was linked in the current context; the name pointers are
+    // NUL-terminated literals and the queries are read-only.
+    unsafe {
+        (
+            (api.get_uniform_location)(program, b"u_metallic\0".as_ptr().cast()),
+            (api.get_uniform_location)(program, b"u_roughness\0".as_ptr().cast()),
+            (api.get_uniform_location)(program, b"u_emissive\0".as_ptr().cast()),
+        )
+    }
+}
+
 /// Query the validated uniform and attribute locations of a linked program.
 ///
 /// Deletes `program` and returns a typed error when any location required by the selected
@@ -889,19 +960,9 @@ fn resolve_shader_locations(
             u_point_color,
             u_point_light_count,
             a_normal,
-        ) = if matches!(flags.shading, ShadingMode::Lit) {
-            (
-                (api.get_uniform_location)(program, b"u_light_dir\0".as_ptr().cast()),
-                (api.get_uniform_location)(program, b"u_light_color\0".as_ptr().cast()),
-                (api.get_uniform_location)(program, b"u_ambient\0".as_ptr().cast()),
-                (api.get_uniform_location)(program, b"u_point_pos\0".as_ptr().cast()),
-                (api.get_uniform_location)(program, b"u_point_color\0".as_ptr().cast()),
-                (api.get_uniform_location)(program, b"u_point_light_count\0".as_ptr().cast()),
-                (api.get_attrib_location)(program, b"a_normal\0".as_ptr().cast()),
-            )
-        } else {
-            (-1, -1, -1, -1, -1, -1, -1)
-        };
+        ) = query_lit_locations(api, program, flags.shading);
+        let (u_metallic, u_roughness, u_emissive) =
+            query_pbr_locations(api, program, flags.shading);
         let (u_bone, u_bone_real, u_bone_dual, a_joints, a_weights, a_joints2, a_weights2) =
             query_skinning_locations(api, program, flags);
         let a_position = (api.get_attrib_location)(program, b"a_position\0".as_ptr().cast());
@@ -922,6 +983,8 @@ fn resolve_shader_locations(
                     && u_point_color >= 0
                     && u_point_light_count >= 0
                     && a_normal >= 0))
+            && (!matches!(flags.shading, ShadingMode::Pbr)
+                || (u_metallic >= 0 && u_roughness >= 0 && u_emissive >= 0))
             && (matches!(
                 flags.skinning,
                 SkinningMode::None | SkinningMode::DualQuaternion
@@ -948,6 +1011,9 @@ fn resolve_shader_locations(
             u_point_pos,
             u_point_color,
             u_point_light_count,
+            u_metallic,
+            u_roughness,
+            u_emissive,
             a_position,
             a_uv,
             a_normal,
@@ -1531,6 +1597,20 @@ struct SkinnedPrograms {
     error: Option<String>,
 }
 
+/// Vertex uniform components required for a skinned palette plus fixed shader state.
+///
+/// `components_per_joint` is 16 (`mat4`) for the LBS matrix palette or 8 (two
+/// `vec4` real/dual quaternions) for the DQ palette. Returns `c_int::MAX` when the
+/// calculation would overflow so the caller rejects the context as insufficient.
+fn skinned_palette_required_components(components_per_joint: usize) -> c_int {
+    c_int::try_from(
+        SKINNED_MAX_JOINTS
+            .saturating_mul(components_per_joint)
+            .saturating_add(SKINNED_UNIFORM_RESERVED_COMPONENTS),
+    )
+    .unwrap_or(c_int::MAX)
+}
+
 fn try_skinned_dq_program(
     api: &ShaderApi,
     textured: bool,
@@ -1565,12 +1645,7 @@ fn try_skinned_dq_program(
 
 fn load_skinned_dq_programs(api: &ShaderApi, available_components: c_int) -> SkinnedPrograms {
     // DQ palette: 2 vec4 uniforms per joint = 8 components/joint.
-    let required_components = c_int::try_from(
-        SKINNED_MAX_JOINTS
-            .saturating_mul(8)
-            .saturating_add(SKINNED_UNIFORM_RESERVED_COMPONENTS),
-    )
-    .unwrap_or(c_int::MAX);
+    let required_components = skinned_palette_required_components(8);
     if available_components < required_components {
         return SkinnedPrograms {
             untextured: None,
@@ -1624,12 +1699,7 @@ fn load_skinned_dq_programs(api: &ShaderApi, available_components: c_int) -> Ski
 fn load_skinned_programs(api: &ShaderApi, available_components: c_int) -> SkinnedPrograms {
     // Skinned lit programs require enough vertex uniform components for the whole
     // matrix palette plus the fixed material/lighting uniforms.
-    let required_components = c_int::try_from(
-        SKINNED_MAX_JOINTS
-            .saturating_mul(16)
-            .saturating_add(SKINNED_UNIFORM_RESERVED_COMPONENTS),
-    )
-    .unwrap_or(c_int::MAX);
+    let required_components = skinned_palette_required_components(16);
     if available_components < required_components {
         return SkinnedPrograms {
             untextured: None,
@@ -1673,6 +1743,209 @@ fn load_skinned_programs(api: &ShaderApi, available_components: c_int) -> Skinne
             // SAFETY: `untextured` belongs to the current context and is deleted once.
             unsafe {
                 (api.delete_program)(untextured.program);
+            }
+            SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            }
+        }
+    }
+}
+
+struct PbrPrograms {
+    untextured: Option<GlShaderProgram>,
+    textured: Option<GlShaderProgram>,
+    error: Option<String>,
+}
+
+/// Build both GLSL 120 PBR lit programs.
+///
+/// Both variants must compile and expose every uniform required by the PBR contract
+/// (`u_albedo`, `u_metallic`, `u_roughness`, `u_emissive`, lighting and matrices).
+/// A failure in either variant deletes the other program and records a typed reason
+/// so PBR materials fail explicitly instead of silently falling back to Lambert.
+fn load_pbr_programs(api: &ShaderApi) -> PbrPrograms {
+    let untextured =
+        match build_pbr_shader_program_report(api, &standard_material_shader_pbr_lit(false), false)
+        {
+            Ok(program) => program,
+            Err(error) => {
+                return PbrPrograms {
+                    untextured: None,
+                    textured: None,
+                    error: Some(error),
+                };
+            }
+        };
+    match build_pbr_shader_program_report(api, &standard_material_shader_pbr_lit(true), true) {
+        Ok(textured) => PbrPrograms {
+            untextured: Some(untextured),
+            textured: Some(textured),
+            error: None,
+        },
+        Err(error) => {
+            // SAFETY: `untextured` belongs to the current context and is deleted once.
+            unsafe {
+                (api.delete_program)(untextured.program);
+            }
+            PbrPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            }
+        }
+    }
+}
+
+/// Build both GLSL 120 PBR lit skinned LBS programs.
+///
+/// Uses the same matrix-palette uniform budget as [`load_skinned_programs`] and
+/// requires every PBR and skinning uniform/attribute to link. A failure in either
+/// variant deletes the other program and records a typed reason so PBR skinned draws
+/// fail explicitly instead of falling back to Lambert.
+fn load_pbr_skinned_programs(api: &ShaderApi, available_components: c_int) -> SkinnedPrograms {
+    let required_components = skinned_palette_required_components(16);
+    if available_components < required_components {
+        return SkinnedPrograms {
+            untextured: None,
+            textured: None,
+            error: Some(format!(
+                "PBR skinned shader pipeline requires {required_components} vertex uniform \
+                 components for a {SKINNED_MAX_JOINTS}-joint matrix palette but \
+                 GL_MAX_VERTEX_UNIFORM_COMPONENTS is {available_components}"
+            )),
+        };
+    }
+    let untextured_flags = ShaderVariantFlags {
+        textured: false,
+        shading: ShadingMode::Pbr,
+        skinning: SkinningMode::Matrix,
+    };
+    let untextured = match build_shader_program_report_inner(
+        api,
+        &standard_material_shader_pbr_skinned_lit(false),
+        untextured_flags,
+    ) {
+        Ok(program) => program,
+        Err(error) => {
+            return SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            };
+        }
+    };
+    let textured_flags = ShaderVariantFlags {
+        textured: true,
+        shading: ShadingMode::Pbr,
+        skinning: SkinningMode::Matrix,
+    };
+    match build_shader_program_report_inner(
+        api,
+        &standard_material_shader_pbr_skinned_lit(true),
+        textured_flags,
+    ) {
+        Ok(textured) => SkinnedPrograms {
+            untextured: Some(untextured),
+            textured: Some(textured),
+            error: None,
+        },
+        Err(error) => {
+            // SAFETY: `untextured` belongs to the current context and is deleted once.
+            unsafe {
+                (api.delete_program)(untextured.program);
+            }
+            SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            }
+        }
+    }
+}
+
+fn try_pbr_skinned_dq_program(
+    api: &ShaderApi,
+    textured: bool,
+    flags: ShaderVariantFlags,
+) -> Result<GlShaderProgram, String> {
+    let mut errors = String::new();
+    for version in [
+        SkinnedShaderGlslVersion::Glsl120,
+        SkinnedShaderGlslVersion::Glsl330,
+    ] {
+        let source = standard_material_shader_pbr_skinned_dq_lit(textured, version);
+        match build_shader_program_report_inner(api, &source, flags) {
+            Ok(program) => return Ok(program),
+            Err(error) => {
+                if !errors.is_empty() {
+                    errors.push_str("; ");
+                }
+                errors.push_str(&error);
+            }
+        }
+    }
+    Err(if errors.is_empty() {
+        if textured {
+            "PBR skinned DQ textured shader compilation failed".to_string()
+        } else {
+            "PBR skinned DQ shader compilation failed".to_string()
+        }
+    } else {
+        errors
+    })
+}
+
+/// Build both PBR lit skinned DQ programs with GLSL 120/330 fallback.
+///
+/// DQ uses half the palette uniform components of the matrix path (8 per joint),
+/// so it can remain available on contexts that cannot fit the 64-joint matrix
+/// palette. Failures delete any partial program and record a typed reason in
+/// `pbr_skinned_dq_error`.
+fn load_pbr_skinned_dq_programs(api: &ShaderApi, available_components: c_int) -> SkinnedPrograms {
+    let required_components = skinned_palette_required_components(8);
+    if available_components < required_components {
+        return SkinnedPrograms {
+            untextured: None,
+            textured: None,
+            error: Some(format!(
+                "PBR skinned DQ shader pipeline requires {required_components} vertex uniform \
+                 components for a {SKINNED_MAX_JOINTS}-joint DQ palette but \
+                 GL_MAX_VERTEX_UNIFORM_COMPONENTS is {available_components}"
+            )),
+        };
+    }
+    let untextured_flags = ShaderVariantFlags {
+        textured: false,
+        shading: ShadingMode::Pbr,
+        skinning: SkinningMode::DualQuaternion,
+    };
+    let untextured_program = match try_pbr_skinned_dq_program(api, false, untextured_flags) {
+        Ok(program) => program,
+        Err(error) => {
+            return SkinnedPrograms {
+                untextured: None,
+                textured: None,
+                error: Some(error),
+            };
+        }
+    };
+    let textured_flags = ShaderVariantFlags {
+        textured: true,
+        shading: ShadingMode::Pbr,
+        skinning: SkinningMode::DualQuaternion,
+    };
+    match try_pbr_skinned_dq_program(api, true, textured_flags) {
+        Ok(textured) => SkinnedPrograms {
+            untextured: Some(untextured_program),
+            textured: Some(textured),
+            error: None,
+        },
+        Err(error) => {
+            // SAFETY: `untextured_program` belongs to the current context and is deleted once.
+            unsafe {
+                (api.delete_program)(untextured_program.program);
             }
             SkinnedPrograms {
                 untextured: None,
@@ -1733,8 +2006,12 @@ impl ShaderState {
             false,
         )
         .ok();
+        // PBR programs are optional for legacy materials but required for `Material.pbr`.
+        let pbr = load_pbr_programs(&api);
         let skinned = load_skinned_programs(&api, vertex_uniform_component_limit());
         let skinned_dq = load_skinned_dq_programs(&api, vertex_uniform_component_limit());
+        let pbr_skinned = load_pbr_skinned_programs(&api, vertex_uniform_component_limit());
+        let pbr_skinned_dq = load_pbr_skinned_dq_programs(&api, vertex_uniform_component_limit());
         let particle_untextured =
             build_particle_shader_program_report(&api, &particle_billboard_shader(false), false)
                 .ok();
@@ -1746,12 +2023,21 @@ impl ShaderState {
             textured,
             lit_untextured,
             lit_textured,
+            pbr_untextured: pbr.untextured,
+            pbr_textured: pbr.textured,
+            pbr_error: pbr.error,
             skinned_untextured: skinned.untextured,
             skinned_textured: skinned.textured,
             skinned_error: skinned.error,
             skinned_dq_untextured: skinned_dq.untextured,
             skinned_dq_textured: skinned_dq.textured,
             skinned_dq_error: skinned_dq.error,
+            pbr_skinned_untextured: pbr_skinned.untextured,
+            pbr_skinned_textured: pbr_skinned.textured,
+            pbr_skinned_error: pbr_skinned.error,
+            pbr_skinned_dq_untextured: pbr_skinned_dq.untextured,
+            pbr_skinned_dq_textured: pbr_skinned_dq.textured,
+            pbr_skinned_dq_error: pbr_skinned_dq.error,
             particle_untextured,
             particle_textured,
         })
@@ -1771,6 +2057,12 @@ impl ShaderState {
             if let Some(program) = self.lit_textured.as_ref() {
                 (self.api.delete_program)(program.program);
             }
+            if let Some(program) = self.pbr_untextured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.pbr_textured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
             if let Some(program) = self.skinned_untextured.as_ref() {
                 (self.api.delete_program)(program.program);
             }
@@ -1781,6 +2073,18 @@ impl ShaderState {
                 (self.api.delete_program)(program.program);
             }
             if let Some(program) = self.skinned_dq_textured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.pbr_skinned_untextured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.pbr_skinned_textured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.pbr_skinned_dq_untextured.as_ref() {
+                (self.api.delete_program)(program.program);
+            }
+            if let Some(program) = self.pbr_skinned_dq_textured.as_ref() {
                 (self.api.delete_program)(program.program);
             }
             if let Some(program) = self.particle_untextured.as_ref() {
@@ -2811,6 +3115,170 @@ pub(crate) fn pack_lighting(lighting: &RenderLighting) -> PackedLighting {
     }
 }
 
+/// Validated PBR uniforms ready for the GLSL PBR lit programs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PbrUniformValues {
+    albedo: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    emissive: [f32; 3],
+}
+
+/// Per-draw shader state passed to `bind_shader_draw_state`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShaderDrawState {
+    lit: bool,
+    pbr: Option<PbrUniformValues>,
+}
+
+/// Validate `material.pbr` and extract the values uploaded to the PBR uniforms.
+///
+/// Returns `Ok(None)` for legacy Lambert/unlit materials; a malformed PBR payload
+/// (possible through the public `pbr` field) is rejected with a typed message so it
+/// never reaches the GPU.
+fn pbr_uniform_values(material: &Material) -> Result<Option<PbrUniformValues>, String> {
+    let Some(pbr) = material.pbr.as_ref() else {
+        return Ok(None);
+    };
+    pbr.validate()
+        .map_err(|error| format!("invalid PBR material parameters: {error}"))?;
+    Ok(Some(PbrUniformValues {
+        albedo: pbr.base_color,
+        metallic: pbr.metallic,
+        roughness: pbr.roughness,
+        emissive: pbr.emissive,
+    }))
+}
+
+fn pbr_program_unavailable_error(textured: bool, reason: Option<&str>) -> String {
+    let variant = if textured { "textured" } else { "untextured" };
+    match reason {
+        Some(reason) => format!(
+            "PBR material requires the {variant} PBR shader program, which failed to compile or link: {reason}"
+        ),
+        None => format!(
+            "PBR material requires the {variant} PBR shader program, which is unavailable"
+        ),
+    }
+}
+
+/// Pick the skinned shader program with DQ preferred over the LBS matrix path.
+///
+/// Returns `(program, use_dq)`. PBR skinned draws use the same preference order but
+/// report a PBR-specific error when neither variant is available so they can never
+/// silently fall back to the Lambert programs. Legacy Lambert skinned draws keep the
+/// existing fallback error wording.
+fn select_skinned_program<'a, T>(
+    dq_program: Option<&'a T>,
+    matrix_program: Option<&'a T>,
+    dq_error: Option<&str>,
+    matrix_error: Option<&str>,
+    pbr: bool,
+) -> Result<(&'a T, bool), String> {
+    if let Some(program) = dq_program {
+        return Ok((program, true));
+    }
+    if let Some(program) = matrix_program {
+        return Ok((program, false));
+    }
+    if pbr {
+        return Err(match (dq_error, matrix_error) {
+            (Some(dq), Some(matrix)) => {
+                format!("PBR skinned shader programs are unavailable (DQ: {dq}; matrix: {matrix})")
+            }
+            (Some(dq), None) => format!("PBR skinned shader programs are unavailable: DQ: {dq}"),
+            (None, Some(matrix)) => {
+                format!("PBR skinned shader programs are unavailable: matrix: {matrix}")
+            }
+            (None, None) => "PBR skinned shader programs are unavailable".to_string(),
+        });
+    }
+    Err(match (dq_error, matrix_error) {
+        (Some(dq), Some(matrix)) => {
+            format!("skinned shader programs are unavailable (DQ: {dq}; matrix: {matrix})")
+        }
+        (Some(dq), None) => dq.to_string(),
+        (None, Some(matrix)) => matrix.to_string(),
+        (None, None) => "skinned shader programs are unavailable".to_string(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexedShaderKind {
+    UnlitUntextured,
+    UnlitTextured,
+    LambertUntextured,
+    LambertTextured,
+    PbrUntextured,
+    PbrTextured,
+}
+
+/// Choose the indexed draw program variant from material/mesh state.
+///
+/// PBR materials always require normals and an existing PBR program (never Lambert or
+/// the unlit base shader). Legacy materials keep the previous Lambert-with-unlit-fallback
+/// selection.
+fn select_indexed_shader_kind(
+    has_pbr: bool,
+    has_normals: bool,
+    textured: bool,
+) -> Result<IndexedShaderKind, String> {
+    if has_pbr {
+        if !has_normals {
+            return Err("PBR material requires a mesh with per-vertex normals".into());
+        }
+        Ok(if textured {
+            IndexedShaderKind::PbrTextured
+        } else {
+            IndexedShaderKind::PbrUntextured
+        })
+    } else if has_normals {
+        Ok(if textured {
+            IndexedShaderKind::LambertTextured
+        } else {
+            IndexedShaderKind::LambertUntextured
+        })
+    } else {
+        Ok(if textured {
+            IndexedShaderKind::UnlitTextured
+        } else {
+            IndexedShaderKind::UnlitUntextured
+        })
+    }
+}
+
+fn resolve_indexed_program(
+    shaders: &ShaderState,
+    kind: IndexedShaderKind,
+) -> Result<(&GlShaderProgram, bool), String> {
+    match kind {
+        IndexedShaderKind::PbrUntextured => match shaders.pbr_untextured.as_ref() {
+            Some(program) => Ok((program, true)),
+            None => Err(pbr_program_unavailable_error(
+                false,
+                shaders.pbr_error.as_deref(),
+            )),
+        },
+        IndexedShaderKind::PbrTextured => match shaders.pbr_textured.as_ref() {
+            Some(program) => Ok((program, true)),
+            None => Err(pbr_program_unavailable_error(
+                true,
+                shaders.pbr_error.as_deref(),
+            )),
+        },
+        IndexedShaderKind::LambertUntextured => Ok(match shaders.lit_untextured.as_ref() {
+            Some(program) => (program, true),
+            None => (&shaders.untextured, false),
+        }),
+        IndexedShaderKind::LambertTextured => Ok(match shaders.lit_textured.as_ref() {
+            Some(program) => (program, true),
+            None => (&shaders.textured, false),
+        }),
+        IndexedShaderKind::UnlitUntextured => Ok((&shaders.untextured, false)),
+        IndexedShaderKind::UnlitTextured => Ok((&shaders.textured, false)),
+    }
+}
+
 struct GlParticleBatch {
     capacity: usize,
     count: usize,
@@ -2856,13 +3324,25 @@ impl GlRenderer {
             Ok(state) => {
                 let skinned_ready =
                     state.skinned_untextured.is_some() && state.skinned_textured.is_some();
-                let status = if skinned_ready {
+                let mut status = if skinned_ready {
                     "ok".to_string()
                 } else if let Some(error) = state.skinned_error.as_ref() {
                     format!("base ok; skinned fixed-function: {error}")
                 } else {
                     "base ok; skinned unavailable".to_string()
                 };
+                if let Some(error) = state.pbr_error.as_ref() {
+                    status.push_str("; pbr unavailable: ");
+                    status.push_str(error);
+                }
+                if let Some(error) = state.pbr_skinned_error.as_ref() {
+                    status.push_str("; pbr skinned unavailable: ");
+                    status.push_str(error);
+                }
+                if let Some(error) = state.pbr_skinned_dq_error.as_ref() {
+                    status.push_str("; pbr skinned dq unavailable: ");
+                    status.push_str(error);
+                }
                 (Some(state), status)
             }
             Err(error) => (None, format!("fixed-function fallback: {error}")),
@@ -2950,21 +3430,27 @@ impl GlRenderer {
         material: &Material,
         model: &Mat4,
         texture: Option<u32>,
-        lit: bool,
+        state: ShaderDrawState,
     ) {
+        let ShaderDrawState { lit, pbr } = state;
         (api.use_program)(program.program);
         // `render.rs` matrices are stored column-major, matching OpenGL's default
         // non-transposed uniform layout.
         (api.uniform_matrix_4fv)(program.u_projection, 1, 0, self.projection.as_ptr());
         (api.uniform_matrix_4fv)(program.u_view, 1, 0, self.view.as_ptr());
         (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
-        (api.uniform_4f)(
-            program.u_albedo,
-            material.albedo[0],
-            material.albedo[1],
-            material.albedo[2],
-            material.albedo[3],
-        );
+        let albedo = pbr.map_or(material.albedo, |values| values.albedo);
+        (api.uniform_4f)(program.u_albedo, albedo[0], albedo[1], albedo[2], albedo[3]);
+        if let Some(values) = pbr {
+            (api.uniform_1f)(program.u_metallic, values.metallic);
+            (api.uniform_1f)(program.u_roughness, values.roughness);
+            (api.uniform_3f)(
+                program.u_emissive,
+                values.emissive[0],
+                values.emissive[1],
+                values.emissive[2],
+            );
+        }
         if lit {
             let packed = pack_lighting(&self.lighting);
             (api.uniform_3f)(
@@ -3019,25 +3505,14 @@ impl GlRenderer {
         let count = c_int::try_from(indices.len())
             .map_err(|_| "draw index count is too large".to_string())?;
         let api = &shaders.api;
+        let pbr_values = pbr_uniform_values(material)?;
         let mesh_normals = mesh
             .normals()
             .filter(|normals| normals.len() == mesh.vertices.len());
-        let lit_program = if mesh.has_normals() && mesh_normals.is_some() {
-            if texture.is_some() {
-                shaders.lit_textured.as_ref()
-            } else {
-                shaders.lit_untextured.as_ref()
-            }
-        } else {
-            None
-        };
-        let program = if let Some(program) = lit_program {
-            program
-        } else if texture.is_some() {
-            &shaders.textured
-        } else {
-            &shaders.untextured
-        };
+        let has_normals = mesh.has_normals() && mesh_normals.is_some();
+        let kind =
+            select_indexed_shader_kind(pbr_values.is_some(), has_normals, texture.is_some())?;
+        let (program, lit) = resolve_indexed_program(shaders, kind)?;
         let mut positions = Vec::with_capacity(mesh.vertices.len().saturating_mul(3));
         let mut uvs = Vec::with_capacity(mesh.vertices.len().saturating_mul(2));
         for vertex in &mesh.vertices {
@@ -3045,7 +3520,9 @@ impl GlRenderer {
             uvs.extend_from_slice(&vertex.uv);
         }
         let mut normals = Vec::new();
-        if let Some(mesh_normals) = lit_program.and(mesh_normals) {
+        if lit {
+            let mesh_normals = mesh_normals
+                .ok_or_else(|| "lit shader requires per-vertex mesh normals".to_string())?;
             normals.reserve(mesh.vertices.len().saturating_mul(3));
             for normal in mesh_normals {
                 normals.extend_from_slice(normal);
@@ -3060,7 +3537,10 @@ impl GlRenderer {
                 material,
                 model,
                 texture,
-                lit_program.is_some(),
+                ShaderDrawState {
+                    lit,
+                    pbr: pbr_values,
+                },
             );
             let position_location = program.a_position as u32;
             (api.enable_vertex_attrib_array)(position_location);
@@ -3080,7 +3560,7 @@ impl GlRenderer {
             } else {
                 None
             };
-            let normal_location = if lit_program.is_some() {
+            let normal_location = if lit {
                 let location = program.a_normal as u32;
                 (api.enable_vertex_attrib_array)(location);
                 (api.vertex_attrib_pointer)(location, 3, GL_FLOAT, 0, 0, normals.as_ptr().cast());
@@ -3517,6 +3997,11 @@ impl Renderer for GlRenderer {
                                 &mesh_data.indices[..count],
                             )?;
                         } else {
+                            if material_data.pbr.is_some() {
+                                return Err(
+                                    "PBR material requires the OpenGL shader pipeline".to_string()
+                                );
+                            }
                             glMatrixMode(GL_PROJECTION);
                             glLoadMatrixf(self.projection.as_ptr());
                             glMatrixMode(GL_MODELVIEW);
@@ -3571,6 +4056,7 @@ impl Renderer for GlRenderer {
                         if count == 0 || count > mesh_data.indices.len() {
                             return Err("draw index count is out of range".into());
                         }
+                        let pbr_values = pbr_uniform_values(material_data)?;
                         if usize::from(mesh_data.max_joint_used) >= palette_data.joint_count {
                             return Err(format!(
                                 "skinned palette has {} joints but mesh uses joint {}",
@@ -3582,6 +4068,11 @@ impl Renderer for GlRenderer {
                             None => None,
                         };
                         if self.shaders.is_none() {
+                            if pbr_values.is_some() {
+                                return Err(
+                                    "PBR material requires the OpenGL shader pipeline".to_string()
+                                );
+                            }
                             // Fixed-function fallback: CPU-skin the mesh so characters and
                             // animations still render on OpenGL 1.x/software contexts.
                             glMatrixMode(GL_PROJECTION);
@@ -3621,32 +4112,46 @@ impl Renderer for GlRenderer {
                             .shaders
                             .as_ref()
                             .ok_or_else(|| "shader pipeline is unavailable".to_string())?;
-                        let dq_program = if texture.is_some() {
-                            shaders.skinned_dq_textured.as_ref()
+                        let pbr_skinned = pbr_values.is_some();
+                        let textured_skinned = texture.is_some();
+                        let (dq_program, matrix_program, dq_error, matrix_error) = if pbr_skinned {
+                            (
+                                if textured_skinned {
+                                    shaders.pbr_skinned_dq_textured.as_ref()
+                                } else {
+                                    shaders.pbr_skinned_dq_untextured.as_ref()
+                                },
+                                if textured_skinned {
+                                    shaders.pbr_skinned_textured.as_ref()
+                                } else {
+                                    shaders.pbr_skinned_untextured.as_ref()
+                                },
+                                shaders.pbr_skinned_dq_error.as_deref(),
+                                shaders.pbr_skinned_error.as_deref(),
+                            )
                         } else {
-                            shaders.skinned_dq_untextured.as_ref()
+                            (
+                                if textured_skinned {
+                                    shaders.skinned_dq_textured.as_ref()
+                                } else {
+                                    shaders.skinned_dq_untextured.as_ref()
+                                },
+                                if textured_skinned {
+                                    shaders.skinned_textured.as_ref()
+                                } else {
+                                    shaders.skinned_untextured.as_ref()
+                                },
+                                shaders.skinned_dq_error.as_deref(),
+                                shaders.skinned_error.as_deref(),
+                            )
                         };
-                        let matrix_program = if texture.is_some() {
-                            shaders.skinned_textured.as_ref()
-                        } else {
-                            shaders.skinned_untextured.as_ref()
-                        };
-                        let (program, use_dq) = if let Some(program) = dq_program {
-                            (program, true)
-                        } else if let Some(program) = matrix_program {
-                            (program, false)
-                        } else {
-                            let dq_err = shaders.skinned_dq_error.clone();
-                            let matrix_err = shaders.skinned_error.clone();
-                            return Err(match (dq_err, matrix_err) {
-                                (Some(dq), Some(matrix)) => format!(
-                                    "skinned shader programs are unavailable (DQ: {dq}; matrix: {matrix})"
-                                ),
-                                (Some(dq), None) => dq,
-                                (None, Some(matrix)) => matrix,
-                                (None, None) => "skinned shader programs are unavailable".to_string(),
-                            });
-                        };
+                        let (program, use_dq) = select_skinned_program(
+                            dq_program,
+                            matrix_program,
+                            dq_error,
+                            matrix_error,
+                            pbr_skinned,
+                        )?;
                         let api = &shaders.api;
                         let draw_count = c_int::try_from(count)
                             .map_err(|_| "draw index count is too large".to_string())?;
@@ -3658,7 +4163,10 @@ impl Renderer for GlRenderer {
                             material_data,
                             &model,
                             texture,
-                            true,
+                            ShaderDrawState {
+                                lit: true,
+                                pbr: pbr_values,
+                            },
                         );
                         if use_dq {
                             (api.uniform_4fv)(
@@ -4318,6 +4826,23 @@ impl Renderer for GlRenderer {
         material: &Material,
     ) -> Result<(), String> {
         Material::new(material.albedo)?;
+        let textured = material.texture.is_some();
+        if pbr_uniform_values(material)?.is_some() {
+            let Some(shaders) = self.shaders.as_ref() else {
+                return Err("PBR material requires the OpenGL shader pipeline".to_string());
+            };
+            let available = if textured {
+                shaders.pbr_textured.is_some()
+            } else {
+                shaders.pbr_untextured.is_some()
+            };
+            if !available {
+                return Err(pbr_program_unavailable_error(
+                    textured,
+                    shaders.pbr_error.as_deref(),
+                ));
+            }
+        }
         if let Some(texture) = material.texture {
             if !self.textures.contains_key(&texture) && !self.render_targets.contains_key(&texture)
             {
@@ -5758,5 +6283,383 @@ mod tests {
         );
         // Clearing twice (shutdown + drop) must not return stale handles.
         assert!(state.clear().is_empty());
+    }
+
+    #[test]
+    fn pbr_uniform_values_validates_and_extracts_parameters() {
+        use crate::material::PbrMaterialParams;
+
+        let legacy = Material::new([0.25, 0.5, 0.75, 1.0]).unwrap();
+        assert_eq!(pbr_uniform_values(&legacy), Ok(None));
+
+        let params = PbrMaterialParams {
+            base_color: [0.2, 0.4, 0.6, 0.8],
+            metallic: 0.7,
+            roughness: 0.35,
+            emissive: [0.01, 0.02, 0.03],
+            normal_scale: Some(2.0),
+            occlusion_strength: Some(0.5),
+        };
+        let material = Material::pbr(params).unwrap();
+        assert_eq!(
+            pbr_uniform_values(&material),
+            Ok(Some(PbrUniformValues {
+                albedo: params.base_color,
+                metallic: params.metallic,
+                roughness: params.roughness,
+                emissive: params.emissive,
+            }))
+        );
+
+        // The PBR uniforms are sourced from `pbr.base_color`, not the legacy albedo field.
+        let mut diverged = material;
+        diverged.albedo = [1.0, 0.0, 0.0, 1.0];
+        assert_eq!(
+            pbr_uniform_values(&diverged)
+                .unwrap()
+                .map(|values| values.albedo),
+            Some(params.base_color)
+        );
+
+        let invalid = [
+            PbrMaterialParams {
+                base_color: [f32::NAN, 0.0, 0.0, 1.0],
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                metallic: 1.5,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                roughness: 0.03,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                roughness: f32::INFINITY,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                emissive: [0.0, -0.1, 0.0],
+                ..PbrMaterialParams::default()
+            },
+        ];
+        for (index, bad) in invalid.iter().copied().enumerate() {
+            let broken = Material {
+                albedo: bad.base_color,
+                texture: None,
+                pbr: Some(bad),
+            };
+            let error = pbr_uniform_values(&broken).unwrap_err();
+            assert!(
+                error.contains("invalid PBR material parameters"),
+                "case {index}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_shader_selection_prefers_pbr_and_requires_normals() {
+        assert_eq!(
+            select_indexed_shader_kind(false, false, false),
+            Ok(IndexedShaderKind::UnlitUntextured)
+        );
+        assert_eq!(
+            select_indexed_shader_kind(false, false, true),
+            Ok(IndexedShaderKind::UnlitTextured)
+        );
+        assert_eq!(
+            select_indexed_shader_kind(false, true, false),
+            Ok(IndexedShaderKind::LambertUntextured)
+        );
+        assert_eq!(
+            select_indexed_shader_kind(false, true, true),
+            Ok(IndexedShaderKind::LambertTextured)
+        );
+        assert_eq!(
+            select_indexed_shader_kind(true, true, false),
+            Ok(IndexedShaderKind::PbrUntextured)
+        );
+        assert_eq!(
+            select_indexed_shader_kind(true, true, true),
+            Ok(IndexedShaderKind::PbrTextured)
+        );
+        for textured in [false, true] {
+            let error = select_indexed_shader_kind(true, false, textured).unwrap_err();
+            assert!(error.contains("normals"), "textured={textured}: {error}");
+        }
+    }
+
+    #[test]
+    fn pbr_program_unavailable_error_preserves_variant_and_reason() {
+        let untextured = pbr_program_unavailable_error(
+            false,
+            Some("GLSL fragment shader compilation failed: boom"),
+        );
+        assert!(untextured.contains("PBR material"));
+        assert!(untextured.contains("untextured"));
+        assert!(untextured.contains("boom"));
+
+        let textured = pbr_program_unavailable_error(true, None);
+        assert!(textured.contains("PBR material"));
+        assert!(textured.contains("textured"));
+        assert!(textured.contains("unavailable"));
+    }
+
+    #[test]
+    fn pbr_shader_reflection_matches_uniform_contract() {
+        for textured in [false, true] {
+            let program = crate::shader::standard_material_shader_pbr_lit(textured);
+            let reflection = program.reflect().unwrap();
+            assert_eq!(
+                reflection.uniform_kind("u_albedo"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_metallic"),
+                Some(ShaderUniformKind::Float)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_roughness"),
+                Some(ShaderUniformKind::Float)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_emissive"),
+                Some(ShaderUniformKind::Vec3)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_light_dir"),
+                Some(ShaderUniformKind::Vec3)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_light_color"),
+                Some(ShaderUniformKind::Vec3)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_ambient"),
+                Some(ShaderUniformKind::Vec3)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_point_pos"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_point_color"),
+                Some(ShaderUniformKind::Vec4)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_point_light_count"),
+                Some(ShaderUniformKind::Int)
+            );
+            if textured {
+                assert_eq!(
+                    reflection.uniform_kind("u_texture"),
+                    Some(ShaderUniformKind::Sampler2D)
+                );
+                assert_eq!(
+                    reflection.uniform_kind("u_use_texture"),
+                    Some(ShaderUniformKind::Int)
+                );
+            } else {
+                assert_eq!(reflection.uniform_kind("u_texture"), None);
+                assert_eq!(reflection.uniform_kind("u_use_texture"), None);
+            }
+            // The uniform names queried by `resolve_shader_locations` must match the
+            // shader source declarations exactly.
+            assert!(program.fragment.contains("uniform vec4 u_albedo;"));
+            assert!(program.fragment.contains("uniform float u_metallic;"));
+            assert!(program.fragment.contains("uniform float u_roughness;"));
+            assert!(program.fragment.contains("uniform vec3 u_emissive;"));
+        }
+    }
+
+    #[test]
+    fn skinned_palette_uniform_budget_matches_matrix_and_dq_contracts() {
+        assert_eq!(skinned_palette_required_components(16), 1088);
+        assert_eq!(skinned_palette_required_components(8), 576);
+        assert_eq!(skinned_palette_required_components(0), 64);
+        assert_eq!(skinned_palette_required_components(usize::MAX), c_int::MAX);
+    }
+
+    #[test]
+    fn skinned_program_selection_prefers_dq_and_reports_honest_errors() {
+        let dq = 1_u8;
+        let matrix = 2_u8;
+        let (selected, use_dq) =
+            select_skinned_program(Some(&dq), Some(&matrix), None, None, false).unwrap();
+        assert_eq!(*selected, dq);
+        assert!(use_dq);
+
+        let (selected, use_dq) =
+            select_skinned_program(None, Some(&matrix), Some("dq boom"), None, false).unwrap();
+        assert_eq!(*selected, matrix);
+        assert!(!use_dq);
+
+        let (selected, use_dq) =
+            select_skinned_program(Some(&dq), None, None, Some("matrix boom"), true).unwrap();
+        assert_eq!(*selected, dq);
+        assert!(use_dq);
+
+        // Legacy Lambert skinned draws keep the previous fallback wording.
+        assert_eq!(
+            select_skinned_program::<u8>(None, None, Some("dq fail"), Some("matrix fail"), false)
+                .unwrap_err(),
+            "skinned shader programs are unavailable (DQ: dq fail; matrix: matrix fail)"
+        );
+        assert_eq!(
+            select_skinned_program::<u8>(None, None, Some("dq fail"), None, false).unwrap_err(),
+            "dq fail"
+        );
+        assert_eq!(
+            select_skinned_program::<u8>(None, None, None, Some("matrix fail"), false).unwrap_err(),
+            "matrix fail"
+        );
+        assert_eq!(
+            select_skinned_program::<u8>(None, None, None, None, false).unwrap_err(),
+            "skinned shader programs are unavailable"
+        );
+
+        // PBR skinned draws never silently fall back to Lambert.
+        let both_pbr = select_skinned_program::<u8>(
+            None,
+            None,
+            Some("dq pbr fail"),
+            Some("matrix pbr fail"),
+            true,
+        )
+        .unwrap_err();
+        assert!(both_pbr.contains("PBR skinned shader programs are unavailable"));
+        assert!(both_pbr.contains("dq pbr fail"));
+        assert!(both_pbr.contains("matrix pbr fail"));
+        assert!(!both_pbr.contains("Lambert"));
+
+        let dq_pbr =
+            select_skinned_program::<u8>(None, None, Some("dq pbr fail"), None, true).unwrap_err();
+        assert!(dq_pbr.contains("PBR skinned shader programs are unavailable"));
+        assert!(dq_pbr.contains("DQ: dq pbr fail"));
+
+        let matrix_pbr =
+            select_skinned_program::<u8>(None, None, None, Some("matrix pbr fail"), true)
+                .unwrap_err();
+        assert!(matrix_pbr.contains("PBR skinned shader programs are unavailable"));
+        assert!(matrix_pbr.contains("matrix: matrix pbr fail"));
+
+        assert_eq!(
+            select_skinned_program::<u8>(None, None, None, None, true).unwrap_err(),
+            "PBR skinned shader programs are unavailable"
+        );
+    }
+
+    #[test]
+    fn pbr_skinned_shader_reflection_matches_uniform_contract() {
+        let lbs_programs = [
+            standard_material_shader_pbr_skinned_lit(false),
+            standard_material_shader_pbr_skinned_lit(true),
+        ];
+        for (index, program) in lbs_programs.iter().enumerate() {
+            assert!(!program.name.contains("_330"));
+            let reflection = program.reflect().unwrap();
+            assert_eq!(
+                reflection.uniform_kind("u_bone"),
+                Some(ShaderUniformKind::Mat4)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_bone_real"),
+                None,
+                "LBS must not expose DQ palette uniforms"
+            );
+            assert_eq!(reflection.attributes.len(), 7);
+            assert!(reflection.attributes.iter().any(|name| name == "a_joints2"));
+            assert!(reflection
+                .attributes
+                .iter()
+                .any(|name| name == "a_weights2"));
+            assert_pbr_skinned_fragment_contract(program, index == 1);
+        }
+        for version in [
+            SkinnedShaderGlslVersion::Glsl120,
+            SkinnedShaderGlslVersion::Glsl330,
+        ] {
+            for use_texture in [false, true] {
+                let program = standard_material_shader_pbr_skinned_dq_lit(use_texture, version);
+                let reflection = program.reflect().unwrap();
+                assert_eq!(reflection.uniform_kind("u_bone"), None);
+                assert_eq!(
+                    reflection.uniform_kind("u_bone_real"),
+                    Some(ShaderUniformKind::Vec4)
+                );
+                assert_eq!(
+                    reflection.uniform_kind("u_bone_dual"),
+                    Some(ShaderUniformKind::Vec4)
+                );
+                assert_eq!(reflection.attributes.len(), 7);
+                assert!(reflection.attributes.iter().any(|name| name == "a_joints2"));
+                assert!(reflection
+                    .attributes
+                    .iter()
+                    .any(|name| name == "a_weights2"));
+                assert_pbr_skinned_fragment_contract(&program, use_texture);
+                assert!(program.vertex.starts_with(version.version_line()));
+                assert!(program.fragment.starts_with(version.version_line()));
+            }
+        }
+    }
+
+    fn assert_pbr_skinned_fragment_contract(program: &ShaderProgram, textured: bool) {
+        assert!(
+            program.fragment.contains("uniform mat4 u_view;"),
+            "{} must declare u_view in the fragment stage",
+            program.name
+        );
+        let reflection = program.reflect().unwrap();
+        assert_eq!(
+            reflection.uniform_kind("u_view"),
+            Some(ShaderUniformKind::Mat4)
+        );
+        for (name, kind) in [
+            ("u_albedo", ShaderUniformKind::Vec4),
+            ("u_metallic", ShaderUniformKind::Float),
+            ("u_roughness", ShaderUniformKind::Float),
+            ("u_emissive", ShaderUniformKind::Vec3),
+            ("u_light_dir", ShaderUniformKind::Vec3),
+            ("u_light_color", ShaderUniformKind::Vec3),
+            ("u_ambient", ShaderUniformKind::Vec3),
+            ("u_point_pos", ShaderUniformKind::Vec4),
+            ("u_point_color", ShaderUniformKind::Vec4),
+            ("u_point_light_count", ShaderUniformKind::Int),
+            ("u_projection", ShaderUniformKind::Mat4),
+            ("u_model", ShaderUniformKind::Mat4),
+        ] {
+            assert_eq!(
+                reflection.uniform_kind(name),
+                Some(kind),
+                "{} uniform {name}",
+                program.name
+            );
+        }
+        if textured {
+            assert_eq!(
+                reflection.uniform_kind("u_texture"),
+                Some(ShaderUniformKind::Sampler2D)
+            );
+            assert_eq!(
+                reflection.uniform_kind("u_use_texture"),
+                Some(ShaderUniformKind::Int)
+            );
+            assert!(
+                program.fragment.contains("texture2D")
+                    || program.fragment.contains("texture(u_texture")
+            );
+        } else {
+            assert_eq!(reflection.uniform_kind("u_texture"), None);
+            assert_eq!(reflection.uniform_kind("u_use_texture"), None);
+        }
+        assert!(program.fragment.contains("GGX"));
+        assert!(program.fragment.contains("Fresnel"));
+        assert!(program.fragment.contains("Schlick"));
+        assert!(program.fragment.contains("uniform vec4 u_albedo;"));
+        assert!(program.fragment.contains("uniform float u_metallic;"));
+        assert!(program.fragment.contains("uniform float u_roughness;"));
+        assert!(program.fragment.contains("uniform vec3 u_emissive;"));
+        assert!(program.fragment.contains("for (int i = 0; i < 16; i++)"));
     }
 }

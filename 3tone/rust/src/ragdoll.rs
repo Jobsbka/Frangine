@@ -1,0 +1,1130 @@
+//! Ragdoll / articulated-chain builder on top of [`crate::physics`].
+//!
+//! [`Ragdoll::from_skeleton`] builds one rigid body per skeleton joint and
+//! connects parent-child pairs with a hinge (coincident anchors at the joint)
+//! plus an angular limit. The result is a deterministic, bounded simulation
+//! handle that can be stepped, poked with impulses, or reset to a pose.
+//!
+//! Invariants and safety contract:
+//! - no `unsafe`, no heap allocation inside stepping (delegated to the physics
+//!   world), no panics; all public operations return typed errors;
+//! - all inputs are validated (finite numbers, ranges, skeleton/pose match,
+//!   documented joint/constraint limits); errors are transactional where noted;
+//! - construction and stepping order are deterministic (joint index order);
+//! - masses/inertias are finite and positive for dynamic parts.
+
+use crate::ga::{GaError, Motor};
+use crate::physics::{
+    BodyDesc, BodyHandle, BodyMotion, ConstraintDesc, ConstraintHandle, ConstraintKind,
+    PhysicsError, PhysicsWorld, Quat, Shape, StepReport, Vec3, WorldConfig, MAX_BODIES,
+    MAX_CONSTRAINTS, MAX_COORDINATE, MAX_DAMPING, MAX_FRICTION, MAX_RESTITUTION, MAX_SHAPE_EXTENT,
+};
+use crate::skeleton::{Pose, SkeletonAsset, SkeletonError, MAX_JOINTS};
+use std::f32::consts::PI;
+use std::fmt;
+
+/// Maximum number of ragdoll parts (one per joint). Kept in sync with
+/// [`MAX_JOINTS`] and capped by physics world limits.
+pub const MAX_RAGDOLL_PARTS: usize = MAX_JOINTS;
+
+/// Maximum mass per ragdoll part (kg-equivalent), defensive upper bound.
+pub const MAX_PART_MASS: f32 = 10_000.0;
+/// Minimum mass per dynamic ragdoll part.
+pub const MIN_PART_MASS: f32 = 0.001;
+/// Maximum linear impulse magnitude accepted by joint impulse helpers.
+pub const MAX_JOINT_IMPULSE: f32 = 1.0e6;
+/// Maximum allowed absolute coordinate for generated positions/anchors.
+pub const MAX_RAGDOLL_COORDINATE: f32 = MAX_COORDINATE;
+/// Default joint angular cone limit (radians), used when config limit is unset.
+pub const DEFAULT_MAX_ANGLE: f32 = PI / 3.0;
+
+/// Shape kind used for generated ragdoll bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RagdollShapeKind {
+    /// A sphere with radius derived from config.
+    Sphere,
+    /// An axis-aligned-in-local-space box with half-extents derived from config.
+    Cuboid,
+}
+
+/// Configuration for [`Ragdoll::from_skeleton`].
+///
+/// All fields are validated. Distances are in the same linear units as the
+/// skeleton/physics world, angles in radians, mass in kg-equivalent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RagdollConfig {
+    /// Body shape kind.
+    pub shape: RagdollShapeKind,
+    /// Mass assigned to each dynamic joint body.
+    pub mass_per_joint: f32,
+    /// Base radius used for spheres and as the minor half-extent for cuboids.
+    pub radius: f32,
+    /// Extra half-height added along local Y for cuboids (total half-height is
+    /// `radius + half_height`). Ignored for spheres.
+    pub half_height: f32,
+    /// Uniform scale applied to generated positions and shape sizes.
+    pub scale: f32,
+    /// Linear damping passed to each body.
+    pub linear_damping: f32,
+    /// Angular damping passed to each body.
+    pub angular_damping: f32,
+    /// Restitution passed to each body.
+    pub restitution: f32,
+    /// Friction passed to each body.
+    pub friction: f32,
+    /// Minimum angular-limit angle in radians (must be in `[0, PI]`).
+    pub min_angle: f32,
+    /// Maximum angular-limit angle in radians (must be in `[min_angle, PI]`).
+    pub max_angle: f32,
+    /// When `true`, the root joint body is kinematic (anchored). When `false`,
+    /// the root is dynamic and the ragdoll falls freely.
+    pub pin_root: bool,
+}
+
+impl Default for RagdollConfig {
+    fn default() -> Self {
+        Self {
+            shape: RagdollShapeKind::Sphere,
+            mass_per_joint: 1.0,
+            radius: 0.05,
+            half_height: 0.05,
+            scale: 1.0,
+            linear_damping: 0.05,
+            angular_damping: 0.1,
+            restitution: 0.05,
+            friction: 0.5,
+            min_angle: 0.0,
+            max_angle: DEFAULT_MAX_ANGLE,
+            pin_root: false,
+        }
+    }
+}
+
+impl RagdollConfig {
+    /// Validate configuration values.
+    pub fn validate(&self) -> Result<(), RagdollError> {
+        ensure_finite_positive(self.mass_per_joint, "mass_per_joint")?;
+        if self.mass_per_joint < MIN_PART_MASS || self.mass_per_joint > MAX_PART_MASS {
+            return Err(RagdollError::InvalidConfig("mass_per_joint out of range"));
+        }
+        ensure_finite_positive(self.radius, "radius")?;
+        ensure_finite_non_negative(self.half_height, "half_height")?;
+        ensure_finite_positive(self.scale, "scale")?;
+        if self.radius * self.scale > MAX_SHAPE_EXTENT
+            || (self.radius + self.half_height) * self.scale > MAX_SHAPE_EXTENT
+        {
+            return Err(RagdollError::InvalidConfig("shape extent exceeds limit"));
+        }
+        ensure_finite_non_negative(self.linear_damping, "linear_damping")?;
+        ensure_finite_non_negative(self.angular_damping, "angular_damping")?;
+        ensure_finite_non_negative(self.restitution, "restitution")?;
+        ensure_finite_non_negative(self.friction, "friction")?;
+        if self.linear_damping > MAX_DAMPING || self.angular_damping > MAX_DAMPING {
+            return Err(RagdollError::InvalidConfig("damping exceeds limit"));
+        }
+        if self.restitution > MAX_RESTITUTION {
+            return Err(RagdollError::InvalidConfig("restitution exceeds limit"));
+        }
+        if self.friction > MAX_FRICTION {
+            return Err(RagdollError::InvalidConfig("friction exceeds limit"));
+        }
+        if !self.min_angle.is_finite() || !self.max_angle.is_finite() {
+            return Err(RagdollError::InvalidConfig("angle limit is not finite"));
+        }
+        if self.min_angle < 0.0 || self.max_angle > PI || self.min_angle > self.max_angle {
+            return Err(RagdollError::InvalidConfig("invalid angular limit range"));
+        }
+        Ok(())
+    }
+}
+
+/// Errors returned by ragdoll construction and operations.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RagdollError {
+    /// Skeleton failed validation or is incompatible.
+    InvalidSkeleton(SkeletonError),
+    /// Skeleton has no joints.
+    EmptySkeleton,
+    /// Skeleton exceeds the supported ragdoll joint limit.
+    TooManyJoints {
+        /// Joint count encountered.
+        count: usize,
+    },
+    /// A numeric input was NaN/infinite or out of range.
+    NonFinite(&'static str),
+    /// Configuration is invalid.
+    InvalidConfig(&'static str),
+    /// Pose does not match the skeleton.
+    PoseMismatch,
+    /// A motor->physics conversion failed.
+    InvalidPoseTransform {
+        /// Joint index.
+        joint: usize,
+        /// Source GA error.
+        source: GaError,
+    },
+    /// Generated coordinate/shape is outside supported limits.
+    LimitExceeded(&'static str),
+    /// Joint index is not part of the ragdoll.
+    UnknownJoint(usize),
+    /// Underlying physics world returned an error.
+    Physics(PhysicsError),
+}
+
+impl fmt::Display for RagdollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSkeleton(err) => write!(f, "invalid skeleton: {err}"),
+            Self::EmptySkeleton => f.write_str("skeleton has no joints"),
+            Self::TooManyJoints { count } => {
+                write!(f, "skeleton joint count {count} exceeds ragdoll limit")
+            }
+            Self::NonFinite(name) => write!(f, "non-finite or invalid value: {name}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid ragdoll config: {msg}"),
+            Self::PoseMismatch => f.write_str("pose does not match skeleton joint count"),
+            Self::InvalidPoseTransform { joint, source } => {
+                write!(f, "invalid pose transform for joint {joint}: {source}")
+            }
+            Self::LimitExceeded(msg) => write!(f, "ragdoll limit exceeded: {msg}"),
+            Self::UnknownJoint(index) => write!(f, "unknown ragdoll joint index {index}"),
+            Self::Physics(err) => write!(f, "physics error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for RagdollError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidSkeleton(err) => Some(err),
+            Self::InvalidPoseTransform { source, .. } => Some(source),
+            Self::Physics(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<PhysicsError> for RagdollError {
+    fn from(value: PhysicsError) -> Self {
+        Self::Physics(value)
+    }
+}
+
+impl From<SkeletonError> for RagdollError {
+    fn from(value: SkeletonError) -> Self {
+        Self::InvalidSkeleton(value)
+    }
+}
+
+/// Mapping between a skeleton joint and its physics body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RagdollPart {
+    /// Skeleton joint index.
+    pub joint_index: usize,
+    /// Physics body handle.
+    pub body: BodyHandle,
+    /// Shape used for the body.
+    pub shape: Shape,
+}
+
+/// A ragdoll built from a skeleton/pose.
+///
+/// The world owns the simulated bodies/constraints; parts provide the stable
+/// joint-to-body mapping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ragdoll {
+    world: PhysicsWorld,
+    parts: Vec<RagdollPart>,
+    constraints: Vec<ConstraintHandle>,
+    root_joint: Option<usize>,
+}
+
+impl Ragdoll {
+    /// Build a ragdoll from a validated skeleton and a matching pose.
+    ///
+    /// Transactional: on any error no partial ragdoll is returned.
+    pub fn from_skeleton(
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        config: &RagdollConfig,
+        world_config: Option<WorldConfig>,
+    ) -> Result<Self, RagdollError> {
+        let (joint_count, max_constraints) = validate_skeleton_inputs(skeleton, pose, config)?;
+        let mut world = PhysicsWorld::new(world_config.unwrap_or_default())?;
+        let spawned = spawn_ragdoll_parts(&mut world, pose, config, joint_count)?;
+        let mut constraints: Vec<ConstraintHandle> = Vec::with_capacity(max_constraints);
+        connect_ragdoll_joints(skeleton, config, &mut world, &spawned, &mut constraints)?;
+
+        Ok(Self {
+            world,
+            parts: spawned.parts,
+            constraints,
+            root_joint: if joint_count > 0 { Some(0) } else { None },
+        })
+    }
+
+    /// Borrow the underlying physics world.
+    #[must_use]
+    pub fn world(&self) -> &PhysicsWorld {
+        &self.world
+    }
+
+    /// Mutably borrow the underlying physics world.
+    pub fn world_mut(&mut self) -> &mut PhysicsWorld {
+        &mut self.world
+    }
+
+    /// Parts in deterministic joint order.
+    #[must_use]
+    pub fn parts(&self) -> &[RagdollPart] {
+        &self.parts
+    }
+
+    /// Constraint handles created by this ragdoll.
+    #[must_use]
+    pub fn constraints(&self) -> &[ConstraintHandle] {
+        &self.constraints
+    }
+
+    /// Root joint index, if present.
+    #[must_use]
+    pub fn root_joint(&self) -> Option<usize> {
+        self.root_joint
+    }
+
+    /// Number of parts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether the ragdoll has no parts.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Step the world by `dt` seconds.
+    pub fn step(&mut self, dt: f32) -> Result<StepReport, RagdollError> {
+        Ok(self.world.step(dt)?)
+    }
+
+    /// Step the world by the configured fixed dt.
+    pub fn step_fixed(&mut self) -> Result<StepReport, RagdollError> {
+        Ok(self.world.step_fixed()?)
+    }
+
+    /// Get body position for a joint index.
+    pub fn joint_position(&self, joint_index: usize) -> Result<Vec3, RagdollError> {
+        let part = self.part_for_joint(joint_index)?;
+        let body = self
+            .world
+            .body(part.body)
+            .ok_or(RagdollError::Physics(PhysicsError::UnknownBody(part.body)))?;
+        Ok(body.position())
+    }
+
+    /// Alias for [`Self::joint_position`].
+    pub fn body_position(&self, joint_index: usize) -> Result<Vec3, RagdollError> {
+        self.joint_position(joint_index)
+    }
+
+    /// Get the physics body handle for a joint index.
+    pub fn body_handle(&self, joint_index: usize) -> Result<BodyHandle, RagdollError> {
+        Ok(self.part_for_joint(joint_index)?.body)
+    }
+
+    /// Get body orientation for a joint index.
+    pub fn joint_orientation(&self, joint_index: usize) -> Result<Quat, RagdollError> {
+        let part = self.part_for_joint(joint_index)?;
+        let body = self
+            .world
+            .body(part.body)
+            .ok_or(RagdollError::Physics(PhysicsError::UnknownBody(part.body)))?;
+        Ok(body.orientation())
+    }
+
+    /// Get body linear velocity for a joint index.
+    pub fn joint_linear_velocity(&self, joint_index: usize) -> Result<Vec3, RagdollError> {
+        let part = self.part_for_joint(joint_index)?;
+        let body = self
+            .world
+            .body(part.body)
+            .ok_or(RagdollError::Physics(PhysicsError::UnknownBody(part.body)))?;
+        Ok(body.linear_velocity())
+    }
+
+    /// Apply a central impulse to a joint body.
+    pub fn apply_impulse_to_joint(
+        &mut self,
+        joint_index: usize,
+        impulse: Vec3,
+    ) -> Result<(), RagdollError> {
+        ensure_finite_vec3(impulse, "impulse")?;
+        ensure_vec3_magnitude(impulse, MAX_JOINT_IMPULSE, "impulse")?;
+        let part = self.part_for_joint(joint_index)?;
+        self.world.apply_central_impulse(part.body, impulse)?;
+        Ok(())
+    }
+
+    /// Apply an impulse at a world point to a joint body.
+    pub fn apply_impulse_at_point(
+        &mut self,
+        joint_index: usize,
+        impulse: Vec3,
+        world_point: Vec3,
+    ) -> Result<(), RagdollError> {
+        ensure_finite_vec3(impulse, "impulse")?;
+        ensure_vec3_magnitude(impulse, MAX_JOINT_IMPULSE, "impulse")?;
+        ensure_finite_vec3(world_point, "world_point")?;
+        ensure_vec3_abs(world_point, MAX_RAGDOLL_COORDINATE, "world_point")?;
+        let part = self.part_for_joint(joint_index)?;
+        self.world.apply_impulse(part.body, impulse, world_point)?;
+        Ok(())
+    }
+
+    /// Return `true` when all dynamic bodies are below the given linear/angular
+    /// speed thresholds.
+    pub fn is_settled(
+        &self,
+        linear_threshold: f32,
+        angular_threshold: f32,
+    ) -> Result<bool, RagdollError> {
+        ensure_finite_non_negative(linear_threshold, "linear_threshold")?;
+        ensure_finite_non_negative(angular_threshold, "angular_threshold")?;
+        let lin_sq = linear_threshold * linear_threshold;
+        let ang_sq = angular_threshold * angular_threshold;
+        for part in &self.parts {
+            let body = self
+                .world
+                .body(part.body)
+                .ok_or(RagdollError::Physics(PhysicsError::UnknownBody(part.body)))?;
+            if !body.is_dynamic() {
+                continue;
+            }
+            if vec3_len_sq(body.linear_velocity()) > lin_sq {
+                return Ok(false);
+            }
+            if vec3_len_sq(body.angular_velocity()) > ang_sq {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reset all ragdoll bodies to the given pose and zero velocities.
+    ///
+    /// Transactional: validates inputs and builds a replacement world before
+    /// mutating `self`.
+    pub fn reset_to_pose(
+        &mut self,
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        config: &RagdollConfig,
+    ) -> Result<(), RagdollError> {
+        skeleton.validate()?;
+        config.validate()?;
+        let joint_count = skeleton.len();
+        if joint_count != self.parts.len() {
+            return Err(RagdollError::PoseMismatch);
+        }
+        if pose.world().len() != joint_count || pose.local().len() != joint_count {
+            return Err(RagdollError::PoseMismatch);
+        }
+        // Build replacement first (transactional). Preserves current world config.
+        let mut rebuilt =
+            Self::from_skeleton(skeleton, pose, config, Some(self.world.config().clone()))?;
+        std::mem::swap(&mut self.world, &mut rebuilt.world);
+        std::mem::swap(&mut self.parts, &mut rebuilt.parts);
+        std::mem::swap(&mut self.constraints, &mut rebuilt.constraints);
+        self.root_joint = rebuilt.root_joint;
+        Ok(())
+    }
+
+    /// Set the root body to kinematic/static-like behavior by zeroing velocities.
+    ///
+    /// Note: physics motion type is fixed at construction; this helper provides a
+    /// safe control surface by zeroing root motion. For true kinematic root,
+    /// build with `RagdollConfig { pin_root: true, .. }`.
+    pub fn freeze_root(&mut self) -> Result<(), RagdollError> {
+        let root = self.root_part()?;
+        self.world.set_linear_velocity(root.body, [0.0, 0.0, 0.0])?;
+        self.world
+            .set_angular_velocity(root.body, [0.0, 0.0, 0.0])?;
+        Ok(())
+    }
+
+    fn root_part(&self) -> Result<RagdollPart, RagdollError> {
+        let index = self.root_joint.ok_or(RagdollError::EmptySkeleton)?;
+        self.part_for_joint(index).copied()
+    }
+
+    fn part_for_joint(&self, joint_index: usize) -> Result<&RagdollPart, RagdollError> {
+        self.parts
+            .iter()
+            .find(|part| part.joint_index == joint_index)
+            .ok_or(RagdollError::UnknownJoint(joint_index))
+    }
+}
+fn validate_skeleton_inputs(
+    skeleton: &SkeletonAsset,
+    pose: &Pose,
+    config: &RagdollConfig,
+) -> Result<(usize, usize), RagdollError> {
+    skeleton.validate()?;
+    config.validate()?;
+    let joint_count = skeleton.len();
+    if joint_count == 0 {
+        return Err(RagdollError::EmptySkeleton);
+    }
+    if joint_count > MAX_RAGDOLL_PARTS {
+        return Err(RagdollError::TooManyJoints { count: joint_count });
+    }
+    if pose.world().len() != joint_count || pose.local().len() != joint_count {
+        return Err(RagdollError::PoseMismatch);
+    }
+    if joint_count > MAX_BODIES {
+        return Err(RagdollError::LimitExceeded(
+            "body count exceeds physics limit",
+        ));
+    }
+    let max_constraints = joint_count.saturating_sub(1).saturating_mul(2);
+    if max_constraints > MAX_CONSTRAINTS {
+        return Err(RagdollError::LimitExceeded(
+            "constraint count exceeds physics limit",
+        ));
+    }
+    Ok((joint_count, max_constraints))
+}
+
+struct SpawnedParts {
+    parts: Vec<RagdollPart>,
+    positions: Vec<Vec3>,
+    orientations: Vec<Quat>,
+}
+
+fn spawn_ragdoll_parts(
+    world: &mut PhysicsWorld,
+    pose: &Pose,
+    config: &RagdollConfig,
+    joint_count: usize,
+) -> Result<SpawnedParts, RagdollError> {
+    let mut parts: Vec<RagdollPart> = Vec::with_capacity(joint_count);
+    let mut positions: Vec<Vec3> = Vec::with_capacity(joint_count);
+    let mut orientations: Vec<Quat> = Vec::with_capacity(joint_count);
+
+    for index in 0..joint_count {
+        let motor = pose
+            .world_joint(index)
+            .copied()
+            .ok_or(RagdollError::PoseMismatch)?;
+        let (position, orientation) = motor_to_transform(motor, config.scale, index)?;
+        let shape = make_shape(config)?;
+        let motion = if index == 0 && config.pin_root {
+            BodyMotion::Kinematic
+        } else {
+            BodyMotion::Dynamic
+        };
+        let desc = BodyDesc {
+            shape,
+            motion,
+            position,
+            orientation,
+            linear_velocity: [0.0, 0.0, 0.0],
+            angular_velocity: [0.0, 0.0, 0.0],
+            mass: config.mass_per_joint,
+            restitution: config.restitution,
+            friction: config.friction,
+            linear_damping: config.linear_damping,
+            angular_damping: config.angular_damping,
+        };
+        let body = world.add_body(desc)?;
+        parts.push(RagdollPart {
+            joint_index: index,
+            body,
+            shape,
+        });
+        positions.push(position);
+        orientations.push(orientation);
+    }
+    Ok(SpawnedParts {
+        parts,
+        positions,
+        orientations,
+    })
+}
+
+fn connect_ragdoll_joints(
+    skeleton: &SkeletonAsset,
+    config: &RagdollConfig,
+    world: &mut PhysicsWorld,
+    spawned: &SpawnedParts,
+    constraints: &mut Vec<ConstraintHandle>,
+) -> Result<(), RagdollError> {
+    for index in 0..skeleton.len() {
+        let joint = skeleton.joint(index).ok_or(RagdollError::PoseMismatch)?;
+        let Some(parent_index_u16) = joint.parent else {
+            continue;
+        };
+        let parent_index = parent_index_u16 as usize;
+        if parent_index >= index || parent_index >= spawned.parts.len() {
+            return Err(RagdollError::InvalidSkeleton(
+                SkeletonError::InvalidParent {
+                    joint: index,
+                    parent: parent_index_u16,
+                },
+            ));
+        }
+        let child_pos = spawned.positions[index];
+        let parent_pos = spawned.positions[parent_index];
+        let parent_orient = spawned.orientations[parent_index];
+        let child_orient = spawned.orientations[index];
+        let anchor_a = world_anchor_to_local(parent_pos, parent_orient, child_pos);
+        let axis_a = quat_rotate_inv(parent_orient, quat_rotate(child_orient, [0.0, 1.0, 0.0]));
+
+        let hinge = world.add_constraint(ConstraintDesc {
+            kind: ConstraintKind::Hinge,
+            body_a: spawned.parts[parent_index].body,
+            body_b: Some(spawned.parts[index].body),
+            anchor_a,
+            anchor_b: [0.0, 0.0, 0.0],
+        })?;
+        constraints.push(hinge);
+
+        // Angular limit: constrain swing between parent and child local axes.
+        // We use the local +Y axis of each body as the bone axis reference.
+        let limit = world.add_constraint(ConstraintDesc {
+            kind: ConstraintKind::AngularLimit {
+                axis_a: normalize_or_fallback(axis_a, [0.0, 1.0, 0.0]),
+                axis_b: [0.0, 1.0, 0.0],
+                min_angle: config.min_angle,
+                max_angle: config.max_angle,
+            },
+            body_a: spawned.parts[parent_index].body,
+            body_b: Some(spawned.parts[index].body),
+            anchor_a: [0.0, 0.0, 0.0],
+            anchor_b: [0.0, 0.0, 0.0],
+        })?;
+        constraints.push(limit);
+    }
+    Ok(())
+}
+
+fn make_shape(config: &RagdollConfig) -> Result<Shape, RagdollError> {
+    match config.shape {
+        RagdollShapeKind::Sphere => {
+            let radius = config.radius * config.scale;
+            if !radius.is_finite() || radius <= 0.0 || radius > MAX_SHAPE_EXTENT {
+                return Err(RagdollError::InvalidConfig("sphere radius out of range"));
+            }
+            Ok(Shape::Sphere { radius })
+        }
+        RagdollShapeKind::Cuboid => {
+            let radius = config.radius * config.scale;
+            let half_y = (config.radius + config.half_height) * config.scale;
+            if !radius.is_finite()
+                || !half_y.is_finite()
+                || radius <= 0.0
+                || half_y <= 0.0
+                || radius > MAX_SHAPE_EXTENT
+                || half_y > MAX_SHAPE_EXTENT
+            {
+                return Err(RagdollError::InvalidConfig("cuboid extents out of range"));
+            }
+            Ok(Shape::Box {
+                half_extents: [radius, half_y, radius],
+            })
+        }
+    }
+}
+
+fn motor_to_transform(
+    motor: Motor,
+    scale: f32,
+    joint: usize,
+) -> Result<(Vec3, Quat), RagdollError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(RagdollError::InvalidConfig("scale out of range"));
+    }
+    let p = motor
+        .apply_point([0.0, 0.0, 0.0])
+        .map_err(|source| RagdollError::InvalidPoseTransform { joint, source })?;
+    let position = [p[0] * scale, p[1] * scale, p[2] * scale];
+    ensure_finite_vec3(position, "position").map_err(|_| RagdollError::InvalidPoseTransform {
+        joint,
+        source: GaError::NonFinite,
+    })?;
+    ensure_vec3_abs(position, MAX_RAGDOLL_COORDINATE, "position")
+        .map_err(|_| RagdollError::LimitExceeded("joint position exceeds coordinate limit"))?;
+    let q = motor
+        .to_quaternion()
+        .map_err(|source| RagdollError::InvalidPoseTransform { joint, source })?;
+    let orientation = [q.x, q.y, q.z, q.w];
+    // Physics normalizes, but we reject non-finite early.
+    if orientation.iter().any(|v| !v.is_finite()) {
+        return Err(RagdollError::InvalidPoseTransform {
+            joint,
+            source: GaError::NonFinite,
+        });
+    }
+    Ok((position, orientation))
+}
+
+fn world_anchor_to_local(body_pos: Vec3, body_orient: Quat, world_point: Vec3) -> Vec3 {
+    let rel = vec3_sub(world_point, body_pos);
+    quat_rotate_inv(body_orient, rel)
+}
+
+fn normalize_or_fallback(v: Vec3, fallback: Vec3) -> Vec3 {
+    let len_sq = vec3_len_sq(v);
+    if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+        return fallback;
+    }
+    let len = len_sq.sqrt();
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+fn quat_rotate_inv(q: Quat, v: Vec3) -> Vec3 {
+    let conjugate = [-q[0], -q[1], -q[2], q[3]];
+    quat_rotate(conjugate, v)
+}
+
+fn quat_rotate(q: Quat, v: Vec3) -> Vec3 {
+    let qv = [q[0], q[1], q[2]];
+    let t = vec3_scale(vec3_cross(qv, v), 2.0);
+    vec3_add(vec3_add(v, vec3_scale(t, q[3])), vec3_cross(qv, t))
+}
+
+fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_scale(v: Vec3, s: f32) -> Vec3 {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_len_sq(v: Vec3) -> f32 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+fn ensure_finite_positive(value: f32, name: &'static str) -> Result<(), RagdollError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(RagdollError::NonFinite(name));
+    }
+    Ok(())
+}
+
+fn ensure_finite_non_negative(value: f32, name: &'static str) -> Result<(), RagdollError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(RagdollError::NonFinite(name));
+    }
+    Ok(())
+}
+
+fn ensure_finite_vec3(value: Vec3, name: &'static str) -> Result<(), RagdollError> {
+    if value.iter().any(|v| !v.is_finite()) {
+        return Err(RagdollError::NonFinite(name));
+    }
+    Ok(())
+}
+
+fn ensure_vec3_magnitude(value: Vec3, max: f32, name: &'static str) -> Result<(), RagdollError> {
+    ensure_finite_vec3(value, name)?;
+    if vec3_len_sq(value) > max * max {
+        return Err(RagdollError::LimitExceeded(name));
+    }
+    Ok(())
+}
+
+fn ensure_vec3_abs(value: Vec3, max_abs: f32, name: &'static str) -> Result<(), RagdollError> {
+    ensure_finite_vec3(value, name)?;
+    if value.iter().any(|v| v.abs() > max_abs) {
+        return Err(RagdollError::LimitExceeded(name));
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ga::Motor;
+    use crate::skeleton::{RestJoint, SkeletonAsset};
+
+    fn rest_joint(name: &str, parent: Option<u16>, translation: [f32; 3]) -> RestJoint {
+        RestJoint {
+            name: name.to_owned(),
+            parent,
+            rest_local: Motor::translation(translation[0], translation[1], translation[2])
+                .unwrap_or_else(|_| Motor::identity()),
+            deform: true,
+            socket: false,
+            limits: crate::skeleton::JointLimits::default(),
+        }
+    }
+
+    fn make_chain_skeleton() -> SkeletonAsset {
+        // Root at origin, child up Y, grandchild further up Y.
+        let joints = vec![
+            rest_joint("root", None, [0.0, 0.0, 0.0]),
+            rest_joint("spine", Some(0), [0.0, 1.0, 0.0]),
+            rest_joint("chest", Some(1), [0.0, 1.0, 0.0]),
+            rest_joint("head", Some(2), [0.0, 0.5, 0.0]),
+        ];
+        SkeletonAsset::from_rest_pose(joints).unwrap_or_else(|e| panic!("skeleton: {e}"))
+    }
+
+    fn make_pose(skeleton: &SkeletonAsset) -> Pose {
+        Pose::new(skeleton)
+    }
+
+    fn default_world_config() -> WorldConfig {
+        WorldConfig {
+            gravity: [0.0, -9.81, 0.0],
+            fixed_dt: 1.0 / 60.0,
+            substeps: 2,
+            solver_iterations: 8,
+            ground_y: None,
+            contact_slop: 0.005,
+            restitution_threshold: 0.5,
+        }
+    }
+
+    #[test]
+    fn builds_ragdoll_from_chain() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap_or_else(|e| panic!("build: {e}"));
+        assert_eq!(ragdoll.len(), 4);
+        assert_eq!(ragdoll.parts().len(), 4);
+        // 3 edges * 2 constraints (hinge + angular limit)
+        assert_eq!(ragdoll.constraints().len(), 6);
+        assert_eq!(ragdoll.world().body_count(), 4);
+        assert_eq!(ragdoll.world().constraint_count(), 6);
+        assert_eq!(ragdoll.root_joint(), Some(0));
+        for (i, part) in ragdoll.parts().iter().enumerate() {
+            assert_eq!(part.joint_index, i);
+            let pos = ragdoll
+                .joint_position(i)
+                .unwrap_or_else(|e| panic!("pos {i}: {e}"));
+            assert!(pos.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn max_sized_chain_builds_and_limit_error_display() {
+        // MAX_RAGDOLL_PARTS == MAX_JOINTS; skeleton cannot exceed it, so the ragdoll
+        // defensive limit is validated via the error type itself.
+        let err = RagdollError::TooManyJoints {
+            count: MAX_RAGDOLL_PARTS + 1,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("exceeds"));
+
+        // A modest chain builds fine.
+        let mut joints = Vec::new();
+        for i in 0..8 {
+            let parent = if i == 0 { None } else { Some((i - 1) as u16) };
+            joints.push(rest_joint(&format!("j{i}"), parent, [0.0, 0.2, 0.0]));
+        }
+        let skeleton = SkeletonAsset::from_rest_pose(joints).unwrap();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        assert_eq!(ragdoll.len(), 8);
+        assert_eq!(ragdoll.constraints().len(), 14); // 7 edges * 2
+    }
+
+    #[test]
+    fn invalid_config_rejected() {
+        let bad = RagdollConfig {
+            mass_per_joint: f32::NAN,
+            ..RagdollConfig::default()
+        };
+        let err = bad.validate().unwrap_err();
+        assert!(matches!(err, RagdollError::NonFinite("mass_per_joint")));
+
+        let bad2 = RagdollConfig {
+            min_angle: 1.0,
+            max_angle: 0.5,
+            ..RagdollConfig::default()
+        };
+        let err = bad2.validate().unwrap_err();
+        assert!(matches!(err, RagdollError::InvalidConfig(_)));
+
+        let bad3 = RagdollConfig {
+            radius: -1.0,
+            ..RagdollConfig::default()
+        };
+        assert!(bad3.validate().is_err());
+    }
+
+    #[test]
+    fn pose_mismatch_rejected() {
+        let skeleton = make_chain_skeleton();
+        let other = SkeletonAsset::from_rest_pose(vec![
+            rest_joint("root", None, [0.0, 0.0, 0.0]),
+            rest_joint("child", Some(0), [0.0, 1.0, 0.0]),
+        ])
+        .unwrap();
+        let pose = make_pose(&other);
+        let config = RagdollConfig::default();
+        let err = Ragdoll::from_skeleton(&skeleton, &pose, &config, None).unwrap_err();
+        assert!(matches!(err, RagdollError::PoseMismatch));
+    }
+
+    #[test]
+    fn step_fixed_is_deterministic() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let wc = Some(default_world_config());
+        let mut a = Ragdoll::from_skeleton(&skeleton, &pose, &config, wc.clone()).unwrap();
+        let mut b = Ragdoll::from_skeleton(&skeleton, &pose, &config, wc).unwrap();
+        for _ in 0..120 {
+            let ra = a.step_fixed().unwrap();
+            let rb = b.step_fixed().unwrap();
+            assert_eq!(ra, rb);
+        }
+        for i in 0..skeleton.len() {
+            assert_eq!(a.joint_position(i).unwrap(), b.joint_position(i).unwrap());
+            assert_eq!(
+                a.joint_orientation(i).unwrap(),
+                b.joint_orientation(i).unwrap()
+            );
+            assert_eq!(
+                a.joint_linear_velocity(i).unwrap(),
+                b.joint_linear_velocity(i).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn gravity_pulls_dynamic_bodies_down() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: false,
+            ..RagdollConfig::default()
+        };
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        let y0 = ragdoll.joint_position(3).unwrap()[1];
+        for _ in 0..30 {
+            ragdoll.step_fixed().unwrap();
+        }
+        let y1 = ragdoll.joint_position(3).unwrap()[1];
+        assert!(y1 < y0, "expected head to fall: y0={y0} y1={y1}");
+        assert!(y1.is_finite());
+    }
+
+    #[test]
+    fn constraints_keep_chain_together() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        // Kick the head.
+        ragdoll.apply_impulse_to_joint(3, [5.0, 0.0, 0.0]).unwrap();
+        for _ in 0..120 {
+            ragdoll.step_fixed().unwrap();
+        }
+        // All positions finite and distances between adjacent joints remain bounded.
+        for i in 0..skeleton.len() {
+            let p = ragdoll.joint_position(i).unwrap();
+            assert!(
+                p.iter().all(|v| v.is_finite()),
+                "joint {i} non-finite: {p:?}"
+            );
+            assert!(
+                p.iter().all(|v| v.abs() < 100.0),
+                "joint {i} escaped: {p:?}"
+            );
+        }
+        let p0 = ragdoll.joint_position(0).unwrap();
+        let p1 = ragdoll.joint_position(1).unwrap();
+        let p2 = ragdoll.joint_position(2).unwrap();
+        let p3 = ragdoll.joint_position(3).unwrap();
+        let d01 = vec3_len_sq(vec3_sub(p1, p0)).sqrt();
+        let d12 = vec3_len_sq(vec3_sub(p2, p1)).sqrt();
+        let d23 = vec3_len_sq(vec3_sub(p3, p2)).sqrt();
+        // Rest distances are 1.0, 1.0, 0.5; allow generous solver tolerance.
+        assert!(d01 < 2.0, "d01={d01}");
+        assert!(d12 < 2.0, "d12={d12}");
+        assert!(d23 < 1.5, "d23={d23}");
+        assert!(d01 > 0.1, "d01 collapsed: {d01}");
+        assert!(d12 > 0.1, "d12 collapsed: {d12}");
+        assert!(d23 > 0.05, "d23 collapsed: {d23}");
+    }
+
+    #[test]
+    fn apply_impulse_changes_velocity() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let mut ragdoll = Ragdoll::from_skeleton(
+            &skeleton,
+            &pose,
+            &config,
+            Some(WorldConfig {
+                gravity: [0.0, 0.0, 0.0],
+                ..default_world_config()
+            }),
+        )
+        .unwrap();
+        let v0 = ragdoll.joint_linear_velocity(2).unwrap();
+        assert_eq!(v0, [0.0, 0.0, 0.0]);
+        ragdoll.apply_impulse_to_joint(2, [1.0, 2.0, 0.0]).unwrap();
+        let v1 = ragdoll.joint_linear_velocity(2).unwrap();
+        assert!(v1[0] > 0.0);
+        assert!(v1[1] > 0.0);
+    }
+
+    #[test]
+    fn reset_to_pose_restores_transforms_and_velocities() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        let initial: Vec<Vec3> = (0..ragdoll.len())
+            .map(|i| ragdoll.joint_position(i).unwrap())
+            .collect();
+        ragdoll.apply_impulse_to_joint(1, [3.0, 0.0, 0.0]).unwrap();
+        for _ in 0..30 {
+            ragdoll.step_fixed().unwrap();
+        }
+        // Ensure it moved.
+        let moved = ragdoll.joint_position(1).unwrap();
+        assert!(vec3_len_sq(vec3_sub(moved, initial[1])) > 0.0001);
+        ragdoll.reset_to_pose(&skeleton, &pose, &config).unwrap();
+        for (i, expected) in initial.iter().enumerate() {
+            let actual = ragdoll.joint_position(i).unwrap();
+            for axis in 0..3 {
+                assert!(
+                    (actual[axis] - expected[axis]).abs() < 1.0e-4,
+                    "joint {i} axis {axis}: {actual:?} vs {expected:?}"
+                );
+            }
+            let vel = ragdoll.joint_linear_velocity(i).unwrap();
+            assert_eq!(vel, [0.0, 0.0, 0.0], "joint {i} velocity not reset");
+        }
+    }
+
+    #[test]
+    fn pinned_root_stays_in_place() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        let root0 = ragdoll.joint_position(0).unwrap();
+        ragdoll.apply_impulse_to_joint(3, [2.0, 0.0, 1.0]).unwrap();
+        for _ in 0..120 {
+            ragdoll.step_fixed().unwrap();
+        }
+        let root1 = ragdoll.joint_position(0).unwrap();
+        for axis in 0..3 {
+            assert!(
+                (root1[axis] - root0[axis]).abs() < 1.0e-3,
+                "root moved: {root0:?} -> {root1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_impulse_and_dt_remain_finite() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        // Large but valid impulse.
+        ragdoll
+            .apply_impulse_to_joint(2, [1000.0, -1000.0, 500.0])
+            .unwrap();
+        // Very small dt and normal dt steps should not produce NaN.
+        ragdoll.step(0.001).unwrap();
+        ragdoll.step_fixed().unwrap();
+        for i in 0..ragdoll.len() {
+            let p = ragdoll.joint_position(i).unwrap();
+            let v = ragdoll.joint_linear_velocity(i).unwrap();
+            assert!(p.iter().all(|x| x.is_finite()), "pos non-finite {i}: {p:?}");
+            assert!(v.iter().all(|x| x.is_finite()), "vel non-finite {i}: {v:?}");
+        }
+        // Invalid dt is rejected.
+        let err = ragdoll.step(f32::NAN).unwrap_err();
+        assert!(matches!(err, RagdollError::Physics(_)));
+        let err = ragdoll.step(0.0).unwrap_err();
+        assert!(matches!(err, RagdollError::Physics(_)));
+    }
+
+    #[test]
+    fn unknown_joint_and_bad_impulse_rejected() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let mut ragdoll =
+            Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()))
+                .unwrap();
+        let err = ragdoll.joint_position(99).unwrap_err();
+        assert!(matches!(err, RagdollError::UnknownJoint(99)));
+        let err = ragdoll
+            .apply_impulse_to_joint(0, [f32::NAN, 0.0, 0.0])
+            .unwrap_err();
+        assert!(matches!(err, RagdollError::NonFinite("impulse")));
+        let err = ragdoll
+            .apply_impulse_to_joint(0, [1.0e9, 0.0, 0.0])
+            .unwrap_err();
+        assert!(matches!(err, RagdollError::LimitExceeded("impulse")));
+    }
+
+    #[test]
+    fn settled_detection_works() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        let mut ragdoll = Ragdoll::from_skeleton(
+            &skeleton,
+            &pose,
+            &config,
+            Some(WorldConfig {
+                gravity: [0.0, 0.0, 0.0],
+                ..default_world_config()
+            }),
+        )
+        .unwrap();
+        assert!(ragdoll.is_settled(0.01, 0.01).unwrap());
+        ragdoll.apply_impulse_to_joint(2, [1.0, 0.0, 0.0]).unwrap();
+        assert!(!ragdoll.is_settled(0.01, 0.01).unwrap());
+    }
+}

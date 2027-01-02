@@ -310,6 +310,9 @@ impl EditorApp {
             return;
         }
         self.model.begin_frame_with_now(dt, now_ms);
+        if self.model.animation.playing {
+            self.model.animation.advance(f64::from(dt));
+        }
         self.model.apply_navigation_keys(snapshot, dt);
         self.model.handle_shortcuts(snapshot);
         if self.model.quit {
@@ -636,7 +639,8 @@ impl EditorApp {
                     | Panel::Outliner
                     | Panel::TimelineLog
                     | Panel::Story
-                    | Panel::Dcc => {}
+                    | Panel::Dcc
+                    | Panel::Animation => {}
                 }
             }
         }
@@ -694,7 +698,8 @@ impl EditorApp {
                     | Panel::Outliner
                     | Panel::TimelineLog
                     | Panel::Story
-                    | Panel::Dcc => {}
+                    | Panel::Dcc
+                    | Panel::Animation => {}
                 }
             }
         }
@@ -854,7 +859,11 @@ impl EditorApp {
                         };
                         self.outliner_scroll = next.min(self.outliner_max_scroll);
                     }
-                    Panel::Profiler | Panel::Location | Panel::Story | Panel::Dcc => {}
+                    Panel::Profiler
+                    | Panel::Location
+                    | Panel::Story
+                    | Panel::Dcc
+                    | Panel::Animation => {}
                 }
             }
         }
@@ -2950,6 +2959,7 @@ fn draw_panel(
             Panel::Rigging => draw_rigging_panel(ctx, content),
             Panel::Story => draw_story_panel(ctx, content),
             Panel::Dcc => draw_dcc_panel(ctx, content),
+            Panel::Animation => draw_animation_panel(ctx, content),
             Panel::Outliner => draw_outliner_panel(ctx, content),
             Panel::TimelineLog => draw_timeline_log_panel(ctx, content),
         }?;
@@ -2978,7 +2988,7 @@ struct TopBarLayout {
     search: Rect,
     commands: Rect,
     session: Rect,
-    workspaces: [Rect; 7],
+    workspaces: [Rect; 8],
     lang: Rect,
 }
 
@@ -3001,7 +3011,7 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
         search: empty_rect(),
         commands: empty_rect(),
         session: empty_rect(),
-        workspaces: [empty_rect(); 7],
+        workspaces: [empty_rect(); 8],
         lang: empty_rect(),
     };
     if !window_width.is_finite() || window_width <= 1.0 {
@@ -3037,10 +3047,10 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
     };
     let lang_w = toolbar_label_width(lang_label);
     let actions_total =
-        save_w + undo_w + redo_w + run_w + search_w + commands_w + session_w + gap * 6.0;
-    let ws_widths: [f32; 7] =
+        save_w + undo_w + redo_w + run_w + search_w + commands_w + session_w + gap * 7.0;
+    let ws_widths: [f32; 8] =
         Workspace::ALL.map(|workspace| compact_label_width(workspace.label(lang), 7.8, 4.0, 20.0));
-    let ws_total: f32 = ws_widths.iter().sum::<f32>() + gap * 6.0;
+    let ws_total: f32 = ws_widths.iter().sum::<f32>() + gap * 7.0;
     let fixed_without_project =
         brand.max.x + gap + gap + actions_total + 8.0 + ws_total + gap + lang_w + margin;
     let rich_required = fixed_without_project + 48.0;
@@ -3125,7 +3135,7 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
             };
             let scaled_gap = gap * scale;
             let scaled_total: f32 =
-                ws_widths.iter().map(|width| width * scale).sum::<f32>() + scaled_gap * 6.0;
+                ws_widths.iter().map(|width| width * scale).sum::<f32>() + scaled_gap * 7.0;
             let mut cursor_x = region_start + (ws_region - scaled_total).max(0.0) * 0.5;
             for (index, width) in ws_widths.iter().enumerate() {
                 let scaled_width = (width * scale).max(1.0);
@@ -3191,11 +3201,38 @@ fn layout_top_bar(window_width: f32, lang: Lang) -> TopBarLayout {
             cursor_x += width + gap;
         }
     }
-    if cursor_x + lang_w <= limit + 0.01 {
+    // Place workspaces in remaining space before lang.
+    let lang_x = (limit - lang_w).max(cursor_x);
+    let region_start = cursor_x + 4.0;
+    let region_end = lang_x - gap;
+    let ws_region = (region_end - region_start).max(0.0);
+    if ws_region > 0.0 {
+        let scale = if ws_total > 0.0 {
+            (ws_region / ws_total).min(1.0)
+        } else {
+            1.0
+        };
+        let scaled_gap = gap * scale;
+        let scaled_total: f32 =
+            ws_widths.iter().map(|width| width * scale).sum::<f32>() + scaled_gap * 7.0;
+        let mut wx = region_start + (ws_region - scaled_total).max(0.0) * 0.5;
+        for (index, width) in ws_widths.iter().enumerate() {
+            let scaled_width = (width * scale).max(1.0);
+            layout.workspaces[index] = make_rect(
+                wx,
+                top_y,
+                (wx + scaled_width).min(region_end),
+                top_y + button_height,
+                empty_rect(),
+            );
+            wx += scaled_width + scaled_gap;
+        }
+    }
+    if lang_x + lang_w <= limit + 0.01 {
         layout.lang = make_rect(
-            cursor_x,
+            lang_x,
             top_y,
-            cursor_x + lang_w,
+            lang_x + lang_w,
             top_y + button_height,
             empty_rect(),
         );
@@ -5900,12 +5937,154 @@ fn draw_timeline_log_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), 
     Ok(())
 }
 
+fn draw_animation_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        inspector_scroll,
+        inspector_max_scroll,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let lang = model.lang;
+    let s = lang.s();
+    let scroll: f32 = **inspector_scroll;
+    let x = content.min.x + 8.0;
+    let right = content.max.x - 8.0;
+    let y0 = content.min.y + 8.0 - scroll;
+    let mut y = y0;
+    let muted = theme.colors.text_muted;
+    let accent = theme.colors.accent;
+
+    y = inspector_section(ui, text, ppp, theme, s.anim_title, x, y, right)?;
+    let lines = vec![
+        format!("{}: {}", s.anim_clip, model.animation.clip_name),
+        format!(
+            "{}: {:.3}s  {}: {:.2}",
+            s.anim_duration, model.animation.duration_s, s.anim_speed, model.animation.speed
+        ),
+        format!(
+            "{}: {:.3}s  loop={:?}",
+            s.anim_playhead, model.animation.playhead_s, model.animation.loop_mode
+        ),
+        format!(
+            "{}: {}  {}: {}  {}: {}",
+            s.anim_tracks,
+            model.animation.tracks.len(),
+            s.anim_keys,
+            model
+                .animation
+                .current_track()
+                .map_or(0, crate::anim_ui::EditableTrack::key_count),
+            s.anim_events,
+            model.animation.events.len()
+        ),
+        format!(
+            "dirty={}  path={}",
+            model.animation.dirty,
+            model.animation.path.display()
+        ),
+    ];
+    for line in lines {
+        y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
+    }
+    y += 4.0;
+    y = inspector_section(ui, text, ppp, theme, s.anim_tracks, x, y, right)?;
+    if let Some(track) = model.animation.current_track() {
+        let line = format!(
+            "#{} {} target={}",
+            model.animation.selected_track,
+            track.kind_label(lang),
+            track.target()
+        );
+        y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, accent)?;
+        match track {
+            crate::anim_ui::EditableTrack::Motor { keys, .. } => {
+                if let Some(k) = keys.get(
+                    model
+                        .animation
+                        .selected_key
+                        .min(keys.len().saturating_sub(1)),
+                ) {
+                    let line = format!(
+                        "key t={:.3} pos=[{:.3},{:.3},{:.3}] ang={:.2} {:?}",
+                        k.time,
+                        k.translation[0],
+                        k.translation[1],
+                        k.translation[2],
+                        k.angle_deg,
+                        k.interpolation
+                    );
+                    y = inspector_line(ui, text, ppp, &line, x, y, right, 10.0, muted)?;
+                }
+            }
+            crate::anim_ui::EditableTrack::Scalar { keys, .. } => {
+                if let Some(k) = keys.get(
+                    model
+                        .animation
+                        .selected_key
+                        .min(keys.len().saturating_sub(1)),
+                ) {
+                    let line = format!(
+                        "key t={:.3} value={:.3} {:?}",
+                        k.time, k.value, k.interpolation
+                    );
+                    y = inspector_line(ui, text, ppp, &line, x, y, right, 10.0, muted)?;
+                }
+            }
+        }
+    } else {
+        y = inspector_line(ui, text, ppp, s.anim_err_no_track, x, y, right, 10.5, muted)?;
+    }
+    y += 4.0;
+    y = inspector_section(ui, text, ppp, theme, s.anim_preview, x, y, right)?;
+    let stats = model.animation.preview_stats();
+    let line = format!(
+        "tracks={} keys={} events={} motors={} scalars={}",
+        stats.track_count,
+        stats.key_count,
+        stats.event_count,
+        stats.sampled_motors.len(),
+        stats.sampled_scalars.len()
+    );
+    y = inspector_line(ui, text, ppp, &line, x, y, right, 10.0, muted)?;
+    if let Some(err) = stats.error {
+        y = inspector_line(ui, text, ppp, &err, x, y, right, 10.0, theme.colors.danger)?;
+    }
+    if let Some(err) = &model.animation.last_error {
+        y = inspector_line(ui, text, ppp, err, x, y, right, 10.0, theme.colors.danger)?;
+    } else {
+        y = inspector_line(
+            ui,
+            text,
+            ppp,
+            &model.animation.last_status,
+            x,
+            y,
+            right,
+            10.0,
+            muted,
+        )?;
+    }
+
+    let content_h = (y - y0 + scroll).max(content.height());
+    let viewport_h = content.height().max(1.0);
+    **inspector_max_scroll = (content_h - viewport_h).max(0.0);
+    Ok(())
+}
+
 fn draw_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     match ctx.model.workspace.host_view() {
         crate::model::HostViewKind::GraphCanvas => draw_node_inspector_panel(ctx, content),
         crate::model::HostViewKind::AssetBrowser => draw_assets_inspector_panel(ctx, content),
         crate::model::HostViewKind::DiagnosticView => {
             draw_diagnostics_inspector_panel(ctx, content)
+        }
+        crate::model::HostViewKind::AnimationTimeline => {
+            draw_animation_inspector_panel(ctx, content)
         }
         crate::model::HostViewKind::WorldViewport
         | crate::model::HostViewKind::LocationViewport
@@ -7453,6 +7632,23 @@ fn draw_scene_inspector_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(
                         10.5,
                         theme.colors.danger,
                     )?;
+                }
+            }
+            crate::model::WorkspaceContext::Animation => {
+                y = inspector_section(ui, text, ppp, &theme, s.anim_title, x, y, right)?;
+                let lines = vec![
+                    format!("{}: {}", s.anim_clip, model.animation.clip_name),
+                    format!("{}: {:.3}", s.anim_duration, model.animation.duration_s),
+                    format!(
+                        "{}: {}  {}: {}",
+                        s.anim_tracks,
+                        model.animation.tracks.len(),
+                        s.anim_events,
+                        model.animation.events.len()
+                    ),
+                ];
+                for line in lines {
+                    y = inspector_line(ui, text, ppp, &line, x, y, right, 10.5, muted)?;
                 }
             }
             crate::model::WorkspaceContext::Rigging => {
@@ -11921,6 +12117,428 @@ mod tests {
     }
 }
 
+fn draw_animation_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let lang = model.lang;
+    let strings = lang.s();
+    let left = content.min.x + 8.0;
+    let right = content.max.x - 8.0;
+    let mut cursor_y = content.min.y + 6.0;
+    let accent = theme.colors.accent;
+    let text_color = theme.colors.text;
+    let muted = theme.colors.text_muted;
+    let err_color = Color::new(255, 120, 120, 255);
+    let button_h = 20.0;
+
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.anim_title,
+        left,
+        cursor_y,
+        12.0,
+        accent,
+    )?;
+    let dirty = if model.animation.dirty { "*" } else { "" };
+    let clip_label = format!(
+        "{}: {}{}  {:.2}s",
+        strings.anim_clip, model.animation.clip_name, dirty, model.animation.duration_s
+    );
+    draw_text(
+        ui,
+        text,
+        ppp,
+        &clip_label,
+        left + 86.0,
+        cursor_y + 1.0,
+        10.0,
+        muted,
+    )?;
+    cursor_y += 18.0;
+
+    // Transport / file row
+    let mut bx = left;
+    let play_label = if model.animation.playing {
+        strings.anim_pause
+    } else {
+        strings.anim_play
+    };
+    let actions: [(&str, &str); 7] = [
+        ("anim.play", play_label),
+        ("anim.stop", strings.anim_stop),
+        ("anim.loop", strings.anim_loop),
+        ("anim.add_track", strings.anim_add_track),
+        ("anim.add_scalar", strings.anim_add_scalar),
+        ("anim.save", strings.anim_save),
+        ("anim.load", strings.anim_load),
+    ];
+    for (key, label) in actions {
+        let w = (approx_text_width(label, 10.0) + 16.0).max(52.0);
+        if bx + w > right {
+            bx = left;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(bx, cursor_y, bx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "anim.play" => model.animation.toggle_play(),
+                "anim.stop" => model.animation.stop(),
+                "anim.loop" => model.animation.set_loop_mode_next(),
+                "anim.add_track" => model.animation.add_motor_track(lang),
+                "anim.add_scalar" => model.animation.add_scalar_track(lang),
+                "anim.save" => match model.animation.save_to_project(&model.project_dir, lang) {
+                    Ok(()) => {
+                        model.log_info(model.animation.last_status.clone());
+                        model.status.clone_from(&model.animation.last_status);
+                        model.dirty = true;
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                "anim.load" => match model.animation.load_from_project(&model.project_dir, lang) {
+                    Ok(_) => {
+                        model.log_info(model.animation.last_status.clone());
+                        model.status.clone_from(&model.animation.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                _ => {}
+            }
+        }
+        bx += w + 4.0;
+    }
+    cursor_y += button_h + 6.0;
+
+    // Tracks / keys / events controls
+    bx = left;
+    let actions2: [(&str, &str); 5] = [
+        ("anim.remove_track", strings.anim_remove_track),
+        ("anim.add_key", strings.anim_add_key),
+        ("anim.remove_key", strings.anim_remove_key),
+        ("anim.add_event", strings.anim_add_event),
+        ("anim.remove_event", strings.anim_remove_event),
+    ];
+    for (key, label) in actions2 {
+        let w = (approx_text_width(label, 10.0) + 16.0).max(52.0);
+        if bx + w > right {
+            bx = left;
+            cursor_y += button_h + 4.0;
+        }
+        let rect = make_rect(bx, cursor_y, bx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "anim.remove_track" => model.animation.remove_track(lang),
+                "anim.add_key" => model.animation.add_key_at_playhead(lang),
+                "anim.remove_key" => model.animation.remove_selected_key(lang),
+                "anim.add_event" => model.animation.add_event_at_playhead(lang),
+                "anim.remove_event" => model.animation.remove_selected_event(lang),
+                _ => {}
+            }
+        }
+        bx += w + 4.0;
+    }
+    cursor_y += button_h + 8.0;
+
+    // Tracks list
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.anim_tracks,
+        left,
+        cursor_y,
+        10.0,
+        muted,
+    )?;
+    cursor_y += 14.0;
+    if model.animation.tracks.is_empty() {
+        draw_text(ui, text, ppp, "-", left, cursor_y, 10.0, muted)?;
+        cursor_y += 14.0;
+    } else {
+        let max_rows = 4usize;
+        let start = model
+            .animation
+            .selected_track
+            .saturating_sub(max_rows.saturating_sub(1));
+        let mut clicked_track: Option<usize> = None;
+        let rows: Vec<(usize, String, bool)> = model
+            .animation
+            .tracks
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_rows)
+            .map(|(idx, track)| {
+                let selected = idx == model.animation.selected_track;
+                let label = format!(
+                    "{} #{} {}={} keys={}",
+                    if selected { ">" } else { " " },
+                    idx,
+                    track.kind_label(lang),
+                    track.target(),
+                    track.key_count()
+                );
+                (idx, label, selected)
+            })
+            .collect();
+        for (idx, label, selected) in rows {
+            let row_rect = make_rect(left, cursor_y - 1.0, right, cursor_y + 13.0, content);
+            let key = format!("anim.track.{idx}");
+            if ui_button(
+                ui,
+                text,
+                ppp,
+                &key,
+                row_rect,
+                &label,
+                true,
+                if selected { accent } else { text_color },
+            )? {
+                clicked_track = Some(idx);
+            }
+            cursor_y += 14.0;
+        }
+        if let Some(idx) = clicked_track {
+            model.animation.selected_track = idx;
+            model.animation.clamp_selection();
+        }
+    }
+
+    // Keys / events summary
+    cursor_y += 4.0;
+    let key_info = if let Some(track) = model.animation.current_track() {
+        let k = track.key_count();
+        let sel = model.animation.selected_key.min(k.saturating_sub(1));
+        let mut detail = String::new();
+        match track {
+            crate::anim_ui::EditableTrack::Motor { keys, .. } => {
+                if let Some(key) = keys.get(sel) {
+                    detail = format!(
+                        "t={:.3} pos=[{:.2},{:.2},{:.2}] ang={:.1} {:?}",
+                        key.time,
+                        key.translation[0],
+                        key.translation[1],
+                        key.translation[2],
+                        key.angle_deg,
+                        key.interpolation
+                    );
+                }
+            }
+            crate::anim_ui::EditableTrack::Scalar { keys, .. } => {
+                if let Some(key) = keys.get(sel) {
+                    detail = format!(
+                        "t={:.3} v={:.3} {:?}",
+                        key.time, key.value, key.interpolation
+                    );
+                }
+            }
+        }
+        format!(
+            "{}: {}/{}  {}",
+            strings.anim_keys,
+            if k == 0 { 0 } else { sel + 1 },
+            k,
+            detail
+        )
+    } else {
+        format!("{}: 0/0", strings.anim_keys)
+    };
+    draw_text(ui, text, ppp, &key_info, left, cursor_y, 9.0, muted)?;
+    cursor_y += 14.0;
+    let ev = format!(
+        "{}: {}  {}: {:.3}/{:.3}  {}: {:.2}  loop={:?}",
+        strings.anim_events,
+        model.animation.events.len(),
+        strings.anim_playhead,
+        model.animation.playhead_s,
+        model.animation.duration_s,
+        strings.anim_speed,
+        model.animation.speed,
+        model.animation.loop_mode
+    );
+    draw_text(ui, text, ppp, &ev, left, cursor_y, 9.0, muted)?;
+    cursor_y += 16.0;
+
+    // Timeline
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.anim_timeline,
+        left,
+        cursor_y,
+        10.0,
+        muted,
+    )?;
+    cursor_y += 14.0;
+    let timeline_h = 64.0_f32;
+    let timeline_rect = make_rect(
+        left,
+        cursor_y,
+        right.max(left + 1.0),
+        (cursor_y + timeline_h).min(content.max.y - 40.0),
+        content,
+    );
+    fill_rect(ui, ppp, timeline_rect, Color::new(24, 28, 36, 255))?;
+    let tl = crate::anim_ui::timeline_layout(
+        timeline_rect.min.x + 2.0,
+        timeline_rect.min.y + 2.0,
+        (timeline_rect.width() - 4.0).max(1.0),
+        (timeline_rect.height() - 4.0).max(1.0),
+        model.animation.duration_s,
+    );
+
+    // Track lanes and key markers
+    let lane_count = model.animation.tracks.len().max(1);
+    let lane_h = (tl.height / lane_count as f32).clamp(8.0, 18.0);
+    for (track_index, track) in model.animation.tracks.iter().enumerate() {
+        let y = tl.y + track_index as f32 * lane_h;
+        if y > tl.y + tl.height {
+            break;
+        }
+        let lane_color = if track_index == model.animation.selected_track {
+            Color::new(60, 90, 140, 90)
+        } else {
+            Color::new(40, 44, 54, 70)
+        };
+        let lane_rect = make_rect(
+            tl.x,
+            y,
+            tl.x + tl.width,
+            (y + lane_h - 1.0).min(tl.y + tl.height),
+            timeline_rect,
+        );
+        fill_rect(ui, ppp, lane_rect, lane_color)?;
+        let (keys_len, key_times): (usize, Vec<f64>) = match track {
+            crate::anim_ui::EditableTrack::Motor { keys, .. } => {
+                (keys.len(), keys.iter().map(|k| k.time).collect())
+            }
+            crate::anim_ui::EditableTrack::Scalar { keys, .. } => {
+                (keys.len(), keys.iter().map(|k| k.time).collect())
+            }
+        };
+        let _ = keys_len;
+        for (key_index, key_time) in key_times.iter().enumerate() {
+            let x = tl.time_to_x(*key_time);
+            let selected = track_index == model.animation.selected_track
+                && key_index == model.animation.selected_key;
+            let color = if selected {
+                Color::new(255, 220, 120, 255)
+            } else {
+                Color::new(120, 200, 255, 255)
+            };
+            let kr = make_rect(
+                x - 2.0,
+                y + 2.0,
+                x + 2.0,
+                (y + lane_h - 3.0).min(tl.y + tl.height),
+                timeline_rect,
+            );
+            fill_rect(ui, ppp, kr, color)?;
+        }
+    }
+
+    // Event markers
+    for (event_index, event) in model.animation.events.iter().enumerate() {
+        let x = tl.time_to_x(event.time);
+        let color = if event_index == model.animation.selected_event {
+            Color::new(255, 160, 120, 255)
+        } else {
+            Color::new(200, 140, 255, 220)
+        };
+        let er = make_rect(x - 1.0, tl.y, x + 1.0, tl.y + tl.height, timeline_rect);
+        fill_rect(ui, ppp, er, color)?;
+    }
+
+    // Playhead
+    let pxh = tl.time_to_x(model.animation.playhead_s);
+    let playhead_rect = make_rect(pxh - 1.0, tl.y, pxh + 1.0, tl.y + tl.height, timeline_rect);
+    fill_rect(ui, ppp, playhead_rect, Color::new(255, 90, 90, 255))?;
+
+    cursor_y += timeline_h + 4.0;
+    // Scrub controls (buttons; timeline is visual)
+    let mut sx = left;
+    let scrub_actions: [(&str, &str); 4] = [
+        ("anim.scrub0", "|<"),
+        ("anim.scrub_prev", "-0.1s"),
+        ("anim.scrub_next", "+0.1s"),
+        ("anim.scrub_end", ">|"),
+    ];
+    for (key, label) in scrub_actions {
+        let w = 44.0f32;
+        let rect = make_rect(sx, cursor_y, sx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "anim.scrub0" => model.animation.scrub_to(0.0),
+                "anim.scrub_prev" => model.animation.scrub_to(model.animation.playhead_s - 0.1),
+                "anim.scrub_next" => model.animation.scrub_to(model.animation.playhead_s + 0.1),
+                "anim.scrub_end" => model.animation.scrub_to(model.animation.duration_s),
+                _ => {}
+            }
+        }
+        sx += w + 4.0;
+    }
+    cursor_y += button_h + 6.0;
+
+    // Preview stats
+    let stats = model.animation.preview_stats();
+    let preview = format!(
+        "{}: tracks={} keys={} events={} motors={} scalars={}",
+        strings.anim_preview,
+        stats.track_count,
+        stats.key_count,
+        stats.event_count,
+        stats.sampled_motors.len(),
+        stats.sampled_scalars.len()
+    );
+    draw_text(ui, text, ppp, &preview, left, cursor_y, 9.0, muted)?;
+    cursor_y += 14.0;
+    if let Some(first) = stats.sampled_scalars.first() {
+        let line = format!("scalar[{}] = {:.3}", first.0, first.1);
+        draw_text(ui, text, ppp, &line, left, cursor_y, 9.0, muted)?;
+        cursor_y += 14.0;
+    } else if let Some(first) = stats.sampled_motors.first() {
+        let line = format!("motor joint {} key@{:.3} {:?}", first.0, first.1, first.2);
+        draw_text(ui, text, ppp, &line, left, cursor_y, 9.0, muted)?;
+        cursor_y += 14.0;
+    }
+    if let Some(err) = stats.error {
+        draw_text(ui, text, ppp, &err, left, cursor_y, 9.0, err_color)?;
+        cursor_y += 14.0;
+    }
+
+    // Status / error
+    if let Some(err) = &model.animation.last_error {
+        draw_text(ui, text, ppp, err, left, cursor_y, 9.0, err_color)?;
+    } else {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &model.animation.last_status,
+            left,
+            cursor_y,
+            9.0,
+            muted,
+        )?;
+    }
+    let _ = cursor_y;
+    Ok(())
+}
 fn draw_dcc_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     let FrameCtx {
         ui,

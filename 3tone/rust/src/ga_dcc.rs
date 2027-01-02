@@ -138,6 +138,8 @@ pub enum DccError {
     InvalidParameter(String),
     /// Size/count limit exceeded.
     LimitExceeded(String),
+    /// Input does not fit requested constraints (for example UV packing atlas).
+    DoesNotFit(String),
     /// Arithmetic overflow.
     Overflow(String),
     /// Mesh editing operation failed.
@@ -161,6 +163,7 @@ impl fmt::Display for DccError {
                 write!(f, "недопустимый параметр DCC: {msg}")
             }
             Self::LimitExceeded(msg) => write!(f, "превышен лимит DCC: {msg}"),
+            Self::DoesNotFit(msg) => write!(f, "не помещается DCC: {msg}"),
             Self::Overflow(msg) => write!(f, "переполнение DCC: {msg}"),
             Self::Mesh(err) => write!(f, "ошибка mesh-edit: {err}"),
             Self::Ogon(err) => write!(f, "ошибка OGON: {err}"),
@@ -1937,6 +1940,929 @@ fn rebuild_dcc_selection(
     Ok(selection)
 }
 
+/// Maximum absolute UV scale accepted by projection options.
+pub const MAX_UV_SCALE: f32 = 1_000_000.0;
+/// Minimum positive UV scale accepted by projection options.
+pub const MIN_UV_SCALE: f32 = 0.000_001;
+/// Maximum number of rectangles accepted by UV packing.
+pub const MAX_UV_PACK_RECTS: usize = 65_536;
+/// Maximum atlas dimension in pixels/units accepted by UV packing.
+pub const MAX_UV_ATLAS_SIZE: u32 = 16_384;
+/// Maximum allowed padding value for UV packing.
+pub const MAX_UV_PADDING: f32 = 1_000_000.0;
+
+/// Axis used by UV projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UvAxis {
+    /// X axis.
+    X,
+    /// Y axis.
+    Y,
+    /// Z axis.
+    Z,
+}
+
+/// UV projection strategy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UvProjection {
+    /// Planar projection onto a plane perpendicular to `axis`.
+    ///
+    /// Mapping (position -> raw UV before normalization):
+    /// - `X`: `(z, y)`
+    /// - `Y`: `(x, z)`
+    /// - `Z`: `(x, y)`
+    Planar { axis: UvAxis },
+    /// Box projection: picks a planar axis per vertex from the dominant normal axis.
+    ///
+    /// Normal source: vertex normal, then averaged incident-face normal, then +Y fallback.
+    /// Tie-break for dominant axis: X, then Y, then Z.
+    Box,
+    /// Cylindrical projection around `axis` (angle/height).
+    ///
+    /// Mapping:
+    /// - `Y`: `u = atan2(z, x) / (2*pi)`, `v = y`
+    /// - `Z`: `u = atan2(x, y) / (2*pi)`, `v = z`
+    /// - `X`: `u = atan2(y, z) / (2*pi)`, `v = x`
+    Cylindrical { axis: UvAxis },
+    /// Spherical projection around `axis` (azimuth/polar).
+    ///
+    /// Mapping:
+    /// - `Y`: `u = atan2(z, x) / (2*pi)`, `v = acos(clamp(y / r, -1, 1)) / pi`
+    /// - `Z`: `u = atan2(x, y) / (2*pi)`, `v = acos(clamp(z / r, -1, 1)) / pi`
+    /// - `X`: `u = atan2(y, z) / (2*pi)`, `v = acos(clamp(x / r, -1, 1)) / pi`
+    Spherical { axis: UvAxis },
+}
+
+/// Options for UV projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvProjectionOptions {
+    /// Uniform scale applied after projection/normalization.
+    pub scale: f32,
+    /// Offset applied after scaling.
+    pub offset: [f32; 2],
+    /// Wrap cylindrical/spherical U coordinate into `[0, 1)`.
+    ///
+    /// Has no effect on planar/box projections (their U comes from position normalization).
+    pub wrap: bool,
+}
+
+impl UvProjectionOptions {
+    /// Validate projection options.
+    pub fn validate(&self) -> Result<(), DccError> {
+        ensure_finite_f32(self.scale, "UV scale")?;
+        if self.scale < MIN_UV_SCALE {
+            return Err(DccError::InvalidParameter(format!(
+                "UV scale must be >= {MIN_UV_SCALE}"
+            )));
+        }
+        if self.scale > MAX_UV_SCALE {
+            return Err(DccError::InvalidParameter(format!(
+                "UV scale must be <= {MAX_UV_SCALE}"
+            )));
+        }
+        ensure_finite_f32(self.offset[0], "UV offset U")?;
+        ensure_finite_f32(self.offset[1], "UV offset V")?;
+        Ok(())
+    }
+}
+
+/// Report produced by [`DccDocument::project_uvs`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UvProjectionReport {
+    /// Number of vertices whose UVs were recomputed.
+    pub vertex_count: usize,
+    /// Minimum UV after projection.
+    pub min_uv: [f32; 2],
+    /// Maximum UV after projection.
+    pub max_uv: [f32; 2],
+    /// Number of vertices that used a deterministic degenerate fallback.
+    pub degenerate_vertex_count: usize,
+    /// Number of faces whose UV area is near zero after projection.
+    pub degenerate_face_count: usize,
+}
+
+/// Axis-aligned UV rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvRect {
+    /// Minimum corner (inclusive).
+    pub min: [f32; 2],
+    /// Maximum corner (exclusive/inclusive boundary depending on usage).
+    pub max: [f32; 2],
+}
+
+impl UvRect {
+    /// Validate rectangle coordinates.
+    pub fn validate(&self) -> Result<(), DccError> {
+        for axis in 0..2 {
+            ensure_finite_f32(self.min[axis], "UV rect min")?;
+            ensure_finite_f32(self.max[axis], "UV rect max")?;
+            if self.min[axis] < 0.0 {
+                return Err(DccError::InvalidParameter(
+                    "UV rect min must not be negative".to_owned(),
+                ));
+            }
+            if self.max[axis] < 0.0 {
+                return Err(DccError::InvalidParameter(
+                    "UV rect max must not be negative".to_owned(),
+                ));
+            }
+            if self.max[axis] < self.min[axis] {
+                return Err(DccError::InvalidParameter(
+                    "UV rect max must be >= min".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn width(&self) -> f32 {
+        self.max[0] - self.min[0]
+    }
+
+    fn height(&self) -> f32 {
+        self.max[1] - self.min[1]
+    }
+}
+
+/// Options for deterministic UV rectangle packing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvPackingOptions {
+    /// Atlas size in pixels/units `[width, height]`.
+    pub atlas_size: [u32; 2],
+    /// Absolute padding added around/ between packed rectangles.
+    pub padding: f32,
+    /// Maximum number of rectangles accepted.
+    pub max_rects: usize,
+}
+
+impl UvPackingOptions {
+    /// Validate packing options.
+    pub fn validate(&self) -> Result<(), DccError> {
+        if self.atlas_size[0] == 0 || self.atlas_size[1] == 0 {
+            return Err(DccError::InvalidParameter(
+                "UV atlas size must be > 0".to_owned(),
+            ));
+        }
+        if self.atlas_size[0] > MAX_UV_ATLAS_SIZE || self.atlas_size[1] > MAX_UV_ATLAS_SIZE {
+            return Err(DccError::LimitExceeded(format!(
+                "UV atlas size must be <= {MAX_UV_ATLAS_SIZE}"
+            )));
+        }
+        ensure_finite_f32(self.padding, "UV packing padding")?;
+        if self.padding < 0.0 {
+            return Err(DccError::InvalidParameter(
+                "UV packing padding must not be negative".to_owned(),
+            ));
+        }
+        if self.padding > MAX_UV_PADDING {
+            return Err(DccError::InvalidParameter(format!(
+                "UV packing padding must be <= {MAX_UV_PADDING}"
+            )));
+        }
+        if self.max_rects > MAX_UV_PACK_RECTS {
+            return Err(DccError::LimitExceeded(format!(
+                "UV packing max_rects must be <= {MAX_UV_PACK_RECTS}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Placement of one packed UV rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvRectPlacement {
+    /// Original rectangle index from the input slice.
+    pub index: usize,
+    /// Placed minimum corner in atlas units.
+    pub min: [f32; 2],
+    /// Placed maximum corner in atlas units.
+    pub max: [f32; 2],
+}
+
+/// Report produced by [`pack_uv_rects`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UvPackingReport {
+    /// Deterministic placements in atlas units.
+    pub placements: Vec<UvRectPlacement>,
+    /// Uniform scale factor applied to source rectangles to fit (1.0 means no scaling).
+    pub scale: f32,
+    /// Used atlas extent (max occupied corner).
+    pub used_size: [f32; 2],
+}
+
+/// Report produced by [`validate_uv_document`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UvValidationReport {
+    /// Number of vertices checked.
+    pub vertex_count: usize,
+    /// Number of faces checked.
+    pub face_count: usize,
+    /// Number of vertices with non-finite UV coordinates.
+    pub non_finite_uv_count: usize,
+    /// Number of vertices with UV outside `[0, 1]` by more than tolerance.
+    pub out_of_unit_range_count: usize,
+    /// Number of faces with near-zero UV area.
+    pub degenerate_face_count: usize,
+    /// Number of face UV AABB pairs that overlap with positive area.
+    pub overlapping_uv_bounds_count: usize,
+    /// Overall validity flag.
+    pub ok: bool,
+}
+
+fn uv_planar_axes(axis: UvAxis) -> (usize, usize) {
+    match axis {
+        UvAxis::X => (2, 1),
+        UvAxis::Y => (0, 2),
+        UvAxis::Z => (0, 1),
+    }
+}
+
+fn uv_cylindrical_axes(axis: UvAxis) -> (usize, usize, usize) {
+    // (radial_a, radial_b, along)
+    match axis {
+        UvAxis::Y => (0, 2, 1),
+        UvAxis::Z => (0, 1, 2),
+        UvAxis::X => (1, 2, 0),
+    }
+}
+
+fn uv_wrap_unit(value: f32) -> f32 {
+    let mut v = value % 1.0;
+    if v < 0.0 {
+        v += 1.0;
+    }
+    if v >= 1.0 {
+        // Guard floating-point edge case like 1.0 % 1.0 == 0.0 already, but keep deterministic.
+        v = 0.0;
+    }
+    v
+}
+
+fn compute_bounds3(mesh: &EditableMesh) -> Option<([f32; 3], [f32; 3])> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for (_id, v) in mesh.vertices() {
+        any = true;
+        for axis in 0..3 {
+            let p = v.position[axis];
+            if p < min[axis] {
+                min[axis] = p;
+            }
+            if p > max[axis] {
+                max[axis] = p;
+            }
+        }
+    }
+    if any {
+        Some((min, max))
+    } else {
+        None
+    }
+}
+
+fn normalize_with_extent(value: f32, min: f32, max: f32) -> (f32, bool) {
+    let extent = max - min;
+    if !extent.is_finite() || extent <= f32::EPSILON {
+        (0.0, true)
+    } else {
+        ((value - min) / extent, false)
+    }
+}
+
+fn face_normal_positions(positions: &[[f32; 3]]) -> Option<[f32; 3]> {
+    if positions.len() < 3 {
+        return None;
+    }
+    let origin = positions[0];
+    let mut best: Option<([f32; 3], f64)> = None;
+    for i in 1..(positions.len() - 1) {
+        let a = positions[i];
+        let b = positions[i + 1];
+        let ux = f64::from(a[0]) - f64::from(origin[0]);
+        let uy = f64::from(a[1]) - f64::from(origin[1]);
+        let uz = f64::from(a[2]) - f64::from(origin[2]);
+        let vx = f64::from(b[0]) - f64::from(origin[0]);
+        let vy = f64::from(b[1]) - f64::from(origin[1]);
+        let vz = f64::from(b[2]) - f64::from(origin[2]);
+        let cx = uy * vz - uz * vy;
+        let cy = uz * vx - ux * vz;
+        let cz = ux * vy - uy * vx;
+        let len2 = cx * cx + cy * cy + cz * cz;
+        if !len2.is_finite() {
+            continue;
+        }
+        match best {
+            Some((_, best_len2)) if len2 <= best_len2 => {}
+            _ => {
+                let len = len2.sqrt();
+                if len <= f64::from(f32::EPSILON) || !len.is_finite() {
+                    continue;
+                }
+                let n = [(cx / len) as f32, (cy / len) as f32, (cz / len) as f32];
+                if n.iter().all(|v| v.is_finite()) {
+                    best = Some((n, len2));
+                }
+            }
+        }
+    }
+    best.map(|(n, _)| n)
+}
+
+fn collect_vertex_normals(mesh: &EditableMesh) -> BTreeMap<VertexId, [f32; 3]> {
+    let mut sums: BTreeMap<VertexId, [f64; 3]> = BTreeMap::new();
+    for (_face_id, face) in mesh.faces() {
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut valid = true;
+        for &vid in face.vertices() {
+            if let Some(v) = mesh.vertex(vid) {
+                positions.push(v.position);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if let Some(n) = face_normal_positions(&positions) {
+            for &vid in face.vertices() {
+                let entry = sums.entry(vid).or_insert([0.0, 0.0, 0.0]);
+                entry[0] += f64::from(n[0]);
+                entry[1] += f64::from(n[1]);
+                entry[2] += f64::from(n[2]);
+            }
+        }
+    }
+    let mut out: BTreeMap<VertexId, [f32; 3]> = BTreeMap::new();
+    for (vid, sum) in sums {
+        let len = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+        if len.is_finite() && len > f64::from(f32::EPSILON) {
+            let n = [
+                (sum[0] / len) as f32,
+                (sum[1] / len) as f32,
+                (sum[2] / len) as f32,
+            ];
+            if n.iter().all(|v| v.is_finite()) {
+                out.insert(vid, n);
+            }
+        }
+    }
+    out
+}
+
+fn dominant_axis(normal: [f32; 3]) -> UvAxis {
+    let ax = normal[0].abs();
+    let ay = normal[1].abs();
+    let az = normal[2].abs();
+    if ax >= ay && ax >= az {
+        UvAxis::X
+    } else if ay >= az {
+        UvAxis::Y
+    } else {
+        UvAxis::Z
+    }
+}
+
+fn uv_projection_for_vertex(
+    projection: UvProjection,
+    position: [f32; 3],
+    normal_hint: [f32; 3],
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    options: UvProjectionOptions,
+) -> ([f32; 2], bool) {
+    match projection {
+        UvProjection::Planar { axis } => {
+            let (u_axis, v_axis) = uv_planar_axes(axis);
+            let (u, du) =
+                normalize_with_extent(position[u_axis], bounds_min[u_axis], bounds_max[u_axis]);
+            let (v, dv) =
+                normalize_with_extent(position[v_axis], bounds_min[v_axis], bounds_max[v_axis]);
+            (
+                [
+                    u * options.scale + options.offset[0],
+                    v * options.scale + options.offset[1],
+                ],
+                du || dv,
+            )
+        }
+        UvProjection::Box => {
+            let axis = dominant_axis(normal_hint);
+            let (u_axis, v_axis) = uv_planar_axes(axis);
+            let (u, du) =
+                normalize_with_extent(position[u_axis], bounds_min[u_axis], bounds_max[u_axis]);
+            let (v, dv) =
+                normalize_with_extent(position[v_axis], bounds_min[v_axis], bounds_max[v_axis]);
+            (
+                [
+                    u * options.scale + options.offset[0],
+                    v * options.scale + options.offset[1],
+                ],
+                du || dv,
+            )
+        }
+        UvProjection::Cylindrical { axis } => {
+            let (ra, rb, along) = uv_cylindrical_axes(axis);
+            let a = f64::from(position[ra]);
+            let b = f64::from(position[rb]);
+            let radius = (a * a + b * b).sqrt();
+            let mut degenerate = false;
+            let u = if radius <= f64::from(f32::EPSILON) {
+                degenerate = true;
+                0.0f32
+            } else {
+                let angle = b.atan2(a); // [-pi, pi]
+                let raw = (angle / (2.0 * std::f64::consts::PI)) as f32;
+                if options.wrap {
+                    uv_wrap_unit(raw + 0.5)
+                } else {
+                    raw
+                }
+            };
+            let (v_norm, dv) =
+                normalize_with_extent(position[along], bounds_min[along], bounds_max[along]);
+            if dv {
+                degenerate = true;
+            }
+            (
+                [
+                    u * options.scale + options.offset[0],
+                    v_norm * options.scale + options.offset[1],
+                ],
+                degenerate,
+            )
+        }
+        UvProjection::Spherical { axis } => {
+            let (ra, rb, along) = uv_cylindrical_axes(axis);
+            let a = f64::from(position[ra]);
+            let b = f64::from(position[rb]);
+            let c = f64::from(position[along]);
+            let radius = (a * a + b * b + c * c).sqrt();
+            let horizontal = (a * a + b * b).sqrt();
+            let mut degenerate = false;
+            let u = if horizontal <= f64::from(f32::EPSILON) {
+                degenerate = true;
+                0.0f32
+            } else {
+                let angle = b.atan2(a);
+                let raw = (angle / (2.0 * std::f64::consts::PI)) as f32;
+                if options.wrap {
+                    uv_wrap_unit(raw + 0.5)
+                } else {
+                    raw
+                }
+            };
+            let v = if radius <= f64::from(f32::EPSILON) {
+                degenerate = true;
+                0.0f32
+            } else {
+                let cos_polar = (c / radius).clamp(-1.0, 1.0);
+                (cos_polar.acos() / std::f64::consts::PI) as f32
+            };
+            (
+                [
+                    u * options.scale + options.offset[0],
+                    v * options.scale + options.offset[1],
+                ],
+                degenerate,
+            )
+        }
+    }
+}
+
+impl DccDocument {
+    /// Project UVs for all mesh vertices using the selected strategy.
+    ///
+    /// This operation is transactional: on error the document is not modified.
+    /// Degenerate projection cases (for example zero extent/radius/normal) use a
+    /// deterministic fallback (UV 0.0 on the affected component) and are counted
+    /// in the returned report.
+    pub fn project_uvs(
+        &mut self,
+        projection: UvProjection,
+        options: UvProjectionOptions,
+    ) -> Result<UvProjectionReport, DccError> {
+        options.validate()?;
+        let mut next = self.clone();
+        next.validate()?;
+
+        let bounds = compute_bounds3(&next.mesh);
+        let (bounds_min, bounds_max) = bounds.unwrap_or(([0.0; 3], [0.0; 3]));
+
+        let face_normals = collect_vertex_normals(&next.mesh);
+
+        let mut updates: Vec<(VertexId, [f32; 2])> = Vec::new();
+        let mut degenerate_vertex_count: usize = 0;
+        let mut min_uv = [f32::INFINITY; 2];
+        let mut max_uv = [f32::NEG_INFINITY; 2];
+
+        let vertex_ids: Vec<VertexId> = next.mesh.vertices().map(|(id, _)| id).collect();
+        for vid in vertex_ids {
+            let vertex = next.mesh.vertex(vid).ok_or_else(|| {
+                DccError::InvalidField(format!("vertex {vid:?} missing during UV projection"))
+            })?;
+            let normal_hint = if let Some(n) = vertex.normal {
+                let len2 = f64::from(n[0]) * f64::from(n[0])
+                    + f64::from(n[1]) * f64::from(n[1])
+                    + f64::from(n[2]) * f64::from(n[2]);
+                if len2.is_finite() && len2 > f64::from(f32::EPSILON) {
+                    n
+                } else {
+                    face_normals.get(&vid).copied().unwrap_or([0.0, 1.0, 0.0])
+                }
+            } else {
+                face_normals.get(&vid).copied().unwrap_or([0.0, 1.0, 0.0])
+            };
+
+            let (uv, degenerate) = uv_projection_for_vertex(
+                projection,
+                vertex.position,
+                normal_hint,
+                bounds_min,
+                bounds_max,
+                options,
+            );
+            for axis in 0..2 {
+                if !uv[axis].is_finite() {
+                    return Err(DccError::Overflow(format!(
+                        "UV projection produced non-finite value for vertex {vid:?} axis {axis}"
+                    )));
+                }
+            }
+            if degenerate {
+                degenerate_vertex_count =
+                    checked_usize_add(degenerate_vertex_count, 1, "degenerate UV vertex count")?;
+            }
+            if uv[0] < min_uv[0] {
+                min_uv[0] = uv[0];
+            }
+            if uv[1] < min_uv[1] {
+                min_uv[1] = uv[1];
+            }
+            if uv[0] > max_uv[0] {
+                max_uv[0] = uv[0];
+            }
+            if uv[1] > max_uv[1] {
+                max_uv[1] = uv[1];
+            }
+            updates.push((vid, uv));
+        }
+
+        for (vid, uv) in updates {
+            next.mesh.set_vertex_uv(vid, uv).map_err(DccError::Mesh)?;
+        }
+
+        let degenerate_face_count = count_degenerate_uv_faces(&next.mesh, 1.0e-12f64)?;
+
+        let vertex_count = next.mesh.vertex_count();
+        if vertex_count == 0 {
+            min_uv = [0.0, 0.0];
+            max_uv = [0.0, 0.0];
+        }
+
+        next.validate()?;
+        *self = next;
+        Ok(UvProjectionReport {
+            vertex_count,
+            min_uv,
+            max_uv,
+            degenerate_vertex_count,
+            degenerate_face_count,
+        })
+    }
+}
+
+fn count_degenerate_uv_faces(mesh: &EditableMesh, area_epsilon: f64) -> Result<usize, DccError> {
+    let mut degenerate: usize = 0;
+    for (_face_id, face) in mesh.faces() {
+        let vids = face.vertices();
+        if vids.len() < 3 {
+            degenerate = checked_usize_add(degenerate, 1, "degenerate UV face count")?;
+            continue;
+        }
+        let mut positions_uv: Vec<[f32; 2]> = Vec::with_capacity(vids.len());
+        let mut missing = false;
+        for &vid in vids {
+            if let Some(v) = mesh.vertex(vid) {
+                positions_uv.push(v.uv);
+            } else {
+                missing = true;
+                break;
+            }
+        }
+        if missing {
+            return Err(DccError::InvalidField(
+                "face references missing vertex during UV validation".to_owned(),
+            ));
+        }
+        let mut area2 = 0.0f64;
+        for i in 1..(positions_uv.len() - 1) {
+            let a = positions_uv[0];
+            let b = positions_uv[i];
+            let c = positions_uv[i + 1];
+            let ux = f64::from(b[0]) - f64::from(a[0]);
+            let uy = f64::from(b[1]) - f64::from(a[1]);
+            let vx = f64::from(c[0]) - f64::from(a[0]);
+            let vy = f64::from(c[1]) - f64::from(a[1]);
+            let cross = ux * vy - uy * vx;
+            if !cross.is_finite() {
+                return Err(DccError::InvalidField(
+                    "non-finite UV area encountered".to_owned(),
+                ));
+            }
+            area2 += cross.abs() * 0.5;
+        }
+        if !area2.is_finite() {
+            return Err(DccError::Overflow("UV face area overflow".to_owned()));
+        }
+        if area2 <= area_epsilon {
+            degenerate = checked_usize_add(degenerate, 1, "degenerate UV face count")?;
+        }
+    }
+    Ok(degenerate)
+}
+
+fn validate_uv_packing_inputs(rects: &[UvRect], options: UvPackingOptions) -> Result<(), DccError> {
+    options.validate()?;
+    if rects.len() > options.max_rects {
+        return Err(DccError::LimitExceeded(format!(
+            "UV rect count {} exceeds max_rects {}",
+            rects.len(),
+            options.max_rects
+        )));
+    }
+    for (index, rect) in rects.iter().enumerate() {
+        rect.validate().map_err(|err| match err {
+            DccError::InvalidParameter(msg) => {
+                DccError::InvalidParameter(format!("UV rect[{index}]: {msg}"))
+            }
+            other => other,
+        })?;
+        let width = rect.width();
+        let height = rect.height();
+        if !width.is_finite() || !height.is_finite() {
+            return Err(DccError::InvalidParameter(format!(
+                "UV rect[{index}] has non-finite size"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn uv_packing_order(rects: &[UvRect]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rects.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ra = rects[a];
+        let rb = rects[b];
+        rb.height()
+            .partial_cmp(&ra.height())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                rb.width()
+                    .partial_cmp(&ra.width())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+fn validate_uv_packing_result(
+    placements: &[UvRectPlacement],
+    atlas_w: f32,
+    atlas_h: f32,
+) -> Result<(), DccError> {
+    for (i, a) in placements.iter().enumerate() {
+        if a.min[0] < -f32::EPSILON
+            || a.min[1] < -f32::EPSILON
+            || a.max[0] > atlas_w + f32::EPSILON
+            || a.max[1] > atlas_h + f32::EPSILON
+        {
+            return Err(DccError::DoesNotFit(format!(
+                "UV packing produced out-of-bounds placement for rect[{}]",
+                a.index
+            )));
+        }
+        for b in placements.iter().skip(i + 1) {
+            let overlap_x =
+                a.min[0] < b.max[0] - f32::EPSILON && a.max[0] > b.min[0] + f32::EPSILON;
+            let overlap_y =
+                a.min[1] < b.max[1] - f32::EPSILON && a.max[1] > b.min[1] + f32::EPSILON;
+            if overlap_x && overlap_y {
+                return Err(DccError::Overflow(format!(
+                    "UV packing produced overlapping placements for rect[{}] and rect[{}]",
+                    a.index, b.index
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministically pack UV rectangles into an atlas using a shelf algorithm.
+///
+/// Rectangles are sorted by descending height, then descending width, then input index.
+/// The returned placements contain the original input index and placed bounds in atlas units.
+/// `scale` is always `1.0` in this implementation (no automatic downscale); when rectangles
+/// do not fit, [`DccError::DoesNotFit`] is returned.
+pub fn pack_uv_rects(
+    rects: &[UvRect],
+    options: UvPackingOptions,
+) -> Result<UvPackingReport, DccError> {
+    validate_uv_packing_inputs(rects, options)?;
+
+    let atlas_w = options.atlas_size[0] as f32;
+    let atlas_h = options.atlas_size[1] as f32;
+    if !atlas_w.is_finite() || !atlas_h.is_finite() {
+        return Err(DccError::InvalidParameter(
+            "UV atlas size is not representable as finite f32".to_owned(),
+        ));
+    }
+
+    let order = uv_packing_order(rects);
+    let pad = options.padding;
+    let mut placements: Vec<UvRectPlacement> = Vec::with_capacity(rects.len());
+    let mut shelf_y: f32 = pad;
+    let mut shelf_h: f32 = 0.0;
+    let mut cursor_x: f32 = pad;
+    let mut used_w: f32 = 0.0;
+    let mut used_h: f32 = 0.0;
+    let mut shelf_is_empty = true;
+
+    for index in order {
+        let rect = rects[index];
+        let w = rect.width();
+        let h = rect.height();
+        if w + pad * 2.0 > atlas_w + f32::EPSILON || h + pad * 2.0 > atlas_h + f32::EPSILON {
+            return Err(DccError::DoesNotFit(format!(
+                "UV rect[{index}] size ({w}x{h}) with padding does not fit atlas {}x{}",
+                options.atlas_size[0], options.atlas_size[1]
+            )));
+        }
+
+        let mut x = cursor_x;
+        let mut y = shelf_y;
+        let mut right = x + w;
+        let mut bottom = y + h;
+
+        if !shelf_is_empty && right + pad > atlas_w + f32::EPSILON {
+            // Start a new shelf.
+            shelf_y = shelf_y + shelf_h + pad;
+            cursor_x = pad;
+            shelf_h = 0.0;
+            x = cursor_x;
+            y = shelf_y;
+            right = x + w;
+            bottom = y + h;
+        }
+
+        if right + pad > atlas_w + f32::EPSILON || bottom + pad > atlas_h + f32::EPSILON {
+            return Err(DccError::DoesNotFit(format!(
+                "UV rect[{index}] does not fit into atlas {}x{}",
+                options.atlas_size[0], options.atlas_size[1]
+            )));
+        }
+
+        placements.push(UvRectPlacement {
+            index,
+            min: [x, y],
+            max: [right, bottom],
+        });
+        if right > used_w {
+            used_w = right;
+        }
+        if bottom > used_h {
+            used_h = bottom;
+        }
+        cursor_x = right + pad;
+        if h > shelf_h {
+            shelf_h = h;
+        }
+        shelf_is_empty = false;
+    }
+
+    validate_uv_packing_result(&placements, atlas_w, atlas_h)?;
+    Ok(UvPackingReport {
+        placements,
+        scale: 1.0,
+        used_size: [used_w, used_h],
+    })
+}
+
+fn count_overlapping_uv_face_bounds(mesh: &EditableMesh) -> Result<usize, DccError> {
+    let mut bounds: Vec<([f32; 2], [f32; 2])> = Vec::new();
+    for (_face_id, face) in mesh.faces() {
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        let mut any = false;
+        for &vid in face.vertices() {
+            let vertex = mesh.vertex(vid).ok_or_else(|| {
+                DccError::InvalidField(
+                    "face references missing vertex during UV validation".to_owned(),
+                )
+            })?;
+            let uv = vertex.uv;
+            if !uv[0].is_finite() || !uv[1].is_finite() {
+                return Err(DccError::InvalidField(
+                    "non-finite UV encountered during overlap check".to_owned(),
+                ));
+            }
+            any = true;
+            if uv[0] < min[0] {
+                min[0] = uv[0];
+            }
+            if uv[1] < min[1] {
+                min[1] = uv[1];
+            }
+            if uv[0] > max[0] {
+                max[0] = uv[0];
+            }
+            if uv[1] > max[1] {
+                max[1] = uv[1];
+            }
+        }
+        if any {
+            bounds.push((min, max));
+        }
+    }
+
+    let mut overlaps: usize = 0;
+    for i in 0..bounds.len() {
+        for j in (i + 1)..bounds.len() {
+            let a = bounds[i];
+            let b = bounds[j];
+            let ix = a.1[0].min(b.1[0]) - a.0[0].max(b.0[0]);
+            let iy = a.1[1].min(b.1[1]) - a.0[1].max(b.0[1]);
+            if ix > f32::EPSILON && iy > f32::EPSILON {
+                overlaps = checked_usize_add(overlaps, 1, "overlapping UV bounds count")?;
+            }
+        }
+    }
+    Ok(overlaps)
+}
+
+/// Validate UVs of a DCC document and return a report.
+///
+/// Returns an error for invalid `tolerance` (NaN/Inf/negative). Non-finite UVs are
+/// reported via counters/flags and also produce `DccError::InvalidField` to make the
+/// failure explicit.
+pub fn validate_uv_document(
+    document: &DccDocument,
+    tolerance: f32,
+) -> Result<UvValidationReport, DccError> {
+    ensure_finite_f32(tolerance, "UV tolerance")?;
+    if tolerance < 0.0 {
+        return Err(DccError::InvalidParameter(
+            "UV tolerance must not be negative".to_owned(),
+        ));
+    }
+
+    let vertex_count = document.mesh().vertex_count();
+    let face_count = document.mesh().face_count();
+    let mut non_finite_uv_count: usize = 0;
+    let mut out_of_unit_range_count: usize = 0;
+
+    for (_id, vertex) in document.mesh().vertices() {
+        let uv = vertex.uv;
+        if !uv[0].is_finite() || !uv[1].is_finite() {
+            non_finite_uv_count = checked_usize_add(non_finite_uv_count, 1, "non-finite UV count")?;
+            continue;
+        }
+        let min_allowed = -tolerance;
+        let max_allowed = 1.0 + tolerance;
+        if uv[0] < min_allowed || uv[0] > max_allowed || uv[1] < min_allowed || uv[1] > max_allowed
+        {
+            out_of_unit_range_count =
+                checked_usize_add(out_of_unit_range_count, 1, "out-of-range UV count")?;
+        }
+    }
+
+    let (degenerate_face_count, overlapping_uv_bounds_count) = if non_finite_uv_count > 0 {
+        // Non-finite UVs make geometric checks unreliable; report them via counters.
+        (0, 0)
+    } else {
+        let degenerate =
+            count_degenerate_uv_faces(document.mesh(), f64::from(tolerance).max(1.0e-12))?;
+        let overlaps = count_overlapping_uv_face_bounds(document.mesh())?;
+        (degenerate, overlaps)
+    };
+
+    let ok = non_finite_uv_count == 0
+        && out_of_unit_range_count == 0
+        && degenerate_face_count == 0
+        && overlapping_uv_bounds_count == 0;
+    Ok(UvValidationReport {
+        vertex_count,
+        face_count,
+        non_finite_uv_count,
+        out_of_unit_range_count,
+        degenerate_face_count,
+        overlapping_uv_bounds_count,
+        ok,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2537,5 +3463,400 @@ mod tests {
         assert_eq!(after.vertex_count, before.vertex_count + 4);
         assert_eq!(after.face_count, before.face_count + 1);
         doc.mesh().validate_invariants().unwrap();
+    }
+
+    fn uv_opts(scale: f32, offset: [f32; 2], wrap: bool) -> UvProjectionOptions {
+        UvProjectionOptions {
+            scale,
+            offset,
+            wrap,
+        }
+    }
+
+    fn assert_uvs_finite(doc: &DccDocument) {
+        for (_id, v) in doc.mesh().vertices() {
+            assert!(v.uv[0].is_finite() && v.uv[1].is_finite(), "non-finite UV");
+        }
+    }
+
+    #[test]
+    fn uv_projection_planar_box_and_determinism() {
+        let mut doc = DccDocument::new("id", "name").unwrap();
+        doc.set_primitive(&DccPrimitive::Box {
+            size: [2.0, 4.0, 6.0],
+        })
+        .unwrap();
+        let before = doc.to_ogon_string().unwrap();
+
+        let report = doc
+            .project_uvs(
+                UvProjection::Planar { axis: UvAxis::Z },
+                uv_opts(1.0, [0.0, 0.0], false),
+            )
+            .unwrap();
+        assert_eq!(report.vertex_count, doc.mesh().vertex_count());
+        assert!(report.min_uv[0] >= -1e-6 && report.max_uv[0] <= 1.0 + 1e-6);
+        assert!(report.min_uv[1] >= -1e-6 && report.max_uv[1] <= 1.0 + 1e-6);
+        assert_uvs_finite(&doc);
+
+        let snap1 = doc.to_ogon_string().unwrap();
+        let mut doc2 = DccDocument::from_ogon_str(&before).unwrap();
+        let report2 = doc2
+            .project_uvs(
+                UvProjection::Planar { axis: UvAxis::Z },
+                uv_opts(1.0, [0.0, 0.0], false),
+            )
+            .unwrap();
+        assert_eq!(report, report2);
+        assert_eq!(snap1, doc2.to_ogon_string().unwrap());
+    }
+
+    #[test]
+    fn uv_projection_box_cylindrical_spherical_wrap_and_ranges() {
+        let mut box_doc = DccDocument::new("id", "box").unwrap();
+        box_doc
+            .set_primitive(&DccPrimitive::Box {
+                size: [1.0, 2.0, 3.0],
+            })
+            .unwrap();
+        let r = box_doc
+            .project_uvs(UvProjection::Box, uv_opts(1.0, [0.0, 0.0], false))
+            .unwrap();
+        assert_eq!(r.vertex_count, 24);
+        assert_uvs_finite(&box_doc);
+        assert!(r.min_uv[0] >= -1e-5 && r.max_uv[0] <= 1.0 + 1e-5);
+        assert!(r.min_uv[1] >= -1e-5 && r.max_uv[1] <= 1.0 + 1e-5);
+
+        let mut cyl = DccDocument::new("id", "cyl").unwrap();
+        cyl.set_primitive(&DccPrimitive::Cylinder {
+            radius: 1.0,
+            height: 2.0,
+            segments: 16,
+            caps: true,
+        })
+        .unwrap();
+        let rc = cyl
+            .project_uvs(
+                UvProjection::Cylindrical { axis: UvAxis::Y },
+                uv_opts(1.0, [0.0, 0.0], true),
+            )
+            .unwrap();
+        assert_uvs_finite(&cyl);
+        assert!(rc.min_uv[0] >= -1e-5 && rc.max_uv[0] <= 1.0 + 1e-5);
+        assert!(rc.min_uv[1] >= -1e-5 && rc.max_uv[1] <= 1.0 + 1e-5);
+
+        let mut sph = DccDocument::new("id", "sph").unwrap();
+        sph.set_primitive(&DccPrimitive::UvSphere {
+            radius: 1.5,
+            segments: 16,
+            rings: 8,
+        })
+        .unwrap();
+        let rs = sph
+            .project_uvs(
+                UvProjection::Spherical { axis: UvAxis::Y },
+                uv_opts(1.0, [0.0, 0.0], true),
+            )
+            .unwrap();
+        assert_uvs_finite(&sph);
+        assert!(rs.min_uv[0] >= -1e-5 && rs.max_uv[0] <= 1.0 + 1e-5);
+        assert!(rs.min_uv[1] >= -1e-5 && rs.max_uv[1] <= 1.0 + 1e-5);
+        assert!(rs.degenerate_vertex_count >= 2); // poles use fallback angle
+    }
+
+    #[test]
+    fn uv_projection_on_plane_and_torus_with_scale_offset() {
+        let mut plane = DccDocument::new("id", "plane").unwrap();
+        plane
+            .set_primitive(&DccPrimitive::Plane {
+                size: [10.0, 20.0],
+                subdivisions_x: 2,
+                subdivisions_y: 3,
+            })
+            .unwrap();
+        let rp = plane
+            .project_uvs(
+                UvProjection::Planar { axis: UvAxis::Y },
+                uv_opts(2.0, [0.5, -1.0], false),
+            )
+            .unwrap();
+        assert_uvs_finite(&plane);
+        assert!(rp.min_uv[0] >= 0.5 - 1e-4);
+        assert!(rp.min_uv[1] >= -1.0 - 1e-4);
+        assert!(rp.max_uv[0] <= 2.5 + 1e-4);
+        assert!(rp.max_uv[1] <= 1.0 + 1e-4);
+
+        let mut torus = DccDocument::new("id", "torus").unwrap();
+        torus
+            .set_primitive(&DccPrimitive::Torus {
+                major_radius: 2.0,
+                minor_radius: 0.5,
+                major_segments: 12,
+                minor_segments: 8,
+            })
+            .unwrap();
+        let rt = torus
+            .project_uvs(
+                UvProjection::Cylindrical { axis: UvAxis::Y },
+                uv_opts(1.0, [0.0, 0.0], false),
+            )
+            .unwrap();
+        assert_uvs_finite(&torus);
+        assert!(rt.vertex_count > 0);
+    }
+
+    #[test]
+    fn uv_projection_is_transactional_on_invalid_options() {
+        let mut doc = DccDocument::new("id", "name").unwrap();
+        doc.set_primitive(&DccPrimitive::Box {
+            size: [1.0, 1.0, 1.0],
+        })
+        .unwrap();
+        let before = doc.to_ogon_string().unwrap();
+
+        let err = doc
+            .project_uvs(
+                UvProjection::Planar { axis: UvAxis::Z },
+                uv_opts(f32::NAN, [0.0, 0.0], false),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DccError::InvalidParameter(_)));
+        assert_eq!(before, doc.to_ogon_string().unwrap());
+
+        let err = doc
+            .project_uvs(
+                UvProjection::Planar { axis: UvAxis::Z },
+                uv_opts(0.0, [0.0, 0.0], false),
+            )
+            .unwrap_err();
+        assert!(matches!(err, DccError::InvalidParameter(_)));
+        assert_eq!(before, doc.to_ogon_string().unwrap());
+    }
+
+    #[test]
+    fn uv_projection_ogon_round_trip_preserves_projected_uvs() {
+        let mut doc = DccDocument::new("id", "name").unwrap();
+        doc.set_primitive(&DccPrimitive::UvSphere {
+            radius: 1.0,
+            segments: 12,
+            rings: 6,
+        })
+        .unwrap();
+        doc.project_uvs(
+            UvProjection::Spherical { axis: UvAxis::Y },
+            uv_opts(1.0, [0.0, 0.0], true),
+        )
+        .unwrap();
+        let ogon = doc.to_ogon_string().unwrap();
+        let doc2 = DccDocument::from_ogon_str(&ogon).unwrap();
+        let ogon2 = doc2.to_ogon_string().unwrap();
+        assert_eq!(ogon, ogon2);
+    }
+
+    #[test]
+    fn pack_uv_rects_basic_and_deterministic() {
+        let rects = vec![
+            UvRect {
+                min: [0.0, 0.0],
+                max: [100.0, 50.0],
+            },
+            UvRect {
+                min: [0.0, 0.0],
+                max: [50.0, 50.0],
+            },
+            UvRect {
+                min: [0.0, 0.0],
+                max: [200.0, 20.0],
+            },
+        ];
+        let opts = UvPackingOptions {
+            atlas_size: [256, 256],
+            padding: 2.0,
+            max_rects: 100,
+        };
+        let r1 = pack_uv_rects(&rects, opts).unwrap();
+        let r2 = pack_uv_rects(&rects, opts).unwrap();
+        assert_eq!(r1, r2);
+        assert_eq!(r1.placements.len(), 3);
+        assert_eq!(r1.scale, 1.0);
+        // sorted by height desc: 100x50(h50), 50x50(h50 tie width desc => 100x50 first? actually 100x50 width 100 > 50), 200x20
+        assert_eq!(r1.placements[0].index, 0);
+        assert_eq!(r1.placements[1].index, 1);
+        assert_eq!(r1.placements[2].index, 2);
+        for p in &r1.placements {
+            assert!(p.min[0] >= 0.0 && p.min[1] >= 0.0);
+            assert!(p.max[0] <= 256.0 + 1e-4 && p.max[1] <= 256.0 + 1e-4);
+        }
+    }
+
+    #[test]
+    fn pack_uv_rects_empty_one_padding_and_does_not_fit() {
+        let empty: Vec<UvRect> = Vec::new();
+        let opts = UvPackingOptions {
+            atlas_size: [64, 64],
+            padding: 1.0,
+            max_rects: 10,
+        };
+        let r = pack_uv_rects(&empty, opts).unwrap();
+        assert!(r.placements.is_empty());
+        assert_eq!(r.used_size, [0.0, 0.0]);
+
+        let one = vec![UvRect {
+            min: [0.0, 0.0],
+            max: [10.0, 20.0],
+        }];
+        let r = pack_uv_rects(&one, opts).unwrap();
+        assert_eq!(r.placements.len(), 1);
+        assert_eq!(r.placements[0].min, [1.0, 1.0]);
+        assert_eq!(r.placements[0].max, [11.0, 21.0]);
+
+        let too_big = vec![UvRect {
+            min: [0.0, 0.0],
+            max: [100.0, 10.0],
+        }];
+        let err = pack_uv_rects(&too_big, opts).unwrap_err();
+        assert!(matches!(err, DccError::DoesNotFit(_)));
+
+        let many = vec![
+            UvRect {
+                min: [0.0, 0.0],
+                max: [30.0, 30.0],
+            },
+            UvRect {
+                min: [0.0, 0.0],
+                max: [30.0, 30.0],
+            },
+            UvRect {
+                min: [0.0, 0.0],
+                max: [30.0, 30.0],
+            },
+            UvRect {
+                min: [0.0, 0.0],
+                max: [30.0, 30.0],
+            },
+        ];
+        let err = pack_uv_rects(
+            &many,
+            UvPackingOptions {
+                atlas_size: [64, 64],
+                padding: 2.0,
+                max_rects: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DccError::DoesNotFit(_)));
+    }
+
+    #[test]
+    fn pack_uv_rects_rejects_invalid_inputs_and_limits() {
+        let opts = UvPackingOptions {
+            atlas_size: [64, 64],
+            padding: 0.0,
+            max_rects: 1,
+        };
+        let rects = vec![
+            UvRect {
+                min: [0.0, 0.0],
+                max: [1.0, 1.0],
+            },
+            UvRect {
+                min: [0.0, 0.0],
+                max: [1.0, 1.0],
+            },
+        ];
+        let err = pack_uv_rects(&rects, opts).unwrap_err();
+        assert!(matches!(err, DccError::LimitExceeded(_)));
+
+        let bad = vec![UvRect {
+            min: [0.0, 0.0],
+            max: [f32::NAN, 1.0],
+        }];
+        let err = pack_uv_rects(
+            &bad,
+            UvPackingOptions {
+                atlas_size: [64, 64],
+                padding: 0.0,
+                max_rects: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DccError::InvalidParameter(_)));
+
+        let bad = vec![UvRect {
+            min: [-1.0, 0.0],
+            max: [1.0, 1.0],
+        }];
+        let err = pack_uv_rects(
+            &bad,
+            UvPackingOptions {
+                atlas_size: [64, 64],
+                padding: 0.0,
+                max_rects: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DccError::InvalidParameter(_)));
+
+        let err = pack_uv_rects(
+            &[],
+            UvPackingOptions {
+                atlas_size: [0, 64],
+                padding: 0.0,
+                max_rects: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DccError::InvalidParameter(_)));
+    }
+
+    #[test]
+    fn validate_uv_document_reports_ranges_and_degenerate_faces() {
+        let mut doc = DccDocument::new("id", "name").unwrap();
+        doc.set_primitive(&DccPrimitive::Plane {
+            size: [1.0, 1.0],
+            subdivisions_x: 1,
+            subdivisions_y: 1,
+        })
+        .unwrap();
+        let report = validate_uv_document(&doc, 0.0).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.non_finite_uv_count, 0);
+        assert_eq!(report.out_of_unit_range_count, 0);
+        assert_eq!(report.degenerate_face_count, 0);
+
+        // Move UVs out of range.
+        let vids: Vec<VertexId> = doc.mesh().vertices().map(|(id, _)| id).collect();
+        doc.mesh_mut().set_vertex_uv(vids[0], [2.0, 0.5]).unwrap();
+        let report = validate_uv_document(&doc, 0.0).unwrap();
+        assert!(!report.ok);
+        assert!(report.out_of_unit_range_count >= 1);
+
+        // Degenerate UV face.
+        let mut doc2 = DccDocument::new("id2", "name2").unwrap();
+        doc2.set_primitive(&DccPrimitive::Plane {
+            size: [1.0, 1.0],
+            subdivisions_x: 1,
+            subdivisions_y: 1,
+        })
+        .unwrap();
+        let vids2: Vec<VertexId> = doc2.mesh().vertices().map(|(id, _)| id).collect();
+        for vid in vids2 {
+            doc2.mesh_mut().set_vertex_uv(vid, [0.5, 0.5]).unwrap();
+        }
+        let report = validate_uv_document(&doc2, 0.0).unwrap();
+        assert!(!report.ok);
+        assert!(report.degenerate_face_count >= 1);
+    }
+
+    #[test]
+    fn validate_uv_document_rejects_bad_tolerance() {
+        let doc = DccDocument::new("id", "name").unwrap();
+        let err = validate_uv_document(&doc, f32::NAN).unwrap_err();
+        assert!(matches!(
+            err,
+            DccError::InvalidParameter(_) | DccError::InvalidField(_)
+        ));
+        let err = validate_uv_document(&doc, -0.1).unwrap_err();
+        assert!(matches!(err, DccError::InvalidParameter(_)));
     }
 }

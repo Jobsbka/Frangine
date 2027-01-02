@@ -55,9 +55,35 @@
 //!   deterministic fallback `[0.0, 0.0, 1.0]`.
 //! * Materials: name (default `material_<index>`), `pbrMetallicRoughness.
 //!   baseColorFactor` (default `[1, 1, 1, 1]`, values validated in `[0, 1]`),
-//!   `doubleSided` (default `false`), `alphaMode` (`OPAQUE` default, `MASK`,
-//!   `BLEND`). Primitive `material` indices are validated against the material
-//!   table and stored in [`GltfPrimitiveRange::material`].
+//!   `metallicFactor`/`roughnessFactor` (default `1`, finite, in `[0, 1]`),
+//!   `emissiveFactor` (default `[0, 0, 0]`, in `[0, 1]`), `alphaMode` (`OPAQUE`
+//!   default, `MASK`, `BLEND`), `alphaCutoff` (optional, in `[0, 1]`),
+//!   `doubleSided` (default `false`), and `baseColorTexture`,
+//!   `metallicRoughnessTexture`, `normalTexture` (optional positive `scale`),
+//!   `occlusionTexture` (optional positive `strength`), `emissiveTexture`.
+//!   Each texture reference is a [`GltfTextureRef`] whose `texture` index is
+//!   validated against `textures` and `texCoord` against `limits.max_tex_coord`.
+//!   Primitive `material` indices are validated against the material table and
+//!   stored in [`GltfPrimitiveRange::material`].
+//! * Images: `images` entries are decoded eagerly into [`TextureAsset`]s
+//!   (RGBA8) through `crate::image` and exposed in [`GltfAsset::images`]. An
+//!   image source is either `uri` (PNG/BMP/TGA data URI with a matching
+//!   `image/*` media type, or an external relative file loaded through the same
+//!   sanitized loader as buffers) or `bufferView` with a required `mimeType`
+//!   (used by GLB). Both `uri` and `bufferView` together, or neither, are
+//!   rejected. Encoded image bytes are bounded by `limits.max_image_bytes`,
+//!   decoded pixels by `limits.max_image_pixels`, and dimensions by the
+//!   `crate::image` decoder (16 384 per axis). Unsupported formats fail with
+//!   [`GltfError::UnsupportedImageFormat`]; corrupt payloads fail with
+//!   [`GltfError::InvalidImage`].
+//! * Textures: `textures` entries carry an optional `name`, a required
+//!   `source` image index (validated) and an optional `sampler` index
+//!   (validated). `samplers` are summarized as [`GltfSampler`] values
+//!   (`magFilter`/`minFilter` validated against the glTF constants, `wrapS`/
+//!   `wrapT` default `REPEAT`); sampler names are ignored.
+//! * Unknown/extension JSON properties on materials, images, textures, and
+//!   samplers are ignored per glTF extensibility, while the type and range of
+//!   every known property is validated strictly (documented contract).
 //! * Nodes/scenes are summarized deterministically (`node_count`, `scene_count`,
 //!   `default_scene`) with reference-index validation; transforms and hierarchy
 //!   are not applied to geometry in this task.
@@ -92,6 +118,21 @@
 //!   export, so an exported document is accepted by the importer with the same
 //!   limits. `max_uri_len` applies to external URIs only; embedded data URIs are
 //!   bounded by `max_buffer_bytes` and `max_file_bytes`.
+//! * Export material fields: `name`, `baseColorFactor`,
+//!   `metallicFactor`, `roughnessFactor`, `baseColorTexture`,
+//!   `metallicRoughnessTexture`, `normalTexture`, `occlusionTexture`,
+//!   `emissiveTexture`, `emissiveFactor`, `alphaCutoff` (when set),
+//!   `doubleSided`, `alphaMode`. Texture references are validated for index
+//!   bounds, `texCoord` limit, finite positive `scale`/`strength`, and
+//!   `scale`/`strength` are only accepted on the fields where glTF defines
+//!   them (normal scale, occlusion strength).
+//! * Export textures/images: [`GltfAsset::images`] are re-encoded with
+//!   `crate::image::encode_png` (RGBA8). In `.gltf` each image is emitted as
+//!   an embedded `data:image/png;base64,...` URI. In `.glb` each PNG is
+//!   appended to the shared `BIN` buffer and referenced by a `bufferView` with
+//!   `mimeType: "image/png"` (no data URI). `textures` and `samplers` are
+//!   emitted only when their tables are non-empty. Images without textures are
+//!   allowed; a texture whose `source` index is out of range is rejected.
 //! * [`GltfAsset::from_mesh`] builds a single-mesh exportable asset from a
 //!   [`MeshAsset`]. [`NativeAsset`](crate::native_asset::NativeAsset) is not
 //!   converted directly because its skeleton, skin, animation, and submesh
@@ -102,7 +143,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::assets::{MeshAsset, Vertex3};
+use crate::assets::{MeshAsset, TextureAsset, Vertex3};
+use crate::image::{self, ImageError};
 use crate::json::{self, JsonError, Value as Json};
 use crate::ogon;
 
@@ -128,6 +170,23 @@ const MODE_TRIANGLE_FAN: u32 = 6;
 
 const TARGET_ARRAY_BUFFER: u64 = 34_962;
 const TARGET_ELEMENT_ARRAY_BUFFER: u64 = 34_963;
+
+const FILTER_NEAREST: u32 = 9_728;
+const FILTER_LINEAR: u32 = 9_729;
+const FILTER_NEAREST_MIPMAP_NEAREST: u32 = 9_984;
+const FILTER_LINEAR_MIPMAP_NEAREST: u32 = 9_985;
+const FILTER_NEAREST_MIPMAP_LINEAR: u32 = 9_986;
+const FILTER_LINEAR_MIPMAP_LINEAR: u32 = 9_987;
+const WRAP_CLAMP_TO_EDGE: u32 = 33_071;
+const WRAP_MIRRORED_REPEAT: u32 = 33_648;
+const WRAP_REPEAT: u32 = 10_497;
+
+const DATA_URI_MEDIA_IMAGE_PNG: &str = "image/png";
+const DATA_URI_MEDIA_IMAGE_BMP: &str = "image/bmp";
+const DATA_URI_MEDIA_IMAGE_BMP_SHORT: &str = "image/x-ms-bmp";
+const DATA_URI_MEDIA_IMAGE_TGA: &str = "image/tga";
+const DATA_URI_MEDIA_IMAGE_TGA_SHORT: &str = "image/x-tga";
+const DATA_URI_PREFIX_IMAGE_PNG: &str = "data:image/png;base64,";
 
 /// External buffer loader callback used by the `.gltf` entry points.
 ///
@@ -164,6 +223,18 @@ pub struct GltfLimits {
     pub max_primitives_per_mesh: usize,
     /// Maximum number of materials.
     pub max_materials: usize,
+    /// Maximum number of images.
+    pub max_images: usize,
+    /// Maximum number of textures.
+    pub max_textures: usize,
+    /// Maximum number of samplers.
+    pub max_samplers: usize,
+    /// Maximum encoded/decoded byte length of one image payload.
+    pub max_image_bytes: usize,
+    /// Maximum decoded pixel count (`width * height`) of one image.
+    pub max_image_pixels: usize,
+    /// Maximum accepted `texCoord` value in material texture references.
+    pub max_tex_coord: u32,
     /// Maximum number of nodes in the summary.
     pub max_nodes: usize,
     /// Maximum number of scenes in the summary.
@@ -195,6 +266,12 @@ impl Default for GltfLimits {
             max_meshes: 4_096,
             max_primitives_per_mesh: 4_096,
             max_materials: 1_024,
+            max_images: 1_024,
+            max_textures: 1_024,
+            max_samplers: 256,
+            max_image_bytes: 64 * 1024 * 1024,
+            max_image_pixels: 33_554_432,
+            max_tex_coord: 15,
             max_nodes: 65_536,
             max_scenes: 1_024,
             max_vertices_per_mesh: 2_000_000,
@@ -218,13 +295,94 @@ pub enum GltfAlphaMode {
     Blend,
 }
 
-/// Basic PBR material description imported from glTF.
+/// Texture sampler summary (glTF `samplers` entry).
+///
+/// Sampler `name` and extension properties are ignored; filter/wrap values are
+/// validated against the glTF 2.0 constants when present.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GltfSampler {
+    /// Magnification filter (`magFilter`), if specified.
+    pub mag_filter: Option<u32>,
+    /// Minification filter (`minFilter`), if specified.
+    pub min_filter: Option<u32>,
+    /// S wrapping mode (`wrapS`), default [`WRAP_REPEAT`].
+    pub wrap_s: u32,
+    /// T wrapping mode (`wrapT`), default [`WRAP_REPEAT`].
+    pub wrap_t: u32,
+}
+
+impl Default for GltfSampler {
+    fn default() -> Self {
+        Self {
+            mag_filter: None,
+            min_filter: None,
+            wrap_s: WRAP_REPEAT,
+            wrap_t: WRAP_REPEAT,
+        }
+    }
+}
+
+/// Decoded image imported from glTF (`images` entry).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfImage {
+    /// Optional image name (empty when absent).
+    pub name: String,
+    /// Decoded RGBA8 texture.
+    pub texture: TextureAsset,
+}
+
+/// Texture table entry referencing a decoded image and an optional sampler.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GltfTexture {
+    /// Optional texture name (empty when absent).
+    pub name: String,
+    /// Index into [`GltfAsset::images`] (validated).
+    pub source: usize,
+    /// Optional index into [`GltfAsset::samplers`] (validated).
+    pub sampler: Option<usize>,
+}
+
+/// Material reference to a texture with optional UV set and modifier.
+///
+/// `scale` is used only by `normalTexture` and `strength` only by
+/// `occlusionTexture`; both must be finite and strictly positive when present.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfTextureRef {
+    /// Index into [`GltfAsset::textures`] (validated).
+    pub texture: usize,
+    /// Optional UV set index (`texCoord`), bounded by [`GltfLimits::max_tex_coord`].
+    pub tex_coord: Option<u32>,
+    /// Optional normal scale (`normalTexture.scale`), strictly positive.
+    pub scale: Option<f32>,
+    /// Optional occlusion strength (`occlusionTexture.strength`), strictly positive.
+    pub strength: Option<f32>,
+}
+
+/// PBR material description imported from glTF.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GltfMaterial {
     /// Material name; missing names become `material_<index>`.
     pub name: String,
     /// Linear base color factor (`baseColorFactor`), default `[1, 1, 1, 1]`.
     pub base_color_factor: [f32; 4],
+    /// Metallic factor (`metallicFactor`), default `1.0`, in `[0, 1]`.
+    pub metallic_factor: f32,
+    /// Roughness factor (`roughnessFactor`), default `1.0`, in `[0, 1]`.
+    pub roughness_factor: f32,
+    /// Emissive factor (`emissiveFactor`), default `[0, 0, 0]`, in `[0, 1]`.
+    pub emissive_factor: [f32; 3],
+    /// Base color texture reference (`baseColorTexture`).
+    pub base_color_texture: Option<GltfTextureRef>,
+    /// Metallic-roughness texture reference (`metallicRoughnessTexture`).
+    pub metallic_roughness_texture: Option<GltfTextureRef>,
+    /// Normal map reference (`normalTexture`), may carry `scale`.
+    pub normal_texture: Option<GltfTextureRef>,
+    /// Ambient occlusion reference (`occlusionTexture`), may carry `strength`.
+    pub occlusion_texture: Option<GltfTextureRef>,
+    /// Emissive texture reference (`emissiveTexture`).
+    pub emissive_texture: Option<GltfTextureRef>,
+    /// Alpha cutoff (`alphaCutoff`) for [`GltfAlphaMode::Mask`], optional.
+    pub alpha_cutoff: Option<f32>,
     /// Whether back faces are rendered (`doubleSided`), default `false`.
     pub double_sided: bool,
     /// Alpha mode (`alphaMode`), default [`GltfAlphaMode::Opaque`].
@@ -261,6 +419,12 @@ pub struct GltfAsset {
     pub primitive_ranges: Vec<Vec<GltfPrimitiveRange>>,
     /// Material table in document order.
     pub materials: Vec<GltfMaterial>,
+    /// Decoded image table in document order.
+    pub images: Vec<GltfImage>,
+    /// Texture table in document order.
+    pub textures: Vec<GltfTexture>,
+    /// Sampler summary table in document order.
+    pub samplers: Vec<GltfSampler>,
     /// Number of entries in `nodes` (summary only, hierarchy not imported).
     pub node_count: usize,
     /// Number of entries in `scenes` (summary only).
@@ -305,6 +469,10 @@ pub enum GltfError {
     UnsupportedAccessorType(String),
     /// File, buffer, or decoded payload exceeds a byte-size limit.
     TooLarge(String),
+    /// Image payload is corrupt or cannot be decoded.
+    InvalidImage(String),
+    /// Image format or media type is not supported (only PNG/BMP/TGA).
+    UnsupportedImageFormat(String),
     /// A count/length limit from [`GltfLimits`] was exceeded.
     LimitExceeded {
         /// Limit name.
@@ -331,7 +499,7 @@ impl fmt::Display for GltfError {
             Self::MissingBuffer(index) => {
                 write!(f, "буфер {index} не имеет данных (нет URI и BIN-чанка)")
             }
-            Self::PathEscape(uri) => write!(f, "небезопасный путь в URI буфера: {uri:?}"),
+            Self::PathEscape(uri) => write!(f, "небезопасный путь в URI: {uri:?}"),
             Self::ExternalFile { uri, message } => {
                 write!(f, "ошибка внешнего файла {uri:?}: {message}")
             }
@@ -351,6 +519,12 @@ impl fmt::Display for GltfError {
                 write!(f, "тип аксессора {name:?} не поддерживается")
             }
             Self::TooLarge(message) => write!(f, "слишком большой объём данных glTF: {message}"),
+            Self::InvalidImage(message) => {
+                write!(f, "некорректные данные изображения glTF: {message}")
+            }
+            Self::UnsupportedImageFormat(format) => {
+                write!(f, "формат изображения glTF {format:?} не поддерживается")
+            }
             Self::LimitExceeded { what, value, limit } => {
                 write!(f, "превышен лимит {what}: {value} при максимуме {limit}")
             }
@@ -419,9 +593,10 @@ pub fn load_gltf_bytes_with_limits(
     limits: &GltfLimits,
 ) -> Result<GltfAsset, GltfError> {
     ensure_byte_limit(bytes.len(), limits.max_file_bytes, "размер файла glTF")?;
+    let external_limit = limits.max_buffer_bytes.max(limits.max_image_bytes);
     let mut loader = |relative: &str| -> Result<Vec<u8>, GltfError> {
         let path = join_relative_path(base_dir, relative);
-        read_bounded_file(&path, limits.max_buffer_bytes)
+        read_bounded_file(&path, external_limit)
     };
     if bytes.starts_with(GLB_MAGIC) {
         let (json_text, bin) = parse_glb_parts(bytes, limits)?;
@@ -699,10 +874,14 @@ fn parse_document(
     let value = json::parse(text).map_err(GltfError::Json)?;
     let root = json_object(&value, "корень")?;
     let (version, generator) = parse_asset_info(root, limits)?;
-    let buffers = resolve_buffers(root, glb_bin, limits, loader)?;
+    let mut loader = loader;
+    let buffers = resolve_buffers(root, glb_bin, limits, &mut loader)?;
     let views = parse_buffer_views(root, &buffers, limits)?;
     let accessors = parse_accessors(root, &views, limits)?;
-    let materials = parse_materials(root, limits)?;
+    let samplers = parse_samplers(root, limits)?;
+    let images = parse_images(root, &buffers, &views, limits, &mut loader)?;
+    let textures = parse_textures(root, images.len(), samplers.len(), limits)?;
+    let materials = parse_materials(root, limits, textures.len())?;
     let context = GltfContext {
         buffers: &buffers,
         views: &views,
@@ -719,6 +898,9 @@ fn parse_document(
         mesh_names,
         primitive_ranges,
         materials,
+        images,
+        textures,
+        samplers,
         node_count,
         scene_count,
         default_scene,
@@ -767,7 +949,7 @@ fn resolve_buffers(
     root: &[(String, Json)],
     glb_bin: Option<&[u8]>,
     limits: &GltfLimits,
-    mut loader: Option<GltfExternalLoader<'_>>,
+    loader: &mut Option<GltfExternalLoader<'_>>,
 ) -> Result<Vec<Vec<u8>>, GltfError> {
     let entries = optional_array(root, "buffers", "корень")?;
     ensure_count(entries.len(), limits.max_buffers, "buffers")?;
@@ -791,7 +973,7 @@ fn resolve_buffers(
         };
         let data = match uri {
             Some(uri_text) if uri_text.starts_with("data:") => {
-                let decoded = decode_data_uri(uri_text, limits)?;
+                let decoded = decode_buffer_data_uri(uri_text, limits)?;
                 if decoded.len() != declared_len {
                     return Err(GltfError::InvalidGltf(format!(
                         "{path}: длина декодированного data URI {} не совпадает с byteLength {declared_len}",
@@ -801,11 +983,7 @@ fn resolve_buffers(
                 decoded
             }
             Some(uri_text) => {
-                let callback: Option<GltfExternalLoader<'_>> = match loader.as_mut() {
-                    Some(inner) => Some(&mut **inner),
-                    None => None,
-                };
-                resolve_external_buffer(uri_text, &path, declared_len, limits, callback)?
+                resolve_external_buffer(uri_text, &path, declared_len, limits, loader)?
             }
             None => resolve_binary_chunk(index, declared_len, glb_bin)?,
         };
@@ -860,14 +1038,14 @@ fn resolve_external_buffer(
     path: &str,
     declared_len: usize,
     limits: &GltfLimits,
-    loader: Option<GltfExternalLoader<'_>>,
+    loader: &mut Option<GltfExternalLoader<'_>>,
 ) -> Result<Vec<u8>, GltfError> {
     let relative = resolve_relative_uri(uri_text, limits)?;
-    let loader = loader.ok_or_else(|| GltfError::ExternalFile {
+    let callback = loader.as_mut().ok_or_else(|| GltfError::ExternalFile {
         uri: uri_text.to_owned(),
         message: "загрузка внешних буферов отключена".into(),
     })?;
-    let data = match loader(&relative) {
+    let data = match callback(&relative) {
         Ok(bytes) => bytes,
         Err(GltfError::Io(message)) => {
             return Err(GltfError::ExternalFile {
@@ -891,7 +1069,12 @@ fn resolve_external_buffer(
     Ok(data)
 }
 
-fn decode_data_uri(uri_text: &str, limits: &GltfLimits) -> Result<Vec<u8>, GltfError> {
+fn decode_data_uri_payload(
+    uri_text: &str,
+    accept_media: &dyn Fn(&str) -> bool,
+    max_bytes: usize,
+    what: &'static str,
+) -> Result<Vec<u8>, GltfError> {
     let rest = uri_text
         .strip_prefix("data:")
         .ok_or_else(|| GltfError::Base64("data URI должен начинаться с data:".into()))?;
@@ -902,10 +1085,7 @@ fn decode_data_uri(uri_text: &str, limits: &GltfLimits) -> Result<Vec<u8>, GltfE
     let payload = rest.get(comma + 1..).unwrap_or_default();
     let mut parts = header.split(';');
     let media = parts.next().unwrap_or_default();
-    if !media.is_empty()
-        && !media.eq_ignore_ascii_case("application/octet-stream")
-        && !media.eq_ignore_ascii_case("application/gltf-buffer")
-    {
+    if !accept_media(media) {
         return Err(GltfError::InvalidGltf(format!(
             "неподдерживаемый media type data URI {media:?}"
         )));
@@ -925,27 +1105,43 @@ fn decode_data_uri(uri_text: &str, limits: &GltfLimits) -> Result<Vec<u8>, GltfE
             "data URI обязан использовать base64-кодирование".into(),
         ));
     }
-    if let Some(max_payload) = limits
-        .max_buffer_bytes
+    if let Some(max_payload) = max_bytes
         .checked_mul(4)
         .and_then(|value| value.checked_div(3))
         .and_then(|value| value.checked_add(4))
     {
         if payload.len() > max_payload {
             return Err(GltfError::TooLarge(format!(
-                "payload data URI {} байт превышает лимит буфера",
+                "payload data URI {} байт превышает лимит ({what})",
                 payload.len()
             )));
         }
     }
     let decoded =
         ogon::base64_decode(payload).map_err(|error| GltfError::Base64(format!("{error}")))?;
-    ensure_byte_limit(
-        decoded.len(),
+    ensure_byte_limit(decoded.len(), max_bytes, what)?;
+    Ok(decoded)
+}
+
+fn decode_buffer_data_uri(uri_text: &str, limits: &GltfLimits) -> Result<Vec<u8>, GltfError> {
+    decode_data_uri_payload(
+        uri_text,
+        &|media| {
+            media.is_empty()
+                || media.eq_ignore_ascii_case("application/octet-stream")
+                || media.eq_ignore_ascii_case("application/gltf-buffer")
+        },
         limits.max_buffer_bytes,
         "размер data URI буфера",
-    )?;
-    Ok(decoded)
+    )
+}
+
+fn is_supported_image_media(media: &str) -> bool {
+    media.eq_ignore_ascii_case(DATA_URI_MEDIA_IMAGE_PNG)
+        || media.eq_ignore_ascii_case(DATA_URI_MEDIA_IMAGE_BMP)
+        || media.eq_ignore_ascii_case(DATA_URI_MEDIA_IMAGE_BMP_SHORT)
+        || media.eq_ignore_ascii_case(DATA_URI_MEDIA_IMAGE_TGA)
+        || media.eq_ignore_ascii_case(DATA_URI_MEDIA_IMAGE_TGA_SHORT)
 }
 
 fn resolve_relative_uri(uri_text: &str, limits: &GltfLimits) -> Result<String, GltfError> {
@@ -1604,18 +1800,352 @@ fn read_unsigned_component(
 }
 
 // ---------------------------------------------------------------------------
+// Samplers, images, textures
+// ---------------------------------------------------------------------------
+
+fn parse_samplers(
+    root: &[(String, Json)],
+    limits: &GltfLimits,
+) -> Result<Vec<GltfSampler>, GltfError> {
+    let entries = optional_array(root, "samplers", "корень")?;
+    ensure_count(entries.len(), limits.max_samplers, "samplers")?;
+    let mut samplers = try_vec_capacity(entries.len(), "samplers")?;
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("samplers[{index}]");
+        let object = json_object(entry, &path)?;
+        let mag_filter = match json_field(object, "magFilter") {
+            None => None,
+            Some(value) => {
+                let code = parse_u32_value(value, &format!("{path}.magFilter"))?;
+                if code != FILTER_NEAREST && code != FILTER_LINEAR {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.magFilter {code} не поддерживается"
+                    )));
+                }
+                Some(code)
+            }
+        };
+        let min_filter = match json_field(object, "minFilter") {
+            None => None,
+            Some(value) => {
+                let code = parse_u32_value(value, &format!("{path}.minFilter"))?;
+                if !matches!(
+                    code,
+                    FILTER_NEAREST
+                        | FILTER_LINEAR
+                        | FILTER_NEAREST_MIPMAP_NEAREST
+                        | FILTER_LINEAR_MIPMAP_NEAREST
+                        | FILTER_NEAREST_MIPMAP_LINEAR
+                        | FILTER_LINEAR_MIPMAP_LINEAR
+                ) {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.minFilter {code} не поддерживается"
+                    )));
+                }
+                Some(code)
+            }
+        };
+        let mut sampler = GltfSampler {
+            mag_filter,
+            min_filter,
+            ..GltfSampler::default()
+        };
+        for (key, slot) in [
+            ("wrapS", &mut sampler.wrap_s),
+            ("wrapT", &mut sampler.wrap_t),
+        ] {
+            if let Some(value) = json_field(object, key) {
+                let code = parse_u32_value(value, &format!("{path}.{key}"))?;
+                if !matches!(
+                    code,
+                    WRAP_REPEAT | WRAP_CLAMP_TO_EDGE | WRAP_MIRRORED_REPEAT
+                ) {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.{key} {code} не поддерживается"
+                    )));
+                }
+                *slot = code;
+            }
+        }
+        samplers.push(sampler);
+    }
+    Ok(samplers)
+}
+
+fn parse_u32_value(value: &Json, path: &str) -> Result<u32, GltfError> {
+    let raw = json_u64(value, path)?;
+    u32::try_from(raw).map_err(|_| GltfError::InvalidGltf(format!("{path} вне диапазона u32")))
+}
+
+fn parse_images(
+    root: &[(String, Json)],
+    buffers: &[Vec<u8>],
+    views: &[BufferViewInfo],
+    limits: &GltfLimits,
+    loader: &mut Option<GltfExternalLoader<'_>>,
+) -> Result<Vec<GltfImage>, GltfError> {
+    let entries = optional_array(root, "images", "корень")?;
+    ensure_count(entries.len(), limits.max_images, "images")?;
+    let mut images = try_vec_capacity(entries.len(), "images")?;
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("images[{index}]");
+        let object = json_object(entry, &path)?;
+        let name = match json_field(object, "name") {
+            None => String::new(),
+            Some(value) => {
+                let text = json_string(value, &format!("{path}.name"))?;
+                ensure_string_len(text, "image name", limits)?;
+                text.to_owned()
+            }
+        };
+        let uri = match json_field(object, "uri") {
+            None => None,
+            Some(value) => Some(json_string(value, &format!("{path}.uri"))?),
+        };
+        let view_index = match json_field(object, "bufferView") {
+            None => None,
+            Some(value) => Some(usize_from_json(value, &format!("{path}.bufferView"))?),
+        };
+        let bytes_and_hint = match (uri, view_index) {
+            (Some(_), Some(_)) => {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}: нельзя задавать одновременно uri и bufferView"
+                )))
+            }
+            (None, None) => {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}: требуется uri или bufferView"
+                )))
+            }
+            (Some(uri_text), None) => resolve_image_uri(uri_text, limits, loader)?,
+            (None, Some(view_index)) => {
+                let mime_value = json_required(object, "mimeType", &path)?;
+                let mime = json_string(mime_value, &format!("{path}.mimeType"))?;
+                if !is_supported_image_media(mime) {
+                    return Err(GltfError::UnsupportedImageFormat(mime.to_owned()));
+                }
+                let view = views.get(view_index).ok_or_else(|| {
+                    GltfError::BufferOutOfBounds(format!(
+                        "{path}.bufferView {view_index} вне диапазона {}",
+                        views.len()
+                    ))
+                })?;
+                if let Some(stride) = view.byte_stride {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}: изображение bufferView не может иметь byteStride {stride}"
+                    )));
+                }
+                let buffer = buffers.get(view.buffer).ok_or_else(|| {
+                    GltfError::BufferOutOfBounds(format!(
+                        "{path}.bufferView {view_index}: буфер {} вне диапазона",
+                        view.buffer
+                    ))
+                })?;
+                let end = view
+                    .byte_offset
+                    .checked_add(view.byte_length)
+                    .ok_or_else(|| {
+                        GltfError::BufferOutOfBounds(format!(
+                            "{path}: переполнение диапазона bufferView"
+                        ))
+                    })?;
+                let slice = buffer.get(view.byte_offset..end).ok_or_else(|| {
+                    GltfError::BufferOutOfBounds(format!(
+                        "{path}: диапазон bufferView выходит за границу буфера"
+                    ))
+                })?;
+                ensure_byte_limit(slice.len(), limits.max_image_bytes, "размер изображения")?;
+                (slice.to_vec(), Some(mime.to_owned()))
+            }
+        };
+        let (bytes, hint) = bytes_and_hint;
+        let texture = decode_image_payload(&bytes, hint.as_deref(), &path)?;
+        ensure_image_pixels(&texture, limits, &path)?;
+        images.push(GltfImage { name, texture });
+    }
+    Ok(images)
+}
+
+fn resolve_image_uri(
+    uri_text: &str,
+    limits: &GltfLimits,
+    loader: &mut Option<GltfExternalLoader<'_>>,
+) -> Result<(Vec<u8>, Option<String>), GltfError> {
+    if uri_text.starts_with("data:") {
+        let media = data_uri_media(uri_text).unwrap_or_default();
+        if !is_supported_image_media(media) {
+            return Err(GltfError::UnsupportedImageFormat(media.to_owned()));
+        }
+        let decoded = decode_data_uri_payload(
+            uri_text,
+            &is_supported_image_media,
+            limits.max_image_bytes,
+            "размер data URI изображения",
+        )?;
+        return Ok((decoded, Some(media.to_ascii_lowercase())));
+    }
+    let relative = resolve_relative_uri(uri_text, limits)?;
+    let callback = loader.as_mut().ok_or_else(|| GltfError::ExternalFile {
+        uri: uri_text.to_owned(),
+        message: "загрузка внешних изображений отключена".into(),
+    })?;
+    let data = match callback(&relative) {
+        Ok(bytes) => bytes,
+        Err(GltfError::Io(message)) => {
+            return Err(GltfError::ExternalFile {
+                uri: uri_text.to_owned(),
+                message,
+            })
+        }
+        Err(other) => return Err(other),
+    };
+    ensure_byte_limit(
+        data.len(),
+        limits.max_image_bytes,
+        "размер внешнего изображения",
+    )?;
+    let extension = relative.rsplit('/').next().and_then(|name| {
+        name.rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+    });
+    let hint = match extension.as_deref() {
+        Some("png") => Some(DATA_URI_MEDIA_IMAGE_PNG.to_owned()),
+        Some("bmp") => Some(DATA_URI_MEDIA_IMAGE_BMP.to_owned()),
+        Some("tga") => Some(DATA_URI_MEDIA_IMAGE_TGA.to_owned()),
+        _ => None,
+    };
+    Ok((data, hint))
+}
+
+fn data_uri_media(uri_text: &str) -> Option<&str> {
+    let rest = uri_text.strip_prefix("data:")?;
+    let comma = rest.find(',')?;
+    let header = rest.get(..comma)?;
+    header.split(';').next()
+}
+
+fn decode_image_payload(
+    bytes: &[u8],
+    hint: Option<&str>,
+    path: &str,
+) -> Result<TextureAsset, GltfError> {
+    let hint_lower = hint.map(str::to_ascii_lowercase);
+    let result = match hint_lower.as_deref() {
+        Some(media) if media == DATA_URI_MEDIA_IMAGE_PNG => image::decode_png(bytes),
+        Some(media)
+            if media == DATA_URI_MEDIA_IMAGE_BMP || media == DATA_URI_MEDIA_IMAGE_BMP_SHORT =>
+        {
+            image::decode_bmp(bytes)
+        }
+        Some(media)
+            if media == DATA_URI_MEDIA_IMAGE_TGA || media == DATA_URI_MEDIA_IMAGE_TGA_SHORT =>
+        {
+            image::decode_tga(bytes)
+        }
+        _ => image::decode_image(bytes),
+    };
+    match result {
+        Ok(texture) => Ok(texture),
+        Err(ImageError::UnsupportedFormat) => Err(GltfError::UnsupportedImageFormat(format!(
+            "{path}: формат не распознан"
+        ))),
+        Err(ImageError::LimitExceeded) => Err(GltfError::TooLarge(format!(
+            "{path}: превышен лимит декодера изображений"
+        ))),
+        Err(ImageError::InvalidFormat) => Err(GltfError::InvalidImage(format!(
+            "{path}: повреждённые данные"
+        ))),
+        Err(ImageError::Io(error)) => Err(GltfError::InvalidImage(format!("{path}: {error}"))),
+    }
+}
+
+fn ensure_image_pixels(
+    texture: &TextureAsset,
+    limits: &GltfLimits,
+    path: &str,
+) -> Result<(), GltfError> {
+    let pixels = usize::try_from(texture.width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(texture.height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение числа пикселей")))?;
+    if pixels > limits.max_image_pixels {
+        return Err(GltfError::LimitExceeded {
+            what: "image pixels",
+            value: pixels,
+            limit: limits.max_image_pixels,
+        });
+    }
+    Ok(())
+}
+
+fn parse_textures(
+    root: &[(String, Json)],
+    image_count: usize,
+    sampler_count: usize,
+    limits: &GltfLimits,
+) -> Result<Vec<GltfTexture>, GltfError> {
+    let entries = optional_array(root, "textures", "корень")?;
+    ensure_count(entries.len(), limits.max_textures, "textures")?;
+    let mut textures = try_vec_capacity(entries.len(), "textures")?;
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("textures[{index}]");
+        let object = json_object(entry, &path)?;
+        let name = match json_field(object, "name") {
+            None => String::new(),
+            Some(value) => {
+                let text = json_string(value, &format!("{path}.name"))?;
+                ensure_string_len(text, "texture name", limits)?;
+                text.to_owned()
+            }
+        };
+        let source = usize_from_json(
+            json_required(object, "source", &path)?,
+            &format!("{path}.source"),
+        )?;
+        if source >= image_count {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.source {source} вне диапазона изображений {image_count}"
+            )));
+        }
+        let sampler = match json_field(object, "sampler") {
+            None => None,
+            Some(value) => {
+                let sampler_index = usize_from_json(value, &format!("{path}.sampler"))?;
+                if sampler_index >= sampler_count {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.sampler {sampler_index} вне диапазона сэмплеров {sampler_count}"
+                    )));
+                }
+                Some(sampler_index)
+            }
+        };
+        textures.push(GltfTexture {
+            name,
+            source,
+            sampler,
+        });
+    }
+    Ok(textures)
+}
+
+// ---------------------------------------------------------------------------
 // Materials
 // ---------------------------------------------------------------------------
 
 fn parse_materials(
     root: &[(String, Json)],
     limits: &GltfLimits,
+    texture_count: usize,
 ) -> Result<Vec<GltfMaterial>, GltfError> {
     let entries = optional_array(root, "materials", "корень")?;
     ensure_count(entries.len(), limits.max_materials, "materials")?;
     let mut materials = try_vec_capacity(entries.len(), "materials")?;
     for (index, entry) in entries.iter().enumerate() {
-        materials.push(parse_material(entry, index, limits)?);
+        materials.push(parse_material(entry, index, limits, texture_count)?);
     }
     Ok(materials)
 }
@@ -1624,6 +2154,7 @@ fn parse_material(
     value: &Json,
     index: usize,
     limits: &GltfLimits,
+    texture_count: usize,
 ) -> Result<GltfMaterial, GltfError> {
     let path = format!("materials[{index}]");
     let object = json_object(value, &path)?;
@@ -1635,67 +2166,299 @@ fn parse_material(
             text.to_owned()
         }
     };
-    let base_color_factor = parse_base_color_factor(object, &path)?;
+    let pbr = parse_pbr_fields(object, &path, limits, texture_count)?;
+    let normal_texture = parse_texture_ref(
+        object,
+        "normalTexture",
+        &path,
+        texture_count,
+        limits,
+        true,
+        false,
+    )?;
+    let occlusion_texture = parse_texture_ref(
+        object,
+        "occlusionTexture",
+        &path,
+        texture_count,
+        limits,
+        false,
+        true,
+    )?;
+    let emissive_texture = parse_texture_ref(
+        object,
+        "emissiveTexture",
+        &path,
+        texture_count,
+        limits,
+        false,
+        false,
+    )?;
+    let emissive_factor = parse_emissive_factor(object, &path)?;
+    let alpha_cutoff = match json_field(object, "alphaCutoff") {
+        None => None,
+        Some(value) => Some(parse_factor_value(
+            value,
+            &format!("{path}.alphaCutoff"),
+            0.0,
+            1.0,
+        )?),
+    };
     let double_sided = match json_field(object, "doubleSided") {
         None => false,
         Some(value) => json_bool(value, &format!("{path}.doubleSided"))?,
     };
-    let alpha_mode = match json_field(object, "alphaMode") {
-        None => GltfAlphaMode::Opaque,
-        Some(value) => match json_string(value, &format!("{path}.alphaMode"))? {
-            "OPAQUE" => GltfAlphaMode::Opaque,
-            "MASK" => GltfAlphaMode::Mask,
-            "BLEND" => GltfAlphaMode::Blend,
-            other => {
-                return Err(GltfError::InvalidGltf(format!(
-                    "{path}.alphaMode {other:?} не поддерживается"
-                )))
-            }
-        },
-    };
+    let alpha_mode = parse_alpha_mode(object, &path)?;
     Ok(GltfMaterial {
         name,
-        base_color_factor,
+        base_color_factor: pbr.base_color_factor,
+        metallic_factor: pbr.metallic_factor,
+        roughness_factor: pbr.roughness_factor,
+        emissive_factor,
+        base_color_texture: pbr.base_color_texture,
+        metallic_roughness_texture: pbr.metallic_roughness_texture,
+        normal_texture,
+        occlusion_texture,
+        emissive_texture,
+        alpha_cutoff,
         double_sided,
         alpha_mode,
     })
 }
 
-fn parse_base_color_factor(object: &[(String, Json)], path: &str) -> Result<[f32; 4], GltfError> {
+struct ParsedPbrFields {
+    base_color_factor: [f32; 4],
+    metallic_factor: f32,
+    roughness_factor: f32,
+    base_color_texture: Option<GltfTextureRef>,
+    metallic_roughness_texture: Option<GltfTextureRef>,
+}
+
+fn parse_pbr_fields(
+    object: &[(String, Json)],
+    path: &str,
+    limits: &GltfLimits,
+    texture_count: usize,
+) -> Result<ParsedPbrFields, GltfError> {
+    let pbr_path = format!("{path}.pbrMetallicRoughness");
+    let pbr: &[(String, Json)] = match json_field(object, "pbrMetallicRoughness") {
+        None => &[],
+        Some(value) => json_object(value, &pbr_path)?,
+    };
+    Ok(ParsedPbrFields {
+        base_color_factor: parse_fixed_factor4(pbr, "baseColorFactor", &pbr_path)?,
+        metallic_factor: parse_optional_factor(pbr, "metallicFactor", &pbr_path)?.unwrap_or(1.0),
+        roughness_factor: parse_optional_factor(pbr, "roughnessFactor", &pbr_path)?.unwrap_or(1.0),
+        base_color_texture: parse_texture_ref(
+            pbr,
+            "baseColorTexture",
+            &pbr_path,
+            texture_count,
+            limits,
+            false,
+            false,
+        )?,
+        metallic_roughness_texture: parse_texture_ref(
+            pbr,
+            "metallicRoughnessTexture",
+            &pbr_path,
+            texture_count,
+            limits,
+            false,
+            false,
+        )?,
+    })
+}
+
+fn parse_alpha_mode(object: &[(String, Json)], path: &str) -> Result<GltfAlphaMode, GltfError> {
+    match json_field(object, "alphaMode") {
+        None => Ok(GltfAlphaMode::Opaque),
+        Some(value) => match json_string(value, &format!("{path}.alphaMode"))? {
+            "OPAQUE" => Ok(GltfAlphaMode::Opaque),
+            "MASK" => Ok(GltfAlphaMode::Mask),
+            "BLEND" => Ok(GltfAlphaMode::Blend),
+            other => Err(GltfError::InvalidGltf(format!(
+                "{path}.alphaMode {other:?} не поддерживается"
+            ))),
+        },
+    }
+}
+
+fn parse_factor_value(value: &Json, path: &str, min: f32, max: f32) -> Result<f32, GltfError> {
+    let number = match value {
+        Json::Number(number) if number.is_finite() => *number,
+        _ => {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}: ожидается конечное число"
+            )))
+        }
+    };
+    let min64 = f64::from(min);
+    let max64 = f64::from(max);
+    if !(min64..=max64).contains(&number) {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}={number} вне диапазона [{min}, {max}]"
+        )));
+    }
+    let converted = number as f32;
+    if !converted.is_finite() {
+        return Err(GltfError::NonFinite(path.to_owned()));
+    }
+    Ok(converted)
+}
+
+fn parse_optional_factor(
+    object: &[(String, Json)],
+    key: &str,
+    path: &str,
+) -> Result<Option<f32>, GltfError> {
+    let Some(value) = json_field(object, key) else {
+        return Ok(None);
+    };
+    Ok(Some(parse_factor_value(
+        value,
+        &format!("{path}.{key}"),
+        0.0,
+        1.0,
+    )?))
+}
+
+fn parse_positive_float(value: &Json, path: &str) -> Result<f32, GltfError> {
+    let number = match value {
+        Json::Number(number) if number.is_finite() => *number,
+        _ => {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}: ожидается конечное число"
+            )))
+        }
+    };
+    if number <= 0.0 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}={number} должно быть положительным"
+        )));
+    }
+    let converted = number as f32;
+    if !converted.is_finite() || converted <= 0.0 {
+        return Err(GltfError::NonFinite(path.to_owned()));
+    }
+    Ok(converted)
+}
+
+fn parse_fixed_factor4(
+    object: &[(String, Json)],
+    key: &str,
+    path: &str,
+) -> Result<[f32; 4], GltfError> {
     let mut factor = [1.0f32; 4];
-    let Some(pbr_value) = json_field(object, "pbrMetallicRoughness") else {
+    let Some(factor_value) = json_field(object, key) else {
         return Ok(factor);
     };
-    let pbr = json_object(pbr_value, &format!("{path}.pbrMetallicRoughness"))?;
-    let Some(factor_value) = json_field(pbr, "baseColorFactor") else {
-        return Ok(factor);
-    };
-    let values = factor_value.as_array().ok_or_else(|| {
-        GltfError::InvalidGltf(format!("{path}.baseColorFactor: ожидается массив"))
-    })?;
+    let values = factor_value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.{key}: ожидается массив")))?;
     if values.len() != 4 {
         return Err(GltfError::InvalidGltf(format!(
-            "{path}.baseColorFactor: ожидается 4 компоненты, получено {}",
+            "{path}.{key}: ожидается 4 компоненты, получено {}",
             values.len()
         )));
     }
     for (position, item) in values.iter().enumerate() {
-        let number = match item {
-            Json::Number(number) if number.is_finite() => *number,
-            _ => {
-                return Err(GltfError::InvalidGltf(format!(
-                    "{path}.baseColorFactor[{position}]: ожидается число"
-                )))
-            }
-        };
-        if !(0.0..=1.0).contains(&number) {
-            return Err(GltfError::InvalidGltf(format!(
-                "{path}.baseColorFactor[{position}]={number} вне диапазона [0, 1]"
-            )));
-        }
-        factor[position] = number as f32;
+        factor[position] =
+            parse_factor_value(item, &format!("{path}.{key}[{position}]"), 0.0, 1.0)?;
     }
     Ok(factor)
+}
+
+fn parse_emissive_factor(object: &[(String, Json)], path: &str) -> Result<[f32; 3], GltfError> {
+    let mut factor = [0.0f32; 3];
+    let Some(value) = json_field(object, "emissiveFactor") else {
+        return Ok(factor);
+    };
+    let values = value.as_array().ok_or_else(|| {
+        GltfError::InvalidGltf(format!("{path}.emissiveFactor: ожидается массив"))
+    })?;
+    if values.len() != 3 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}.emissiveFactor: ожидается 3 компоненты, получено {}",
+            values.len()
+        )));
+    }
+    for (position, item) in values.iter().enumerate() {
+        factor[position] = parse_factor_value(
+            item,
+            &format!("{path}.emissiveFactor[{position}]"),
+            0.0,
+            1.0,
+        )?;
+    }
+    Ok(factor)
+}
+
+fn parse_texture_ref(
+    object: &[(String, Json)],
+    key: &str,
+    path: &str,
+    texture_count: usize,
+    limits: &GltfLimits,
+    allow_scale: bool,
+    allow_strength: bool,
+) -> Result<Option<GltfTextureRef>, GltfError> {
+    let Some(value) = json_field(object, key) else {
+        return Ok(None);
+    };
+    let info_path = format!("{path}.{key}");
+    let info = json_object(value, &info_path)?;
+    let texture = usize_from_json(
+        json_required(info, "index", &info_path)?,
+        &format!("{info_path}.index"),
+    )?;
+    if texture >= texture_count {
+        return Err(GltfError::InvalidGltf(format!(
+            "{info_path}.index {texture} вне диапазона текстур {texture_count}"
+        )));
+    }
+    let tex_coord = match json_field(info, "texCoord") {
+        None => None,
+        Some(value) => {
+            let coord = parse_u32_value(value, &format!("{info_path}.texCoord"))?;
+            if coord > limits.max_tex_coord {
+                return Err(GltfError::LimitExceeded {
+                    what: "texCoord",
+                    value: usize::try_from(coord).unwrap_or(usize::MAX),
+                    limit: usize::try_from(limits.max_tex_coord).unwrap_or(usize::MAX),
+                });
+            }
+            Some(coord)
+        }
+    };
+    let scale = match json_field(info, "scale") {
+        None => None,
+        Some(value) if allow_scale => {
+            Some(parse_positive_float(value, &format!("{info_path}.scale"))?)
+        }
+        Some(value) => {
+            // Validate the type even where the property is not meaningful.
+            parse_positive_float(value, &format!("{info_path}.scale"))?;
+            None
+        }
+    };
+    let strength = match json_field(info, "strength") {
+        None => None,
+        Some(value) if allow_strength => Some(parse_positive_float(
+            value,
+            &format!("{info_path}.strength"),
+        )?),
+        Some(value) => {
+            parse_positive_float(value, &format!("{info_path}.strength"))?;
+            None
+        }
+    };
+    Ok(Some(GltfTextureRef {
+        texture,
+        tex_coord,
+        scale,
+        strength,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2407,6 +3170,11 @@ fn optional_usize(object: &[(String, Json)], key: &str, path: &str) -> Result<us
     usize::try_from(raw).map_err(|_| GltfError::InvalidGltf(format!("{path}.{key} вне диапазона")))
 }
 
+fn usize_from_json(value: &Json, path: &str) -> Result<usize, GltfError> {
+    let raw = json_u64(value, path)?;
+    usize::try_from(raw).map_err(|_| GltfError::InvalidGltf(format!("{path} вне диапазона")))
+}
+
 fn optional_array<'a>(
     root: &'a [(String, Json)],
     key: &str,
@@ -2516,6 +3284,9 @@ impl GltfAsset {
             mesh_names,
             primitive_ranges,
             materials: Vec::new(),
+            images: Vec::new(),
+            textures: Vec::new(),
+            samplers: Vec::new(),
             node_count: 1,
             scene_count: 1,
             default_scene: Some(0),
@@ -2898,6 +3669,9 @@ struct ExportParts {
     meshes: Vec<Json>,
     nodes: Vec<Json>,
     materials: Vec<Json>,
+    images: Vec<Json>,
+    textures: Vec<Json>,
+    samplers: Vec<Json>,
     accessors: Vec<Json>,
     views: Vec<Json>,
     buffers: Vec<Json>,
@@ -2931,6 +3705,15 @@ fn build_root_document(asset: &GltfAsset, parts: ExportParts) -> Result<Json, Gl
     insert_json(&mut root, "meshes", Json::Array(parts.meshes))?;
     if !parts.materials.is_empty() {
         insert_json(&mut root, "materials", Json::Array(parts.materials))?;
+    }
+    if !parts.images.is_empty() {
+        insert_json(&mut root, "images", Json::Array(parts.images))?;
+    }
+    if !parts.textures.is_empty() {
+        insert_json(&mut root, "textures", Json::Array(parts.textures))?;
+    }
+    if !parts.samplers.is_empty() {
+        insert_json(&mut root, "samplers", Json::Array(parts.samplers))?;
     }
     insert_json(&mut root, "accessors", Json::Array(parts.accessors))?;
     insert_json(&mut root, "bufferViews", Json::Array(parts.views))?;
@@ -2976,6 +3759,8 @@ fn build_export(
         nodes.push(node);
     }
 
+    let images_json = encode_export_images(asset, limits, embed_uri, &mut buffer, &mut views)?;
+
     align_buffer_to_four(&mut buffer, limits)?;
     if buffer.is_empty() {
         return Err(GltfError::InvalidGltf(
@@ -2987,6 +3772,8 @@ fn build_export(
     for material in &asset.materials {
         materials.push(material_to_json(material)?);
     }
+    let textures_json = encode_export_textures(asset)?;
+    let samplers_json = encode_export_samplers(asset)?;
     let mut buffers = try_vec_capacity(1, "buffers JSON")?;
     buffers.push(build_buffer_entry(&buffer, embed_uri)?);
     let document = build_root_document(
@@ -2995,12 +3782,130 @@ fn build_export(
             meshes,
             nodes,
             materials,
+            images: images_json,
+            textures: textures_json,
+            samplers: samplers_json,
             accessors,
             views,
             buffers,
         },
     )?;
     Ok(PreparedExport { document, buffer })
+}
+
+fn encode_export_images(
+    asset: &GltfAsset,
+    limits: &GltfLimits,
+    embed_uri: bool,
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+) -> Result<Vec<Json>, GltfError> {
+    let mut images_json = try_vec_capacity(asset.images.len(), "images JSON")?;
+    for (image_index, image) in asset.images.iter().enumerate() {
+        let png = encode_export_image(image, image_index, limits)?;
+        let mut image_json = Json::object();
+        if !image.name.is_empty() {
+            insert_json(&mut image_json, "name", Json::string(image.name.clone()))?;
+        }
+        if embed_uri {
+            let encoded = ogon::base64_encode(&png);
+            let uri_capacity = DATA_URI_PREFIX_IMAGE_PNG
+                .len()
+                .checked_add(encoded.len())
+                .ok_or_else(|| {
+                    GltfError::TooLarge("переполнение длины data URI изображения".into())
+                })?;
+            let mut uri = String::new();
+            uri.try_reserve_exact(uri_capacity).map_err(|_| {
+                GltfError::TooLarge("недостаточно памяти для data URI изображения".into())
+            })?;
+            uri.push_str(DATA_URI_PREFIX_IMAGE_PNG);
+            uri.push_str(&encoded);
+            insert_json(&mut image_json, "uri", Json::string(uri))?;
+        } else {
+            if views.len() >= limits.max_buffer_views {
+                return Err(GltfError::LimitExceeded {
+                    what: "bufferViews",
+                    value: views.len().saturating_add(1),
+                    limit: limits.max_buffer_views,
+                });
+            }
+            align_buffer_to_four(buffer, limits)?;
+            let start = buffer.len();
+            reserve_buffer(buffer, png.len(), limits)?;
+            buffer.extend_from_slice(&png);
+            let view_index = finish_image_view(buffer, views, start)?;
+            insert_json(
+                &mut image_json,
+                "bufferView",
+                json_usize(view_index, "image bufferView")?,
+            )?;
+            insert_json(
+                &mut image_json,
+                "mimeType",
+                Json::string(DATA_URI_MEDIA_IMAGE_PNG.to_owned()),
+            )?;
+        }
+        images_json.push(image_json);
+    }
+    Ok(images_json)
+}
+
+fn encode_export_textures(asset: &GltfAsset) -> Result<Vec<Json>, GltfError> {
+    let mut textures_json = try_vec_capacity(asset.textures.len(), "textures JSON")?;
+    for texture in &asset.textures {
+        let mut entry = Json::object();
+        if !texture.name.is_empty() {
+            insert_json(&mut entry, "name", Json::string(texture.name.clone()))?;
+        }
+        insert_json(
+            &mut entry,
+            "source",
+            json_usize(texture.source, "texture source")?,
+        )?;
+        if let Some(sampler) = texture.sampler {
+            insert_json(
+                &mut entry,
+                "sampler",
+                json_usize(sampler, "texture sampler")?,
+            )?;
+        }
+        textures_json.push(entry);
+    }
+    Ok(textures_json)
+}
+
+fn encode_export_samplers(asset: &GltfAsset) -> Result<Vec<Json>, GltfError> {
+    let mut samplers_json = try_vec_capacity(asset.samplers.len(), "samplers JSON")?;
+    for sampler in &asset.samplers {
+        let mut entry = Json::object();
+        if let Some(mag) = sampler.mag_filter {
+            insert_json(
+                &mut entry,
+                "magFilter",
+                json_uint(u64::from(mag), "magFilter")?,
+            )?;
+        }
+        if let Some(min) = sampler.min_filter {
+            insert_json(
+                &mut entry,
+                "minFilter",
+                json_uint(u64::from(min), "minFilter")?,
+            )?;
+        }
+        insert_json(
+            &mut entry,
+            "wrapS",
+            json_uint(u64::from(sampler.wrap_s), "wrapS")?,
+        )?;
+        insert_json(
+            &mut entry,
+            "wrapT",
+            json_uint(u64::from(sampler.wrap_t), "wrapT")?,
+        )?;
+        samplers_json.push(entry);
+    }
+    Ok(samplers_json)
 }
 
 fn validate_export_tables(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), GltfError> {
@@ -3028,10 +3933,89 @@ fn validate_export_tables(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), 
     ensure_count(1, limits.max_scenes, "scenes")?;
     ensure_count(1, limits.max_buffers, "buffers")?;
     ensure_count(asset.materials.len(), limits.max_materials, "materials")?;
+    ensure_count(asset.images.len(), limits.max_images, "images")?;
+    ensure_count(asset.textures.len(), limits.max_textures, "textures")?;
+    ensure_count(asset.samplers.len(), limits.max_samplers, "samplers")?;
+    for (image_index, image) in asset.images.iter().enumerate() {
+        ensure_string_len(&image.name, "image name", limits)?;
+        ensure_image_pixels(&image.texture, limits, &format!("images[{image_index}]"))?;
+    }
+    for (texture_index, texture) in asset.textures.iter().enumerate() {
+        ensure_string_len(&texture.name, "texture name", limits)?;
+        if texture.source >= asset.images.len() {
+            return Err(GltfError::InvalidGltf(format!(
+                "textures[{texture_index}].source {} вне диапазона изображений {}",
+                texture.source,
+                asset.images.len()
+            )));
+        }
+        if let Some(sampler) = texture.sampler {
+            if sampler >= asset.samplers.len() {
+                return Err(GltfError::InvalidGltf(format!(
+                    "textures[{texture_index}].sampler {sampler} вне диапазона сэмплеров {}",
+                    asset.samplers.len()
+                )));
+            }
+        }
+    }
+    for (sampler_index, sampler) in asset.samplers.iter().enumerate() {
+        validate_export_sampler(sampler, sampler_index)?;
+    }
     for (material_index, material) in asset.materials.iter().enumerate() {
-        validate_export_material(material, material_index, limits)?;
+        validate_export_material(material, material_index, limits, asset.textures.len())?;
     }
     Ok(())
+}
+
+fn validate_export_sampler(sampler: &GltfSampler, index: usize) -> Result<(), GltfError> {
+    if let Some(mag) = sampler.mag_filter {
+        if mag != FILTER_NEAREST && mag != FILTER_LINEAR {
+            return Err(GltfError::InvalidGltf(format!(
+                "samplers[{index}].magFilter {mag} не поддерживается"
+            )));
+        }
+    }
+    if let Some(min) = sampler.min_filter {
+        if !matches!(
+            min,
+            FILTER_NEAREST
+                | FILTER_LINEAR
+                | FILTER_NEAREST_MIPMAP_NEAREST
+                | FILTER_LINEAR_MIPMAP_NEAREST
+                | FILTER_NEAREST_MIPMAP_LINEAR
+                | FILTER_LINEAR_MIPMAP_LINEAR
+        ) {
+            return Err(GltfError::InvalidGltf(format!(
+                "samplers[{index}].minFilter {min} не поддерживается"
+            )));
+        }
+    }
+    for (key, code) in [("wrapS", sampler.wrap_s), ("wrapT", sampler.wrap_t)] {
+        if !matches!(
+            code,
+            WRAP_REPEAT | WRAP_CLAMP_TO_EDGE | WRAP_MIRRORED_REPEAT
+        ) {
+            return Err(GltfError::InvalidGltf(format!(
+                "samplers[{index}].{key} {code} не поддерживается"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_export_image(
+    image: &GltfImage,
+    index: usize,
+    limits: &GltfLimits,
+) -> Result<Vec<u8>, GltfError> {
+    let png = image::encode_png(&image.texture).map_err(|error| match error {
+        ImageError::LimitExceeded => {
+            GltfError::TooLarge(format!("images[{index}]: превышен лимит кодирования PNG"))
+        }
+        other => GltfError::InvalidImage(format!("images[{index}]: {other}")),
+    })?;
+    ensure_byte_limit(png.len(), limits.max_image_bytes, "размер PNG изображения")?;
+    Ok(png)
 }
 
 fn validate_mesh_geometry(mesh: &MeshAsset, mesh_path: &str) -> Result<(), GltfError> {
@@ -3278,40 +4262,253 @@ fn validate_export_mesh(
     Ok(())
 }
 
-fn validate_export_material(
-    material: &GltfMaterial,
-    index: usize,
-    limits: &GltfLimits,
-) -> Result<(), GltfError> {
-    ensure_string_len(&material.name, "material name", limits)?;
-    for (component_index, value) in material.base_color_factor.iter().enumerate() {
-        if !value.is_finite() {
-            return Err(GltfError::NonFinite(format!(
-                "materials[{index}].baseColorFactor[{component_index}]"
-            )));
-        }
-        if !(0.0..=1.0).contains(value) {
-            return Err(GltfError::InvalidGltf(format!(
-                "materials[{index}].baseColorFactor[{component_index}]={value} вне диапазона [0, 1]"
-            )));
-        }
+fn validate_export_factor(value: f32, path: &str, min: f32, max: f32) -> Result<(), GltfError> {
+    if !value.is_finite() {
+        return Err(GltfError::NonFinite(path.to_owned()));
+    }
+    if !(min..=max).contains(&value) {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}={value} вне диапазона [{min}, {max}]"
+        )));
     }
     Ok(())
 }
 
-fn material_to_json(material: &GltfMaterial) -> Result<Json, GltfError> {
-    let mut factor = try_vec_capacity(4, "baseColorFactor")?;
-    for (component_index, value) in material.base_color_factor.iter().enumerate() {
-        let number = f64::from(*value);
-        if !number.is_finite() {
-            return Err(GltfError::NonFinite(format!(
-                "baseColorFactor[{component_index}]"
-            )));
-        }
-        factor.push(Json::number(number).map_err(GltfError::Json)?);
+fn validate_export_texture_ref(
+    reference: &GltfTextureRef,
+    path: &str,
+    texture_count: usize,
+    limits: &GltfLimits,
+    allow_scale: bool,
+    allow_strength: bool,
+) -> Result<(), GltfError> {
+    if reference.texture >= texture_count {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}.index {} вне диапазона текстур {texture_count}",
+            reference.texture
+        )));
     }
+    if let Some(coord) = reference.tex_coord {
+        if coord > limits.max_tex_coord {
+            return Err(GltfError::LimitExceeded {
+                what: "texCoord",
+                value: usize::try_from(coord).unwrap_or(usize::MAX),
+                limit: usize::try_from(limits.max_tex_coord).unwrap_or(usize::MAX),
+            });
+        }
+    }
+    match reference.scale {
+        Some(scale) if allow_scale => {
+            if !scale.is_finite() {
+                return Err(GltfError::NonFinite(format!("{path}.scale")));
+            }
+            if scale <= 0.0 {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.scale={scale} должно быть положительным"
+                )));
+            }
+        }
+        Some(_) => {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.scale недопустим для этого поля текстуры"
+            )))
+        }
+        None => {}
+    }
+    match reference.strength {
+        Some(strength) if allow_strength => {
+            if !strength.is_finite() {
+                return Err(GltfError::NonFinite(format!("{path}.strength")));
+            }
+            if strength <= 0.0 {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.strength={strength} должно быть положительным"
+                )));
+            }
+        }
+        Some(_) => {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.strength недопустим для этого поля текстуры"
+            )))
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn validate_export_material(
+    material: &GltfMaterial,
+    index: usize,
+    limits: &GltfLimits,
+    texture_count: usize,
+) -> Result<(), GltfError> {
+    let path = format!("materials[{index}]");
+    ensure_string_len(&material.name, "material name", limits)?;
+    for (component_index, value) in material.base_color_factor.iter().enumerate() {
+        validate_export_factor(
+            *value,
+            &format!("{path}.baseColorFactor[{component_index}]"),
+            0.0,
+            1.0,
+        )?;
+    }
+    validate_export_factor(
+        material.metallic_factor,
+        &format!("{path}.metallicFactor"),
+        0.0,
+        1.0,
+    )?;
+    validate_export_factor(
+        material.roughness_factor,
+        &format!("{path}.roughnessFactor"),
+        0.0,
+        1.0,
+    )?;
+    for (component_index, value) in material.emissive_factor.iter().enumerate() {
+        validate_export_factor(
+            *value,
+            &format!("{path}.emissiveFactor[{component_index}]"),
+            0.0,
+            1.0,
+        )?;
+    }
+    if let Some(cutoff) = material.alpha_cutoff {
+        validate_export_factor(cutoff, &format!("{path}.alphaCutoff"), 0.0, 1.0)?;
+    }
+    if let Some(reference) = &material.base_color_texture {
+        validate_export_texture_ref(
+            reference,
+            &format!("{path}.baseColorTexture"),
+            texture_count,
+            limits,
+            false,
+            false,
+        )?;
+    }
+    if let Some(reference) = &material.metallic_roughness_texture {
+        validate_export_texture_ref(
+            reference,
+            &format!("{path}.metallicRoughnessTexture"),
+            texture_count,
+            limits,
+            false,
+            false,
+        )?;
+    }
+    if let Some(reference) = &material.normal_texture {
+        validate_export_texture_ref(
+            reference,
+            &format!("{path}.normalTexture"),
+            texture_count,
+            limits,
+            true,
+            false,
+        )?;
+    }
+    if let Some(reference) = &material.occlusion_texture {
+        validate_export_texture_ref(
+            reference,
+            &format!("{path}.occlusionTexture"),
+            texture_count,
+            limits,
+            false,
+            true,
+        )?;
+    }
+    if let Some(reference) = &material.emissive_texture {
+        validate_export_texture_ref(
+            reference,
+            &format!("{path}.emissiveTexture"),
+            texture_count,
+            limits,
+            false,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn json_f32_values(values: &[f32]) -> Result<Json, GltfError> {
+    let mut array = try_vec_capacity(values.len(), "JSON float array")?;
+    for value in values {
+        if !value.is_finite() {
+            return Err(GltfError::NonFinite("float array".to_owned()));
+        }
+        array.push(Json::number(f64::from(*value)).map_err(GltfError::Json)?);
+    }
+    Ok(Json::Array(array))
+}
+
+fn texture_ref_to_json(
+    reference: &GltfTextureRef,
+    allow_scale: bool,
+    allow_strength: bool,
+) -> Result<Json, GltfError> {
+    let mut object = Json::object();
+    insert_json(
+        &mut object,
+        "index",
+        json_usize(reference.texture, "texture index")?,
+    )?;
+    if let Some(coord) = reference.tex_coord {
+        insert_json(
+            &mut object,
+            "texCoord",
+            json_uint(u64::from(coord), "texCoord")?,
+        )?;
+    }
+    if allow_scale {
+        if let Some(scale) = reference.scale {
+            insert_json(
+                &mut object,
+                "scale",
+                Json::number(f64::from(scale)).map_err(GltfError::Json)?,
+            )?;
+        }
+    }
+    if allow_strength {
+        if let Some(strength) = reference.strength {
+            insert_json(
+                &mut object,
+                "strength",
+                Json::number(f64::from(strength)).map_err(GltfError::Json)?,
+            )?;
+        }
+    }
+    Ok(object)
+}
+
+fn material_to_json(material: &GltfMaterial) -> Result<Json, GltfError> {
     let mut pbr = Json::object();
-    insert_json(&mut pbr, "baseColorFactor", Json::Array(factor))?;
+    insert_json(
+        &mut pbr,
+        "baseColorFactor",
+        json_f32_values(&material.base_color_factor)?,
+    )?;
+    insert_json(
+        &mut pbr,
+        "metallicFactor",
+        Json::number(f64::from(material.metallic_factor)).map_err(GltfError::Json)?,
+    )?;
+    insert_json(
+        &mut pbr,
+        "roughnessFactor",
+        Json::number(f64::from(material.roughness_factor)).map_err(GltfError::Json)?,
+    )?;
+    if let Some(reference) = &material.base_color_texture {
+        insert_json(
+            &mut pbr,
+            "baseColorTexture",
+            texture_ref_to_json(reference, false, false)?,
+        )?;
+    }
+    if let Some(reference) = &material.metallic_roughness_texture {
+        insert_json(
+            &mut pbr,
+            "metallicRoughnessTexture",
+            texture_ref_to_json(reference, false, false)?,
+        )?;
+    }
     let alpha_mode = match material.alpha_mode {
         GltfAlphaMode::Opaque => "OPAQUE",
         GltfAlphaMode::Mask => "MASK",
@@ -3320,6 +4517,39 @@ fn material_to_json(material: &GltfMaterial) -> Result<Json, GltfError> {
     let mut object = Json::object();
     insert_json(&mut object, "name", Json::string(material.name.clone()))?;
     insert_json(&mut object, "pbrMetallicRoughness", pbr)?;
+    if let Some(reference) = &material.normal_texture {
+        insert_json(
+            &mut object,
+            "normalTexture",
+            texture_ref_to_json(reference, true, false)?,
+        )?;
+    }
+    if let Some(reference) = &material.occlusion_texture {
+        insert_json(
+            &mut object,
+            "occlusionTexture",
+            texture_ref_to_json(reference, false, true)?,
+        )?;
+    }
+    if let Some(reference) = &material.emissive_texture {
+        insert_json(
+            &mut object,
+            "emissiveTexture",
+            texture_ref_to_json(reference, false, false)?,
+        )?;
+    }
+    insert_json(
+        &mut object,
+        "emissiveFactor",
+        json_f32_values(&material.emissive_factor)?,
+    )?;
+    if let Some(cutoff) = material.alpha_cutoff {
+        insert_json(
+            &mut object,
+            "alphaCutoff",
+            Json::number(f64::from(cutoff)).map_err(GltfError::Json)?,
+        )?;
+    }
     insert_json(
         &mut object,
         "doubleSided",
@@ -3412,6 +4642,37 @@ fn finish_view(
         json_usize(byte_length, "bufferView byteLength")?,
     )?;
     insert_json(&mut view, "target", json_uint(target, "bufferView target")?)?;
+    views.push(view);
+    Ok(view_index)
+}
+
+fn finish_image_view(
+    buffer: &[u8],
+    views: &mut Vec<Json>,
+    start_offset: usize,
+) -> Result<usize, GltfError> {
+    let byte_length = buffer
+        .len()
+        .checked_sub(start_offset)
+        .ok_or_else(|| GltfError::InvalidGltf("внутренняя ошибка смещения bufferView".into()))?;
+    if byte_length == 0 {
+        return Err(GltfError::InvalidGltf(
+            "пустой bufferView изображения при экспорте".into(),
+        ));
+    }
+    let view_index = views.len();
+    let mut view = Json::object();
+    insert_json(&mut view, "buffer", json_uint(0, "buffer index")?)?;
+    insert_json(
+        &mut view,
+        "byteOffset",
+        json_usize(start_offset, "bufferView byteOffset")?,
+    )?;
+    insert_json(
+        &mut view,
+        "byteLength",
+        json_usize(byte_length, "bufferView byteLength")?,
+    )?;
     views.push(view);
     Ok(view_index)
 }
@@ -4661,16 +5922,37 @@ mod tests {
                 GltfMaterial {
                     name: "Материал \"A\"\n\t\\".to_owned(),
                     base_color_factor: [0.25, 0.5, 0.75, 1.0],
+                    metallic_factor: 0.75,
+                    roughness_factor: 0.25,
+                    emissive_factor: [0.5, 0.0, 0.25],
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    normal_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: None,
+                    alpha_cutoff: Some(0.5),
                     double_sided: true,
                     alpha_mode: GltfAlphaMode::Mask,
                 },
                 GltfMaterial {
                     name: "Материал B 😀".to_owned(),
                     base_color_factor: [0.1, 0.2, 0.3, 0.4],
+                    metallic_factor: 0.0,
+                    roughness_factor: 1.0,
+                    emissive_factor: [0.0, 0.0, 0.0],
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    normal_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: None,
+                    alpha_cutoff: None,
                     double_sided: false,
                     alpha_mode: GltfAlphaMode::Blend,
                 },
             ],
+            images: Vec::new(),
+            textures: Vec::new(),
+            samplers: Vec::new(),
             node_count: 1,
             scene_count: 1,
             default_scene: Some(0),
@@ -4699,6 +5981,9 @@ mod tests {
                 base.primitive_ranges[0].clone(),
             ],
             materials: base.materials.clone(),
+            images: Vec::new(),
+            textures: Vec::new(),
+            samplers: Vec::new(),
             node_count: 7,
             scene_count: 9,
             default_scene: Some(3),
@@ -5022,5 +6307,612 @@ mod tests {
         let reparsed_large = parse_gltf_json(&large_text).expect("reparse large");
         assert_eq!(reparsed_large.meshes[0].vertices.len(), 65_537);
         assert_eq!(reparsed_large.meshes[0].indices, vec![0, 1, 65_536]);
+    }
+
+    fn sample_texture(seed: u8) -> TextureAsset {
+        let rgba = vec![
+            seed, 10, 20, 255, 30, seed, 40, 255, 50, 60, seed, 255, 70, 80, 90, 255,
+        ];
+        TextureAsset::new(2, 2, rgba).expect("sample texture")
+    }
+
+    fn image_png_data_uri(texture: &TextureAsset) -> String {
+        let png = image::encode_png(texture).expect("encode png");
+        format!("data:image/png;base64,{}", base64_encode(&png))
+    }
+
+    fn textured_material() -> GltfMaterial {
+        GltfMaterial {
+            name: "PBR".to_owned(),
+            base_color_factor: [0.5, 0.25, 0.125, 1.0],
+            metallic_factor: 0.75,
+            roughness_factor: 0.25,
+            emissive_factor: [0.25, 0.5, 0.75],
+            base_color_texture: Some(GltfTextureRef {
+                texture: 0,
+                tex_coord: Some(0),
+                scale: None,
+                strength: None,
+            }),
+            metallic_roughness_texture: Some(GltfTextureRef {
+                texture: 1,
+                tex_coord: Some(1),
+                scale: None,
+                strength: None,
+            }),
+            normal_texture: Some(GltfTextureRef {
+                texture: 0,
+                tex_coord: None,
+                scale: Some(2.0),
+                strength: None,
+            }),
+            occlusion_texture: Some(GltfTextureRef {
+                texture: 1,
+                tex_coord: Some(0),
+                scale: None,
+                strength: Some(0.75),
+            }),
+            emissive_texture: Some(GltfTextureRef {
+                texture: 0,
+                tex_coord: None,
+                scale: None,
+                strength: None,
+            }),
+            alpha_cutoff: Some(0.4),
+            double_sided: true,
+            alpha_mode: GltfAlphaMode::Mask,
+        }
+    }
+
+    fn textured_doc(texture: &TextureAsset) -> String {
+        let uri = image_png_data_uri(texture);
+        format!(
+            r#"{{"asset":{{"version":"2.0","generator":"3tone-test"}},"buffers":[{{"byteLength":102,"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":36}},{{"buffer":0,"byteOffset":72,"byteLength":24}},{{"buffer":0,"byteOffset":96,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}}],"samplers":[{{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":10497,"extra":1}}],"images":[{{"name":"Albedo","uri":"{}","extras":{{}}}},{{"uri":"{}"}}],"textures":[{{"name":"Base","source":0,"sampler":0}},{{"source":1}}],"materials":[{{"name":"PBR","pbrMetallicRoughness":{{"baseColorFactor":[0.5,0.25,0.125,1.0],"metallicFactor":0.75,"roughnessFactor":0.25,"baseColorTexture":{{"index":0,"texCoord":0}},"metallicRoughnessTexture":{{"index":1,"texCoord":1}}}},"normalTexture":{{"index":0,"scale":2.0}},"occlusionTexture":{{"index":1,"texCoord":0,"strength":0.75}},"emissiveTexture":{{"index":0}},"emissiveFactor":[0.25,0.5,0.75],"alphaCutoff":0.4,"doubleSided":true,"alphaMode":"MASK","unknown":true}}],"meshes":[{{"name":"Tri","primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            data_uri(&triangle_buffer()),
+            uri,
+            uri
+        )
+    }
+
+    fn textured_asset() -> GltfAsset {
+        parse_gltf_json(&textured_doc(&sample_texture(7))).expect("textured gltf")
+    }
+
+    #[test]
+    fn imports_images_textures_samplers_and_pbr_materials() {
+        let asset = textured_asset();
+        assert_eq!(asset.images.len(), 2);
+        assert_eq!(asset.images[0].name, "Albedo");
+        assert_eq!(asset.images[1].name, "");
+        assert_eq!(asset.images[0].texture, sample_texture(7));
+        assert_eq!(asset.images[1].texture, sample_texture(7));
+        assert_eq!(
+            asset.textures,
+            vec![
+                GltfTexture {
+                    name: "Base".to_owned(),
+                    source: 0,
+                    sampler: Some(0),
+                },
+                GltfTexture {
+                    name: String::new(),
+                    source: 1,
+                    sampler: None,
+                },
+            ]
+        );
+        assert_eq!(
+            asset.samplers,
+            vec![GltfSampler {
+                mag_filter: Some(FILTER_LINEAR),
+                min_filter: Some(FILTER_LINEAR_MIPMAP_LINEAR),
+                wrap_s: WRAP_CLAMP_TO_EDGE,
+                wrap_t: WRAP_REPEAT,
+            }]
+        );
+        assert_eq!(asset.materials.len(), 1);
+        assert_eq!(asset.materials[0], textured_material());
+        assert_eq!(
+            parse_gltf_json(&textured_doc(&sample_texture(7))).expect("again"),
+            asset
+        );
+    }
+
+    #[test]
+    fn sampler_defaults_apply_when_fields_absent() {
+        let json = r#"{"asset":{"version":"2.0"},"accessors":[{"componentType":5126,"count":3,"type":"VEC3"}],"samplers":[{}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let asset = parse_gltf_json(json).expect("sampler defaults");
+        assert_eq!(asset.samplers.len(), 1);
+        assert_eq!(asset.samplers[0], GltfSampler::default());
+        assert_eq!(asset.samplers[0].wrap_s, WRAP_REPEAT);
+    }
+
+    #[test]
+    fn imports_image_from_glb_buffer_view() {
+        let texture = sample_texture(3);
+        let png = image::encode_png(&texture).expect("png");
+        let mut buffer = triangle_buffer();
+        while buffer.len() % 4 != 0 {
+            buffer.push(0);
+        }
+        let image_offset = buffer.len();
+        buffer.extend_from_slice(&png);
+        let image_length = png.len();
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":36}},{{"buffer":0,"byteOffset":72,"byteLength":24}},{{"buffer":0,"byteOffset":96,"byteLength":6}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}}],"images":[{{"name":"Embedded","bufferView":4,"mimeType":"image/png"}}],"textures":[{{"source":0}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}]}}"#,
+            buffer.len(),
+            image_offset,
+            image_length
+        );
+        let glb = build_glb(&json, Some(&buffer));
+        let asset = load_gltf_bytes(&glb, Path::new(".")).expect("glb image");
+        assert_eq!(asset.images.len(), 1);
+        assert_eq!(asset.images[0].name, "Embedded");
+        assert_eq!(asset.images[0].texture, texture);
+        assert_eq!(asset.textures[0].source, 0);
+        assert!(asset.materials[0].base_color_texture.is_some());
+
+        // Missing or unsupported mimeType on a bufferView image is rejected.
+        let missing_mime = json.replace(r#","mimeType":"image/png""#, "");
+        let glb = build_glb(&missing_mime, Some(&buffer));
+        assert!(matches!(
+            load_gltf_bytes(&glb, Path::new(".")).expect_err("mime missing"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_mime = json.replace(r#""image/png""#, r#""image/jpeg""#);
+        let glb = build_glb(&bad_mime, Some(&buffer));
+        assert!(matches!(
+            load_gltf_bytes(&glb, Path::new(".")).expect_err("mime unsupported"),
+            GltfError::UnsupportedImageFormat(_)
+        ));
+    }
+
+    #[test]
+    fn exports_and_round_trips_textures_in_gltf_and_glb() {
+        let asset = textured_asset();
+        let text = export_gltf_json(&asset).expect("export textured gltf");
+        let json_value = json::parse(&text).expect("json");
+        let images = json_value
+            .get("images")
+            .and_then(Json::as_array)
+            .expect("images");
+        assert_eq!(images.len(), 2);
+        let first_uri = images[0]
+            .get("uri")
+            .and_then(Json::as_str)
+            .expect("image uri");
+        assert!(first_uri.starts_with(DATA_URI_PREFIX_IMAGE_PNG));
+        let reparsed = parse_gltf_json(&text).expect("reparse textured gltf");
+        assert_eq!(reparsed, asset);
+        assert_eq!(export_gltf_json(&reparsed).expect("reexport"), text);
+
+        let glb = export_glb(&asset).expect("export textured glb");
+        assert_eq!(export_glb(&asset).expect("again"), glb);
+        let from_glb = load_gltf_bytes(&glb, Path::new(".")).expect("load textured glb");
+        assert_eq!(from_glb, asset);
+        // GLB uses bufferView + mimeType instead of embedded data URIs.
+        let glb_json_len = u32::from_le_bytes(glb[12..16].try_into().expect("json len")) as usize;
+        let glb_json_text =
+            std::str::from_utf8(glb.get(20..20 + glb_json_len).expect("json chunk"))
+                .expect("utf8")
+                .trim_end_matches(' ');
+        let glb_json = json::parse(glb_json_text).expect("glb json");
+        let glb_images = glb_json
+            .get("images")
+            .and_then(Json::as_array)
+            .expect("glb images");
+        assert!(glb_images[0].get("bufferView").is_some());
+        assert_eq!(
+            glb_images[0].get("mimeType").and_then(Json::as_str),
+            Some("image/png")
+        );
+        assert!(glb_images[0].get("uri").is_none());
+
+        // Images without textures round-trip too.
+        let mut image_only = asset.clone();
+        image_only.textures.clear();
+        image_only.samplers.clear();
+        image_only.materials.clear();
+        image_only.primitive_ranges[0][0].material = None;
+        let text = export_gltf_json(&image_only).expect("image only");
+        assert_eq!(
+            parse_gltf_json(&text).expect("reparse image only"),
+            image_only
+        );
+        let glb = export_glb(&image_only).expect("glb image only");
+        assert_eq!(
+            load_gltf_bytes(&glb, Path::new(".")).expect("load image only glb"),
+            image_only
+        );
+    }
+
+    #[test]
+    fn loads_external_relative_image_and_rejects_traversal() {
+        let guard = TempDirGuard::new("external_image");
+        let texture = sample_texture(5);
+        std::fs::write(
+            guard.path.join("tex.png"),
+            image::encode_png(&texture).expect("png"),
+        )
+        .expect("write png");
+        let doc = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":102,"uri":"{}"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":36}},{{"buffer":0,"byteOffset":72,"byteLength":24}},{{"buffer":0,"byteOffset":96,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}}],"images":[{{"uri":"tex.png"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3}}]}}]}}"#,
+            data_uri(&triangle_buffer())
+        );
+        std::fs::write(guard.path.join("scene.gltf"), &doc).expect("write gltf");
+        let asset = load_gltf_file(&guard.path.join("scene.gltf")).expect("load external image");
+        assert_eq!(asset.images.len(), 1);
+        assert_eq!(asset.images[0].texture, texture);
+
+        // External image path traversal is rejected before the loader runs.
+        for uri in [
+            "../evil.png",
+            "dir/../../evil.png",
+            "/abs.png",
+            "http://x/y.png",
+        ] {
+            let bad = doc.replace(r#""uri":"tex.png""#, &format!(r#""uri":"{uri}""#));
+            let error = parse_gltf_json(&bad).expect_err("image escape");
+            assert!(
+                matches!(error, GltfError::PathEscape(_)),
+                "uri {uri:?} gave {error:?}"
+            );
+        }
+        assert!(matches!(
+            parse_gltf_json(&doc).expect_err("no loader"),
+            GltfError::ExternalFile { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_image_uri_and_format_errors() {
+        let base = simple_triangle_doc(&data_uri(&triangle_buffer()));
+        let with_image =
+            |image: &str| base.replace(r#""meshes":"#, &format!(r#""images":[{image}],"meshes":"#));
+
+        let missing = with_image(r#"{"name":"x"}"#);
+        assert!(matches!(
+            parse_gltf_json(&missing).expect_err("no source"),
+            GltfError::InvalidGltf(_)
+        ));
+        let both = with_image(r#"{"uri":"a.png","bufferView":0}"#);
+        assert!(matches!(
+            parse_gltf_json(&both).expect_err("both sources"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_media = with_image(r#"{"uri":"data:image/jpeg;base64,AAAA"}"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_media).expect_err("bad media"),
+            GltfError::UnsupportedImageFormat(_)
+        ));
+        let bad_base64 = with_image(r#"{"uri":"data:image/png;base64,!!!!"}"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_base64).expect_err("bad base64"),
+            GltfError::Base64(_)
+        ));
+        let no_base64 = with_image(&format!(
+            r#"{{"uri":"data:image/png,{}"}}"#,
+            base64_encode(&image::encode_png(&sample_texture(1)).expect("png"))
+        ));
+        assert!(matches!(
+            parse_gltf_json(&no_base64).expect_err("no base64"),
+            GltfError::Base64(_)
+        ));
+        let broken_png = with_image(&format!(
+            r#"{{"uri":"data:image/png;base64,{}"}}"#,
+            base64_encode(b"not a png")
+        ));
+        assert!(matches!(
+            parse_gltf_json(&broken_png).expect_err("broken png"),
+            GltfError::InvalidImage(_)
+        ));
+        let unsupported_magic = with_image(&format!(
+            r#"{{"uri":"data:image/png;base64,{}"}}"#,
+            base64_encode(b"GIF89a")
+        ));
+        assert!(matches!(
+            parse_gltf_json(&unsupported_magic).expect_err("bad magic"),
+            GltfError::InvalidImage(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_texture_indices_and_sampler_values() {
+        let texture = sample_texture(2);
+        let doc = textured_doc(&texture);
+
+        let bad_source = doc.replace(r#""source":1"#, r#""source":5"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_source).expect_err("source"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_sampler = doc.replace(r#""sampler":0"#, r#""sampler":3"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_sampler).expect_err("sampler"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_mag = doc.replace(r#""magFilter":9729"#, r#""magFilter":9984"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_mag).expect_err("mag"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_wrap = doc.replace(r#""wrapS":33071"#, r#""wrapS":1234"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_wrap).expect_err("wrap"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_base_ref = doc.replace(
+            r#""baseColorTexture":{"index":0,"texCoord":0}"#,
+            r#""baseColorTexture":{"index":4,"texCoord":0}"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&bad_base_ref).expect_err("material ref"),
+            GltfError::InvalidGltf(_)
+        ));
+        let bad_tex_coord = doc.replace(r#""texCoord":0"#, r#""texCoord":64"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_tex_coord).expect_err("texCoord limit"),
+            GltfError::LimitExceeded {
+                what: "texCoord",
+                ..
+            }
+        ));
+        let missing_source = doc.replace(r#""source":0,"#, "");
+        assert!(matches!(
+            parse_gltf_json(&missing_source).expect_err("missing source"),
+            GltfError::InvalidGltf(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_pbr_factor_and_texture_modifier_values() {
+        let texture = sample_texture(4);
+        let doc = textured_doc(&texture);
+
+        for (from, to) in [
+            (r#""metallicFactor":0.75"#, r#""metallicFactor":1.5"#),
+            (r#""roughnessFactor":0.25"#, r#""roughnessFactor":-0.1"#),
+            (
+                r#""emissiveFactor":[0.25,0.5,0.75]"#,
+                r#""emissiveFactor":[0.25,0.5]"#,
+            ),
+            (
+                r#""emissiveFactor":[0.25,0.5,0.75]"#,
+                r#""emissiveFactor":[0.25,1.5,0.75]"#,
+            ),
+            (r#""alphaCutoff":0.4"#, r#""alphaCutoff":-1.0"#),
+            (r#""scale":2.0"#, r#""scale":-1.0"#),
+            (r#""scale":2.0"#, r#""scale":0.0"#),
+            (r#""strength":0.75"#, r#""strength":-2.0"#),
+            (r#""metallicFactor":0.75"#, r#""metallicFactor":1e39"#),
+            (r#""metallicFactor":0.75"#, r#""metallicFactor":"x""#),
+        ] {
+            let bad = doc.replace(from, to);
+            assert_ne!(bad, doc, "replacement did not apply: {from}");
+            let error = parse_gltf_json(&bad).expect_err("invalid material value");
+            assert!(
+                matches!(
+                    error,
+                    GltfError::InvalidGltf(_) | GltfError::NonFinite(_) | GltfError::Json(_)
+                ),
+                "replacement {to} gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_image_texture_and_sampler_import_limits() {
+        let texture = sample_texture(6);
+        let doc = textured_doc(&texture);
+
+        let limits = GltfLimits {
+            max_images: 1,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("images limit"),
+            GltfError::LimitExceeded {
+                what: "images",
+                value: 2,
+                limit: 1
+            }
+        );
+        let limits = GltfLimits {
+            max_textures: 1,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("textures limit"),
+            GltfError::LimitExceeded {
+                what: "textures",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_samplers: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("samplers limit"),
+            GltfError::LimitExceeded {
+                what: "samplers",
+                ..
+            }
+        ));
+        let limits = GltfLimits {
+            max_image_pixels: 3,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("pixels limit"),
+            GltfError::LimitExceeded {
+                what: "image pixels",
+                value: 4,
+                limit: 3
+            }
+        );
+        let limits = GltfLimits {
+            max_image_bytes: 8,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&doc, &limits, None).expect_err("image bytes"),
+            GltfError::TooLarge(_)
+        ));
+    }
+
+    #[test]
+    fn enforces_image_texture_and_sampler_export_limits() {
+        let asset = textured_asset();
+        let limits = GltfLimits {
+            max_images: 1,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&asset, &limits),
+            Err(GltfError::LimitExceeded { what: "images", .. })
+        ));
+        let limits = GltfLimits {
+            max_textures: 1,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&asset, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "textures",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_samplers: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&asset, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "samplers",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_image_pixels: 3,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&asset, &limits),
+            Err(GltfError::LimitExceeded {
+                what: "image pixels",
+                ..
+            })
+        ));
+        let limits = GltfLimits {
+            max_image_bytes: 8,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&asset, &limits),
+            Err(GltfError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn export_rejects_invalid_texture_tables_and_material_refs() {
+        let base = textured_asset();
+
+        let mut bad_texture_source = base.clone();
+        bad_texture_source.textures[0].source = 9;
+        assert!(matches!(
+            export_gltf_json(&bad_texture_source),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut bad_texture_sampler = base.clone();
+        bad_texture_sampler.textures[0].sampler = Some(9);
+        assert!(matches!(
+            export_gltf_json(&bad_texture_sampler),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut bad_sampler = base.clone();
+        bad_sampler.samplers[0].wrap_s = 1;
+        assert!(matches!(
+            export_gltf_json(&bad_sampler),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut bad_ref = base.clone();
+        if let Some(reference) = bad_ref.materials[0].base_color_texture.as_mut() {
+            reference.texture = 9;
+        }
+        assert!(matches!(
+            export_gltf_json(&bad_ref),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut bad_tex_coord = base.clone();
+        if let Some(reference) = bad_tex_coord.materials[0].base_color_texture.as_mut() {
+            reference.tex_coord = Some(99);
+        }
+        assert!(matches!(
+            export_gltf_json(&bad_tex_coord),
+            Err(GltfError::LimitExceeded {
+                what: "texCoord",
+                ..
+            })
+        ));
+        let mut misplaced_scale = base.clone();
+        if let Some(reference) = misplaced_scale.materials[0].base_color_texture.as_mut() {
+            reference.scale = Some(1.0);
+        }
+        assert!(matches!(
+            export_gltf_json(&misplaced_scale),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut negative_strength = base.clone();
+        if let Some(reference) = negative_strength.materials[0].occlusion_texture.as_mut() {
+            reference.strength = Some(-1.0);
+        }
+        assert!(matches!(
+            export_gltf_json(&negative_strength),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut nan_metallic = base.clone();
+        nan_metallic.materials[0].metallic_factor = f32::NAN;
+        assert!(matches!(
+            export_gltf_json(&nan_metallic),
+            Err(GltfError::NonFinite(_))
+        ));
+        let mut nan_roughness = base.clone();
+        nan_roughness.materials[0].roughness_factor = f32::INFINITY;
+        assert!(matches!(
+            export_gltf_json(&nan_roughness),
+            Err(GltfError::NonFinite(_))
+        ));
+        let mut nan_emissive = base.clone();
+        nan_emissive.materials[0].emissive_factor[1] = f32::NAN;
+        assert!(matches!(
+            export_gltf_json(&nan_emissive),
+            Err(GltfError::NonFinite(_))
+        ));
+        let mut bad_emissive_range = base.clone();
+        bad_emissive_range.materials[0].emissive_factor[0] = 2.0;
+        assert!(matches!(
+            export_gltf_json(&bad_emissive_range),
+            Err(GltfError::InvalidGltf(_))
+        ));
+        let mut bad_cutoff = base.clone();
+        bad_cutoff.materials[0].alpha_cutoff = Some(1.5);
+        assert!(matches!(
+            export_gltf_json(&bad_cutoff),
+            Err(GltfError::InvalidGltf(_))
+        ));
+    }
+
+    #[test]
+    fn textured_import_is_deterministic() {
+        let doc = textured_doc(&sample_texture(8));
+        let first = parse_gltf_json(&doc).expect("first");
+        let second = parse_gltf_json(&doc).expect("second");
+        assert_eq!(first, second);
+        assert_eq!(
+            export_glb(&first).expect("glb1"),
+            export_glb(&second).expect("glb2")
+        );
     }
 }

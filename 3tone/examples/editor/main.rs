@@ -108,6 +108,7 @@
     clippy::struct_excessive_bools
 )]
 
+mod anim_ui;
 mod app;
 mod assets_ui;
 mod command_history;

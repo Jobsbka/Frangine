@@ -103,6 +103,11 @@ impl HeadlessRenderer {
             .materials
             .get(&material)
             .ok_or_else(|| format!("material handle {material:?} was never uploaded"))?;
+        if let Some(pbr) = material_data.pbr.as_ref() {
+            pbr.validate().map_err(|error| {
+                format!("material handle {material:?} has invalid pbr parameters: {error}")
+            })?;
+        }
         if let Some(texture) = material_data.texture {
             if !self.uploaded.contains(&texture) {
                 return Err(format!("texture handle {texture:?} was never uploaded"));
@@ -576,6 +581,10 @@ impl Renderer for HeadlessRenderer {
         material: &Material,
     ) -> Result<(), String> {
         Material::new(material.albedo)?;
+        if let Some(pbr) = material.pbr.as_ref() {
+            pbr.validate()
+                .map_err(|error| format!("invalid material pbr parameters: {error}"))?;
+        }
         if let Some(texture) = material.texture {
             if !self.uploaded.contains(&texture) {
                 return Err("material references an unuploaded texture".into());
@@ -2183,5 +2192,287 @@ mod tests {
 
         renderer.release_all().unwrap();
         assert!(renderer.is_released(batch));
+    }
+
+    #[test]
+    fn headless_material_upload_validates_pbr_and_is_transactional() {
+        use crate::material::PbrMaterialParams;
+
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let material = arena.insert(()).unwrap();
+        let bad_handle = arena.insert(()).unwrap();
+
+        let params = PbrMaterialParams {
+            base_color: [0.25, 0.5, 0.75, 1.0],
+            metallic: 0.8,
+            roughness: 0.3,
+            emissive: [0.1, 0.0, 0.0],
+            normal_scale: None,
+            occlusion_strength: None,
+        };
+        renderer
+            .upload_material(material, &Material::pbr(params).unwrap())
+            .unwrap();
+        assert!(renderer.is_uploaded(material));
+        assert_eq!(
+            renderer.materials.get(&material).map(|data| data.pbr),
+            Some(Some(params))
+        );
+
+        let invalid = [
+            PbrMaterialParams {
+                base_color: [f32::NAN, 0.0, 0.0, 1.0],
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                metallic: 1.5,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                roughness: 0.03,
+                ..PbrMaterialParams::default()
+            },
+            PbrMaterialParams {
+                emissive: [0.0, -0.25, 0.0],
+                ..PbrMaterialParams::default()
+            },
+        ];
+        for (index, bad_params) in invalid.iter().copied().enumerate() {
+            let broken = Material {
+                albedo: [1.0; 4],
+                texture: None,
+                pbr: Some(bad_params),
+            };
+            let error = renderer.upload_material(bad_handle, &broken).unwrap_err();
+            assert!(
+                error.contains("pbr") && error.contains("material"),
+                "case {index}: {error}"
+            );
+            assert!(!renderer.is_uploaded(bad_handle));
+            assert!(!renderer.materials.contains_key(&bad_handle));
+
+            // A failed repeated upload must leave the previously uploaded material intact.
+            let error = renderer.upload_material(material, &broken).unwrap_err();
+            assert!(error.contains("pbr"), "case {index}: {error}");
+            assert_eq!(
+                renderer.materials.get(&material).map(|data| data.pbr),
+                Some(Some(params))
+            );
+        }
+        // The previous valid material is unchanged after all rejected overwrites.
+        assert_eq!(
+            renderer.materials.get(&material).map(|data| data.pbr),
+            Some(Some(params))
+        );
+
+        // A valid repeated upload replaces the stored PBR material.
+        let updated = PbrMaterialParams {
+            metallic: 0.1,
+            roughness: 0.9,
+            ..params
+        };
+        renderer
+            .upload_material(material, &Material::pbr(updated).unwrap())
+            .unwrap();
+        assert_eq!(
+            renderer.materials.get(&material).map(|data| data.pbr),
+            Some(Some(updated))
+        );
+    }
+
+    #[test]
+    fn headless_draw_with_pbr_material_validates_and_records() {
+        use crate::material::PbrMaterialParams;
+
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let mesh_data = skinned_test_mesh();
+        let params = PbrMaterialParams {
+            metallic: 0.5,
+            roughness: 0.5,
+            ..PbrMaterialParams::default()
+        };
+
+        renderer.upload_mesh(mesh, &mesh_data).unwrap();
+        renderer
+            .upload_material(material, &Material::pbr(params).unwrap())
+            .unwrap();
+
+        let draw = DrawCommand::DrawIndexed {
+            mesh,
+            material,
+            model: crate::render::identity(),
+            index_count: 3,
+        };
+        renderer.begin_frame([64, 64]).unwrap();
+        renderer.submit(std::slice::from_ref(&draw)).unwrap();
+        assert_eq!(renderer.commands().len(), 1);
+        assert!(matches!(
+            renderer.commands()[0],
+            DrawCommand::DrawIndexed { index_count: 3, .. }
+        ));
+        renderer.end_frame().unwrap();
+
+        // Defensive draw validation: even a corrupted stored material is rejected.
+        if let Some(stored) = renderer.materials.get_mut(&material) {
+            stored.pbr = Some(PbrMaterialParams {
+                roughness: 0.01,
+                ..params
+            });
+        } else {
+            panic!("uploaded material must be stored");
+        }
+        renderer.begin_frame([64, 64]).unwrap();
+        let error = renderer.submit(&[draw]).unwrap_err();
+        assert!(error.contains("pbr"), "unexpected error: {error}");
+        renderer.end_frame().unwrap();
+    }
+
+    #[test]
+    fn headless_skinned_pbr_upload_and_draw_validate_pbr_transactionally() {
+        use crate::material::PbrMaterialParams;
+
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let bad_material = arena.insert(()).unwrap();
+        let palette = arena.insert(()).unwrap();
+        let texture = arena.insert(()).unwrap();
+        let weights = vec![SkinWeights::rigid(1); 3];
+
+        renderer
+            .upload_skinned_mesh(mesh, &skinned_test_mesh(), &weights)
+            .unwrap();
+        let two_joints = [Motor::identity(); 2];
+        renderer
+            .upload_skinned_palette(palette, &two_joints)
+            .unwrap();
+        let one_pixel = TextureAsset::new(1, 1, vec![255, 255, 255, 255]).unwrap();
+        renderer.upload_texture(texture, &one_pixel).unwrap();
+
+        let params = PbrMaterialParams {
+            base_color: [0.3, 0.6, 0.9, 1.0],
+            metallic: 0.75,
+            roughness: 0.25,
+            emissive: [0.05, 0.02, 0.01],
+            normal_scale: Some(1.25),
+            occlusion_strength: Some(0.5),
+        };
+        let valid = Material::with_pbr_texture(params, texture).unwrap();
+        renderer.upload_material(material, &valid).unwrap();
+        assert_eq!(
+            renderer.materials.get(&material).map(|data| data.pbr),
+            Some(Some(params))
+        );
+
+        // Invalid PBR parameters are rejected on upload and remain transactional.
+        let invalid = [
+            PbrMaterialParams {
+                base_color: [f32::NAN, 0.0, 0.0, 1.0],
+                ..params
+            },
+            PbrMaterialParams {
+                metallic: 1.25,
+                ..params
+            },
+            PbrMaterialParams {
+                roughness: 0.01,
+                ..params
+            },
+            PbrMaterialParams {
+                emissive: [0.0, -0.2, 0.0],
+                ..params
+            },
+        ];
+        for (index, bad_params) in invalid.iter().copied().enumerate() {
+            let broken = Material {
+                albedo: [1.0, 1.0, 1.0, 1.0],
+                texture: Some(texture),
+                pbr: Some(bad_params),
+            };
+            let error = renderer.upload_material(bad_material, &broken).unwrap_err();
+            assert!(
+                error.contains("pbr") && error.contains("material"),
+                "case {index}: {error}"
+            );
+            assert!(!renderer.is_uploaded(bad_material));
+            assert!(!renderer.materials.contains_key(&bad_material));
+            // A failed overwrite leaves the previously uploaded PBR material intact.
+            let error = renderer.upload_material(material, &broken).unwrap_err();
+            assert!(error.contains("pbr"), "case {index}: {error}");
+            assert_eq!(
+                renderer.materials.get(&material).map(|data| data.pbr),
+                Some(Some(params))
+            );
+        }
+
+        // A valid skinned PBR draw is recorded and keeps the PBR material binding.
+        let draw = skinned_test_draw(mesh, material, palette, 3);
+        renderer.begin_frame([64, 64]).unwrap();
+        renderer.submit(std::slice::from_ref(&draw)).unwrap();
+        assert_eq!(renderer.commands().len(), 1);
+        assert!(matches!(
+            renderer.commands()[0],
+            DrawCommand::DrawSkinned {
+                material: drawn_material,
+                index_count: 3,
+                ..
+            } if drawn_material == material
+        ));
+        renderer.end_frame().unwrap();
+        renderer.release_all().unwrap();
+    }
+
+    #[test]
+    fn headless_skinned_pbr_draw_rejects_corrupted_material_without_recording() {
+        use crate::material::PbrMaterialParams;
+
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let palette = arena.insert(()).unwrap();
+        let weights = vec![SkinWeights::rigid(1); 3];
+        renderer
+            .upload_skinned_mesh(mesh, &skinned_test_mesh(), &weights)
+            .unwrap();
+        renderer
+            .upload_skinned_palette(palette, &[Motor::identity(); 2])
+            .unwrap();
+        let params = PbrMaterialParams {
+            base_color: [0.2, 0.4, 0.6, 1.0],
+            metallic: 0.5,
+            roughness: 0.5,
+            ..PbrMaterialParams::default()
+        };
+        let valid = Material::pbr(params).unwrap();
+        renderer.upload_material(material, &valid).unwrap();
+
+        let draw = skinned_test_draw(mesh, material, palette, 3);
+        if let Some(stored) = renderer.materials.get_mut(&material) {
+            stored.pbr = Some(PbrMaterialParams {
+                roughness: 0.01,
+                ..params
+            });
+        } else {
+            panic!("uploaded material must be stored");
+        }
+        renderer.begin_frame([64, 64]).unwrap();
+        let error = renderer.submit(std::slice::from_ref(&draw)).unwrap_err();
+        assert!(error.contains("pbr"), "unexpected error: {error}");
+        assert!(renderer.commands().is_empty());
+        renderer.end_frame().unwrap();
+
+        // Restoring a valid PBR material makes the same skinned draw succeed again.
+        renderer.upload_material(material, &valid).unwrap();
+        renderer.begin_frame([64, 64]).unwrap();
+        renderer.submit(std::slice::from_ref(&draw)).unwrap();
+        assert_eq!(renderer.commands().len(), 1);
+        renderer.end_frame().unwrap();
+        renderer.release_all().unwrap();
     }
 }

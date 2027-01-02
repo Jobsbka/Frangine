@@ -300,3 +300,22 @@ Rigging/Assets/Diagnostics) + OGON-first форматы + GA-backend CPU-пут�
   replay, T-320b MIDI→audio integration, T-331 scripting/plugin runtime.
 - **Финальный релиз 20:00–21:00:** финальные гейты, release build/smoke,
   обновление журнала/automation, push.
+
+
+## 10. Срез 02.01.2027 04:08 GMT+3 (волна 02.01c, gates green)
+
+- **Гейты:** fmt ok; clippy --all-targets -D warnings ok; test --all-targets:
+  lib **2802 passed, 0 failed, 4 ignored**, bins 27, editor **186**, iso_rpg 43,
+  lan_demo 48, arena_demo 11; MSRV 1.70 ok; cargo doc ok; headless-smoke 8/
+  profile 4, native-smoke 3/native-profile 3, native-render-check ok.
+- **Волна:** T-319a Animation workspace + OGON AST; T-323b/c PBR non-skinned/
+  skinned LBS+DQ (GL проверен, исправлен u_view); T-325a/b AngularLimit/Motor
+  + ragdoll; T-318a MaterialDesc OGON; T-326c glTF textures/PBR; T-338b1 UV;
+  T-327a locale; T-320a/b MIDI synth; T-330a replay; T-317a/b/T-328a.
+- **Осталось до 20:00 (кандидаты):** T-318b Materials workspace UI, T-290b
+  co-op review/lobby UI, T-332 Story follow-up, T-338b2 текстуры/покраска/
+  bake, T-338c риг/анимация DCC, T-327b локализация UI-инструментов, T-330b
+  replay UI, T-331 scripting/plugin runtime, T-323d GL PBR skinned smoke,
+  T-319b расширение таймлайна (drag ключей, 3D preview), T-325c ragdoll
+  конфиг по суставам, T-326d glTF animations/skins import.
+- 20:00–21:00 — финальные гейты/релиз/automation.

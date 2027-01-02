@@ -827,6 +827,40 @@ pub enum ConstraintKind {
     },
     /// Keeps the two anchor points coincident (ball / pin joint).
     Hinge,
+    /// Limits the unsigned angle between two directions.
+    ///
+    /// `axis_a` is a direction in `body_a` local space. `axis_b` is a
+    /// direction in `body_b` local space when `body_b` is `Some`, otherwise it
+    /// is a fixed world-space direction. At runtime both axes are normalized
+    /// after rotating them into world space and the solver keeps
+    /// `min_angle <= angle <= max_angle`, where `angle` is the unsigned angle
+    /// in `[0, PI]` between them.
+    AngularLimit {
+        /// Direction in `body_a` local space (non-zero, finite).
+        axis_a: Vec3,
+        /// Direction in `body_b` local space or world space (non-zero, finite).
+        axis_b: Vec3,
+        /// Minimum allowed angle in radians (`0 <= min_angle <= max_angle`).
+        min_angle: f32,
+        /// Maximum allowed angle in radians (`min_angle <= max_angle <= PI`).
+        max_angle: f32,
+    },
+    /// Drives relative angular velocity around an axis toward a target.
+    ///
+    /// `axis` is a direction in `body_a` local space and rotates with
+    /// `body_a`. With `body_b` the motor drives
+    /// `(angular_velocity_a - angular_velocity_b) . axis_world`; without it
+    /// the motor drives the world-space angular velocity of `body_a`
+    /// projected on `axis_world`. The applied angular impulse per substep is
+    /// bounded by `max_torque * dt` and by [`MAX_SOLVER_IMPULSE`].
+    AngularMotor {
+        /// Direction in `body_a` local space (non-zero, finite).
+        axis: Vec3,
+        /// Target relative angular velocity along the axis in rad/s.
+        target_angular_velocity: f32,
+        /// Maximum torque magnitude in N*m (non-negative, finite).
+        max_torque: f32,
+    },
 }
 
 /// Constructor description of a constraint.
@@ -889,6 +923,25 @@ impl Constraint {
     }
 }
 
+fn validate_axis(axis: Vec3, field: &'static str) -> Result<(), PhysicsError> {
+    if !v_is_finite(axis) {
+        return Err(PhysicsError::InvalidConstraint(match field {
+            "axis_a" => "axis_a must be finite and non-zero",
+            "axis_b" => "axis_b must be finite and non-zero",
+            _ => "axis must be finite and non-zero",
+        }));
+    }
+    let len_sq = v_len_sq(axis);
+    if !len_sq.is_finite() || len_sq < GEOMETRY_EPSILON * GEOMETRY_EPSILON {
+        return Err(PhysicsError::InvalidConstraint(match field {
+            "axis_a" => "axis_a must be finite and non-zero",
+            "axis_b" => "axis_b must be finite and non-zero",
+            _ => "axis must be finite and non-zero",
+        }));
+    }
+    Ok(())
+}
+
 fn validate_constraint_desc(
     desc: &ConstraintDesc,
     bodies: &BTreeMap<BodyHandle, RigidBody>,
@@ -913,6 +966,36 @@ fn validate_constraint_desc(
             ensure_range(rest_length, 0.0, MAX_COORDINATE, "rest_length")?;
         }
         ConstraintKind::Hinge => {}
+        ConstraintKind::AngularLimit {
+            axis_a,
+            axis_b,
+            min_angle,
+            max_angle,
+        } => {
+            validate_axis(axis_a, "axis_a")?;
+            validate_axis(axis_b, "axis_b")?;
+            ensure_range(min_angle, 0.0, std::f32::consts::PI, "min_angle")?;
+            ensure_range(max_angle, 0.0, std::f32::consts::PI, "max_angle")?;
+            if min_angle > max_angle {
+                return Err(PhysicsError::InvalidConstraint(
+                    "min_angle must not exceed max_angle",
+                ));
+            }
+        }
+        ConstraintKind::AngularMotor {
+            axis,
+            target_angular_velocity,
+            max_torque,
+        } => {
+            validate_axis(axis, "axis")?;
+            ensure_range(
+                target_angular_velocity,
+                -MAX_ANGULAR_VELOCITY,
+                MAX_ANGULAR_VELOCITY,
+                "target_angular_velocity",
+            )?;
+            ensure_range(max_torque, 0.0, MAX_TORQUE, "max_torque")?;
+        }
     }
     Ok(Constraint {
         kind: desc.kind,
@@ -2061,6 +2144,12 @@ fn solve_constraints(
                 solve_distance_joint(bodies, constraint, state, rest_length, h);
             }
             ConstraintKind::Hinge => solve_hinge_joint(bodies, constraint, state, h),
+            ConstraintKind::AngularLimit { .. } => {
+                solve_angular_limit(bodies, constraint, state, h);
+            }
+            ConstraintKind::AngularMotor { .. } => {
+                solve_angular_motor(bodies, constraint, state, h);
+            }
         }
     }
 }
@@ -2139,6 +2228,234 @@ fn solve_hinge_joint(
                 v_scale(axis, delta_impulse),
             );
         }
+    }
+}
+
+fn normalized_finite(v: Vec3) -> Option<Vec3> {
+    if !v_is_finite(v) {
+        return None;
+    }
+    let len_sq = v_len_sq(v);
+    if !len_sq.is_finite() || len_sq < GEOMETRY_EPSILON * GEOMETRY_EPSILON {
+        return None;
+    }
+    let len = len_sq.sqrt();
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    Some(v_scale(v, 1.0 / len))
+}
+
+fn effective_angular_mass(
+    bodies: &BTreeMap<BodyHandle, RigidBody>,
+    body_a: BodyHandle,
+    body_b: Option<BodyHandle>,
+    axis: Vec3,
+) -> f32 {
+    let mut k = 0.0;
+    if let Some(body) = bodies.get(&body_a) {
+        if body.is_dynamic() {
+            let response = body.inertia_apply_inverse(axis);
+            k += v_dot(axis, response);
+        }
+    }
+    if let Some(hb) = body_b {
+        if let Some(body) = bodies.get(&hb) {
+            if body.is_dynamic() {
+                let response = body.inertia_apply_inverse(axis);
+                k += v_dot(axis, response);
+            }
+        }
+    }
+    if k.is_finite() {
+        k.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn apply_pair_angular_impulse(
+    bodies: &mut BTreeMap<BodyHandle, RigidBody>,
+    body_a: BodyHandle,
+    body_b: Option<BodyHandle>,
+    angular_impulse_on_a: Vec3,
+) {
+    if !v_is_finite(angular_impulse_on_a) {
+        return;
+    }
+    if let Some(body) = bodies.get_mut(&body_a) {
+        if body.is_dynamic() {
+            let delta = body.inertia_apply_inverse(angular_impulse_on_a);
+            let updated = v_add(body.angular_velocity, delta);
+            if v_is_finite(updated) {
+                body.angular_velocity = updated;
+            }
+            body.clamp_velocities();
+        }
+    }
+    if let Some(hb) = body_b {
+        if let Some(body) = bodies.get_mut(&hb) {
+            if body.is_dynamic() {
+                let delta = body.inertia_apply_inverse(v_scale(angular_impulse_on_a, -1.0));
+                let updated = v_add(body.angular_velocity, delta);
+                if v_is_finite(updated) {
+                    body.angular_velocity = updated;
+                }
+                body.clamp_velocities();
+            }
+        }
+    }
+}
+
+fn solve_angular_limit(
+    bodies: &mut BTreeMap<BodyHandle, RigidBody>,
+    constraint: &Constraint,
+    state: &mut ConstraintState,
+    h: f32,
+) {
+    let ConstraintKind::AngularLimit {
+        axis_a,
+        axis_b,
+        min_angle,
+        max_angle,
+    } = constraint.kind
+    else {
+        return;
+    };
+    let (world_a, world_b, omega_a, omega_b) = {
+        let Some(body_a) = bodies.get(&constraint.body_a) else {
+            return;
+        };
+        let Some(wa) = normalized_finite(q_rotate(body_a.orientation, axis_a)) else {
+            return;
+        };
+        let (wb, omega_b, dynamic_b) = if let Some(hb) = constraint.body_b {
+            let Some(body_b) = bodies.get(&hb) else {
+                return;
+            };
+            let Some(wb) = normalized_finite(q_rotate(body_b.orientation, axis_b)) else {
+                return;
+            };
+            (wb, body_b.angular_velocity, body_b.is_dynamic())
+        } else {
+            let Some(wb) = normalized_finite(axis_b) else {
+                return;
+            };
+            (wb, [0.0, 0.0, 0.0], false)
+        };
+        if !body_a.is_dynamic() && !dynamic_b {
+            return;
+        }
+        (wa, wb, body_a.angular_velocity, omega_b)
+    };
+
+    let cos_theta = v_dot(world_a, world_b).clamp(-1.0, 1.0);
+    let theta = cos_theta.acos();
+    let (violation, upper_side) = if theta > max_angle {
+        (theta - max_angle, true)
+    } else if theta < min_angle {
+        (min_angle - theta, false)
+    } else {
+        return;
+    };
+    if !violation.is_finite() || violation <= 0.0 {
+        return;
+    }
+
+    let cross = v_cross(world_a, world_b);
+    let m = normalized_finite(cross).unwrap_or_else(|| tangent_basis(world_a).0);
+    let k = effective_angular_mass(bodies, constraint.body_a, constraint.body_b, m);
+    if k <= MIN_EFFECTIVE_MASS {
+        return;
+    }
+
+    // d(theta)/dt = -(omega_a - omega_b) . normalize(axis_a x axis_b).
+    let relative = v_sub(omega_a, omega_b);
+    let rate = -v_dot(relative, m);
+    let bias = ((JOINT_BAUMGARTE / h) * violation)
+        .clamp(-MAX_BIAS_VELOCITY, MAX_BIAS_VELOCITY)
+        .abs();
+    let target_rate = if upper_side { -bias } else { bias };
+    let j = (rate - target_rate) / k;
+    if !j.is_finite() {
+        return;
+    }
+    let old = state.accumulated[0];
+    let candidate = (old + j).clamp(-MAX_SOLVER_IMPULSE, MAX_SOLVER_IMPULSE);
+    let delta_impulse = candidate - old;
+    if delta_impulse != 0.0 && delta_impulse.is_finite() {
+        state.accumulated[0] = candidate;
+        apply_pair_angular_impulse(
+            bodies,
+            constraint.body_a,
+            constraint.body_b,
+            v_scale(m, delta_impulse),
+        );
+    }
+}
+
+fn solve_angular_motor(
+    bodies: &mut BTreeMap<BodyHandle, RigidBody>,
+    constraint: &Constraint,
+    state: &mut ConstraintState,
+    h: f32,
+) {
+    let ConstraintKind::AngularMotor {
+        axis,
+        target_angular_velocity,
+        max_torque,
+    } = constraint.kind
+    else {
+        return;
+    };
+    let (world_axis, omega_a, omega_b) = {
+        let Some(body_a) = bodies.get(&constraint.body_a) else {
+            return;
+        };
+        let Some(wa) = normalized_finite(q_rotate(body_a.orientation, axis)) else {
+            return;
+        };
+        let (omega_b, dynamic_b) = if let Some(hb) = constraint.body_b {
+            let Some(body_b) = bodies.get(&hb) else {
+                return;
+            };
+            (body_b.angular_velocity, body_b.is_dynamic())
+        } else {
+            ([0.0, 0.0, 0.0], false)
+        };
+        if !body_a.is_dynamic() && !dynamic_b {
+            return;
+        }
+        (wa, body_a.angular_velocity, omega_b)
+    };
+    let k = effective_angular_mass(bodies, constraint.body_a, constraint.body_b, world_axis);
+    if k <= MIN_EFFECTIVE_MASS {
+        return;
+    }
+    let max_impulse = (max_torque * h).min(MAX_SOLVER_IMPULSE);
+    if !max_impulse.is_finite() || max_impulse <= 0.0 {
+        return;
+    }
+    let w_rel = v_dot(v_sub(omega_a, omega_b), world_axis);
+    let error = target_angular_velocity - w_rel;
+    if !error.is_finite() {
+        return;
+    }
+    let j = error / k;
+    if !j.is_finite() {
+        return;
+    }
+    let old = state.accumulated[0];
+    let candidate = (old + j).clamp(-max_impulse, max_impulse);
+    let delta_impulse = candidate - old;
+    if delta_impulse != 0.0 && delta_impulse.is_finite() {
+        state.accumulated[0] = candidate;
+        apply_pair_angular_impulse(
+            bodies,
+            constraint.body_a,
+            constraint.body_b,
+            v_scale(world_axis, delta_impulse),
+        );
     }
 }
 
@@ -2248,6 +2565,13 @@ fn ensure_exact_keys(
                 "anchor_a" => "anchor_a",
                 "anchor_b" => "anchor_b",
                 "rest_length" => "rest_length",
+                "axis_a" => "axis_a",
+                "axis_b" => "axis_b",
+                "axis" => "axis",
+                "min_angle" => "min_angle",
+                "max_angle" => "max_angle",
+                "target_angular_velocity" => "target_angular_velocity",
+                "max_torque" => "max_torque",
                 _ => return Err(PhysicsError::InvalidField("missing key")),
             }));
         }
@@ -2525,9 +2849,11 @@ fn constraint_to_json(
 ) -> Result<json::Value, PhysicsError> {
     let mut object = json::Value::object();
     jinsert(&mut object, "id", j_u64_id(handle.get(), "constraint.id")?)?;
-    let (kind_name, rest_length) = match constraint.kind {
-        ConstraintKind::Distance { rest_length } => ("distance", rest_length),
-        ConstraintKind::Hinge => ("hinge", 0.0),
+    let kind_name = match constraint.kind {
+        ConstraintKind::Distance { .. } => "distance",
+        ConstraintKind::Hinge => "hinge",
+        ConstraintKind::AngularLimit { .. } => "angular_limit",
+        ConstraintKind::AngularMotor { .. } => "angular_motor",
     };
     jinsert(&mut object, "kind", json::Value::string(kind_name))?;
     jinsert(
@@ -2550,11 +2876,42 @@ fn constraint_to_json(
         "anchor_b",
         jvec3(constraint.anchor_b, "anchor_b")?,
     )?;
-    jinsert(
-        &mut object,
-        "rest_length",
-        jnum(rest_length, "rest_length")?,
-    )?;
+    match constraint.kind {
+        ConstraintKind::Distance { rest_length } => {
+            jinsert(
+                &mut object,
+                "rest_length",
+                jnum(rest_length, "rest_length")?,
+            )?;
+        }
+        ConstraintKind::Hinge => {
+            jinsert(&mut object, "rest_length", jnum(0.0, "rest_length")?)?;
+        }
+        ConstraintKind::AngularLimit {
+            axis_a,
+            axis_b,
+            min_angle,
+            max_angle,
+        } => {
+            jinsert(&mut object, "axis_a", jvec3(axis_a, "axis_a")?)?;
+            jinsert(&mut object, "axis_b", jvec3(axis_b, "axis_b")?)?;
+            jinsert(&mut object, "min_angle", jnum(min_angle, "min_angle")?)?;
+            jinsert(&mut object, "max_angle", jnum(max_angle, "max_angle")?)?;
+        }
+        ConstraintKind::AngularMotor {
+            axis,
+            target_angular_velocity,
+            max_torque,
+        } => {
+            jinsert(&mut object, "axis", jvec3(axis, "axis")?)?;
+            jinsert(
+                &mut object,
+                "target_angular_velocity",
+                jnum(target_angular_velocity, "target_angular_velocity")?,
+            )?;
+            jinsert(&mut object, "max_torque", jnum(max_torque, "max_torque")?)?;
+        }
+    }
     Ok(object)
 }
 
@@ -2565,9 +2922,11 @@ fn constraint_from_json(
     let entries = value
         .as_object()
         .ok_or(PhysicsError::InvalidField("constraint"))?;
-    ensure_exact_keys(
-        entries,
-        &[
+    let kind_text = field(value, "kind")?
+        .as_str()
+        .ok_or(PhysicsError::InvalidField("constraint.kind"))?;
+    let expected_keys: &[&str] = match kind_text {
+        "distance" | "hinge" => &[
             "id",
             "kind",
             "body_a",
@@ -2576,21 +2935,44 @@ fn constraint_from_json(
             "anchor_b",
             "rest_length",
         ],
-        "constraint",
-    )?;
+        "angular_limit" => &[
+            "id",
+            "kind",
+            "body_a",
+            "body_b",
+            "anchor_a",
+            "anchor_b",
+            "axis_a",
+            "axis_b",
+            "min_angle",
+            "max_angle",
+        ],
+        "angular_motor" => &[
+            "id",
+            "kind",
+            "body_a",
+            "body_b",
+            "anchor_a",
+            "anchor_b",
+            "axis",
+            "target_angular_velocity",
+            "max_torque",
+        ],
+        _ => return Err(PhysicsError::InvalidField("constraint.kind")),
+    };
+    ensure_exact_keys(entries, expected_keys, "constraint")?;
     let raw_id = json_u64(field(value, "id")?, "constraint.id")?;
     if raw_id > MAX_JSON_SAFE_INTEGER {
         return Err(PhysicsError::InvalidField("constraint.id"));
     }
     let handle =
         ConstraintHandle::from_raw(raw_id).ok_or(PhysicsError::InvalidField("constraint.id"))?;
-    let kind_text = field(value, "kind")?
-        .as_str()
-        .ok_or(PhysicsError::InvalidField("constraint.kind"))?;
-    let rest_length = json_f32(field(value, "rest_length")?, "rest_length")?;
     let kind = match kind_text {
-        "distance" => ConstraintKind::Distance { rest_length },
+        "distance" => ConstraintKind::Distance {
+            rest_length: json_f32(field(value, "rest_length")?, "rest_length")?,
+        },
         "hinge" => {
+            let rest_length = json_f32(field(value, "rest_length")?, "rest_length")?;
             ensure_finite(rest_length, "rest_length")?;
             if rest_length != 0.0 {
                 return Err(PhysicsError::InvalidConstraint(
@@ -2599,6 +2981,20 @@ fn constraint_from_json(
             }
             ConstraintKind::Hinge
         }
+        "angular_limit" => ConstraintKind::AngularLimit {
+            axis_a: json_vec3(field(value, "axis_a")?, "axis_a")?,
+            axis_b: json_vec3(field(value, "axis_b")?, "axis_b")?,
+            min_angle: json_f32(field(value, "min_angle")?, "min_angle")?,
+            max_angle: json_f32(field(value, "max_angle")?, "max_angle")?,
+        },
+        "angular_motor" => ConstraintKind::AngularMotor {
+            axis: json_vec3(field(value, "axis")?, "axis")?,
+            target_angular_velocity: json_f32(
+                field(value, "target_angular_velocity")?,
+                "target_angular_velocity",
+            )?,
+            max_torque: json_f32(field(value, "max_torque")?, "max_torque")?,
+        },
         _ => return Err(PhysicsError::InvalidField("constraint.kind")),
     };
     let raw_a = json_u64(field(value, "body_a")?, "body_a")?;
@@ -2650,6 +3046,62 @@ mod tests {
             (actual - expected).abs() <= tolerance,
             "expected {expected}, got {actual} (tolerance {tolerance})"
         );
+    }
+
+    fn add_raw_constraint(
+        world: &mut PhysicsWorld,
+        body_a: BodyHandle,
+        body_b: Option<BodyHandle>,
+        kind: ConstraintKind,
+    ) -> Result<ConstraintHandle, PhysicsError> {
+        world.add_constraint(ConstraintDesc {
+            kind,
+            body_a,
+            body_b,
+            anchor_a: [0.0; 3],
+            anchor_b: [0.0; 3],
+        })
+    }
+
+    fn quat_about_z(angle: f32) -> Quat {
+        [0.0, 0.0, (angle * 0.5).sin(), (angle * 0.5).cos()]
+    }
+
+    fn rewrite_constraint_json(
+        json_text: &str,
+        index: usize,
+        field: Option<&str>,
+        replacement: Option<json::Value>,
+    ) -> String {
+        let doc = json::parse(json_text).unwrap();
+        let constraints = doc
+            .get("constraints")
+            .and_then(json::Value::as_array)
+            .unwrap();
+        let mut new_constraints = Vec::new();
+        for (record_index, record) in constraints.iter().enumerate() {
+            let mut rebuilt = json::Value::object();
+            for (key, value) in record.as_object().unwrap() {
+                if record_index == index && field == Some(key.as_str()) {
+                    if let Some(rep) = &replacement {
+                        rebuilt.insert(key.clone(), rep.clone()).unwrap();
+                    }
+                } else {
+                    rebuilt.insert(key.clone(), value.clone()).unwrap();
+                }
+            }
+            new_constraints.push(rebuilt);
+        }
+        let mut root = json::Value::object();
+        for (key, value) in doc.as_object().unwrap() {
+            if key == "constraints" {
+                root.insert(key.clone(), json::Value::Array(new_constraints.clone()))
+                    .unwrap();
+            } else {
+                root.insert(key.clone(), value.clone()).unwrap();
+            }
+        }
+        json::to_string_pretty(&root).unwrap()
     }
 
     #[test]
@@ -3876,5 +4328,703 @@ mod tests {
             .apply_force(body, [1.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0])
             .is_err());
         assert_eq!(world, snapshot);
+    }
+
+    #[test]
+    fn angular_constraint_validation_rejects_bad_axes_and_bodies_transactionally() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let a = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        let b = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        assert!(add_raw_constraint(
+            &mut world,
+            a,
+            Some(b),
+            ConstraintKind::AngularLimit {
+                axis_a: [2.0, 0.0, 0.0],
+                axis_b: [0.0, 1.0, 0.0],
+                min_angle: 0.1,
+                max_angle: 1.0,
+            },
+        )
+        .is_ok());
+        assert!(add_raw_constraint(
+            &mut world,
+            a,
+            None,
+            ConstraintKind::AngularMotor {
+                axis: [0.0, 0.0, 1.0],
+                target_angular_velocity: 2.0,
+                max_torque: 1.0,
+            },
+        )
+        .is_ok());
+        let snapshot = world.clone();
+
+        let bad_axes = [
+            ([0.0, 0.0, 0.0], 0),
+            ([f32::NAN, 0.0, 0.0], 1),
+            ([0.0, f32::INFINITY, 0.0], 2),
+        ];
+        for (axis, case) in bad_axes {
+            let limit_a = ConstraintKind::AngularLimit {
+                axis_a: axis,
+                axis_b: [0.0, 1.0, 0.0],
+                min_angle: 0.0,
+                max_angle: 1.0,
+            };
+            let limit_b = ConstraintKind::AngularLimit {
+                axis_a: [1.0, 0.0, 0.0],
+                axis_b: axis,
+                min_angle: 0.0,
+                max_angle: 1.0,
+            };
+            let motor = ConstraintKind::AngularMotor {
+                axis,
+                target_angular_velocity: 1.0,
+                max_torque: 1.0,
+            };
+            assert!(
+                matches!(
+                    add_raw_constraint(&mut world, a, Some(b), limit_a),
+                    Err(PhysicsError::InvalidConstraint(_))
+                ),
+                "axis_a case {case} must be rejected"
+            );
+            assert!(matches!(
+                add_raw_constraint(&mut world, a, Some(b), limit_b),
+                Err(PhysicsError::InvalidConstraint(_))
+            ));
+            assert!(matches!(
+                add_raw_constraint(&mut world, a, None, motor),
+                Err(PhysicsError::InvalidConstraint(_))
+            ));
+        }
+        let unknown = BodyHandle::from_raw(99).unwrap();
+        let motor = ConstraintKind::AngularMotor {
+            axis: [0.0, 1.0, 0.0],
+            target_angular_velocity: 1.0,
+            max_torque: 1.0,
+        };
+        assert_eq!(
+            add_raw_constraint(&mut world, unknown, None, motor).unwrap_err(),
+            PhysicsError::UnknownBody(unknown)
+        );
+        let limit = ConstraintKind::AngularLimit {
+            axis_a: [1.0, 0.0, 0.0],
+            axis_b: [0.0, 1.0, 0.0],
+            min_angle: 0.0,
+            max_angle: 1.0,
+        };
+        assert_eq!(
+            add_raw_constraint(&mut world, a, Some(unknown), limit).unwrap_err(),
+            PhysicsError::UnknownBody(unknown)
+        );
+        assert_eq!(
+            add_raw_constraint(&mut world, a, Some(a), limit).unwrap_err(),
+            PhysicsError::InvalidConstraint("constraint references the same body twice")
+        );
+        assert_eq!(world, snapshot);
+    }
+
+    #[test]
+    fn angular_constraint_validation_rejects_bad_angle_and_motor_ranges() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let a = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        let b = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        let snapshot = world.clone();
+        let limit = |min_angle: f32, max_angle: f32| ConstraintKind::AngularLimit {
+            axis_a: [1.0, 0.0, 0.0],
+            axis_b: [0.0, 1.0, 0.0],
+            min_angle,
+            max_angle,
+        };
+        let motor = |target: f32, max_torque: f32| ConstraintKind::AngularMotor {
+            axis: [0.0, 1.0, 0.0],
+            target_angular_velocity: target,
+            max_torque,
+        };
+        assert!(matches!(
+            add_raw_constraint(&mut world, a, Some(b), limit(-0.1, 1.0)),
+            Err(PhysicsError::OutOfRange {
+                field: "min_angle",
+                ..
+            })
+        ));
+        assert!(matches!(
+            add_raw_constraint(
+                &mut world,
+                a,
+                Some(b),
+                limit(0.0, std::f32::consts::PI + 0.01)
+            ),
+            Err(PhysicsError::OutOfRange {
+                field: "max_angle",
+                ..
+            })
+        ));
+        assert_eq!(
+            add_raw_constraint(&mut world, a, Some(b), limit(f32::NAN, 1.0)).unwrap_err(),
+            PhysicsError::NonFinite("min_angle")
+        );
+        assert_eq!(
+            add_raw_constraint(&mut world, a, Some(b), limit(1.5, 1.0)).unwrap_err(),
+            PhysicsError::InvalidConstraint("min_angle must not exceed max_angle")
+        );
+        assert!(matches!(
+            add_raw_constraint(&mut world, a, None, motor(1.0, -0.5)),
+            Err(PhysicsError::OutOfRange {
+                field: "max_torque",
+                ..
+            })
+        ));
+        assert_eq!(
+            add_raw_constraint(&mut world, a, None, motor(1.0, f32::NAN)).unwrap_err(),
+            PhysicsError::NonFinite("max_torque")
+        );
+        assert_eq!(
+            add_raw_constraint(&mut world, a, None, motor(f32::INFINITY, 1.0)).unwrap_err(),
+            PhysicsError::NonFinite("target_angular_velocity")
+        );
+        assert!(matches!(
+            add_raw_constraint(&mut world, a, None, motor(MAX_ANGULAR_VELOCITY + 1.0, 1.0)),
+            Err(PhysicsError::OutOfRange {
+                field: "target_angular_velocity",
+                ..
+            })
+        ));
+        assert_eq!(world, snapshot);
+    }
+
+    #[test]
+    fn angular_constraints_share_global_limit() {
+        let mut limited = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let limited_a = limited.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        let limited_b = limited.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        for _ in 0..MAX_CONSTRAINTS {
+            add_raw_constraint(
+                &mut limited,
+                limited_a,
+                Some(limited_b),
+                ConstraintKind::AngularMotor {
+                    axis: [0.0, 1.0, 0.0],
+                    target_angular_velocity: 1.0,
+                    max_torque: 1.0,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            add_raw_constraint(
+                &mut limited,
+                limited_a,
+                Some(limited_b),
+                ConstraintKind::AngularLimit {
+                    axis_a: [1.0, 0.0, 0.0],
+                    axis_b: [0.0, 1.0, 0.0],
+                    min_angle: 0.0,
+                    max_angle: 1.0,
+                },
+            )
+            .unwrap_err(),
+            PhysicsError::ConstraintLimit {
+                limit: MAX_CONSTRAINTS
+            }
+        );
+    }
+
+    #[test]
+    fn angular_limit_holds_range_for_moving_two_body_joint() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.5, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 0.0, 0.0]),
+            )
+            .unwrap();
+        let mut body_desc = BodyDesc::sphere(0.5, 1.0);
+        body_desc.orientation = quat_about_z(-std::f32::consts::FRAC_PI_4);
+        body_desc.angular_velocity = [0.0, 0.0, -3.0];
+        let body = world.add_body(body_desc).unwrap();
+        let max_angle = 1.8_f32;
+        let min_angle = 0.5_f32;
+        add_raw_constraint(
+            &mut world,
+            anchor,
+            Some(body),
+            ConstraintKind::AngularLimit {
+                axis_a: [0.0, 1.0, 0.0],
+                axis_b: [1.0, 0.0, 0.0],
+                min_angle,
+                max_angle,
+            },
+        )
+        .unwrap();
+        let mut max_seen = 0.0_f32;
+        let mut max_speed = 0.0_f32;
+        for step_index in 0..240 {
+            world.step(1.0 / 60.0).unwrap();
+            let state = world.body(body).unwrap();
+            let axis_a_world = [0.0, 1.0, 0.0];
+            let axis_b_world = q_rotate(state.orientation(), [1.0, 0.0, 0.0]);
+            let angle = v_dot(axis_a_world, axis_b_world).clamp(-1.0, 1.0).acos();
+            assert!(angle.is_finite());
+            assert!(
+                state.angular_velocity().iter().all(|v| v.is_finite()),
+                "non-finite angular velocity"
+            );
+            if step_index >= 60 {
+                max_seen = max_seen.max(angle);
+                max_speed = max_speed.max(v_len(state.angular_velocity())).max(0.0);
+            }
+            assert!(angle >= -1.0e-4);
+        }
+        assert!(
+            max_seen <= max_angle + 0.08,
+            "angle exceeded limit: max={max_seen} limit={max_angle}"
+        );
+        assert!(max_seen >= min_angle);
+        assert!(
+            max_speed < 8.0,
+            "angular velocity grew under limit constraint: {max_speed}"
+        );
+    }
+
+    #[test]
+    fn angular_limit_inside_range_is_noop_and_non_dynamic_bodies_ignored() {
+        let build = |with_constraint: bool| -> (PhysicsWorld, BodyHandle) {
+            let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+            let anchor = world
+                .add_body(
+                    BodyDesc::sphere(0.5, 1.0)
+                        .with_motion(BodyMotion::Static)
+                        .with_position([2.0, 0.0, 0.0]),
+                )
+                .unwrap();
+            let mut body_desc = BodyDesc::sphere(0.5, 1.0);
+            body_desc.angular_velocity = [0.0, 0.0, -2.0];
+            let body = world.add_body(body_desc).unwrap();
+            if with_constraint {
+                add_raw_constraint(
+                    &mut world,
+                    anchor,
+                    Some(body),
+                    ConstraintKind::AngularLimit {
+                        axis_a: [0.0, 1.0, 0.0],
+                        axis_b: [1.0, 0.0, 0.0],
+                        min_angle: 0.5,
+                        max_angle: 2.5,
+                    },
+                )
+                .unwrap();
+            }
+            (world, body)
+        };
+        let (mut constrained, constrained_body) = build(true);
+        let (mut free, free_body) = build(false);
+        // 10 steps keep the unsigned axis angle inside [0.5, 2.5] rad while
+        // the body freely precesses around Z.
+        for _ in 0..10 {
+            constrained.step(1.0 / 60.0).unwrap();
+            free.step(1.0 / 60.0).unwrap();
+        }
+        assert_eq!(
+            constrained.body(constrained_body).unwrap(),
+            free.body(free_body).unwrap()
+        );
+
+        // Kinematic and static bodies keep their velocities/orientations unchanged
+        // even when the angular limit is violated.
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let mut kinematic_desc = BodyDesc::sphere(0.5, 1.0)
+            .with_motion(BodyMotion::Kinematic)
+            .with_orientation(quat_about_z(std::f32::consts::FRAC_PI_4));
+        kinematic_desc.angular_velocity = [0.0, 0.0, 2.0];
+        let kinematic = world.add_body(kinematic_desc).unwrap();
+        let static_body = world
+            .add_body(
+                BodyDesc::sphere(0.5, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_orientation(quat_about_z(std::f32::consts::FRAC_PI_4)),
+            )
+            .unwrap();
+        for handle in [kinematic, static_body] {
+            add_raw_constraint(
+                &mut world,
+                handle,
+                None,
+                ConstraintKind::AngularLimit {
+                    axis_a: [1.0, 0.0, 0.0],
+                    axis_b: [1.0, 0.0, 0.0],
+                    min_angle: 0.0,
+                    max_angle: 0.2,
+                },
+            )
+            .unwrap();
+        }
+        for _ in 0..10 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let kinematic_state = world.body(kinematic).unwrap();
+        approx(kinematic_state.angular_velocity()[2], 2.0, 1.0e-6);
+        assert_eq!(kinematic_state.angular_velocity()[0], 0.0);
+        assert_eq!(kinematic_state.angular_velocity()[1], 0.0);
+        let static_state = world.body(static_body).unwrap();
+        assert_eq!(static_state.angular_velocity(), [0.0, 0.0, 0.0]);
+        assert_eq!(
+            static_state.orientation(),
+            quat_about_z(std::f32::consts::FRAC_PI_4)
+        );
+    }
+
+    #[test]
+    fn angular_limit_corrects_world_anchor_violation() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let mut desc = BodyDesc::sphere(0.5, 1.0);
+        desc.orientation = quat_about_z(std::f32::consts::FRAC_PI_4);
+        let body = world.add_body(desc).unwrap();
+        let max_angle = 0.2_f32;
+        add_raw_constraint(
+            &mut world,
+            body,
+            None,
+            ConstraintKind::AngularLimit {
+                axis_a: [1.0, 0.0, 0.0],
+                axis_b: [1.0, 0.0, 0.0],
+                min_angle: 0.0,
+                max_angle,
+            },
+        )
+        .unwrap();
+        for _ in 0..180 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let state = world.body(body).unwrap();
+        let axis_world = q_rotate(state.orientation(), [1.0, 0.0, 0.0]);
+        let angle = axis_world[0].clamp(-1.0, 1.0).acos();
+        assert!(
+            angle <= max_angle + 0.03,
+            "world-anchor violation not corrected: angle={angle}"
+        );
+        assert!(angle >= 0.0 && angle.is_finite());
+        assert!(state.angular_velocity().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn angular_motor_respects_torque_limit_and_reaches_target() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let body = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        // Sphere radius 0.5, mass 1 => inertia 0.1, max torque 0.5 => max
+        // angular acceleration 5 rad/s^2, i.e. 0.08333 rad/s per 1/60 step.
+        add_raw_constraint(
+            &mut world,
+            body,
+            None,
+            ConstraintKind::AngularMotor {
+                axis: [0.0, 1.0, 0.0],
+                target_angular_velocity: 5.0,
+                max_torque: 0.5,
+            },
+        )
+        .unwrap();
+        world.step(1.0 / 60.0).unwrap();
+        let after_first = world.body(body).unwrap().angular_velocity();
+        assert!(
+            after_first[1] > 0.0 && after_first[1] <= 0.5 * (1.0 / 60.0) / 0.1 + 1.0e-4,
+            "motor exceeded torque limit in one step: {after_first:?}"
+        );
+        approx(after_first[1], 0.083_333, 0.005);
+        for _ in 0..59 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let state = world.body(body).unwrap();
+        approx(state.angular_velocity()[1], 5.0, 0.05);
+        assert!(state.angular_velocity()[1] <= 5.0 + 0.05);
+        for _ in 0..60 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        approx(world.body(body).unwrap().angular_velocity()[1], 5.0, 0.05);
+
+        // Zero torque is a no-op.
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let mut desc = BodyDesc::sphere(0.5, 1.0);
+        desc.angular_velocity = [0.0, 3.0, 0.0];
+        let body = world.add_body(desc).unwrap();
+        add_raw_constraint(
+            &mut world,
+            body,
+            None,
+            ConstraintKind::AngularMotor {
+                axis: [0.0, 1.0, 0.0],
+                target_angular_velocity: 8.0,
+                max_torque: 0.0,
+            },
+        )
+        .unwrap();
+        for _ in 0..20 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        approx(world.body(body).unwrap().angular_velocity()[1], 3.0, 1.0e-6);
+
+        // Target zero brakes without reversing spin.
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let mut desc = BodyDesc::sphere(0.5, 1.0);
+        desc.angular_velocity = [0.0, 3.0, 0.0];
+        let body = world.add_body(desc).unwrap();
+        add_raw_constraint(
+            &mut world,
+            body,
+            None,
+            ConstraintKind::AngularMotor {
+                axis: [0.0, 1.0, 0.0],
+                target_angular_velocity: 0.0,
+                max_torque: 0.5,
+            },
+        )
+        .unwrap();
+        for _ in 0..60 {
+            world.step(1.0 / 60.0).unwrap();
+            let wy = world.body(body).unwrap().angular_velocity()[1];
+            assert!(wy >= -0.05, "braking motor reversed spin: {wy}");
+        }
+        approx(world.body(body).unwrap().angular_velocity()[1], 0.0, 0.05);
+
+        // Rotated body maps the local motor axis into world space correctly.
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let mut desc = BodyDesc::sphere(0.5, 1.0);
+        desc.orientation = quat_about_z(std::f32::consts::FRAC_PI_2);
+        let body = world.add_body(desc).unwrap();
+        add_raw_constraint(
+            &mut world,
+            body,
+            None,
+            ConstraintKind::AngularMotor {
+                axis: [1.0, 0.0, 0.0],
+                target_angular_velocity: 3.0,
+                max_torque: 1.0,
+            },
+        )
+        .unwrap();
+        for _ in 0..60 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let omega = world.body(body).unwrap().angular_velocity();
+        approx(omega[0], 0.0, 0.05);
+        approx(omega[1], 3.0, 0.05);
+        approx(omega[2], 0.0, 0.05);
+    }
+
+    #[test]
+    fn angular_motor_two_bodies_applies_opposite_moments_and_conserves_momentum() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let a = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        let b = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        add_raw_constraint(
+            &mut world,
+            a,
+            Some(b),
+            ConstraintKind::AngularMotor {
+                axis: [0.0, 1.0, 0.0],
+                target_angular_velocity: 4.0,
+                max_torque: 1.0,
+            },
+        )
+        .unwrap();
+        world.step(1.0 / 60.0).unwrap();
+        let wa_first = world.body(a).unwrap().angular_velocity()[1];
+        let wb_first = world.body(b).unwrap().angular_velocity()[1];
+        let relative_first = wa_first - wb_first;
+        // Both spheres have inertia 0.1 => max relative delta per step 0.3333.
+        assert!(
+            relative_first > 0.0 && relative_first <= 0.4,
+            "two-body motor exceeded impulse limit: {relative_first}"
+        );
+        for _ in 0..59 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let wa = world.body(a).unwrap().angular_velocity()[1];
+        let wb = world.body(b).unwrap().angular_velocity()[1];
+        approx(wa - wb, 4.0, 0.05);
+        approx(wa + wb, 0.0, 1.0e-3);
+        assert!(wa > 0.0 && wb < 0.0);
+    }
+
+    #[test]
+    fn angular_constraints_json_round_trip_and_reject_bad_documents() {
+        let mut world = PhysicsWorld::new(config_no_gravity()).unwrap();
+        let a = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        let b = world.add_body(BodyDesc::sphere(0.5, 1.0)).unwrap();
+        add_raw_constraint(
+            &mut world,
+            a,
+            Some(b),
+            ConstraintKind::AngularLimit {
+                axis_a: [1.0, 0.0, 0.0],
+                axis_b: [0.0, 1.0, 0.0],
+                min_angle: 0.25,
+                max_angle: 2.0,
+            },
+        )
+        .unwrap();
+        add_raw_constraint(
+            &mut world,
+            a,
+            None,
+            ConstraintKind::AngularMotor {
+                axis: [0.0, 0.0, 1.0],
+                target_angular_velocity: -1.5,
+                max_torque: 2.5,
+            },
+        )
+        .unwrap();
+        let json_text = world.to_json().unwrap();
+        let restored = PhysicsWorld::from_json(&json_text).unwrap();
+        assert_eq!(restored, world);
+        assert_eq!(restored.to_json().unwrap(), json_text);
+        let parsed = json::parse(&json_text).unwrap();
+        let constraints = parsed
+            .get("constraints")
+            .and_then(json::Value::as_array)
+            .unwrap();
+        assert_eq!(constraints.len(), 2);
+        assert_eq!(
+            constraints[0].get("kind").and_then(json::Value::as_str),
+            Some("angular_limit")
+        );
+        assert_eq!(
+            constraints[1].get("kind").and_then(json::Value::as_str),
+            Some("angular_motor")
+        );
+
+        let unknown_kind = json_text.replace("angular_limit", "angular_lock");
+        assert_eq!(
+            PhysicsWorld::from_json(&unknown_kind).unwrap_err(),
+            PhysicsError::InvalidField("constraint.kind")
+        );
+        let missing_field = rewrite_constraint_json(&json_text, 1, Some("max_torque"), None);
+        assert_eq!(
+            PhysicsWorld::from_json(&missing_field).unwrap_err(),
+            PhysicsError::MissingField("max_torque")
+        );
+        let zero_axis = rewrite_constraint_json(
+            &json_text,
+            1,
+            Some("axis"),
+            Some(json::parse("[0, 0, 0]").unwrap()),
+        );
+        assert!(matches!(
+            PhysicsWorld::from_json(&zero_axis).unwrap_err(),
+            PhysicsError::InvalidConstraint(_)
+        ));
+        let negative_torque = rewrite_constraint_json(
+            &json_text,
+            1,
+            Some("max_torque"),
+            Some(json::parse("-0.5").unwrap()),
+        );
+        assert!(matches!(
+            PhysicsWorld::from_json(&negative_torque).unwrap_err(),
+            PhysicsError::OutOfRange {
+                field: "max_torque",
+                ..
+            }
+        ));
+        let bad_limits = rewrite_constraint_json(
+            &json_text,
+            0,
+            Some("min_angle"),
+            Some(json::parse("2.5").unwrap()),
+        );
+        assert_eq!(
+            PhysicsWorld::from_json(&bad_limits).unwrap_err(),
+            PhysicsError::InvalidConstraint("min_angle must not exceed max_angle")
+        );
+    }
+
+    #[test]
+    fn angular_constraints_are_deterministic_and_stable_under_stress() {
+        let build = || -> PhysicsWorld {
+            let mut world = PhysicsWorld::new(WorldConfig {
+                gravity: [0.0, 0.0, 0.0],
+                fixed_dt: 1.0 / 30.0,
+                substeps: 4,
+                solver_iterations: 12,
+                ground_y: None,
+                contact_slop: 0.005,
+                restitution_threshold: 0.5,
+            })
+            .unwrap();
+            let anchor = world
+                .add_body(
+                    BodyDesc::sphere(0.5, 1.0)
+                        .with_motion(BodyMotion::Static)
+                        .with_position([0.0, 8.0, 0.0]),
+                )
+                .unwrap();
+            let mut bodies = Vec::new();
+            for index in 0..24 {
+                let mut desc = if index % 2 == 0 {
+                    BodyDesc::sphere(0.3, 1.0 + index as f32 * 0.05)
+                } else {
+                    BodyDesc::cuboid([0.2, 0.3, 0.25], 1.5 + index as f32 * 0.02)
+                };
+                desc.position = [index as f32 * 4.0 - 48.0, 8.0, (index % 3) as f32 * 3.0];
+                desc.angular_velocity = [
+                    (index as f32 - 12.0) * 4.0,
+                    ((index % 5) as f32 - 2.0) * 20.0,
+                    -(index as f32) * 3.0,
+                ];
+                let handle = world.add_body(desc).unwrap();
+                bodies.push(handle);
+            }
+            for (index, handle) in bodies.iter().enumerate() {
+                let kind = if index % 2 == 0 {
+                    ConstraintKind::AngularLimit {
+                        axis_a: [1.0, 0.0, 0.0],
+                        axis_b: [0.0, 1.0, 0.0],
+                        min_angle: 0.1,
+                        max_angle: 1.2,
+                    }
+                } else {
+                    ConstraintKind::AngularMotor {
+                        axis: [0.0, 0.0, 1.0],
+                        target_angular_velocity: (index as f32 - 10.0) * 15.0,
+                        max_torque: 50.0,
+                    }
+                };
+                add_raw_constraint(&mut world, *handle, None, kind).unwrap();
+            }
+            // Mix angular constraints with existing linear joints.
+            for (index, handle) in bodies.iter().take(8).enumerate() {
+                let kind = if index % 2 == 0 {
+                    ConstraintKind::Distance { rest_length: 6.0 }
+                } else {
+                    ConstraintKind::Hinge
+                };
+                add_raw_constraint(&mut world, anchor, Some(*handle), kind).unwrap();
+            }
+            world
+        };
+        let mut first = build();
+        let mut second = build();
+        for _ in 0..45 {
+            let report_a = first.step(0.25).unwrap();
+            let report_b = second.step(0.25).unwrap();
+            assert_eq!(report_a, report_b);
+            assert_eq!(report_a.constraints, 32);
+        }
+        assert_eq!(first, second);
+        assert_eq!(first.to_json().unwrap(), second.to_json().unwrap());
+        for (_, body) in first.bodies() {
+            assert!(v_is_finite(body.position()));
+            assert!(v_is_finite(body.linear_velocity()));
+            assert!(v_is_finite(body.angular_velocity()));
+            assert!(body.orientation().iter().all(|v| v.is_finite()));
+            let angular_speed = v_len(body.angular_velocity());
+            assert!(
+                angular_speed <= MAX_ANGULAR_VELOCITY + 1.0e-3,
+                "angular velocity escaped clamp: {angular_speed}"
+            );
+        }
     }
 }

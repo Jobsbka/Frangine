@@ -11,8 +11,11 @@
 //! as [`MidiError::LimitExceeded`]. All public APIs are deterministic; timeline
 //! preparation should happen outside real-time audio callbacks.
 
+use crate::audio::{AudioBuffer, AudioError, AudioSpec};
+use crate::audio_asset::{AudioAsset, AudioAssetError};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::path::Path;
 
 /// Maximum accepted SMF byte length.
 pub const MAX_MIDI_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -1340,6 +1343,937 @@ fn lower_bound_time(events: &[TimelineEvent], seconds: f64) -> usize {
     lo
 }
 
+/// Minimum sample rate accepted by the offline MIDI synthesizer (Hz).
+pub const MIN_SYNTH_SAMPLE_RATE: u32 = 8_000;
+/// Maximum sample rate accepted by the offline MIDI synthesizer (Hz).
+pub const MAX_SYNTH_SAMPLE_RATE: u32 = 96_000;
+/// Maximum channel count accepted by the offline MIDI synthesizer (1 = mono, 2 = stereo).
+pub const MAX_SYNTH_CHANNELS: u16 = 2;
+/// Maximum master gain accepted by the offline MIDI synthesizer.
+pub const MAX_SYNTH_MASTER_GAIN: f64 = 4.0;
+/// Maximum duration of one ADSR stage (attack, decay, or release) in seconds.
+pub const MAX_ENVELOPE_SECONDS: f64 = 10.0;
+/// Maximum absolute pitch bend range in semitones.
+pub const MAX_PITCH_BEND_RANGE_SEMITONES: f64 = 24.0;
+/// Maximum number of sequential loop passes accepted by the offline renderer.
+pub const MAX_RENDER_LOOP_COUNT: u32 = 64;
+/// Maximum number of simultaneous synthesizer voices.
+pub const MAX_SYNTH_VOICES: usize = 256;
+/// Maximum number of rendered notes across all loop passes.
+pub const MAX_RENDER_NOTES: usize = 500_000;
+/// Absolute render duration ceiling in seconds.
+pub const MAX_RENDER_DURATION_SECONDS: f64 = 600.0;
+/// Absolute render sample ceiling (interleaved `f32` samples).
+pub const MAX_RENDER_SAMPLES: usize = 96_000_000;
+
+/// Oscillator waveform used by the offline MIDI synthesizer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SynthWaveform {
+    /// Unit-amplitude sine wave (default).
+    #[default]
+    Sine,
+    /// Zero-mean triangle wave.
+    Triangle,
+    /// Zero-mean rising sawtooth wave.
+    Saw,
+    /// Zero-mean symmetric square wave.
+    Square,
+}
+
+/// Voice timbre and ADSR envelope parameters for offline MIDI rendering.
+///
+/// All waveforms are zero-mean over one period. The envelope is applied with
+/// linear segments: attack from 0 to 1, decay from 1 to `sustain_level`,
+/// sustain until note-off, then release from the current level to 0 over
+/// `release_seconds`. The first sample of every voice is exactly zero because
+/// the envelope starts at zero at note-on time.
+///
+/// `program_change` messages are ignored by the renderer (all channels use
+/// `waveform`). Pitch bend range is expressed in semitones and clamped to
+/// `[-pitch_bend_range_semitones, +pitch_bend_range_semitones]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SynthOptions {
+    /// Oscillator waveform shared by all channels.
+    pub waveform: SynthWaveform,
+    /// Attack time in seconds (`0..=MAX_ENVELOPE_SECONDS`).
+    pub attack_seconds: f64,
+    /// Decay time in seconds (`0..=MAX_ENVELOPE_SECONDS`).
+    pub decay_seconds: f64,
+    /// Sustain level in `0..=1`.
+    pub sustain_level: f64,
+    /// Release time in seconds (`0..=MAX_ENVELOPE_SECONDS`).
+    pub release_seconds: f64,
+    /// Pitch bend range in semitones (`0..=MAX_PITCH_BEND_RANGE_SEMITONES`).
+    pub pitch_bend_range_semitones: f64,
+}
+
+impl Default for SynthOptions {
+    fn default() -> Self {
+        Self {
+            waveform: SynthWaveform::Sine,
+            attack_seconds: 0.005,
+            decay_seconds: 0.05,
+            sustain_level: 0.8,
+            release_seconds: 0.05,
+            pitch_bend_range_semitones: 2.0,
+        }
+    }
+}
+
+/// Options for [`render_midi_to_pcm`].
+///
+/// `max_samples` limits the total number of interleaved `f32` samples in the
+/// produced [`PcmRender`]. `loop_count` is the total number of sequential
+/// passes (`1` renders the song once). `start_offset_seconds` prepends that
+/// amount of silence before the first pass. Every pass resets channel state
+/// (pitch bend, volume, pan) to defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiRenderOptions {
+    /// Output sample rate in hertz (`8000..=96000`).
+    pub sample_rate: u32,
+    /// Output channels: `1` (mono mix) or `2` (stereo constant-power pan).
+    pub channels: u16,
+    /// Master gain applied before soft clipping (`0..=4`).
+    pub master_gain: f64,
+    /// Maximum rendered duration in seconds (`> 0` and `<= 600`).
+    pub max_duration_seconds: f64,
+    /// Maximum number of interleaved `f32` output samples (`> 0`).
+    pub max_samples: usize,
+    /// Number of sequential passes (`1..=MAX_RENDER_LOOP_COUNT`).
+    pub loop_count: u32,
+    /// Silent lead-in before the first pass, in seconds.
+    pub start_offset_seconds: f64,
+    /// Voice timbre and envelope options.
+    pub synth: SynthOptions,
+}
+
+impl Default for MidiRenderOptions {
+    fn default() -> Self {
+        Self {
+            sample_rate: 44_100,
+            channels: 2,
+            master_gain: 1.0,
+            max_duration_seconds: 120.0,
+            max_samples: 12_000_000,
+            loop_count: 1,
+            start_offset_seconds: 0.0,
+            synth: SynthOptions::default(),
+        }
+    }
+}
+
+/// Errors produced by offline MIDI rendering and WAV export.
+#[derive(Debug)]
+pub enum MidiAudioError {
+    /// Underlying MIDI parsing/timeline error.
+    Midi(MidiError),
+    /// Underlying audio buffer error.
+    Audio(AudioError),
+    /// Underlying WAV audio asset error.
+    AudioAsset(AudioAssetError),
+    /// Sample rate is outside `8000..=96000`.
+    InvalidSampleRate,
+    /// Channel count is not `1` or `2`.
+    InvalidChannels,
+    /// Master gain is NaN, infinite, negative, or above 4.
+    InvalidGain,
+    /// Envelope parameters are NaN, infinite, or out of range.
+    InvalidEnvelope,
+    /// Pitch bend range is NaN, infinite, negative, or above 24 semitones.
+    InvalidPitchBendRange,
+    /// Loop count is zero or above `MAX_RENDER_LOOP_COUNT`.
+    InvalidLoop,
+    /// Start offset is NaN, infinite, negative, or above the absolute ceiling.
+    InvalidOffset,
+    /// A duration/sample limit option is invalid.
+    InvalidLimit,
+    /// The requested render exceeds duration, sample, note, or voice limits.
+    LimitExceeded,
+    /// A synthesized sample was not finite (defensive invariant check).
+    NonFiniteOutput,
+}
+
+impl fmt::Display for MidiAudioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Midi(error) => write!(f, "ошибка аудио MIDI: {error}"),
+            Self::Audio(error) => write!(f, "ошибка аудио MIDI: {error}"),
+            Self::AudioAsset(error) => write!(f, "ошибка аудио MIDI: {error}"),
+            Self::InvalidSampleRate => {
+                f.write_str("ошибка аудио MIDI: некорректная частота дискретизации")
+            }
+            Self::InvalidChannels => {
+                f.write_str("ошибка аудио MIDI: число каналов должно быть 1 или 2")
+            }
+            Self::InvalidGain => f.write_str("ошибка аудио MIDI: некорректное усиление мастера"),
+            Self::InvalidEnvelope => {
+                f.write_str("ошибка аудио MIDI: некорректные параметры огибающей ADSR")
+            }
+            Self::InvalidPitchBendRange => {
+                f.write_str("ошибка аудио MIDI: некорректный диапазон pitch bend")
+            }
+            Self::InvalidLoop => f.write_str("ошибка аудио MIDI: некорректное число повторов"),
+            Self::InvalidOffset => {
+                f.write_str("ошибка аудио MIDI: некорректное начальное смещение")
+            }
+            Self::InvalidLimit => f.write_str("ошибка аудио MIDI: некорректный лимит рендера"),
+            Self::LimitExceeded => {
+                f.write_str("ошибка аудио MIDI: превышен допустимый лимит рендера")
+            }
+            Self::NonFiniteOutput => {
+                f.write_str("ошибка аудио MIDI: результат синтеза не является конечным числом")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MidiAudioError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Midi(error) => Some(error),
+            Self::Audio(error) => Some(error),
+            Self::AudioAsset(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<MidiError> for MidiAudioError {
+    fn from(value: MidiError) -> Self {
+        Self::Midi(value)
+    }
+}
+
+impl From<AudioError> for MidiAudioError {
+    fn from(value: AudioError) -> Self {
+        Self::Audio(value)
+    }
+}
+
+impl From<AudioAssetError> for MidiAudioError {
+    fn from(value: AudioAssetError) -> Self {
+        Self::AudioAsset(value)
+    }
+}
+
+/// Deterministic interleaved PCM render produced by [`render_midi_to_pcm`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PcmRender {
+    /// Output sample rate in hertz.
+    pub sample_rate: u32,
+    /// Number of interleaved channels (1 or 2).
+    pub channels: u16,
+    /// Interleaved `f32` samples in `[-1.0, 1.0]`.
+    pub samples: Vec<f32>,
+    /// Rendered duration in seconds (`sample_count / (sample_rate * channels)`).
+    pub duration_seconds: f64,
+    /// Maximum absolute output sample after soft clipping.
+    pub max_peak: f32,
+    /// Number of notes rendered, including all loop passes.
+    pub note_count: usize,
+}
+
+impl PcmRender {
+    /// Return the number of interleaved frames (`samples.len() / channels`).
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        if self.channels == 0 {
+            0
+        } else {
+            self.samples.len() / usize::from(self.channels)
+        }
+    }
+
+    /// Convert the render into an [`AudioAsset`] backed by an [`AudioBuffer`].
+    ///
+    /// The buffer uses `block_size = 512` and IEEE float32 samples. Samples
+    /// must be divisible by the channel count and all samples must be finite.
+    pub fn to_audio_asset(&self) -> Result<AudioAsset, MidiAudioError> {
+        if self.channels == 0 || self.channels > MAX_SYNTH_CHANNELS {
+            return Err(MidiAudioError::InvalidChannels);
+        }
+        let channels = usize::from(self.channels);
+        if self.samples.len() % channels != 0 {
+            return Err(MidiAudioError::InvalidChannels);
+        }
+        let frames = self.samples.len() / channels;
+        let spec = AudioSpec {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            block_size: 512,
+        }
+        .validate()?;
+        let mut buffer = AudioBuffer::new(spec, frames)?;
+        buffer.samples_mut().copy_from_slice(&self.samples);
+        buffer.validate_finite()?;
+        Ok(AudioAsset::new(buffer))
+    }
+
+    /// Encode the render as a 32-bit IEEE float RIFF/WAVE byte vector.
+    ///
+    /// The output round-trips through [`AudioAsset::decode_wav`].
+    pub fn to_wav_bytes(&self) -> Result<Vec<u8>, MidiAudioError> {
+        let asset = self.to_audio_asset()?;
+        Ok(asset.encode_wav()?)
+    }
+
+    /// Write the render as a WAV file using [`AudioAsset::save_wav`].
+    pub fn write_wav(&self, path: impl AsRef<Path>) -> Result<(), MidiAudioError> {
+        let asset = self.to_audio_asset()?;
+        asset.save_wav(path)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChannelState {
+    volume: f64,
+    pitch_factor: f64,
+    pan_left: f64,
+    pan_right: f64,
+}
+
+const CENTER_PAN_GAIN: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+impl ChannelState {
+    const fn new() -> Self {
+        Self {
+            volume: 1.0,
+            pitch_factor: 1.0,
+            pan_left: CENTER_PAN_GAIN,
+            pan_right: CENTER_PAN_GAIN,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RenderNote {
+    start_frame: usize,
+    gate_seconds: f64,
+    span_frames: usize,
+    base_freq: f64,
+    velocity_gain: f64,
+    channel: u8,
+}
+
+#[derive(Clone, Copy)]
+enum ControlKind {
+    Reset,
+    Volume(u8),
+    Pan(u8),
+    PitchBend(u16),
+}
+
+#[derive(Clone, Copy)]
+struct ControlEvent {
+    frame: usize,
+    channel: u8,
+    kind: ControlKind,
+}
+
+struct Voice {
+    channel: u8,
+    phase: f64,
+    start_frame: usize,
+    gate_seconds: f64,
+    span_frames: usize,
+    release_level: f64,
+    base_freq: f64,
+    velocity_gain: f64,
+}
+
+fn validate_render_options(options: &MidiRenderOptions) -> Result<(), MidiAudioError> {
+    if !(MIN_SYNTH_SAMPLE_RATE..=MAX_SYNTH_SAMPLE_RATE).contains(&options.sample_rate) {
+        return Err(MidiAudioError::InvalidSampleRate);
+    }
+    if options.channels == 0 || options.channels > MAX_SYNTH_CHANNELS {
+        return Err(MidiAudioError::InvalidChannels);
+    }
+    if !options.master_gain.is_finite()
+        || options.master_gain < 0.0
+        || options.master_gain > MAX_SYNTH_MASTER_GAIN
+    {
+        return Err(MidiAudioError::InvalidGain);
+    }
+    let synth = &options.synth;
+    let envelope_stage_valid =
+        |seconds: f64| seconds.is_finite() && (0.0..=MAX_ENVELOPE_SECONDS).contains(&seconds);
+    if !envelope_stage_valid(synth.attack_seconds)
+        || !envelope_stage_valid(synth.decay_seconds)
+        || !envelope_stage_valid(synth.release_seconds)
+        || !synth.sustain_level.is_finite()
+        || !(0.0..=1.0).contains(&synth.sustain_level)
+    {
+        return Err(MidiAudioError::InvalidEnvelope);
+    }
+    if !synth.pitch_bend_range_semitones.is_finite()
+        || synth.pitch_bend_range_semitones < 0.0
+        || synth.pitch_bend_range_semitones > MAX_PITCH_BEND_RANGE_SEMITONES
+    {
+        return Err(MidiAudioError::InvalidPitchBendRange);
+    }
+    if options.loop_count == 0 || options.loop_count > MAX_RENDER_LOOP_COUNT {
+        return Err(MidiAudioError::InvalidLoop);
+    }
+    if !options.start_offset_seconds.is_finite()
+        || options.start_offset_seconds < 0.0
+        || options.start_offset_seconds > MAX_RENDER_DURATION_SECONDS
+    {
+        return Err(MidiAudioError::InvalidOffset);
+    }
+    if !options.max_duration_seconds.is_finite()
+        || options.max_duration_seconds <= 0.0
+        || options.max_duration_seconds > MAX_RENDER_DURATION_SECONDS
+    {
+        return Err(MidiAudioError::InvalidLimit);
+    }
+    if options.max_samples == 0 || options.max_samples > MAX_RENDER_SAMPLES {
+        return Err(MidiAudioError::InvalidLimit);
+    }
+    Ok(())
+}
+
+fn seconds_to_frame(seconds: f64, sample_rate: u32) -> Result<usize, MidiAudioError> {
+    let frames = (seconds * f64::from(sample_rate)).round();
+    if !frames.is_finite() || frames < 0.0 || frames > usize::MAX as f64 {
+        return Err(MidiAudioError::LimitExceeded);
+    }
+    Ok(frames as usize)
+}
+
+fn waveform_sample(waveform: SynthWaveform, phase: f64) -> f64 {
+    match waveform {
+        SynthWaveform::Sine => (std::f64::consts::TAU * phase).sin(),
+        SynthWaveform::Triangle => {
+            if phase < 0.25 {
+                4.0 * phase
+            } else if phase < 0.75 {
+                2.0 - 4.0 * phase
+            } else {
+                4.0 * phase - 4.0
+            }
+        }
+        SynthWaveform::Saw => 2.0 * phase - 1.0,
+        SynthWaveform::Square => {
+            if phase < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+    }
+}
+
+fn gate_envelope_level(elapsed: f64, synth: &SynthOptions) -> f64 {
+    if elapsed <= 0.0 {
+        return 0.0;
+    }
+    let attack = synth.attack_seconds;
+    let decay = synth.decay_seconds;
+    let sustain = synth.sustain_level;
+    let level = if attack > 0.0 && elapsed < attack {
+        elapsed / attack
+    } else if decay > 0.0 && elapsed < attack + decay {
+        let decay_pos = (elapsed - attack) / decay;
+        1.0 - (1.0 - sustain) * decay_pos
+    } else {
+        sustain
+    };
+    level.clamp(0.0, 1.0)
+}
+
+fn apply_control(
+    states: &mut [ChannelState; 16],
+    event: ControlEvent,
+    pitch_bend_range_semitones: f64,
+) {
+    match event.kind {
+        ControlKind::Reset => {
+            for state in states.iter_mut() {
+                *state = ChannelState::new();
+            }
+        }
+        ControlKind::Volume(value) => {
+            let state = &mut states[usize::from(event.channel & 0x0F)];
+            state.volume = f64::from(value) / 127.0;
+        }
+        ControlKind::Pan(value) => {
+            let state = &mut states[usize::from(event.channel & 0x0F)];
+            let pan = ((f64::from(value) - 64.0) / 63.0).clamp(-1.0, 1.0);
+            let angle = (pan + 1.0) * (std::f64::consts::PI / 4.0);
+            state.pan_left = angle.cos();
+            state.pan_right = angle.sin();
+        }
+        ControlKind::PitchBend(value) => {
+            let state = &mut states[usize::from(event.channel & 0x0F)];
+            let raw = f64::from(value);
+            let center = f64::from(PITCH_BEND_CENTER);
+            let normalized = if raw >= center {
+                (raw - center) / f64::from(PITCH_BEND_MAX - PITCH_BEND_CENTER)
+            } else {
+                (raw - center) / center
+            }
+            .clamp(-1.0, 1.0);
+            state.pitch_factor = 2.0_f64.powf(normalized * pitch_bend_range_semitones / 12.0);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BaseNote {
+    start_seconds: f64,
+    gate_seconds: f64,
+    base_freq: f64,
+    velocity_gain: f64,
+    channel: u8,
+}
+
+fn build_base_notes(
+    file: &MidiFile,
+    tempo_map: &TempoMap,
+) -> Result<(Vec<BaseNote>, f64, bool), MidiAudioError> {
+    let raw_notes = file.to_note_events()?;
+    let mut base_notes = Vec::with_capacity(raw_notes.len());
+    let mut max_note_end = 0.0_f64;
+    let mut has_sounding_notes = false;
+    for note in raw_notes {
+        let start_seconds = tempo_map.ticks_to_seconds(note.start_tick)?;
+        let end_tick = note
+            .start_tick
+            .checked_add(note.duration_ticks)
+            .ok_or(MidiAudioError::LimitExceeded)?;
+        let end_seconds = tempo_map.ticks_to_seconds(end_tick)?;
+        if !start_seconds.is_finite()
+            || !end_seconds.is_finite()
+            || start_seconds < 0.0
+            || end_seconds < start_seconds
+        {
+            return Err(MidiAudioError::LimitExceeded);
+        }
+        let gate_seconds = end_seconds - start_seconds;
+        let key = note.key.min(127);
+        let velocity = note.velocity.min(127);
+        let base_freq = 440.0 * 2.0_f64.powf((f64::from(key) - 69.0) / 12.0);
+        let velocity_gain = f64::from(velocity) / 127.0;
+        let channel = note.channel.min(15);
+        if !base_freq.is_finite() || !velocity_gain.is_finite() {
+            return Err(MidiAudioError::NonFiniteOutput);
+        }
+        if gate_seconds > 0.0 {
+            has_sounding_notes = true;
+            let note_end = start_seconds + gate_seconds;
+            if !note_end.is_finite() || note_end < 0.0 {
+                return Err(MidiAudioError::LimitExceeded);
+            }
+            if note_end > max_note_end {
+                max_note_end = note_end;
+            }
+        }
+        base_notes.push(BaseNote {
+            start_seconds,
+            gate_seconds,
+            base_freq,
+            velocity_gain,
+            channel,
+        });
+    }
+    Ok((base_notes, max_note_end, has_sounding_notes))
+}
+
+fn collect_pass_controls(
+    timeline: &MidiTimeline,
+    pass_start: f64,
+    pass_frame: usize,
+    sample_rate: u32,
+    controls: &mut Vec<ControlEvent>,
+) -> Result<(), MidiAudioError> {
+    controls.push(ControlEvent {
+        frame: pass_frame,
+        channel: 0,
+        kind: ControlKind::Reset,
+    });
+    for event in timeline.events() {
+        let MidiEventKind::Channel(message) = &event.kind else {
+            continue;
+        };
+        let (channel, kind) = match *message {
+            MidiMessage::PitchBend { channel, value } => {
+                (channel & 0x0F, ControlKind::PitchBend(value))
+            }
+            MidiMessage::ControlChange {
+                channel,
+                controller: 7,
+                value,
+            } => (channel & 0x0F, ControlKind::Volume(value)),
+            MidiMessage::ControlChange {
+                channel,
+                controller: 10,
+                value,
+            } => (channel & 0x0F, ControlKind::Pan(value)),
+            _ => continue,
+        };
+        let event_time = pass_start + event.time_seconds;
+        if !event_time.is_finite() {
+            return Err(MidiAudioError::LimitExceeded);
+        }
+        let frame = seconds_to_frame(event_time, sample_rate)?;
+        controls.push(ControlEvent {
+            frame,
+            channel,
+            kind,
+        });
+    }
+    Ok(())
+}
+
+fn build_render_schedule(
+    timeline: &MidiTimeline,
+    base_notes: &[BaseNote],
+    options: &MidiRenderOptions,
+    pass_duration: f64,
+) -> Result<(Vec<RenderNote>, Vec<ControlEvent>), MidiAudioError> {
+    let synth = options.synth;
+    let sample_rate = options.sample_rate;
+    let loop_count = options.loop_count;
+    let total_notes = base_notes
+        .len()
+        .checked_mul(loop_count as usize)
+        .ok_or(MidiAudioError::LimitExceeded)?;
+    if total_notes > MAX_RENDER_NOTES {
+        return Err(MidiAudioError::LimitExceeded);
+    }
+    let mut notes: Vec<RenderNote> = Vec::with_capacity(total_notes);
+    let mut controls: Vec<ControlEvent> = Vec::new();
+    let mut pass_start = options.start_offset_seconds;
+    for _ in 0..loop_count {
+        let pass_frame = seconds_to_frame(pass_start, sample_rate)?;
+        collect_pass_controls(timeline, pass_start, pass_frame, sample_rate, &mut controls)?;
+        for base in base_notes {
+            let start_time = pass_start + base.start_seconds;
+            if !start_time.is_finite() {
+                return Err(MidiAudioError::LimitExceeded);
+            }
+            let start_frame = seconds_to_frame(start_time, sample_rate)?;
+            let total_span = base.gate_seconds + synth.release_seconds;
+            let span_float = (total_span * f64::from(sample_rate)).ceil();
+            if !span_float.is_finite() || span_float < 0.0 || span_float > usize::MAX as f64 {
+                return Err(MidiAudioError::LimitExceeded);
+            }
+            notes.push(RenderNote {
+                start_frame,
+                gate_seconds: base.gate_seconds,
+                span_frames: span_float as usize,
+                base_freq: base.base_freq,
+                velocity_gain: base.velocity_gain,
+                channel: base.channel,
+            });
+        }
+        pass_start += pass_duration;
+        if !pass_start.is_finite() {
+            return Err(MidiAudioError::LimitExceeded);
+        }
+    }
+    Ok((notes, controls))
+}
+
+fn validate_voice_limit(notes: &[RenderNote], frames: usize) -> Result<(), MidiAudioError> {
+    let mut sweep: Vec<(usize, i8)> = Vec::with_capacity(notes.len().saturating_mul(2));
+    for note in notes {
+        if note.gate_seconds <= 0.0 || note.span_frames == 0 || note.start_frame >= frames {
+            continue;
+        }
+        let end_frame = note
+            .start_frame
+            .checked_add(note.span_frames)
+            .ok_or(MidiAudioError::LimitExceeded)?;
+        sweep.push((note.start_frame, 1));
+        sweep.push((end_frame, -1));
+    }
+    sweep.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    let mut active = 0_i32;
+    for (_, delta) in sweep {
+        active += i32::from(delta);
+        if active > MAX_SYNTH_VOICES as i32 {
+            return Err(MidiAudioError::LimitExceeded);
+        }
+    }
+    Ok(())
+}
+
+fn apply_due_controls(
+    frame: usize,
+    control_index: &mut usize,
+    controls: &[ControlEvent],
+    states: &mut [ChannelState; 16],
+    synth: &SynthOptions,
+) {
+    while *control_index < controls.len() && controls[*control_index].frame <= frame {
+        apply_control(
+            states,
+            controls[*control_index],
+            synth.pitch_bend_range_semitones,
+        );
+        *control_index += 1;
+    }
+}
+
+fn spawn_due_notes(
+    frame: usize,
+    note_index: &mut usize,
+    notes: &[RenderNote],
+    voices: &mut Vec<Voice>,
+    synth: &SynthOptions,
+) -> Result<(), MidiAudioError> {
+    while *note_index < notes.len() && notes[*note_index].start_frame <= frame {
+        let note = notes[*note_index];
+        *note_index += 1;
+        if note.gate_seconds <= 0.0 || note.span_frames == 0 {
+            continue;
+        }
+        if voices.len() >= MAX_SYNTH_VOICES {
+            return Err(MidiAudioError::LimitExceeded);
+        }
+        voices.push(Voice {
+            channel: note.channel,
+            phase: 0.0,
+            start_frame: note.start_frame,
+            gate_seconds: note.gate_seconds,
+            span_frames: note.span_frames,
+            release_level: gate_envelope_level(note.gate_seconds, synth),
+            base_freq: note.base_freq,
+            velocity_gain: note.velocity_gain,
+        });
+    }
+    Ok(())
+}
+
+fn mix_voices(
+    frame: usize,
+    voices: &mut Vec<Voice>,
+    channel_states: &[ChannelState; 16],
+    synth: &SynthOptions,
+    inv_sample_rate: f64,
+    max_frequency: f64,
+    stereo: bool,
+) -> (f64, f64) {
+    let mut mono_sum = 0.0_f64;
+    let mut left = 0.0_f64;
+    let mut right = 0.0_f64;
+    let mut voice_index = 0_usize;
+    while voice_index < voices.len() {
+        let mut done = false;
+        {
+            let voice = &mut voices[voice_index];
+            let local_frame = frame - voice.start_frame;
+            if local_frame >= voice.span_frames {
+                done = true;
+            } else {
+                let elapsed = local_frame as f64 * inv_sample_rate;
+                let gate = voice.gate_seconds;
+                let envelope = if elapsed < gate {
+                    gate_envelope_level(elapsed, synth)
+                } else {
+                    let release_pos = elapsed - gate;
+                    if synth.release_seconds > 0.0 && release_pos < synth.release_seconds {
+                        voice.release_level * (1.0 - release_pos / synth.release_seconds)
+                    } else {
+                        0.0
+                    }
+                };
+                let state = channel_states[usize::from(voice.channel & 0x0F)];
+                let frequency = (voice.base_freq * state.pitch_factor).min(max_frequency);
+                let wave = waveform_sample(synth.waveform, voice.phase);
+                voice.phase += frequency * inv_sample_rate;
+                voice.phase -= voice.phase.floor();
+                if !voice.phase.is_finite() {
+                    voice.phase = 0.0;
+                }
+                let sample = wave * envelope.max(0.0) * voice.velocity_gain * state.volume;
+                if stereo {
+                    left += sample * state.pan_left;
+                    right += sample * state.pan_right;
+                } else {
+                    mono_sum += sample;
+                }
+            }
+        }
+        if done {
+            voices.swap_remove(voice_index);
+        } else {
+            voice_index += 1;
+        }
+    }
+    if stereo {
+        (left, right)
+    } else {
+        (mono_sum, 0.0)
+    }
+}
+
+fn render_samples(
+    frames: usize,
+    notes: &[RenderNote],
+    controls: &[ControlEvent],
+    options: &MidiRenderOptions,
+) -> Result<(Vec<f32>, f64), MidiAudioError> {
+    let channels_usize = usize::from(options.channels);
+    let total_samples = frames
+        .checked_mul(channels_usize)
+        .ok_or(MidiAudioError::LimitExceeded)?;
+    let mut samples = vec![0.0_f32; total_samples];
+    let synth = options.synth;
+    let stereo = options.channels == 2;
+    let inv_sample_rate = 1.0 / f64::from(options.sample_rate);
+    let max_frequency = f64::from(options.sample_rate) * 0.49;
+    let mut channel_states = [ChannelState::new(); 16];
+    let mut voices: Vec<Voice> = Vec::with_capacity(MAX_SYNTH_VOICES);
+    let mut control_index = 0_usize;
+    let mut note_index = 0_usize;
+    let mut max_peak = 0.0_f64;
+    for frame in 0..frames {
+        apply_due_controls(
+            frame,
+            &mut control_index,
+            controls,
+            &mut channel_states,
+            &synth,
+        );
+        spawn_due_notes(frame, &mut note_index, notes, &mut voices, &synth)?;
+        let (first, second) = mix_voices(
+            frame,
+            &mut voices,
+            &channel_states,
+            &synth,
+            inv_sample_rate,
+            max_frequency,
+            stereo,
+        );
+        let (out_left, out_right) = if stereo {
+            (
+                (first * options.master_gain).tanh(),
+                (second * options.master_gain).tanh(),
+            )
+        } else {
+            ((first * options.master_gain).tanh(), 0.0_f64)
+        };
+        if !out_left.is_finite() || !out_right.is_finite() {
+            return Err(MidiAudioError::NonFiniteOutput);
+        }
+        let sample_index = frame * channels_usize;
+        let left_f32 = out_left as f32;
+        let right_f32 = out_right as f32;
+        if !left_f32.is_finite() || !right_f32.is_finite() {
+            return Err(MidiAudioError::NonFiniteOutput);
+        }
+        samples[sample_index] = left_f32;
+        if stereo {
+            samples[sample_index + 1] = right_f32;
+        }
+        let peak = out_left
+            .abs()
+            .max(if stereo { out_right.abs() } else { 0.0 });
+        if peak > max_peak {
+            max_peak = peak;
+        }
+    }
+    Ok((samples, max_peak))
+}
+
+/// Render a parsed MIDI file into deterministic interleaved PCM.
+///
+/// The synthesizer is polyphonic and uses the existing [`MidiTimeline`],
+/// [`TempoMap`], and [`MidiFile::to_note_events`] note-pair model. Supported
+/// channel messages:
+/// - `NoteOn`/`NoteOff` produce voices (velocity is mapped linearly to
+///   amplitude `velocity / 127`; key number maps to `440 * 2^((key - 69)/12)` Hz).
+/// - `PitchBend` shifts all voices on that channel by the normalized 14-bit
+///   value times `synth.pitch_bend_range_semitones` (clamped to `[-1, 1]`).
+/// - `ControlChange` 7 scales channel volume linearly (`value / 127`).
+/// - `ControlChange` 10 pans the channel for stereo (`64` is center,
+///   constant-power pan law); pan is ignored for mono output.
+/// - `ProgramChange`, pressure messages, other controllers, and `SysEx` are
+///   ignored.
+///
+/// Each voice mixes into the sum without per-voice normalization; the sum is
+/// multiplied by `master_gain` and soft-clipped with `tanh` into `[-1, 1]`.
+/// Oscillator frequencies are clamped to `0.49 * sample_rate` to stay below
+/// Nyquist. The first sample of every note is exactly zero (the envelope starts
+/// at zero). A file with no sounding notes renders valid silence whose length
+/// follows the timeline (or zero frames when the timeline is empty). The
+/// rendered length is `start_offset_seconds + loop_count * pass_duration`,
+/// where `pass_duration` is the timeline duration extended by the release tail
+/// of the last sounding note when it ends after the timeline.
+///
+/// All limits are checked before allocating the output buffer. Exceeding
+/// `max_duration_seconds`, `max_samples`, [`MAX_SYNTH_VOICES`],
+/// [`MAX_RENDER_NOTES`], or the absolute sample ceiling returns
+/// [`MidiAudioError::LimitExceeded`].
+pub fn render_midi_to_pcm(
+    file: &MidiFile,
+    options: &MidiRenderOptions,
+) -> Result<PcmRender, MidiAudioError> {
+    validate_render_options(options)?;
+    let timeline = MidiTimeline::from_file(file)?;
+    let tempo_map = timeline.tempo_map();
+    let (base_notes, max_note_end, has_sounding_notes) = build_base_notes(file, tempo_map)?;
+    let mut pass_duration = timeline.duration_seconds();
+    if !pass_duration.is_finite() || pass_duration < 0.0 {
+        return Err(MidiAudioError::LimitExceeded);
+    }
+    if has_sounding_notes {
+        let last_note_end = max_note_end + options.synth.release_seconds;
+        if !last_note_end.is_finite() || last_note_end < 0.0 {
+            return Err(MidiAudioError::LimitExceeded);
+        }
+        if last_note_end > pass_duration {
+            pass_duration = last_note_end;
+        }
+    }
+    let total_duration =
+        options.start_offset_seconds + pass_duration * f64::from(options.loop_count);
+    if !total_duration.is_finite()
+        || total_duration < 0.0
+        || total_duration > options.max_duration_seconds
+        || total_duration > MAX_RENDER_DURATION_SECONDS
+    {
+        return Err(MidiAudioError::LimitExceeded);
+    }
+    let frames_float = (total_duration * f64::from(options.sample_rate)).ceil();
+    if !frames_float.is_finite() || frames_float < 0.0 || frames_float > usize::MAX as f64 {
+        return Err(MidiAudioError::LimitExceeded);
+    }
+    let frames = frames_float as usize;
+    let total_samples = frames
+        .checked_mul(usize::from(options.channels))
+        .ok_or(MidiAudioError::LimitExceeded)?;
+    if frames > crate::audio::MAX_BUFFER_FRAMES
+        || total_samples > crate::audio::MAX_BUFFER_SAMPLES
+        || total_samples > options.max_samples
+    {
+        return Err(MidiAudioError::LimitExceeded);
+    }
+    let (mut notes, mut controls) =
+        build_render_schedule(&timeline, &base_notes, options, pass_duration)?;
+    let total_notes = notes.len();
+    validate_voice_limit(&notes, frames)?;
+    notes.sort_by_key(|note| note.start_frame);
+    controls.sort_by_key(|event| event.frame);
+    let (samples, max_peak) = render_samples(frames, &notes, &controls, options)?;
+    let duration_seconds = if frames == 0 {
+        0.0
+    } else {
+        frames as f64 / f64::from(options.sample_rate)
+    };
+    Ok(PcmRender {
+        sample_rate: options.sample_rate,
+        channels: options.channels,
+        samples,
+        duration_seconds,
+        max_peak: max_peak as f32,
+        note_count: total_notes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2357,6 +3291,633 @@ mod tests {
         );
         assert!(sequencer.position_seconds() == 0.0);
         assert_eq!(sequencer.advance_seconds(0.0005)?.len(), 1);
+        Ok(())
+    }
+
+    fn render_single_note_file(
+        division: u16,
+        ticks: u32,
+        key: u8,
+        velocity: u8,
+    ) -> Result<MidiFile, MidiError> {
+        let mut body = Vec::new();
+        push_event(&mut body, 0, &[0x90, key, velocity]);
+        push_event(&mut body, ticks, &[0x80, key, 0]);
+        push_eot(&mut body, 0);
+        MidiFile::parse(&single_track_file(division, &body))
+    }
+
+    fn mono_render_options() -> MidiRenderOptions {
+        MidiRenderOptions {
+            sample_rate: 44_100,
+            channels: 1,
+            master_gain: 1.0,
+            max_duration_seconds: 30.0,
+            max_samples: 4_000_000,
+            synth: SynthOptions {
+                attack_seconds: 0.01,
+                decay_seconds: 0.05,
+                sustain_level: 0.8,
+                release_seconds: 0.02,
+                ..SynthOptions::default()
+            },
+            ..MidiRenderOptions::default()
+        }
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = samples
+            .iter()
+            .map(|sample| f64::from(*sample) * f64::from(*sample))
+            .sum();
+        (sum / samples.len() as f64).sqrt() as f32
+    }
+
+    fn estimate_frequency(
+        samples: &[f32],
+        sample_rate: u32,
+        start_seconds: f64,
+        end_seconds: f64,
+    ) -> f64 {
+        let start = (start_seconds * f64::from(sample_rate)) as usize;
+        let end = ((end_seconds * f64::from(sample_rate)) as usize).min(samples.len());
+        if start >= end || end - start < 2 {
+            return 0.0;
+        }
+        let mut crossings = 0_usize;
+        let mut previous = samples[start];
+        for sample in &samples[start + 1..end] {
+            if previous <= 0.0 && *sample > 0.0 {
+                crossings += 1;
+            }
+            previous = *sample;
+        }
+        let window = (end - start) as f64 / f64::from(sample_rate);
+        if window > 0.0 {
+            crossings as f64 / window
+        } else {
+            0.0
+        }
+    }
+
+    fn tempo_bytes(micros_per_quarter: u32) -> [u8; 3] {
+        [
+            ((micros_per_quarter >> 16) & 0xFF) as u8,
+            ((micros_per_quarter >> 8) & 0xFF) as u8,
+            (micros_per_quarter & 0xFF) as u8,
+        ]
+    }
+
+    fn audio_error_tag(error: &MidiAudioError) -> &'static str {
+        match error {
+            MidiAudioError::Midi(_) => "midi",
+            MidiAudioError::Audio(_) => "audio",
+            MidiAudioError::AudioAsset(_) => "asset",
+            MidiAudioError::InvalidSampleRate => "sample_rate",
+            MidiAudioError::InvalidChannels => "channels",
+            MidiAudioError::InvalidGain => "gain",
+            MidiAudioError::InvalidEnvelope => "envelope",
+            MidiAudioError::InvalidPitchBendRange => "pitch_bend_range",
+            MidiAudioError::InvalidLoop => "loop",
+            MidiAudioError::InvalidOffset => "offset",
+            MidiAudioError::InvalidLimit => "limit_option",
+            MidiAudioError::LimitExceeded => "limit",
+            MidiAudioError::NonFiniteOutput => "non_finite",
+        }
+    }
+
+    #[test]
+    fn midi_audio_error_display_is_russian_and_converts_midi_error() {
+        let variants = [
+            MidiAudioError::Midi(MidiError::InvalidData),
+            MidiAudioError::Audio(AudioError::InvalidSampleRate),
+            MidiAudioError::AudioAsset(AudioAssetError::InvalidFormat),
+            MidiAudioError::InvalidSampleRate,
+            MidiAudioError::InvalidChannels,
+            MidiAudioError::InvalidGain,
+            MidiAudioError::InvalidEnvelope,
+            MidiAudioError::InvalidPitchBendRange,
+            MidiAudioError::InvalidLoop,
+            MidiAudioError::InvalidOffset,
+            MidiAudioError::InvalidLimit,
+            MidiAudioError::LimitExceeded,
+            MidiAudioError::NonFiniteOutput,
+        ];
+        for variant in variants {
+            let text = variant.to_string();
+            assert!(text.starts_with("ошибка аудио MIDI:"));
+            assert!(text
+                .chars()
+                .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+        }
+        let converted: MidiAudioError = MidiError::InvalidTime.into();
+        assert!(matches!(
+            converted,
+            MidiAudioError::Midi(MidiError::InvalidTime)
+        ));
+    }
+
+    #[test]
+    fn render_a4_produces_440hz_and_release_tail() -> Result<(), MidiAudioError> {
+        let file = render_single_note_file(480, 480, 69, 100)?;
+        let options = mono_render_options();
+        let render = render_midi_to_pcm(&file, &options)?;
+        assert_eq!(render.sample_rate, 44_100);
+        assert_eq!(render.channels, 1);
+        assert_eq!(render.note_count, 1);
+        assert_eq!(render.frame_count(), render.samples.len());
+        assert!((render.duration_seconds - 0.52).abs() < 0.002);
+        assert!(render.max_peak > 0.2 && render.max_peak <= 1.0);
+        assert!(render.samples.iter().all(|sample| sample.is_finite()));
+        assert_eq!(render.samples[0], 0.0);
+        let frequency = estimate_frequency(&render.samples, render.sample_rate, 0.08, 0.45);
+        assert!(
+            (frequency - 440.0).abs() < 5.0,
+            "expected 440 Hz, got {frequency}"
+        );
+        let last_sample_abs = render.samples.last().map_or(1.0, |sample| sample.abs());
+        assert!(last_sample_abs < 0.005, "last sample {last_sample_abs}");
+        Ok(())
+    }
+
+    #[test]
+    fn render_chord_sums_polyphonic_energy() -> Result<(), MidiAudioError> {
+        let single = render_single_note_file(480, 480, 69, 100)?;
+        let mut body = Vec::new();
+        push_event(&mut body, 0, &[0x90, 69, 100]);
+        push_event(&mut body, 0, &[0x90, 73, 100]);
+        push_event(&mut body, 480, &[0x80, 69, 0]);
+        push_event(&mut body, 0, &[0x80, 73, 0]);
+        push_eot(&mut body, 0);
+        let chord = MidiFile::parse(&single_track_file(480, &body))?;
+        let mut options = mono_render_options();
+        options.master_gain = 0.4;
+        let single_render = render_midi_to_pcm(&single, &options)?;
+        let chord_render = render_midi_to_pcm(&chord, &options)?;
+        assert_eq!(single_render.note_count, 1);
+        assert_eq!(chord_render.note_count, 2);
+        assert_eq!(chord_render.frame_count(), single_render.frame_count());
+        let single_rms = rms(&single_render.samples);
+        let chord_rms = rms(&chord_render.samples);
+        assert!(single_rms > 0.01);
+        assert!(
+            chord_rms > single_rms * 1.2,
+            "chord_rms={chord_rms} single_rms={single_rms}"
+        );
+        assert!(chord_render.max_peak <= 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn velocity_scales_amplitude() -> Result<(), MidiAudioError> {
+        let loud = render_single_note_file(480, 480, 69, 127)?;
+        let quiet = render_single_note_file(480, 480, 69, 64)?;
+        let mut options = mono_render_options();
+        options.master_gain = 0.25;
+        let loud_render = render_midi_to_pcm(&loud, &options)?;
+        let quiet_render = render_midi_to_pcm(&quiet, &options)?;
+        let loud_rms = rms(&loud_render.samples);
+        let quiet_rms = rms(&quiet_render.samples);
+        assert!(loud_rms > 0.05);
+        assert!(quiet_render.max_peak < loud_render.max_peak);
+        let ratio = quiet_rms / loud_rms;
+        assert!(
+            (0.3..0.7).contains(&ratio),
+            "velocity ratio should be near 64/127, got {ratio}"
+        );
+        Ok(())
+    }
+
+    fn pitch_bend_file(value: u16) -> Result<MidiFile, MidiError> {
+        let lsb = (value & 0x7F) as u8;
+        let msb = ((value >> 7) & 0x7F) as u8;
+        let mut body = Vec::new();
+        push_event(&mut body, 0, &[0xE0, lsb, msb]);
+        push_event(&mut body, 0, &[0x90, 69, 100]);
+        push_event(&mut body, 480, &[0x80, 69, 0]);
+        push_eot(&mut body, 0);
+        MidiFile::parse(&single_track_file(480, &body))
+    }
+
+    #[test]
+    fn pitch_bend_changes_frequency_with_clamped_range() -> Result<(), MidiAudioError> {
+        let up_file = pitch_bend_file(PITCH_BEND_MAX)?;
+        let down_file = pitch_bend_file(0)?;
+        let options = mono_render_options();
+        let up = render_midi_to_pcm(&up_file, &options)?;
+        let down = render_midi_to_pcm(&down_file, &options)?;
+        let up_freq = estimate_frequency(&up.samples, up.sample_rate, 0.08, 0.45);
+        let down_freq = estimate_frequency(&down.samples, down.sample_rate, 0.08, 0.45);
+        let expected_up = 440.0 * 2.0_f64.powf(2.0 / 12.0);
+        let expected_down = 440.0 * 2.0_f64.powf(-2.0 / 12.0);
+        assert!(
+            (up_freq - expected_up).abs() < 6.0,
+            "up_freq={up_freq} expected={expected_up}"
+        );
+        assert!(
+            (down_freq - expected_down).abs() < 6.0,
+            "down_freq={down_freq} expected={expected_down}"
+        );
+        let mut zero_range = options;
+        zero_range.synth.pitch_bend_range_semitones = 0.0;
+        let unbent = render_midi_to_pcm(&up_file, &zero_range)?;
+        let unbent_freq = estimate_frequency(&unbent.samples, unbent.sample_rate, 0.08, 0.45);
+        assert!(
+            (unbent_freq - 440.0).abs() < 5.0,
+            "unbent_freq={unbent_freq}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tempo_change_scales_duration() -> Result<(), MidiAudioError> {
+        let mut slow_body = Vec::new();
+        push_meta(&mut slow_body, 0, 0x51, &tempo_bytes(500_000));
+        push_event(&mut slow_body, 0, &[0x90, 69, 100]);
+        push_event(&mut slow_body, 480, &[0x80, 69, 0]);
+        push_eot(&mut slow_body, 0);
+        let slow_file = MidiFile::parse(&single_track_file(480, &slow_body))?;
+
+        let mut fast_body = Vec::new();
+        push_meta(&mut fast_body, 0, 0x51, &tempo_bytes(250_000));
+        push_event(&mut fast_body, 0, &[0x90, 69, 100]);
+        push_event(&mut fast_body, 480, &[0x80, 69, 0]);
+        push_eot(&mut fast_body, 0);
+        let fast_file = MidiFile::parse(&single_track_file(480, &fast_body))?;
+
+        let mut options = mono_render_options();
+        options.synth.release_seconds = 0.01;
+        let slow = render_midi_to_pcm(&slow_file, &options)?;
+        let fast = render_midi_to_pcm(&fast_file, &options)?;
+        assert!((slow.duration_seconds - 0.51).abs() < 0.002);
+        assert!((fast.duration_seconds - 0.26).abs() < 0.002);
+        assert!(fast.duration_seconds < slow.duration_seconds * 0.6);
+
+        let mut mixed_body = Vec::new();
+        push_meta(&mut mixed_body, 0, 0x51, &tempo_bytes(500_000));
+        push_event(&mut mixed_body, 0, &[0x90, 69, 100]);
+        push_meta(&mut mixed_body, 480, 0x51, &tempo_bytes(250_000));
+        push_event(&mut mixed_body, 480, &[0x80, 69, 0]);
+        push_eot(&mut mixed_body, 0);
+        let mixed_file = MidiFile::parse(&single_track_file(480, &mixed_body))?;
+        let mixed = render_midi_to_pcm(&mixed_file, &options)?;
+        assert!((mixed.duration_seconds - 0.76).abs() < 0.003);
+        Ok(())
+    }
+
+    #[test]
+    fn loop_count_and_start_offset_repeat_passes() -> Result<(), MidiAudioError> {
+        let file = render_single_note_file(1000, 100, 69, 127)?;
+        let mut options = mono_render_options();
+        options.sample_rate = 10_000;
+        options.max_duration_seconds = 1.0;
+        options.max_samples = 100_000;
+        options.loop_count = 2;
+        options.start_offset_seconds = 0.02;
+        options.synth.release_seconds = 0.0;
+        let render = render_midi_to_pcm(&file, &options)?;
+        assert_eq!(render.note_count, 2);
+        assert_eq!(render.frame_count(), 1200);
+        assert!((render.duration_seconds - 0.12).abs() < 1e-9);
+        assert!(render.samples[..200].iter().all(|sample| *sample == 0.0));
+        let first_pass = &render.samples[200..700];
+        let second_pass = &render.samples[700..1200];
+        assert!(rms(first_pass) > 0.05);
+        assert_eq!(first_pass, second_pass);
+        Ok(())
+    }
+
+    #[test]
+    fn mono_stereo_pan_and_channel_volume() -> Result<(), MidiAudioError> {
+        let mut body = Vec::new();
+        push_event(&mut body, 0, &[0xB0, 10, 0]);
+        push_event(&mut body, 0, &[0x90, 69, 100]);
+        push_event(&mut body, 480, &[0x80, 69, 0]);
+        push_eot(&mut body, 0);
+        let left_file = MidiFile::parse(&single_track_file(480, &body))?;
+        let mut stereo = mono_render_options();
+        stereo.channels = 2;
+        let left_render = render_midi_to_pcm(&left_file, &stereo)?;
+        assert_eq!(left_render.frame_count() * 2, left_render.samples.len());
+        let left: Vec<f32> = left_render.samples.iter().step_by(2).copied().collect();
+        let right: Vec<f32> = left_render
+            .samples
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .copied()
+            .collect();
+        assert!(rms(&left) > 0.05);
+        assert!(rms(&right) < 1e-6);
+
+        let center_file = render_single_note_file(480, 480, 69, 100)?;
+        let center = render_midi_to_pcm(&center_file, &stereo)?;
+        for pair in center.samples.chunks_exact(2) {
+            assert_eq!(pair[0], pair[1]);
+        }
+
+        let mono = render_midi_to_pcm(&center_file, &mono_render_options())?;
+        assert_eq!(mono.channels, 1);
+        assert_eq!(mono.samples.len(), mono.frame_count());
+        assert!(rms(&mono.samples) > 0.05);
+
+        let mut mute_body = Vec::new();
+        push_event(&mut mute_body, 0, &[0xB0, 7, 0]);
+        push_event(&mut mute_body, 0, &[0x90, 69, 100]);
+        push_event(&mut mute_body, 480, &[0x80, 69, 0]);
+        push_eot(&mut mute_body, 0);
+        let mute_file = MidiFile::parse(&single_track_file(480, &mute_body))?;
+        let muted = render_midi_to_pcm(&mute_file, &stereo)?;
+        assert_eq!(muted.max_peak, 0.0);
+        assert!(muted.samples.iter().all(|sample| *sample == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn adsr_and_waveforms_are_click_free_finite_and_dc_free() -> Result<(), MidiAudioError> {
+        let file = render_single_note_file(480, 480, 69, 127)?;
+        for waveform in [
+            SynthWaveform::Sine,
+            SynthWaveform::Triangle,
+            SynthWaveform::Saw,
+            SynthWaveform::Square,
+        ] {
+            let mut options = mono_render_options();
+            options.master_gain = 0.5;
+            options.synth.waveform = waveform;
+            options.synth.attack_seconds = 0.02;
+            options.synth.decay_seconds = 0.05;
+            options.synth.sustain_level = 0.5;
+            options.synth.release_seconds = 0.05;
+            let render = render_midi_to_pcm(&file, &options)?;
+            assert!(render.samples.iter().all(|sample| sample.is_finite()));
+            assert!(render.max_peak > 0.1 && render.max_peak <= 1.0);
+            assert_eq!(render.samples[0], 0.0);
+            let last_abs = render.samples.last().map_or(1.0, |sample| sample.abs());
+            assert!(last_abs < 0.005, "waveform={waveform:?} last={last_abs}");
+            let start = (0.09 * f64::from(render.sample_rate)) as usize;
+            let end = (0.45 * f64::from(render.sample_rate)) as usize;
+            let mean = render.samples[start..end]
+                .iter()
+                .map(|sample| f64::from(*sample))
+                .sum::<f64>()
+                / (end - start) as f64;
+            assert!(mean.abs() < 0.01, "waveform={waveform:?} mean={mean}");
+            let sustain_rms = rms(&render.samples[start..end]);
+            let tail_len = (0.01 * f64::from(render.sample_rate)) as usize;
+            let tail = &render.samples[render.samples.len() - tail_len..];
+            assert!(rms(tail) < sustain_rms * 0.6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn silence_empty_file_and_timeline_only() -> Result<(), MidiAudioError> {
+        let mut empty_body = Vec::new();
+        push_eot(&mut empty_body, 0);
+        let empty_file = MidiFile::parse(&single_track_file(480, &empty_body))?;
+        let options = mono_render_options();
+        let empty = render_midi_to_pcm(&empty_file, &options)?;
+        assert_eq!(empty.note_count, 0);
+        assert_eq!(empty.frame_count(), 0);
+        assert!(empty.samples.is_empty());
+        assert_eq!(empty.max_peak, 0.0);
+        assert_eq!(empty.duration_seconds, 0.0);
+
+        let mut timeline_body = Vec::new();
+        push_eot(&mut timeline_body, 480);
+        let timeline_file = MidiFile::parse(&single_track_file(480, &timeline_body))?;
+        let silence = render_midi_to_pcm(&timeline_file, &options)?;
+        assert_eq!(silence.note_count, 0);
+        assert_eq!(silence.frame_count(), 22_050);
+        assert!(silence.samples.iter().all(|sample| *sample == 0.0));
+        assert_eq!(silence.max_peak, 0.0);
+        Ok(())
+    }
+
+    fn mutated_options(
+        base: MidiRenderOptions,
+        mutate: impl FnOnce(&mut MidiRenderOptions),
+    ) -> MidiRenderOptions {
+        let mut options = base;
+        mutate(&mut options);
+        options
+    }
+
+    #[test]
+    fn invalid_render_options_return_typed_errors() -> Result<(), MidiAudioError> {
+        let mut empty_body = Vec::new();
+        push_eot(&mut empty_body, 0);
+        let empty_file = MidiFile::parse(&single_track_file(480, &empty_body))?;
+        let base = mono_render_options();
+        let cases: Vec<(MidiRenderOptions, &str)> = vec![
+            (
+                mutated_options(base, |o| o.sample_rate = 7_999),
+                "sample_rate",
+            ),
+            (
+                mutated_options(base, |o| o.sample_rate = 96_001),
+                "sample_rate",
+            ),
+            (mutated_options(base, |o| o.channels = 0), "channels"),
+            (mutated_options(base, |o| o.channels = 3), "channels"),
+            (mutated_options(base, |o| o.master_gain = f64::NAN), "gain"),
+            (
+                mutated_options(base, |o| o.master_gain = f64::INFINITY),
+                "gain",
+            ),
+            (mutated_options(base, |o| o.master_gain = -0.1), "gain"),
+            (mutated_options(base, |o| o.master_gain = 4.1), "gain"),
+            (
+                mutated_options(base, |o| o.synth.attack_seconds = f64::NAN),
+                "envelope",
+            ),
+            (
+                mutated_options(base, |o| o.synth.attack_seconds = -0.01),
+                "envelope",
+            ),
+            (
+                mutated_options(base, |o| o.synth.decay_seconds = f64::INFINITY),
+                "envelope",
+            ),
+            (
+                mutated_options(base, |o| {
+                    o.synth.release_seconds = MAX_ENVELOPE_SECONDS + 0.1;
+                }),
+                "envelope",
+            ),
+            (
+                mutated_options(base, |o| o.synth.sustain_level = 1.1),
+                "envelope",
+            ),
+            (
+                mutated_options(base, |o| o.synth.pitch_bend_range_semitones = f64::NAN),
+                "pitch_bend_range",
+            ),
+            (
+                mutated_options(base, |o| o.synth.pitch_bend_range_semitones = -1.0),
+                "pitch_bend_range",
+            ),
+            (
+                mutated_options(base, |o| {
+                    o.synth.pitch_bend_range_semitones = MAX_PITCH_BEND_RANGE_SEMITONES + 0.1;
+                }),
+                "pitch_bend_range",
+            ),
+            (mutated_options(base, |o| o.loop_count = 0), "loop"),
+            (
+                mutated_options(base, |o| o.loop_count = MAX_RENDER_LOOP_COUNT + 1),
+                "loop",
+            ),
+        ];
+        for (options, expected_tag) in cases {
+            let outcome = render_midi_to_pcm(&empty_file, &options);
+            let Err(error) = outcome else {
+                return Err(MidiAudioError::InvalidLimit);
+            };
+            assert_eq!(audio_error_tag(&error), expected_tag);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_offset_and_limit_options_return_typed_errors() -> Result<(), MidiAudioError> {
+        let mut empty_body = Vec::new();
+        push_eot(&mut empty_body, 0);
+        let empty_file = MidiFile::parse(&single_track_file(480, &empty_body))?;
+        let base = mono_render_options();
+        let cases: Vec<(MidiRenderOptions, &str)> = vec![
+            (
+                mutated_options(base, |o| o.start_offset_seconds = f64::NAN),
+                "offset",
+            ),
+            (
+                mutated_options(base, |o| o.start_offset_seconds = -0.1),
+                "offset",
+            ),
+            (
+                mutated_options(base, |o| o.start_offset_seconds = f64::INFINITY),
+                "offset",
+            ),
+            (
+                mutated_options(base, |o| o.max_duration_seconds = 0.0),
+                "limit_option",
+            ),
+            (
+                mutated_options(base, |o| o.max_duration_seconds = f64::NAN),
+                "limit_option",
+            ),
+            (
+                mutated_options(base, |o| {
+                    o.max_duration_seconds = MAX_RENDER_DURATION_SECONDS + 1.0;
+                }),
+                "limit_option",
+            ),
+            (mutated_options(base, |o| o.max_samples = 0), "limit_option"),
+            (
+                mutated_options(base, |o| o.max_samples = MAX_RENDER_SAMPLES + 1),
+                "limit_option",
+            ),
+        ];
+        for (options, expected_tag) in cases {
+            let outcome = render_midi_to_pcm(&empty_file, &options);
+            let Err(error) = outcome else {
+                return Err(MidiAudioError::InvalidLimit);
+            };
+            assert_eq!(audio_error_tag(&error), expected_tag);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn render_limits_and_midi_error_propagation() -> Result<(), MidiAudioError> {
+        let long_file = render_single_note_file(480, 9_600, 69, 100)?;
+        let mut options = mono_render_options();
+        options.max_duration_seconds = 1.0;
+        let Err(duration_error) = render_midi_to_pcm(&long_file, &options) else {
+            return Err(MidiAudioError::LimitExceeded);
+        };
+        assert_eq!(audio_error_tag(&duration_error), "limit");
+
+        let short_file = render_single_note_file(480, 480, 69, 100)?;
+        let mut options = mono_render_options();
+        options.max_samples = 100;
+        let Err(samples_error) = render_midi_to_pcm(&short_file, &options) else {
+            return Err(MidiAudioError::LimitExceeded);
+        };
+        assert_eq!(audio_error_tag(&samples_error), "limit");
+
+        let mut crowded_body = Vec::new();
+        for _ in 0..=MAX_SYNTH_VOICES {
+            push_event(&mut crowded_body, 0, &[0x90, 60, 100]);
+        }
+        for index in 0..=MAX_SYNTH_VOICES {
+            let delta = if index == 0 { 480 } else { 0 };
+            push_event(&mut crowded_body, delta, &[0x80, 60, 0]);
+        }
+        push_eot(&mut crowded_body, 0);
+        let crowded_file = MidiFile::parse(&single_track_file(480, &crowded_body))?;
+        let Err(voices_error) = render_midi_to_pcm(&crowded_file, &mono_render_options()) else {
+            return Err(MidiAudioError::LimitExceeded);
+        };
+        assert_eq!(audio_error_tag(&voices_error), "limit");
+
+        let broken = MidiFile {
+            format: MidiFormat::Format0,
+            division: 0,
+            tracks: Vec::new(),
+        };
+        let Err(midi_error) = render_midi_to_pcm(&broken, &mono_render_options()) else {
+            return Err(MidiAudioError::InvalidLimit);
+        };
+        assert!(matches!(
+            midi_error,
+            MidiAudioError::Midi(MidiError::InvalidData)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn render_is_deterministic_and_round_trips_through_wav() -> Result<(), MidiAudioError> {
+        let mut body = Vec::new();
+        push_event(&mut body, 0, &[0xB0, 10, 32]);
+        push_event(&mut body, 0, &[0x90, 69, 110]);
+        push_event(&mut body, 0, &[0x91, 73, 90]);
+        push_event(&mut body, 480, &[0x80, 69, 0]);
+        push_event(&mut body, 0, &[0x81, 73, 0]);
+        push_eot(&mut body, 0);
+        let file = MidiFile::parse(&single_track_file(480, &body))?;
+        let mut options = mono_render_options();
+        options.channels = 2;
+        let first = render_midi_to_pcm(&file, &options)?;
+        let second = render_midi_to_pcm(&file, &options)?;
+        assert_eq!(first, second);
+        assert_eq!(first.samples.len(), second.samples.len());
+        for (left, right) in first.samples.iter().zip(second.samples.iter()) {
+            assert_eq!(left.to_bits(), right.to_bits());
+        }
+
+        let bytes = first.to_wav_bytes()?;
+        assert!(bytes.len() > 44);
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let decoded = AudioAsset::decode_wav(&bytes)?;
+        assert_eq!(decoded.buffer().spec().sample_rate, first.sample_rate);
+        assert_eq!(decoded.buffer().spec().channels, first.channels);
+        assert_eq!(decoded.buffer().frames(), first.frame_count());
+        assert_eq!(decoded.buffer().samples(), first.samples.as_slice());
+        decoded.validate_samples()?;
+
+        let path =
+            std::env::temp_dir().join(format!("threetone_midi_t320b_{}.wav", std::process::id()));
+        first.write_wav(&path)?;
+        let loaded = AudioAsset::load_wav(&path);
+        let _ = std::fs::remove_file(&path);
+        let loaded = loaded?;
+        assert_eq!(loaded.buffer().samples(), first.samples.as_slice());
         Ok(())
     }
 }
