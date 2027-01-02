@@ -2,7 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use threetone::ga_dcc::{DccDocument, DccError, DccPrimitive, DccStats};
+use threetone::dcc_bake::{bake_uv_atlas, BakeOptions, BakeSize, BakeSource, UvOutside};
+use threetone::ga_dcc::{
+    pack_uv_rects, validate_uv_document, DccDocument, DccError, DccPrimitive, DccStats, UvAxis,
+    UvPackingOptions, UvProjection, UvProjectionOptions, UvRect,
+};
+use threetone::image;
 use threetone::mesh_edit::{EdgeId, FaceId, MeshEditCommand, VertexId};
 
 use crate::lang::{self, Lang};
@@ -85,6 +90,174 @@ impl DccPrimitiveKind {
     }
 }
 
+/// UV projection kind for the DCC panel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DccUvProjectionKind {
+    Planar,
+    Box,
+    Cylindrical,
+    Spherical,
+}
+
+impl DccUvProjectionKind {
+    pub const ALL: [Self; 4] = [Self::Planar, Self::Box, Self::Cylindrical, Self::Spherical];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Planar => "planar",
+            Self::Box => "box",
+            Self::Cylindrical => "cyl",
+            Self::Spherical => "sph",
+        }
+    }
+
+    #[must_use]
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Planar => s.dcc_uv_planar,
+            Self::Box => s.dcc_uv_box,
+            Self::Cylindrical => s.dcc_uv_cyl,
+            Self::Spherical => s.dcc_uv_sph,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_projection(self, axis: DccUvAxisKind) -> UvProjection {
+        match self {
+            Self::Planar => UvProjection::Planar {
+                axis: axis.to_axis(),
+            },
+            Self::Box => UvProjection::Box,
+            Self::Cylindrical => UvProjection::Cylindrical {
+                axis: axis.to_axis(),
+            },
+            Self::Spherical => UvProjection::Spherical {
+                axis: axis.to_axis(),
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn uses_axis(self) -> bool {
+        !matches!(self, Self::Box)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DccUvAxisKind {
+    X,
+    Y,
+    Z,
+}
+
+impl DccUvAxisKind {
+    pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Z => "z",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_axis(self) -> UvAxis {
+        match self {
+            Self::X => UvAxis::X,
+            Self::Y => UvAxis::Y,
+            Self::Z => UvAxis::Z,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DccBakeSourceKind {
+    Constant,
+    Checker,
+    GradientU,
+    GradientV,
+    FacePalette,
+}
+
+impl DccBakeSourceKind {
+    pub const ALL: [Self; 5] = [
+        Self::Constant,
+        Self::Checker,
+        Self::GradientU,
+        Self::GradientV,
+        Self::FacePalette,
+    ];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Constant => "constant",
+            Self::Checker => "checker",
+            Self::GradientU => "grad_u",
+            Self::GradientV => "grad_v",
+            Self::FacePalette => "face",
+        }
+    }
+
+    #[must_use]
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.s();
+        match self {
+            Self::Constant => s.dcc_bake_constant,
+            Self::Checker => s.dcc_bake_checker,
+            Self::GradientU => s.dcc_bake_gradient_u,
+            Self::GradientV => s.dcc_bake_gradient_v,
+            Self::FacePalette => s.dcc_bake_face,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DccBakeSizeKind {
+    S128,
+    S256,
+    S512,
+}
+
+impl DccBakeSizeKind {
+    pub const ALL: [Self; 3] = [Self::S128, Self::S256, Self::S512];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::S128 => "128",
+            Self::S256 => "256",
+            Self::S512 => "512",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        self.id()
+    }
+
+    #[must_use]
+    pub const fn size(self) -> u32 {
+        match self {
+            Self::S128 => 128,
+            Self::S256 => 256,
+            Self::S512 => 512,
+        }
+    }
+}
 /// DCC workspace state owned by the editor model.
 #[derive(Clone, Debug)]
 pub struct DccWorkspaceState {
@@ -100,6 +273,28 @@ pub struct DccWorkspaceState {
     pub preview_pitch: f32,
     /// Zoom factor for preview projection.
     pub preview_zoom: f32,
+    /// Selected UV projection kind.
+    pub uv_projection: DccUvProjectionKind,
+    /// Selected UV axis (used by planar/cylindrical/spherical).
+    pub uv_axis: DccUvAxisKind,
+    /// UV scale option (safe default 1.0).
+    pub uv_scale: f32,
+    /// UV offset option.
+    pub uv_offset: [f32; 2],
+    /// UV wrap option (for cylindrical/spherical).
+    pub uv_wrap: bool,
+    /// Selected bake source.
+    pub bake_source: DccBakeSourceKind,
+    /// Selected bake texture size.
+    pub bake_size: DccBakeSizeKind,
+    /// Bake padding/dilation in pixels.
+    pub bake_padding_px: u32,
+    /// Last UV validation/pack report for UI.
+    pub last_uv_report: String,
+    /// Last bake report for UI.
+    pub last_bake_report: String,
+    /// Face-palette preset index (0=default, 1=warm, 2=cool).
+    pub bake_palette_preset: u8,
 }
 
 impl DccWorkspaceState {
@@ -115,6 +310,17 @@ impl DccWorkspaceState {
             preview_yaw: 0.7,
             preview_pitch: 0.45,
             preview_zoom: 1.0,
+            uv_projection: DccUvProjectionKind::Box,
+            uv_axis: DccUvAxisKind::Y,
+            uv_scale: 1.0,
+            uv_offset: [0.0, 0.0],
+            uv_wrap: true,
+            bake_source: DccBakeSourceKind::Checker,
+            bake_size: DccBakeSizeKind::S256,
+            bake_padding_px: 2,
+            last_uv_report: String::new(),
+            last_bake_report: String::new(),
+            bake_palette_preset: 0,
         };
         "DCC ready".clone_into(&mut state.last_status);
         state
@@ -133,6 +339,17 @@ impl DccWorkspaceState {
         self.preview_yaw = 0.7;
         self.preview_pitch = 0.45;
         self.preview_zoom = 1.0;
+        self.uv_projection = DccUvProjectionKind::Box;
+        self.uv_axis = DccUvAxisKind::Y;
+        self.uv_scale = 1.0;
+        self.uv_offset = [0.0, 0.0];
+        self.uv_wrap = true;
+        self.bake_source = DccBakeSourceKind::Checker;
+        self.bake_size = DccBakeSizeKind::S256;
+        self.bake_padding_px = 2;
+        self.last_uv_report.clear();
+        self.last_bake_report.clear();
+        self.bake_palette_preset = 0;
     }
 
     #[must_use]
@@ -410,6 +627,288 @@ impl DccWorkspaceState {
         }
     }
 
+    pub fn uv_projection_options(&self) -> UvProjectionOptions {
+        UvProjectionOptions {
+            scale: self.uv_scale,
+            offset: self.uv_offset,
+            wrap: self.uv_wrap,
+        }
+    }
+
+    pub fn project_uvs(&mut self, lang: Lang) -> Result<(), String> {
+        let projection = self.uv_projection.to_projection(self.uv_axis);
+        let options = self.uv_projection_options();
+        match self.document.project_uvs(projection, options) {
+            Ok(report) => {
+                self.dirty = true;
+                self.last_error = None;
+                self.last_uv_report = format!(
+                    "UV: verts={} deg_v={} deg_f={} min=[{:.3},{:.3}] max=[{:.3},{:.3}]",
+                    report.vertex_count,
+                    report.degenerate_vertex_count,
+                    report.degenerate_face_count,
+                    report.min_uv[0],
+                    report.min_uv[1],
+                    report.max_uv[0],
+                    report.max_uv[1]
+                );
+                self.last_status = lang::msg_dcc_uv_projected(
+                    lang,
+                    self.uv_projection.label(lang),
+                    report.vertex_count,
+                    report.degenerate_vertex_count,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                self.last_status = lang::msg_dcc_uv_project_failed(lang, &msg);
+                self.last_uv_report = self.last_status.clone();
+                Err(self.last_status.clone())
+            }
+        }
+    }
+
+    pub fn validate_uv(&mut self, lang: Lang) -> Result<(), String> {
+        match validate_uv_document(&self.document, 0.0001) {
+            Ok(report) => {
+                let detail = format!(
+                    "non_finite={} out_of_range={} degenerate_faces={} overlaps={}",
+                    report.non_finite_uv_count,
+                    report.out_of_unit_range_count,
+                    report.degenerate_face_count,
+                    report.overlapping_uv_bounds_count
+                );
+                if report.ok {
+                    self.last_error = None;
+                    self.last_uv_report.clone_from(&detail);
+                    self.last_status =
+                        lang::msg_dcc_uv_valid(lang, report.vertex_count, report.face_count);
+                    Ok(())
+                } else {
+                    self.last_error = Some(detail.clone());
+                    self.last_uv_report.clone_from(&detail);
+                    self.last_status = lang::msg_dcc_uv_invalid(lang, &detail);
+                    Err(self.last_status.clone())
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                self.last_uv_report.clone_from(&msg);
+                self.last_status = lang::msg_dcc_uv_invalid(lang, &msg);
+                Err(self.last_status.clone())
+            }
+        }
+    }
+
+    pub fn pack_uvs(&mut self, lang: Lang) -> Result<(), String> {
+        // Collect face UV AABBs as rects (deterministic face order).
+        let mut rects: Vec<UvRect> = Vec::new();
+        for (_fid, face) in self.document.mesh().faces() {
+            let vertex_ids = face.vertices();
+            if vertex_ids.len() < 3 {
+                continue;
+            }
+            let mut min = [f32::INFINITY; 2];
+            let mut max = [f32::NEG_INFINITY; 2];
+            let mut any = false;
+            let mut bad = false;
+            for vid in vertex_ids {
+                let Some(vertex) = self.document.mesh().vertex(*vid) else {
+                    bad = true;
+                    break;
+                };
+                let uv = vertex.uv;
+                if !uv[0].is_finite() || !uv[1].is_finite() {
+                    bad = true;
+                    break;
+                }
+                any = true;
+                if uv[0] < min[0] {
+                    min[0] = uv[0];
+                }
+                if uv[1] < min[1] {
+                    min[1] = uv[1];
+                }
+                if uv[0] > max[0] {
+                    max[0] = uv[0];
+                }
+                if uv[1] > max[1] {
+                    max[1] = uv[1];
+                }
+            }
+            if bad || !any {
+                continue;
+            }
+            let clamp01 = |v: f32| v.clamp(0.0, 1.0);
+            let rmin = [clamp01(min[0]), clamp01(min[1])];
+            let mut rmax = [clamp01(max[0]), clamp01(max[1])];
+            if rmax[0] <= rmin[0] {
+                rmax[0] = (rmin[0] + 0.001).min(1.0);
+            }
+            if rmax[1] <= rmin[1] {
+                rmax[1] = (rmin[1] + 0.001).min(1.0);
+            }
+            if rmax[0] <= rmin[0] || rmax[1] <= rmin[1] {
+                continue;
+            }
+            rects.push(UvRect {
+                min: rmin,
+                max: rmax,
+            });
+        }
+        if rects.is_empty() {
+            let msg = lang::msg_dcc_uv_pack_failed(lang, "no UV rects to pack");
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            self.last_uv_report.clone_from(&msg);
+            return Err(msg);
+        }
+        let options = UvPackingOptions {
+            atlas_size: [1024, 1024],
+            padding: 0.002,
+            max_rects: 100_000,
+        };
+        match pack_uv_rects(&rects, options) {
+            Ok(report) => {
+                self.last_error = None;
+                self.last_uv_report = format!(
+                    "pack: rects={} scale={:.4} used=[{:.3},{:.3}]",
+                    report.placements.len(),
+                    report.scale,
+                    report.used_size[0],
+                    report.used_size[1]
+                );
+                self.last_status = lang::msg_dcc_uv_pack_ok(
+                    lang,
+                    report.placements.len(),
+                    report.used_size[0],
+                    report.used_size[1],
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                self.last_status = lang::msg_dcc_uv_pack_failed(lang, &msg);
+                self.last_uv_report = self.last_status.clone();
+                Err(self.last_status.clone())
+            }
+        }
+    }
+
+    pub fn bake_texture_to_project(
+        &mut self,
+        project_dir: &Path,
+        lang: Lang,
+    ) -> Result<PathBuf, String> {
+        let size_px = self.bake_size.size();
+        let size = BakeSize::new(size_px, size_px).map_err(|e| {
+            let msg = e.to_string();
+            self.last_error = Some(msg.clone());
+            self.last_status = lang::msg_dcc_bake_failed(lang, &msg);
+            let status = self.last_status.clone();
+            self.last_bake_report.clone_from(&status);
+            status
+        })?;
+
+        let source = self.build_bake_source();
+        let options = BakeOptions {
+            size,
+            source,
+            background: [0.0, 0.0, 0.0, 0.0],
+            padding_px: self.bake_padding_px,
+            flip_v: false,
+            uv_outside: UvOutside::Clamp,
+        };
+        if let Err(err) = options.validate() {
+            let msg = err.to_string();
+            self.last_error = Some(msg.clone());
+            self.last_status = lang::msg_dcc_bake_failed(lang, &msg);
+            self.last_bake_report = self.last_status.clone();
+            return Err(self.last_status.clone());
+        }
+
+        let baked = match bake_uv_atlas(&self.document, &options) {
+            Ok(baked) => baked,
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                self.last_status = lang::msg_dcc_bake_failed(lang, &msg);
+                self.last_bake_report = self.last_status.clone();
+                return Err(self.last_status.clone());
+            }
+        };
+
+        let png = match image::encode_png(&baked.texture) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                self.last_status = lang::msg_dcc_bake_failed(lang, &msg);
+                self.last_bake_report = self.last_status.clone();
+                return Err(self.last_status.clone());
+            }
+        };
+
+        let base = sanitize_file_stem(self.document.id());
+        let file_name = format!("{base}_bake.png");
+        let out_path = project_dir.join("assets").join("textures").join(file_name);
+        if let Err(err) = write_atomic_bytes(&out_path, &png) {
+            self.last_error = Some(err.clone());
+            self.last_status = lang::msg_dcc_bake_failed(lang, &err);
+            self.last_bake_report = self.last_status.clone();
+            return Err(self.last_status.clone());
+        }
+
+        self.last_error = None;
+        let path_text = out_path.display().to_string();
+        self.last_bake_report = format!(
+            "bake: {}x{} filled={} triangles={} skipped={} clamped={} padded={} path={}",
+            size_px,
+            size_px,
+            baked.filled_pixels,
+            baked.covered_triangles,
+            baked.skipped_degenerate,
+            baked.clamped_uv_components,
+            baked.padded_pixels,
+            path_text
+        );
+        self.last_status = lang::msg_dcc_bake_ok(
+            lang,
+            &path_text,
+            baked.filled_pixels,
+            baked.covered_triangles,
+            baked.skipped_degenerate,
+            baked.clamped_uv_components,
+            baked.padded_pixels,
+        );
+        Ok(out_path)
+    }
+
+    fn build_bake_source(&self) -> BakeSource {
+        match self.bake_source {
+            DccBakeSourceKind::Constant => BakeSource::Constant([0.72, 0.72, 0.78, 1.0]),
+            DccBakeSourceKind::Checker => BakeSource::Checker {
+                cell_px: 16,
+                color_a: [0.92, 0.92, 0.92, 1.0],
+                color_b: [0.18, 0.20, 0.26, 1.0],
+            },
+            DccBakeSourceKind::GradientU => BakeSource::GradientU {
+                left: [0.15, 0.25, 0.85, 1.0],
+                right: [0.95, 0.75, 0.20, 1.0],
+            },
+            DccBakeSourceKind::GradientV => BakeSource::GradientV {
+                top: [0.20, 0.80, 0.35, 1.0],
+                bottom: [0.10, 0.10, 0.12, 1.0],
+            },
+            DccBakeSourceKind::FacePalette => BakeSource::FacePalette {
+                colors: face_palette_for_preset(self.bake_palette_preset),
+            },
+        }
+    }
     pub fn save_to_project(&mut self, project_dir: &Path, lang: Lang) -> Result<(), String> {
         let path = dcc_path(project_dir);
         let text = self.document.to_ogon_string().map_err(|e| {
@@ -532,7 +1031,64 @@ fn temp_sibling_path(path: &Path, counter: u64) -> Result<PathBuf, String> {
     )))
 }
 
+fn default_face_palette() -> Vec<[f32; 4]> {
+    vec![
+        [0.90, 0.35, 0.35, 1.0],
+        [0.35, 0.75, 0.45, 1.0],
+        [0.35, 0.55, 0.95, 1.0],
+        [0.95, 0.80, 0.30, 1.0],
+        [0.80, 0.45, 0.90, 1.0],
+        [0.30, 0.85, 0.85, 1.0],
+        [0.95, 0.60, 0.35, 1.0],
+        [0.75, 0.75, 0.78, 1.0],
+    ]
+}
+
+pub fn face_palette_for_preset(preset: u8) -> Vec<[f32; 4]> {
+    match preset % 3 {
+        1 => vec![
+            [0.98, 0.90, 0.72, 1.0],
+            [0.95, 0.65, 0.35, 1.0],
+            [0.85, 0.35, 0.25, 1.0],
+            [0.55, 0.20, 0.15, 1.0],
+            [0.35, 0.22, 0.18, 1.0],
+        ],
+        2 => vec![
+            [0.78, 0.92, 1.00, 1.0],
+            [0.35, 0.70, 0.95, 1.0],
+            [0.20, 0.45, 0.80, 1.0],
+            [0.16, 0.28, 0.55, 1.0],
+            [0.10, 0.16, 0.28, 1.0],
+        ],
+        _ => default_face_palette(),
+    }
+}
+
+fn sanitize_file_stem(input: &str) -> String {
+    let mut out = String::new();
+    for ch in input.chars() {
+        let ok = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.';
+        if ok {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c == '.' || c == '_' || c == '-');
+    if trimmed.is_empty() {
+        "dcc_mesh".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    write_atomic_bytes(path, text.as_bytes())
+}
+
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("invalid DCC path: '{}'", path.display()))?;
@@ -540,7 +1096,7 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
     let counter = DCC_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = temp_sibling_path(path, counter)?;
-    fs::write(&temp, text)
+    fs::write(&temp, bytes)
         .map_err(|e| format!("failed to write temp '{}': {e}", temp.display()))?;
     if let Err(err) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
@@ -760,5 +1316,117 @@ mod tests {
         for p in &p1.points {
             assert!(p.x.is_finite() && p.y.is_finite() && p.depth.is_finite());
         }
+    }
+
+    #[test]
+    fn project_uvs_box_and_ogon_roundtrip_preserves_uv() {
+        let dir = temp_dir("uv_roundtrip");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Box;
+        state.create_primitive(true, Lang::Ru).expect("create");
+        state.uv_projection = DccUvProjectionKind::Box;
+        state.project_uvs(Lang::Ru).expect("project");
+        let mut saw_nonzero = false;
+        for (_id, v) in state.document.mesh().vertices() {
+            assert!(v.uv[0].is_finite() && v.uv[1].is_finite());
+            if v.uv[0].abs() > 0.0001 || v.uv[1].abs() > 0.0001 {
+                saw_nonzero = true;
+            }
+        }
+        assert!(saw_nonzero);
+        state.save_to_project(&dir, Lang::Ru).expect("save");
+        let mut loaded = DccWorkspaceState::new(&dir);
+        let ok = loaded.load_from_project(&dir, Lang::Ru).expect("load");
+        assert!(ok);
+        let a: Vec<_> = state
+            .document
+            .mesh()
+            .vertices()
+            .map(|(id, v)| (id, v.uv))
+            .collect();
+        let b: Vec<_> = loaded
+            .document
+            .mesh()
+            .vertices()
+            .map(|(id, v)| (id, v.uv))
+            .collect();
+        assert_eq!(a, b);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bake_sources_write_png_deterministically_and_non_empty() {
+        let dir = temp_dir("bake");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Box;
+        state.create_primitive(true, Lang::Ru).expect("create");
+        state.uv_projection = DccUvProjectionKind::Box;
+        state.project_uvs(Lang::Ru).expect("project uv");
+
+        for (kind, name) in [
+            (DccBakeSourceKind::Checker, "checker"),
+            (DccBakeSourceKind::GradientU, "grad_u"),
+            (DccBakeSourceKind::FacePalette, "face"),
+        ] {
+            state.bake_source = kind;
+            state.bake_size = DccBakeSizeKind::S128;
+            state.bake_padding_px = 2;
+            let out = state.bake_texture_to_project(&dir, Lang::Ru).expect(name);
+            assert!(out.exists(), "{name} missing");
+            let bytes = fs::read(&out).expect("read png");
+            assert!(bytes.len() > 64, "{name} png too small");
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            let decoded = threetone::image::decode_png(&bytes).expect("decode png");
+            assert_eq!(decoded.width, 128);
+            assert_eq!(decoded.height, 128);
+            let non_bg = decoded
+                .rgba8
+                .chunks_exact(4)
+                .filter(|px| px[3] != 0)
+                .count();
+            assert!(non_bg > 0, "{name} has no filled pixels");
+
+            // Determinism: bake again -> same bytes.
+            let out2 = state.bake_texture_to_project(&dir, Lang::Ru).expect(name);
+            let bytes2 = fs::read(&out2).expect("read2");
+            assert_eq!(bytes, bytes2, "{name} not deterministic");
+            assert_eq!(out, out2);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn uv_and_bake_errors_do_not_mutate_document() {
+        let dir = temp_dir("uv_err");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Box;
+        state.create_primitive(true, Lang::Ru).expect("create");
+        let before = state.document.to_ogon_string().expect("serialize");
+        let dirty_before = state.dirty;
+
+        // Invalid UV options: NaN scale.
+        state.uv_scale = f32::NAN;
+        let err = state.project_uvs(Lang::Ru).expect_err("must fail");
+        assert!(!err.is_empty());
+        assert!(state.last_error.is_some());
+        let after = state.document.to_ogon_string().expect("serialize");
+        assert_eq!(before, after, "document mutated on UV error");
+        assert_eq!(dirty_before, state.dirty);
+
+        // Restore valid options, then force bake error via invalid padding.
+        state.uv_scale = 1.0;
+        state.project_uvs(Lang::Ru).expect("project");
+        let before_bake = state.document.to_ogon_string().expect("serialize");
+        state.bake_padding_px = 10_000;
+        let bake_err = state
+            .bake_texture_to_project(&dir, Lang::Ru)
+            .expect_err("bake must fail");
+        assert!(!bake_err.is_empty());
+        let after_bake = state.document.to_ogon_string().expect("serialize");
+        assert_eq!(before_bake, after_bake, "document mutated on bake error");
+        assert!(state.last_error.is_some());
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -177,6 +177,16 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
   события/диалоги через DialogueSession, транзакционность, OGON state
   `3tone.story.runtime_state`.
 
+
+### 02.01.2027 — волна 5 (DCC UV/bake UI, glTF animation export/cubic, PBR GL check)
+
+- **DCC UV/bake UI** (T-338b3): UV-проекции/validate/pack, запекание
+  процедурных текстур в PNG (`assets/textures/`) из DCC-панели.
+- **glTF 2.0** (T-326e): экспорт nodes/skins/animations (.gltf/.glb),
+  CUBICSPLINE Hermite→`AnimationClip`.
+- **PBR GL check** (T-323d): CLI `pbr-render-check` проверяет реальный
+  рендер PBR и skinned PBR на OpenGL.
+
 ## 0.5.0
 
 ### Added

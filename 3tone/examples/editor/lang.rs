@@ -442,6 +442,25 @@ define_strings! {
     dcc_no_mesh: ("меш не создан", "no mesh"),
     dcc_preview: ("Предпросмотр", "Preview"),
     dcc_ready: ("готово", "ready"),
+    dcc_uv_title: ("UV / Текстура", "UV / Texture"),
+    dcc_uv_projection: ("Проекция", "Projection"),
+    dcc_uv_axis: ("Ось", "Axis"),
+    dcc_uv_project: ("Нанести UV", "Project UV"),
+    dcc_uv_validate: ("Проверить UV", "Validate UV"),
+    dcc_uv_pack: ("Упаковать UV", "Pack UV"),
+    dcc_bake: ("Запечь", "Bake"),
+    dcc_bake_source: ("Источник", "Source"),
+    dcc_bake_size: ("Размер", "Size"),
+    dcc_bake_padding: ("Отступ", "Padding"),
+    dcc_bake_checker: ("Шахматка", "Checker"),
+    dcc_bake_gradient_u: ("Градиент U", "Gradient U"),
+    dcc_bake_gradient_v: ("Градиент V", "Gradient V"),
+    dcc_bake_face: ("Палитра граней", "Face palette"),
+    dcc_bake_constant: ("Цвет", "Constant"),
+    dcc_uv_planar: ("Planar", "Planar"),
+    dcc_uv_box: ("Box", "Box"),
+    dcc_uv_cyl: ("Cyl", "Cyl"),
+    dcc_uv_sph: ("Sph", "Sph"),
     anim_title: ("Анимация", "Animation"),
     anim_clip: ("Клип", "Clip"),
     anim_duration: ("Длительность", "Duration"),
@@ -1135,6 +1154,46 @@ msg_fn!(msg_dcc_nothing_to_redo(lang) => {
 msg_fn!(msg_dcc_no_selection(lang, what: &str) => {
     ru: "DCC: нет подходящего выделения для {}",
     en: "DCC: no suitable selection for {}"
+});
+
+msg_fn!(msg_dcc_uv_projected(lang, projection: &str, verts: usize, degenerate: usize) => {
+    ru: "DCC: UV нанесены ({}), вершин={}, вырожденных={}",
+    en: "DCC: UV projected ({}), vertices={}, degenerate={}"
+});
+
+msg_fn!(msg_dcc_uv_project_failed(lang, error: &str) => {
+    ru: "DCC: ошибка UV-проекции: {}",
+    en: "DCC: UV projection failed: {}"
+});
+
+msg_fn!(msg_dcc_uv_valid(lang, verts: usize, faces: usize) => {
+    ru: "DCC: UV корректны (вершин={}, граней={})",
+    en: "DCC: UV valid (vertices={}, faces={})"
+});
+
+msg_fn!(msg_dcc_uv_invalid(lang, error: &str) => {
+    ru: "DCC: ошибка UV: {}",
+    en: "DCC: UV invalid: {}"
+});
+
+msg_fn!(msg_dcc_uv_pack_ok(lang, rects: usize, used_w: f32, used_h: f32) => {
+    ru: "DCC: UV упакованы (rects={}, used={:.3}x{:.3})",
+    en: "DCC: UV packed (rects={}, used={:.3}x{:.3})"
+});
+
+msg_fn!(msg_dcc_uv_pack_failed(lang, error: &str) => {
+    ru: "DCC: ошибка упаковки UV: {}",
+    en: "DCC: UV pack failed: {}"
+});
+
+msg_fn!(msg_dcc_bake_ok(lang, path: &str, filled: usize, covered: usize, skipped: usize, clamped: usize, padded: usize) => {
+    ru: "DCC: запечено {} (filled={}, triangles={}, skipped={}, clamped={}, padded={})",
+    en: "DCC: baked {} (filled={}, triangles={}, skipped={}, clamped={}, padded={})"
+});
+
+msg_fn!(msg_dcc_bake_failed(lang, error: &str) => {
+    ru: "DCC: ошибка запекания: {}",
+    en: "DCC: bake failed: {}"
 });
 msg_fn!(msg_anim_limit_tracks(lang, max: usize) => {
     ru: "Слишком много дорожек (макс. {})",

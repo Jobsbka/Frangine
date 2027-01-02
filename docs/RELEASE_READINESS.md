@@ -1,7 +1,7 @@
 # 3Tone — ревизия готовности к релизу и приоритеты
 
 Дата ревизии: **01.01.2027 18:45 GMT+3**.
-Горизонт: окончание смены **02.01.2027 21:00 GMT+3** — остаётся **~26 ч 15 мин**.
+Горизонт: окончание смены **03.01.2027 01:00 GMT+3** (продлена на +4 часа решением владельца 02.01 ~08:40 из-за простоя 04:00–08:00; фриз 03.01 00:00) — остаётся **~16 ч 15 мин**.
 Ревизия построена на фактах: `docs/TASKS.md`, журналы смен, git-история,
 полные гейты 17:30–17:47 01.01.2027 и метриках дочерних сессий
 OpenCode API (создание/завершение, модель, длительность) за 30.12–01.01.
@@ -341,8 +341,7 @@ Rigging/Assets/Diagnostics) + OGON-first форматы + GA-backend CPU-пут�
 
 ## 12. Срез 02.01.2027 08:43 GMT+3 (волна 02.01e, gates green; смена +1ч)
 
-- **Решение владельца:** смена продлена на +1 час: дедлайн **02.01.2027
-  22:00 GMT+3**, feature freeze **21:00 GMT+3** (дедлайн минус 1 час).
+- **Решение владельца:** смена продлена на **+4 часа** (простой 04:00–08:00): дедлайн **03.01.2027 01:00 GMT+3**, feature freeze **03.01.2027 00:00 GMT+3** (дедлайн минус 1 час).
 - **Гейты:** fmt ok; clippy --all-targets -D warnings ok; test --all-targets:
   lib **2857 passed, 0 failed, 4 ignored**, bins 27, editor **196**, iso_rpg 43,
   lan_demo 48, arena_demo 11; MSRV 1.70 ok; cargo doc ok; headless-smoke 8/
@@ -355,4 +354,20 @@ Rigging/Assets/Diagnostics) + OGON-first форматы + GA-backend CPU-пут�
   animations export/CUBICSPLINE, T-327b i18n UI, T-330b replay UI, T-331
   scripting/plugin runtime, T-325d ragdoll UI, T-331c Play/Test mode,
   T-317c asset pipeline auto-reimport UI.
-- 21:00–22:00 — финальные гейты/релиз/automation.
+- 00:00–01:00 03.01 — финальные гейты/релиз/automation.
+
+
+## 13. Срез 02.01.2027 09:01 GMT+3 (волна 02.01f, gates green)
+
+- **Гейты:** fmt ok; clippy --all-targets -D warnings ok; test --all-targets:
+  lib **2870 passed, 0 failed, 4 ignored**, bins 30, editor **199**, iso_rpg 43,
+  lan_demo 48, arena_demo 11; MSRV 1.70 ok; cargo doc ok; headless-smoke 8/
+  profile 4, native-smoke 3/native-profile 3, native-render-check ok,
+  pbr-render-check ok (PBR+skinned PBR реальный GL).
+- **Волна:** T-338b3 DCC bake UI; T-326e glTF export/cubic; T-323d PBR GL check.
+- **До фриза 03.01 00:00 (дедлайн 03.01 01:00):** T-338c риг/анимация DCC,
+  T-338b4 материал-граф/превью, T-319b расширение Animation workspace,
+  T-327b i18n UI, T-330b replay UI, T-331 scripting/plugin runtime, T-325d
+  ragdoll UI, T-317c asset auto-reimport UI, T-321 Play/Test mode, T-318c
+  Material preview, T-326f glTF morph targets/weights; затем финальные
+  гейты/релиз/automation.

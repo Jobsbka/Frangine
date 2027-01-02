@@ -13975,6 +13975,291 @@ fn draw_dcc_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     draw_text(ui, text, ppp, status, left, cursor_y, 10.0, status_color)?;
     cursor_y += 18.0;
 
+    // UV / Bake section
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_uv_title,
+        left,
+        cursor_y,
+        11.0,
+        accent,
+    )?;
+    cursor_y += 16.0;
+
+    // Projection kind
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_uv_projection,
+        left,
+        cursor_y + 2.0,
+        9.0,
+        muted,
+    )?;
+    let mut px = left + 72.0;
+    for kind in crate::dcc::DccUvProjectionKind::ALL {
+        let label = kind.label(lang);
+        let w = (approx_text_width(label, 9.0) + 12.0).max(40.0);
+        if px + w > right {
+            px = left + 72.0;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(px, cursor_y, px + w, cursor_y + button_h, content);
+        let active = model.dcc.uv_projection == kind;
+        let key = format!("dcc.uv.proj.{}", kind.id());
+        if ui_tinted_button(
+            ui,
+            text,
+            ppp,
+            &key,
+            rect,
+            label,
+            active,
+            accent.with_alpha(60),
+            text_color,
+            9.0,
+        )?
+        .0
+        {
+            model.dcc.uv_projection = kind;
+        }
+        px += w + 4.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    // Axis
+    if model.dcc.uv_projection.uses_axis() {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.dcc_uv_axis,
+            left,
+            cursor_y + 2.0,
+            9.0,
+            muted,
+        )?;
+        let mut ax = left + 72.0;
+        for axis in crate::dcc::DccUvAxisKind::ALL {
+            let label = axis.label();
+            let w = 28.0;
+            let rect = make_rect(ax, cursor_y, ax + w, cursor_y + button_h, content);
+            let active = model.dcc.uv_axis == axis;
+            let key = format!("dcc.uv.axis.{}", axis.id());
+            if ui_tinted_button(
+                ui,
+                text,
+                ppp,
+                &key,
+                rect,
+                label,
+                active,
+                accent.with_alpha(60),
+                text_color,
+                9.0,
+            )?
+            .0
+            {
+                model.dcc.uv_axis = axis;
+            }
+            ax += w + 4.0;
+        }
+        cursor_y += button_h + 4.0;
+    }
+
+    // UV actions
+    let mut bx = left;
+    let uv_actions: [(&str, &str); 3] = [
+        ("dcc.uv.project", strings.dcc_uv_project),
+        ("dcc.uv.validate", strings.dcc_uv_validate),
+        ("dcc.uv.pack", strings.dcc_uv_pack),
+    ];
+    for (key, label) in uv_actions {
+        let w = (approx_text_width(label, 9.0) + 14.0).max(56.0);
+        if bx + w > right {
+            bx = left;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(bx, cursor_y, bx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            let result = match key {
+                "dcc.uv.project" => model.dcc.project_uvs(lang),
+                "dcc.uv.validate" => model.dcc.validate_uv(lang),
+                "dcc.uv.pack" => model.dcc.pack_uvs(lang),
+                _ => Ok(()),
+            };
+            match result {
+                Ok(()) => {
+                    model.status.clone_from(&model.dcc.last_status);
+                }
+                Err(err) => {
+                    model.log_error(err.clone());
+                    model.status = err;
+                }
+            }
+        }
+        bx += w + 4.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    // Bake source
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_bake_source,
+        left,
+        cursor_y + 2.0,
+        9.0,
+        muted,
+    )?;
+    let mut sx = left + 72.0;
+    for src in crate::dcc::DccBakeSourceKind::ALL {
+        let label = src.label(lang);
+        let w = (approx_text_width(label, 9.0) + 12.0).max(44.0);
+        if sx + w > right {
+            sx = left + 72.0;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(sx, cursor_y, sx + w, cursor_y + button_h, content);
+        let active = model.dcc.bake_source == src;
+        let key = format!("dcc.bake.src.{}", src.id());
+        if ui_tinted_button(
+            ui,
+            text,
+            ppp,
+            &key,
+            rect,
+            label,
+            active,
+            accent.with_alpha(60),
+            text_color,
+            9.0,
+        )?
+        .0
+        {
+            model.dcc.bake_source = src;
+        }
+        sx += w + 4.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    // Bake size + padding + bake action
+    draw_text(
+        ui,
+        text,
+        ppp,
+        strings.dcc_bake_size,
+        left,
+        cursor_y + 2.0,
+        9.0,
+        muted,
+    )?;
+    let mut bx2 = left + 72.0;
+    for size in crate::dcc::DccBakeSizeKind::ALL {
+        let label = size.label();
+        let w = 40.0;
+        let rect = make_rect(bx2, cursor_y, bx2 + w, cursor_y + button_h, content);
+        let active = model.dcc.bake_size == size;
+        let key = format!("dcc.bake.size.{}", size.id());
+        if ui_tinted_button(
+            ui,
+            text,
+            ppp,
+            &key,
+            rect,
+            label,
+            active,
+            accent.with_alpha(60),
+            text_color,
+            9.0,
+        )?
+        .0
+        {
+            model.dcc.bake_size = size;
+        }
+        bx2 += w + 4.0;
+    }
+    let pad_label = format!("{}:{}", strings.dcc_bake_padding, model.dcc.bake_padding_px);
+    let pw = (approx_text_width(&pad_label, 9.0) + 12.0).max(56.0);
+    let prect = make_rect(bx2, cursor_y, bx2 + pw, cursor_y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "dcc.bake.pad",
+        prect,
+        &pad_label,
+        true,
+        text_color,
+    )? {
+        model.dcc.bake_padding_px = match model.dcc.bake_padding_px {
+            0 => 2,
+            2 => 4,
+            4 => 8,
+            _ => 0,
+        };
+    }
+    bx2 += pw + 4.0;
+    let palette_button_label = format!("P{}", model.dcc.bake_palette_preset + 1);
+    let pal_rect = make_rect(bx2, cursor_y, bx2 + 34.0, cursor_y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "dcc.bake.palette",
+        pal_rect,
+        &palette_button_label,
+        true,
+        text_color,
+    )? {
+        model.dcc.bake_palette_preset = (model.dcc.bake_palette_preset + 1) % 3;
+    }
+    bx2 += 38.0;
+    let bw = (approx_text_width(strings.dcc_bake, 9.0) + 16.0).max(56.0);
+    if bx2 + bw > right {
+        bx2 = left;
+        cursor_y += button_h + 2.0;
+    }
+    let brect = make_rect(bx2, cursor_y, bx2 + bw, cursor_y + button_h, content);
+    if ui_button(
+        ui,
+        text,
+        ppp,
+        "dcc.bake.run",
+        brect,
+        strings.dcc_bake,
+        true,
+        text_color,
+    )? {
+        match model.dcc.bake_texture_to_project(&model.project_dir, lang) {
+            Ok(path) => {
+                model.log_info(model.dcc.last_status.clone());
+                model.status = format!("Bake: {}", path.display());
+                model.dirty = true;
+            }
+            Err(err) => {
+                model.log_error(err.clone());
+                model.status = err;
+            }
+        }
+    }
+    cursor_y += button_h + 4.0;
+
+    // UV/bake report
+    let report = if model.dcc.last_bake_report.is_empty() {
+        model.dcc.last_uv_report.as_str()
+    } else {
+        model.dcc.last_bake_report.as_str()
+    };
+    if !report.is_empty() {
+        draw_text(ui, text, ppp, report, left, cursor_y, 9.0, muted)?;
+        cursor_y += 14.0;
+    }
+
     // Preview area
     let preview_top = cursor_y;
     let preview_bottom = content.max.y - 8.0;

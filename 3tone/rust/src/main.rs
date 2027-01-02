@@ -89,6 +89,7 @@ fn help_text() -> String {
   headless-smoke-no-audio <frames>               headless-запуск без звука
   headless-profile <frames>                      headless-запуск с профилем кадров
   native-render-check                            проверить рендер в окне и закадровом буфере
+  pbr-render-check                               проверить PBR и skinned PBR на реальном GL
   import-texture <image> <out.3tex>              импортировать PNG/BMP/TGA в .3tex
   export-texture <in.3tex> <out.png>             экспортировать .3tex в PNG
   import-mesh <mesh.obj> <out.3msh>              импортировать OBJ в .3msh
@@ -158,6 +159,9 @@ fn run(args: &[String]) -> Result<CliExit, String> {
         [command, frames] if is_smoke_command(command) => run_smoke_command(command, frames),
         [command] if command == "native-render-check" => {
             run_render_check(&platform()).map(|()| CliExit::Success)
+        }
+        [command] if command == "pbr-render-check" => {
+            run_pbr_render_check(&platform()).map(|()| CliExit::Success)
         }
         [command, input, output] if command == "import-texture" => {
             run_import_texture(input, output).map(|()| CliExit::Success)
@@ -593,6 +597,173 @@ fn run_smoke<P: Platform>(
 
 /// Verify the rendered scene: the centre pixel must sample the textured triangle and the
 /// bottom-left corner must remain the clear colour.
+fn build_pbr_check_mesh() -> Result<threetone::assets::MeshAsset, String> {
+    use threetone::assets::Vertex3;
+    threetone::assets::MeshAsset::new(
+        vec![
+            Vertex3::new([-0.7, -0.7, 0.0], [0.0, 0.0]),
+            Vertex3::new([0.7, -0.7, 0.0], [1.0, 0.0]),
+            Vertex3::new([0.0, 0.7, 0.0], [0.5, 1.0]),
+        ],
+        vec![0, 1, 2],
+    )
+    .map_err(|e| e.to_string())?
+    .with_normals(vec![[0.0, 0.0, 1.0]; 3])
+    .map_err(|e| e.to_string())
+}
+
+fn build_pbr_check_materials(
+) -> Result<(threetone::render::Material, threetone::render::Material), String> {
+    use threetone::material::PbrMaterialParams;
+    use threetone::render::Material;
+    let material = Material::pbr(PbrMaterialParams {
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 0.1,
+        roughness: 0.45,
+        emissive: [0.0, 0.75, 0.2],
+        normal_scale: None,
+        occlusion_strength: None,
+    })?;
+    let skinned = Material::pbr(PbrMaterialParams {
+        base_color: [0.9, 0.9, 1.0, 1.0],
+        metallic: 0.0,
+        roughness: 0.6,
+        emissive: [0.7, 0.15, 0.0],
+        normal_scale: None,
+        occlusion_strength: None,
+    })?;
+    Ok((material, skinned))
+}
+
+fn check_pbr_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    label: &str,
+) -> Result<[u8; 4], String> {
+    let center_x = width / 2;
+    let center_y = height / 2;
+    let center_index = ((center_y * width + center_x) * 4) as usize;
+    let center_slice = pixels
+        .get(center_index..center_index + 4)
+        .ok_or_else(|| format!("{label}: буфер пикселей слишком мал"))?;
+    let center = [
+        center_slice[0],
+        center_slice[1],
+        center_slice[2],
+        center_slice[3],
+    ];
+    // Background is cleared to near-black; a rendered PBR surface must be visibly non-black.
+    let center_max = center[0].max(center[1]).max(center[2]);
+    if center_max < 24 {
+        return Err(format!(
+            "{label}: ожидается видимый PBR-пиксель, но центр слишком тёмный: rgba={center:?}"
+        ));
+    }
+    Ok(center)
+}
+
+/// Real GL PBR check: compiles/links PBR and skinned-PBR programs, renders a small mesh,
+/// and verifies pixels are not background. Returns a clear error when GL is unavailable.
+fn run_pbr_render_check<P: Platform>(platform: &P) -> Result<(), String> {
+    use threetone::ga::Motor;
+    use threetone::render::{identity, DrawCommand};
+    use threetone::skinning::SkinWeights;
+
+    const WIDTH: u32 = 128;
+    const HEIGHT: u32 = 128;
+    let (mut window, mut graphics) = platform
+        .create_render_target("3Tone - проверка PBR", WIDTH, HEIGHT)
+        .map_err(|error| error.to_string())?;
+    window.poll_events().map_err(|error| error.to_string())?;
+
+    let mesh_data = build_pbr_check_mesh()?;
+    let (material_data, skinned_material_data) = build_pbr_check_materials()?;
+    let mut resources = ResourceArena::new();
+    let mesh = resources.insert(()).map_err(|error| error.to_string())?;
+    let material = resources.insert(()).map_err(|error| error.to_string())?;
+    let skinned_mesh = resources.insert(()).map_err(|error| error.to_string())?;
+    let skinned_material = resources.insert(()).map_err(|error| error.to_string())?;
+    let palette = resources.insert(()).map_err(|error| error.to_string())?;
+
+    graphics.begin_frame([WIDTH, HEIGHT])?;
+    with_context_renderer(&mut *graphics, false, |renderer| {
+        renderer.upload_mesh(mesh, &mesh_data)?;
+        renderer.upload_material(material, &material_data)?;
+        renderer.submit(&[
+            DrawCommand::SetViewport {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            DrawCommand::SetCamera {
+                view: identity(),
+                projection: identity(),
+            },
+            DrawCommand::Clear {
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+            },
+            DrawCommand::DrawIndexed {
+                mesh,
+                material,
+                model: identity(),
+                index_count: 3,
+            },
+        ])
+    })?;
+    let non_skinned_pixels = graphics.read_pixels(WIDTH, HEIGHT)?;
+    let non_skinned_center = check_pbr_pixels(&non_skinned_pixels, WIDTH, HEIGHT, "PBR")?;
+
+    with_context_renderer(&mut *graphics, false, |renderer| {
+        let skinned_weights = vec![SkinWeights::rigid(0); 3];
+        renderer.upload_skinned_mesh(skinned_mesh, &mesh_data, &skinned_weights)?;
+        renderer.upload_skinned_palette(palette, &[Motor::identity()])?;
+        renderer.upload_material(skinned_material, &skinned_material_data)?;
+        renderer.submit(&[
+            DrawCommand::SetViewport {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            DrawCommand::SetCamera {
+                view: identity(),
+                projection: identity(),
+            },
+            DrawCommand::Clear {
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+            },
+            DrawCommand::DrawSkinned {
+                mesh: skinned_mesh,
+                material: skinned_material,
+                model: identity(),
+                index_count: 3,
+                palette,
+            },
+        ])
+    })?;
+    let skinned_pixels = graphics.read_pixels(WIDTH, HEIGHT)?;
+    let skinned_center = check_pbr_pixels(&skinned_pixels, WIDTH, HEIGHT, "skinned PBR")?;
+    graphics.end_frame()?;
+    graphics.release_all()?;
+    println!(
+        "PBR-проверка: {} PBR центр=rgba({},{},{},{}) skinned PBR центр=rgba({},{},{},{})",
+        platform.name(),
+        non_skinned_center[0],
+        non_skinned_center[1],
+        non_skinned_center[2],
+        non_skinned_center[3],
+        skinned_center[0],
+        skinned_center[1],
+        skinned_center[2],
+        skinned_center[3]
+    );
+    Ok(())
+}
+
 fn check_scene_pixels(
     pixels: &[u8],
     width: u32,
@@ -1599,6 +1770,7 @@ mod tests {
             "headless-smoke-no-audio",
             "headless-profile",
             "native-render-check",
+            "pbr-render-check",
             "import-texture",
             "export-texture",
             "import-mesh",
@@ -1612,6 +1784,49 @@ mod tests {
         ] {
             assert!(help.contains(command), "help missing command {command}");
         }
+    }
+
+    #[test]
+    fn build_pbr_check_mesh_has_positions_normals_and_triangle() {
+        let mesh = build_pbr_check_mesh().expect("pbr check mesh must build");
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        let normals = mesh.normals().expect("pbr check mesh must have normals");
+        assert_eq!(normals.len(), 3);
+        for normal in normals {
+            assert!(normal
+                .iter()
+                .zip([0.0_f32, 0.0, 1.0])
+                .all(|(actual, expected)| (actual - expected).abs() <= 1e-6));
+        }
+    }
+
+    #[test]
+    fn check_pbr_pixels_accepts_visible_center_and_rejects_dark_center() {
+        let mut pixels = vec![0_u8; 4 * 4 * 4];
+        // center of 4x4 is (2,2)
+        let center = ((2 * 4 + 2) * 4) as usize;
+        pixels[center] = 10;
+        pixels[center + 1] = 200;
+        pixels[center + 2] = 30;
+        pixels[center + 3] = 255;
+        let ok = check_pbr_pixels(&pixels, 4, 4, "PBR").expect("visible pixel must pass");
+        assert_eq!(ok, [10, 200, 30, 255]);
+
+        let dark = vec![0_u8; 4 * 4 * 4];
+        let err = check_pbr_pixels(&dark, 4, 4, "PBR").expect_err("dark pixel must fail");
+        assert!(err.contains("PBR"));
+        assert!(err.contains("rgba"));
+    }
+
+    #[test]
+    fn pbr_render_check_reports_unavailable_context_as_error() {
+        // No real GL window is available in this unit-test context; the command must
+        // return a clear error rather than panic or silently succeed.
+        let platform = HeadlessPlatform::new(1).expect("headless platform");
+        let err = run_pbr_render_check(&platform)
+            .expect_err("headless platform must not provide a native GL context");
+        assert!(!err.trim().is_empty());
     }
 
     #[test]
