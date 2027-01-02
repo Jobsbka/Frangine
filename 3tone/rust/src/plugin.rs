@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::json::{self, JsonError, Value as JsonValue};
+use crate::ogon::{
+    OgonDocument, OgonError, OgonLimits, OgonMetadata, OgonNode, OgonParseOptions, OgonValue,
+    OGON_VERSION,
+};
 
 /// Supported plugin manifest JSON schema version.
 pub const PLUGIN_SCHEMA: u64 = 1;
@@ -17,8 +21,20 @@ pub const MAX_PLUGINS: usize = 128;
 pub const MAX_DEPENDENCIES: usize = 32;
 /// Maximum number of extension points per manifest or registry.
 pub const MAX_EXTENSION_POINTS: usize = 32;
+/// Maximum number of capabilities per manifest.
+pub const MAX_CAPABILITIES: usize = 32;
 /// Maximum number of handlers registered on one extension point.
 pub const MAX_HANDLERS_PER_POINT: usize = 128;
+/// Canonical OGON format identifier for a plugin manifest document.
+pub const MANIFEST_OGON_FORMAT: &str = "3tone.plugin.manifest";
+/// Canonical OGON schema identifier for a plugin manifest document.
+pub const MANIFEST_OGON_SCHEMA: &str = "1";
+/// Maximum accepted plugin manifest OGON source size in bytes.
+pub const MAX_MANIFEST_OGON_BYTES: usize = 64 * 1024;
+/// Canonical OGON node type for a serialized plugin manifest.
+pub(crate) const MANIFEST_OGON_NODE_TYPE: &str = "PluginManifest";
+/// Canonical OGON node id prefix for a serialized plugin manifest.
+pub(crate) const MANIFEST_OGON_NODE_PREFIX: &str = "manifest:";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Typed plugin manifest and registry errors.
@@ -66,6 +82,12 @@ pub enum PluginError {
     },
     /// JSON parse or write error.
     Json(JsonError),
+    /// OGON parse or write error.
+    Ogon(OgonError),
+    /// JSON input was supplied where strict OGON was required.
+    JsonNotAllowed,
+    /// OGON document structure or metadata is invalid for a plugin manifest.
+    InvalidOgon(String),
 }
 
 impl fmt::Display for PluginError {
@@ -96,6 +118,9 @@ impl fmt::Display for PluginError {
             Self::Cycle(path) => write!(f, "plugin dependency cycle: {}", path.join(" -> ")),
             Self::LimitExceeded { what, limit } => write!(f, "{what} exceeds limit {limit}"),
             Self::Json(err) => write!(f, "plugin json error: {err}"),
+            Self::Ogon(err) => write!(f, "plugin ogon error: {err}"),
+            Self::JsonNotAllowed => f.write_str("plugin manifest OGON accepts OGON text, not JSON"),
+            Self::InvalidOgon(msg) => write!(f, "invalid plugin OGON: {msg}"),
         }
     }
 }
@@ -104,6 +129,7 @@ impl std::error::Error for PluginError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Json(err) => Some(err),
+            Self::Ogon(err) => Some(err),
             _ => None,
         }
     }
@@ -112,6 +138,12 @@ impl std::error::Error for PluginError {
 impl From<JsonError> for PluginError {
     fn from(value: JsonError) -> Self {
         Self::Json(value)
+    }
+}
+
+impl From<OgonError> for PluginError {
+    fn from(value: OgonError) -> Self {
+        Self::Ogon(value)
     }
 }
 
@@ -221,10 +253,12 @@ pub struct PluginManifest {
     pub dependencies: Vec<Dependency>,
     /// Sorted extension point names declared by the plugin.
     pub extension_points: Vec<String>,
+    /// Sorted capability names required by the plugin.
+    pub capabilities: Vec<String>,
 }
 
 impl PluginManifest {
-    /// Create a manifest with an empty description, dependencies, and extension points.
+    /// Create a manifest with an empty description, dependencies, extension points, and capabilities.
     pub fn new(name: impl Into<String>, version: Version) -> Result<Self, PluginError> {
         let name = name.into();
         validate_name(&name)?;
@@ -234,6 +268,7 @@ impl PluginManifest {
             description: String::new(),
             dependencies: Vec::new(),
             extension_points: Vec::new(),
+            capabilities: Vec::new(),
         })
     }
 
@@ -303,7 +338,31 @@ impl PluginManifest {
         Ok(())
     }
 
-    /// Validate names, descriptions, dependency lists, and extension points.
+    /// Add a validated unique capability name, keeping capabilities sorted.
+    pub fn add_capability(&mut self, capability: impl Into<String>) -> Result<(), PluginError> {
+        let capability = capability.into();
+        validate_name(&capability)?;
+        if self.capabilities.len() >= MAX_CAPABILITIES {
+            return Err(PluginError::LimitExceeded {
+                what: "capabilities",
+                limit: MAX_CAPABILITIES,
+            });
+        }
+        if self
+            .capabilities
+            .iter()
+            .any(|existing| existing == &capability)
+        {
+            return Err(PluginError::InvalidManifest(format!(
+                "duplicate capability '{capability}'"
+            )));
+        }
+        self.capabilities.push(capability);
+        self.capabilities.sort();
+        Ok(())
+    }
+
+    /// Validate names, descriptions, dependency lists, extension points, and capabilities.
     pub fn validate(&self) -> Result<(), PluginError> {
         validate_name(&self.name)?;
         if self.description.len() > MAX_DESCRIPTION_LEN {
@@ -352,6 +411,21 @@ impl PluginManifest {
                 return Err(PluginError::DuplicateExtensionPoint(point.clone()));
             }
         }
+        if self.capabilities.len() > MAX_CAPABILITIES {
+            return Err(PluginError::LimitExceeded {
+                what: "capabilities",
+                limit: MAX_CAPABILITIES,
+            });
+        }
+        let mut capabilities = BTreeSet::new();
+        for capability in &self.capabilities {
+            validate_name(capability)?;
+            if !capabilities.insert(capability.as_str()) {
+                return Err(PluginError::InvalidManifest(format!(
+                    "duplicate capability '{capability}'"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -390,6 +464,13 @@ impl PluginManifest {
             .map(JsonValue::String)
             .collect();
         root.insert("extension_points".to_owned(), JsonValue::Array(points));
+        let capabilities = self
+            .capabilities
+            .iter()
+            .cloned()
+            .map(JsonValue::String)
+            .collect();
+        root.insert("capabilities".to_owned(), JsonValue::Array(capabilities));
         Ok(JsonValue::Object(root.into_iter().collect()))
     }
 
@@ -431,12 +512,18 @@ impl PluginManifest {
             .ok_or_else(|| {
                 PluginError::InvalidManifest("extension_points must be array".to_owned())
             })?;
+        let capabilities_value = match json_get(value, "capabilities") {
+            Some(value) => Some(value.as_array().ok_or_else(|| {
+                PluginError::InvalidManifest("capabilities must be array".to_owned())
+            })?),
+            None => None,
+        };
 
         // Reject unknown keys for strictness.
         for (key, _) in obj {
             match key.as_str() {
                 "schema" | "name" | "version" | "description" | "dependencies"
-                | "extension_points" => {}
+                | "extension_points" | "capabilities" => {}
                 _ => {
                     return Err(PluginError::InvalidManifest(format!(
                         "unknown field '{key}'"
@@ -447,36 +534,8 @@ impl PluginManifest {
 
         let mut manifest = PluginManifest::new(name, Version::parse(version)?)?;
         manifest = manifest.with_description(description)?;
-        if deps_value.len() > MAX_DEPENDENCIES {
-            return Err(PluginError::LimitExceeded {
-                what: "dependencies",
-                limit: MAX_DEPENDENCIES,
-            });
-        }
-        for dep in deps_value {
-            let dep_obj = dep.as_object().ok_or_else(|| {
-                PluginError::InvalidManifest("dependency must be object".to_owned())
-            })?;
-            for (key, _) in dep_obj {
-                match key.as_str() {
-                    "name" | "version" => {}
-                    _ => {
-                        return Err(PluginError::InvalidManifest(format!(
-                            "unknown dependency field '{key}'"
-                        )))
-                    }
-                }
-            }
-            let dep_name = dep.get("name").and_then(JsonValue::as_str).ok_or_else(|| {
-                PluginError::InvalidManifest("dependency.name must be string".to_owned())
-            })?;
-            let dep_version = dep
-                .get("version")
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    PluginError::InvalidManifest("dependency.version must be string".to_owned())
-                })?;
-            manifest.add_dependency(Dependency::new(dep_name, Version::parse(dep_version)?)?)?;
+        for dependency in parse_json_dependencies(deps_value)? {
+            manifest.add_dependency(dependency)?;
         }
         if points_value.len() > MAX_EXTENSION_POINTS {
             return Err(PluginError::LimitExceeded {
@@ -490,6 +549,20 @@ impl PluginManifest {
             })?;
             manifest.add_extension_point(point)?;
         }
+        if let Some(capabilities_value) = capabilities_value {
+            if capabilities_value.len() > MAX_CAPABILITIES {
+                return Err(PluginError::LimitExceeded {
+                    what: "capabilities",
+                    limit: MAX_CAPABILITIES,
+                });
+            }
+            for capability in capabilities_value {
+                let capability = capability.as_str().ok_or_else(|| {
+                    PluginError::InvalidManifest("capability must be string".to_owned())
+                })?;
+                manifest.add_capability(capability)?;
+            }
+        }
         manifest.validate()?;
         Ok(manifest)
     }
@@ -499,13 +572,372 @@ impl PluginManifest {
         let value = json::parse(text)?;
         Self::from_json(&value)
     }
+
+    /// Serialize the validated manifest to a canonical schema-1 OGON document.
+    ///
+    /// The document uses `#!ogon version 1.0`, `#!format "3tone.plugin.manifest"`,
+    /// `#!schema "1"`, and exactly one `@PluginManifest manifest:<name>` node.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, PluginError> {
+        let node = manifest_ogon_node(self)?;
+        let mut document = OgonDocument::new();
+        document.metadata = manifest_ogon_metadata();
+        document.graph.add_node(node)?;
+        Ok(document)
+    }
+
+    /// Serialize the validated manifest to a canonical OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, PluginError> {
+        let document = self.to_ogon_document()?;
+        let text = document.to_ogon()?;
+        if text.len() > MAX_MANIFEST_OGON_BYTES {
+            return Err(PluginError::LimitExceeded {
+                what: "manifest_ogon_bytes",
+                limit: MAX_MANIFEST_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON document into a manifest.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, PluginError> {
+        validate_manifest_ogon_metadata(&document.metadata)?;
+        if !document.schemas.is_empty() {
+            return Err(PluginError::InvalidOgon(
+                "plugin manifest OGON document must not contain schemas".to_owned(),
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(PluginError::InvalidOgon(
+                "plugin manifest OGON document must not contain edges".to_owned(),
+            ));
+        }
+        if !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(PluginError::InvalidOgon(
+                "plugin manifest OGON document must not contain data/table/template blocks"
+                    .to_owned(),
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(PluginError::InvalidOgon(format!(
+                "plugin manifest OGON document must contain exactly one node, got {}",
+                document.graph.nodes.len()
+            )));
+        }
+        let node = document.graph.nodes.first().ok_or_else(|| {
+            PluginError::InvalidOgon(
+                "plugin manifest OGON document must contain exactly one node".to_owned(),
+            )
+        })?;
+        manifest_from_ogon_node(node)
+    }
+
+    /// Parse a strict schema-1 OGON string into a manifest.
+    ///
+    /// Empty input, JSON objects/arrays, `@include`, malformed OGON, oversized
+    /// input, and unknown metadata or attribute fields are rejected.
+    pub fn from_ogon_str(text: &str) -> Result<Self, PluginError> {
+        if text.len() > MAX_MANIFEST_OGON_BYTES {
+            return Err(PluginError::LimitExceeded {
+                what: "manifest_ogon_bytes",
+                limit: MAX_MANIFEST_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(PluginError::InvalidOgon(
+                "plugin manifest OGON is empty".to_owned(),
+            ));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(PluginError::JsonNotAllowed);
+        }
+        let limits = OgonLimits {
+            max_input_bytes: MAX_MANIFEST_OGON_BYTES,
+            ..OgonLimits::default()
+        };
+        let options = OgonParseOptions::default().with_limits(limits);
+        let document = OgonDocument::parse_with_options(text, &options)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
+fn manifest_ogon_metadata() -> OgonMetadata {
+    let mut custom = BTreeMap::new();
+    custom.insert("format".to_owned(), MANIFEST_OGON_FORMAT.to_owned());
+    custom.insert("schema".to_owned(), MANIFEST_OGON_SCHEMA.to_owned());
+    OgonMetadata {
+        version: Some(OGON_VERSION.to_owned()),
+        author: None,
+        description: None,
+        custom,
+    }
+}
+
+pub(crate) fn validate_manifest_ogon_metadata(metadata: &OgonMetadata) -> Result<(), PluginError> {
+    if metadata.version.as_deref() != Some(OGON_VERSION) {
+        return Err(PluginError::InvalidOgon(
+            "plugin manifest OGON must declare #!ogon version 1.0".to_owned(),
+        ));
+    }
+    if metadata.author.is_some() || metadata.description.is_some() {
+        return Err(PluginError::InvalidOgon(
+            "plugin manifest OGON must not contain author or description metadata".to_owned(),
+        ));
+    }
+    if metadata.custom.len() != 2
+        || metadata.custom.get("format").map(String::as_str) != Some(MANIFEST_OGON_FORMAT)
+    {
+        return Err(PluginError::InvalidOgon(format!(
+            "plugin manifest OGON must declare format \"{MANIFEST_OGON_FORMAT}\""
+        )));
+    }
+    if metadata.custom.get("schema").map(String::as_str) != Some(MANIFEST_OGON_SCHEMA) {
+        return Err(PluginError::InvalidOgon(format!(
+            "plugin manifest OGON must declare schema \"{MANIFEST_OGON_SCHEMA}\""
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn manifest_ogon_node(manifest: &PluginManifest) -> Result<OgonNode, PluginError> {
+    manifest.validate()?;
+    let id = format!("{MANIFEST_OGON_NODE_PREFIX}{}", manifest.name);
+    let mut node = OgonNode::new(MANIFEST_OGON_NODE_TYPE, id);
+    node.attributes
+        .insert("name".to_owned(), OgonValue::String(manifest.name.clone()));
+    node.attributes.insert(
+        "version".to_owned(),
+        OgonValue::String(manifest.version.to_string()),
+    );
+    node.attributes.insert(
+        "description".to_owned(),
+        OgonValue::String(manifest.description.clone()),
+    );
+
+    let mut dependencies = manifest.dependencies.clone();
+    dependencies.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+    let dependency_values = dependencies
+        .iter()
+        .map(|dep| {
+            let mut entry = BTreeMap::new();
+            entry.insert("name".to_owned(), OgonValue::String(dep.name.clone()));
+            entry.insert(
+                "version".to_owned(),
+                OgonValue::String(dep.version.to_string()),
+            );
+            OgonValue::Object(entry)
+        })
+        .collect();
+    node.attributes.insert(
+        "dependencies".to_owned(),
+        OgonValue::Array(dependency_values),
+    );
+
+    let mut points = manifest.extension_points.clone();
+    points.sort();
+    node.attributes.insert(
+        "extension_points".to_owned(),
+        OgonValue::Array(points.into_iter().map(OgonValue::String).collect()),
+    );
+
+    let mut capabilities = manifest.capabilities.clone();
+    capabilities.sort();
+    node.attributes.insert(
+        "capabilities".to_owned(),
+        OgonValue::Array(capabilities.into_iter().map(OgonValue::String).collect()),
+    );
+    Ok(node)
+}
+
+pub(crate) fn manifest_from_ogon_node(node: &OgonNode) -> Result<PluginManifest, PluginError> {
+    if node.type_name != MANIFEST_OGON_NODE_TYPE {
+        return Err(PluginError::InvalidOgon(format!(
+            "plugin manifest OGON node type must be {MANIFEST_OGON_NODE_TYPE:?}, got {:?}",
+            node.type_name
+        )));
+    }
+    if !node.tags.is_empty() {
+        return Err(PluginError::InvalidOgon(
+            "plugin manifest OGON node must not have tags".to_owned(),
+        ));
+    }
+    for key in node.attributes.keys() {
+        match key.as_str() {
+            "name" | "version" | "description" | "dependencies" | "extension_points"
+            | "capabilities" => {}
+            _ => {
+                return Err(PluginError::InvalidOgon(format!(
+                    "unknown plugin manifest attribute '{key}'"
+                )))
+            }
+        }
+    }
+    let required_attr = |key: &str| -> Result<&OgonValue, PluginError> {
+        node.attributes.get(key).ok_or_else(|| {
+            PluginError::InvalidOgon(format!("plugin manifest node is missing '{key}'"))
+        })
+    };
+    let name = required_attr("name")?.as_str().ok_or_else(|| {
+        PluginError::InvalidOgon("plugin manifest 'name' must be a string".to_owned())
+    })?;
+    let expected_id = format!("{MANIFEST_OGON_NODE_PREFIX}{name}");
+    if node.id != expected_id {
+        return Err(PluginError::InvalidOgon(format!(
+            "plugin manifest node id must be {expected_id:?}, got {:?}",
+            node.id
+        )));
+    }
+    let version = required_attr("version")?.as_str().ok_or_else(|| {
+        PluginError::InvalidOgon("plugin manifest 'version' must be a string".to_owned())
+    })?;
+    let description = required_attr("description")?.as_str().ok_or_else(|| {
+        PluginError::InvalidOgon("plugin manifest 'description' must be a string".to_owned())
+    })?;
+    let mut manifest = PluginManifest::new(name, Version::parse(version)?)?;
+    manifest = manifest.with_description(description)?;
+
+    for dependency in parse_ogon_dependencies(required_attr("dependencies")?)? {
+        manifest.add_dependency(dependency)?;
+    }
+    let points = parse_ogon_string_array(
+        required_attr("extension_points")?,
+        "plugin manifest 'extension_points' must be an array",
+        "plugin manifest extension point must be a string",
+        MAX_EXTENSION_POINTS,
+        "extension_points",
+    )?;
+    for point in points {
+        manifest.add_extension_point(point)?;
+    }
+    let capabilities = parse_ogon_string_array(
+        required_attr("capabilities")?,
+        "plugin manifest 'capabilities' must be an array",
+        "plugin manifest capability must be a string",
+        MAX_CAPABILITIES,
+        "capabilities",
+    )?;
+    for capability in capabilities {
+        manifest.add_capability(capability)?;
+    }
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+fn parse_ogon_string_array(
+    value: &OgonValue,
+    array_message: &str,
+    item_message: &str,
+    max: usize,
+    what: &'static str,
+) -> Result<Vec<String>, PluginError> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| PluginError::InvalidOgon(array_message.to_owned()))?;
+    if items.len() > max {
+        return Err(PluginError::LimitExceeded { what, limit: max });
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let text = item
+            .as_str()
+            .ok_or_else(|| PluginError::InvalidOgon(item_message.to_owned()))?;
+        parsed.push(text.to_owned());
+    }
+    Ok(parsed)
+}
+
+fn parse_ogon_dependencies(value: &OgonValue) -> Result<Vec<Dependency>, PluginError> {
+    let dependencies = value.as_array().ok_or_else(|| {
+        PluginError::InvalidOgon("plugin manifest 'dependencies' must be an array".to_owned())
+    })?;
+    if dependencies.len() > MAX_DEPENDENCIES {
+        return Err(PluginError::LimitExceeded {
+            what: "dependencies",
+            limit: MAX_DEPENDENCIES,
+        });
+    }
+    let mut parsed = Vec::with_capacity(dependencies.len());
+    for dependency in dependencies {
+        let object = dependency.as_object().ok_or_else(|| {
+            PluginError::InvalidOgon(
+                "plugin manifest dependency entry must be an object".to_owned(),
+            )
+        })?;
+        for key in object.keys() {
+            match key.as_str() {
+                "name" | "version" => {}
+                _ => {
+                    return Err(PluginError::InvalidOgon(format!(
+                        "unknown plugin dependency attribute '{key}'"
+                    )))
+                }
+            }
+        }
+        let name = object
+            .get("name")
+            .and_then(OgonValue::as_str)
+            .ok_or_else(|| {
+                PluginError::InvalidOgon(
+                    "plugin manifest dependency 'name' must be a string".to_owned(),
+                )
+            })?;
+        let version = object
+            .get("version")
+            .and_then(OgonValue::as_str)
+            .ok_or_else(|| {
+                PluginError::InvalidOgon(
+                    "plugin manifest dependency 'version' must be a string".to_owned(),
+                )
+            })?;
+        parsed.push(Dependency::new(name, Version::parse(version)?)?);
+    }
+    Ok(parsed)
 }
 
 fn json_get<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.get(key)
 }
 
-fn validate_name(name: &str) -> Result<(), PluginError> {
+fn parse_json_dependencies(deps_value: &[JsonValue]) -> Result<Vec<Dependency>, PluginError> {
+    if deps_value.len() > MAX_DEPENDENCIES {
+        return Err(PluginError::LimitExceeded {
+            what: "dependencies",
+            limit: MAX_DEPENDENCIES,
+        });
+    }
+    let mut dependencies = Vec::with_capacity(deps_value.len());
+    for dep in deps_value {
+        let dep_obj = dep
+            .as_object()
+            .ok_or_else(|| PluginError::InvalidManifest("dependency must be object".to_owned()))?;
+        for (key, _) in dep_obj {
+            match key.as_str() {
+                "name" | "version" => {}
+                _ => {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "unknown dependency field '{key}'"
+                    )))
+                }
+            }
+        }
+        let dep_name = dep.get("name").and_then(JsonValue::as_str).ok_or_else(|| {
+            PluginError::InvalidManifest("dependency.name must be string".to_owned())
+        })?;
+        let dep_version = dep
+            .get("version")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                PluginError::InvalidManifest("dependency.version must be string".to_owned())
+            })?;
+        dependencies.push(Dependency::new(dep_name, Version::parse(dep_version)?)?);
+    }
+    Ok(dependencies)
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<(), PluginError> {
     if name.is_empty() || name.len() > MAX_NAME_LEN {
         return Err(PluginError::InvalidName(name.to_owned()));
     }
@@ -1151,5 +1583,177 @@ mod tests {
             checksum = checksum.wrapping_add(order[0].len() as u64);
         }
         assert_eq!(checksum, 200 * (33 + 4));
+    }
+
+    fn full_manifest() -> PluginManifest {
+        let mut manifest = manifest("core.render", "1.2.3")
+            .with_description("render core")
+            .unwrap_or_else(|_| panic!("desc"));
+        manifest
+            .add_dependency(
+                Dependency::new(
+                    "core.math",
+                    Version::parse("0.1.0").unwrap_or_else(|_| panic!("v")),
+                )
+                .unwrap_or_else(|_| panic!("dep")),
+            )
+            .unwrap_or_else(|_| panic!("add dep"));
+        manifest
+            .add_extension_point("render.pass")
+            .unwrap_or_else(|_| panic!("ep"));
+        manifest
+            .add_extension_point("render.debug")
+            .unwrap_or_else(|_| panic!("ep"));
+        manifest
+            .add_capability("gpu.shader")
+            .unwrap_or_else(|_| panic!("cap"));
+        manifest
+            .add_capability("fs.read")
+            .unwrap_or_else(|_| panic!("cap"));
+        manifest
+    }
+
+    #[test]
+    fn manifest_ogon_round_trip_is_canonical_and_strict() {
+        let full = full_manifest();
+        let first = full.to_ogon_string().unwrap_or_else(|_| panic!("ogon"));
+        let second = full.to_ogon_string().unwrap_or_else(|_| panic!("ogon"));
+        assert_eq!(first, second);
+        assert!(first.contains("#!ogon version 1.0\n"));
+        assert!(first.contains("#!format \"3tone.plugin.manifest\"\n"));
+        assert!(first.contains("#!schema \"1\"\n"));
+        assert!(first.contains("@PluginManifest \"manifest:core.render\" "));
+        assert!(first.contains("dependencies=[{name=\"core.math\", version=\"0.1.0\"}]"));
+        assert!(first.contains("extension_points=[\"render.debug\", \"render.pass\"]"));
+        assert!(first.contains("capabilities=[\"fs.read\", \"gpu.shader\"]"));
+
+        let parsed = PluginManifest::from_ogon_str(&first).unwrap_or_else(|_| panic!("from ogon"));
+        assert_eq!(parsed, full);
+        assert_eq!(
+            parsed.to_ogon_string().unwrap_or_else(|_| panic!("ogon")),
+            first
+        );
+
+        // Manifest with empty optional collections still round-trips.
+        let empty = manifest("p", "1.0.0");
+        let text = empty.to_ogon_string().unwrap_or_else(|_| panic!("ogon"));
+        let parsed = PluginManifest::from_ogon_str(&text).unwrap_or_else(|_| panic!("parse"));
+        assert_eq!(parsed, empty);
+    }
+
+    #[test]
+    fn manifest_ogon_rejects_json_and_malformed_documents() {
+        let manifest = full_manifest();
+        let valid = manifest.to_ogon_string().unwrap_or_else(|_| panic!("ogon"));
+
+        for bad in [
+            "{\"schema\":1}",
+            "[]",
+            "   ",
+            "",
+            "#!ogon version 1.0\n#!format \"3tone.plugin.manifest\"\n#!schema \"1\"\n@PluginManifest manifest:core.render (name=\"core.render\")\n",
+            &valid.replace("3tone.plugin.manifest", "3tone.other"),
+            &valid.replace("#!schema \"1\"", "#!schema \"2\""),
+            &valid.replace("#!ogon version 1.0\n", ""),
+            &valid.replace("manifest:core.render", "manifest:other"),
+            &valid.replace("version=\"1.2.3\"", "version=\"1\""),
+        ] {
+            let result = PluginManifest::from_ogon_str(bad);
+            assert!(result.is_err(), "bad manifest OGON must fail: {bad}");
+        }
+        assert!(matches!(
+            PluginManifest::from_ogon_str("{\"schema\":1}"),
+            Err(PluginError::JsonNotAllowed)
+        ));
+        let oversized = " ".repeat(MAX_MANIFEST_OGON_BYTES + 1);
+        assert!(matches!(
+            PluginManifest::from_ogon_str(&oversized),
+            Err(PluginError::LimitExceeded {
+                what: "manifest_ogon_bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn manifest_ogon_rejects_extra_content_and_attribute_types() {
+        let metadata = "#!ogon version 1.0\n#!format \"3tone.plugin.manifest\"\n#!schema \"1\"\n";
+        let cases = [
+            format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[], capabilities=[], extra=1)\n"),
+            format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[])\n"),
+            format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[{{}}], extension_points=[], capabilities=[])\n"),
+            format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[1], capabilities=[])\n"),
+            format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[], capabilities=[false])\n"),
+            format!("{metadata}@Other manifest:p (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[], capabilities=[])\n"),
+            format!("{metadata}@PluginManifest \"manifest:p\" [tag] (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[], capabilities=[])\n"),
+            format!("{metadata}#!author \"someone\"\n@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[], capabilities=[])\n"),
+        ];
+        for case in cases {
+            assert!(
+                PluginManifest::from_ogon_str(&case).is_err(),
+                "case must be rejected: {case}"
+            );
+        }
+        // Duplicate dependency/capability/extension point in arrays is rejected.
+        let dup_dep = format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[{{name=\"d\", version=\"1.0.0\"}}, {{name=\"d\", version=\"1.0.0\"}}], extension_points=[], capabilities=[])\n");
+        match PluginManifest::from_ogon_str(&dup_dep) {
+            Err(PluginError::InvalidManifest(_)) => {}
+            other => panic!("expected duplicate dependency error, got {other:?}"),
+        }
+        let dup_cap = format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[], capabilities=[\"a\", \"a\"])\n");
+        assert!(matches!(
+            PluginManifest::from_ogon_str(&dup_cap),
+            Err(PluginError::InvalidManifest(_))
+        ));
+        // Invalid dependency version and invalid capability names are typed errors.
+        let bad_version = format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[{{name=\"d\", version=\"1\"}}], extension_points=[], capabilities=[])\n");
+        assert!(matches!(
+            PluginManifest::from_ogon_str(&bad_version),
+            Err(PluginError::InvalidVersion(_))
+        ));
+        let bad_cap = format!("{metadata}@PluginManifest \"manifest:p\" (name=\"p\", version=\"1.0.0\", description=\"\", dependencies=[], extension_points=[], capabilities=[\"9bad\"])\n");
+        assert!(matches!(
+            PluginManifest::from_ogon_str(&bad_cap),
+            Err(PluginError::InvalidName(_))
+        ));
+    }
+
+    #[test]
+    fn manifest_capabilities_validate_and_round_trip_json() {
+        let full = full_manifest();
+        let json = full.to_json_string().unwrap_or_else(|_| panic!("json"));
+        assert!(json.contains("\"capabilities\":[\"fs.read\",\"gpu.shader\"]"));
+        let parsed = PluginManifest::from_json_str(&json).unwrap_or_else(|_| panic!("parse"));
+        assert_eq!(parsed, full);
+
+        let legacy = r#"{"schema":1,"name":"p","version":"1.0.0","description":"","dependencies":[],"extension_points":[]}"#;
+        let parsed = PluginManifest::from_json_str(legacy).unwrap_or_else(|_| panic!("legacy"));
+        assert!(parsed.capabilities.is_empty());
+
+        let mut limited = manifest("p", "1.0.0");
+        for i in 0..MAX_CAPABILITIES {
+            limited
+                .add_capability(format!("cap_{i}"))
+                .unwrap_or_else(|_| panic!("cap"));
+        }
+        assert!(matches!(
+            limited.add_capability("cap_over"),
+            Err(PluginError::LimitExceeded {
+                what: "capabilities",
+                ..
+            })
+        ));
+        assert!(matches!(
+            limited.add_capability("9bad"),
+            Err(PluginError::InvalidName(_))
+        ));
+        let mut single = manifest("p", "1.0.0");
+        single
+            .add_capability("cap_0")
+            .unwrap_or_else(|_| panic!("cap"));
+        assert!(matches!(
+            single.add_capability("cap_0"),
+            Err(PluginError::InvalidManifest(_))
+        ));
     }
 }

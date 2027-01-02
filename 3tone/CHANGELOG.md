@@ -187,6 +187,17 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - **PBR GL check** (T-323d): CLI `pbr-render-check` проверяет реальный
   рендер PBR и skinned PBR на OpenGL.
 
+
+### 02.01.2027 — волна 6 (Story runtime UI, script/plugin runtime, AI perception/utility, DCC rig core)
+
+- **Story runtime preview** (T-332b): Play-режим в Story workspace поверх
+  `StoryRuntime`, состояние/цели/переменные/диалоги/OGON.
+- **Script/plugin runtime** (T-331a): OGON manifest `3tone.plugin.manifest`,
+  `ScriptRuntime` sandbox DSL handlers с лимитами/capabilities, OGON bundle.
+- **AI** (T-324d): Perception (range/FOV/LOS/memory) и Utility AI.
+- **DCC rig core** (T-338c1): `DccRig` auto_bind/from_explicit и деформация
+  позой (LBS/DQS) для превью без мутации bind-меша.
+
 ## 0.5.0
 
 ### Added

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::navgrid::NavPoint;
+use crate::navgrid::{NavGrid, NavPoint};
 
 /// Maximum number of keys in a [`Blackboard`].
 pub const MAX_BLACKBOARD_KEYS: usize = 4096;
@@ -1848,6 +1848,816 @@ pub fn follow_nav_points(
     )
 }
 
+/// Maximum number of stimuli processed by perception in one sense call.
+pub const MAX_PERCEPTION_STIMULI: usize = 65_536;
+/// Maximum number of perceived targets returned/stored.
+pub const MAX_PERCEIVED_TARGETS: usize = 65_536;
+/// Maximum number of memory entries in [`PerceptionMemory`].
+pub const MAX_PERCEPTION_MEMORY: usize = 65_536;
+
+/// A world stimulus that can be perceived by an agent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stimulus {
+    /// Stable stimulus identifier (used for deterministic tie-breaking/memory).
+    pub id: u64,
+    /// Optional compact kind/tag.
+    pub kind: u32,
+    /// World position on the XZ/navigation plane as `[x, z]`.
+    pub position: [f32; 2],
+    /// Signal strength (finite, >= 0).
+    pub strength: f32,
+    /// Extra radius/extent (finite, >= 0), added to perception range for reach checks.
+    pub radius: f32,
+}
+
+impl Stimulus {
+    fn validate(&self) -> Result<(), AiError> {
+        validate_finite_vec2(self.position, "stimulus.position")?;
+        validate_finite_f32(self.strength, "stimulus.strength")?;
+        validate_finite_f32(self.radius, "stimulus.radius")?;
+        if self.strength < 0.0 {
+            return Err(AiError::InvalidParameter(
+                "stimulus.strength must be >= 0".to_owned(),
+            ));
+        }
+        if self.radius < 0.0 {
+            return Err(AiError::InvalidParameter(
+                "stimulus.radius must be >= 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Observer state for perception queries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Observer {
+    /// Observer world position on the XZ/navigation plane as `[x, z]`.
+    pub position: [f32; 2],
+    /// Facing direction on the XZ/navigation plane. Zero vector means omnidirectional.
+    pub facing: [f32; 2],
+}
+
+impl Observer {
+    fn validate(&self) -> Result<(), AiError> {
+        validate_finite_vec2(self.position, "observer.position")?;
+        validate_finite_vec2(self.facing, "observer.facing")
+    }
+}
+
+/// Configuration for [`Perception`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerceptionConfig {
+    /// Maximum perception range in world units (finite, >= 0).
+    pub max_range: f32,
+    /// Half field-of-view angle in degrees (finite, 0..=180).
+    pub half_fov_deg: f32,
+    /// Maximum number of targets returned by one sense call.
+    pub max_targets: usize,
+}
+
+impl PerceptionConfig {
+    /// Validates the configuration.
+    pub fn validate(&self) -> Result<(), AiError> {
+        validate_finite_f32(self.max_range, "perception.max_range")?;
+        validate_finite_f32(self.half_fov_deg, "perception.half_fov_deg")?;
+        if self.max_range < 0.0 {
+            return Err(AiError::InvalidParameter(
+                "perception.max_range must be >= 0".to_owned(),
+            ));
+        }
+        if !(0.0..=180.0).contains(&self.half_fov_deg) {
+            return Err(AiError::InvalidParameter(
+                "perception.half_fov_deg must be within 0..=180".to_owned(),
+            ));
+        }
+        if self.max_targets == 0 {
+            return Err(AiError::InvalidParameter(
+                "perception.max_targets must be greater than zero".to_owned(),
+            ));
+        }
+        if self.max_targets > MAX_PERCEIVED_TARGETS {
+            return Err(AiError::LimitExceeded(format!(
+                "perception.max_targets {} exceeds MAX_PERCEIVED_TARGETS {}",
+                self.max_targets, MAX_PERCEIVED_TARGETS
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A perceived stimulus with computed perception metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerceivedTarget {
+    pub id: u64,
+    pub kind: u32,
+    pub position: [f32; 2],
+    pub distance: f32,
+    pub strength: f32,
+    /// `true` when the target passed range/FOV and optional LOS checks.
+    pub visible: bool,
+}
+
+/// Deterministic perception query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Perception {
+    config: PerceptionConfig,
+}
+
+impl Perception {
+    /// Creates and validates a perception instance.
+    pub fn new(config: PerceptionConfig) -> Result<Self, AiError> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    /// Returns the configuration.
+    #[must_use]
+    pub fn config(&self) -> PerceptionConfig {
+        self.config
+    }
+
+    /// Senses stimuli without grid line-of-sight occlusion.
+    pub fn sense(
+        &self,
+        observer: Observer,
+        stimuli: &[Stimulus],
+    ) -> Result<Vec<PerceivedTarget>, AiError> {
+        self.sense_with_grid(observer, stimuli, None)
+    }
+
+    /// Senses stimuli with optional nav-grid line-of-sight occlusion.
+    ///
+    /// When `grid` is provided, observer and stimulus positions are mapped to grid cells
+    /// using [`NavGrid::world_to_grid`] and visibility requires
+    /// [`NavGrid::line_of_sight`]. Grid mapping/LOS errors are returned as typed
+    /// [`AiError::InvalidParameter`] / [`AiError::LimitExceeded`] with context.
+    pub fn sense_with_grid(
+        &self,
+        observer: Observer,
+        stimuli: &[Stimulus],
+        grid: Option<&NavGrid>,
+    ) -> Result<Vec<PerceivedTarget>, AiError> {
+        self.config.validate()?;
+        observer.validate()?;
+        if stimuli.len() > MAX_PERCEPTION_STIMULI {
+            return Err(AiError::LimitExceeded(format!(
+                "stimulus count {} exceeds MAX_PERCEPTION_STIMULI {}",
+                stimuli.len(),
+                MAX_PERCEPTION_STIMULI
+            )));
+        }
+
+        let facing = normalize_facing(observer.facing);
+        let cos_limit = (self.config.half_fov_deg.to_radians()).cos();
+        let mut out: Vec<PerceivedTarget> = Vec::new();
+        for stimulus in stimuli {
+            if let Some(target) =
+                self.evaluate_stimulus(observer, facing, cos_limit, stimulus, grid)?
+            {
+                out.push(target);
+            }
+        }
+
+        out.sort_by(|a, b| match a.distance.total_cmp(&b.distance) {
+            std::cmp::Ordering::Equal => match a.id.cmp(&b.id) {
+                std::cmp::Ordering::Equal => a.kind.cmp(&b.kind),
+                other => other,
+            },
+            other => other,
+        });
+
+        if out.len() > self.config.max_targets {
+            out.truncate(self.config.max_targets);
+        }
+        Ok(out)
+    }
+
+    fn evaluate_stimulus(
+        &self,
+        observer: Observer,
+        facing: Option<[f32; 2]>,
+        cos_limit: f32,
+        stimulus: &Stimulus,
+        grid: Option<&NavGrid>,
+    ) -> Result<Option<PerceivedTarget>, AiError> {
+        stimulus.validate()?;
+        let dx = stimulus.position[0] - observer.position[0];
+        let dy = stimulus.position[1] - observer.position[1];
+        let distance = finite_distance(dx, dy, "perception distance is not finite")?;
+        let effective_range = self.config.max_range + stimulus.radius;
+        if !effective_range.is_finite() {
+            return Err(AiError::InvalidParameter(
+                "perception effective range is not finite".to_owned(),
+            ));
+        }
+        if distance > effective_range {
+            return Ok(None);
+        }
+        if !is_within_fov(
+            facing,
+            cos_limit,
+            self.config.half_fov_deg,
+            dx,
+            dy,
+            distance,
+        )? {
+            return Ok(None);
+        }
+        if !has_line_of_sight(observer, *stimulus, grid)? {
+            return Ok(None);
+        }
+        Ok(Some(PerceivedTarget {
+            id: stimulus.id,
+            kind: stimulus.kind,
+            position: stimulus.position,
+            distance,
+            strength: stimulus.strength,
+            visible: true,
+        }))
+    }
+}
+
+fn normalize_facing(facing: [f32; 2]) -> Option<[f32; 2]> {
+    let len_sq = facing[0] * facing[0] + facing[1] * facing[1];
+    if len_sq <= 0.0 {
+        return None;
+    }
+    let len = len_sq.sqrt();
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    Some([facing[0] / len, facing[1] / len])
+}
+
+fn finite_distance(dx: f32, dy: f32, message: &'static str) -> Result<f32, AiError> {
+    let dist_sq = dx * dx + dy * dy;
+    if !dist_sq.is_finite() {
+        return Err(AiError::InvalidParameter(message.to_owned()));
+    }
+    let distance = dist_sq.sqrt();
+    if !distance.is_finite() {
+        return Err(AiError::InvalidParameter(message.to_owned()));
+    }
+    Ok(distance)
+}
+
+fn is_within_fov(
+    facing: Option<[f32; 2]>,
+    cos_limit: f32,
+    half_fov_deg: f32,
+    dx: f32,
+    dy: f32,
+    distance: f32,
+) -> Result<bool, AiError> {
+    let Some(facing_norm) = facing else {
+        return Ok(true);
+    };
+    if half_fov_deg >= 180.0 || distance <= f32::EPSILON {
+        return Ok(true);
+    }
+    let dir = [dx / distance, dy / distance];
+    let dot = facing_norm[0] * dir[0] + facing_norm[1] * dir[1];
+    if !dot.is_finite() {
+        return Err(AiError::InvalidParameter(
+            "perception dot product is not finite".to_owned(),
+        ));
+    }
+    Ok(dot.clamp(-1.0, 1.0) >= cos_limit)
+}
+
+fn has_line_of_sight(
+    observer: Observer,
+    stimulus: Stimulus,
+    grid: Option<&NavGrid>,
+) -> Result<bool, AiError> {
+    let Some(nav) = grid else {
+        return Ok(true);
+    };
+    let observer_point = NavPoint::new(observer.position[0], observer.position[1]);
+    let target_point = NavPoint::new(stimulus.position[0], stimulus.position[1]);
+    let observer_cell = nav.world_to_grid(observer_point).map_err(|e| {
+        AiError::InvalidParameter(format!(
+            "perception observer is not mappable to nav grid: {e}"
+        ))
+    })?;
+    let target_cell = nav.world_to_grid(target_point).map_err(|e| {
+        AiError::InvalidParameter(format!(
+            "perception stimulus {} is not mappable to nav grid: {e}",
+            stimulus.id
+        ))
+    })?;
+    nav.line_of_sight(observer_cell, target_cell)
+        .map_err(|e| AiError::InvalidParameter(format!("perception LOS check failed: {e}")))
+}
+
+/// A remembered perceived target with decay timestamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemoryRecord {
+    pub target: PerceivedTarget,
+    pub last_seen_time: f32,
+    pub expires_at: f32,
+}
+
+/// Simple deterministic perception memory with decay and limits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerceptionMemory {
+    records: BTreeMap<u64, MemoryRecord>,
+    max_entries: usize,
+    retention_seconds: f32,
+}
+
+impl PerceptionMemory {
+    /// Creates a memory store.
+    pub fn new(max_entries: usize, retention_seconds: f32) -> Result<Self, AiError> {
+        if max_entries == 0 {
+            return Err(AiError::InvalidParameter(
+                "perception_memory.max_entries must be greater than zero".to_owned(),
+            ));
+        }
+        if max_entries > MAX_PERCEPTION_MEMORY {
+            return Err(AiError::LimitExceeded(format!(
+                "perception_memory.max_entries {max_entries} exceeds MAX_PERCEPTION_MEMORY {MAX_PERCEPTION_MEMORY}"
+            )));
+        }
+        validate_finite_f32(retention_seconds, "perception_memory.retention_seconds")?;
+        if retention_seconds < 0.0 {
+            return Err(AiError::InvalidParameter(
+                "perception_memory.retention_seconds must be >= 0".to_owned(),
+            ));
+        }
+        Ok(Self {
+            records: BTreeMap::new(),
+            max_entries,
+            retention_seconds,
+        })
+    }
+
+    /// Returns current records (including expired ones not yet pruned).
+    #[must_use]
+    pub fn records(&self) -> &BTreeMap<u64, MemoryRecord> {
+        &self.records
+    }
+
+    /// Returns number of records.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Returns true when empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Clears all records.
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    /// Removes expired records for `time`.
+    pub fn prune(&mut self, time: f32) -> Result<usize, AiError> {
+        validate_finite_f32(time, "perception_memory.time")?;
+        let before = self.records.len();
+        self.records.retain(|_, rec| rec.expires_at >= time);
+        Ok(before.saturating_sub(self.records.len()))
+    }
+
+    /// Remembers/updates a perceived target at `time`.
+    pub fn remember(&mut self, target: PerceivedTarget, time: f32) -> Result<(), AiError> {
+        validate_finite_f32(time, "perception_memory.time")?;
+        validate_finite_f32(target.distance, "perception_memory.target.distance")?;
+        validate_finite_f32(target.strength, "perception_memory.target.strength")?;
+        validate_finite_vec2(target.position, "perception_memory.target.position")?;
+        if target.distance < 0.0 {
+            return Err(AiError::InvalidParameter(
+                "perception_memory.target.distance must be >= 0".to_owned(),
+            ));
+        }
+        if target.strength < 0.0 {
+            return Err(AiError::InvalidParameter(
+                "perception_memory.target.strength must be >= 0".to_owned(),
+            ));
+        }
+        let expires_at = time + self.retention_seconds;
+        if !expires_at.is_finite() {
+            return Err(AiError::InvalidParameter(
+                "perception_memory expiry time is not finite".to_owned(),
+            ));
+        }
+        let record = MemoryRecord {
+            target,
+            last_seen_time: time,
+            expires_at,
+        };
+        self.records.insert(target.id, record);
+        self.enforce_limit()?;
+        Ok(())
+    }
+
+    /// Remembers all visible targets from a sense result.
+    pub fn remember_sensed(
+        &mut self,
+        targets: &[PerceivedTarget],
+        time: f32,
+    ) -> Result<(), AiError> {
+        if targets.len() > MAX_PERCEIVED_TARGETS {
+            return Err(AiError::LimitExceeded(format!(
+                "perceived target count {} exceeds MAX_PERCEIVED_TARGETS {}",
+                targets.len(),
+                MAX_PERCEIVED_TARGETS
+            )));
+        }
+        for target in targets {
+            if target.visible {
+                self.remember(*target, time)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_limit(&mut self) -> Result<(), AiError> {
+        while self.records.len() > self.max_entries {
+            // Deterministic eviction: oldest expiry, then farthest, then largest id.
+            let mut evict_id: Option<u64> = None;
+            let mut evict_key: Option<(u32, u32, u64)> = None;
+            for (id, rec) in &self.records {
+                let key = (rec.expires_at.to_bits(), rec.target.distance.to_bits(), *id);
+                let better = match evict_key {
+                    None => true,
+                    Some(cur) => {
+                        // Smallest expires_at first, then largest distance, then largest id.
+                        let cur_exp = f32::from_bits(cur.0);
+                        let rec_exp = f32::from_bits(key.0);
+                        match rec_exp.total_cmp(&cur_exp) {
+                            std::cmp::Ordering::Less => true,
+                            std::cmp::Ordering::Greater => false,
+                            std::cmp::Ordering::Equal => {
+                                let cur_dist = f32::from_bits(cur.1);
+                                let rec_dist = f32::from_bits(key.1);
+                                match rec_dist.total_cmp(&cur_dist) {
+                                    std::cmp::Ordering::Greater => true,
+                                    std::cmp::Ordering::Less => false,
+                                    std::cmp::Ordering::Equal => key.2 > cur.2,
+                                }
+                            }
+                        }
+                    }
+                };
+                if better {
+                    evict_key = Some(key);
+                    evict_id = Some(*id);
+                }
+            }
+            if let Some(id) = evict_id {
+                self.records.remove(&id);
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+/// Maximum number of actions in a utility brain.
+pub const MAX_UTILITY_ACTIONS: usize = 1024;
+/// Maximum number of considerations per utility action.
+pub const MAX_UTILITY_CONSIDERATIONS: usize = 256;
+/// Maximum number of curve points in a utility consideration.
+pub const MAX_UTILITY_CURVE_POINTS: usize = 64;
+
+/// Linear curve point `[input, output]` for utility scoring.
+pub type UtilityCurvePoint = [f32; 2];
+
+/// A single utility consideration read from the blackboard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UtilityConsideration {
+    /// Blackboard key to read (`Float`, `Int`, or `Bool`).
+    pub key: String,
+    /// Piecewise-linear curve points `[input, output]`, sorted by input ascending.
+    /// Output is clamped to 0..=1 after interpolation.
+    pub curve: Vec<UtilityCurvePoint>,
+    /// Blend weight in 0..=1. `1.0` = full effect, `0.0` = ignores consideration.
+    pub weight: f32,
+    /// Inverts the normalized score (`1.0 - score`) before weighting.
+    pub invert: bool,
+}
+
+impl UtilityConsideration {
+    /// Validates the consideration.
+    pub fn validate(&self) -> Result<(), AiError> {
+        validate_key(&self.key)?;
+        validate_finite_f32(self.weight, "utility.weight")?;
+        if !(0.0..=1.0).contains(&self.weight) {
+            return Err(AiError::InvalidParameter(
+                "utility.weight must be within 0..=1".to_owned(),
+            ));
+        }
+        if self.curve.len() < 2 {
+            return Err(AiError::InvalidParameter(
+                "utility curve must contain at least 2 points".to_owned(),
+            ));
+        }
+        if self.curve.len() > MAX_UTILITY_CURVE_POINTS {
+            return Err(AiError::LimitExceeded(format!(
+                "utility curve point count {} exceeds MAX_UTILITY_CURVE_POINTS {}",
+                self.curve.len(),
+                MAX_UTILITY_CURVE_POINTS
+            )));
+        }
+        let mut prev_x: Option<f32> = None;
+        for point in &self.curve {
+            validate_finite_f32(point[0], "utility.curve.input")?;
+            validate_finite_f32(point[1], "utility.curve.output")?;
+            if let Some(px) = prev_x {
+                if point[0] < px {
+                    return Err(AiError::InvalidParameter(
+                        "utility curve points must be sorted by input ascending".to_owned(),
+                    ));
+                }
+            }
+            prev_x = Some(point[0]);
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self, bb: &Blackboard) -> Result<f32, AiError> {
+        self.validate()?;
+        let input = read_numeric_blackboard_value(bb, &self.key)?;
+        let mut score = eval_linear_curve(&self.curve, input)?;
+        if self.invert {
+            score = 1.0 - score;
+        }
+        if !score.is_finite() {
+            return Err(AiError::InvalidParameter(
+                "utility consideration score is not finite".to_owned(),
+            ));
+        }
+        let score = score.clamp(0.0, 1.0);
+        // Blend by weight: weight=0 => neutral 1.0, weight=1 => score.
+        let weighted = (1.0 - self.weight) + self.weight * score;
+        if !weighted.is_finite() {
+            return Err(AiError::InvalidParameter(
+                "utility weighted score is not finite".to_owned(),
+            ));
+        }
+        Ok(weighted.clamp(0.0, 1.0))
+    }
+}
+
+fn read_numeric_blackboard_value(bb: &Blackboard, key: &str) -> Result<f32, AiError> {
+    let value = bb.get_checked(key)?;
+    match value {
+        AiValue::Float(v) => {
+            validate_finite_f32(*v, "utility.input")?;
+            Ok(*v)
+        }
+        AiValue::Int(v) => {
+            let f = *v as f32;
+            if !f.is_finite() {
+                return Err(AiError::InvalidParameter(
+                    "utility input integer is not representable as finite f32".to_owned(),
+                ));
+            }
+            Ok(f)
+        }
+        AiValue::Bool(v) => Ok(if *v { 1.0 } else { 0.0 }),
+        other => Err(type_mismatch(key, "float/int/bool", other.type_name())),
+    }
+}
+
+fn eval_linear_curve(points: &[[f32; 2]], input: f32) -> Result<f32, AiError> {
+    validate_finite_f32(input, "utility.input")?;
+    if points.len() < 2 {
+        return Err(AiError::InvalidParameter(
+            "utility curve must contain at least 2 points".to_owned(),
+        ));
+    }
+    // Clamp to first/last X range.
+    let first = points[0];
+    if input <= first[0] {
+        return Ok(first[1].clamp(0.0, 1.0));
+    }
+    let last = points[points.len() - 1];
+    if input >= last[0] {
+        return Ok(last[1].clamp(0.0, 1.0));
+    }
+    let mut i = 0usize;
+    while i + 1 < points.len() {
+        let a = points[i];
+        let b = points[i + 1];
+        if input >= a[0] && input <= b[0] {
+            let dx = b[0] - a[0];
+            let t = if dx.abs() <= f32::EPSILON {
+                0.0
+            } else {
+                ((input - a[0]) / dx).clamp(0.0, 1.0)
+            };
+            let y = a[1] + (b[1] - a[1]) * t;
+            if !y.is_finite() {
+                return Err(AiError::InvalidParameter(
+                    "utility curve interpolation produced non-finite value".to_owned(),
+                ));
+            }
+            return Ok(y.clamp(0.0, 1.0));
+        }
+        i += 1;
+    }
+    Ok(last[1].clamp(0.0, 1.0))
+}
+
+/// A utility-scored action candidate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UtilityAction {
+    /// Stable action name/id label.
+    pub name: String,
+    /// Base score multiplier (finite, 0..=1).
+    pub base_score: f32,
+    /// Considerations multiplied into the score.
+    pub considerations: Vec<UtilityConsideration>,
+}
+
+impl UtilityAction {
+    /// Validates the action definition.
+    pub fn validate(&self) -> Result<(), AiError> {
+        if self.name.is_empty() {
+            return Err(AiError::InvalidParameter(
+                "utility action name must not be empty".to_owned(),
+            ));
+        }
+        if self.name.chars().count() > MAX_BLACKBOARD_KEY_LEN {
+            return Err(AiError::LimitExceeded(format!(
+                "utility action name length {} exceeds MAX_BLACKBOARD_KEY_LEN {}",
+                self.name.chars().count(),
+                MAX_BLACKBOARD_KEY_LEN
+            )));
+        }
+        validate_finite_f32(self.base_score, "utility.base_score")?;
+        if !(0.0..=1.0).contains(&self.base_score) {
+            return Err(AiError::InvalidParameter(
+                "utility.base_score must be within 0..=1".to_owned(),
+            ));
+        }
+        if self.considerations.len() > MAX_UTILITY_CONSIDERATIONS {
+            return Err(AiError::LimitExceeded(format!(
+                "utility consideration count {} exceeds MAX_UTILITY_CONSIDERATIONS {}",
+                self.considerations.len(),
+                MAX_UTILITY_CONSIDERATIONS
+            )));
+        }
+        for consideration in &self.considerations {
+            consideration.validate()?;
+        }
+        Ok(())
+    }
+
+    fn score(&self, bb: &Blackboard) -> Result<f32, AiError> {
+        self.validate()?;
+        let mut score = self.base_score;
+        for consideration in &self.considerations {
+            let c = consideration.evaluate(bb)?;
+            score *= c;
+            if !score.is_finite() {
+                return Err(AiError::InvalidParameter(
+                    "utility action score is not finite".to_owned(),
+                ));
+            }
+        }
+        Ok(score.clamp(0.0, 1.0))
+    }
+}
+
+/// Result of evaluating a utility action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UtilityScore {
+    pub action_index: usize,
+    pub name: String,
+    pub score: f32,
+}
+
+/// Deterministic utility selector/brain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UtilityBrain {
+    actions: Vec<UtilityAction>,
+}
+
+impl UtilityBrain {
+    /// Creates and validates a utility brain.
+    pub fn new(actions: Vec<UtilityAction>) -> Result<Self, AiError> {
+        if actions.is_empty() {
+            return Err(AiError::InvalidParameter(
+                "utility brain must contain at least one action".to_owned(),
+            ));
+        }
+        if actions.len() > MAX_UTILITY_ACTIONS {
+            return Err(AiError::LimitExceeded(format!(
+                "utility action count {} exceeds MAX_UTILITY_ACTIONS {}",
+                actions.len(),
+                MAX_UTILITY_ACTIONS
+            )));
+        }
+        for action in &actions {
+            action.validate()?;
+        }
+        Ok(Self { actions })
+    }
+
+    /// Returns actions.
+    #[must_use]
+    pub fn actions(&self) -> &[UtilityAction] {
+        &self.actions
+    }
+
+    /// Evaluates all actions deterministically.
+    pub fn evaluate(&self, bb: &Blackboard) -> Result<Vec<UtilityScore>, AiError> {
+        if self.actions.is_empty() {
+            return Err(AiError::InvalidParameter(
+                "utility brain must contain at least one action".to_owned(),
+            ));
+        }
+        if self.actions.len() > MAX_UTILITY_ACTIONS {
+            return Err(AiError::LimitExceeded(format!(
+                "utility action count {} exceeds MAX_UTILITY_ACTIONS {}",
+                self.actions.len(),
+                MAX_UTILITY_ACTIONS
+            )));
+        }
+        let mut out = Vec::with_capacity(self.actions.len());
+        for (index, action) in self.actions.iter().enumerate() {
+            let score = action.score(bb)?;
+            out.push(UtilityScore {
+                action_index: index,
+                name: action.name.clone(),
+                score,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Selects the best action (highest score, then lowest action index).
+    pub fn select(&self, bb: &Blackboard) -> Result<UtilityScore, AiError> {
+        let scores = self.evaluate(bb)?;
+        select_best_utility_score(&scores)
+    }
+
+    /// Alias for [`Self::select`] for context-style call sites.
+    pub fn select_from_context(&self, bb: &Blackboard) -> Result<UtilityScore, AiError> {
+        self.select(bb)
+    }
+
+    /// Evaluates and writes the selected action index to blackboard as `AiValue::Int`.
+    ///
+    /// Also writes score to `score_key` when provided.
+    pub fn select_to_blackboard(
+        &self,
+        bb: &mut Blackboard,
+        selected_index_key: &str,
+        selected_score_key: Option<&str>,
+    ) -> Result<UtilityScore, AiError> {
+        let selected = self.select(bb)?;
+        bb.set(
+            selected_index_key.to_owned(),
+            AiValue::Int(selected.action_index as i64),
+        )?;
+        if let Some(score_key) = selected_score_key {
+            bb.set(score_key.to_owned(), AiValue::Float(selected.score))?;
+        }
+        Ok(selected)
+    }
+}
+
+fn select_best_utility_score(scores: &[UtilityScore]) -> Result<UtilityScore, AiError> {
+    let mut best: Option<&UtilityScore> = None;
+    for score in scores {
+        validate_finite_f32(score.score, "utility.score")?;
+        if !(0.0..=1.0).contains(&score.score) {
+            return Err(AiError::InvalidParameter(
+                "utility.score must be within 0..=1".to_owned(),
+            ));
+        }
+        let is_better = match best {
+            None => true,
+            Some(current) => match score.score.total_cmp(&current.score) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => {
+                    // Deterministic tie-break: lower action index, then name.
+                    match score.action_index.cmp(&current.action_index) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => score.name < current.name,
+                    }
+                }
+            },
+        };
+        if is_better {
+            best = Some(score);
+        }
+    }
+    best.cloned().ok_or_else(|| {
+        AiError::InvalidParameter("utility brain must contain at least one action".to_owned())
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2707,5 +3517,410 @@ mod tests {
         };
         let err = node.tick(&mut bb, 0.1).unwrap_err();
         assert!(matches!(err, AiError::NonFinite(_)));
+    }
+
+    fn stimulus(id: u64, position: [f32; 2]) -> Stimulus {
+        Stimulus {
+            id,
+            kind: 1,
+            position,
+            strength: 1.0,
+            radius: 0.0,
+        }
+    }
+
+    #[test]
+    fn perception_range_fov_and_sorting() {
+        let perception = Perception::new(PerceptionConfig {
+            max_range: 10.0,
+            half_fov_deg: 45.0,
+            max_targets: 10,
+        })
+        .unwrap();
+        let observer = Observer {
+            position: [0.0, 0.0],
+            facing: [1.0, 0.0],
+        };
+        let stimuli = vec![
+            stimulus(2, [5.0, 1.0]),
+            stimulus(1, [5.0, 0.0]),
+            stimulus(3, [5.0, 0.0]),
+            stimulus(4, [5.0, 5.1]),
+            stimulus(5, [20.0, 0.0]),
+        ];
+        let seen = perception.sense(observer, &stimuli).unwrap();
+        let ids: Vec<u64> = seen.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 3, 2]);
+        assert!(seen.iter().all(|t| t.visible));
+        assert!(seen[0].distance <= seen[1].distance);
+    }
+
+    #[test]
+    fn perception_zero_facing_is_omnidirectional() {
+        let perception = Perception::new(PerceptionConfig {
+            max_range: 5.0,
+            half_fov_deg: 30.0,
+            max_targets: 10,
+        })
+        .unwrap();
+        let observer = Observer {
+            position: [0.0, 0.0],
+            facing: [0.0, 0.0],
+        };
+        let stimuli = vec![stimulus(1, [0.0, 1.0]), stimulus(2, [-1.0, 0.0])];
+        let seen = perception.sense(observer, &stimuli).unwrap();
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn perception_los_with_navgrid() {
+        let nav = NavGrid::from_ascii_rows(
+            crate::navgrid::NavGridConfig {
+                origin: NavPoint::new(0.0, 0.0),
+                cell_size: 1.0,
+                width: 5,
+                height: 3,
+            },
+            ".....\n.###.\n.....",
+        )
+        .unwrap();
+        let perception = Perception::new(PerceptionConfig {
+            max_range: 10.0,
+            half_fov_deg: 180.0,
+            max_targets: 10,
+        })
+        .unwrap();
+        let observer = Observer {
+            position: [0.5, 0.5], // cell (0,0)
+            facing: [0.0, 0.0],
+        };
+        let stimuli = vec![
+            stimulus(1, [4.5, 2.5]), // (4,2) visible along open top/bottom corridor route? no, middle row blocks
+            stimulus(2, [4.5, 0.5]), // (4,0) same open row
+            stimulus(3, [2.5, 1.5]), // (2,1) blocked cell
+        ];
+        let seen = perception
+            .sense_with_grid(observer, &stimuli, Some(&nav))
+            .unwrap();
+        let ids: Vec<u64> = seen.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2]);
+    }
+
+    #[test]
+    fn perception_validation_errors() {
+        let err = Perception::new(PerceptionConfig {
+            max_range: -1.0,
+            half_fov_deg: 30.0,
+            max_targets: 1,
+        })
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let err = Perception::new(PerceptionConfig {
+            max_range: 1.0,
+            half_fov_deg: 181.0,
+            max_targets: 1,
+        })
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let err = Perception::new(PerceptionConfig {
+            max_range: f32::NAN,
+            half_fov_deg: 30.0,
+            max_targets: 1,
+        })
+        .unwrap_err();
+        assert!(matches!(err, AiError::NonFinite(_)));
+
+        let p = Perception::new(PerceptionConfig {
+            max_range: 10.0,
+            half_fov_deg: 90.0,
+            max_targets: 1,
+        })
+        .unwrap();
+        let bad_obs = Observer {
+            position: [f32::INFINITY, 0.0],
+            facing: [1.0, 0.0],
+        };
+        let err = p.sense(bad_obs, &[]).unwrap_err();
+        assert!(matches!(err, AiError::NonFinite(_)));
+
+        let bad_stim = Stimulus {
+            id: 1,
+            kind: 0,
+            position: [0.0, 0.0],
+            strength: -1.0,
+            radius: 0.0,
+        };
+        let obs = Observer {
+            position: [0.0, 0.0],
+            facing: [1.0, 0.0],
+        };
+        let err = p.sense(obs, &[bad_stim]).unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+    }
+
+    #[test]
+    fn perception_limits_and_determinism() {
+        let perception = Perception::new(PerceptionConfig {
+            max_range: 100.0,
+            half_fov_deg: 180.0,
+            max_targets: 2,
+        })
+        .unwrap();
+        let observer = Observer {
+            position: [0.0, 0.0],
+            facing: [0.0, 0.0],
+        };
+        let stimuli = vec![
+            stimulus(10, [3.0, 0.0]),
+            stimulus(2, [1.0, 0.0]),
+            stimulus(3, [2.0, 0.0]),
+        ];
+        let a = perception.sense(observer, &stimuli).unwrap();
+        let b = perception.sense(observer, &stimuli).unwrap();
+        assert_eq!(a, b);
+        let ids: Vec<u64> = a.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![2, 3]);
+
+        let too_many = vec![stimulus(0, [0.0, 0.0]); MAX_PERCEPTION_STIMULI + 1];
+        let err = perception.sense(observer, &too_many).unwrap_err();
+        assert!(matches!(err, AiError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn perception_memory_remember_decay_and_limit() {
+        let mut mem = PerceptionMemory::new(2, 1.0).unwrap();
+        let t1 = PerceivedTarget {
+            id: 1,
+            kind: 0,
+            position: [1.0, 0.0],
+            distance: 1.0,
+            strength: 1.0,
+            visible: true,
+        };
+        let t2 = PerceivedTarget {
+            id: 2,
+            kind: 0,
+            position: [2.0, 0.0],
+            distance: 2.0,
+            strength: 1.0,
+            visible: true,
+        };
+        let t3 = PerceivedTarget {
+            id: 3,
+            kind: 0,
+            position: [0.5, 0.0],
+            distance: 0.5,
+            strength: 1.0,
+            visible: true,
+        };
+        mem.remember(t1, 0.0).unwrap();
+        mem.remember(t2, 0.0).unwrap();
+        mem.remember(t3, 0.0).unwrap();
+        assert_eq!(mem.len(), 2);
+        assert!(mem.records().contains_key(&3));
+
+        let removed = mem.prune(10.0).unwrap();
+        assert_eq!(removed, 2);
+        assert!(mem.is_empty());
+
+        let err = PerceptionMemory::new(0, 1.0).unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+        let err = PerceptionMemory::new(1, f32::NAN).unwrap_err();
+        assert!(matches!(err, AiError::NonFinite(_)));
+    }
+
+    #[test]
+    fn utility_scores_selects_and_tie_breaks() {
+        let mut bb = Blackboard::new();
+        bb.set("hp", AiValue::Float(0.2)).unwrap();
+        bb.set("enemy", AiValue::Bool(true)).unwrap();
+        let brain = UtilityBrain::new(vec![
+            UtilityAction {
+                name: "heal".to_owned(),
+                base_score: 1.0,
+                considerations: vec![UtilityConsideration {
+                    key: "hp".to_owned(),
+                    curve: vec![[0.0, 1.0], [1.0, 0.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+            UtilityAction {
+                name: "attack".to_owned(),
+                base_score: 0.5,
+                considerations: vec![UtilityConsideration {
+                    key: "enemy".to_owned(),
+                    curve: vec![[0.0, 0.0], [1.0, 1.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+        ])
+        .unwrap();
+        let scores = brain.evaluate(&bb).unwrap();
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0].score > scores[1].score);
+        let selected = brain.select(&bb).unwrap();
+        assert_eq!(selected.name, "heal");
+
+        let mut bb2 = Blackboard::new();
+        bb2.set("x", AiValue::Float(1.0)).unwrap();
+        let brain2 = UtilityBrain::new(vec![
+            UtilityAction {
+                name: "b".to_owned(),
+                base_score: 1.0,
+                considerations: vec![UtilityConsideration {
+                    key: "x".to_owned(),
+                    curve: vec![[0.0, 1.0], [1.0, 1.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+            UtilityAction {
+                name: "a".to_owned(),
+                base_score: 1.0,
+                considerations: vec![UtilityConsideration {
+                    key: "x".to_owned(),
+                    curve: vec![[0.0, 1.0], [1.0, 1.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+        ])
+        .unwrap();
+        let s = brain2.select(&bb2).unwrap();
+        assert_eq!(s.action_index, 0);
+    }
+
+    #[test]
+    fn utility_curve_clamp_invert_and_missing_key() {
+        let mut bb = Blackboard::new();
+        bb.set("v", AiValue::Float(2.0)).unwrap();
+        let brain = UtilityBrain::new(vec![UtilityAction {
+            name: "a".to_owned(),
+            base_score: 1.0,
+            considerations: vec![UtilityConsideration {
+                key: "v".to_owned(),
+                curve: vec![[0.0, 0.0], [1.0, 1.0]],
+                weight: 1.0,
+                invert: true,
+            }],
+        }])
+        .unwrap();
+        let s = brain.select(&bb).unwrap();
+        assert_eq!(s.score, 0.0);
+
+        let brain_missing = UtilityBrain::new(vec![UtilityAction {
+            name: "a".to_owned(),
+            base_score: 1.0,
+            considerations: vec![UtilityConsideration {
+                key: "missing".to_owned(),
+                curve: vec![[0.0, 0.0], [1.0, 1.0]],
+                weight: 1.0,
+                invert: false,
+            }],
+        }])
+        .unwrap();
+        let err = brain_missing.select(&bb).unwrap_err();
+        assert!(matches!(err, AiError::MissingKey(_)));
+    }
+
+    #[test]
+    fn utility_validation_errors_and_limits() {
+        let err = UtilityBrain::new(vec![]).unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let err = UtilityBrain::new(vec![UtilityAction {
+            name: String::new(),
+            base_score: 1.0,
+            considerations: vec![],
+        }])
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let err = UtilityBrain::new(vec![UtilityAction {
+            name: "a".to_owned(),
+            base_score: 2.0,
+            considerations: vec![],
+        }])
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let err = UtilityBrain::new(vec![UtilityAction {
+            name: "a".to_owned(),
+            base_score: 1.0,
+            considerations: vec![UtilityConsideration {
+                key: "x".to_owned(),
+                curve: vec![[0.0, 0.0]],
+                weight: 1.0,
+                invert: false,
+            }],
+        }])
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let err = UtilityBrain::new(vec![UtilityAction {
+            name: "a".to_owned(),
+            base_score: 1.0,
+            considerations: vec![UtilityConsideration {
+                key: "x".to_owned(),
+                curve: vec![[1.0, 0.0], [0.0, 1.0]],
+                weight: 1.0,
+                invert: false,
+            }],
+        }])
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let err = UtilityBrain::new(vec![UtilityAction {
+            name: "a".to_owned(),
+            base_score: 1.0,
+            considerations: vec![UtilityConsideration {
+                key: "x".to_owned(),
+                curve: vec![[0.0, f32::NAN], [1.0, 1.0]],
+                weight: 1.0,
+                invert: false,
+            }],
+        }])
+        .unwrap_err();
+        assert!(matches!(err, AiError::NonFinite(_)));
+    }
+
+    #[test]
+    fn utility_apply_to_blackboard_and_determinism() {
+        let mut bb = Blackboard::new();
+        bb.set("score", AiValue::Float(0.75)).unwrap();
+        let brain = UtilityBrain::new(vec![
+            UtilityAction {
+                name: "low".to_owned(),
+                base_score: 1.0,
+                considerations: vec![UtilityConsideration {
+                    key: "score".to_owned(),
+                    curve: vec![[0.0, 1.0], [1.0, 0.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+            UtilityAction {
+                name: "high".to_owned(),
+                base_score: 1.0,
+                considerations: vec![UtilityConsideration {
+                    key: "score".to_owned(),
+                    curve: vec![[0.0, 0.0], [1.0, 1.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+        ])
+        .unwrap();
+        let a = brain
+            .select_to_blackboard(&mut bb, "selected", Some("selected_score"))
+            .unwrap();
+        let b = brain.select_from_context(&bb).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(bb.get_int("selected").unwrap(), 1);
+        assert!((bb.get_float("selected_score").unwrap() - a.score).abs() < 0.0001);
     }
 }

@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
-use crate::assets::MeshAsset;
+use crate::assets::{AssetError, MeshAsset};
+use crate::ga::Motor;
 use crate::json::JsonError;
 use crate::mesh_edit::{
     CommandHistory, EditableMesh, FaceId, MaterialSlot, MeshEditCommand, MeshEditError, MeshVertex,
@@ -10,6 +11,8 @@ use crate::mesh_edit::{
     MAX_FACE_VERTICES, MAX_MATERIAL_SLOTS, MAX_STABLE_ID,
 };
 use crate::ogon::{OgonDocument, OgonError, OgonMetadata, OgonNode, OgonParseOptions, OgonValue};
+use crate::skeleton::{Pose, SkeletonAsset, SkeletonError, MAX_JOINTS};
+use crate::skinning::{SkinInstance, SkinWeights, SkinningError, SkinningMode, MAX_INFLUENCES};
 
 /// Canonical OGON format identifier for GA DCC mesh documents.
 pub const DCC_FORMAT: &str = "3tone.ga.dcc.mesh";
@@ -2863,6 +2866,796 @@ pub fn validate_uv_document(
     })
 }
 
+/// Minimum accepted `radius_scale` for automatic rig weights.
+pub const MIN_RIG_RADIUS_SCALE: f32 = 0.000_001;
+/// Maximum accepted `radius_scale` for automatic rig weights.
+pub const MAX_RIG_RADIUS_SCALE: f32 = 1_000_000.0;
+/// Minimum accepted falloff exponent for automatic rig weights.
+pub const MIN_RIG_FALLOFF_POWER: f32 = 0.001;
+/// Maximum accepted falloff exponent for automatic rig weights.
+pub const MAX_RIG_FALLOFF_POWER: f32 = 16.0;
+/// Maximum bind mesh vertex count accepted by DCC rig operations.
+///
+/// This equals [`MAX_EDIT_VERTICES`] and is stricter than the skinning
+/// instance limit, so any DCC document accepted by the editor fits.
+pub const MAX_RIG_VERTICES: usize = MAX_EDIT_VERTICES;
+/// Maximum skeleton joint count accepted by DCC rig operations.
+pub const MAX_RIG_JOINTS: usize = MAX_JOINTS;
+
+/// Typed errors returned by DCC rig binding and pose deformation.
+#[derive(Debug)]
+pub enum DccRigError {
+    /// The bind document has no vertices.
+    EmptyMesh,
+    /// The skeleton has no joints.
+    EmptySkeleton,
+    /// Pose buffers or the supplied skeleton do not match the skeleton joint count.
+    PoseMismatch(String),
+    /// A vertex position/normal or skeleton/pose motor is not finite.
+    NonFinite(String),
+    /// Joint/influence/operation limit exceeded.
+    LimitExceeded(String),
+    /// Weight generation options are invalid.
+    InvalidOptions(String),
+    /// Mesh vertex count exceeds the configured vertex limit.
+    VertexLimit {
+        /// Number of vertices in the mesh.
+        count: usize,
+        /// Maximum allowed vertex count.
+        limit: usize,
+    },
+    /// Explicit or stored skin weights are invalid at a vertex.
+    InvalidWeights {
+        /// Zero-based vertex index.
+        vertex: usize,
+        /// Underlying skinning validation error.
+        error: SkinningError,
+    },
+    /// Weight count does not match mesh vertex count.
+    LengthMismatch {
+        /// Number of weight entries.
+        weights: usize,
+        /// Number of mesh vertices.
+        vertices: usize,
+    },
+    /// Rig joint count differs from the supplied skeleton joint count.
+    RigMismatch(String),
+    /// Bind document geometry differs from the mesh used during binding.
+    BindMismatch,
+    /// Skeleton validation failed.
+    Skeleton(SkeletonError),
+    /// Pose palette evaluation or skinning failed.
+    Skinning(SkinningError),
+    /// DCC document validation failed.
+    Document(DccError),
+    /// Runtime mesh asset construction failed.
+    Asset(AssetError),
+}
+
+impl fmt::Display for DccRigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyMesh => f.write_str("rig требует непустой mesh DCC"),
+            Self::EmptySkeleton => f.write_str("rig требует непустой скелет"),
+            Self::PoseMismatch(msg) => write!(f, "pose не соответствует скелету: {msg}"),
+            Self::NonFinite(msg) => write!(f, "неконечное значение в rig: {msg}"),
+            Self::LimitExceeded(msg) => write!(f, "превышен лимит rig: {msg}"),
+            Self::InvalidOptions(msg) => write!(f, "недопустимые параметры rig: {msg}"),
+            Self::VertexLimit { count, limit } => {
+                write!(f, "количество вершин rig {count} превышает лимит {limit}")
+            }
+            Self::InvalidWeights { vertex, error } => {
+                write!(f, "недопустимые веса вершины {vertex}: {error}")
+            }
+            Self::LengthMismatch { weights, vertices } => write!(
+                f,
+                "несовпадение длин rig: весов {weights}, вершин {vertices}"
+            ),
+            Self::RigMismatch(msg) => write!(f, "rig не соответствует скелету: {msg}"),
+            Self::BindMismatch => {
+                f.write_str("bind mesh изменился после привязки rig; требуется перепривязка")
+            }
+            Self::Skeleton(error) => write!(f, "ошибка скелета rig: {error}"),
+            Self::Skinning(error) => write!(f, "ошибка skinning rig: {error}"),
+            Self::Document(error) => write!(f, "ошибка документа rig: {error}"),
+            Self::Asset(error) => write!(f, "ошибка mesh asset rig: {error}"),
+        }
+    }
+}
+
+impl Error for DccRigError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        if let Self::InvalidWeights { error, .. } = self {
+            return Some(error);
+        }
+        if let Self::Skeleton(error) = self {
+            return Some(error);
+        }
+        if let Self::Skinning(error) = self {
+            return Some(error);
+        }
+        if let Self::Document(error) = self {
+            return Some(error);
+        }
+        if let Self::Asset(error) = self {
+            return Some(error);
+        }
+        None
+    }
+}
+
+impl From<SkeletonError> for DccRigError {
+    fn from(value: SkeletonError) -> Self {
+        Self::Skeleton(value)
+    }
+}
+
+impl From<SkinningError> for DccRigError {
+    fn from(value: SkinningError) -> Self {
+        Self::Skinning(value)
+    }
+}
+
+/// Options controlling automatic distance-based skin weight generation.
+///
+/// For each vertex and skeleton joint, the distance `d` to the joint's bind
+/// segment (`joint origin -> parent origin`, or the joint origin for the root)
+/// produces the raw kernel `1 / (1 + (d / radius_scale) ^ falloff_power)`.
+/// Raw kernels are sorted by descending value with ties broken by ascending
+/// joint index, truncated to `max_influences`, normalised to sum `1`, filtered
+/// by `min_weight`, and normalised again. If `min_weight` would remove every
+/// influence, the single strongest influence is kept with weight `1`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoWeightOptions {
+    /// Maximum active influences per vertex (`1..=8`).
+    pub max_influences: usize,
+    /// Characteristic falloff radius scaling (`> 0`).
+    pub radius_scale: f32,
+    /// Falloff exponent (`> 0`).
+    pub falloff_power: f32,
+    /// Minimum normalized weight kept per vertex (`0.0..1.0`).
+    pub min_weight: f32,
+    /// Maximum bind mesh vertex count accepted (`1..=MAX_RIG_VERTICES`).
+    pub max_vertices: usize,
+    /// Maximum skeleton joint count accepted (`1..=MAX_RIG_JOINTS`).
+    pub max_joints: usize,
+}
+
+impl Default for AutoWeightOptions {
+    fn default() -> Self {
+        Self {
+            max_influences: MAX_INFLUENCES,
+            radius_scale: 1.0,
+            falloff_power: 2.0,
+            min_weight: 0.0,
+            max_vertices: MAX_RIG_VERTICES,
+            max_joints: MAX_RIG_JOINTS,
+        }
+    }
+}
+
+impl AutoWeightOptions {
+    /// Validate all options and limits.
+    pub fn validate(&self) -> Result<(), DccRigError> {
+        if self.max_influences == 0 || self.max_influences > MAX_INFLUENCES {
+            return Err(DccRigError::InvalidOptions(format!(
+                "max_influences должен быть в 1..={MAX_INFLUENCES}, получено {}",
+                self.max_influences
+            )));
+        }
+        if !self.radius_scale.is_finite()
+            || self.radius_scale < MIN_RIG_RADIUS_SCALE
+            || self.radius_scale > MAX_RIG_RADIUS_SCALE
+        {
+            return Err(DccRigError::InvalidOptions(format!(
+                "radius_scale должен быть конечным в [{MIN_RIG_RADIUS_SCALE}, {MAX_RIG_RADIUS_SCALE}], получено {}",
+                self.radius_scale
+            )));
+        }
+        if !self.falloff_power.is_finite()
+            || self.falloff_power < MIN_RIG_FALLOFF_POWER
+            || self.falloff_power > MAX_RIG_FALLOFF_POWER
+        {
+            return Err(DccRigError::InvalidOptions(format!(
+                "falloff_power должен быть конечным в [{MIN_RIG_FALLOFF_POWER}, {MAX_RIG_FALLOFF_POWER}], получено {}",
+                self.falloff_power
+            )));
+        }
+        if !self.min_weight.is_finite() || self.min_weight < 0.0 || self.min_weight >= 1.0 {
+            return Err(DccRigError::InvalidOptions(format!(
+                "min_weight должен быть конечным в [0.0, 1.0), получено {}",
+                self.min_weight
+            )));
+        }
+        if self.max_vertices == 0 || self.max_vertices > MAX_RIG_VERTICES {
+            return Err(DccRigError::InvalidOptions(format!(
+                "max_vertices должен быть в 1..={MAX_RIG_VERTICES}, получено {}",
+                self.max_vertices
+            )));
+        }
+        if self.max_joints == 0 || self.max_joints > MAX_RIG_JOINTS {
+            return Err(DccRigError::InvalidOptions(format!(
+                "max_joints должен быть в 1..={MAX_RIG_JOINTS}, получено {}",
+                self.max_joints
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Bind pose weights for a DCC mesh and skeleton (bind-space, vertex-ordered).
+///
+/// Weights are stored in ascending `VertexId` order matching
+/// [`EditableMesh::vertices`]. The rig is immutable; construct it with
+/// [`Self::auto_bind`] or [`Self::from_explicit`]. A deterministic fingerprint of
+/// the bind mesh geometry/topology is stored so deformation rejects stale binds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DccRig {
+    joint_count: usize,
+    weights: Vec<SkinWeights>,
+    bind_mesh_fingerprint: u64,
+}
+
+impl DccRig {
+    /// Build a rig with deterministic distance-based automatic weights.
+    ///
+    /// Validation happens before any weights are produced, so errors never
+    /// return a partial rig. Bone segments use the skeleton's rest bind
+    /// transforms (`bind_world`). Distances/kernels are computed in `f64`,
+    /// ties are broken by ascending joint index, and repeated calls with the
+    /// same inputs are bit-identical.
+    pub fn auto_bind(
+        doc: &DccDocument,
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        options: AutoWeightOptions,
+    ) -> Result<Self, DccRigError> {
+        options.validate()?;
+        validate_rig_skeleton_pose(skeleton, pose, options.max_joints)?;
+        let vertex_count = doc.mesh().vertex_count();
+        if vertex_count == 0 {
+            return Err(DccRigError::EmptyMesh);
+        }
+        if vertex_count > options.max_vertices {
+            return Err(DccRigError::VertexLimit {
+                count: vertex_count,
+                limit: options.max_vertices,
+            });
+        }
+        let (positions, _normals) = collect_mesh_geometry(doc.mesh())?;
+        doc.mesh()
+            .validate_invariants()
+            .map_err(|error| DccRigError::Document(DccError::Mesh(error)))?;
+
+        let segments = bone_segments(skeleton)?;
+        let joint_count = skeleton.len();
+        let mut weights = Vec::with_capacity(vertex_count);
+        for (vertex_index, position) in positions.iter().enumerate() {
+            let entry = auto_weight_vertex(*position, &segments, options, vertex_index)?;
+            weights.push(entry);
+        }
+        let bind_mesh_fingerprint = rig_mesh_fingerprint(doc.mesh());
+        Ok(Self {
+            joint_count,
+            weights,
+            bind_mesh_fingerprint,
+        })
+    }
+
+    /// Build a rig from explicit per-vertex weights.
+    ///
+    /// `weights.len()` must equal the document vertex count and every entry
+    /// must satisfy [`SkinWeights::validate`] for the skeleton joint count.
+    /// Errors never produce a partial rig.
+    pub fn from_explicit(
+        doc: &DccDocument,
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        weights: Vec<SkinWeights>,
+    ) -> Result<Self, DccRigError> {
+        validate_rig_skeleton_pose(skeleton, pose, MAX_RIG_JOINTS)?;
+        let vertex_count = doc.mesh().vertex_count();
+        if vertex_count == 0 {
+            return Err(DccRigError::EmptyMesh);
+        }
+        if vertex_count > MAX_RIG_VERTICES {
+            return Err(DccRigError::VertexLimit {
+                count: vertex_count,
+                limit: MAX_RIG_VERTICES,
+            });
+        }
+        if weights.len() != vertex_count {
+            return Err(DccRigError::LengthMismatch {
+                weights: weights.len(),
+                vertices: vertex_count,
+            });
+        }
+        let _geometry = collect_mesh_geometry(doc.mesh())?;
+        doc.mesh()
+            .validate_invariants()
+            .map_err(|error| DccRigError::Document(DccError::Mesh(error)))?;
+        let joint_count = skeleton.len();
+        for (vertex, entry) in weights.iter().enumerate() {
+            entry
+                .validate(joint_count)
+                .map_err(|error| DccRigError::InvalidWeights { vertex, error })?;
+        }
+        let bind_mesh_fingerprint = rig_mesh_fingerprint(doc.mesh());
+        Ok(Self {
+            joint_count,
+            weights,
+            bind_mesh_fingerprint,
+        })
+    }
+
+    /// Per-vertex weights in ascending `VertexId` order.
+    #[must_use]
+    pub fn weights(&self) -> &[SkinWeights] {
+        &self.weights
+    }
+
+    /// Number of vertices covered by the rig.
+    #[must_use]
+    pub fn vertex_count(&self) -> usize {
+        self.weights.len()
+    }
+
+    /// Number of skeleton joints the weights were validated against.
+    #[must_use]
+    pub fn joint_count(&self) -> usize {
+        self.joint_count
+    }
+
+    /// Deterministic fingerprint of the bind mesh geometry/topology.
+    #[must_use]
+    pub fn bind_mesh_fingerprint(&self) -> u64 {
+        self.bind_mesh_fingerprint
+    }
+
+    /// Deform bind positions with `pose` and return them in vertex order.
+    ///
+    /// Uses `skinning::SkinInstance` with a palette evaluated from `pose`
+    /// (`world[j] * inv_bind[j]`). `mode` selects LBS or dual-quaternion
+    /// skinning. Output is finite and bit-deterministic; stale binds, mismatched
+    /// poses, and invalid inputs return typed errors without partial results.
+    pub fn deform_positions(
+        &self,
+        doc: &DccDocument,
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        mode: SkinningMode,
+    ) -> Result<Vec<[f32; 3]>, DccRigError> {
+        let output = self.skin_rig(doc, skeleton, pose, mode)?;
+        Ok(output.positions)
+    }
+
+    /// Deform a runtime [`MeshAsset`] built from `doc` with `pose`.
+    ///
+    /// Vertex order, UVs, and triangulated indices match [`DccDocument::to_mesh_asset`].
+    /// Normals are transformed when the bind document carries complete per-vertex
+    /// normals; otherwise the output mesh has no normals.
+    pub fn deform_mesh(
+        &self,
+        doc: &DccDocument,
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        mode: SkinningMode,
+    ) -> Result<MeshAsset, DccRigError> {
+        let output = self.skin_rig(doc, skeleton, pose, mode)?;
+        let bind_asset = doc.to_mesh_asset().map_err(DccRigError::Document)?;
+        let mut vertices = bind_asset.vertices.clone();
+        if vertices.len() != output.positions.len() {
+            return Err(DccRigError::LengthMismatch {
+                weights: output.positions.len(),
+                vertices: vertices.len(),
+            });
+        }
+        for (vertex, position) in vertices.iter_mut().zip(output.positions.iter()) {
+            vertex.position = *position;
+        }
+        let mut mesh =
+            MeshAsset::new(vertices, bind_asset.indices.clone()).map_err(DccRigError::Asset)?;
+        if bind_asset.has_normals() {
+            let normals = output.normals.ok_or_else(|| {
+                DccRigError::NonFinite("отсутствуют деформированные нормали".to_owned())
+            })?;
+            mesh = mesh.with_normals(normals).map_err(DccRigError::Asset)?;
+        }
+        Ok(mesh)
+    }
+
+    /// Build a deformed preview mesh without mutating the bind document.
+    ///
+    /// Stable vertex/face IDs, topology, UVs, and material slots are preserved;
+    /// only positions and (when the bind mesh has complete normals) normals are
+    /// replaced with deformed values.
+    pub fn deform_document_preview(
+        &self,
+        doc: &DccDocument,
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        mode: SkinningMode,
+    ) -> Result<EditableMesh, DccRigError> {
+        let output = self.skin_rig(doc, skeleton, pose, mode)?;
+        let mut mesh = doc.mesh().clone();
+        let ids: Vec<VertexId> = mesh.vertices().map(|(id, _)| id).collect();
+        if ids.len() != output.positions.len() {
+            return Err(DccRigError::LengthMismatch {
+                weights: output.positions.len(),
+                vertices: ids.len(),
+            });
+        }
+        for (index, id) in ids.iter().enumerate() {
+            let position = output
+                .positions
+                .get(index)
+                .copied()
+                .ok_or(DccRigError::EmptyMesh)?;
+            let normal = match output.normals.as_ref() {
+                Some(normals) => normals.get(index).copied(),
+                None => None,
+            };
+            let vertex = mesh.vertex_mut(*id).ok_or_else(|| {
+                DccRigError::Document(DccError::InvalidField(format!(
+                    "вершина {} отсутствует при сборке preview",
+                    id.get()
+                )))
+            })?;
+            vertex.position = position;
+            if let Some(normal) = normal {
+                if vertex.normal.is_some() {
+                    vertex.normal = Some(normal);
+                }
+            }
+        }
+        mesh.validate_invariants()
+            .map_err(|error| DccRigError::Document(DccError::Mesh(error)))?;
+        Ok(mesh)
+    }
+
+    fn skin_rig(
+        &self,
+        doc: &DccDocument,
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        mode: SkinningMode,
+    ) -> Result<SkinnedRigOutput, DccRigError> {
+        validate_rig_skeleton_pose(skeleton, pose, MAX_RIG_JOINTS)?;
+        if skeleton.len() != self.joint_count {
+            return Err(DccRigError::RigMismatch(format!(
+                "rig привязан к {} суставам, передан скелет из {}",
+                self.joint_count,
+                skeleton.len()
+            )));
+        }
+        let vertex_count = doc.mesh().vertex_count();
+        if vertex_count == 0 {
+            return Err(DccRigError::EmptyMesh);
+        }
+        if vertex_count > MAX_RIG_VERTICES {
+            return Err(DccRigError::VertexLimit {
+                count: vertex_count,
+                limit: MAX_RIG_VERTICES,
+            });
+        }
+        if self.weights.len() != vertex_count {
+            return Err(DccRigError::LengthMismatch {
+                weights: self.weights.len(),
+                vertices: vertex_count,
+            });
+        }
+        let (positions, normals) = collect_mesh_geometry(doc.mesh())?;
+        doc.mesh()
+            .validate_invariants()
+            .map_err(|error| DccRigError::Document(DccError::Mesh(error)))?;
+        if rig_mesh_fingerprint(doc.mesh()) != self.bind_mesh_fingerprint {
+            return Err(DccRigError::BindMismatch);
+        }
+
+        let mut instance =
+            SkinInstance::try_new(skeleton, vertex_count).map_err(DccRigError::Skinning)?;
+        instance
+            .update_palette(skeleton, pose)
+            .map_err(DccRigError::Skinning)?;
+        instance
+            .skin_morphed(&positions, normals.as_deref(), None, &self.weights, mode)
+            .map_err(DccRigError::Skinning)?;
+
+        let output_positions = instance.positions().to_vec();
+        if output_positions.len() != vertex_count {
+            return Err(DccRigError::LengthMismatch {
+                weights: output_positions.len(),
+                vertices: vertex_count,
+            });
+        }
+        for (index, position) in output_positions.iter().enumerate() {
+            if !position.iter().all(|value| value.is_finite()) {
+                return Err(DccRigError::NonFinite(format!(
+                    "деформированная позиция вершины {index} не конечна"
+                )));
+            }
+        }
+        let output_normals = match normals.as_ref() {
+            Some(_) => {
+                let skinned = instance.normals();
+                if skinned.len() != vertex_count {
+                    return Err(DccRigError::LengthMismatch {
+                        weights: skinned.len(),
+                        vertices: vertex_count,
+                    });
+                }
+                for (index, normal) in skinned.iter().enumerate() {
+                    if !normal.iter().all(|value| value.is_finite()) {
+                        return Err(DccRigError::NonFinite(format!(
+                            "деформированная нормаль вершины {index} не конечна"
+                        )));
+                    }
+                }
+                Some(skinned.to_vec())
+            }
+            None => None,
+        };
+        Ok(SkinnedRigOutput {
+            positions: output_positions,
+            normals: output_normals,
+        })
+    }
+}
+
+struct SkinnedRigOutput {
+    positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+}
+
+fn validate_rig_skeleton_pose(
+    skeleton: &SkeletonAsset,
+    pose: &Pose,
+    max_joints: usize,
+) -> Result<(), DccRigError> {
+    if skeleton.is_empty() {
+        return Err(DccRigError::EmptySkeleton);
+    }
+    if skeleton.len() > MAX_RIG_JOINTS || skeleton.len() > max_joints {
+        return Err(DccRigError::LimitExceeded(format!(
+            "количество суставов {} превышает лимит {}",
+            skeleton.len(),
+            max_joints.min(MAX_RIG_JOINTS)
+        )));
+    }
+    skeleton.validate()?;
+    let joint_count = skeleton.len();
+    if pose.local().len() != joint_count || pose.world().len() != joint_count {
+        return Err(DccRigError::PoseMismatch(format!(
+            "ожидалось {joint_count} суставов, local={}, world={}",
+            pose.local().len(),
+            pose.world().len()
+        )));
+    }
+    for (index, motor) in pose.local().iter().enumerate() {
+        if !motor_is_finite(motor) {
+            return Err(DccRigError::NonFinite(format!(
+                "local-мотор сустава {index} не конечен"
+            )));
+        }
+    }
+    for (index, motor) in pose.world().iter().enumerate() {
+        if !motor_is_finite(motor) {
+            return Err(DccRigError::NonFinite(format!(
+                "world-мотор сустава {index} не конечен"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn motor_is_finite(motor: &Motor) -> bool {
+    motor.multivector().is_finite()
+}
+
+type RigMeshGeometry = (Vec<[f32; 3]>, Option<Vec<[f32; 3]>>);
+type RigBoneSegment = ([f64; 3], [f64; 3]);
+
+fn collect_mesh_geometry(mesh: &EditableMesh) -> Result<RigMeshGeometry, DccRigError> {
+    let vertex_count = mesh.vertex_count();
+    let mut positions = Vec::with_capacity(vertex_count);
+    let mut normals = Vec::with_capacity(vertex_count);
+    let mut has_normal = false;
+    let mut missing_normal = false;
+    for (id, vertex) in mesh.vertices() {
+        if !vertex.position.iter().all(|value| value.is_finite()) {
+            return Err(DccRigError::NonFinite(format!(
+                "позиция вершины {} не конечна",
+                id.get()
+            )));
+        }
+        match vertex.normal {
+            Some(normal) => {
+                if !normal.iter().all(|value| value.is_finite()) {
+                    return Err(DccRigError::NonFinite(format!(
+                        "нормаль вершины {} не конечна",
+                        id.get()
+                    )));
+                }
+                has_normal = true;
+                normals.push(normal);
+            }
+            None => missing_normal = true,
+        }
+        positions.push(vertex.position);
+    }
+    let complete_normals = if has_normal && !missing_normal {
+        Some(normals)
+    } else {
+        None
+    };
+    Ok((positions, complete_normals))
+}
+
+fn bone_segments(skeleton: &SkeletonAsset) -> Result<Vec<RigBoneSegment>, DccRigError> {
+    let mut origins: Vec<[f64; 3]> = Vec::with_capacity(skeleton.len());
+    for joint in skeleton.joints() {
+        let origin = joint
+            .bind_world
+            .apply_point([0.0, 0.0, 0.0])
+            .map_err(|error| DccRigError::Skeleton(SkeletonError::Ga(error)))?;
+        origins.push([
+            f64::from(origin[0]),
+            f64::from(origin[1]),
+            f64::from(origin[2]),
+        ]);
+    }
+    let mut segments = Vec::with_capacity(skeleton.len());
+    for (index, joint) in skeleton.joints().iter().enumerate() {
+        let start = origins.get(index).copied().ok_or(DccRigError::Skeleton(
+            SkeletonError::InvalidParent {
+                joint: index,
+                parent: 0,
+            },
+        ))?;
+        let end = match joint.parent {
+            Some(parent) => origins
+                .get(parent as usize)
+                .copied()
+                .ok_or(DccRigError::Skeleton(SkeletonError::InvalidParent {
+                    joint: index,
+                    parent,
+                }))?,
+            None => start,
+        };
+        segments.push((start, end));
+    }
+    Ok(segments)
+}
+
+fn point_segment_distance_bounds(point: [f64; 3], start: [f64; 3], end: [f64; 3]) -> f64 {
+    let ab = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    let ap = [
+        point[0] - start[0],
+        point[1] - start[1],
+        point[2] - start[2],
+    ];
+    let denom = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if denom <= f64::EPSILON {
+        0.0
+    } else {
+        let raw = (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / denom;
+        raw.clamp(0.0, 1.0)
+    };
+    let closest = [
+        start[0] + ab[0] * t,
+        start[1] + ab[1] * t,
+        start[2] + ab[2] * t,
+    ];
+    let dx = point[0] - closest[0];
+    let dy = point[1] - closest[1];
+    let dz = point[2] - closest[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn auto_weight_vertex(
+    position: [f32; 3],
+    segments: &[RigBoneSegment],
+    options: AutoWeightOptions,
+    vertex_index: usize,
+) -> Result<SkinWeights, DccRigError> {
+    let point = [
+        f64::from(position[0]),
+        f64::from(position[1]),
+        f64::from(position[2]),
+    ];
+    let radius = f64::from(options.radius_scale);
+    let power = f64::from(options.falloff_power);
+    let min_weight = f64::from(options.min_weight);
+
+    let mut scored: Vec<(u16, f64)> = Vec::with_capacity(segments.len());
+    let mut nearest_joint = 0usize;
+    let mut nearest_distance = f64::INFINITY;
+    for (joint_index, &(start, end)) in segments.iter().enumerate() {
+        let distance = point_segment_distance_bounds(point, start, end);
+        if !distance.is_finite() {
+            return Err(DccRigError::NonFinite(format!(
+                "расстояние до сустава {joint_index} не конечно (вершина {vertex_index})"
+            )));
+        }
+        if distance < nearest_distance {
+            nearest_distance = distance;
+            nearest_joint = joint_index;
+        }
+        let scaled = distance / radius;
+        let denom = scaled.powf(power) + 1.0;
+        let kernel = if denom.is_infinite() {
+            0.0
+        } else if denom.is_finite() && denom > 0.0 {
+            1.0 / denom
+        } else {
+            return Err(DccRigError::NonFinite(format!(
+                "вес сустава {joint_index} не конечен (вершина {vertex_index})"
+            )));
+        };
+        if kernel.is_finite() && kernel > 0.0 {
+            let joint = u16::try_from(joint_index).map_err(|_| {
+                DccRigError::LimitExceeded("индекс сустава не помещается в u16".to_owned())
+            })?;
+            scored.push((joint, kernel));
+        }
+    }
+    scored.sort_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1).then_with(|| lhs.0.cmp(&rhs.0)));
+    scored.truncate(options.max_influences);
+    if scored.is_empty() {
+        let joint = u16::try_from(nearest_joint).map_err(|_| {
+            DccRigError::LimitExceeded("индекс сустава не помещается в u16".to_owned())
+        })?;
+        scored.push((joint, 1.0));
+    }
+    let total: f64 = scored.iter().map(|(_, weight)| *weight).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(DccRigError::NonFinite(format!(
+            "суммарный вес вершины {vertex_index} не конечен"
+        )));
+    }
+    let mut kept: Vec<(u16, f32)> = Vec::with_capacity(scored.len());
+    for (joint, weight) in &scored {
+        let normalized = *weight / total;
+        if normalized >= min_weight {
+            kept.push((*joint, normalized as f32));
+        }
+    }
+    if kept.is_empty() {
+        let (joint, _) = scored.first().copied().ok_or(DccRigError::EmptySkeleton)?;
+        kept.push((joint, 1.0));
+    }
+    SkinWeights::canonicalize(&kept).map_err(|error| DccRigError::InvalidWeights {
+        vertex: vertex_index,
+        error,
+    })
+}
+
+fn fnv1a_mix_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+}
+
+fn rig_mesh_fingerprint(mesh: &EditableMesh) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    fnv1a_mix_bytes(&mut hash, &(mesh.vertex_count() as u64).to_le_bytes());
+    for (id, vertex) in mesh.vertices() {
+        fnv1a_mix_bytes(&mut hash, &id.get().to_le_bytes());
+        for component in vertex.position {
+            fnv1a_mix_bytes(&mut hash, &component.to_bits().to_le_bytes());
+        }
+    }
+    fnv1a_mix_bytes(&mut hash, &(mesh.face_count() as u64).to_le_bytes());
+    for (face_id, face) in mesh.faces() {
+        fnv1a_mix_bytes(&mut hash, &face_id.get().to_le_bytes());
+        for vertex_id in face.vertices() {
+            fnv1a_mix_bytes(&mut hash, &vertex_id.get().to_le_bytes());
+        }
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3858,5 +4651,536 @@ mod tests {
         ));
         let err = validate_uv_document(&doc, -0.1).unwrap_err();
         assert!(matches!(err, DccError::InvalidParameter(_)));
+    }
+
+    use crate::skeleton::{JointLimits, RestJoint};
+
+    fn rig_rest_joint(name: &str, parent: Option<u16>, rest_local: Motor) -> RestJoint {
+        RestJoint {
+            name: name.to_owned(),
+            parent,
+            rest_local,
+            deform: true,
+            socket: false,
+            limits: JointLimits::default(),
+        }
+    }
+
+    fn rig_skeleton_three() -> SkeletonAsset {
+        SkeletonAsset::from_rest_pose(vec![
+            rig_rest_joint("root", None, Motor::translation(0.0, -1.0, 0.0).unwrap()),
+            rig_rest_joint("mid", Some(0), Motor::translation(0.0, 1.0, 0.0).unwrap()),
+            rig_rest_joint("tip", Some(1), Motor::translation(0.0, 1.0, 0.0).unwrap()),
+        ])
+        .unwrap()
+    }
+
+    fn rig_skeleton_two() -> SkeletonAsset {
+        SkeletonAsset::from_rest_pose(vec![
+            rig_rest_joint("root", None, Motor::translation(0.0, -1.0, 0.0).unwrap()),
+            rig_rest_joint("mid", Some(0), Motor::translation(0.0, 1.0, 0.0).unwrap()),
+        ])
+        .unwrap()
+    }
+
+    fn rig_document() -> DccDocument {
+        let mut doc = DccDocument::new("rig-doc", "Rig Box").unwrap();
+        doc.set_primitive(&DccPrimitive::Box {
+            size: [1.0, 2.0, 1.0],
+        })
+        .unwrap();
+        doc.project_uvs(
+            UvProjection::Box,
+            UvProjectionOptions {
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                wrap: false,
+            },
+        )
+        .unwrap();
+        doc
+    }
+
+    fn rig_pose_tip_angle(skeleton: &SkeletonAsset, angle: f32) -> Pose {
+        let mut pose = Pose::new(skeleton);
+        let local = Motor::from_axis_angle([1.0, 0.0, 0.0], angle, [0.0, 1.0, 0.0]).unwrap();
+        pose.set_local(2, local).unwrap();
+        pose.update_world(skeleton).unwrap();
+        pose
+    }
+
+    fn rig_bind_positions(doc: &DccDocument) -> Vec<[f32; 3]> {
+        doc.mesh().vertices().map(|(_, v)| v.position).collect()
+    }
+
+    fn rig_assert_point_close(actual: [f32; 3], expected: [f32; 3], tolerance: f32) {
+        for axis in 0..3 {
+            let delta = (actual[axis] - expected[axis]).abs();
+            assert!(
+                delta <= tolerance,
+                "ось {axis}: ожидалось {expected:?}, получено {actual:?} (delta {delta} > {tolerance})"
+            );
+        }
+    }
+
+    fn rig_active_joints(weights: &SkinWeights) -> Vec<u16> {
+        weights
+            .joints
+            .iter()
+            .zip(weights.weights.iter())
+            .filter(|(_, weight)| **weight > 0.0)
+            .map(|(joint, _)| *joint)
+            .collect()
+    }
+
+    fn rig_assert_finite_unit(vector: [f32; 3]) {
+        assert!(vector.iter().all(|value| value.is_finite()));
+        let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+        assert!(
+            (length - 1.0).abs() <= 1.0e-3,
+            "ожидалась единичная длина, получено {length}"
+        );
+    }
+
+    #[test]
+    fn rig_auto_bind_weights_identity_and_determinism() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        let options = AutoWeightOptions::default();
+        let rig = DccRig::auto_bind(&doc, &skeleton, &pose, options).unwrap();
+        let vertex_count = doc.mesh().vertex_count();
+        assert_eq!(rig.vertex_count(), vertex_count);
+        assert_eq!(rig.joint_count(), skeleton.len());
+        assert_eq!(rig.weights().len(), vertex_count);
+        for (index, weights) in rig.weights().iter().enumerate() {
+            weights.validate(rig.joint_count()).unwrap();
+            assert!(
+                weights.active_count() <= options.max_influences,
+                "вершина {index}: {} влияний",
+                weights.active_count()
+            );
+            assert!(
+                (weights.sum() - 1.0).abs() <= 1.0e-4,
+                "вершина {index}: сумма {}",
+                weights.sum()
+            );
+        }
+
+        let repeat = DccRig::auto_bind(&doc, &skeleton, &pose, options).unwrap();
+        assert_eq!(rig, repeat);
+        assert_eq!(rig.weights(), repeat.weights());
+        assert_eq!(rig.bind_mesh_fingerprint(), repeat.bind_mesh_fingerprint());
+
+        let bind = rig_bind_positions(&doc);
+        let deformed = rig
+            .deform_positions(&doc, &skeleton, &pose, SkinningMode::Lbs)
+            .unwrap();
+        assert_eq!(deformed.len(), bind.len());
+        for (actual, expected) in deformed.iter().zip(bind.iter()) {
+            rig_assert_point_close(*actual, *expected, 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn rig_auto_bind_rotates_tip_without_moving_other_joint_vertices() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let rest_pose = Pose::new(&skeleton);
+        let options = AutoWeightOptions {
+            radius_scale: 0.25,
+            falloff_power: 4.0,
+            min_weight: 0.12,
+            max_influences: 4,
+            ..AutoWeightOptions::default()
+        };
+        let rig = DccRig::auto_bind(&doc, &skeleton, &rest_pose, options).unwrap();
+        let rotated = rig_pose_tip_angle(&skeleton, std::f32::consts::FRAC_PI_2);
+        let rest_deformed = rig
+            .deform_positions(&doc, &skeleton, &rest_pose, SkinningMode::Lbs)
+            .unwrap();
+        let moved_deformed = rig
+            .deform_positions(&doc, &skeleton, &rotated, SkinningMode::Lbs)
+            .unwrap();
+        let ids: Vec<VertexId> = doc.mesh().vertices().map(|(id, _)| id).collect();
+        let mut bottom_checked = 0usize;
+        let mut top_checked = 0usize;
+        for (index, id) in ids.iter().enumerate() {
+            let position = doc.mesh().vertex(*id).unwrap().position;
+            let active = rig_active_joints(&rig.weights()[index]);
+            if (position[1] + 1.0).abs() < 1.0e-5 {
+                assert!(
+                    !active.contains(&2),
+                    "нижняя вершина привязана к tip: {active:?}"
+                );
+                rig_assert_point_close(moved_deformed[index], rest_deformed[index], 1.0e-4);
+                bottom_checked += 1;
+            }
+            if (position[1] - 1.0).abs() < 1.0e-5 {
+                assert!(
+                    active.contains(&2),
+                    "верхняя вершина не привязана к tip: {active:?}"
+                );
+                let delta = moved_deformed[index][1] - rest_deformed[index][1];
+                let delta_z = moved_deformed[index][2] - rest_deformed[index][2];
+                assert!(
+                    delta.abs() > 0.2 || delta_z.abs() > 0.2,
+                    "верхняя вершина слабо сдвинулась: y={delta}, z={delta_z}"
+                );
+                top_checked += 1;
+            }
+        }
+        assert!(bottom_checked > 0);
+        assert!(top_checked > 0);
+    }
+
+    #[test]
+    fn rig_deform_lbs_dqs_mesh_and_document_preview() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let rest_pose = Pose::new(&skeleton);
+        let rig =
+            DccRig::auto_bind(&doc, &skeleton, &rest_pose, AutoWeightOptions::default()).unwrap();
+        let bind = rig_bind_positions(&doc);
+        let vertex_count = bind.len();
+
+        let rest_mesh = rig
+            .deform_mesh(&doc, &skeleton, &rest_pose, SkinningMode::Lbs)
+            .unwrap();
+        assert_eq!(rest_mesh.vertices.len(), vertex_count);
+        assert!(rest_mesh.has_normals());
+        for (index, vertex) in rest_mesh.vertices.iter().enumerate() {
+            rig_assert_point_close(vertex.position, bind[index], 1.0e-4);
+            let source = doc.mesh().vertices().nth(index).map(|(_, v)| v.uv).unwrap();
+            assert_eq!(vertex.uv, source);
+        }
+        for normal in rest_mesh.normals().unwrap() {
+            rig_assert_finite_unit(*normal);
+        }
+
+        let rotated = rig_pose_tip_angle(&skeleton, 2.0);
+        let lbs = rig
+            .deform_positions(&doc, &skeleton, &rotated, SkinningMode::Lbs)
+            .unwrap();
+        let dqs = rig
+            .deform_positions(&doc, &skeleton, &rotated, SkinningMode::DualQuaternion)
+            .unwrap();
+        assert_eq!(lbs.len(), vertex_count);
+        assert_eq!(dqs.len(), vertex_count);
+        let mut max_difference = 0.0f32;
+        for index in 0..vertex_count {
+            assert!(lbs[index].iter().all(|value| value.is_finite()));
+            assert!(dqs[index].iter().all(|value| value.is_finite()));
+            for axis in 0..3 {
+                let diff = (lbs[index][axis] - dqs[index][axis]).abs();
+                if diff > max_difference {
+                    max_difference = diff;
+                }
+            }
+        }
+        assert!(
+            max_difference > 1.0e-4,
+            "LBS и DQS должны различаться на согнутой позе, max_diff={max_difference}"
+        );
+
+        let dqs_mesh = rig
+            .deform_mesh(&doc, &skeleton, &rotated, SkinningMode::DualQuaternion)
+            .unwrap();
+        assert_eq!(dqs_mesh.vertices.len(), vertex_count);
+        for normal in dqs_mesh.normals().unwrap() {
+            rig_assert_finite_unit(*normal);
+        }
+
+        let before = doc.to_ogon_string().unwrap();
+        let preview = rig
+            .deform_document_preview(&doc, &skeleton, &rotated, SkinningMode::Lbs)
+            .unwrap();
+        assert_eq!(doc.to_ogon_string().unwrap(), before);
+        assert_eq!(preview.vertex_count(), doc.mesh().vertex_count());
+        assert_eq!(preview.face_count(), doc.mesh().face_count());
+        let preview_positions: Vec<[f32; 3]> = preview
+            .vertices()
+            .map(|(_, vertex)| vertex.position)
+            .collect();
+        assert_eq!(preview_positions.len(), lbs.len());
+        for (actual, expected) in preview_positions.iter().zip(lbs.iter()) {
+            rig_assert_point_close(*actual, *expected, 1.0e-6);
+        }
+        for (_, vertex) in preview.vertices() {
+            rig_assert_finite_unit(vertex.normal.unwrap());
+        }
+    }
+
+    #[test]
+    fn rig_from_explicit_validates_length_weights_and_pose() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        let count = doc.mesh().vertex_count();
+        let rigid = vec![SkinWeights::rigid(0); count];
+        let rig = DccRig::from_explicit(&doc, &skeleton, &pose, rigid).unwrap();
+        assert_eq!(rig.vertex_count(), count);
+        assert_eq!(rig.joint_count(), 3);
+        let bind = rig_bind_positions(&doc);
+        let deformed = rig
+            .deform_positions(&doc, &skeleton, &pose, SkinningMode::Lbs)
+            .unwrap();
+        for (actual, expected) in deformed.iter().zip(bind.iter()) {
+            rig_assert_point_close(*actual, *expected, 1.0e-4);
+        }
+
+        let short = vec![SkinWeights::rigid(0); count - 1];
+        let err = DccRig::from_explicit(&doc, &skeleton, &pose, short).unwrap_err();
+        assert!(matches!(
+            err,
+            DccRigError::LengthMismatch {
+                weights: 23,
+                vertices: 24
+            }
+        ));
+
+        let bad_joint = vec![SkinWeights::rigid(5); count];
+        let err = DccRig::from_explicit(&doc, &skeleton, &pose, bad_joint).unwrap_err();
+        assert!(matches!(err, DccRigError::InvalidWeights { vertex: 0, .. }));
+
+        let bad_sum = SkinWeights {
+            joints: [0; MAX_INFLUENCES],
+            weights: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let err = DccRig::from_explicit(&doc, &skeleton, &pose, vec![bad_sum; count]).unwrap_err();
+        assert!(matches!(err, DccRigError::InvalidWeights { vertex: 0, .. }));
+
+        let nan_weight = SkinWeights {
+            joints: [0; MAX_INFLUENCES],
+            weights: [f32::NAN, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let err =
+            DccRig::from_explicit(&doc, &skeleton, &pose, vec![nan_weight; count]).unwrap_err();
+        assert!(matches!(err, DccRigError::InvalidWeights { vertex: 0, .. }));
+
+        let degenerate = SkinWeights {
+            joints: [0; MAX_INFLUENCES],
+            weights: [0.0; MAX_INFLUENCES],
+        };
+        let err =
+            DccRig::from_explicit(&doc, &skeleton, &pose, vec![degenerate; count]).unwrap_err();
+        assert!(matches!(err, DccRigError::InvalidWeights { vertex: 0, .. }));
+
+        let empty = DccDocument::new("empty", "Empty").unwrap();
+        let err = DccRig::from_explicit(&empty, &skeleton, &pose, Vec::new()).unwrap_err();
+        assert!(matches!(err, DccRigError::EmptyMesh));
+
+        let other_skeleton = rig_skeleton_two();
+        let other_pose = Pose::new(&other_skeleton);
+        let err =
+            DccRig::from_explicit(&doc, &skeleton, &other_pose, rigid_vec(count)).unwrap_err();
+        assert!(matches!(err, DccRigError::PoseMismatch(_)));
+    }
+
+    fn rigid_vec(count: usize) -> Vec<SkinWeights> {
+        vec![SkinWeights::rigid(0); count]
+    }
+
+    #[test]
+    fn rig_auto_bind_rejects_invalid_inputs_options_and_limits() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+
+        let base = AutoWeightOptions::default();
+        let invalid = [
+            AutoWeightOptions {
+                max_influences: 0,
+                ..base
+            },
+            AutoWeightOptions {
+                max_influences: MAX_INFLUENCES + 1,
+                ..base
+            },
+            AutoWeightOptions {
+                radius_scale: 0.0,
+                ..base
+            },
+            AutoWeightOptions {
+                radius_scale: f32::NAN,
+                ..base
+            },
+            AutoWeightOptions {
+                falloff_power: 0.0,
+                ..base
+            },
+            AutoWeightOptions {
+                falloff_power: f32::INFINITY,
+                ..base
+            },
+            AutoWeightOptions {
+                min_weight: -0.1,
+                ..base
+            },
+            AutoWeightOptions {
+                min_weight: 1.0,
+                ..base
+            },
+            AutoWeightOptions {
+                max_vertices: 0,
+                ..base
+            },
+            AutoWeightOptions {
+                max_vertices: MAX_RIG_VERTICES + 1,
+                ..base
+            },
+            AutoWeightOptions {
+                max_joints: 0,
+                ..base
+            },
+        ];
+        for options in invalid {
+            assert!(options.validate().is_err());
+            let err = DccRig::auto_bind(&doc, &skeleton, &pose, options).unwrap_err();
+            assert!(matches!(err, DccRigError::InvalidOptions(_)));
+            assert!(!err.to_string().is_empty());
+        }
+
+        let empty = DccDocument::new("empty", "Empty").unwrap();
+        let err = DccRig::auto_bind(&empty, &skeleton, &pose, base).unwrap_err();
+        assert!(matches!(err, DccRigError::EmptyMesh));
+
+        let other_skeleton = rig_skeleton_two();
+        let other_pose = Pose::new(&other_skeleton);
+        let err = DccRig::auto_bind(&doc, &skeleton, &other_pose, base).unwrap_err();
+        assert!(matches!(err, DccRigError::PoseMismatch(_)));
+
+        let mut nan_doc = rig_document();
+        let nan_id = nan_doc.mesh().vertices().next().unwrap().0;
+        nan_doc.mesh_mut().vertex_mut(nan_id).unwrap().position = [f32::NAN, 0.0, 0.0];
+        let err = DccRig::auto_bind(&nan_doc, &skeleton, &pose, base).unwrap_err();
+        assert!(matches!(err, DccRigError::NonFinite(_)));
+
+        let count = doc.mesh().vertex_count();
+        let too_small = AutoWeightOptions {
+            max_vertices: count - 1,
+            ..base
+        };
+        let err = DccRig::auto_bind(&doc, &skeleton, &pose, too_small).unwrap_err();
+        assert!(matches!(
+            err,
+            DccRigError::VertexLimit {
+                count: 24,
+                limit: 23
+            }
+        ));
+        let exact = AutoWeightOptions {
+            max_vertices: count,
+            ..base
+        };
+        assert!(DccRig::auto_bind(&doc, &skeleton, &pose, exact).is_ok());
+
+        let joint_limit = AutoWeightOptions {
+            max_joints: 2,
+            ..base
+        };
+        let err = DccRig::auto_bind(&doc, &skeleton, &pose, joint_limit).unwrap_err();
+        assert!(matches!(err, DccRigError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn rig_large_mesh_boundary_and_determinism() {
+        let mut doc = DccDocument::new("large", "Large Plane").unwrap();
+        doc.set_primitive(&DccPrimitive::Plane {
+            size: [4.0, 4.0],
+            subdivisions_x: 15,
+            subdivisions_y: 15,
+        })
+        .unwrap();
+        doc.project_uvs(
+            UvProjection::Planar { axis: UvAxis::Y },
+            UvProjectionOptions {
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                wrap: false,
+            },
+        )
+        .unwrap();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        let count = doc.mesh().vertex_count();
+        assert_eq!(count, 256);
+        let exact = AutoWeightOptions {
+            max_vertices: count,
+            max_influences: 4,
+            ..AutoWeightOptions::default()
+        };
+        let rig = DccRig::auto_bind(&doc, &skeleton, &pose, exact).unwrap();
+        assert_eq!(rig.vertex_count(), count);
+        for weights in rig.weights() {
+            weights.validate(3).unwrap();
+            assert!(weights.active_count() <= 4);
+            assert!((weights.sum() - 1.0).abs() <= 1.0e-4);
+        }
+        let repeat = DccRig::auto_bind(&doc, &skeleton, &pose, exact).unwrap();
+        assert_eq!(rig, repeat);
+
+        let limited = AutoWeightOptions {
+            max_vertices: count - 1,
+            ..AutoWeightOptions::default()
+        };
+        let err = DccRig::auto_bind(&doc, &skeleton, &pose, limited).unwrap_err();
+        assert!(matches!(err, DccRigError::VertexLimit { .. }));
+    }
+
+    #[test]
+    fn rig_deform_rejects_stale_bind_mismatch_and_nonfinite() {
+        let doc = rig_document();
+        let skeleton = rig_skeleton_three();
+        let pose = Pose::new(&skeleton);
+        let rig = DccRig::auto_bind(&doc, &skeleton, &pose, AutoWeightOptions::default()).unwrap();
+
+        let two_skeleton = rig_skeleton_two();
+        let two_pose = Pose::new(&two_skeleton);
+        let err = rig
+            .deform_positions(&doc, &skeleton, &two_pose, SkinningMode::Lbs)
+            .unwrap_err();
+        assert!(matches!(err, DccRigError::PoseMismatch(_)));
+        let err = rig
+            .deform_positions(&doc, &two_skeleton, &two_pose, SkinningMode::Lbs)
+            .unwrap_err();
+        assert!(matches!(err, DccRigError::RigMismatch(_)));
+
+        let mut added = doc.clone();
+        added
+            .add_primitive(&DccPrimitive::Plane {
+                size: [1.0, 1.0],
+                subdivisions_x: 1,
+                subdivisions_y: 1,
+            })
+            .unwrap();
+        let err = rig
+            .deform_positions(&added, &skeleton, &pose, SkinningMode::Lbs)
+            .unwrap_err();
+        assert!(matches!(err, DccRigError::LengthMismatch { .. }));
+
+        let mut moved = doc.clone();
+        let id = moved.mesh().vertices().next().unwrap().0;
+        moved.mesh_mut().vertex_mut(id).unwrap().position[0] += 0.25;
+        let err = rig
+            .deform_positions(&moved, &skeleton, &pose, SkinningMode::Lbs)
+            .unwrap_err();
+        assert!(matches!(err, DccRigError::BindMismatch));
+        let err = rig
+            .deform_document_preview(&moved, &skeleton, &pose, SkinningMode::Lbs)
+            .unwrap_err();
+        assert!(matches!(err, DccRigError::BindMismatch));
+
+        let mut nan_doc = doc.clone();
+        let nan_id = nan_doc.mesh().vertices().next().unwrap().0;
+        nan_doc.mesh_mut().vertex_mut(nan_id).unwrap().position[1] = f32::NAN;
+        let err = rig
+            .deform_positions(&nan_doc, &skeleton, &pose, SkinningMode::Lbs)
+            .unwrap_err();
+        assert!(matches!(err, DccRigError::NonFinite(_)));
+        let err = rig
+            .deform_mesh(&nan_doc, &skeleton, &pose, SkinningMode::Lbs)
+            .unwrap_err();
+        assert!(matches!(err, DccRigError::NonFinite(_)));
     }
 }

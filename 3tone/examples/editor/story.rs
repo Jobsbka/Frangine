@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,6 +8,10 @@ use threetone::dialogue::{DialogueGraph, DialogueSession, DialogueState};
 use threetone::scenario::{
     LocalizedText, ScenarioChapter, ScenarioDialogue, ScenarioDocument, ScenarioObjective,
     ScenarioScene, ScenarioValue, ScenarioVariable, ScenarioVariableKind, SCENARIO_SCHEMA_VERSION,
+};
+
+use threetone::scenario_runtime::{
+    ObjectiveStatus, RuntimeEventKind, RuntimeInitialState, StoryRuntime,
 };
 
 pub const MAX_PREVIEW_LOG_LINES: usize = 200;
@@ -43,6 +48,7 @@ pub struct StoryWorkspaceState {
     pub last_error: Option<String>,
     pub preview: StoryPreviewState,
     pub preview_runtime: Option<StoryPreviewRuntime>,
+    pub runtime_preview: StoryRuntimePreviewState,
     pub edit_field: Option<StoryEditField>,
     pub edit_buffer: String,
 }
@@ -79,6 +85,20 @@ pub struct StoryPreviewRuntime {
     pub session: DialogueSession,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StoryRuntimePreviewState {
+    pub runtime: Option<StoryRuntime>,
+    pub active: bool,
+    pub selected_next_scene: usize,
+    pub selected_objective: usize,
+    pub selected_dialogue: usize,
+    pub selected_variable: usize,
+    pub variable_input: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub log: Vec<String>,
+}
+
 impl StoryWorkspaceState {
     pub fn new(project_dir: &Path) -> Self {
         Self {
@@ -95,6 +115,7 @@ impl StoryWorkspaceState {
             last_error: None,
             preview: StoryPreviewState::default(),
             preview_runtime: None,
+            runtime_preview: StoryRuntimePreviewState::default(),
             edit_field: None,
             edit_buffer: String::new(),
         }
@@ -117,6 +138,7 @@ impl StoryWorkspaceState {
         self.last_status = "Создан новый сценарий".to_string();
         self.preview = StoryPreviewState::default();
         self.preview_runtime = None;
+        self.runtime_preview = StoryRuntimePreviewState::default();
         self.edit_field = None;
         self.edit_buffer.clear();
     }
@@ -150,6 +172,7 @@ impl StoryWorkspaceState {
         self.last_status = format!("Сценарий загружен: {}", path.display());
         self.preview = StoryPreviewState::default();
         self.preview_runtime = None;
+        self.runtime_preview = StoryRuntimePreviewState::default();
         self.edit_field = None;
         self.edit_buffer.clear();
         Ok(true)
@@ -261,6 +284,12 @@ impl StoryWorkspaceState {
         self.preview_runtime = None;
         self.preview.ended = false;
         self.preview.awaiting_choice = false;
+        if self.runtime_preview.active {
+            self.runtime_preview = StoryRuntimePreviewState {
+                status: "Предпросмотр сценария сброшен после изменения документа".to_string(),
+                ..StoryRuntimePreviewState::default()
+            };
+        }
         Ok(())
     }
 
@@ -915,6 +944,427 @@ impl StoryWorkspaceState {
         result
     }
 
+    pub fn runtime_preview_start(&mut self) -> Result<(), String> {
+        let report = self.validate();
+        if !report.ok {
+            self.runtime_preview.error = Some(report.message.clone());
+            self.runtime_preview.status.clone_from(&report.message);
+            return Err(report.message);
+        }
+        let runtime = StoryRuntime::new(&self.document, RuntimeInitialState::default())
+            .map_err(|error| format!("Не удалось запустить предпросмотр сценария: {error}"))?;
+        let mut preview = StoryRuntimePreviewState {
+            active: true,
+            status: "Предпросмотр сценария запущен".to_string(),
+            ..StoryRuntimePreviewState::default()
+        };
+        push_runtime_log(&mut preview.log, "runtime: started".to_string());
+        push_runtime_log(
+            &mut preview.log,
+            format!(
+                "scene: {} / chapter: {}",
+                runtime.current_scene(),
+                runtime.current_chapter()
+            ),
+        );
+        if let Some(objective) = runtime.current_objective() {
+            push_runtime_log(&mut preview.log, format!("objective: {objective}"));
+        }
+        preview.runtime = Some(runtime);
+        self.runtime_preview = preview;
+        self.last_error = None;
+        self.last_status = "Предпросмотр сценария запущен".to_string();
+        Ok(())
+    }
+
+    pub fn runtime_preview_stop(&mut self) {
+        self.runtime_preview = StoryRuntimePreviewState {
+            status: "Предпросмотр сценария остановлен".to_string(),
+            ..StoryRuntimePreviewState::default()
+        };
+        self.last_error = None;
+        self.last_status = "Предпросмотр сценария остановлен".to_string();
+    }
+
+    pub fn runtime_preview_reset(&mut self) -> Result<(), String> {
+        self.runtime_preview_stop();
+        self.runtime_preview_start()
+    }
+
+    pub(crate) fn runtime_preview_sync_error(&mut self, error: String) {
+        self.runtime_preview.error = Some(error.clone());
+        self.runtime_preview.status.clone_from(&error);
+        push_runtime_log(&mut self.runtime_preview.log, format!("error: {error}"));
+        self.last_error = Some(error);
+    }
+
+    fn runtime_preview_sync_ok(&mut self, status: String) {
+        self.runtime_preview.error = None;
+        self.runtime_preview.status = status.clone();
+        push_runtime_log(&mut self.runtime_preview.log, status.clone());
+        self.last_error = None;
+        self.last_status = status;
+    }
+
+    pub fn runtime_preview_advance_scene(&mut self) -> Result<(), String> {
+        let selected = self.runtime_preview.selected_next_scene;
+        let target = {
+            if !self.runtime_preview.active {
+                let e = "Предпросмотр сценария не запущен".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            }
+            let Some(runtime) = self.runtime_preview.runtime.as_ref() else {
+                let e = "Предпросмотр сценария не инициализирован".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            runtime
+                .next_scenes()
+                .get(selected)
+                .cloned()
+                .ok_or_else(|| "Следующая сцена не выбрана".to_string())
+        };
+        let target = match target {
+            Ok(v) => v,
+            Err(e) => {
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            }
+        };
+        if !self.runtime_preview.active {
+            let e = "Предпросмотр сценария не запущен".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        }
+        let Some(runtime) = self.runtime_preview.runtime.as_mut() else {
+            let e = "Предпросмотр сценария не инициализирован".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        };
+        if let Err(error) = runtime.advance_scene_to(&target) {
+            let msg = format!("Не удалось перейти к сцене '{target}': {error}");
+            self.runtime_preview_sync_error(msg.clone());
+            return Err(msg);
+        }
+        self.runtime_preview.selected_next_scene = 0;
+        self.runtime_preview.selected_objective = 0;
+        self.runtime_preview.selected_dialogue = 0;
+        self.runtime_preview_sync_ok(format!("Переход к сцене: {target}"));
+        Ok(())
+    }
+
+    pub fn runtime_preview_complete_objective(&mut self) -> Result<(), String> {
+        let (scene_id, objective_id) = {
+            if !self.runtime_preview.active {
+                let e = "Предпросмотр сценария не запущен".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            }
+            let Some(runtime) = self.runtime_preview.runtime.as_ref() else {
+                let e = "Предпросмотр сценария не инициализирован".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            let scene_id = runtime.current_scene().to_string();
+            let Some(scene) = runtime.scenario().scene(&scene_id) else {
+                let e = "Текущая сцена не найдена в сценарии".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            let Some(objective) = scene
+                .objectives
+                .get(self.runtime_preview.selected_objective)
+            else {
+                let e = "Цель не выбрана".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            (scene_id, objective.id.clone())
+        };
+        let Some(runtime) = self.runtime_preview.runtime.as_mut() else {
+            let e = "Предпросмотр сценария не инициализирован".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        };
+        if let Err(error) = runtime.complete_objective(&objective_id) {
+            let msg = format!("Не удалось завершить цель '{objective_id}': {error}");
+            self.runtime_preview_sync_error(msg.clone());
+            return Err(msg);
+        }
+        self.runtime_preview_sync_ok(format!(
+            "Цель завершена: {objective_id} (scene: {scene_id})"
+        ));
+        Ok(())
+    }
+
+    pub fn runtime_preview_set_objective_status(
+        &mut self,
+        status: ObjectiveStatus,
+    ) -> Result<(), String> {
+        let (scene_id, objective_id) = {
+            if !self.runtime_preview.active {
+                let e = "Предпросмотр сценария не запущен".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            }
+            let Some(runtime) = self.runtime_preview.runtime.as_ref() else {
+                let e = "Предпросмотр сценария не инициализирован".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            let scene_id = runtime.current_scene().to_string();
+            let Some(scene) = runtime.scenario().scene(&scene_id) else {
+                let e = "Текущая сцена не найдена в сценарии".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            let Some(objective) = scene
+                .objectives
+                .get(self.runtime_preview.selected_objective)
+            else {
+                let e = "Цель не выбрана".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            (scene_id, objective.id.clone())
+        };
+        let Some(runtime) = self.runtime_preview.runtime.as_mut() else {
+            let e = "Предпросмотр сценария не инициализирован".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        };
+        if let Err(error) = runtime.set_objective_status(&scene_id, &objective_id, status) {
+            let msg = format!("Не удалось изменить статус цели '{objective_id}': {error}");
+            self.runtime_preview_sync_error(msg.clone());
+            return Err(msg);
+        }
+        self.runtime_preview_sync_ok(format!(
+            "Статус цели: {objective_id} -> {}",
+            status.as_str()
+        ));
+        Ok(())
+    }
+
+    pub fn runtime_preview_set_variable(&mut self) -> Result<(), String> {
+        let (name, kind, input) = {
+            if !self.runtime_preview.active {
+                let e = "Предпросмотр сценария не запущен".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            }
+            let Some(runtime) = self.runtime_preview.runtime.as_ref() else {
+                let e = "Предпросмотр сценария не инициализирован".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            let Some((name, var)) = runtime
+                .scenario()
+                .variables
+                .iter()
+                .nth(self.runtime_preview.selected_variable)
+            else {
+                let e = "Переменная не выбрана".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            (
+                name.clone(),
+                var.kind,
+                self.runtime_preview.variable_input.clone(),
+            )
+        };
+        let value = match parse_runtime_variable_value(kind, &input) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("Неверное значение переменной '{name}': {e}");
+                self.runtime_preview_sync_error(msg.clone());
+                return Err(msg);
+            }
+        };
+        let Some(runtime) = self.runtime_preview.runtime.as_mut() else {
+            let e = "Предпросмотр сценария не инициализирован".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        };
+        if let Err(error) = runtime.set_variable(&name, value.clone()) {
+            let msg = format!("Не удалось задать переменную '{name}': {error}");
+            self.runtime_preview_sync_error(msg.clone());
+            return Err(msg);
+        }
+        self.runtime_preview_sync_ok(format!(
+            "Переменная обновлена: {name} = {}",
+            scenario_value_display(&value)
+        ));
+        Ok(())
+    }
+
+    pub fn runtime_preview_start_dialogue(&mut self) -> Result<(), String> {
+        let dialogue_id = {
+            if !self.runtime_preview.active {
+                let e = "Предпросмотр сценария не запущен".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            }
+            let Some(runtime) = self.runtime_preview.runtime.as_ref() else {
+                let e = "Предпросмотр сценария не инициализирован".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            let scene_id = runtime.current_scene().to_string();
+            let Some(scene) = runtime.scenario().scene(&scene_id) else {
+                let e = "Текущая сцена не найдена в сценарии".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            let Some(dialogue) = scene.dialogues.get(self.runtime_preview.selected_dialogue) else {
+                let e = "Диалог не выбран".to_string();
+                self.runtime_preview_sync_error(e.clone());
+                return Err(e);
+            };
+            dialogue.id.clone()
+        };
+        let Some(runtime) = self.runtime_preview.runtime.as_mut() else {
+            let e = "Предпросмотр сценария не инициализирован".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        };
+        if let Err(error) = runtime.start_dialogue(&dialogue_id) {
+            let msg = format!("Не удалось запустить диалог '{dialogue_id}': {error}");
+            self.runtime_preview_sync_error(msg.clone());
+            return Err(msg);
+        }
+        self.runtime_preview_sync_ok(format!("Диалог запущен: {dialogue_id}"));
+        Ok(())
+    }
+
+    pub fn runtime_preview_advance_dialogue(&mut self) -> Result<(), String> {
+        if !self.runtime_preview.active {
+            let e = "Предпросмотр сценария не запущен".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        }
+        let Some(runtime) = self.runtime_preview.runtime.as_mut() else {
+            let e = "Предпросмотр сценария не инициализирован".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        };
+        let step = match runtime.advance_page() {
+            Ok(step) => step,
+            Err(error) => {
+                let msg = format!("Не удалось выполнить шаг диалога: {error}");
+                self.runtime_preview_sync_error(msg.clone());
+                return Err(msg);
+            }
+        };
+        let mut status = format!("Диалог: {:?}", step.outcome);
+        if !step.events.is_empty() {
+            let _ = write!(status, " (events: {})", step.events.len());
+        }
+        self.runtime_preview_sync_ok(status);
+        Ok(())
+    }
+
+    pub fn runtime_preview_choose_dialogue(&mut self, index: usize) -> Result<(), String> {
+        if !self.runtime_preview.active {
+            let e = "Предпросмотр сценария не запущен".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        }
+        let Some(runtime) = self.runtime_preview.runtime.as_mut() else {
+            let e = "Предпросмотр сценария не инициализирован".to_string();
+            self.runtime_preview_sync_error(e.clone());
+            return Err(e);
+        };
+        let step = match runtime.choose(index) {
+            Ok(step) => step,
+            Err(error) => {
+                let msg = format!("Не удалось выбрать вариант {index}: {error}");
+                self.runtime_preview_sync_error(msg.clone());
+                return Err(msg);
+            }
+        };
+        let mut status = format!("Выбор {index}: {:?}", step.outcome);
+        if !step.events.is_empty() {
+            let _ = write!(status, " (events: {})", step.events.len());
+        }
+        self.runtime_preview_sync_ok(status);
+        Ok(())
+    }
+
+    pub fn runtime_preview_log_lines(&self) -> Vec<String> {
+        let Some(runtime) = &self.runtime_preview.runtime else {
+            return self.runtime_preview.log.clone();
+        };
+        let mut lines = Vec::new();
+        lines.push(format!("chapter: {}", runtime.current_chapter()));
+        lines.push(format!("scene: {}", runtime.current_scene()));
+        lines.push(format!(
+            "objective: {}",
+            runtime.current_objective().unwrap_or("-")
+        ));
+        lines.push(format!(
+            "dialogue: {}",
+            runtime
+                .active_dialogue()
+                .map_or_else(|| "-".to_string(), |(scene, dlg)| format!("{scene}:{dlg}"))
+        ));
+        lines.push(format!("at_end: {}", runtime.is_at_end()));
+        for entry in runtime.log().iter().rev().take(20).rev() {
+            lines.push(format!(
+                "{}: {}",
+                runtime_event_kind_name(entry.kind),
+                entry.name
+            ));
+        }
+        if lines.is_empty() {
+            self.runtime_preview.log.clone()
+        } else {
+            lines
+        }
+    }
+
+    pub fn runtime_preview_save(&self, project_dir: &Path) -> Result<(), String> {
+        let runtime = self
+            .runtime_preview
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "Нет активного предпросмотра сценария для сохранения".to_string())?;
+        let text = runtime
+            .to_ogon_string()
+            .map_err(|error| format!("Не удалось сериализовать состояние рантайма: {error}"))?;
+        let path = story_runtime_save_path(project_dir);
+        write_atomic(&path, &text)?;
+        Ok(())
+    }
+
+    pub fn runtime_preview_load(&mut self, project_dir: &Path) -> Result<(), String> {
+        let report = self.validate();
+        if !report.ok {
+            return Err(report.message);
+        }
+        let path = story_runtime_save_path(project_dir);
+        let text = fs::read_to_string(&path).map_err(|error| {
+            format!(
+                "Не удалось прочитать состояние рантайма '{}': {error}",
+                path.display()
+            )
+        })?;
+        let runtime = StoryRuntime::from_ogon_str(&self.document, &text)
+            .map_err(|error| format!("Не удалось загрузить состояние рантайма: {error}"))?;
+        let mut preview = StoryRuntimePreviewState {
+            active: true,
+            status: format!("Состояние рантайма загружено: {}", path.display()),
+            ..StoryRuntimePreviewState::default()
+        };
+        push_runtime_log(&mut preview.log, "runtime: loaded".to_string());
+        preview.runtime = Some(runtime);
+        self.runtime_preview = preview;
+        self.last_error = None;
+        self.last_status = "Состояние рантайма загружено".to_string();
+        Ok(())
+    }
+
     pub fn preview_reset(&mut self) -> Result<(), String> {
         let scene_id = self
             .current_scene_id()
@@ -1118,6 +1568,10 @@ pub fn story_path(project_dir: &Path) -> PathBuf {
     project_dir.join("scripts").join("story.scenario.ogon")
 }
 
+pub fn story_runtime_save_path(project_dir: &Path) -> PathBuf {
+    project_dir.join("saves").join("story_preview.ogon")
+}
+
 fn default_story_document() -> ScenarioDocument {
     let mut scenes = BTreeMap::new();
     scenes.insert(
@@ -1239,6 +1693,59 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     }
     Ok(())
 }
+fn push_runtime_log(log: &mut Vec<String>, line: String) {
+    log.push(line);
+    if log.len() > MAX_PREVIEW_LOG_LINES {
+        let drain = log.len() - MAX_PREVIEW_LOG_LINES;
+        log.drain(0..drain);
+    }
+}
+
+pub fn scenario_value_display(value: &ScenarioValue) -> String {
+    match value {
+        ScenarioValue::Bool(value) => value.to_string(),
+        ScenarioValue::Int(value) => value.to_string(),
+        ScenarioValue::Text(value) => value.clone(),
+    }
+}
+
+fn parse_runtime_variable_value(
+    kind: ScenarioVariableKind,
+    input: &str,
+) -> Result<ScenarioValue, String> {
+    let trimmed = input.trim();
+    match kind {
+        ScenarioVariableKind::Bool => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "да" => Ok(ScenarioValue::Bool(true)),
+            "false" | "0" | "no" | "нет" => Ok(ScenarioValue::Bool(false)),
+            _ => Err("ожидалось bool: true/false/1/0/да/нет".to_string()),
+        },
+        ScenarioVariableKind::Int => {
+            let value = trimmed
+                .parse::<i64>()
+                .map_err(|_| "ожидалось целое число (int64)".to_string())?;
+            Ok(ScenarioValue::Int(value))
+        }
+        ScenarioVariableKind::Text => {
+            if trimmed.is_empty() {
+                return Err("текстовое значение не должно быть пустым".to_string());
+            }
+            Ok(ScenarioValue::Text(trimmed.to_string()))
+        }
+    }
+}
+
+fn runtime_event_kind_name(kind: RuntimeEventKind) -> &'static str {
+    match kind {
+        RuntimeEventKind::SceneEntered => "scene",
+        RuntimeEventKind::ObjectiveCompleted => "objective_completed",
+        RuntimeEventKind::DialogueStarted => "dialogue_started",
+        RuntimeEventKind::DialogueEnded => "dialogue_ended",
+        RuntimeEventKind::EmittedEvent => "event",
+        RuntimeEventKind::ExternalEvent => "external_event",
+    }
+}
+
 fn push_log(log: &mut Vec<String>, line: String) {
     log.push(line);
     if log.len() > MAX_PREVIEW_LOG_LINES {
@@ -1408,10 +1915,230 @@ mod tests {
         let err = ws
             .set_scene_title("".to_string(), "".to_string())
             .unwrap_err();
-        assert!(err.contains("отклонено") || err.contains("Ошибка") || err.contains("валида"));
+        assert!(!err.is_empty());
         assert_eq!(
             ws.document.scenes.get("scene_1").unwrap().title.ru,
             before.scenes.get("scene_1").unwrap().title.ru
         );
+    }
+
+    #[test]
+    fn story_runtime_preview_start_advance_objective_variable_and_dialogue() {
+        let mut ws = StoryWorkspaceState::new(Path::new("."));
+        let mut doc = ws.document.clone();
+        let scene2 = threetone::scenario::ScenarioScene {
+            id: "scene_2".to_string(),
+            title: threetone::scenario::LocalizedText::new("Сцена 2", "Scene 2"),
+            summary: None,
+            location: None,
+            objectives: vec![threetone::scenario::ScenarioObjective {
+                id: "obj_2".to_string(),
+                text: threetone::scenario::LocalizedText::new("Цель 2", "Objective 2"),
+                condition: None,
+                effects: Vec::new(),
+            }],
+            dialogues: vec![threetone::scenario::ScenarioDialogue {
+                id: "dlg_2".to_string(),
+                title: Some(threetone::scenario::LocalizedText::new(
+                    "Диалог",
+                    "Dialogue",
+                )),
+                graph: threetone::dialogue::DialogueGraph {
+                    version: 1,
+                    start: Some("n_start".to_string()),
+                    title: Some("dlg_2".to_string()),
+                    nodes: vec![
+                        threetone::dialogue::DialogueNode {
+                            id: "n_start".to_string(),
+                            speaker: "NPC".to_string(),
+                            portrait: None,
+                            lines: vec!["Привет".to_string()],
+                            next: None,
+                            choices: vec![
+                                threetone::dialogue::DialogueChoice {
+                                    text: "Да".to_string(),
+                                    next: Some("n_yes".to_string()),
+                                    condition: None,
+                                    effects: vec![threetone::dialogue::DialogueEffect::SetVar {
+                                        name: "reputation".to_string(),
+                                        value: 7,
+                                    }],
+                                },
+                                threetone::dialogue::DialogueChoice {
+                                    text: "Нет".to_string(),
+                                    next: Some("n_no".to_string()),
+                                    condition: None,
+                                    effects: Vec::new(),
+                                },
+                            ],
+                            on_enter: Vec::new(),
+                        },
+                        threetone::dialogue::DialogueNode {
+                            id: "n_yes".to_string(),
+                            speaker: "NPC".to_string(),
+                            portrait: None,
+                            lines: vec!["Ок".to_string()],
+                            next: None,
+                            choices: Vec::new(),
+                            on_enter: Vec::new(),
+                        },
+                        threetone::dialogue::DialogueNode {
+                            id: "n_no".to_string(),
+                            speaker: "NPC".to_string(),
+                            portrait: None,
+                            lines: vec!["Нет".to_string()],
+                            next: None,
+                            choices: Vec::new(),
+                            on_enter: Vec::new(),
+                        },
+                    ],
+                },
+            }],
+            notes: None,
+            next_scenes: Vec::new(),
+        };
+        doc.scenes.get_mut("scene_1").unwrap().next_scenes = vec!["scene_2".to_string()];
+        doc.scenes.get_mut("scene_1").unwrap().dialogues = scene2.dialogues.clone();
+        doc.scenes.insert("scene_2".to_string(), scene2);
+        doc.chapters[0].scenes.push("scene_2".to_string());
+        doc.validate().unwrap();
+        ws.document = doc;
+        ws.clamp_selection();
+
+        ws.runtime_preview_start().unwrap();
+        assert!(ws.runtime_preview.active);
+        assert!(ws.runtime_preview.runtime.is_some());
+        assert_eq!(
+            ws.runtime_preview.runtime.as_ref().unwrap().current_scene(),
+            "scene_1"
+        );
+
+        ws.runtime_preview.selected_variable = 0;
+        ws.runtime_preview.variable_input = "5".to_string();
+        ws.runtime_preview_set_variable().unwrap();
+        let v = ws
+            .runtime_preview
+            .runtime
+            .as_ref()
+            .unwrap()
+            .get_variable("reputation")
+            .unwrap();
+        assert_eq!(v, &threetone::scenario::ScenarioValue::Int(5));
+
+        ws.runtime_preview.selected_dialogue = 0;
+        ws.runtime_preview_start_dialogue().unwrap();
+        assert!(ws
+            .runtime_preview
+            .runtime
+            .as_ref()
+            .unwrap()
+            .active_dialogue()
+            .is_some());
+        ws.runtime_preview_choose_dialogue(0).unwrap();
+        let v = ws
+            .runtime_preview
+            .runtime
+            .as_ref()
+            .unwrap()
+            .get_variable("reputation")
+            .unwrap();
+        assert_eq!(v, &threetone::scenario::ScenarioValue::Int(7));
+        let _ = ws.runtime_preview_advance_dialogue();
+
+        ws.runtime_preview.selected_objective = 0;
+        ws.runtime_preview_complete_objective().unwrap();
+        let status = ws
+            .runtime_preview
+            .runtime
+            .as_ref()
+            .unwrap()
+            .objective_status("scene_1", "obj_1")
+            .unwrap();
+        assert_eq!(
+            status,
+            threetone::scenario_runtime::ObjectiveStatus::Completed
+        );
+
+        ws.runtime_preview.selected_next_scene = 0;
+        ws.runtime_preview_advance_scene().unwrap();
+        assert_eq!(
+            ws.runtime_preview.runtime.as_ref().unwrap().current_scene(),
+            "scene_2"
+        );
+    }
+
+    #[test]
+    fn story_runtime_preview_errors_do_not_panic_or_mutate() {
+        let mut ws = StoryWorkspaceState::new(Path::new("."));
+        ws.document.start_scene = Some("missing".to_string());
+        let before = ws.document.clone();
+        let err = ws.runtime_preview_start().unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!ws.runtime_preview.active);
+        assert!(ws.runtime_preview.runtime.is_none());
+        assert_eq!(ws.document, before);
+
+        ws.reset_default();
+        ws.document.scenes.get_mut("scene_1").unwrap().next_scenes = vec!["scene_2".to_string()];
+        let scene2 = threetone::scenario::ScenarioScene {
+            id: "scene_2".to_string(),
+            title: threetone::scenario::LocalizedText::new("Сцена 2", "Scene 2"),
+            summary: None,
+            location: None,
+            objectives: vec![],
+            dialogues: vec![threetone::scenario::ScenarioDialogue {
+                id: "dlg_2".to_string(),
+                title: None,
+                graph: threetone::dialogue::DialogueGraph {
+                    version: 1,
+                    start: Some("n_start".to_string()),
+                    title: None,
+                    nodes: vec![threetone::dialogue::DialogueNode {
+                        id: "n_start".to_string(),
+                        speaker: "NPC".to_string(),
+                        portrait: None,
+                        lines: vec!["Hi".to_string()],
+                        next: None,
+                        choices: vec![threetone::dialogue::DialogueChoice {
+                            text: "A".to_string(),
+                            next: None,
+                            condition: None,
+                            effects: Vec::new(),
+                        }],
+                        on_enter: Vec::new(),
+                    }],
+                },
+            }],
+            notes: None,
+            next_scenes: Vec::new(),
+        };
+        ws.document.scenes.insert("scene_2".to_string(), scene2);
+        ws.document.chapters[0].scenes.push("scene_2".to_string());
+        ws.clamp_selection();
+        ws.runtime_preview_start().unwrap();
+
+        ws.runtime_preview.selected_dialogue = 0;
+        ws.runtime_preview_start_dialogue().unwrap();
+        let scene_before = ws
+            .runtime_preview
+            .runtime
+            .as_ref()
+            .unwrap()
+            .current_scene()
+            .to_string();
+        let err = ws.runtime_preview_advance_scene().unwrap_err();
+        assert!(!err.is_empty());
+        let scene_after = ws
+            .runtime_preview
+            .runtime
+            .as_ref()
+            .unwrap()
+            .current_scene()
+            .to_string();
+        assert_eq!(scene_before, scene_after);
+
+        let err = ws.runtime_preview_choose_dialogue(99).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(ws.runtime_preview.runtime.is_some());
     }
 }

@@ -14401,6 +14401,11 @@ fn draw_story_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String>
         ..
     } = ctx;
     let ppp = *ppp;
+    let clip =
+        threetone::ui_core::ClipRect::from_logical(content, ppp).map_err(|e| e.to_string())?;
+    ui.draw_list_mut()
+        .push_clip(clip)
+        .map_err(|e| e.to_string())?;
     let lang = model.lang;
     let strings = lang.s();
     let left = content.min.x + 8.0;
@@ -15428,5 +15433,726 @@ fn draw_story_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String>
         cursor_y += 12.0;
     }
 
+    // Runtime play/preview section (StoryRuntime)
+    cursor_y += 6.0;
+    if cursor_y <= content.max.y - 20.0 {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &format!("{}:", strings.story_runtime),
+            left,
+            cursor_y,
+            11.0,
+            accent,
+        )?;
+        cursor_y += 16.0;
+
+        let mut rx = left;
+        let runtime_buttons: [(&str, &str); 6] = [
+            ("story.rt_start", strings.story_runtime_start),
+            ("story.rt_stop", strings.story_runtime_stop),
+            ("story.rt_reset", strings.story_runtime_reset),
+            ("story.rt_save", strings.story_runtime_save_state),
+            ("story.rt_load", strings.story_runtime_load_state),
+            ("story.rt_adv_scene", strings.story_runtime_advance),
+        ];
+        for (key, label) in runtime_buttons {
+            let w = (approx_text_width(label, 10.0) + 14.0).max(44.0);
+            if rx + w > right {
+                rx = left;
+                cursor_y += button_h + 4.0;
+            }
+            if cursor_y > content.max.y - 20.0 {
+                break;
+            }
+            let rect = make_rect(rx, cursor_y, rx + w, cursor_y + button_h, content);
+            if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+                match key {
+                    "story.rt_start" => {
+                        if let Err(e) = model.story.runtime_preview_start() {
+                            model.log_error(e.clone());
+                            model.status = "Ошибка запуска runtime предпросмотра".to_string();
+                        } else {
+                            model.status.clone_from(&model.story.runtime_preview.status);
+                        }
+                    }
+                    "story.rt_stop" => {
+                        model.story.runtime_preview_stop();
+                        model.status.clone_from(&model.story.runtime_preview.status);
+                    }
+                    "story.rt_reset" => {
+                        if let Err(e) = model.story.runtime_preview_reset() {
+                            model.log_error(e.clone());
+                            model.status = "Ошибка сброса runtime предпросмотра".to_string();
+                        } else {
+                            model.status.clone_from(&model.story.runtime_preview.status);
+                        }
+                    }
+                    "story.rt_save" => match model.story.runtime_preview_save(&model.project_dir) {
+                        Ok(()) => {
+                            model.status = "Runtime state сохранён".to_string();
+                            model.story.runtime_preview.status.clone_from(&model.status);
+                            model.story.runtime_preview.error = None;
+                        }
+                        Err(e) => {
+                            model.story.runtime_preview_sync_error(e.clone());
+                            model.log_error(e);
+                            model.status = "Ошибка сохранения runtime state".to_string();
+                        }
+                    },
+                    "story.rt_load" => match model.story.runtime_preview_load(&model.project_dir) {
+                        Ok(()) => {
+                            model.status.clone_from(&model.story.runtime_preview.status);
+                        }
+                        Err(e) => {
+                            model.story.runtime_preview_sync_error(e.clone());
+                            model.log_error(e);
+                            model.status = "Ошибка загрузки runtime state".to_string();
+                        }
+                    },
+                    "story.rt_adv_scene" => {
+                        if let Err(e) = model.story.runtime_preview_advance_scene() {
+                            model.log_error(e.clone());
+                            model.status = "Ошибка перехода сцены runtime".to_string();
+                        } else {
+                            model.status.clone_from(&model.story.runtime_preview.status);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rx += w + 4.0;
+        }
+        cursor_y += button_h + 6.0;
+
+        // runtime status
+        let rt_status = if let Some(err) = &model.story.runtime_preview.error {
+            err.clone()
+        } else if model.story.runtime_preview.status.is_empty() {
+            strings.story_runtime_no_active.to_string()
+        } else {
+            model.story.runtime_preview.status.clone()
+        };
+        let rt_status_color = if model.story.runtime_preview.error.is_some() {
+            err_color
+        } else {
+            muted
+        };
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &fit_text_wide(&rt_status, (right - left).max(40.0), 10.0),
+            left,
+            cursor_y,
+            10.0,
+            rt_status_color,
+        )?;
+        cursor_y += 14.0;
+
+        if model.story.runtime_preview.runtime.is_some() {
+            let scene_id = model
+                .story
+                .runtime_preview
+                .runtime
+                .as_ref()
+                .unwrap()
+                .current_scene()
+                .to_string();
+            let chapter_id = model
+                .story
+                .runtime_preview
+                .runtime
+                .as_ref()
+                .unwrap()
+                .current_chapter()
+                .to_string();
+            let objective_id = model
+                .story
+                .runtime_preview
+                .runtime
+                .as_ref()
+                .unwrap()
+                .current_objective()
+                .unwrap_or("-")
+                .to_string();
+            let active_dialogue = model
+                .story
+                .runtime_preview
+                .runtime
+                .as_ref()
+                .unwrap()
+                .active_dialogue()
+                .map_or_else(|| "-".to_string(), |(scene, dlg)| format!("{scene}:{dlg}"));
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &fit_text_wide(
+                    &format!(
+                        "{}: chapter={} scene={} objective={} dialog={}",
+                        strings.story_runtime_state,
+                        chapter_id,
+                        scene_id,
+                        objective_id,
+                        active_dialogue
+                    ),
+                    (right - left).max(40.0),
+                    9.0,
+                ),
+                left,
+                cursor_y,
+                9.0,
+                text_color,
+            )?;
+            cursor_y += 13.0;
+
+            // Next scene selector
+            let next_scenes: Vec<String> = model
+                .story
+                .runtime_preview
+                .runtime
+                .as_ref()
+                .unwrap()
+                .next_scenes()
+                .to_vec();
+            if !next_scenes.is_empty() {
+                let idx = model
+                    .story
+                    .runtime_preview
+                    .selected_next_scene
+                    .min(next_scenes.len().saturating_sub(1));
+                model.story.runtime_preview.selected_next_scene = idx;
+                let label = format!(
+                    "next: {}/{} {}",
+                    idx + 1,
+                    next_scenes.len(),
+                    next_scenes[idx]
+                );
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    &fit_text_wide(&label, (right - 90.0 - left).max(40.0), 9.0),
+                    left,
+                    cursor_y,
+                    9.0,
+                    muted,
+                )?;
+                let mut nx = right - 52.0;
+                for (key, lab) in [("story.rt_ns_prev", "<"), ("story.rt_ns_next", ">")] {
+                    let rect = make_rect(nx, cursor_y - 2.0, nx + 22.0, cursor_y + 16.0, content);
+                    if ui_button(ui, text, ppp, key, rect, lab, true, text_color)? {
+                        let max = next_scenes.len().saturating_sub(1);
+                        let cur = model.story.runtime_preview.selected_next_scene;
+                        model.story.runtime_preview.selected_next_scene = match key {
+                            "story.rt_ns_prev" => cur.saturating_sub(1),
+                            "story.rt_ns_next" => (cur + 1).min(max),
+                            _ => cur,
+                        };
+                    }
+                    nx += 26.0;
+                }
+                cursor_y += 18.0;
+            }
+
+            // Objectives list + actions
+            let scene_opt = model
+                .story
+                .runtime_preview
+                .runtime
+                .as_ref()
+                .unwrap()
+                .scenario()
+                .scene(&scene_id)
+                .cloned();
+            if let Some(scene) = scene_opt {
+                let objectives = scene.objectives.clone();
+                if !objectives.is_empty() {
+                    let idx = model
+                        .story
+                        .runtime_preview
+                        .selected_objective
+                        .min(objectives.len().saturating_sub(1));
+                    model.story.runtime_preview.selected_objective = idx;
+                    let obj = &objectives[idx];
+                    let status = model
+                        .story
+                        .runtime_preview
+                        .runtime
+                        .as_ref()
+                        .unwrap()
+                        .objective_status(&scene_id, &obj.id)
+                        .unwrap_or(threetone::scenario_runtime::ObjectiveStatus::Pending);
+                    let is_current = model
+                        .story
+                        .runtime_preview
+                        .runtime
+                        .as_ref()
+                        .unwrap()
+                        .current_objective()
+                        == Some(obj.id.as_str());
+                    let line = format!(
+                        "{}: {}/{} {} [{}]{}",
+                        strings.story_objectives,
+                        idx + 1,
+                        objectives.len(),
+                        obj.id,
+                        status.as_str(),
+                        if is_current { " *" } else { "" }
+                    );
+                    draw_text(
+                        ui,
+                        text,
+                        ppp,
+                        &fit_text_wide(&line, (right - left).max(40.0), 9.0),
+                        left,
+                        cursor_y,
+                        9.0,
+                        text_color,
+                    )?;
+                    cursor_y += 13.0;
+                    let mut ox = left;
+                    let obj_buttons: [(&str, &str); 6] = [
+                        ("story.rt_obj_prev", "<"),
+                        ("story.rt_obj_next", ">"),
+                        ("story.rt_obj_complete", strings.story_runtime_complete),
+                        ("story.rt_obj_active", strings.story_runtime_active),
+                        ("story.rt_obj_fail", strings.story_runtime_fail),
+                        ("story.rt_obj_pending", strings.story_runtime_pending),
+                    ];
+                    for (key, lab) in obj_buttons {
+                        let w = (approx_text_width(lab, 9.0) + 12.0).max(22.0);
+                        if ox + w > right {
+                            ox = left;
+                            cursor_y += 18.0;
+                        }
+                        if cursor_y > content.max.y - 18.0 {
+                            break;
+                        }
+                        let rect = make_rect(ox, cursor_y - 2.0, ox + w, cursor_y + 16.0, content);
+                        if ui_button(ui, text, ppp, key, rect, lab, true, text_color)? {
+                            match key {
+                                "story.rt_obj_prev" => {
+                                    model.story.runtime_preview.selected_objective =
+                                        idx.saturating_sub(1);
+                                }
+                                "story.rt_obj_next" => {
+                                    model.story.runtime_preview.selected_objective =
+                                        (idx + 1).min(objectives.len().saturating_sub(1));
+                                }
+                                "story.rt_obj_complete" => {
+                                    if let Err(e) = model.story.runtime_preview_complete_objective()
+                                    {
+                                        model.log_error(e.clone());
+                                        model.status = "Ошибка завершения цели runtime".to_string();
+                                    } else {
+                                        model
+                                            .status
+                                            .clone_from(&model.story.runtime_preview.status);
+                                    }
+                                }
+                                "story.rt_obj_active" => {
+                                    if let Err(e) =
+                                        model.story.runtime_preview_set_objective_status(
+                                            threetone::scenario_runtime::ObjectiveStatus::Active,
+                                        )
+                                    {
+                                        model.log_error(e.clone());
+                                        model.status = "Ошибка статуса цели runtime".to_string();
+                                    } else {
+                                        model
+                                            .status
+                                            .clone_from(&model.story.runtime_preview.status);
+                                    }
+                                }
+                                "story.rt_obj_fail" => {
+                                    if let Err(e) =
+                                        model.story.runtime_preview_set_objective_status(
+                                            threetone::scenario_runtime::ObjectiveStatus::Failed,
+                                        )
+                                    {
+                                        model.log_error(e.clone());
+                                        model.status = "Ошибка статуса цели runtime".to_string();
+                                    } else {
+                                        model
+                                            .status
+                                            .clone_from(&model.story.runtime_preview.status);
+                                    }
+                                }
+                                "story.rt_obj_pending" => {
+                                    if let Err(e) =
+                                        model.story.runtime_preview_set_objective_status(
+                                            threetone::scenario_runtime::ObjectiveStatus::Pending,
+                                        )
+                                    {
+                                        model.log_error(e.clone());
+                                        model.status = "Ошибка статуса цели runtime".to_string();
+                                    } else {
+                                        model
+                                            .status
+                                            .clone_from(&model.story.runtime_preview.status);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        ox += w + 4.0;
+                    }
+                    cursor_y += 18.0;
+                }
+
+                // Variables (compact: show selected + set)
+                let vars: Vec<(
+                    String,
+                    threetone::scenario::ScenarioVariableKind,
+                    threetone::scenario::ScenarioValue,
+                )> = {
+                    let rt = model.story.runtime_preview.runtime.as_ref().unwrap();
+                    rt.scenario()
+                        .variables
+                        .iter()
+                        .map(|(name, var)| {
+                            (
+                                name.clone(),
+                                var.kind,
+                                rt.get_variable(name)
+                                    .cloned()
+                                    .unwrap_or(var.initial.clone()),
+                            )
+                        })
+                        .collect()
+                };
+                if !vars.is_empty() {
+                    let vidx = model
+                        .story
+                        .runtime_preview
+                        .selected_variable
+                        .min(vars.len().saturating_sub(1));
+                    model.story.runtime_preview.selected_variable = vidx;
+                    let (vname, vkind, vval) = &vars[vidx];
+                    let kind_name = match vkind {
+                        threetone::scenario::ScenarioVariableKind::Bool => "bool",
+                        threetone::scenario::ScenarioVariableKind::Int => "int",
+                        threetone::scenario::ScenarioVariableKind::Text => "text",
+                    };
+                    draw_text(
+                        ui,
+                        text,
+                        ppp,
+                        &fit_text_wide(
+                            &format!(
+                                "{}: {}/{} {}:{} = {}",
+                                strings.story_runtime_vars,
+                                vidx + 1,
+                                vars.len(),
+                                vname,
+                                kind_name,
+                                crate::story::scenario_value_display(vval)
+                            ),
+                            (right - left).max(40.0),
+                            9.0,
+                        ),
+                        left,
+                        cursor_y,
+                        9.0,
+                        muted,
+                    )?;
+                    cursor_y += 13.0;
+                    let mut vx = left;
+                    for (key, lab) in [("story.rt_var_prev", "<"), ("story.rt_var_next", ">")] {
+                        let rect =
+                            make_rect(vx, cursor_y - 2.0, vx + 22.0, cursor_y + 16.0, content);
+                        if ui_button(ui, text, ppp, key, rect, lab, true, text_color)? {
+                            let max = vars.len().saturating_sub(1);
+                            let cur = model.story.runtime_preview.selected_variable;
+                            model.story.runtime_preview.selected_variable = match key {
+                                "story.rt_var_prev" => cur.saturating_sub(1),
+                                "story.rt_var_next" => (cur + 1).min(max),
+                                _ => cur,
+                            };
+                            if let Some((name, _, value)) =
+                                vars.get(model.story.runtime_preview.selected_variable)
+                            {
+                                model.story.runtime_preview.variable_input =
+                                    crate::story::scenario_value_display(value);
+                                let _ = name;
+                            }
+                        }
+                        vx += 26.0;
+                    }
+                    let input_w = (right - vx - 90.0).clamp(60.0, 220.0);
+                    let input_rect =
+                        make_rect(vx, cursor_y - 2.0, vx + input_w, cursor_y + 16.0, content);
+                    let input_label = if model.story.runtime_preview.variable_input.is_empty() {
+                        crate::story::scenario_value_display(vval)
+                    } else {
+                        model.story.runtime_preview.variable_input.clone()
+                    };
+                    // show as button-like field; clicking cycles simple bool or sets from selected? We'll use edit buffer via a simple toggle for bool.
+                    if ui_button(
+                        ui,
+                        text,
+                        ppp,
+                        "story.rt_var_input",
+                        input_rect,
+                        &fit_text_wide(&input_label, input_w - 8.0, 9.0),
+                        true,
+                        text_color,
+                    )? {
+                        // For bool, toggle directly. For others, preload current value and use edit buffer.
+                        match vkind {
+                            threetone::scenario::ScenarioVariableKind::Bool => {
+                                let new_val = match vval {
+                                    threetone::scenario::ScenarioValue::Bool(true) => "false",
+                                    _ => "true",
+                                };
+                                model.story.runtime_preview.variable_input = new_val.to_string();
+                                if let Err(e) = model.story.runtime_preview_set_variable() {
+                                    model.log_error(e.clone());
+                                    model.status =
+                                        "Ошибка установки переменной runtime".to_string();
+                                } else {
+                                    model.status.clone_from(&model.story.runtime_preview.status);
+                                }
+                            }
+                            threetone::scenario::ScenarioVariableKind::Int => {
+                                // cycle +1 as a simple UI affordance without text input plumbing
+                                let next = match vval {
+                                    threetone::scenario::ScenarioValue::Int(n) => {
+                                        n.saturating_add(1).to_string()
+                                    }
+                                    _ => "0".to_string(),
+                                };
+                                model.story.runtime_preview.variable_input = next;
+                                if let Err(e) = model.story.runtime_preview_set_variable() {
+                                    model.log_error(e.clone());
+                                    model.status =
+                                        "Ошибка установки переменной runtime".to_string();
+                                } else {
+                                    model.status.clone_from(&model.story.runtime_preview.status);
+                                }
+                            }
+                            threetone::scenario::ScenarioVariableKind::Text => {
+                                // load current into edit buffer; user can type using normal edit flow not available here.
+                                // Provide a minimal deterministic toggle between known values is not possible; keep as display.
+                                model.story.runtime_preview.variable_input =
+                                    crate::story::scenario_value_display(vval);
+                                model.story.runtime_preview.status = "Текстовую переменную задайте через OGON/код (UI без ввода строки)".to_string();
+                            }
+                        }
+                    }
+                    let set_rect = make_rect(
+                        vx + input_w + 4.0,
+                        cursor_y - 2.0,
+                        vx + input_w + 58.0,
+                        cursor_y + 16.0,
+                        content,
+                    );
+                    if ui_button(
+                        ui,
+                        text,
+                        ppp,
+                        "story.rt_var_set",
+                        set_rect,
+                        strings.story_runtime_set_var,
+                        true,
+                        text_color,
+                    )? {
+                        if model.story.runtime_preview.variable_input.trim().is_empty() {
+                            model.story.runtime_preview.variable_input =
+                                crate::story::scenario_value_display(vval);
+                        }
+                        if let Err(e) = model.story.runtime_preview_set_variable() {
+                            model.log_error(e.clone());
+                            model.status = "Ошибка установки переменной runtime".to_string();
+                        } else {
+                            model.status.clone_from(&model.story.runtime_preview.status);
+                        }
+                    }
+                    cursor_y += 18.0;
+                }
+
+                // Runtime dialogue controls
+                let dialogues = scene.dialogues.clone();
+                if !dialogues.is_empty() {
+                    let didx = model
+                        .story
+                        .runtime_preview
+                        .selected_dialogue
+                        .min(dialogues.len().saturating_sub(1));
+                    model.story.runtime_preview.selected_dialogue = didx;
+                    let dlg = &dialogues[didx];
+                    draw_text(
+                        ui,
+                        text,
+                        ppp,
+                        &fit_text_wide(
+                            &format!(
+                                "{}: {}/{} {}",
+                                strings.story_runtime_dialogue,
+                                didx + 1,
+                                dialogues.len(),
+                                dlg.id
+                            ),
+                            (right - left).max(40.0),
+                            9.0,
+                        ),
+                        left,
+                        cursor_y,
+                        9.0,
+                        text_color,
+                    )?;
+                    cursor_y += 13.0;
+                    let mut dx = left;
+                    for (key, lab) in [
+                        ("story.rt_dlg_prev", "<"),
+                        ("story.rt_dlg_next", ">"),
+                        ("story.rt_dlg_start", strings.story_runtime_start_dialogue),
+                        ("story.rt_dlg_step", strings.story_runtime_dialogue_step),
+                    ] {
+                        let w = (approx_text_width(lab, 9.0) + 12.0).max(22.0);
+                        if dx + w > right {
+                            dx = left;
+                            cursor_y += 18.0;
+                        }
+                        if cursor_y > content.max.y - 18.0 {
+                            break;
+                        }
+                        let rect = make_rect(dx, cursor_y - 2.0, dx + w, cursor_y + 16.0, content);
+                        if ui_button(ui, text, ppp, key, rect, lab, true, text_color)? {
+                            match key {
+                                "story.rt_dlg_prev" => {
+                                    model.story.runtime_preview.selected_dialogue =
+                                        didx.saturating_sub(1);
+                                }
+                                "story.rt_dlg_next" => {
+                                    model.story.runtime_preview.selected_dialogue =
+                                        (didx + 1).min(dialogues.len().saturating_sub(1));
+                                }
+                                "story.rt_dlg_start" => {
+                                    if let Err(e) = model.story.runtime_preview_start_dialogue() {
+                                        model.log_error(e.clone());
+                                        model.status = "Ошибка запуска диалога runtime".to_string();
+                                    } else {
+                                        model
+                                            .status
+                                            .clone_from(&model.story.runtime_preview.status);
+                                    }
+                                }
+                                "story.rt_dlg_step" => {
+                                    if let Err(e) = model.story.runtime_preview_advance_dialogue() {
+                                        model.log_error(e.clone());
+                                        model.status = "Ошибка шага диалога runtime".to_string();
+                                    } else {
+                                        model
+                                            .status
+                                            .clone_from(&model.story.runtime_preview.status);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        dx += w + 4.0;
+                    }
+                    cursor_y += 18.0;
+                }
+            }
+
+            // Active dialogue view
+            let view_opt = model
+                .story
+                .runtime_preview
+                .runtime
+                .as_ref()
+                .unwrap()
+                .dialogue_view()
+                .cloned();
+            if let Some(view) = view_opt {
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    &fit_text_wide(
+                        &format!("{}: {} / {}", view.node_id, view.speaker, view.text),
+                        (right - left).max(40.0),
+                        9.0,
+                    ),
+                    left,
+                    cursor_y,
+                    9.0,
+                    text_color,
+                )?;
+                cursor_y += 13.0;
+                for choice in view.choices.iter().take(4) {
+                    if cursor_y > content.max.y - 16.0 {
+                        break;
+                    }
+                    let label = format!(
+                        "[{}] {}{}",
+                        choice.index,
+                        if choice.available { "" } else { "(x) " },
+                        choice.text
+                    );
+                    let key = format!("story.rt_choice_{}", choice.index);
+                    let w = (approx_text_width(&label, 9.0) + 12.0).min((right - left).max(40.0));
+                    let rect = make_rect(left, cursor_y - 2.0, left + w, cursor_y + 16.0, content);
+                    if ui_button(
+                        ui,
+                        text,
+                        ppp,
+                        &key,
+                        rect,
+                        &fit_text_wide(&label, w - 8.0, 9.0),
+                        choice.available,
+                        text_color,
+                    )? {
+                        if let Err(e) = model.story.runtime_preview_choose_dialogue(choice.index) {
+                            model.log_error(e.clone());
+                            model.status = "Ошибка выбора runtime".to_string();
+                        } else {
+                            model.status.clone_from(&model.story.runtime_preview.status);
+                        }
+                    }
+                    cursor_y += 18.0;
+                }
+            }
+        }
+
+        // runtime log
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &format!("{}:", strings.story_runtime_log),
+            left,
+            cursor_y,
+            10.0,
+            accent,
+        )?;
+        cursor_y += 14.0;
+        let rt_lines = model.story.runtime_preview_log_lines();
+        let max_rt = 6usize;
+        let start = rt_lines.len().saturating_sub(max_rt);
+        for line in rt_lines.iter().skip(start) {
+            if cursor_y > content.max.y - 12.0 {
+                break;
+            }
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &fit_text_wide(line, (right - left).max(40.0), 9.0),
+                left,
+                cursor_y,
+                9.0,
+                muted,
+            )?;
+            cursor_y += 12.0;
+        }
+    }
+
+    let _ = ui.draw_list_mut().pop_clip();
     Ok(())
 }
